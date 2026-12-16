@@ -1,0 +1,262 @@
+// The client's features against a running server (PG_URL, as in live_test.sur):
+// prepared statements, pipelines, COPY, savepoints, migrations, the log, notices,
+// LISTEN/NOTIFY, and cancelling. Without PG_URL every test passes without doing
+// anything; migrations run in a schema of their own, dropped at the end.
+import std.env
+import std.time
+import lib.{Client, PgError, Pipeline, QueryEvent, Value, connectUrl}
+import migrate.{Migration, parseFileName, outsideTransaction}
+
+class Seen {
+    events: [QueryEvent] = []
+    notices: [String] = []
+}
+
+fun server(cache: Int = 256) -> Client? {
+    let url = env.var("PG_URL") ?? ""
+    if url == "" {
+        return nil
+    }
+    some(connectUrl(url, timeout=10.0, statementCache=cache).unwrap())
+}
+
+@test
+fun migrationFileNames() {
+    assertEq(parseFileName("001_create_users.up.sql"), some((1, "create_users", false)))
+    assertEq(parseFileName("20261216093000-add-index.down.sql"), some((20261216093000, "add-index", true)))
+    assertEq(parseFileName("7.sql"), some((7, "", false)))
+    assertEq(parseFileName("notes.sql"), nil)
+    assertEq(parseFileName("001_x.txt"), nil)
+    assert(outsideTransaction("-- No Transaction\nCREATE INDEX CONCURRENTLY …"))
+    assert(!outsideTransaction("CREATE TABLE t ()"))
+}
+
+@test
+fun preparedStatementsAreReused() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    let seen = Seen()
+    db.onQuery { e -> seen.events.append(e) }
+    db.batch("create temporary table nums (n int)")?
+    for i in 0..<50 {
+        db.execute("insert into nums values ($1)", [Value.int(i)])?
+    }
+    assertEq((db.queryRow("select count(*) as c from nums")?).int("c")?, 50)
+    // one prepared statement on the server for the 50 inserts (and one for the count)
+    let prepared = db.queryRow("select count(*) as c from pg_prepared_statements")?
+    assertEq(prepared.int("c")?, 3)
+    // a changed table: the server forgets the plan's row type, the client prepares again
+    db.execute("insert into nums values ($1)", [Value.int(99)])?
+    let before = (db.query("select * from nums where n = $1", [Value.int(99)])?).columns
+    db.batch("alter table nums add column m int default 7")?
+    let after = db.query("select * from nums where n = $1", [Value.int(99)])?
+    assertEq(before, ["n"])
+    assertEq(after.columns, ["n", "m"])
+    assertEq((after.first() ?? panic("no row")).int("m")?, 7)
+    assert(seen.events.count >= 55, "{seen.events.count} events")
+    assertEq(seen.events[1].sql, "insert into nums values ($1)")
+    assertEq(seen.events[1].params, 1)
+    assertEq(seen.events[1].rows, 1)
+    when db.queryRow("select 1 from nums where n = -1") {
+        err(PgError.noRows) -> {}
+        else -> panic("expected .noRows")
+    }
+    ok(())
+}
+
+@test
+fun withoutTheCache() -> Result[(), Error] {
+    let db = server(cache=0) else { return ok(()) }
+    for i in 0..<3 {
+        assertEq((db.queryRow("select $1::int * 2 as d", [Value.int(i)])?).int("d")?, i * 2)
+    }
+    assertEq((db.queryRow("select count(*) as c from pg_prepared_statements")?).int("c")?, 0)
+    ok(())
+}
+
+@test
+fun pipelines() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("create temporary table kv (k text primary key, v int)")?
+    var p = Pipeline()
+    for i in 0..<100 {
+        p.add("insert into kv values ($1, $2)", [Value.text("k{i}"), Value.int(i)])
+    }
+    p.add("select sum(v) as s from kv")
+    let rs = db.pipeline(p)?
+    assertEq(rs.count, 101)
+    assertEq(rs[0].affected, 1)
+    assertEq((rs[100].first() ?? panic("no row")).int("s")?, 4950)
+    // a failing statement undoes the whole pipeline
+    var bad = Pipeline()
+    bad.add("insert into kv values ('new', 1)")
+    bad.add("insert into kv values ('k1', 1)")
+    when db.pipeline(bad) {
+        err(e) -> assertEq(e.code(), "23505")
+        ok(_) -> panic("expected a duplicate key")
+    }
+    assertEq((db.queryRow("select count(*) as c from kv")?).int("c")?, 100)
+    assert(!db.inTransaction())
+    ok(())
+}
+
+@test
+fun copyInAndOut() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("create temporary table people (id int, name text, note text)")?
+    var rows: [[Value]] = []
+    for i in 0..<20000 {
+        rows.append([Value.int(i), Value.text("name\t{i}\\x"), if i % 2 == 0 { Value.null } else { Value.text("line\nbreak") }])
+    }
+    assertEq(db.copyIn("copy people (id, name, note) from stdin", rows)?, 20000)
+    let row = db.queryRow("select name, note from people where id = 7")?
+    assertEq(row.text("name")?, "name\t7\\x")
+    assertEq(row.text("note")?, "line\nbreak")
+    assert((db.queryRow("select note from people where id = 8")?).isNull("note")?)
+    let out = db.copyOut("copy (select id, name from people where id < 3 order by id) to stdout with (format csv)")?
+    assertEq(out, "0,name\t0\\x\n1,name\t1\\x\n2,name\t2\\x\n")
+    // a bad COPY leaves the client usable
+    assert(db.copyIn("copy no_such_table from stdin", rows).isErr())
+    assert(db.copyIn("select 1", rows).isErr())
+    assertEq((db.queryRow("select count(*) as c from people")?).int("c")?, 20000)
+    ok(())
+}
+
+@test
+fun savepointsAndTransactions() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("create temporary table acct (name text primary key, cents int not null check (cents >= 0))")?
+    db.execute("insert into acct values ('a', 100), ('b', 0)")?
+    // the closure form commits on ok
+    let moved = db.transaction { tx ->
+        tx.execute("update acct set cents = cents - 40 where name = 'a'")?
+        tx.execute("update acct set cents = cents + 40 where name = 'b'")?
+        ok(40)
+    }?
+    assertEq(moved, 40)
+    // and rolls back on err, also an inner one only
+    let r = db.transaction { tx ->
+        tx.execute("update acct set cents = cents + 1 where name = 'b'")?
+        let inner = tx.transaction { t2 ->
+            t2.execute("update acct set cents = cents - 1000 where name = 'a'")
+        }
+        assert(inner.isErr(), "the check fails")
+        assert(tx.inTransaction())
+        tx.execute("update acct set cents = cents + 1 where name = 'b'")
+    }
+    assertEq(r?, 1)
+    let b = (db.queryRow("select cents from acct where name = 'b'")?).int("cents")?
+    assertEq(b, 42)
+    let failed: Result[Int, PgError] = db.transaction { tx ->
+        tx.execute("update acct set cents = 0")?
+        err(PgError.decode("changed my mind"))
+    }
+    assert(failed.isErr())
+    assertEq((db.queryRow("select sum(cents) as s from acct")?).int("s")?, 102)
+    // savepoints by hand
+    db.begin()?
+    db.execute("update acct set cents = cents + 5 where name = 'b'")?
+    db.savepoint("before_bad")?
+    assert(db.execute("update acct set cents = -1 where name = 'a'").isErr())
+    db.rollbackTo("before_bad")?
+    db.release("before_bad")?
+    db.commit()?
+    assertEq((db.queryRow("select cents from acct where name = 'b'")?).int("cents")?, 47)
+    ok(())
+}
+
+@test
+fun migrations() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("drop schema if exists suraes_mig_test cascade; create schema suraes_mig_test; set search_path = suraes_mig_test")?
+    assertEq(db.migrate("tests/migrations")?, ["1_items", "2_price", "3_index"])
+    assert((db.migrate("tests/migrations")?).isEmpty, "a second run applies nothing")
+    let status = db.migrationStatus("tests/migrations")?
+    assertEq(status.count, 3)
+    assert(status[2].applied && status[2].appliedAt != "")
+    assertEq((db.queryRow("select price::float8 as p from items where name = 'first'")?).double("p")?, 1.5)
+    // a migration changed after it ran is refused
+    let changed = [Migration(version=1, name="items", up="CREATE TABLE items (id int);")]
+    when db.migrateList(changed) {
+        err(PgError.migration(m)) -> assert(m.contains("changed"), m)
+        else -> panic("expected a changed-migration error")
+    }
+    // a failing migration leaves nothing behind
+    var more = [Migration(version=4, name="bad", up="CREATE TABLE half (id int); SELECT 1/0;")]
+    assert(db.migrateList(more).isErr())
+    assertEq((db.queryRow("select count(*) as c from pg_tables where tablename = 'half'")?).int("c")?, 0)
+    more = [Migration(version=4, name="tags", up="CREATE TABLE tags (t text);", down="DROP TABLE tags;")]
+    assertEq(db.migrateList(more)?, ["4_tags"])
+    assertEq(db.rollbackList(more, steps=1)?, ["4_tags"])
+    assertEq(db.rollbackMigrations("tests/migrations", steps=2)?, ["3_index", "2_price"])
+    let cols = db.query("select * from items")?
+    assertEq(cols.columns, ["id", "name"])
+    assertEq(db.rollbackMigrations("tests/migrations", steps=5)?, ["1_items"])
+    assertEq((db.migrate("tests/migrations")?).count, 3)
+    db.batch("drop schema suraes_mig_test cascade; set search_path = public")?
+    ok(())
+}
+
+@test
+fun noticesAndNotifications() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    let seen = Seen()
+    db.onNotice { m -> seen.notices.append(m) }
+    db.batch("do $$ begin raise notice 'hello %', 42; end $$")?
+    assertEq(seen.notices.count, 1)
+    assert(seen.notices[0].contains("hello 42"), seen.notices[0])
+    let other = server() ?? panic("no server")
+    db.listen("suraes_events")?
+    other.notify("suraes_events", "first")?
+    other.notify("suraes_events", "second")?
+    other.notify("elsewhere", "ignored")?
+    var got = db.notifications(timeout=5.0)?
+    if got.count < 2 {
+        got.addAll(db.notifications(timeout=5.0)?)
+    }
+    assertEq(got.count, 2)
+    assertEq(got[0].channel, "suraes_events")
+    assertEq(got[0].payload, "first")
+    assertEq(got[1].payload, "second")
+    let started = time.now()
+    assertEq((db.notifications(timeout=0.3)?).count, 0)
+    assert(time.now() - started >= 0.25)
+    // the client still answers after waiting
+    assertEq((db.queryRow("select 5 as n")?).int("n")?, 5)
+    db.unlisten("suraes_events")?
+    ok(())
+}
+
+@test
+fun cancelling() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    let token = db.cancelToken()
+    let started = time.now()
+    let (r, sent) = scope {
+        let t = spawn {
+            time.sleep(0.3)
+            token.cancel()
+        }
+        let r = db.query("select pg_sleep(10)")
+        (r, t.join())
+    }
+    assert(sent.isOk())
+    when r {
+        err(e) -> assertEq(e.code(), "57014")
+        ok(_) -> panic("expected the statement to be cancelled")
+    }
+    assert(time.now() - started < 5.0)
+    assertEq((db.queryRow("select 1 as n")?).int("n")?, 1)
+    ok(())
+}
+
+@test
+fun urlOptions() -> Result[(), Error] {
+    let url = env.var("PG_URL") ?? ""
+    if url == "" {
+        return ok(())
+    }
+    let sep = if url.contains("?") { "&" } else { "?" }
+    let db = connectUrl("{url}{sep}application_name=suraes%20test&sslmode=disable")?
+    assertEq((db.queryRow("select current_setting('application_name') as a")?).text("a")?, "suraes test")
+    ok(())
+}

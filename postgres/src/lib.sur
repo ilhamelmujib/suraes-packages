@@ -1,0 +1,1795 @@
+//! A PostgreSQL client: queries with parameters, rows read by column name or decoded
+//! into your own types, transactions with savepoints, migrations, pipelines, COPY,
+//! LISTEN/NOTIFY, a query log, and the SCRAM-SHA-256 login. It speaks the wire protocol
+//! (version 3) over `std.net`, in suraes, with no C library.
+//!
+//! ```
+//! import pkg.postgres
+//!
+//! @derive(Json)
+//! struct Todo {
+//!     id: Int
+//!     title: String
+//!     done: Bool
+//! }
+//!
+//! fun main() -> Result[(), Error] {
+//!     let db = postgres.connect(user="app", password="secret", database="app")?
+//!     db.migrate("migrations")?                        // 001_todo.up.sql, …
+//!     db.execute("insert into todo (title) values ($1)", [postgres.Value.text("write the docs")])?
+//!     let todos: [Todo] = (db.query("select id, title, done from todo order by id")?).decode()?
+//!     for t in todos {
+//!         print("{t.id} {t.title} {t.done}")
+//!     }
+//!     ok(())
+//! }
+//! ```
+//!
+//! Each statement is prepared once per connection and then only bound and run, so a
+//! statement that runs again costs one round trip and no parsing or planning.
+//!
+//! Every call waits at most `timeout` seconds (from [connect]) for the server. A client
+//! is one connection, used by one task at a time; give each task its own.
+
+import std.crypto
+import std.json
+import std.math
+import std.net
+import std.time
+import wire
+import wire.{Message, Writer, int32At, int16At, cstringAt}
+import scram
+import migrate
+
+/// What can go wrong talking to PostgreSQL.
+public enum PgError: Error {
+    /// The server could not be reached, or did not accept the connection.
+    connect(String)
+    /// The login failed: a wrong user or password, or a method the client lacks.
+    auth(String)
+    /// The connection failed or timed out while a query was on its way.
+    io(String)
+    /// The server refused the statement: its SQLSTATE code (like `23505`, a duplicate
+    /// key) and its message.
+    server(String, String)
+    /// The server sent bytes that are not the protocol; the client cannot be used any
+    /// more.
+    protocol(String)
+    /// A value has another type than the one asked for, or a column does not exist.
+    decode(String)
+    /// [Client.queryRow] found no row.
+    noRows
+    /// A migration cannot be read, applied, or rolled back.
+    migration(String)
+
+    fun message() -> String = when self {
+        .connect(m) -> "postgres: cannot connect: {m}"
+        .auth(m) -> "postgres: login failed: {m}"
+        .io(m) -> "postgres: {m}"
+        .server(code, m) -> "postgres: {m} ({code})"
+        .protocol(m) -> "postgres: protocol error: {m}"
+        .decode(m) -> "postgres: {m}"
+        .noRows -> "postgres: the query returned no rows"
+        .migration(m) -> "postgres: migration: {m}"
+    }
+
+    /// The SQLSTATE code of a server error (`23505`, …), or "".
+    public fun code() -> String = when self {
+        .server(c, _) -> c
+        else -> ""
+    }
+}
+
+/// A parameter of a statement: `$1` is the first of the list, `$2` the second, ….
+public enum Value {
+    /// SQL `NULL`.
+    null
+    bool(Bool)
+    /// A `bigint`; the server converts it to the column's integer type.
+    int(Int)
+    /// A `double precision`.
+    double(Double)
+    /// Text, which the server reads as the type the statement needs there (a `date`, a
+    /// `uuid`, `json`, `numeric`, …).
+    text(String)
+    /// A `bytea`.
+    bytes([UInt8])
+}
+
+/// The smallest Int (it has no positive counterpart).
+const SMALLEST = Int.MIN
+
+// type OIDs (pg_type)
+const BOOL = 16
+const BYTEA = 17
+const INT8 = 20
+const INT2 = 21
+const INT4 = 23
+const OID = 26
+const JSON = 114
+const FLOAT4 = 700
+const FLOAT8 = 701
+const NUMERIC = 1700
+const JSONB = 3802
+
+fun typeOf(v: Value) -> Int = when v {
+    .bool(_) -> BOOL
+    .int(_) -> INT8
+    .double(_) -> FLOAT8
+    .bytes(_) -> BYTEA
+    else -> 0
+}
+
+fun textOf(v: Value) -> String? = when v {
+    .null -> nil
+    .bool(b) -> some(if b { "t" } else { "f" })
+    .int(n) -> some(n.toString())
+    .double(d) -> some(d.toString())
+    .text(s) -> some(s)
+    .bytes(b) -> some("\\x{crypto.hex(b)}")
+}
+
+/// A statement that ran, for the query log ([Client.onQuery]).
+public struct QueryEvent {
+    sql: String
+    /// The number of parameters.
+    params: Int
+    /// How long it took, from sending it to its last reply.
+    seconds: Double
+    /// The rows it returned or changed.
+    rows: Int
+    /// The error, or "" when it succeeded.
+    error: String = ""
+
+    public fun toString() -> String {
+        let ms = (self.seconds * 1000000.0).round() / 1000.0
+        let tail = if self.error == "" { "{self.rows} rows" } else { "error: {self.error}" }
+        "[{ms} ms] {self.sql} ({tail})"
+    }
+}
+
+/// A message `NOTIFY` sent on a channel this client listens to.
+public struct Notification {
+    channel: String
+    payload: String
+    /// The process id of the sending session.
+    sender: Int
+}
+
+/// Cancels the statement a client is running, from another task: from
+/// [Client.cancelToken].
+public struct CancelToken {
+    addr: String
+    pid: Int
+    key: Int
+
+    /// Asks the server to cancel the client's running statement, which then fails
+    /// with code `57014`. It does nothing when no statement is running.
+    public fun cancel() -> Result[(), PgError] {
+        let conn = when net.connect(self.addr, timeout=10.0) {
+            ok(c) -> c
+            err(e) -> return err(PgError.connect(e.message()))
+        }
+        var w = Writer()
+        w.begin(0)
+        w.int32(80877102)
+        w.int32(self.pid)
+        w.int32(self.key)
+        w.finish()
+        let r = conn.write(w.out)
+        conn.close()
+        when r {
+            ok(_) -> ok(())
+            err(e) -> err(PgError.io(e.message()))
+        }
+    }
+}
+
+/// The state of one migration, from [Client.migrationStatus].
+public struct MigrationState {
+    version: Int
+    name: String
+    applied: Bool
+    /// When it was applied (the server's time, as text), or "".
+    appliedAt: String = ""
+}
+
+/// Statements to send in one round trip, from [Client.pipeline]: add them in order.
+public struct Pipeline {
+    items: [(String, [Value])] = []
+
+    /// Adds a statement with its parameters.
+    public mutating fun add(sql: String, params: [Value] = []) {
+        self.items.append((sql, params))
+    }
+}
+
+/// Connects to the server at `addr` and logs in.
+///
+/// @param addr `host:port`.
+/// @param user the database user.
+/// @param password the password; the server chooses the login method (SCRAM-SHA-256 or
+///   cleartext: the older MD5 method is not supported).
+/// @param database the database; empty: the one named like the user.
+/// @param timeout the most seconds to wait for the connection and for each reply.
+/// @param options settings of the session, like `["application_name": "api",
+///   "statement_timeout": "5s", "search_path": "app"]`.
+/// @param statementCache the most statements kept prepared; 0: prepare none (for a
+///   pooler in transaction mode, such as PgBouncer).
+/// @return the client, or `err(.connect(…))` / `err(.auth(…))`.
+public fun connect(addr: String = "127.0.0.1:5432", user: String = "postgres", password: String = "",
+    database: String = "", timeout: Double = 10.0, options: [String: String] = [:],
+    statementCache: Int = 256) -> Result[Client, PgError] {
+    let conn = when net.connect(addr, timeout=timeout) {
+        ok(c) -> c
+        err(e) -> return err(PgError.connect(e.message()))
+    }
+    conn.setTimeout(timeout)
+    let c = Client(conn=conn, addr=addr, timeout=timeout, cacheSize=statementCache)
+    c.startup(user, password, database, options)?
+    ok(c)
+}
+
+fun hexDigit(c: UInt8) -> Int {
+    let x = Int(c)
+    if x >= 48 && x <= 57 { return x - 48 }
+    if x >= 97 && x <= 102 { return x - 87 }
+    if x >= 65 && x <= 70 { return x - 55 }
+    -1
+}
+
+/// `%xx` escapes decoded, or `nil` when they are broken or the text is not UTF-8.
+fun unescape(s: String) -> String? {
+    let bs = s.bytes()
+    var out: [UInt8] = []
+    var i = 0
+    while i < bs.count {
+        if bs[i] == 37 {
+            if i + 2 >= bs.count {
+                return nil
+            }
+            let hi = hexDigit(bs[i + 1])
+            let lo = hexDigit(bs[i + 2])
+            if hi < 0 || lo < 0 {
+                return nil
+            }
+            out.append(UInt8(hi * 16 + lo))
+            i += 3
+        } else {
+            out.append(bs[i])
+            i += 1
+        }
+    }
+    net.text(out)
+}
+
+/// Connects with a URL like `postgres://user:password@host:5432/database`, the form of
+/// a `DATABASE_URL`. `%xx` escapes are decoded; `?application_name=…` and other query
+/// parameters become session settings, except `sslmode`, which is ignored: the
+/// connection is never encrypted.
+///
+/// @return the client, or `err(.connect(…))` when the URL is not of that form.
+public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int = 256) -> Result[Client, PgError] {
+    var rest = ""
+    if url.startsWith("postgres://") {
+        rest = url[11:]
+    } else if url.startsWith("postgresql://") {
+        rest = url[13:]
+    } else {
+        return err(PgError.connect("not a postgres:// URL"))
+    }
+    var options: [String: String] = [:]
+    if let some((before, query)) = rest.splitOnce("?") {
+        rest = before
+        for pair in query.split("&") {
+            let (k, v) = pair.splitOnce("=") ?? (pair, "")
+            if k != "" && k != "sslmode" {
+                options[unescape(k) ?? k] = unescape(v) ?? v
+            }
+        }
+    }
+    var user = "postgres"
+    var password = ""
+    if let some((login, after)) = rest.splitOnce("@") {
+        rest = after
+        let (u, p) = login.splitOnce(":") ?? (login, "")
+        let du = unescape(u) else {
+            return err(PgError.connect("a broken escape in the URL's user"))
+        }
+        let dp = unescape(p) else {
+            return err(PgError.connect("a broken escape in the URL's password"))
+        }
+        user = du
+        password = dp
+    }
+    let (host, path) = rest.splitOnce("/") ?? (rest, "")
+    let database = unescape(path) else {
+        return err(PgError.connect("a broken escape in the URL's database"))
+    }
+    var addr = if host == "" { "127.0.0.1" } else { host }
+    if !addr.contains(":") || addr.startsWith("[") && addr.endsWith("]") {
+        addr += ":5432"
+    }
+    connect(addr=addr, user=user, password=password, database=database, timeout=timeout,
+        options=options, statementCache=statementCache)
+}
+
+/// The bytes of a statement's result as they arrived, shared by its rows: each value
+/// is read from them when it is asked for.
+class Table {
+    data: [UInt8] = []
+    /// Per row and column: where the value starts and ends in `data` (-1, -1: `NULL`).
+    cells: [Int] = []
+    columns: [String] = []
+    types: [Int] = []
+}
+
+/// The result of a statement: its columns, its rows, and the rows it changed.
+public struct Rows {
+    /// The names of the columns, in order.
+    columns: [String] = []
+    /// The type OIDs of the columns (`pg_type.oid`: 23 is `integer`, 25 `text`, …).
+    types: [Int] = []
+    rows: [Row] = []
+    /// The rows inserted, updated, deleted, or selected (from the server's tag).
+    affected: Int = 0
+
+    /// The first row, or `nil` when there is none.
+    public fun first() -> Row? = if self.rows.isEmpty { nil } else { some(self.rows[0]) }
+
+    /// The rows as values of `T` (a struct with `@derive(Json)`, a map, …): each row is
+    /// read as a JSON object whose keys are the column names. Numbers, booleans, `json`
+    /// and `jsonb` columns keep their type, `NULL` is `null`, and every other column
+    /// is a string. Write the type where the values go: `let todos: [Todo] =
+    /// rows.decode()?`.
+    ///
+    /// @return the values, or `err(.decode(…))` when a row does not fit `T`.
+    public fun decode[T: Json]() -> Result[[T], PgError] {
+        var names: [String] = []
+        for c in self.columns {
+            names.append(json.encode(c))
+        }
+        var text = "["
+        var r = 0
+        for row in self.rows {
+            if r > 0 {
+                text += ","
+            }
+            text += "{{"
+            for i in 0..<names.count {
+                if i > 0 {
+                    text += ","
+                }
+                text += "{names[i]}:{jsonOf(self.types[i], row.valueAt(i)?)}"
+            }
+            text += "}}"
+            r += 1
+        }
+        text += "]"
+        when json.decode[List[T]](text) {
+            ok(v) -> ok(v)
+            err(e) -> err(PgError.decode(e.message()))
+        }
+    }
+}
+
+fun isJsonNumber(s: String) -> Bool {
+    if s.isEmpty {
+        return false
+    }
+    for c in s.chars() {
+        if !(c.isAsciiDigit() || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+            return false
+        }
+    }
+    !s.startsWith(".") && !s.startsWith("-.") && !s.endsWith(".")
+}
+
+/// The JSON text of a column's value of type `oid`.
+fun jsonOf(oid: Int, value: String?) -> String {
+    let s = value else {
+        return "null"
+    }
+    if oid == BOOL {
+        return if s == "t" { "true" } else { "false" }
+    }
+    if oid == INT2 || oid == INT4 || oid == INT8 || oid == OID {
+        return s
+    }
+    if oid == FLOAT4 || oid == FLOAT8 || oid == NUMERIC {
+        // NaN and Infinity have no JSON form
+        return if isJsonNumber(s) { s } else { "null" }
+    }
+    if oid == JSON || oid == JSONB {
+        return s
+    }
+    json.encode(s)
+}
+
+/// The value of a decimal digit's byte (not 0–9 for another byte).
+fun digit(b: UInt8) -> Int = Int(b) - 48
+
+/// One row of a statement's result. Its values are read by column name.
+public struct Row {
+    t: Table
+    i: Int
+
+    /// The position of `column`.
+    fun index(column: String) -> Result[Int, PgError] {
+        let cs = self.t.columns
+        for k in 0..<cs.count {
+            if cs[k] == column {
+                return ok(k)
+            }
+        }
+        err(PgError.decode("no column \"{column}\""))
+    }
+
+    /// Where the value of column `k` starts and ends (-1 for `NULL`).
+    fun span(k: Int) -> (Int, Int) {
+        let at = (self.i * self.t.columns.count + k) * 2
+        (self.t.cells[at], self.t.cells[at + 1])
+    }
+
+    fun textOf(column: String, k: Int) -> Result[String?, PgError] {
+        let (s, e) = self.span(k)
+        if s < 0 {
+            return ok(nil)
+        }
+        let v = net.text(self.t.data, from=s, to=e) else {
+            return err(PgError.decode("column \"{column}\" is not UTF-8"))
+        }
+        ok(some(v))
+    }
+
+    /// The value of the column at position `k` as text, or `nil` for `NULL`.
+    public fun valueAt(k: Int) -> Result[String?, PgError] {
+        if k < 0 || k >= self.t.columns.count {
+            return err(PgError.decode("no column {k}"))
+        }
+        self.textOf("{k}", k)
+    }
+
+    /// The values of the row as text, `nil` for `NULL`, in column order.
+    public fun values() -> Result[[String?], PgError] {
+        var out: [String?] = []
+        for k in 0..<self.t.columns.count {
+            out.append(self.valueAt(k)?)
+        }
+        ok(out)
+    }
+
+    /// Whether the value in `column` is `NULL`.
+    public fun isNull(column: String) -> Result[Bool, PgError] {
+        let (s, _) = self.span(self.index(column)?)
+        ok(s < 0)
+    }
+
+    /// The value in `column` as the server writes it as text, or `nil` for `NULL`.
+    public fun get(column: String) -> Result[String?, PgError] = self.textOf(column, self.index(column)?)
+
+    /// The value in `column` as text; `NULL` is an error (read those with [Row.get]).
+    public fun text(column: String) -> Result[String, PgError] {
+        let v = self.get(column)? else {
+            return err(PgError.decode("column \"{column}\" is NULL"))
+        }
+        ok(v)
+    }
+
+    /// The value in `column` as an `Int` (any integer type).
+    public fun int(column: String) -> Result[Int, PgError] {
+        let (s, e) = self.span(self.index(column)?)
+        if s < 0 {
+            return err(PgError.decode("column \"{column}\" is NULL"))
+        }
+        // read in place: no text is made
+        let d = self.t.data
+        var i = s
+        let negative = i < e && d[i] == 45
+        if negative {
+            i += 1
+        }
+        if i == e || e - i > 19 {
+            return err(PgError.decode("column \"{column}\" is not an integer"))
+        }
+        var n = 0
+        while i < e {
+            let x = digit(d[i])
+            if x < 0 || x > 9 {
+                return err(PgError.decode("column \"{column}\" is not an integer"))
+            }
+            n = n * 10 + x
+            i += 1
+        }
+        ok(if negative { -n } else { n })
+    }
+
+    /// The value in `column` as a `Double` (`real`, `double precision`, `numeric`, or an
+    /// integer).
+    public fun double(column: String) -> Result[Double, PgError] {
+        let s = self.text(column)?
+        when s.parseDouble() {
+            ok(d) -> ok(d)
+            err(_) -> {
+                when s {
+                    "NaN" -> ok(math.NAN)
+                    "Infinity" -> ok(math.INF)
+                    "-Infinity" -> ok(-math.INF)
+                    else -> err(PgError.decode("column \"{column}\" is not a number: {s}"))
+                }
+            }
+        }
+    }
+
+    /// The value in `column` as a `Bool`.
+    public fun bool(column: String) -> Result[Bool, PgError] {
+        let (s, e) = self.span(self.index(column)?)
+        if s < 0 {
+            return err(PgError.decode("column \"{column}\" is NULL"))
+        }
+        if e - s == 1 {
+            let c = self.t.data[s]
+            if c == 116 {
+                return ok(true)
+            }
+            if c == 102 {
+                return ok(false)
+            }
+        }
+        err(PgError.decode("column \"{column}\" is not a boolean"))
+    }
+
+    /// The value in `column` (a `bytea`) as bytes.
+    public fun bytes(column: String) -> Result[[UInt8], PgError] {
+        let s = self.text(column)?
+        if s.startsWith("\\x") {
+            if let some(b) = crypto.fromHex(s[2:]) {
+                return ok(b)
+            }
+        }
+        err(PgError.decode("column \"{column}\" is not a bytea"))
+    }
+}
+
+/// The fields of an `ErrorResponse` or `NoticeResponse`: code, message, and detail.
+fun serverError(body: [UInt8]) -> PgError {
+    var code = ""
+    var message = ""
+    var detail = ""
+    var i = 0
+    while i < body.count && body[i] != 0 {
+        let field = body[i]
+        let (s, next) = cstringAt(body, i + 1) ?? ("", body.count)
+        if field == 67 {
+            code = s
+        } else if field == 77 {
+            message = s
+        } else if field == 68 {
+            detail = s
+        }
+        i = next
+    }
+    if detail != "" {
+        message += ": {detail}"
+    }
+    PgError.server(code, message)
+}
+
+/// `name` quoted as an SQL identifier (`"my table"`).
+public fun quoteIdent(name: String) -> String = "\"{name.replace("\"", "\"\"")}\""
+
+/// `s` quoted as an SQL string literal (`'it''s'`).
+public fun quoteLiteral(s: String) -> String = "'{s.replace("'", "''")}'"
+
+/// A statement kept prepared on the server.
+struct Stmt {
+    name: String
+    /// The types of its parameters, as a number ([signature]).
+    sig: Int
+    columns: [String]
+    types: [Int]
+}
+
+/// The parameter types of a statement as one number, to tell apart two uses of one
+/// SQL text with parameters of other types.
+fun signature(params: [Value]) -> Int {
+    var s = params.count
+    for p in params {
+        let k = when p {
+            .null -> 1
+            .bool(_) -> 2
+            .int(_) -> 3
+            .double(_) -> 4
+            .text(_) -> 1
+            .bytes(_) -> 5
+        }
+        s = s.wrappingMul(7) + k
+    }
+    s
+}
+
+/// How one statement of a request was sent: under which name, and whether its
+/// description is known already.
+struct Plan {
+    sql: String
+    sig: Int
+    name: String
+    cached: Bool
+    columns: [String] = []
+    types: [Int] = []
+}
+
+/// The result of one statement while its replies arrive.
+struct Pending {
+    columns: [String] = []
+    types: [Int] = []
+    cells: [Int] = []
+    count: Int = 0
+    affected: Int = 0
+}
+
+/// Writes the rows of a COPY ([Client.copyFrom]): the values of a row in column
+/// order, then [CopyWriter.endRow].
+public class CopyWriter {
+    db: Client
+    data: [UInt8] = []
+    first: Bool = true
+    failed: PgError? = nil
+
+    fun sep() {
+        if !self.first {
+            self.data.append(9)
+        }
+        self.first = false
+    }
+
+    fun flush() {
+        if self.data.count < 262144 || self.failed != nil {
+            return
+        }
+        var w = Writer()
+        w.begin(100)
+        w.bytes(self.data)
+        w.finish()
+        self.data = []
+        if let err(e) = self.db.send(w.out) {
+            self.failed = some(e)
+        }
+    }
+
+    /// An integer.
+    public fun int(n: Int) {
+        self.sep()
+        if n == SMALLEST {
+            self.data.addAll(n.toString().bytes())
+            return
+        }
+        var m = n
+        if m < 0 {
+            self.data.append(45)
+            m = -m
+        }
+        var digits = 1
+        var p = 10
+        while digits < 19 && m >= p {
+            digits += 1
+            p *= 10
+        }
+        let at = self.data.count
+        for _ in 0..<digits {
+            self.data.append(48)
+        }
+        var k = at + digits - 1
+        while k >= at {
+            self.data[k] = UInt8(48 + m % 10)
+            m /= 10
+            k -= 1
+        }
+    }
+
+    /// A floating-point number.
+    public fun double(d: Double) {
+        self.sep()
+        self.data.addAll(d.toString().bytes())
+    }
+
+    /// A boolean.
+    public fun bool(b: Bool) {
+        self.sep()
+        self.data.append(if b { 116 } else { 102 })
+    }
+
+    /// `NULL`.
+    public fun null() {
+        self.sep()
+        self.data.append(92)
+        self.data.append(78)
+    }
+
+    /// Text (tabs, line breaks, and backslashes are escaped).
+    public fun text(s: String) {
+        self.sep()
+        for b in s.bytes() {
+            if b == 92 || b == 9 || b == 10 || b == 13 {
+                self.data.append(92)
+                self.data.append(if b == 92 { 92 } else if b == 9 { 116 } else if b == 10 { 110 } else { 114 })
+            } else {
+                self.data.append(b)
+            }
+        }
+    }
+
+    /// Bytes, for a `bytea` column.
+    public fun bytes(b: [UInt8]) {
+        self.sep()
+        self.data.append(92)
+        self.data.append(92)
+        self.data.append(120)
+        self.data.addAll(crypto.hex(b).bytes())
+    }
+
+    /// Any [Value].
+    public fun value(v: Value) {
+        when v {
+            .null -> self.null()
+            .bool(b) -> self.bool(b)
+            .int(n) -> self.int(n)
+            .double(d) -> self.double(d)
+            .text(s) -> self.text(s)
+            .bytes(b) -> self.bytes(b)
+        }
+    }
+
+    /// Ends the row.
+    public fun endRow() {
+        self.data.append(10)
+        self.first = true
+        self.flush()
+    }
+}
+
+/// One connection to a PostgreSQL server, from [connect]. It closes itself when its
+/// last reference goes away.
+public class Client: Drop {
+    conn: net.Conn
+    addr: String
+    timeout: Double
+    cacheSize: Int
+    buf: [UInt8] = []
+    pos: Int = 0
+    broken: String = ""
+    /// The server's settings it reported (`server_version`, `TimeZone`, …).
+    settings: [String: String] = [:]
+    /// The transaction state after the last statement: `I` idle, `T` in a
+    /// transaction, `E` in a failed transaction.
+    state: UInt8 = 73
+    pid: Int = 0
+    secret: Int = 0
+    stmts: [String: Stmt] = [:]
+    w: Writer = Writer()
+    nextStmt: Int = 0
+    savepoints: Int = 0
+    pending: [Notification] = []
+    logger: ((QueryEvent) -> ())? = nil
+    noticer: ((String) -> ())? = nil
+
+    fun drop() {
+        self.close()
+    }
+
+    // ---------- the connection ----------
+
+    fun send(out: [UInt8]) -> Result[(), PgError] {
+        if self.broken != "" {
+            return err(PgError.io(self.broken))
+        }
+        if let err(e) = self.conn.write(out) {
+            return err(self.fail(e.message()))
+        }
+        ok(())
+    }
+
+    /// A failed read or write leaves half a message on the wire: the client stops there.
+    fun fail(why: String) -> PgError {
+        self.broken = "{why} (the connection was closed)"
+        self.conn.close()
+        PgError.io(why)
+    }
+
+    fun protocolError(why: String) -> PgError {
+        self.broken = "the connection is unusable after a protocol error"
+        self.conn.close()
+        PgError.protocol(why)
+    }
+
+    /// Drops the bytes read already from the buffer.
+    fun compact() {
+        if self.pos > 0 {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+    }
+
+    /// Reads more bytes onto the end of the buffer; `ok(false)` when the read timed out
+    /// and `quiet` is set.
+    fun fill(quiet: Bool) -> Result[Bool, PgError] {
+        let got = when self.conn.read(max=262144) {
+            ok(b) -> b
+            err(e) -> {
+                let m = e.message()
+                if quiet && m.contains("timed out") {
+                    return ok(false)
+                }
+                return err(self.fail(m))
+            }
+        }
+        if got.isEmpty {
+            return err(self.fail("the server closed the connection"))
+        }
+        if self.buf.isEmpty {
+            self.buf = got
+        } else {
+            self.buf.addAll(got)
+        }
+        ok(true)
+    }
+
+    /// Waits for a whole message at the read position and moves past it.
+    ///
+    /// @param keep whether the bytes read already stay in the buffer (the values of a
+    ///   result are read from it later).
+    /// @return its kind and where its body starts and ends in the buffer.
+    fun frame(keep: Bool) -> Result[(UInt8, Int, Int), PgError] {
+        if self.broken != "" {
+            return err(PgError.io(self.broken))
+        }
+        while true {
+            let at = self.pos
+            if self.buf.count - at >= 5 {
+                let n = int32At(self.buf, at + 1)
+                if n < 4 || n > wire.MAX_MESSAGE {
+                    return err(self.protocolError("a message of {n} bytes"))
+                }
+                if self.buf.count - at > n {
+                    self.pos = at + 1 + n
+                    return ok((self.buf[at], at + 5, at + 1 + n))
+                }
+            }
+            if !keep {
+                self.compact()
+            }
+            let _ = self.fill(false)?
+        }
+        err(PgError.io("unreachable"))
+    }
+
+    /// Whether a whole message waits at the read position.
+    fun whole() -> Bool {
+        let avail = self.buf.count - self.pos
+        avail >= 5 && avail > int32At(self.buf, self.pos + 1)
+    }
+
+    fun next() -> Result[Message, PgError] {
+        let (kind, s, e) = self.frame(false)?
+        ok(Message(kind=kind, body=self.buf[s:e]))
+    }
+
+    fun setting(body: [UInt8]) {
+        if let some((name, next)) = cstringAt(body, 0) {
+            if let some((value, _)) = cstringAt(body, next) {
+                self.settings[name] = value
+            }
+        }
+    }
+
+    fun notification(body: [UInt8]) {
+        if body.count < 4 {
+            return
+        }
+        let (channel, next) = cstringAt(body, 4) ?? ("", body.count)
+        let (payload, _) = cstringAt(body, next) ?? ("", 0)
+        self.pending.append(Notification(channel=channel, payload=payload, sender=int32At(body, 0)))
+    }
+
+    fun notice(body: [UInt8]) {
+        if let some(f) = self.noticer {
+            f(serverError(body).message())
+        }
+    }
+
+    /// Handles the messages that may arrive at any time; false for the others.
+    fun async(m: Message) -> Bool {
+        when m.kind {
+            83 -> self.setting(m.body)
+            65 -> self.notification(m.body)
+            78 -> self.notice(m.body)
+            else -> return false
+        }
+        true
+    }
+
+    fun startup(user: String, password: String, database: String, options: [String: String]) -> Result[(), PgError] {
+        var w = Writer()
+        w.begin(0)
+        w.int32(196608)
+        w.cstring("user")
+        w.cstring(user)
+        if database != "" {
+            w.cstring("database")
+            w.cstring(database)
+        }
+        w.cstring("client_encoding")
+        w.cstring("UTF8")
+        for (k, v) in options {
+            w.cstring(k)
+            w.cstring(v)
+        }
+        w.cstring("")
+        w.finish()
+        self.send(w.out)?
+        let nonce = scram.newNonce()
+        var expected: [UInt8] = []
+        while true {
+            let m = when self.next() {
+                ok(m) -> m
+                err(e) -> return err(PgError.connect(e.message()))
+            }
+            when m.kind {
+                82 -> {
+                    let code = if m.body.count >= 4 { int32At(m.body, 0) } else { -1 }
+                    when code {
+                        0 -> {}
+                        3 -> {
+                            var p = Writer()
+                            p.begin(112)
+                            p.cstring(password)
+                            p.finish()
+                            self.send(p.out)?
+                        }
+                        5 -> return err(PgError.auth("the server asks for MD5, which is not supported: use scram-sha-256"))
+                        10 -> {
+                            var methods: [String] = []
+                            var at = 4
+                            while let some((name, next)) = cstringAt(m.body, at) {
+                                if name == "" {
+                                    break
+                                }
+                                methods.append(name)
+                                at = next
+                            }
+                            if !methods.contains("SCRAM-SHA-256") {
+                                return err(PgError.auth("the server offers {methods}, not SCRAM-SHA-256"))
+                            }
+                            let first = scram.clientFirst("", nonce).bytes()
+                            var p = Writer()
+                            p.begin(112)
+                            p.cstring("SCRAM-SHA-256")
+                            p.int32(first.count)
+                            p.bytes(first)
+                            p.finish()
+                            self.send(p.out)?
+                        }
+                        11 -> {
+                            let serverFirst = net.text(m.body, from=4) ?? ""
+                            let f = when scram.clientFinal("", password, nonce, serverFirst) {
+                                ok(f) -> f
+                                err(why) -> return err(PgError.auth(why))
+                            }
+                            expected = f.serverSignature
+                            var p = Writer()
+                            p.begin(112)
+                            p.bytes(f.message.bytes())
+                            p.finish()
+                            self.send(p.out)?
+                        }
+                        12 -> {
+                            let serverFinal = net.text(m.body, from=4) ?? ""
+                            if expected.isEmpty || !scram.checkServerFinal(serverFinal, expected) {
+                                self.close()
+                                return err(PgError.auth("the server did not prove it knows the password"))
+                            }
+                        }
+                        else -> return err(PgError.auth("the server asks for login method {code}, which is not supported"))
+                    }
+                }
+                69 -> {
+                    let e = serverError(m.body)
+                    self.close()
+                    if let .server(code, message) = e {
+                        if code.startsWith("28") {
+                            return err(PgError.auth(message))
+                        }
+                        return err(PgError.connect(message))
+                    }
+                    return err(e)
+                }
+                75 -> {
+                    if m.body.count >= 8 {
+                        self.pid = int32At(m.body, 0)
+                        self.secret = int32At(m.body, 4)
+                    }
+                }
+                90 -> {
+                    self.state = m.body[0]
+                    return ok(())
+                }
+                else -> {
+                    let _ = self.async(m)
+                }
+            }
+        }
+        ok(())
+    }
+
+    // ---------- the extended protocol ----------
+
+    /// Adds the messages of one statement to the request and returns how it was sent.
+    fun encode(sql: String, params: [Value]) -> Plan {
+        let sig = signature(params)
+        var plan = Plan(sql=sql, sig=sig, name="", cached=false)
+        var name = ""
+        let known = self.stmts.get(sql)
+        if let some(st) = known {
+            if st.sig == sig {
+                name = st.name
+                plan = Plan(sql=sql, sig=sig, name=name, cached=true, columns=st.columns, types=st.types)
+            }
+        }
+        if !plan.cached {
+            if self.cacheSize > 0 && (known != nil || self.stmts.count < self.cacheSize) {
+                name = "suraes_{self.nextStmt}"
+                self.nextStmt += 1
+            }
+            self.w.begin(80)
+            self.w.cstring(name)
+            self.w.cstring(sql)
+            self.w.int16(params.count)
+            for p in params {
+                self.w.int32(typeOf(p))
+            }
+            self.w.finish()
+            // describe it: once for a statement kept prepared, each time for another
+            self.w.begin(68)
+            self.w.out.append(83)
+            self.w.cstring(name)
+            self.w.finish()
+            plan = Plan(sql=sql, sig=sig, name=name, cached=false)
+        }
+        self.w.begin(66)
+        self.w.out.append(0)
+        self.w.cstring(name)
+        self.w.int16(0)
+        self.w.int16(params.count)
+        for p in params {
+            when p {
+                .null -> self.w.int32(-1)
+                .text(s) -> {
+                    let b = s.bytes()
+                    self.w.int32(b.count)
+                    self.w.bytes(b)
+                }
+                else -> {
+                    let b = (textOf(p) ?? "").bytes()
+                    self.w.int32(b.count)
+                    self.w.bytes(b)
+                }
+            }
+        }
+        self.w.int16(0)
+        self.w.finish()
+        self.w.begin(69)
+        self.w.out.append(0)
+        self.w.int32(0)
+        self.w.finish()
+        plan
+    }
+
+    /// Reads the replies up to `ReadyForQuery`: the result of each statement, or the
+    /// first error the server answered.
+    fun collect(plans: [Plan]) -> Result[[Rows], PgError] {
+        self.compact()
+        var done: [Pending] = []
+        var i = 0
+        var cur = Pending()
+        if !plans.isEmpty && plans[0].cached {
+            cur = Pending(columns=plans[0].columns, types=plans[0].types)
+        }
+        var described: [String: ([String], [Int])] = [:]
+        var failure: PgError? = nil
+        while true {
+            let (kind, s, e) = self.frame(true)?
+            when kind {
+                68 -> {
+                    // a row: only where its values lie is noted
+                    let n = int16At(self.buf, s)
+                    var at = s + 2
+                    for _ in 0..<n {
+                        let len = int32At(self.buf, at)
+                        at += 4
+                        if len < 0 {
+                            cur.cells.append(-1)
+                            cur.cells.append(-1)
+                        } else {
+                            cur.cells.append(at)
+                            at += len
+                            cur.cells.append(at)
+                        }
+                    }
+                    if at != e || n != cur.columns.count {
+                        return err(self.protocolError("a row that does not match its description"))
+                    }
+                    cur.count += 1
+                }
+                49 | 50 | 116 | 110 -> {}
+                84 -> {
+                    var columns: [String] = []
+                    var types: [Int] = []
+                    let n = int16At(self.buf, s)
+                    var at = s + 2
+                    for _ in 0..<n {
+                        let (name, next) = cstringAt(self.buf, at) else {
+                            return err(self.protocolError("a column name that does not end"))
+                        }
+                        columns.append(name)
+                        types.append(int32At(self.buf, next + 6))
+                        at = next + 18
+                    }
+                    cur.columns = columns
+                    cur.types = types
+                    if i < plans.count && !plans[i].cached && plans[i].name != "" {
+                        described[plans[i].name] = (columns, types)
+                    }
+                }
+                67 | 73 -> {
+                    if kind == 67 {
+                        // the tag ends with the number of rows: "INSERT 0 5", "SELECT 2"
+                        var k = e - 2
+                        var n = 0
+                        var scale = 1
+                        while k >= s && self.buf[k] >= 48 && self.buf[k] <= 57 {
+                            n += (Int(self.buf[k]) - 48) * scale
+                            scale *= 10
+                            k -= 1
+                        }
+                        cur.affected = n
+                    }
+                    done.append(cur)
+                    i += 1
+                    cur = if i < plans.count && plans[i].cached {
+                        Pending(columns=plans[i].columns, types=plans[i].types)
+                    } else {
+                        Pending()
+                    }
+                }
+                69 -> {
+                    if failure == nil {
+                        failure = some(serverError(self.buf[s:e]))
+                    }
+                }
+                90 -> {
+                    self.state = self.buf[s]
+                    // the rows keep the bytes read; the buffer starts again after them
+                    let data = self.buf
+                    self.buf = self.buf[self.pos:]
+                    self.pos = 0
+                    if let some(f) = failure {
+                        return err(f)
+                    }
+                    for p in plans {
+                        if !p.cached && p.name != "" {
+                            let (columns, types) = described.get(p.name) ?? ([], [])
+                            self.stmts[p.sql] = Stmt(name=p.name, sig=p.sig, columns=columns, types=types)
+                        }
+                    }
+                    var out: [Rows] = []
+                    for d in done {
+                        var rows: [Row] = []
+                        if d.count > 0 {
+                            let t = Table(data=data, cells=d.cells, columns=d.columns, types=d.types)
+                            for r in 0..<d.count {
+                                rows.append(Row(t=t, i=r))
+                            }
+                        }
+                        out.append(Rows(columns=d.columns, types=d.types, rows=rows, affected=d.affected))
+                    }
+                    return ok(out)
+                }
+                else -> {
+                    let m = Message(kind=kind, body=self.buf[s:e])
+                    if !self.async(m) {
+                        return err(self.protocolError("an unexpected message '{Char(Int(kind))}'"))
+                    }
+                }
+            }
+        }
+        ok([])
+    }
+
+    fun log(sql: String, params: Int, started: Double, rows: Int, error: String) {
+        if let some(f) = self.logger {
+            f(QueryEvent(sql=sql, params=params, seconds=time.now() - started, rows=rows, error=error))
+        }
+    }
+
+    /// Runs the statements and handles a statement the server forgot (after a schema
+    /// change, or `DISCARD ALL`): it is prepared again, once.
+    fun runPlans(items: [(String, [Value])], retry: Bool) -> Result[[Rows], PgError] {
+        self.w = Writer()
+        var plans: [Plan] = []
+        for (sql, params) in items {
+            plans.append(self.encode(sql, params))
+        }
+        self.w.begin(83)
+        self.w.finish()
+        self.send(self.w.out)?
+        when self.collect(plans) {
+            ok(r) -> ok(r)
+            err(e) -> {
+                let code = e.code()
+                if retry && (code == "0A000" || code == "26000") && self.state == 73 {
+                    for p in plans {
+                        self.stmts.remove(p.sql)
+                    }
+                    return self.runPlans(items, false)
+                }
+                err(e)
+            }
+        }
+    }
+
+    // ---------- statements ----------
+
+    /// Runs one statement with parameters (`$1`, `$2`, … in `sql`) and returns its rows.
+    ///
+    /// @param params the values of `$1`, `$2`, ….
+    /// @return the rows, or `err(.server(code, message))` when the server refuses it.
+    public fun query(sql: String, params: [Value] = []) -> Result[Rows, PgError] {
+        let started = time.now()
+        when self.runPlans([(sql, params)], true) {
+            ok(rs) -> {
+                let r = if rs.isEmpty { Rows() } else { rs[0] }
+                self.log(sql, params.count, started, r.affected, "")
+                ok(r)
+            }
+            err(e) -> {
+                self.log(sql, params.count, started, 0, e.message())
+                err(e)
+            }
+        }
+    }
+
+    /// Runs a statement that returns one row, and returns it.
+    ///
+    /// @return the first row, or `err(.noRows)` when there is none.
+    public fun queryRow(sql: String, params: [Value] = []) -> Result[Row, PgError] {
+        let r = self.query(sql, params)?
+        let row = r.first() else {
+            return err(PgError.noRows)
+        }
+        ok(row)
+    }
+
+    /// Runs one statement with parameters and returns the number of rows it changed
+    /// (inserted, updated, deleted).
+    public fun execute(sql: String, params: [Value] = []) -> Result[Int, PgError] =
+        ok((self.query(sql, params)?).affected)
+
+    /// Runs the statements of `p` in one round trip, as one transaction (unless one is
+    /// open already): either all of them take effect or, at the first error, none.
+    ///
+    /// @return the result of each statement, in order.
+    public fun pipeline(p: Pipeline) -> Result[[Rows], PgError] {
+        if p.items.isEmpty {
+            return ok([])
+        }
+        let started = time.now()
+        let label = "pipeline of {p.items.count}: {p.items[0].0}"
+        when self.runPlans(p.items, true) {
+            ok(rs) -> {
+                var n = 0
+                for r in rs {
+                    n += r.affected
+                }
+                self.log(label, 0, started, n, "")
+                ok(rs)
+            }
+            err(e) -> {
+                self.log(label, 0, started, 0, e.message())
+                err(e)
+            }
+        }
+    }
+
+    /// Runs statements without parameters, separated by `;` (a schema, a migration),
+    /// in one round trip. Without an explicit transaction they run as one.
+    public fun batch(sql: String) -> Result[(), PgError] {
+        let started = time.now()
+        var w = Writer()
+        w.begin(81)
+        w.cstring(sql)
+        w.finish()
+        self.send(w.out)?
+        when self.simple() {
+            ok(n) -> {
+                self.log(sql, 0, started, n, "")
+                ok(())
+            }
+            err(e) -> {
+                self.log(sql, 0, started, 0, e.message())
+                err(e)
+            }
+        }
+    }
+
+    /// Reads the replies of a simple query up to `ReadyForQuery`; the rows of its last
+    /// statement's tag.
+    fun simple() -> Result[Int, PgError] {
+        let plans: [Plan] = []
+        var rows = 0
+        let rs = self.collect(plans)?
+        for r in rs {
+            rows = r.affected
+        }
+        ok(rows)
+    }
+
+    // ---------- COPY ----------
+
+    /// Starts `COPY … FROM STDIN`: `ok(())` once the server waits for the data.
+    fun copyStart(sql: String) -> Result[(), PgError] {
+        var w = Writer()
+        w.begin(81)
+        w.cstring(sql)
+        w.finish()
+        self.send(w.out)?
+        while true {
+            let m = self.next()?
+            if m.kind == 71 {
+                return ok(())
+            }
+            if m.kind == 69 {
+                let e = serverError(m.body)
+                let _ = self.simple()
+                return err(e)
+            }
+            if m.kind == 90 {
+                self.state = m.body[0]
+                return err(PgError.decode("the statement is not a COPY … FROM STDIN"))
+            }
+            let _ = self.async(m)
+        }
+        ok(())
+    }
+
+    /// Loads rows fast with `COPY … FROM STDIN`, the quickest way to insert many rows:
+    /// `body` writes them, value by value, and they go to the server while it runs.
+    ///
+    /// ```
+    /// db.copyFrom("copy items (id, name) from stdin") { w ->
+    ///     for i in 0..<100000 {
+    ///         w.int(i)
+    ///         w.text("item {i}")
+    ///         w.endRow()
+    ///     }
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// @param sql the statement, like `copy items (name, price) from stdin`.
+    /// @return the number of rows loaded; when `body` returns an error, nothing is
+    ///   loaded and that error is returned.
+    public fun copyFrom(sql: String, body: (CopyWriter) -> Result[(), PgError]) -> Result[Int, PgError] {
+        let started = time.now()
+        if let err(e) = self.copyStart(sql) {
+            self.log(sql, 0, started, 0, e.message())
+            return err(e)
+        }
+        let w = CopyWriter(db=self)
+        let r = body(w)
+        var failure: PgError? = w.failed
+        if failure == nil {
+            if let err(e) = r {
+                failure = some(e)
+            }
+        }
+        var out = Writer()
+        if let some(e) = failure {
+            // CopyFail: the server rolls the COPY back
+            out.begin(102)
+            out.cstring(e.message())
+            out.finish()
+        } else {
+            if !w.data.isEmpty {
+                out.begin(100)
+                out.bytes(w.data)
+                out.finish()
+            }
+            // CopyDone; a simple query needs no Sync
+            out.begin(99)
+            out.finish()
+        }
+        self.send(out.out)?
+        let n = self.simple()
+        if let some(e) = failure {
+            self.log(sql, 0, started, 0, e.message())
+            return err(e)
+        }
+        when n {
+            ok(rows) -> {
+                self.log(sql, 0, started, rows, "")
+                ok(rows)
+            }
+            err(e) -> {
+                self.log(sql, 0, started, 0, e.message())
+                err(e)
+            }
+        }
+    }
+
+    /// [Client.copyFrom] with the rows given as a list: each row's values in the
+    /// statement's column order.
+    public fun copyIn(sql: String, rows: [[Value]]) -> Result[Int, PgError] =
+        self.copyFrom(sql) { w ->
+            for row in rows {
+                for v in row {
+                    w.value(v)
+                }
+                w.endRow()
+            }
+            ok(())
+        }
+
+    /// Runs `COPY … TO STDOUT` and returns what it wrote (text, CSV, …).
+    public fun copyOut(sql: String) -> Result[String, PgError] {
+        let started = time.now()
+        var w = Writer()
+        w.begin(81)
+        w.cstring(sql)
+        w.finish()
+        self.send(w.out)?
+        var data: [UInt8] = []
+        var failure: PgError? = nil
+        var rows = 0
+        while true {
+            let m = self.next()?
+            when m.kind {
+                100 -> data.addAll(m.body)
+                72 | 99 -> {}
+                67 -> {
+                    let (tag, _) = cstringAt(m.body, 0) ?? ("", 0)
+                    let words = tag.split(" ")
+                    rows = words[words.count - 1].parseInt().ok() ?? 0
+                }
+                69 -> {
+                    if failure == nil {
+                        failure = some(serverError(m.body))
+                    }
+                }
+                90 -> {
+                    self.state = m.body[0]
+                    break
+                }
+                else -> {
+                    let _ = self.async(m)
+                }
+            }
+        }
+        if let some(e) = failure {
+            self.log(sql, 0, started, 0, e.message())
+            return err(e)
+        }
+        self.log(sql, 0, started, rows, "")
+        let text = net.text(data) else {
+            return err(PgError.decode("COPY wrote text that is not UTF-8"))
+        }
+        ok(text)
+    }
+
+    // ---------- transactions ----------
+
+    /// Starts a transaction.
+    public fun begin() -> Result[(), PgError] = self.batch("BEGIN")
+
+    /// Commits the transaction. A transaction in which a statement failed is rolled
+    /// back instead, and this returns an error.
+    public fun commit() -> Result[(), PgError] {
+        let failed = self.state == 69
+        self.batch("COMMIT")?
+        if failed {
+            return err(PgError.server("25P02", "the transaction failed earlier and was rolled back"))
+        }
+        ok(())
+    }
+
+    /// Rolls the transaction back.
+    public fun rollback() -> Result[(), PgError] = self.batch("ROLLBACK")
+
+    /// Marks a point inside the transaction to roll back to ([Client.rollbackTo]).
+    public fun savepoint(name: String) -> Result[(), PgError] = self.batch("SAVEPOINT {quoteIdent(name)}")
+
+    /// Undoes what the transaction did since the savepoint, which stays; a failed
+    /// transaction can go on after it.
+    public fun rollbackTo(name: String) -> Result[(), PgError] = self.batch("ROLLBACK TO SAVEPOINT {quoteIdent(name)}")
+
+    /// Forgets the savepoint, keeping what was done since.
+    public fun release(name: String) -> Result[(), PgError] = self.batch("RELEASE SAVEPOINT {quoteIdent(name)}")
+
+    /// Runs `body` in a transaction: it commits when `body` returns `ok`, and rolls back
+    /// when it returns `err`. Inside another transaction it uses a savepoint, so an
+    /// inner failure undoes only the inner part.
+    ///
+    /// @return what `body` returned, or the error of the commit.
+    public fun transaction[T](body: (Client) -> Result[T, PgError]) -> Result[T, PgError] {
+        let nested = self.state != 73
+        let sp = "suraes_sp_{self.savepoints}"
+        if nested {
+            self.savepoints += 1
+            self.savepoint(sp)?
+        } else {
+            self.begin()?
+        }
+        let r = body(self)
+        if nested {
+            self.savepoints -= 1
+        }
+        when r {
+            ok(v) -> {
+                if nested {
+                    if self.state == 69 {
+                        self.rollbackTo(sp)?
+                        return err(PgError.server("25P02", "a statement in the transaction failed"))
+                    }
+                    self.release(sp)?
+                } else {
+                    self.commit()?
+                }
+                ok(v)
+            }
+            err(e) -> {
+                if nested {
+                    let _ = self.rollbackTo(sp)
+                    let _ = self.release(sp)
+                } else {
+                    let _ = self.rollback()
+                }
+                err(e)
+            }
+        }
+    }
+
+    /// Whether a transaction is open (begun and not yet committed or rolled back).
+    public fun inTransaction() -> Bool = self.state != 73
+
+    // ---------- migrations ----------
+
+    fun migrationTable() -> Result[(), PgError] =
+        self.batch("CREATE TABLE IF NOT EXISTS suraes_migrations (version bigint PRIMARY KEY, " +
+            "name text NOT NULL, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())")
+
+    fun applied() -> Result[[Int: (String, String, String)], PgError] {
+        var out: [Int: (String, String, String)] = [:]
+        let rs = self.query("SELECT version, name, checksum, applied_at::text AS at FROM suraes_migrations ORDER BY version")?
+        for r in rs.rows {
+            out[r.int("version")?] = (r.text("name")?, r.text("checksum")?, r.text("at")?)
+        }
+        ok(out)
+    }
+
+    /// Runs `body` while holding the migration lock, so two programs that start at once
+    /// do not both migrate.
+    fun locked[T](body: () -> Result[T, PgError]) -> Result[T, PgError] {
+        let _ = self.query("SELECT pg_advisory_lock(7368711522)")?
+        let r = body()
+        let _ = self.query("SELECT pg_advisory_unlock(7368711522)")
+        r
+    }
+
+    /// Applies the migrations in `dir` that are not applied yet, in order of their
+    /// numbers, each in its own transaction (unless its first line is
+    /// `-- no transaction`). Files are named `001_create_users.up.sql`, with an
+    /// optional `001_create_users.down.sql` that undoes it ([Client.rollbackMigrations]).
+    ///
+    /// @return the names of the migrations applied now; `err(.migration(…))` when an
+    ///   applied migration's file was changed since.
+    public fun migrate(dir: String = "migrations") -> Result[[String], PgError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(PgError.migration(why))
+        }
+        self.migrateList(list)
+    }
+
+    /// [Client.migrate] with the migrations given in the program (so that one binary
+    /// carries its schema).
+    public fun migrateList(list: [migrate.Migration]) -> Result[[String], PgError] {
+        self.migrationTable()?
+        self.locked {
+            let done = self.applied()?
+            var ran: [String] = []
+            for m in list {
+                let sum = migrate.checksum(m.up)
+                if let some((name, old, _)) = done.get(m.version) {
+                    if old != sum {
+                        return err(PgError.migration("{m.version}_{name} was changed after it was applied"))
+                    }
+                    continue
+                }
+                let label = "{m.version}_{m.name}"
+                let record = [Value.int(m.version), Value.text(m.name), Value.text(sum)]
+                let insert = "INSERT INTO suraes_migrations (version, name, checksum) VALUES ($1, $2, $3)"
+                if migrate.outsideTransaction(m.up) {
+                    if let err(e) = self.batch(m.up) {
+                        return err(PgError.migration("{label}: {e.message()}"))
+                    }
+                    self.execute(insert, record)?
+                } else {
+                    let r = self.transaction { db ->
+                        db.batch(m.up)?
+                        db.execute(insert, record)
+                    }
+                    if let err(e) = r {
+                        return err(PgError.migration("{label}: {e.message()}"))
+                    }
+                }
+                ran.append(label)
+            }
+            ok(ran)
+        }
+    }
+
+    /// Undoes the last `steps` applied migrations with their `.down.sql` files, newest
+    /// first.
+    ///
+    /// @return the names of the migrations rolled back.
+    public fun rollbackMigrations(dir: String = "migrations", steps: Int = 1) -> Result[[String], PgError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(PgError.migration(why))
+        }
+        self.rollbackList(list, steps=steps)
+    }
+
+    /// [Client.rollbackMigrations] with the migrations given in the program.
+    public fun rollbackList(list: [migrate.Migration], steps: Int = 1) -> Result[[String], PgError] {
+        self.migrationTable()?
+        var byVersion: [Int: migrate.Migration] = [:]
+        for m in list {
+            byVersion[m.version] = m
+        }
+        self.locked {
+            let done = self.applied()?
+            var versions: [Int] = []
+            for (v, _) in done {
+                versions.append(v)
+            }
+            let newest = versions.sorted().reversed()
+            var undone: [String] = []
+            for v in newest {
+                if undone.count >= steps {
+                    break
+                }
+                let (name, _, _) = done[v]
+                let label = "{v}_{name}"
+                let m = byVersion.get(v) else {
+                    return err(PgError.migration("{label} is applied but its file is gone"))
+                }
+                if m.down == "" {
+                    return err(PgError.migration("{label} has no .down.sql"))
+                }
+                let remove = "DELETE FROM suraes_migrations WHERE version = $1"
+                if migrate.outsideTransaction(m.down) {
+                    if let err(e) = self.batch(m.down) {
+                        return err(PgError.migration("{label}: {e.message()}"))
+                    }
+                    self.execute(remove, [Value.int(v)])?
+                } else {
+                    let r = self.transaction { db ->
+                        db.batch(m.down)?
+                        db.execute(remove, [Value.int(v)])
+                    }
+                    if let err(e) = r {
+                        return err(PgError.migration("{label}: {e.message()}"))
+                    }
+                }
+                undone.append(label)
+            }
+            ok(undone)
+        }
+    }
+
+    /// Each migration in `dir` and whether it is applied.
+    public fun migrationStatus(dir: String = "migrations") -> Result[[MigrationState], PgError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(PgError.migration(why))
+        }
+        self.migrationTable()?
+        let done = self.applied()?
+        var out: [MigrationState] = []
+        for m in list {
+            if let some((_, _, at)) = done.get(m.version) {
+                out.append(MigrationState(version=m.version, name=m.name, applied=true, appliedAt=at))
+            } else {
+                out.append(MigrationState(version=m.version, name=m.name, applied=false))
+            }
+        }
+        ok(out)
+    }
+
+    // ---------- the log ----------
+
+    /// Calls `f` after each statement with what ran, how long it took, and its rows or
+    /// error: `db.onQuery { e -> if e.seconds > 0.1 { print(e) } }` logs the slow ones.
+    public fun onQuery(f: (QueryEvent) -> ()) {
+        self.logger = some(f)
+    }
+
+    /// Calls `f` with each notice or warning the server sends (`RAISE NOTICE`, …).
+    public fun onNotice(f: (String) -> ()) {
+        self.noticer = some(f)
+    }
+
+    // ---------- LISTEN / NOTIFY ----------
+
+    /// Starts receiving the messages sent on `channel` ([Client.notifications]).
+    public fun listen(channel: String) -> Result[(), PgError] = self.batch("LISTEN {quoteIdent(channel)}")
+
+    /// Stops receiving the messages of `channel`.
+    public fun unlisten(channel: String) -> Result[(), PgError] = self.batch("UNLISTEN {quoteIdent(channel)}")
+
+    /// Sends `payload` to the sessions that listen to `channel`.
+    public fun notify(channel: String, payload: String = "") -> Result[(), PgError] {
+        let _ = self.query("SELECT pg_notify($1, $2)", [Value.text(channel), Value.text(payload)])?
+        ok(())
+    }
+
+    /// The messages received on the listened channels, waiting at most `timeout` seconds
+    /// for the first when none has arrived yet.
+    ///
+    /// @return the messages; empty when none came in time.
+    public fun notifications(timeout: Double = 0.0) -> Result[[Notification], PgError] {
+        if self.pending.isEmpty && timeout > 0.0 {
+            self.conn.setTimeout(timeout)
+            var waiting = true
+            while waiting && self.pending.isEmpty {
+                if self.whole() {
+                    let m = self.next()?
+                    if !self.async(m) {
+                        self.conn.setTimeout(self.timeout)
+                        return err(self.protocolError("an unexpected message while waiting"))
+                    }
+                } else {
+                    self.compact()
+                    when self.fill(true) {
+                        ok(more) -> { waiting = more }
+                        err(e) -> return err(e)
+                    }
+                }
+            }
+            self.conn.setTimeout(self.timeout)
+        }
+        let out = self.pending
+        self.pending = []
+        ok(out)
+    }
+
+    // ---------- the server ----------
+
+    /// What another task needs to cancel this client's running statement.
+    public fun cancelToken() -> CancelToken = CancelToken(addr=self.addr, pid=self.pid, key=self.secret)
+
+    /// The server's version, like `17.2`.
+    public fun serverVersion() -> String = self.settings.get("server_version") ?? ""
+
+    /// Closes the connection. Further calls fail with `.io`.
+    public fun close() {
+        if self.broken == "" {
+            var w = Writer()
+            w.begin(88)
+            w.finish()
+            let _ = self.conn.write(w.out)
+            self.broken = "the client was closed"
+            self.conn.close()
+        }
+    }
+}
