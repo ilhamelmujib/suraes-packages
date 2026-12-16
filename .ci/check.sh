@@ -5,7 +5,7 @@
 #
 # For each: the files are formatted (`suraes fmt --check`), the tests pass
 # (`suraes test`; tests that need a server read its address from the environment, as
-# REDIS_ADDR), the README starts with its `suraes add` line, and every example builds
+# REDIS_ADDR and PG_URL), the README starts with its `suraes add` line, and every example builds
 # from a new project that adds the package (as a user would).
 # Set SURAES to use a compiler other than the `suraes` on PATH.
 set -eu

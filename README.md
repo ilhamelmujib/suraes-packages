@@ -8,6 +8,7 @@ needs; anything named after a product (Redis, Postgres, S3) is a package here.
 | Package | What | Add it |
 |---|---|---|
 | [redis](redis/) | Redis client: strings, hashes, lists, sets, pipelines | `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.1.0 --dir redis` |
+| [postgres](postgres/) | PostgreSQL client: parameters, transactions, migrations, pipelines, COPY, LISTEN/NOTIFY | `suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.1.0 --dir postgres` |
 
 Then `import pkg.redis` in your program.
 
@@ -31,7 +32,7 @@ Then `import pkg.redis` in your program.
   until the API has had a real user.
 
 `sh .ci/check.sh [package…]` runs the checks the CI runs: formatting, tests (live tests
-read a server's address from the environment, as `REDIS_ADDR`), the README's `suraes
+read a server's address from the environment, as `REDIS_ADDR` and `PG_URL`), the README's `suraes
 add` line, and every example built from a new project that adds the package.
 
 License: Apache 2.0 (`LICENSE`).
