@@ -3,8 +3,9 @@
 // LISTEN/NOTIFY, and cancelling. Without PG_URL every test passes without doing
 // anything; migrations run in a schema of their own, dropped at the end.
 import std.env
+import std.json
 import std.time
-import lib.{Client, PgError, Pipeline, QueryEvent, Value, connectUrl}
+import lib.{Client, PgError, Pipeline, QueryEvent, Row, Value, connectUrl}
 import migrate.{Migration, parseFileName, outsideTransaction}
 
 class Seen {
@@ -258,5 +259,128 @@ fun urlOptions() -> Result[(), Error] {
     let sep = if url.contains("?") { "&" } else { "?" }
     let db = connectUrl("{url}{sep}application_name=suraes%20test&sslmode=disable")?
     assertEq((db.queryRow("select current_setting('application_name') as a")?).text("a")?, "suraes test")
+    ok(())
+}
+
+@test
+fun floatTextMatchesTheServer() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    let xs = [0.0, -0.0, 1.0, 3.0, -2.5, 0.1, 0.001, 0.0001, 0.00001, 1.5e-5, 123456789012345.0, 1.0e15,
+        1234567890123456.0, 1.0e16, 1.0e300, -1.0e-300, 5.0e-324, 1.7976931348623157e308, 2.0 / 3.0, 100.0, 1.0e14]
+    var sql = "select "
+    for i in 0..<xs.count {
+        sql += "{if i > 0 { ", " } else { "" }}${i + 1}::float8 as c{i}"
+    }
+    let params = xs.map { Value.double(it) }
+    // the first run is text from the server, the second binary made into text here
+    let text = (db.queryRow(sql, params)?).values()?
+    let made = (db.queryRow(sql, params)?).values()?
+    assertEq(made, text)
+    ok(())
+}
+
+@test
+fun binaryMatchesText() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    // the first run comes as text, the next ones (a prepared statement) in binary
+    let sql = "select $1::int8 as big, $2::int4 as small, (-7)::int2 as tiny, 1259::oid as o, " +
+        "$3::float8 as f, 'NaN'::float8 as nan, '-Infinity'::float8 as ninf, 3::float8 as whole, " +
+        "1e300::float8 as huge, $4::bool as b, $5::bytea as raw, null::int8 as nothing, 'héllo' as t, " +
+        "1.25::numeric as num"
+    let params = [Value.int(-9223372036854775807), Value.int(2147483647), Value.double(-0.1), Value.bool(false),
+        Value.bytes([0, 255, 92, 10])]
+    var seen: [[String?]] = []
+    for _ in 0..<3 {
+        let row = db.queryRow(sql, params)?
+        assertEq(row.int("big")?, -9223372036854775807)
+        assertEq(row.int("small")?, 2147483647)
+        assertEq(row.int("tiny")?, -7)
+        assertEq(row.int("o")?, 1259)
+        assertEq(row.double("f")?, -0.1)
+        assertEq(row.double("small")?, 2147483647.0)
+        let nan = row.double("nan")?
+        assert(nan != nan)
+        assertEq(row.double("ninf")?, -1.0 / 0.0)
+        assertEq(row.double("huge")?, 1.0e300)
+        assert(!(row.bool("b")?))
+        assertEq(row.bytes("raw")?, [0, 255, 92, 10])
+        assert(row.isNull("nothing")?)
+        assert(row.int("nothing").isErr())
+        assertEq(row.text("t")?, "héllo")
+        assertEq(row.double("num")?, 1.25)
+        seen.append(row.values()?)
+    }
+    // the text of each value is the same either way
+    assertEq(seen[0], seen[1])
+    assertEq(seen[1], seen[2])
+    let docs: [[String: json.Value]] = (db.query(sql, params)?).decode()?
+    assertEq(docs[0]["small"].asInt(), some(2147483647))
+    assertEq(docs[0]["b"].asBool(), some(false))
+    assert(docs[0]["nan"].isNull())
+    ok(())
+}
+
+class Kept {
+    rows: [Row] = []
+    sum: Int = 0
+}
+
+@test
+fun streamingRows() -> Result[(), Error] {
+    for cache in [256, 0] {
+        let db = server(cache=cache) else { return ok(()) }
+        let sql = "select i, 'row ' || i as name, i * 0.5::float8 as half from generate_series(1, $1::int) i"
+        for _ in 0..<2 {
+            let kept = Kept()
+            let n = db.queryEach(sql, [Value.int(50000)]) { row ->
+                kept.sum += row.intAt(0)?
+                if row.intAt(0)? % 10000 == 0 {
+                    kept.rows.append(row)
+                }
+                ok(())
+            }?
+            assertEq(n, 50000)
+            assertEq(kept.sum, 1250025000)
+            // rows kept after their batch still read right
+            assertEq(kept.rows.count, 5)
+            assertEq(kept.rows[4].text("name")?, "row 50000")
+            assertEq(kept.rows[0].double("half")?, 5000.0)
+        }
+        // stopping early: the rest is skipped and the client still works
+        let seen = Kept()
+        let r = db.queryEach(sql, [Value.int(30000)]) { row ->
+            seen.sum += 1
+            if row.intAt(0)? == 100 {
+                return err(PgError.decode("enough"))
+            }
+            ok(())
+        }
+        when r {
+            err(PgError.decode(m)) -> assertEq(m, "enough")
+            else -> panic("expected the body's error")
+        }
+        assertEq(seen.sum, 100)
+        assertEq((db.queryRow("select 3 as n")?).int("n")?, 3)
+        // a server error
+        let bad = db.queryEach("select * from no_such_table") { _ -> ok(()) }
+        assertEq(bad.isErr(), true)
+        let empty = db.queryEach("select 1 where false") { _ -> ok(()) }?
+        assertEq(empty, 0)
+    }
+    ok(())
+}
+
+@test
+fun readTimeouts() -> Result[(), Error] {
+    let url = env.var("PG_URL") else { return ok(()) }
+    // no limit by default: a reply may take its time
+    let db = connectUrl(url)?
+    let _ = db.query("select pg_sleep(0.4)")?
+    // with one, a reply that does not come in time fails
+    let quick = connectUrl(url, readTimeout=0.1)?
+    when quick.query("select pg_sleep(0.4)") {
+        ok(_) -> panic("the reply came, though it took too long")
+        err(e) -> assert(e.message().contains("timed out"), e.message())
+    }
     ok(())
 }

@@ -211,7 +211,10 @@ public struct Pipeline {
 /// @param password the password; the server chooses the login method (SCRAM-SHA-256 or
 ///   cleartext: the older MD5 method is not supported).
 /// @param database the database; empty: the one named like the user.
-/// @param timeout the most seconds to wait for the connection and for each reply.
+/// @param timeout the most seconds to wait for the connection and the login.
+/// @param readTimeout the most seconds to wait for each reply afterwards; 0 (the
+///   default) waits without limit, so that a long query can finish. To stop slow
+///   queries, prefer the server's `statement_timeout` (in `options`).
 /// @param options settings of the session, like `["application_name": "api",
 ///   "statement_timeout": "5s", "search_path": "app"]`.
 /// @param statementCache the most statements kept prepared; 0: prepare none (for a
@@ -219,14 +222,17 @@ public struct Pipeline {
 /// @return the client, or `err(.connect(…))` / `err(.auth(…))`.
 public fun connect(addr: String = "127.0.0.1:5432", user: String = "postgres", password: String = "",
     database: String = "", timeout: Double = 10.0, options: [String: String] = [:],
-    statementCache: Int = 256) -> Result[Client, PgError] {
+    statementCache: Int = 256, readTimeout: Double = 0.0) -> Result[Client, PgError] {
     let conn = when net.connect(addr, timeout=timeout) {
         ok(c) -> c
         err(e) -> return err(PgError.connect(e.message()))
     }
     conn.setTimeout(timeout)
-    let c = Client(conn=conn, addr=addr, timeout=timeout, cacheSize=statementCache)
+    let c = Client(conn=conn, addr=addr, timeout=readTimeout, cacheSize=statementCache)
     c.startup(user, password, database, options)?
+    if readTimeout != timeout {
+        conn.setTimeout(readTimeout)
+    }
     ok(c)
 }
 
@@ -269,7 +275,8 @@ fun unescape(s: String) -> String? {
 /// connection is never encrypted.
 ///
 /// @return the client, or `err(.connect(…))` when the URL is not of that form.
-public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int = 256) -> Result[Client, PgError] {
+public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int = 256,
+    readTimeout: Double = 0.0) -> Result[Client, PgError] {
     var rest = ""
     if url.startsWith("postgres://") {
         rest = url[11:]
@@ -311,7 +318,7 @@ public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int =
         addr += ":5432"
     }
     connect(addr=addr, user=user, password=password, database=database, timeout=timeout,
-        options=options, statementCache=statementCache)
+        options=options, statementCache=statementCache, readTimeout=readTimeout)
 }
 
 /// The bytes of a statement's result as they arrived, shared by its rows: each value
@@ -322,6 +329,8 @@ class Table {
     cells: [Int] = []
     columns: [String] = []
     types: [Int] = []
+    /// Per column: 1 when its values came in binary, 0 for text.
+    formats: [Int] = []
 }
 
 /// The result of a statement: its columns, its rows, and the rows it changed.
@@ -330,12 +339,47 @@ public struct Rows {
     columns: [String] = []
     /// The type OIDs of the columns (`pg_type.oid`: 23 is `integer`, 25 `text`, …).
     types: [Int] = []
-    rows: [Row] = []
+    /// How many rows came.
+    count: Int = 0
     /// The rows inserted, updated, deleted, or selected (from the server's tag).
     affected: Int = 0
+    table: Table? = nil
+
+    /// Row `i` (0 for the first); it panics when there is no such row, like a list.
+    public fun row(i: Int) -> Row {
+        let t = self.table else {
+            panic("row {i} of 0")
+        }
+        if i < 0 || i >= self.count {
+            panic("row {i} of {self.count}")
+        }
+        Row(t=t, i=i)
+    }
+
+    /// The rows as a list (made here: [row] reads one without it).
+    public fun rows() -> [Row] {
+        var out: [Row] = []
+        if let some(t) = self.table {
+            for i in 0..<self.count {
+                out.append(Row(t=t, i=i))
+            }
+        }
+        out
+    }
+
+    /// The position of `column` (0 for the first), to read values with [Row.intAt] and
+    /// the other accessors by position, which skip looking the name up.
+    public fun column(name: String) -> Result[Int, PgError] {
+        for k in 0..<self.columns.count {
+            if self.columns[k] == name {
+                return ok(k)
+            }
+        }
+        err(PgError.decode("no column \"{name}\""))
+    }
 
     /// The first row, or `nil` when there is none.
-    public fun first() -> Row? = if self.rows.isEmpty { nil } else { some(self.rows[0]) }
+    public fun first() -> Row? = if self.count == 0 { nil } else { some(self.row(0)) }
 
     /// The rows as values of `T` (a struct with `@derive(Json)`, a map, …): each row is
     /// read as a JSON object whose keys are the column names. Numbers, booleans, `json`
@@ -350,8 +394,8 @@ public struct Rows {
             names.append(json.encode(c))
         }
         var text = "["
-        var r = 0
-        for row in self.rows {
+        for r in 0..<self.count {
+            let row = self.row(r)
             if r > 0 {
                 text += ","
             }
@@ -363,7 +407,6 @@ public struct Rows {
                 text += "{names[i]}:{jsonOf(self.types[i], row.valueAt(i)?)}"
             }
             text += "}}"
-            r += 1
         }
         text += "]"
         when json.decode[List[T]](text) {
@@ -416,39 +459,214 @@ public struct Row {
 
     /// The position of `column`.
     fun index(column: String) -> Result[Int, PgError] {
-        let cs = self.t.columns
-        for k in 0..<cs.count {
-            if cs[k] == column {
+        for k in 0..<self.t.columns.count {
+            if self.t.columns[k] == column {
                 return ok(k)
             }
         }
         err(PgError.decode("no column \"{column}\""))
     }
 
-    /// Where the value of column `k` starts and ends (-1 for `NULL`).
-    fun span(k: Int) -> (Int, Int) {
-        let at = (self.i * self.t.columns.count + k) * 2
-        (self.t.cells[at], self.t.cells[at + 1])
+    /// Where the value of column `k` starts and ends (-1 for `NULL`); `k` is checked.
+    fun span(k: Int) -> Result[(Int, Int), PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        ok((self.t.cells[at], self.t.cells[at + 1]))
     }
 
-    fun textOf(column: String, k: Int) -> Result[String?, PgError] {
-        let (s, e) = self.span(k)
+    /// Whether column `k` came in binary.
+    fun binary(k: Int) -> Bool = !self.t.formats.isEmpty && self.t.formats[k] == 1
+
+    fun nullError(k: Int) -> PgError = PgError.decode("column \"{self.t.columns[k]}\" is NULL")
+
+    fun typeError(k: Int, what: String) -> PgError = PgError.decode("column \"{self.t.columns[k]}\" is not {what}")
+
+    // ---------- by position (0 is the first column), the fastest ----------
+
+    /// The value of the column at position `k` as text (as the server writes it), or
+    /// `nil` for `NULL`.
+    public fun valueAt(k: Int) -> Result[String?, PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
         if s < 0 {
             return ok(nil)
         }
+        if self.binary(k) {
+            return ok(some(binaryText(self.t.types[k], self.t.data, s, e)))
+        }
         let v = net.text(self.t.data, from=s, to=e) else {
-            return err(PgError.decode("column \"{column}\" is not UTF-8"))
+            return err(self.typeError(k, "UTF-8 text"))
         }
         ok(some(v))
     }
 
-    /// The value of the column at position `k` as text, or `nil` for `NULL`.
-    public fun valueAt(k: Int) -> Result[String?, PgError] {
-        if k < 0 || k >= self.t.columns.count {
+    /// Whether the value at position `k` is `NULL`.
+    public fun isNullAt(k: Int) -> Result[Bool, PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
             return err(PgError.decode("no column {k}"))
         }
-        self.textOf("{k}", k)
+        ok(self.t.cells[(self.i * n + k) * 2] < 0)
     }
+
+    /// [Row.text] by position.
+    public fun textAt(k: Int) -> Result[String, PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        if self.binary(k) {
+            return ok(binaryText(self.t.types[k], self.t.data, s, e))
+        }
+        if let some(v) = net.text(self.t.data, from=s, to=e) {
+            return ok(v)
+        }
+        err(self.typeError(k, "UTF-8 text"))
+    }
+
+    /// [Row.int] by position.
+    public fun intAt(k: Int) -> Result[Int, PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        if self.binary(k) {
+            let ty = self.t.types[k]
+            if ty == INT8 || ty == INT4 || ty == INT2 || ty == OID {
+                let n = bigEndian(self.t.data, s, e)
+                return ok(if ty == OID && n < 0 { n + 4294967296 } else { n })
+            }
+            return err(self.typeError(k, "an integer"))
+        }
+        // read in place: no text is made
+        var i = s
+        let negative = i < e && self.t.data[i] == 45
+        if negative {
+            i += 1
+        }
+        if i == e || e - i > 19 {
+            return err(self.typeError(k, "an integer"))
+        }
+        var n = 0
+        while i < e {
+            let x = digit(self.t.data[i])
+            if x < 0 || x > 9 {
+                return err(self.typeError(k, "an integer"))
+            }
+            n = n * 10 + x
+            i += 1
+        }
+        ok(if negative { -n } else { n })
+    }
+
+    /// [Row.double] by position.
+    public fun doubleAt(k: Int) -> Result[Double, PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        if self.binary(k) {
+            let ty = self.t.types[k]
+            if ty == FLOAT8 {
+                return ok(Double.fromBits(bigEndian(self.t.data, s, e)))
+            }
+            if ty == INT8 || ty == INT4 || ty == INT2 {
+                return ok(Double(bigEndian(self.t.data, s, e)))
+            }
+            return err(self.typeError(k, "a number"))
+        }
+        let v = self.textAt(k)?
+        when v.parseDouble() {
+            ok(d) -> ok(d)
+            err(_) -> {
+                when v {
+                    "NaN" -> ok(math.NAN)
+                    "Infinity" -> ok(math.INF)
+                    "-Infinity" -> ok(-math.INF)
+                    else -> err(self.typeError(k, "a number: {v}"))
+                }
+            }
+        }
+    }
+
+    /// [Row.bool] by position.
+    public fun boolAt(k: Int) -> Result[Bool, PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        if e - s == 1 {
+            let c = self.t.data[s]
+            if self.binary(k) {
+                return ok(c != 0)
+            }
+            if c == 116 {
+                return ok(true)
+            }
+            if c == 102 {
+                return ok(false)
+            }
+        }
+        err(self.typeError(k, "a boolean"))
+    }
+
+    /// [Row.bytes] by position.
+    public fun bytesAt(k: Int) -> Result[[UInt8], PgError] {
+        let n = self.t.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        if self.binary(k) && self.t.types[k] == BYTEA {
+            return ok(self.t.data[s:e])
+        }
+        let v = self.textAt(k)?
+        if v.startsWith("\\x") {
+            if let some(b) = crypto.fromHex(v[2:]) {
+                return ok(b)
+            }
+        }
+        err(self.typeError(k, "a bytea"))
+    }
+
+    // ---------- by column name ----------
 
     /// The values of the row as text, `nil` for `NULL`, in column order.
     public fun values() -> Result[[String?], PgError] {
@@ -460,95 +678,121 @@ public struct Row {
     }
 
     /// Whether the value in `column` is `NULL`.
-    public fun isNull(column: String) -> Result[Bool, PgError] {
-        let (s, _) = self.span(self.index(column)?)
-        ok(s < 0)
-    }
+    public fun isNull(column: String) -> Result[Bool, PgError] = self.isNullAt(self.index(column)?)
 
-    /// The value in `column` as the server writes it as text, or `nil` for `NULL`.
-    public fun get(column: String) -> Result[String?, PgError] = self.textOf(column, self.index(column)?)
+    /// The value in `column` as text (as the server writes it), or `nil` for `NULL`.
+    public fun get(column: String) -> Result[String?, PgError] = self.valueAt(self.index(column)?)
 
     /// The value in `column` as text; `NULL` is an error (read those with [Row.get]).
-    public fun text(column: String) -> Result[String, PgError] {
-        let v = self.get(column)? else {
-            return err(PgError.decode("column \"{column}\" is NULL"))
-        }
-        ok(v)
-    }
+    public fun text(column: String) -> Result[String, PgError] = self.textAt(self.index(column)?)
 
     /// The value in `column` as an `Int` (any integer type).
-    public fun int(column: String) -> Result[Int, PgError] {
-        let (s, e) = self.span(self.index(column)?)
-        if s < 0 {
-            return err(PgError.decode("column \"{column}\" is NULL"))
-        }
-        // read in place: no text is made
-        let d = self.t.data
-        var i = s
-        let negative = i < e && d[i] == 45
-        if negative {
-            i += 1
-        }
-        if i == e || e - i > 19 {
-            return err(PgError.decode("column \"{column}\" is not an integer"))
-        }
-        var n = 0
-        while i < e {
-            let x = digit(d[i])
-            if x < 0 || x > 9 {
-                return err(PgError.decode("column \"{column}\" is not an integer"))
-            }
-            n = n * 10 + x
-            i += 1
-        }
-        ok(if negative { -n } else { n })
-    }
+    public fun int(column: String) -> Result[Int, PgError] = self.intAt(self.index(column)?)
 
     /// The value in `column` as a `Double` (`real`, `double precision`, `numeric`, or an
     /// integer).
-    public fun double(column: String) -> Result[Double, PgError] {
-        let s = self.text(column)?
-        when s.parseDouble() {
-            ok(d) -> ok(d)
-            err(_) -> {
-                when s {
-                    "NaN" -> ok(math.NAN)
-                    "Infinity" -> ok(math.INF)
-                    "-Infinity" -> ok(-math.INF)
-                    else -> err(PgError.decode("column \"{column}\" is not a number: {s}"))
-                }
-            }
-        }
-    }
+    public fun double(column: String) -> Result[Double, PgError] = self.doubleAt(self.index(column)?)
 
     /// The value in `column` as a `Bool`.
-    public fun bool(column: String) -> Result[Bool, PgError] {
-        let (s, e) = self.span(self.index(column)?)
-        if s < 0 {
-            return err(PgError.decode("column \"{column}\" is NULL"))
-        }
-        if e - s == 1 {
-            let c = self.t.data[s]
-            if c == 116 {
-                return ok(true)
-            }
-            if c == 102 {
-                return ok(false)
-            }
-        }
-        err(PgError.decode("column \"{column}\" is not a boolean"))
-    }
+    public fun bool(column: String) -> Result[Bool, PgError] = self.boolAt(self.index(column)?)
 
     /// The value in `column` (a `bytea`) as bytes.
-    public fun bytes(column: String) -> Result[[UInt8], PgError] {
-        let s = self.text(column)?
-        if s.startsWith("\\x") {
-            if let some(b) = crypto.fromHex(s[2:]) {
-                return ok(b)
-            }
-        }
-        err(PgError.decode("column \"{column}\" is not a bytea"))
+    public fun bytes(column: String) -> Result[[UInt8], PgError] = self.bytesAt(self.index(column)?)
+}
+
+/// The signed big-endian number in `d[s..<e]` (2, 4, or 8 bytes; others byte by byte).
+fun bigEndian(d: [UInt8], s: Int, e: Int) -> Int {
+    let n = e - s
+    if n == 8 {
+        return (Int(d[s]) << 56) | (Int(d[s + 1]) << 48) | (Int(d[s + 2]) << 40) | (Int(d[s + 3]) << 32) |
+            (Int(d[s + 4]) << 24) | (Int(d[s + 5]) << 16) | (Int(d[s + 6]) << 8) | Int(d[s + 7])
     }
+    if n == 4 {
+        let u = (Int(d[s]) << 24) | (Int(d[s + 1]) << 16) | (Int(d[s + 2]) << 8) | Int(d[s + 3])
+        return if u >= 2147483648 { u - 4294967296 } else { u }
+    }
+    if n == 2 {
+        let u = (Int(d[s]) << 8) | Int(d[s + 1])
+        return if u >= 32768 { u - 65536 } else { u }
+    }
+    var x = 0
+    for i in s..<e {
+        x = (x << 8) | Int(d[i])
+    }
+    let bits = n * 8
+    if bits > 0 && bits < 64 && x >= 1 << (bits - 1) {
+        x -= 1 << bits
+    }
+    x
+}
+
+/// A finite float8 as the server writes it: the shortest digits that read back, in
+/// fixed notation for a leading digit at 10^-4 up to 10^14 (`3`, `0.001`), else with an
+/// exponent of two digits or more (`1e+15`, `1.5e-05`).
+fun pgFloat(x: Double) -> String {
+    let sign = if x.toBits() < 0 { "-" } else { "" }
+    let (mant, ex) = x.abs().toString().splitOnce("e") ?? (x.abs().toString(), "0")
+    let (whole, frac) = mant.splitOnce(".") ?? (mant, "")
+    var digits = whole + frac
+    var exp10 = whole.count - 1 + (ex.parseInt().ok() ?? 0)
+    // drop leading zeros ("0.001") and trailing ones ("1.50")
+    var lead = 0
+    let cs = digits.chars()
+    while lead < cs.count - 1 && cs[lead] == '0' {
+        lead += 1
+    }
+    digits = digits[lead:]
+    exp10 -= lead
+    var end = digits.count
+    let ds = digits.chars()
+    while end > 1 && ds[end - 1] == '0' {
+        end -= 1
+    }
+    digits = digits[:end]
+    if digits == "0" {
+        return "{sign}0"
+    }
+    if exp10 < -4 || exp10 >= 15 {
+        let rest = if digits.count > 1 { ".{digits[1:]}" } else { "" }
+        let e = exp10.abs()
+        let es = if e < 10 { "0{e}" } else { e.toString() }
+        return "{sign}{digits[:1]}{rest}e{if exp10 < 0 { "-" } else { "+" }}{es}"
+    }
+    if exp10 < 0 {
+        return "{sign}0.{"0".repeat(-exp10 - 1)}{digits}"
+    }
+    if digits.count <= exp10 + 1 {
+        return "{sign}{digits}{"0".repeat(exp10 + 1 - digits.count)}"
+    }
+    "{sign}{digits[:exp10 + 1]}.{digits[exp10 + 1:]}"
+}
+
+/// The text the server would have written for a value it sent in binary.
+fun binaryText(oid: Int, d: [UInt8], s: Int, e: Int) -> String {
+    if oid == BOOL {
+        return if d[s] != 0 { "t" } else { "f" }
+    }
+    if oid == BYTEA {
+        return "\\x{crypto.hex(d[s:e])}"
+    }
+    if oid == FLOAT8 {
+        let x = Double.fromBits(bigEndian(d, s, e))
+        if x.isNan() {
+            return "NaN"
+        }
+        if x == math.INF {
+            return "Infinity"
+        }
+        if x == -math.INF {
+            return "-Infinity"
+        }
+        return pgFloat(x)
+    }
+    let n = bigEndian(d, s, e)
+    if oid == OID && n < 0 {
+        return (n + 4294967296).toString()
+    }
+    n.toString()
 }
 
 /// The fields of an `ErrorResponse` or `NoticeResponse`: code, message, and detail.
@@ -588,10 +832,97 @@ struct Stmt {
     sig: Int
     columns: [String]
     types: [Int]
+    /// The format each column is asked in ([binaryFormats]).
+    formats: [Int]
+    /// The Bind message before its values ([bindHead]), made at its first use.
+    head: [UInt8] = []
+    /// The Bind message after its values, and Execute ([bindTail]).
+    tail: [UInt8] = []
+}
+
+/// The Bind message of statement `name` after its length and before the values: the
+/// portal, the statement, the format of each parameter (numbers, booleans, and bytes
+/// go in binary, so the server parses nothing), their count.
+fun stmt(name: String, sig: Int, columns: [String], types: [Int]) -> Stmt {
+    let formats = binaryFormats(types)
+    Stmt(name=name, sig=sig, columns=columns, types=types, formats=formats, tail=bindTail(formats))
+}
+
+fun bindHead(name: String, params: [Value]) -> [UInt8] {
+    var w = wire.Writer()
+    w.out.append(0)
+    w.cstring(name)
+    w.int16(params.count)
+    for p in params {
+        w.int16(when p {
+            .null | .text(_) -> 0
+            else -> 1
+        })
+    }
+    w.int16(params.count)
+    w.out
+}
+
+/// The Bind message after the values (the format of each column), then Execute.
+fun bindTail(formats: [Int]) -> [UInt8] {
+    var w = wire.Writer()
+    w.int16(formats.count)
+    for f in formats {
+        w.int16(f)
+    }
+    // Execute: the unnamed portal, every row
+    w.begin(69)
+    w.out.append(0)
+    w.int32(0)
+    w.finish()
+    w.out
+}
+
+/// The size of an Execute message.
+const EXECUTE_SIZE = 10
+
+/// Whether values of type `oid` are read in binary: numbers, booleans, and bytes. The
+/// server writes them faster (a float8 as 8 bytes, not as the shortest text that reads
+/// back), and the client reads them without parsing.
+fun binaryType(oid: Int) -> Bool =
+    oid == INT8 || oid == INT4 || oid == INT2 || oid == OID || oid == FLOAT8 || oid == BOOL || oid == BYTEA
+
+/// The result format of each column of a statement: 1 (binary) or 0 (text); empty
+/// when all are text.
+fun binaryFormats(types: [Int]) -> [Int] {
+    var out: [Int] = []
+    var any = false
+    for t in types {
+        let b = binaryType(t)
+        any = any || b
+        out.append(if b { 1 } else { 0 })
+    }
+    if any { out } else { [] }
 }
 
 /// The parameter types of a statement as one number, to tell apart two uses of one
 /// SQL text with parameters of other types.
+/// `d` as `m / 10^k` with `k` < 7 when that is exact: `m`'s digits with the point put
+/// back read as `d` again (the division rounds as reading the text does).
+fun shortDecimal(d: Double) -> (Int, Int)? {
+    if !(d.abs() < 1e15) {
+        return nil
+    }
+    var scale = 1.0
+    for k in 0..<7 {
+        let x = d * scale
+        if x.abs() >= 9.0e18 {
+            return nil
+        }
+        let m = Int(x)
+        if Double(m) == x && Double(m) / scale == d {
+            return some((m, k))
+        }
+        scale *= 10.0
+    }
+    nil
+}
+
 fun signature(params: [Value]) -> Int {
     var s = params.count
     for p in params {
@@ -617,12 +948,16 @@ struct Plan {
     cached: Bool
     columns: [String] = []
     types: [Int] = []
+    formats: [Int] = []
+    head: [UInt8] = []
+    tail: [UInt8] = []
 }
 
 /// The result of one statement while its replies arrive.
 struct Pending {
     columns: [String] = []
     types: [Int] = []
+    formats: [Int] = []
     cells: [Int] = []
     count: Int = 0
     affected: Int = 0
@@ -632,7 +967,8 @@ struct Pending {
 /// order, then [CopyWriter.endRow].
 public class CopyWriter {
     db: Client
-    data: [UInt8] = []
+    /// a `CopyData` message being filled: its kind and length come first
+    data: [UInt8] = [100, 0, 0, 0, 0]
     first: Bool = true
     failed: PgError? = nil
 
@@ -647,14 +983,20 @@ public class CopyWriter {
         if self.data.count < 262144 || self.failed != nil {
             return
         }
-        var w = Writer()
-        w.begin(100)
-        w.bytes(self.data)
-        w.finish()
-        self.data = []
-        if let err(e) = self.db.send(w.out) {
+        self.length()
+        if let err(e) = self.db.send(self.data) {
             self.failed = some(e)
         }
+        self.data.truncate(5)
+    }
+
+    /// Writes the length of the message into its header.
+    fun length() {
+        let n = self.data.count - 1
+        self.data[1] = UInt8((n >> 24) & 255)
+        self.data[2] = UInt8((n >> 16) & 255)
+        self.data[3] = UInt8((n >> 8) & 255)
+        self.data[4] = UInt8(n & 255)
     }
 
     /// An integer.
@@ -690,7 +1032,48 @@ public class CopyWriter {
     /// A floating-point number.
     public fun double(d: Double) {
         self.sep()
+        if let some((m, k)) = shortDecimal(d) {
+            self.fixed(m, k, d < 0.0 || d.toBits() == SMALLEST)
+            return
+        }
         self.data.addAll(d.toString().bytes())
+    }
+
+    /// `m / 10^k` in decimal.
+    fun fixed(m: Int, k: Int, negative: Bool) {
+        if negative {
+            self.data.append(45)
+        }
+        var u = m.abs()
+        var digits = 1
+        var p = 10
+        while digits < 19 && u >= p {
+            digits += 1
+            p *= 10
+        }
+        if digits <= k {
+            digits = k + 1
+        }
+        let at = self.data.count
+        let total = if k > 0 { digits + 1 } else { digits }
+        for _ in 0..<total {
+            self.data.append(48)
+        }
+        var j = at + total - 1
+        var left = k
+        while j >= at {
+            if k > 0 && left == 0 {
+                self.data[j] = 46
+                left = -1
+            } else {
+                self.data[j] = UInt8(48 + u % 10)
+                u /= 10
+                if left > 0 {
+                    left -= 1
+                }
+            }
+            j -= 1
+        }
     }
 
     /// A boolean.
@@ -709,7 +1092,19 @@ public class CopyWriter {
     /// Text (tabs, line breaks, and backslashes are escaped).
     public fun text(s: String) {
         self.sep()
-        for b in s.bytes() {
+        let bs = s.bytes()
+        var plain = true
+        for b in bs {
+            if b == 92 || b == 9 || b == 10 || b == 13 {
+                plain = false
+                break
+            }
+        }
+        if plain {
+            self.data.addAll(bs)
+            return
+        }
+        for b in bs {
             if b == 92 || b == 9 || b == 10 || b == 13 {
                 self.data.append(92)
                 self.data.append(if b == 92 { 92 } else if b == 9 { 116 } else if b == 10 { 110 } else { 114 })
@@ -753,6 +1148,7 @@ public class CopyWriter {
 public class Client: Drop {
     conn: net.Conn
     addr: String
+    /// The most seconds each reply may take (0: no limit).
     timeout: Double
     cacheSize: Int
     buf: [UInt8] = []
@@ -767,6 +1163,16 @@ public class Client: Drop {
     secret: Int = 0
     stmts: [String: Stmt] = [:]
     w: Writer = Writer()
+    readSize: Int = 16384
+    /// The statements sent, their results while they arrive, and the results.
+    plan: Plan = Plan(sql="", sig=0, name="", cached=false)
+    one: Rows = Rows()
+    plans: [Plan] = []
+    results: [Rows] = []
+    /// Empty lists shared by the results that have nothing in them.
+    noNames: [String] = []
+    noInts: [Int] = []
+    noBytes: [UInt8] = []
     nextStmt: Int = 0
     savepoints: Int = 0
     pending: [Notification] = []
@@ -805,7 +1211,18 @@ public class Client: Drop {
     /// Drops the bytes read already from the buffer.
     fun compact() {
         if self.pos > 0 {
-            self.buf = self.buf[self.pos:]
+            // in place, so the buffer keeps its capacity
+            let rest = self.buf.count - self.pos
+            if rest <= self.pos {
+                var i = 0
+                while i < rest {
+                    self.buf[i] = self.buf[self.pos + i]
+                    i += 1
+                }
+                self.buf.truncate(rest)
+            } else {
+                self.buf = self.buf[self.pos:]
+            }
             self.pos = 0
         }
     }
@@ -813,8 +1230,9 @@ public class Client: Drop {
     /// Reads more bytes onto the end of the buffer; `ok(false)` when the read timed out
     /// and `quiet` is set.
     fun fill(quiet: Bool) -> Result[Bool, PgError] {
-        let got = when self.conn.read(max=262144) {
-            ok(b) -> b
+        // received straight onto the end of the buffer; reads grow while results are big
+        let n = when self.conn.readInto(&self.buf, max=self.readSize) {
+            ok(n) -> n
             err(e) -> {
                 let m = e.message()
                 if quiet && m.contains("timed out") {
@@ -823,13 +1241,13 @@ public class Client: Drop {
                 return err(self.fail(m))
             }
         }
-        if got.isEmpty {
+        if n == 0 {
             return err(self.fail("the server closed the connection"))
         }
-        if self.buf.isEmpty {
-            self.buf = got
-        } else {
-            self.buf.addAll(got)
+        if n == self.readSize && self.readSize < 1048576 {
+            self.readSize *= 4
+        } else if n * 16 < self.readSize && self.readSize > 16384 {
+            self.readSize = 16384
         }
         ok(true)
     }
@@ -1026,16 +1444,30 @@ public class Client: Drop {
     /// Adds the messages of one statement to the request and returns how it was sent.
     fun encode(sql: String, params: [Value]) -> Plan {
         let sig = signature(params)
-        var plan = Plan(sql=sql, sig=sig, name="", cached=false)
         var name = ""
         let known = self.stmts.get(sql)
-        if let some(st) = known {
-            if st.sig == sig {
-                name = st.name
-                plan = Plan(sql=sql, sig=sig, name=name, cached=true, columns=st.columns, types=st.types)
+        var cached = false
+        var plan = when known {
+            some(st) -> {
+                if st.sig == sig {
+                    name = st.name
+                    cached = true
+                    var head = st.head
+                    if head.isEmpty {
+                        head = bindHead(name, params)
+                        var kept = st
+                        kept.head = head
+                        self.stmts[sql] = kept
+                    }
+                    Plan(sql=sql, sig=sig, name=name, cached=true, columns=st.columns, types=st.types, formats=st.formats,
+                        head=head, tail=st.tail)
+                } else {
+                    Plan(sql=sql, sig=sig, name="", cached=false)
+                }
             }
+            nil -> Plan(sql=sql, sig=sig, name="", cached=false)
         }
-        if !plan.cached {
+        if !cached {
             if self.cacheSize > 0 && (known != nil || self.stmts.count < self.cacheSize) {
                 name = "suraes_{self.nextStmt}"
                 self.nextStmt += 1
@@ -1056,10 +1488,11 @@ public class Client: Drop {
             plan = Plan(sql=sql, sig=sig, name=name, cached=false)
         }
         self.w.begin(66)
-        self.w.out.append(0)
-        self.w.cstring(name)
-        self.w.int16(0)
-        self.w.int16(params.count)
+        if cached {
+            self.w.out.addAll(plan.head)
+        } else {
+            self.w.out.addAll(bindHead(name, params))
+        }
         for p in params {
             when p {
                 .null -> self.w.int32(-1)
@@ -1068,33 +1501,59 @@ public class Client: Drop {
                     self.w.int32(b.count)
                     self.w.bytes(b)
                 }
-                else -> {
-                    let b = (textOf(p) ?? "").bytes()
+                .int(n) -> {
+                    self.w.int32(8)
+                    self.w.int64(n)
+                }
+                .double(d) -> {
+                    self.w.int32(8)
+                    self.w.int64(d.toBits())
+                }
+                .bool(b) -> {
+                    self.w.int32(1)
+                    self.w.out.append(if b { 1 } else { 0 })
+                }
+                .bytes(b) -> {
                     self.w.int32(b.count)
                     self.w.bytes(b)
                 }
             }
         }
-        self.w.int16(0)
-        self.w.finish()
-        self.w.begin(69)
-        self.w.out.append(0)
-        self.w.int32(0)
-        self.w.finish()
+        if cached {
+            self.w.out.addAll(plan.tail)
+        } else {
+            self.w.out.addAll(bindTail(plan.formats))
+        }
+        self.w.finishBefore(EXECUTE_SIZE)
         plan
     }
 
-    /// Reads the replies up to `ReadyForQuery`: the result of each statement, or the
-    /// first error the server answered.
-    fun collect(plans: [Plan]) -> Result[[Rows], PgError] {
-        self.compact()
-        var done: [Pending] = []
-        var i = 0
-        var cur = Pending()
-        if !plans.isEmpty && plans[0].cached {
-            cur = Pending(columns=plans[0].columns, types=plans[0].types)
+    /// The statements' results while they arrive: a statement's first, from what is
+    /// known of it (no list is made for it: the empty ones are shared).
+    fun pending(i: Int, single: Bool) -> Pending {
+        let count = if single { 1 } else { self.plans.count }
+        if i < count {
+            let p = if single { self.plan } else { self.plans[i] }
+            if p.cached {
+                return Pending(columns=p.columns, types=p.types, formats=p.formats, cells=self.noInts)
+            }
         }
-        var described: [String: ([String], [Int])] = [:]
+        Pending(columns=self.noNames, types=self.noInts, formats=self.noInts, cells=self.noInts)
+    }
+
+    /// Reads the replies up to `ReadyForQuery`: the result of each statement (in
+    /// `self.one` for the statement `self.plan`, else in `self.results` for
+    /// `self.plans`), or the first error the server answered.
+    fun collect(single: Bool) -> Result[(), PgError] {
+        self.compact()
+        if single {
+            self.one = Rows(columns=self.noNames, types=self.noInts)
+        } else {
+            self.results.truncate(0)
+        }
+        var i = 0
+        var cur = self.pending(0, single)
+        var keeps = false
         var failure: PgError? = nil
         while true {
             let (kind, s, e) = self.frame(true)?
@@ -1136,9 +1595,6 @@ public class Client: Drop {
                     }
                     cur.columns = columns
                     cur.types = types
-                    if i < plans.count && !plans[i].cached && plans[i].name != "" {
-                        described[plans[i].name] = (columns, types)
-                    }
                 }
                 67 | 73 -> {
                     if kind == 67 {
@@ -1153,13 +1609,19 @@ public class Client: Drop {
                         }
                         cur.affected = n
                     }
-                    done.append(cur)
-                    i += 1
-                    cur = if i < plans.count && plans[i].cached {
-                        Pending(columns=plans[i].columns, types=plans[i].types)
-                    } else {
-                        Pending()
+                    // the rows' bytes come into their table at ReadyForQuery
+                    var r = Rows(columns=cur.columns, types=cur.types, count=cur.count, affected=cur.affected)
+                    if cur.count > 0 {
+                        r.table = some(Table(data=self.noBytes, cells=cur.cells, columns=cur.columns, types=cur.types, formats=cur.formats))
+                        keeps = true
                     }
+                    if single {
+                        self.one = r
+                    } else {
+                        self.results.append(r)
+                    }
+                    i += 1
+                    cur = self.pending(i, single)
                 }
                 69 -> {
                     if failure == nil {
@@ -1168,31 +1630,44 @@ public class Client: Drop {
                 }
                 90 -> {
                     self.state = self.buf[s]
-                    // the rows keep the bytes read; the buffer starts again after them
-                    let data = self.buf
-                    self.buf = self.buf[self.pos:]
-                    self.pos = 0
+                    // small results take a copy and the buffer (with its capacity) stays;
+                    // big ones take the buffer and it starts again after them
+                    let small = self.pos <= 4096
+                    let data: [UInt8] = if !keeps { self.noBytes } else if small { self.buf[0:self.pos] } else { self.buf }
+                    if keeps && !small {
+                        self.buf = self.buf[self.pos:]
+                        self.pos = 0
+                    } else {
+                        self.compact()
+                    }
                     if let some(f) = failure {
                         return err(f)
                     }
-                    for p in plans {
-                        if !p.cached && p.name != "" {
-                            let (columns, types) = described.get(p.name) ?? ([], [])
-                            self.stmts[p.sql] = Stmt(name=p.name, sig=p.sig, columns=columns, types=types)
+                    if single {
+                        if let some(t) = self.one.table {
+                            t.data = data
                         }
-                    }
-                    var out: [Rows] = []
-                    for d in done {
-                        var rows: [Row] = []
-                        if d.count > 0 {
-                            let t = Table(data=data, cells=d.cells, columns=d.columns, types=d.types)
-                            for r in 0..<d.count {
-                                rows.append(Row(t=t, i=r))
+                        // a statement kept prepared keeps its description too
+                        let p = self.plan
+                        if !p.cached && p.name != "" && i > 0 {
+                            self.stmts[p.sql] = stmt(p.name, p.sig, self.one.columns, self.one.types)
+                        }
+                    } else {
+                        for r in self.results {
+                            if let some(t) = r.table {
+                                t.data = data
                             }
                         }
-                        out.append(Rows(columns=d.columns, types=d.types, rows=rows, affected=d.affected))
+                        var j = 0
+                        for p in self.plans {
+                            if !p.cached && p.name != "" && j < self.results.count {
+                                let r = self.results[j]
+                                self.stmts[p.sql] = stmt(p.name, p.sig, r.columns, r.types)
+                            }
+                            j += 1
+                        }
                     }
-                    return ok(out)
+                    return ok(())
                 }
                 else -> {
                     let m = Message(kind=kind, body=self.buf[s:e])
@@ -1202,7 +1677,15 @@ public class Client: Drop {
                 }
             }
         }
-        ok([])
+        ok(())
+    }
+
+    /// The time, when a logger wants it.
+    fun clock() -> Double {
+        if let some(_) = self.logger {
+            return time.now()
+        }
+        0.0
     }
 
     fun log(sql: String, params: Int, started: Double, rows: Int, error: String) {
@@ -1214,27 +1697,60 @@ public class Client: Drop {
     /// Runs the statements and handles a statement the server forgot (after a schema
     /// change, or `DISCARD ALL`): it is prepared again, once.
     fun runPlans(items: [(String, [Value])], retry: Bool) -> Result[[Rows], PgError] {
-        self.w = Writer()
-        var plans: [Plan] = []
+        // the same buffers each time: they keep their capacity
+        self.w.out.truncate(0)
+        self.plans.truncate(0)
         for (sql, params) in items {
-            plans.append(self.encode(sql, params))
+            self.plans.append(self.encode(sql, params))
         }
+        if let err(e) = self.exchange(false) {
+            if self.forgotten(e, retry) {
+                return self.runPlans(items, false)
+            }
+            return err(e)
+        }
+        let rs = self.results
+        self.results = []
+        self.plans.truncate(0)
+        ok(rs)
+    }
+
+    /// [runPlans] for one statement.
+    fun runOne(sql: String, params: [Value], retry: Bool) -> Result[Rows, PgError] {
+        self.w.out.truncate(0)
+        self.plan = self.encode(sql, params)
+        if let err(e) = self.exchange(true) {
+            if self.forgotten(e, retry) {
+                return self.runOne(sql, params, false)
+            }
+            return err(e)
+        }
+        // (not kept here: the rows go when the caller drops them)
+        let r = self.one
+        self.one = Rows(columns=self.noNames, types=self.noInts)
+        ok(r)
+    }
+
+    /// Sends the statements encoded and Sync, and reads the replies.
+    fun exchange(single: Bool) -> Result[(), PgError] {
         self.w.begin(83)
         self.w.finish()
         self.send(self.w.out)?
-        when self.collect(plans) {
-            ok(r) -> ok(r)
-            err(e) -> {
-                let code = e.code()
-                if retry && (code == "0A000" || code == "26000") && self.state == 73 {
-                    for p in plans {
-                        self.stmts.remove(p.sql)
-                    }
-                    return self.runPlans(items, false)
-                }
-                err(e)
+        self.collect(single)
+    }
+
+    /// Whether `e` says that a prepared statement is gone; it is then forgotten here
+    /// too, to be prepared again.
+    fun forgotten(e: PgError, retry: Bool) -> Bool {
+        let code = e.code()
+        if retry && (code == "0A000" || code == "26000") && self.state == 73 {
+            self.stmts.remove(self.plan.sql)
+            for p in self.plans {
+                self.stmts.remove(p.sql)
             }
+            return true
         }
+        false
     }
 
     // ---------- statements ----------
@@ -1244,10 +1760,9 @@ public class Client: Drop {
     /// @param params the values of `$1`, `$2`, ….
     /// @return the rows, or `err(.server(code, message))` when the server refuses it.
     public fun query(sql: String, params: [Value] = []) -> Result[Rows, PgError] {
-        let started = time.now()
-        when self.runPlans([(sql, params)], true) {
-            ok(rs) -> {
-                let r = if rs.isEmpty { Rows() } else { rs[0] }
+        let started = self.clock()
+        when self.runOne(sql, params, true) {
+            ok(r) -> {
                 self.log(sql, params.count, started, r.affected, "")
                 ok(r)
             }
@@ -1256,6 +1771,140 @@ public class Client: Drop {
                 err(e)
             }
         }
+    }
+
+    /// Runs one statement and calls `body` with each row as it arrives, while the next
+    /// ones are still on their way: for big results, it is faster than [Client.query]
+    /// and keeps only a part of the rows in memory. A row may be kept after `body`
+    /// returns.
+    ///
+    /// ```
+    /// var total = 0
+    /// db.queryEach("select amount from payments where day = $1", [Value.text(day)]) { row ->
+    ///     total += row.intAt(0)?
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// @return the number of rows; when `body` returns an error, the remaining rows are
+    ///   skipped and that error is returned.
+    public fun queryEach(sql: String, params: [Value] = [], body: (Row) -> Result[(), PgError]) -> Result[Int, PgError] {
+        let started = self.clock()
+        self.w.out.truncate(0)
+        let plan = self.encode(sql, params)
+        self.w.begin(83)
+        self.w.finish()
+        self.send(self.w.out)?
+        self.compact()
+        var cur = if plan.cached {
+            Pending(columns=plan.columns, types=plan.types, formats=plan.formats)
+        } else {
+            self.pending(1, true)
+        }
+        var rows = 0
+        var failure: PgError? = nil
+        var stop: PgError? = nil
+        while true {
+            if !self.whole() {
+                // the rows read so far go to `body` while more arrive
+                if cur.count > 0 {
+                    if stop == nil {
+                        let t = Table(data=self.buf, cells=cur.cells, columns=cur.columns, types=cur.types, formats=cur.formats)
+                        for r in 0..<cur.count {
+                            if let err(e) = body(Row(t=t, i=r)) {
+                                stop = some(e)
+                                break
+                            }
+                        }
+                    }
+                    cur.cells = []
+                    cur.count = 0
+                }
+                self.compact()
+                let _ = self.fill(false)?
+                continue
+            }
+            let (kind, s, e) = self.frame(true)?
+            when kind {
+                68 -> {
+                    let n = int16At(self.buf, s)
+                    var at = s + 2
+                    for _ in 0..<n {
+                        let len = int32At(self.buf, at)
+                        at += 4
+                        if len < 0 {
+                            cur.cells.append(-1)
+                            cur.cells.append(-1)
+                        } else {
+                            cur.cells.append(at)
+                            at += len
+                            cur.cells.append(at)
+                        }
+                    }
+                    if at != e || n != cur.columns.count {
+                        return err(self.protocolError("a row that does not match its description"))
+                    }
+                    cur.count += 1
+                    rows += 1
+                }
+                49 | 50 | 116 | 110 | 73 -> {}
+                84 -> {
+                    var columns: [String] = []
+                    var types: [Int] = []
+                    let n = int16At(self.buf, s)
+                    var at = s + 2
+                    for _ in 0..<n {
+                        let (name, next) = cstringAt(self.buf, at) else {
+                            return err(self.protocolError("a column name that does not end"))
+                        }
+                        columns.append(name)
+                        types.append(int32At(self.buf, next + 6))
+                        at = next + 18
+                    }
+                    cur.columns = columns
+                    cur.types = types
+                }
+                67 -> {}
+                69 -> {
+                    if failure == nil {
+                        failure = some(serverError(self.buf[s:e]))
+                    }
+                }
+                90 -> {
+                    self.state = self.buf[s]
+                    if cur.count > 0 && stop == nil && failure == nil {
+                        let t = Table(data=self.buf, cells=cur.cells, columns=cur.columns, types=cur.types, formats=cur.formats)
+                        for r in 0..<cur.count {
+                            if let err(x) = body(Row(t=t, i=r)) {
+                                stop = some(x)
+                                break
+                            }
+                        }
+                    }
+                    self.compact()
+                    if !plan.cached && plan.name != "" && failure == nil {
+                        self.stmts[sql] = stmt(plan.name, plan.sig, cur.columns, cur.types)
+                    }
+                    if let some(f) = failure {
+                        self.log(sql, params.count, started, 0, f.message())
+                        return err(f)
+                    }
+                    if let some(x) = stop {
+                        self.log(sql, params.count, started, rows, x.message())
+                        return err(x)
+                    }
+                    self.log(sql, params.count, started, rows, "")
+                    return ok(rows)
+                }
+                else -> {
+                    let m = Message(kind=kind, body=self.buf[s:e])
+                    if !self.async(m) {
+                        return err(self.protocolError("an unexpected message '{Char(Int(kind))}'"))
+                    }
+                }
+            }
+        }
+        ok(rows)
     }
 
     /// Runs a statement that returns one row, and returns it.
@@ -1282,7 +1931,7 @@ public class Client: Drop {
         if p.items.isEmpty {
             return ok([])
         }
-        let started = time.now()
+        let started = self.clock()
         let label = "pipeline of {p.items.count}: {p.items[0].0}"
         when self.runPlans(p.items, true) {
             ok(rs) -> {
@@ -1303,7 +1952,7 @@ public class Client: Drop {
     /// Runs statements without parameters, separated by `;` (a schema, a migration),
     /// in one round trip. Without an explicit transaction they run as one.
     public fun batch(sql: String) -> Result[(), PgError] {
-        let started = time.now()
+        let started = self.clock()
         var w = Writer()
         w.begin(81)
         w.cstring(sql)
@@ -1324,12 +1973,13 @@ public class Client: Drop {
     /// Reads the replies of a simple query up to `ReadyForQuery`; the rows of its last
     /// statement's tag.
     fun simple() -> Result[Int, PgError] {
-        let plans: [Plan] = []
+        self.plans.truncate(0)
+        self.collect(false)?
         var rows = 0
-        let rs = self.collect(plans)?
-        for r in rs {
+        for r in self.results {
             rows = r.affected
         }
+        self.results.truncate(0)
         ok(rows)
     }
 
@@ -1379,7 +2029,7 @@ public class Client: Drop {
     /// @return the number of rows loaded; when `body` returns an error, nothing is
     ///   loaded and that error is returned.
     public fun copyFrom(sql: String, body: (CopyWriter) -> Result[(), PgError]) -> Result[Int, PgError] {
-        let started = time.now()
+        let started = self.clock()
         if let err(e) = self.copyStart(sql) {
             self.log(sql, 0, started, 0, e.message())
             return err(e)
@@ -1392,23 +2042,23 @@ public class Client: Drop {
                 failure = some(e)
             }
         }
-        var out = Writer()
         if let some(e) = failure {
             // CopyFail: the server rolls the COPY back
+            var out = Writer()
             out.begin(102)
             out.cstring(e.message())
             out.finish()
+            self.send(out.out)?
         } else {
-            if !w.data.isEmpty {
-                out.begin(100)
-                out.bytes(w.data)
-                out.finish()
+            // the last data, then CopyDone (a simple query needs no Sync)
+            if w.data.count > 5 {
+                w.length()
+            } else {
+                w.data.truncate(0)
             }
-            // CopyDone; a simple query needs no Sync
-            out.begin(99)
-            out.finish()
+            w.data.addAll([99, 0, 0, 0, 4])
+            self.send(w.data)?
         }
-        self.send(out.out)?
         let n = self.simple()
         if let some(e) = failure {
             self.log(sql, 0, started, 0, e.message())
@@ -1441,7 +2091,7 @@ public class Client: Drop {
 
     /// Runs `COPY … TO STDOUT` and returns what it wrote (text, CSV, …).
     public fun copyOut(sql: String) -> Result[String, PgError] {
-        let started = time.now()
+        let started = self.clock()
         var w = Writer()
         w.begin(81)
         w.cstring(sql)
@@ -1569,7 +2219,7 @@ public class Client: Drop {
     fun applied() -> Result[[Int: (String, String, String)], PgError] {
         var out: [Int: (String, String, String)] = [:]
         let rs = self.query("SELECT version, name, checksum, applied_at::text AS at FROM suraes_migrations ORDER BY version")?
-        for r in rs.rows {
+        for r in rs.rows() {
             out[r.int("version")?] = (r.text("name")?, r.text("checksum")?, r.text("at")?)
         }
         ok(out)
