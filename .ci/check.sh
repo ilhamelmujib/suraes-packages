@@ -1,0 +1,45 @@
+#!/bin/sh
+# Checks every official package (a folder with suraes.toml), or the ones named:
+#
+#     sh .ci/check.sh [package…]
+#
+# For each: the files are formatted (`suraes fmt --check`), the tests pass
+# (`suraes test`; tests that need a server read its address from the environment, as
+# REDIS_ADDR), the README starts with its `suraes add` line, and every example builds
+# from a new project that adds the package (as a user would).
+# Set SURAES to use a compiler other than the `suraes` on PATH.
+set -eu
+cd "$(dirname "$0")/.."
+SURAES=${SURAES:-suraes}
+ROOT=$PWD
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+if [ $# -eq 0 ]; then
+    set -- $(for d in */; do [ -f "$d/suraes.toml" ] && printf '%s ' "${d%/}"; done)
+fi
+
+failed=0
+for pkg in "$@"; do
+    echo "== $pkg"
+    dir="$ROOT/$pkg"
+    for f in suraes.toml src/lib.sur README.md CHANGELOG.md; do
+        [ -f "$dir/$f" ] || { echo "$pkg: $f is missing"; failed=1; }
+    done
+    grep -q "^name = \"$pkg\"" "$dir/suraes.toml" || { echo "$pkg: [package] name is not \"$pkg\""; failed=1; }
+    grep -q "^suraes = " "$dir/suraes.toml" || { echo "$pkg: suraes.toml does not say which suraes it needs (suraes = \">=X.Y\")"; failed=1; }
+    grep -q "suraes add $pkg " "$dir/README.md" || { echo "$pkg: README.md has no \`suraes add $pkg …\` line"; failed=1; }
+    (cd "$dir" && "$SURAES" fmt --check) || failed=1
+    (cd "$dir" && "$SURAES" test) || failed=1
+    for ex in "$dir"/examples/*.sur; do
+        [ -f "$ex" ] || continue
+        name=$(basename "$ex" .sur)
+        proj="$WORK/${pkg}_$name"
+        (cd "$WORK" && "$SURAES" new "${pkg}_$name" >/dev/null) &&
+            rm -f "$proj/src/greet.sur" "$proj/tests/greet_test.sur" &&
+            cp "$ex" "$proj/src/main.sur" &&
+            (cd "$proj" && "$SURAES" add "$pkg" --path "$dir" >/dev/null && "$SURAES" build >/dev/null) &&
+            echo "ok    example $name builds" || { echo "FAILED example $name"; failed=1; }
+    done
+done
+exit $failed
