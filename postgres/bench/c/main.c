@@ -122,13 +122,13 @@ static void copy(void) {
 
 static void best(const char *name, void (*f)(void)) {
     double fastest = 1e9;
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 5; k++) {
         double t = now();
         f();
         double d = now() - t;
         if (d < fastest) fastest = d;
     }
-    printf("%s %.0f\n", name, fastest * 1000);
+    printf("%s %.1f\n", name, fastest * 1000);
 }
 
 int main(void) {
