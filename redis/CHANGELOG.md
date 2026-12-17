@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.2.0
+
+- **Faster than every other client measured** (hiredis, go-redis, redis-rs, ioredis,
+  redis-py with hiredis) on all seven workloads of `bench/`, on Linux and macOS: replies
+  are parsed in place with values going straight into their list or map, a reply is
+  awaited with a short spin before sleeping, a long pipeline is sent while it is still
+  being written, and a large value is read straight into its own list.
+- **TLS** (`secure=true`, `rediss://`; certificates checked against the system's roots or
+  `tlsRoots`, `tlsInsecure` for test servers), with `std.tls`.
+- **`connectUrl`**: `redis://[[user:]password@]host[:port][/db]`, `rediss://…`,
+  `unix:///path?db=N`; `db`, `password`, `username`, `tls_roots`, `skip_verify` in the
+  query.
+- **`Pool`** (`pool`, `poolUrl`): connections shared by tasks with `p.with { db -> … }`,
+  opened as needed, replaced when broken or old; a WATCH left in force is ended, and a
+  connection left subscribed is closed.
+- **Transactions**: `transaction { tx -> … }` (MULTI … EXEC in one round trip), `watch`,
+  `unwatch`.
+- **Publish/subscribe**: `publish`, `subscribe`, `pSubscribe`, `unsubscribe`,
+  `pUnsubscribe`, `nextMessage(seconds=)` → `Message`. A subscribed client refuses other
+  commands without sending them.
+- **Lua scripts**: `eval`, `evalSha`, `scriptLoad`, and `script(source)` with `run`, which
+  sends the digest and the source only when the server lacks it.
+- **Sorted sets**: `zAdd zAddAll zRem zScore zIncr zCard zCount zRank zRange
+  zRangeWithScores zRangeByScore zPopMin zPopMax`.
+- **Scans**: `scan` (`pattern`, `count`, `ofType`), `scanAll`, `hScan`, `sScan`, `zScan`.
+- **Blocking pops**: `bLPop`, `bRPop`, `bLMove` (they wait their own time on top of the
+  client's timeout).
+- **More commands**: `getDel getEx incrFloat strLen getRange setRange msetNew`, `unlink
+  pExpire expireAt pTtl keyType rename renameNew`, `hSetAll hSetNew hMGet hExists hKeys
+  hVals hLen hIncrFloat`, `lIndex lSet lRem lTrim lInsert lMove`, `sCard sInter sUnion
+  sDiff sPop sRandMember sMove`, `dbSize flushDb info selectDb serverTime`; `Commands`
+  (for `pipelined` and `transaction`) writes commands without making lists of words.
+- `RedisError.pool`. `connect` closes the connection when the login fails.
+- Needs a suraes with `std.tls`, `net.textOr`, `String.byteCount` and
+  `Map.reserveCapacity` (0.3).
+
 ## 0.1.0
 
 - First version: `connect` (AUTH, ACL user, SELECT, timeout); strings, keys, counters,

@@ -1,5 +1,8 @@
-//! A Redis client: strings, counters, expiry, hashes, lists, sets, pipelines, and any
-//! other command as words. It speaks RESP2 over `std.net`, in suraes, with no C library.
+//! A Redis client: strings, counters, expiry, hashes, lists, sets, sorted sets, scans,
+//! blocking pops, pipelines, transactions, publish/subscribe, Lua scripts, and any other
+//! command as words; a [Pool] of connections for programs with many tasks. It speaks
+//! RESP2 over TCP, TLS (`rediss://`, with `std.tls`) or a unix socket, in suraes, with no
+//! C library.
 //!
 //! ```
 //! import pkg.redis
@@ -14,10 +17,20 @@
 //! ```
 //!
 //! Every call waits at most `timeout` seconds (from [connect]) for the server. A client
-//! is one connection, used by one task at a time; give each task its own.
+//! is one connection, used by one task at a time; give each task its own, or share a
+//! [Pool].
+//!
+//! Not supported: Redis Cluster (keys spread over several servers), Sentinel, and the
+//! RESP3 protocol; a client talks to one server (or to a proxy in front of a cluster).
 
+import std.crypto
+import std.fs
 import std.net
-import resp.{Parsed, Reply, encodeCommand, parseReply}
+import std.task
+import std.time
+import std.tls
+import std.x509
+import resp.{Reply, MAX_BULK}
 
 /// What can go wrong talking to Redis.
 public enum RedisError: Error {
@@ -30,8 +43,11 @@ public enum RedisError: Error {
     /// The server sent bytes that are not RESP; the client cannot be used any more.
     protocol(String)
     /// The reply has another shape than the command gives (a value that is not UTF-8
-    /// text, for example: read it with [Client.getBytes]).
+    /// text, for example: read it with [Client.getBytes]), or the client cannot run the
+    /// command now (it is subscribed to channels).
     unexpected(String)
+    /// The [Pool] is closed, or no connection was free in time.
+    pool(String)
 
     fun message() -> String = when self {
         .connect(m) -> "redis: cannot connect: {m}"
@@ -39,174 +55,1220 @@ public enum RedisError: Error {
         .server(m) -> "redis: {m}"
         .protocol(m) -> "redis: protocol error: {m}"
         .unexpected(m) -> "redis: unexpected reply: {m}"
+        .pool(m) -> "redis: pool: {m}"
     }
+}
+
+/// How to reach and log in to a server: [connect]'s parameters, or a URL's.
+struct Settings {
+    addr: String
+    password: String
+    username: String
+    db: Int
+    timeout: Double
+    secure: Bool
+    tlsRoots: String
+    tlsInsecure: Bool
 }
 
 /// Connects to the server at `addr` and, when given, logs in and selects a database.
 ///
-/// @param addr `host:port`.
+/// @param addr `host:port`, or a unix socket's path (`/var/run/redis/redis.sock`).
 /// @param password the password (`AUTH`); empty: none.
 /// @param username the user of an ACL login (Redis 6 and later); empty: `default`.
 /// @param db the database number (`SELECT`).
 /// @param timeout the most seconds to wait for the connection and for each reply.
+/// @param secure talk TLS (a server with `tls-port`, or a cloud service).
+/// @param tlsRoots a PEM file of the certificates to trust; empty: the system's.
+/// @param tlsInsecure do not check the server's certificate (a test server with a
+///   certificate of its own making). The connection is encrypted, but anyone in the
+///   middle can read it.
 /// @return the client, or `err(.connect(…))`.
 public fun connect(addr: String = "127.0.0.1:6379", password: String = "", username: String = "",
-    db: Int = 0, timeout: Double = 10.0) -> Result[Client, RedisError] {
-    let conn = when net.connect(addr, timeout=timeout) {
+    db: Int = 0, timeout: Double = 10.0, secure: Bool = false, tlsRoots: String = "",
+    tlsInsecure: Bool = false) -> Result[Client, RedisError] =
+        open(Settings(addr=addr, password=password, username=username, db=db, timeout=timeout, secure=secure,
+            tlsRoots=tlsRoots, tlsInsecure=tlsInsecure))
+
+/// Connects with a URL, the form of a `REDIS_URL`:
+///
+/// - `redis://[[user:]password@]host[:port][/db]`: TCP (port 6379 by default);
+/// - `rediss://…`: the same over TLS;
+/// - `unix:///path/to/redis.sock[?db=N]`: a unix socket.
+///
+/// `%xx` escapes are decoded. In the query, `db`, `password` and `username` can be given
+/// as well; `tls_roots=file.pem` and `skip_verify=true` are [connect]'s `tlsRoots` and
+/// `tlsInsecure`.
+///
+/// ```
+/// let db = redis.connectUrl(env.var("REDIS_URL") ?? "redis://127.0.0.1:6379/0")?
+/// ```
+public fun connectUrl(url: String, timeout: Double = 10.0) -> Result[Client, RedisError] =
+    open(parseUrl(url, timeout)?)
+
+/// The settings in a URL of [connectUrl]'s form.
+fun parseUrl(url: String, timeout: Double) -> Result[Settings, RedisError] {
+    var rest = ""
+    var secure = false
+    var unix = false
+    if url.startsWith("redis://") {
+        rest = url[8:]
+    } else if url.startsWith("rediss://") {
+        rest = url[9:]
+        secure = true
+    } else if url.startsWith("unix://") {
+        rest = url[7:]
+        unix = true
+    } else {
+        return err(RedisError.connect("not a redis://, rediss:// or unix:// URL"))
+    }
+    var s = Settings(addr="", password="", username="", db=0, timeout=timeout, secure=secure, tlsRoots="",
+        tlsInsecure=false)
+    if let some((before, query)) = rest.splitOnce("?") {
+        rest = before
+        for pair in query.split("&") {
+            if pair == "" {
+                continue
+            }
+            let (k, v) = pair.splitOnce("=") ?? (pair, "")
+            let value = unescape(v) else {
+                return err(RedisError.connect("a broken escape in the URL's {k}"))
+            }
+            when k {
+                "db" -> {
+                    s.db = value.parseInt().ok() ?? -1
+                    if s.db < 0 {
+                        return err(RedisError.connect("db={value}: not a database number"))
+                    }
+                }
+                "password" -> { s.password = value }
+                "username" | "user" -> { s.username = value }
+                "tls_roots" -> { s.tlsRoots = value }
+                "skip_verify" -> { s.tlsInsecure = value == "true" || value == "1" }
+                else -> return err(RedisError.connect("unknown URL parameter `{k}`"))
+            }
+        }
+    }
+    if unix {
+        let path = unescape(rest) else {
+            return err(RedisError.connect("a broken escape in the URL's path"))
+        }
+        if !path.startsWith("/") {
+            return err(RedisError.connect("unix://: the socket's path must be absolute (unix:///…)"))
+        }
+        s.addr = path
+        return ok(s)
+    }
+    // the login, as redis-cli reads it: `user:password@`, or `password@` alone
+    if let some((login, after)) = splitLast(rest, "@") {
+        rest = after
+        let (u, pw) = when login.splitOnce(":") {
+            some((a, b)) -> (a, b)
+            nil -> ("", login)
+        }
+        let du = unescape(u) else {
+            return err(RedisError.connect("a broken escape in the URL's user"))
+        }
+        let dp = unescape(pw) else {
+            return err(RedisError.connect("a broken escape in the URL's password"))
+        }
+        if du != "" {
+            s.username = du
+        }
+        if dp != "" {
+            s.password = dp
+        }
+    }
+    let (host, path) = rest.splitOnce("/") ?? (rest, "")
+    if path != "" {
+        s.db = path.parseInt().ok() ?? -1
+        if s.db < 0 {
+            return err(RedisError.connect("/{path}: not a database number"))
+        }
+    }
+    var h = unescape(host) else {
+        return err(RedisError.connect("a broken escape in the URL's host"))
+    }
+    if h == "" {
+        h = "127.0.0.1"
+    }
+    // a port unless the host is only a host (`[::1]`, `example.com`)
+    let hasPort = when splitLast(h, ":") {
+        some((_, port)) -> port.parseInt().ok() != nil && !h.endsWith("]")
+        nil -> false
+    }
+    s.addr = if hasPort { h } else { "{h}:6379" }
+    ok(s)
+}
+
+/// `s` split at its last `sep`.
+fun splitLast(s: String, sep: String) -> (String, String)? {
+    let parts = s.split(sep)
+    if parts.count < 2 {
+        return nil
+    }
+    let last = parts[parts.count - 1]
+    some((s[:s.byteCount() - last.byteCount() - sep.byteCount()], last))
+}
+
+fun hexDigit(b: UInt8) -> Int {
+    if b >= 48 && b <= 57 {
+        return Int(b) - 48
+    }
+    if b >= 97 && b <= 102 {
+        return Int(b) - 87
+    }
+    if b >= 65 && b <= 70 {
+        return Int(b) - 55
+    }
+    -1
+}
+
+/// `s` with its `%xx` escapes decoded; `nil` when one is broken or the result is not
+/// UTF-8.
+fun unescape(s: String) -> String? {
+    let bs = s.bytes()
+    var out: [UInt8] = []
+    var i = 0
+    while i < bs.count {
+        if bs[i] == 37 {
+            if i + 2 >= bs.count {
+                return nil
+            }
+            let hi = hexDigit(bs[i + 1])
+            let lo = hexDigit(bs[i + 2])
+            if hi < 0 || lo < 0 {
+                return nil
+            }
+            out.append(UInt8(hi * 16 + lo))
+            i += 3
+        } else {
+            out.append(bs[i])
+            i += 1
+        }
+    }
+    net.text(out)
+}
+
+/// The host part of `host:port` (`[::1]:6379` → `::1`): the name the certificate must
+/// be for.
+fun hostOf(addr: String) -> String {
+    if addr.startsWith("[") {
+        if let some(i) = addr.find("]") {
+            return addr[1:i]
+        }
+    }
+    when splitLast(addr, ":") {
+        some((h, _)) -> h
+        nil -> addr
+    }
+}
+
+/// Opens a connection with `s`, logs in and selects the database.
+fun open(s: Settings) -> Result[Client, RedisError] {
+    let conn = when net.connect(s.addr, timeout=s.timeout) {
         ok(c) -> c
         err(e) -> return err(RedisError.connect(e.message()))
     }
-    conn.setTimeout(timeout)
-    let c = Client(conn=conn)
-    if password != "" {
-        let login = if username == "" { ["AUTH", password] } else { ["AUTH", username, password] }
+    conn.setTimeout(s.timeout)
+    var sec: tls.TlsConn? = nil
+    if s.secure {
+        var roots: [x509.Cert] = []
+        if s.tlsRoots != "" && !s.tlsInsecure {
+            let text = when fs.readText(s.tlsRoots) {
+                ok(t) -> t
+                err(e) -> {
+                    conn.close()
+                    return err(RedisError.connect("tls_roots {s.tlsRoots}: {e.message()}"))
+                }
+            }
+            roots = x509.parsePem(text)
+            if roots.isEmpty {
+                conn.close()
+                return err(RedisError.connect("tls_roots {s.tlsRoots}: no certificates in it"))
+            }
+        }
+        let unix = s.addr.startsWith("/")
+        let cfg = tls.Config(serverName=if unix { "" } else { hostOf(s.addr) }, verifyChain=!s.tlsInsecure,
+            verifyName=!s.tlsInsecure && !unix, roots=roots)
+        sec = when tls.client(conn, cfg) {
+            ok(t) -> some(t)
+            err(e) -> {
+                conn.close()
+                return err(RedisError.connect("TLS: {e.message()}"))
+            }
+        }
+    }
+    let c = Client(conn=conn, sec=sec, timeout=s.timeout)
+    if s.password != "" {
+        let login = if s.username == "" { ["AUTH", s.password] } else { ["AUTH", s.username, s.password] }
         if let err(e) = c.command(login) {
+            c.close()
             return err(RedisError.connect("login failed: {e.message()}"))
         }
     }
-    if db != 0 {
-        if let err(e) = c.command(["SELECT", db.toString()]) {
-            return err(RedisError.connect("SELECT {db} failed: {e.message()}"))
+    if s.db != 0 {
+        if let err(e) = c.command(["SELECT", s.db.toString()]) {
+            c.close()
+            return err(RedisError.connect("SELECT {s.db} failed: {e.message()}"))
         }
     }
     ok(c)
 }
 
+/// How many characters `n` takes in decimal (with its `-`).
+fun digitsOf(n: Int) -> Int {
+    if n < 0 {
+        return if n == Int.MIN { 20 } else { 1 + digitsOf(0 - n) }
+    }
+    var k = 1
+    var m = n
+    while m >= 10 {
+        k += 1
+        m /= 10
+    }
+    k
+}
+
+/// The decimal digits of `n` onto the end of `out` (no list of their own).
+fun putInt(inout out: [UInt8], n: Int) {
+    if n < 0 {
+        if n == Int.MIN {
+            out.addAll("-9223372036854775808".bytes())
+            return
+        }
+        out.append(45)
+        putInt(&out, 0 - n)
+        return
+    }
+    let k = digitsOf(n)
+    let at = out.count
+    for _ in 0..<k {
+        out.append(48)
+    }
+    var m = n
+    var i = at + k - 1
+    while m > 0 {
+        out[i] = UInt8(48 + m % 10)
+        m /= 10
+        i -= 1
+    }
+}
+
+/// Commands written into one buffer: a command's words as RESP bulk strings.
+public class Commands {
+    out: [UInt8] = []
+    /// how many commands are in `out`
+    count: Int = 0
+    /// where a long pipeline goes while it is being written ([Client.pipelined]): the
+    /// server works on its first commands while the rest are written
+    conn: net.Conn? = nil
+    /// how many bytes of `out` have gone to `conn`
+    sent: Int = 0
+
+    /// Begins a command of `words` words; write them with [word]/[wordBytes]/[wordInt].
+    public fun begin(words: Int) {
+        if self.out.count - self.sent >= 65536 {
+            self.push()
+        }
+        self.out.append(42)
+        putInt(&self.out, words)
+        self.out.append(13)
+        self.out.append(10)
+        self.count += 1
+    }
+
+    /// Adds a word of text.
+    public fun word(s: String) {
+        self.out.append(36)
+        putInt(&self.out, s.byteCount())
+        self.out.append(13)
+        self.out.append(10)
+        self.out.addAll(s.bytes())
+        self.out.append(13)
+        self.out.append(10)
+    }
+
+    /// Adds a word of bytes.
+    public fun wordBytes(b: [UInt8]) {
+        self.out.append(36)
+        putInt(&self.out, b.count)
+        self.out.append(13)
+        self.out.append(10)
+        self.out.addAll(b)
+        self.out.append(13)
+        self.out.append(10)
+    }
+
+    /// Adds a number as a word.
+    public fun wordInt(n: Int) {
+        self.out.append(36)
+        putInt(&self.out, digitsOf(n))
+        self.out.append(13)
+        self.out.append(10)
+        putInt(&self.out, n)
+        self.out.append(13)
+        self.out.append(10)
+    }
+
+    /// Adds `GET key`.
+    public fun get(key: String) {
+        self.begin(2)
+        self.word("GET")
+        self.word(key)
+    }
+
+    /// Adds `SET key value`.
+    public fun set(key: String, value: String) {
+        self.begin(3)
+        self.word("SET")
+        self.word(key)
+        self.word(value)
+    }
+
+    /// Adds `INCRBY key by` (`INCR` for 1).
+    public fun incr(key: String, by: Int = 1) {
+        if by == 1 {
+            self.begin(2)
+            self.word("INCR")
+            self.word(key)
+        } else {
+            self.begin(3)
+            self.word("INCRBY")
+            self.word(key)
+            self.wordInt(by)
+        }
+    }
+
+    /// Adds `DEL key`.
+    public fun del(key: String) {
+        self.begin(2)
+        self.word("DEL")
+        self.word(key)
+    }
+
+    /// Adds `EXPIRE key seconds`.
+    public fun expire(key: String, seconds: Int) {
+        self.begin(3)
+        self.word("EXPIRE")
+        self.word(key)
+        self.wordInt(seconds)
+    }
+
+    /// Adds `HSET key field value`.
+    public fun hSet(key: String, field: String, value: String) {
+        self.begin(4)
+        self.word("HSET")
+        self.word(key)
+        self.word(field)
+        self.word(value)
+    }
+
+    /// Adds `RPUSH key value`.
+    public fun rPush(key: String, value: String) {
+        self.begin(3)
+        self.word("RPUSH")
+        self.word(key)
+        self.word(value)
+    }
+
+    /// Adds a whole command of text words.
+    public fun command(words: [String]) {
+        self.begin(words.count)
+        for w in words {
+            self.word(w)
+        }
+    }
+
+    /// Sends what the connection takes now of the commands written so far.
+    fun push() {
+        if let some(c) = self.conn {
+            when c.trySend(self.out, from=self.sent) {
+                ok(n) -> { self.sent += n }
+                // the error comes again when the rest is sent
+                err(_) -> { self.conn = nil }
+            }
+        }
+    }
+
+    fun clear() {
+        self.out.truncate(0)
+        self.count = 0
+        self.sent = 0
+    }
+}
+
 /// One connection to a Redis server, from [connect]. It closes itself when its last
 /// reference goes away.
-public class Client {
+public class Client: Drop {
     conn: net.Conn
+    /// the TLS session over `conn`, when the connection is encrypted
+    sec: tls.TlsConn? = nil
+    /// the most seconds a reply may take ([connect]'s `timeout`)
+    timeout: Double = 10.0
+    /// the channels and patterns subscribed to ([subscribe], [pSubscribe])
+    channels: Set[String] = Set([])
+    patterns: Set[String] = Set([])
+    /// messages that came while a subscription was being confirmed
+    pending: [Message] = []
+    /// a subscribe or unsubscribe command is on its way (allowed while subscribed)
+    pubsubCall: Bool = false
+    /// a WATCH is in force ([watch]): a [Pool] unwatches before it gives the client to
+    /// another caller
+    watching: Bool = false
     buf: [UInt8] = []
     pos: Int = 0
     broken: String = ""
+    w: Commands = Commands()
+    readSize: Int = 16384
+    /// how long a read looks for the reply before it sleeps (seconds), adjusted to how
+    /// long replies take ([fill])
+    spin: Double = 0.0001
+    /// a command went out and its reply has not been looked for yet
+    awaiting: Bool = false
+    /// the buffer [pipelined] writes into, kept for the next pipeline
+    spare: Commands = Commands()
+    /// a [pipelined] body is running
+    piping: Bool = false
 
-    // ---------- any command ----------
-
-    /// Sends several commands in one write (a pipeline) and reads their replies, in
-    /// order. A command the server refuses gives a `Reply.error` in its place; the
-    /// others still run.
-    ///
-    /// @param commands each command's words, like `[["SET", "a", "1"], ["INCR", "n"]]`.
-    public fun pipeline(commands: [[String]]) -> Result[[Reply], RedisError] =
-        self.pipelineBytes(commands.map { words -> words.map { it.bytes() } })
-
-    /// [Client.pipeline] with words as bytes (for values that are not text).
-    public fun pipelineBytes(commands: [[[UInt8]]]) -> Result[[Reply], RedisError] {
-        if self.broken != "" {
-            return err(RedisError.io(self.broken))
-        }
-        var out: [UInt8] = []
-        for args in commands {
-            encodeCommand(&out, args)
-        }
-        if let err(e) = self.conn.write(out) {
-            return err(self.fail(e.message()))
-        }
-        var buf = self.buf
-        var pos = self.pos
-        var replies: [Reply] = []
-        while replies.count < commands.count {
-            when parseReply(buf, pos) {
-                .done(r, next) -> {
-                    replies.append(r)
-                    pos = next
-                }
-                .bad(why) -> {
-                    self.broken = "the connection is unusable after a protocol error"
-                    self.conn.close()
-                    return err(RedisError.protocol(why))
-                }
-                .incomplete -> {
-                    if pos > 0 {
-                        buf = buf[pos:]
-                        pos = 0
-                    }
-                    let got = when self.conn.read() {
-                        ok(b) -> b
-                        err(e) -> return err(self.fail(e.message()))
-                    }
-                    if got.isEmpty {
-                        return err(self.fail("the server closed the connection"))
-                    }
-                    buf.addAll(got)
-                }
-            }
-        }
-        self.buf = buf
-        self.pos = pos
-        ok(replies)
+    fun drop() {
+        self.ioClose()
     }
+
+    // Reads and writes go through TLS when the connection is encrypted.
+
+    fun ioWrite(bytes: [UInt8]) -> Result[(), Error] = when self.sec {
+        some(t) -> t.write(bytes)
+        nil -> self.conn.write(bytes)
+    }
+
+    fun ioReadInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.readInto(&buf, max=max)
+        nil -> self.conn.readInto(&buf, max=max)
+    }
+
+    fun ioTryReadInto(inout buf: [UInt8], max: Int) -> Result[Int?, Error] = when self.sec {
+        some(t) -> t.tryReadInto(&buf, max=max)
+        nil -> self.conn.tryReadInto(&buf, max=max)
+    }
+
+    fun ioTrySend(bytes: [UInt8], from: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.trySend(bytes, from=from)
+        nil -> self.conn.trySend(bytes, from=from)
+    }
+
+    fun ioWait(read: Bool, write: Bool, seconds: Double = -1.0) -> Result[(Bool, Bool), Error] = when self.sec {
+        some(t) -> t.wait(read=read, write=write, seconds=seconds)
+        nil -> self.conn.wait(read=read, write=write, seconds=seconds)
+    }
+
+    fun ioTimeout(seconds: Double) {
+        self.conn.setTimeout(seconds)
+    }
+
+    /// Closes the connection, telling the server first when it is encrypted.
+    fun ioClose() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> self.conn.close()
+        }
+    }
+
+    /// Whether the connection looks usable: nothing came that was not asked for (the
+    /// server closing it, for one).
+    fun alive() -> Bool {
+        if self.broken != "" || self.pos < self.buf.count {
+            return false
+        }
+        when self.ioWait(read=true, write=false, seconds=0.0) {
+            ok((r, _)) -> !r
+            err(_) -> false
+        }
+    }
+
+    // ---------- the connection ----------
 
     /// A failed read or write leaves half a reply on the wire: the client stops there.
     fun fail(why: String) -> RedisError {
         self.broken = "{why} (the connection was closed)"
-        self.conn.close()
+        self.ioClose()
         RedisError.io(why)
     }
 
-    /// Sends one command (its words, like `["SET", "k", "v"]`) and returns the reply.
-    ///
-    /// @return the reply, or `err(.server(…))` when the server answers an error.
-    public fun command(words: [String]) -> Result[Reply, RedisError] =
-        self.commandBytes(words.map { it.bytes() })
+    fun protocolError(why: String) -> RedisError {
+        self.broken = "the connection is unusable after a protocol error"
+        self.ioClose()
+        RedisError.protocol(why)
+    }
 
-    /// [Client.command] with words as bytes.
-    public fun commandBytes(words: [[UInt8]]) -> Result[Reply, RedisError] {
-        let r = self.pipelineBytes([words])?[0]
+    /// Sends the commands written in [w], reading replies meanwhile when the server
+    /// sends them before the last command has gone (a large pipeline).
+    fun flush() -> Result[(), RedisError] {
+        if self.broken != "" {
+            self.w.clear()
+            return err(RedisError.io(self.broken))
+        }
+        if !self.pubsubCall && (!self.channels.isEmpty || !self.patterns.isEmpty) {
+            self.w.clear()
+            return err(RedisError.unexpected("the client is subscribed to channels: only subscribe, unsubscribe and nextMessage work until it unsubscribes from all"))
+        }
+        // the replies before these were all read: the buffer starts over
+        if self.pos >= self.buf.count {
+            self.buf.truncate(0)
+            self.pos = 0
+        }
+        let total = self.w.out.count
+        if self.w.sent == 0 && total <= 65536 {
+            if let err(e) = self.ioWrite(self.w.out) {
+                self.w.clear()
+                return err(self.fail(e.message()))
+            }
+        } else {
+            var off = self.w.sent
+            while off < total {
+                let n = when self.ioTrySend(self.w.out, off) {
+                    ok(n) -> n
+                    err(e) -> {
+                        self.w.clear()
+                        return err(self.fail(e.message()))
+                    }
+                }
+                off += n
+                if off >= total {
+                    break
+                }
+                // the server answers while we write: take its replies so it can go on
+                var drained = false
+                loop {
+                    when self.ioTryReadInto(&self.buf, self.readSize) {
+                        ok(some(0)) -> {
+                            self.w.clear()
+                            return err(self.fail("the server closed the connection"))
+                        }
+                        ok(some(_)) -> { drained = true }
+                        ok(nil) -> break
+                        err(e) -> {
+                            self.w.clear()
+                            return err(self.fail(e.message()))
+                        }
+                    }
+                }
+                if n == 0 && !drained {
+                    if let err(e) = self.ioWait(true, true) {
+                        self.w.clear()
+                        return err(self.fail(e.message()))
+                    }
+                }
+            }
+        }
+        self.w.clear()
+        self.awaiting = true
+        ok(())
+    }
+
+    /// Reads more bytes onto the end of the buffer.
+    fun fill() -> Result[(), RedisError] {
+        // a reply that comes within microseconds is taken without the thread sleeping
+        // and waking up again, which takes longer than the reply
+        let looked = self.awaiting && self.spin > 0.0
+        self.awaiting = false
+        if self.pos > 0 && self.pos * 2 >= self.buf.count {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+        if looked {
+            let until = time.now() + self.spin
+            loop {
+                when self.ioTryReadInto(&self.buf, self.readSize) {
+                    ok(some(0)) -> return err(self.fail("the server closed the connection"))
+                    ok(some(_)) -> return ok(())
+                    ok(nil) -> {}
+                    err(e) -> return err(self.fail(e.message()))
+                }
+                if time.now() >= until {
+                    break
+                }
+            }
+        }
+        let slept = time.now()
+        let n = when self.ioReadInto(&self.buf, self.readSize) {
+            ok(n) -> n
+            err(e) -> return err(self.fail(e.message()))
+        }
+        if n == 0 {
+            return err(self.fail("the server closed the connection"))
+        }
+        if looked {
+            let waited = time.now() - slept
+            self.spin = if waited < 0.0003 { (waited * 2.0 + self.spin).min(0.0002) } else { self.spin * 0.5 }
+        }
+        if n == self.readSize && self.readSize < 1048576 {
+            self.readSize *= 4
+        } else if n * 16 < self.readSize && self.readSize > 16384 {
+            self.readSize = 16384
+        }
+        ok(())
+    }
+
+    /// Makes sure `n` bytes from `pos` are in the buffer.
+    fun need(n: Int) -> Result[(), RedisError] {
+        while self.buf.count - self.pos < n {
+            self.fill()?
+        }
+        ok(())
+    }
+
+    /// The next line: its type byte and the position of its `\r` (the line's text is
+    /// `buf[pos + 1..<end]`); `pos` stays at the line.
+    fun line() -> Result[(UInt8, Int), RedisError] {
+        var scan = self.pos
+        loop {
+            let count = self.buf.count
+            var i = scan
+            while i < count {
+                if self.buf[i] == 13 {
+                    if i + 1 < count {
+                        if self.buf[i + 1] != 10 {
+                            return err(self.protocolError("a line that does not end in CRLF"))
+                        }
+                        return ok((self.buf[self.pos], i))
+                    }
+                    break
+                }
+                i += 1
+            }
+            let rel = i - self.pos
+            self.fill()?
+            scan = self.pos + rel
+        }
+        err(self.protocolError("unreachable"))
+    }
+
+    /// The number of a line (`:12`, `$5`, `*3`) whose `\r` is at `end`.
+    fun number(end: Int) -> Result[Int, RedisError] {
+        let n = parseNumber(self.buf, self.pos + 1, end) else {
+            return err(self.protocolError("a bad number in a reply"))
+        }
+        ok(n)
+    }
+
+    /// An error line taken: the server's message.
+    fun errorLine(end: Int) -> RedisError {
+        let m = net.text(self.buf, from=self.pos + 1, to=end) ?? "a server error"
+        self.pos = end + 2
+        RedisError.server(m)
+    }
+
+    /// Takes a reply of another shape than expected, so the next reply is in place.
+    fun other(kind: UInt8, end: Int, what: String) -> Result[(), RedisError] {
+        if kind == 45 {
+            return err(self.errorLine(end))
+        }
+        self.skip()?
+        err(RedisError.unexpected("{what}"))
+    }
+
+    /// Skips one reply, whatever it is.
+    fun skip() -> Result[(), RedisError] {
+        let (kind, end) = self.line()?
+        when kind {
+            43 | 45 | 58 -> { self.pos = end + 2 }
+            36 -> {
+                let n = self.number(end)?
+                self.pos = end + 2
+                if n >= 0 {
+                    self.need(n + 2)?
+                    self.pos += n + 2
+                }
+            }
+            42 -> {
+                let n = self.number(end)?
+                self.pos = end + 2
+                for _ in 0..<n {
+                    self.skip()?
+                }
+            }
+            else -> return err(self.protocolError("unknown reply type {Int(kind)}"))
+        }
+        ok(())
+    }
+
+    // ---------- typed replies ----------
+
+    /// A status reply (`+OK`).
+    fun readStatus(what: String) -> Result[String, RedisError] {
+        let (kind, end) = self.line()?
+        if kind != 43 {
+            self.other(kind, end, "{what} did not answer a status")?
+        }
+        let s = net.text(self.buf, from=self.pos + 1, to=end) ?? ""
+        self.pos = end + 2
+        ok(s)
+    }
+
+    /// An integer reply.
+    fun readInt(what: String) -> Result[Int, RedisError] {
+        // `:digits\r\n` all here
+        let b = self.buf
+        let p = self.pos
+        let count = b.count
+        if p + 3 < count && b[p] == 58 {
+            var i = p + 1
+            let neg = b[i] == 45
+            if neg {
+                i += 1
+            }
+            var n = 0
+            let from = i
+            while i < count && i - from < 18 {
+                let d = Int(b[i]) - 48
+                if d < 0 || d > 9 {
+                    break
+                }
+                n = n * 10 + d
+                i += 1
+            }
+            if i > from && i + 1 < count && b[i] == 13 && b[i + 1] == 10 {
+                self.pos = i + 2
+                return ok(if neg { 0 - n } else { n })
+            }
+        }
+        let (kind, end) = self.line()?
+        if kind != 58 {
+            self.other(kind, end, "{what} did not answer an integer")?
+        }
+        let n = self.number(end)?
+        self.pos = end + 2
+        ok(n)
+    }
+
+    /// The length of a bulk string (-1: none), with `pos` after its line.
+    fun bulkLength(what: String) -> Result[Int, RedisError] {
+        let (kind, end) = self.line()?
+        if kind != 36 {
+            if kind == 42 {
+                // `*-1`: no value either
+                let n = self.number(end)?
+                if n < 0 {
+                    self.pos = end + 2
+                    return ok(-1)
+                }
+            }
+            self.other(kind, end, "{what} did not answer a value")?
+        }
+        let n = self.number(end)?
+        if n > MAX_BULK {
+            return err(self.protocolError("a bulk string of {n} bytes"))
+        }
+        self.pos = end + 2
+        ok(n)
+    }
+
+    /// Where a bulk string that is all in the buffer starts, and its length: `$`, its
+    /// digits, CRLF, the bytes, CRLF. -1 when it is not all here (or is another reply).
+    fun bulkHere() -> (Int, Int) = self.bulkAt(self.pos)
+
+    /// [bulkHere] for a bulk string that begins at `p`.
+    fun bulkAt(p: Int) -> (Int, Int) {
+        let count = self.buf.count
+        if p >= count || self.buf[p] != 36 {
+            return (-1, 0)
+        }
+        var i = p + 1
+        var n = 0
+        while i < count && i - p < 12 {
+            let d = Int(self.buf[i]) - 48
+            if d < 0 || d > 9 {
+                break
+            }
+            n = n * 10 + d
+            i += 1
+        }
+        if i == p + 1 || i + 1 >= count || self.buf[i] != 13 || self.buf[i + 1] != 10 {
+            return (-1, 0)
+        }
+        let start = i + 2
+        if start + n + 2 > count {
+            return (-1, 0)
+        }
+        (start, n)
+    }
+
+    /// A bulk string as text, or nil. A value that is not UTF-8 is taken and refused.
+    fun readText() -> Result[String?, RedisError] {
+        let (start, len) = self.bulkHere()
+        if start >= 0 {
+            self.pos = start + len + 2
+            return when net.text(self.buf, from=start, to=start + len) {
+                some(t) -> ok(some(t))
+                nil -> err(RedisError.unexpected("a value is not UTF-8 text: read it as bytes"))
+            }
+        }
+        let n = self.bulkLength("a value")?
+        if n < 0 {
+            return ok(nil)
+        }
+        self.need(n + 2)?
+        let s = net.text(self.buf, from=self.pos, to=self.pos + n)
+        self.pos += n + 2
+        when s {
+            some(t) -> ok(some(t))
+            nil -> err(RedisError.unexpected("a value is not UTF-8 text: read it as bytes"))
+        }
+    }
+
+    /// A bulk string as bytes, or nil. A large one is read straight into its own list.
+    fun readBytes(what: String) -> Result[[UInt8]?, RedisError] {
+        let n = self.bulkLength(what)?
+        if n < 0 {
+            return ok(nil)
+        }
+        let have = self.buf.count - self.pos
+        if n + 2 <= have || n < 65536 {
+            self.need(n + 2)?
+            let b = self.buf[self.pos:self.pos + n]
+            self.pos += n + 2
+            return ok(some(b))
+        }
+        // the bytes here, then the rest straight from the connection
+        var out: [UInt8] = []
+        out.reserveCapacity(n + 2)
+        out.addAll(self.buf[self.pos:])
+        self.buf.truncate(0)
+        self.pos = 0
+        while out.count < n + 2 {
+            // the value is on its way: take what has come without sleeping in between
+            when self.ioTryReadInto(&out, n + 2 - out.count) {
+                ok(some(0)) -> return err(self.fail("the server closed the connection"))
+                ok(some(_)) -> continue
+                ok(nil) -> {}
+                err(e) -> return err(self.fail(e.message()))
+            }
+            let k = when self.ioReadInto(&out, n + 2 - out.count) {
+                ok(k) -> k
+                err(e) -> return err(self.fail(e.message()))
+            }
+            if k == 0 {
+                return err(self.fail("the server closed the connection"))
+            }
+        }
+        out.truncate(n)
+        // the next reply's first read small again: a large value then comes here, not
+        // into the buffer to be copied out
+        self.readSize = 16384
+        ok(some(out))
+    }
+
+    /// The length of an array reply (-1: none).
+    fun arrayLength(what: String) -> Result[Int, RedisError] {
+        let (kind, end) = self.line()?
+        if kind != 42 {
+            self.other(kind, end, "{what} did not answer an array")?
+        }
+        let n = self.number(end)?
+        self.pos = end + 2
+        ok(n)
+    }
+
+    /// An array of text values (`nil` items become ""). Items that are not text are
+    /// taken, and the reply refused.
+    fun readTexts(what: String) -> Result[[String], RedisError] {
+        let n = self.arrayLength(what)?
+        var out: [String] = []
+        out.reserveCapacity(n.max(0))
+        var bad = ""
+        var invalid = false
+        for _ in 0..<n {
+            // the common case: the whole value is here
+            let (start, len) = self.bulkHere()
+            if start >= 0 {
+                self.pos = start + len + 2
+                out.append(net.textOr(self.buf, start, start + len, &invalid))
+                continue
+            }
+            when self.readText() {
+                ok(some(s)) -> out.append(s)
+                ok(nil) -> out.append("")
+                err(e) -> {
+                    when e {
+                        .unexpected(m) -> { bad = m }
+                        else -> return err(e)
+                    }
+                }
+            }
+        }
+        if invalid {
+            bad = "a value is not UTF-8 text: read it as bytes"
+        }
+        if bad != "" {
+            return err(RedisError.unexpected(bad))
+        }
+        ok(out)
+    }
+
+    /// An array of optional text values (MGET).
+    fun readOptTexts(what: String) -> Result[[String?], RedisError] {
+        let n = self.arrayLength(what)?
+        var out: [String?] = []
+        out.reserveCapacity(n.max(0))
+        var bad = ""
+        var invalid = false
+        for _ in 0..<n {
+            let (start, len) = self.bulkHere()
+            if start >= 0 {
+                self.pos = start + len + 2
+                out.append(some(net.textOr(self.buf, start, start + len, &invalid)))
+                continue
+            }
+            when self.readText() {
+                ok(v) -> out.append(v)
+                err(e) -> {
+                    when e {
+                        .unexpected(m) -> {
+                            bad = m
+                            out.append(nil)
+                        }
+                        else -> return err(e)
+                    }
+                }
+            }
+        }
+        if invalid {
+            bad = "a value is not UTF-8 text: read it as bytes"
+        }
+        if bad != "" {
+            return err(RedisError.unexpected(bad))
+        }
+        ok(out)
+    }
+
+    /// Any reply, as a [Reply] (an error reply too: it is a value here).
+    fun readReply() -> Result[Reply, RedisError] {
+        let p = self.pos
+        if p < self.buf.count {
+            let k = self.buf[p]
+            if k == 58 {
+                return ok(Reply.integer(self.readInt("")?))
+            }
+            if k == 36 {
+                let (start, len) = self.bulkHere()
+                if start >= 0 {
+                    self.pos = start + len + 2
+                    return ok(Reply.bulk(self.buf[start:start + len]))
+                }
+            }
+        }
+        let (kind, end) = self.line()?
+        when kind {
+            43 -> {
+                let s = net.text(self.buf, from=self.pos + 1, to=end) ?? ""
+                self.pos = end + 2
+                ok(Reply.simple(s))
+            }
+            45 -> {
+                let s = net.text(self.buf, from=self.pos + 1, to=end) ?? ""
+                self.pos = end + 2
+                ok(Reply.error(s))
+            }
+            58 -> {
+                let n = self.number(end)?
+                self.pos = end + 2
+                ok(Reply.integer(n))
+            }
+            36 -> {
+                let n = self.number(end)?
+                if n < 0 {
+                    self.pos = end + 2
+                    return ok(Reply.none)
+                }
+                let b = self.readBytes("")? ?? []
+                ok(Reply.bulk(b))
+            }
+            42 -> {
+                let n = self.number(end)?
+                self.pos = end + 2
+                if n < 0 {
+                    return ok(Reply.none)
+                }
+                var items: [Reply] = []
+                items.reserveCapacity(n)
+                for _ in 0..<n {
+                    items.append(self.readReply()?)
+                }
+                ok(Reply.array(items))
+            }
+            else -> err(self.protocolError("unknown reply type {Int(kind)}"))
+        }
+    }
+
+    // ---------- any command ----------
+
+    /// Sends one command and returns the reply.
+    ///
+    /// @param words the command's words, like `["SET", "k", "v"]`.
+    /// @return the reply, or `err(.server(…))` when the server answers an error.
+    public fun command(words: [String]) -> Result[Reply, RedisError] {
+        self.w.command(words)
+        self.flush()?
+        let r = self.readReply()?
         if let .error(m) = r {
             return err(RedisError.server(m))
         }
         ok(r)
     }
 
+    /// [Client.command] with words as bytes.
+    public fun commandBytes(words: [[UInt8]]) -> Result[Reply, RedisError] {
+        self.w.begin(words.count)
+        for x in words {
+            self.w.wordBytes(x)
+        }
+        self.flush()?
+        let r = self.readReply()?
+        if let .error(m) = r {
+            return err(RedisError.server(m))
+        }
+        ok(r)
+    }
+
+    /// Sends several commands in one write (a pipeline) and reads their replies, in
+    /// order. A command the server refuses gives a `Reply.error` in its place; the
+    /// others still run.
+    ///
+    /// @param commands each command's words, like `[["SET", "a", "1"], ["INCR", "n"]]`.
+    public fun pipeline(commands: [[String]]) -> Result[[Reply], RedisError] {
+        for words in commands {
+            self.w.command(words)
+        }
+        self.sendAndRead(commands.count)
+    }
+
+    /// [Client.pipeline] with words as bytes (for values that are not text).
+    public fun pipelineBytes(commands: [[[UInt8]]]) -> Result[[Reply], RedisError] {
+        for words in commands {
+            self.w.begin(words.count)
+            for x in words {
+                self.w.wordBytes(x)
+            }
+        }
+        self.sendAndRead(commands.count)
+    }
+
+    /// Writes commands with `body` and sends them in one round trip: their replies, in
+    /// order (a refused command gives a `Reply.error` in its place).
+    ///
+    /// ```
+    /// let replies = db.pipelined { p ->
+    ///     for i in 0..<1000 {
+    ///         p.command(["INCR", "n"])
+    ///     }
+    /// }?
+    /// ```
+    public fun pipelined(body: (Commands) -> ()) -> Result[[Reply], RedisError] {
+        // the buffer of the last pipeline, unless `body` runs one of its own
+        let p = if self.piping { Commands() } else { self.spare }
+        p.clear()
+        // (a TLS connection sends whole records: it gets the pipeline at the end)
+        if self.broken == "" && self.sec == nil {
+            p.conn = some(self.conn)
+        }
+        self.piping = true
+        body(p)
+        self.piping = false
+        p.conn = nil
+        let w = self.w
+        self.w = p
+        let r = self.sendAndRead(p.count)
+        self.w = w
+        r
+    }
+
+    fun sendAndRead(n: Int) -> Result[[Reply], RedisError] {
+        self.flush()?
+        var replies: [Reply] = []
+        replies.reserveCapacity(n)
+        for _ in 0..<n {
+            replies.append(self.readReply()?)
+        }
+        ok(replies)
+    }
+
     // ---------- the shapes of replies ----------
 
     fun integer(words: [String]) -> Result[Int, RedisError] {
-        when self.command(words)? {
-            .integer(n) -> ok(n)
-            else -> err(RedisError.unexpected("{words[0]} did not answer an integer"))
-        }
+        self.w.command(words)
+        self.flush()?
+        self.readInt(words[0])
     }
 
     fun flag(words: [String]) -> Result[Bool, RedisError] = ok(self.integer(words)? != 0)
 
     fun optText(words: [String]) -> Result[String?, RedisError] {
-        when self.command(words)? {
-            .bulk(b) -> ok(some(textOf(b)?))
-            .none -> ok(nil)
-            else -> err(RedisError.unexpected("{words[0]} did not answer a value"))
-        }
+        self.w.command(words)
+        self.flush()?
+        self.readText()
     }
 
     fun texts(words: [String]) -> Result[[String], RedisError] {
-        when self.command(words)? {
-            .array(items) -> {
-                var out: [String] = []
-                for item in items {
-                    when item {
-                        .bulk(b) -> out.append(textOf(b)?)
-                        else -> return err(RedisError.unexpected("{words[0]} answered an array that is not of values"))
+        self.w.command(words)
+        self.flush()?
+        let n = self.arrayLengthOrNone(words[0])?
+        if n < 0 {
+            return ok([])
+        }
+        self.textsOf(n, words[0])
+    }
+
+    fun arrayLengthOrNone(what: String) -> Result[Int, RedisError] = self.arrayLength(what)
+
+    fun textsOf(n: Int, what: String) -> Result[[String], RedisError] {
+        var out: [String] = []
+        out.reserveCapacity(n)
+        var bad = ""
+        var invalid = false
+        for _ in 0..<n {
+            // the common case: the whole value is here
+            let (start, len) = self.bulkHere()
+            if start >= 0 {
+                self.pos = start + len + 2
+                out.append(net.textOr(self.buf, start, start + len, &invalid))
+                continue
+            }
+            when self.readText() {
+                ok(some(s)) -> out.append(s)
+                ok(nil) -> out.append("")
+                err(e) -> {
+                    when e {
+                        .unexpected(m) -> { bad = m }
+                        else -> return err(e)
                     }
                 }
-                ok(out)
             }
-            .none -> ok([])
-            else -> err(RedisError.unexpected("{words[0]} did not answer an array"))
         }
+        if invalid {
+            bad = "a value is not UTF-8 text: read it as bytes"
+        }
+        if bad != "" {
+            return err(RedisError.unexpected(bad))
+        }
+        ok(out)
     }
 
     // ---------- the server ----------
 
     /// Asks the server whether it is there.
     public fun ping() -> Result[(), RedisError] {
-        let _ = self.command(["PING"])?
+        self.w.begin(1)
+        self.w.word("PING")
+        self.flush()?
+        let _ = self.readStatus("PING")?
         ok(())
     }
 
     /// Closes the connection. Further calls fail with `.io`.
     public fun close() {
         self.broken = "the client was closed"
-        self.conn.close()
+        self.ioClose()
     }
 
     // ---------- strings ----------
@@ -215,15 +1277,21 @@ public class Client {
     ///
     /// @return `err(.unexpected(…))` when the value is not UTF-8 text: read it with
     ///   [Client.getBytes].
-    public fun get(key: String) -> Result[String?, RedisError] = self.optText(["GET", key])
+    public fun get(key: String) -> Result[String?, RedisError] {
+        self.w.begin(2)
+        self.w.word("GET")
+        self.w.word(key)
+        self.flush()?
+        self.readText()
+    }
 
     /// The value at `key` as bytes, or `nil`.
     public fun getBytes(key: String) -> Result[[UInt8]?, RedisError] {
-        when self.command(["GET", key])? {
-            .bulk(b) -> ok(some(b))
-            .none -> ok(nil)
-            else -> err(RedisError.unexpected("GET did not answer a value"))
-        }
+        self.w.begin(2)
+        self.w.word("GET")
+        self.w.word(key)
+        self.flush()?
+        self.readBytes("GET")
     }
 
     /// Stores `value` at `key`.
@@ -240,50 +1308,69 @@ public class Client {
     /// [Client.set] with the value as bytes.
     public fun setBytes(key: String, value: [UInt8], seconds: Int = 0, onlyNew: Bool = false,
         onlyExisting: Bool = false) -> Result[Bool, RedisError] {
-        var words: [[UInt8]] = ["SET".bytes(), key.bytes(), value]
+        var n = 3
         if seconds > 0 {
-            words.append("EX".bytes())
-            words.append(seconds.toString().bytes())
+            n += 2
         }
         if onlyNew {
-            words.append("NX".bytes())
+            n += 1
         }
         if onlyExisting {
-            words.append("XX".bytes())
+            n += 1
         }
-        when self.commandBytes(words)? {
-            .none -> ok(false)
-            else -> ok(true)
+        self.w.begin(n)
+        self.w.word("SET")
+        self.w.word(key)
+        self.w.wordBytes(value)
+        if seconds > 0 {
+            self.w.word("EX")
+            self.w.wordInt(seconds)
         }
+        if onlyNew {
+            self.w.word("NX")
+        }
+        if onlyExisting {
+            self.w.word("XX")
+        }
+        self.flush()?
+        let (kind, end) = self.line()?
+        if kind == 43 {
+            self.pos = end + 2
+            return ok(true)
+        }
+        if kind == 36 || kind == 42 {
+            // `$-1`: NX or XX kept it from being stored
+            let k = self.number(end)?
+            if k < 0 {
+                self.pos = end + 2
+                return ok(false)
+            }
+        }
+        self.other(kind, end, "SET did not answer OK")?
+        ok(false)
     }
 
     /// The values at several keys, `nil` for those without one.
     public fun mget(keys: [String]) -> Result[[String?], RedisError] {
-        var words = ["MGET"]
-        words.addAll(keys)
-        when self.command(words)? {
-            .array(items) -> {
-                var out: [String?] = []
-                for item in items {
-                    when item {
-                        .bulk(b) -> out.append(some(textOf(b)?))
-                        else -> out.append(nil)
-                    }
-                }
-                ok(out)
-            }
-            else -> err(RedisError.unexpected("MGET did not answer an array"))
+        self.w.begin(keys.count + 1)
+        self.w.word("MGET")
+        for k in keys {
+            self.w.word(k)
         }
+        self.flush()?
+        self.readOptTexts("MGET")
     }
 
     /// Stores several keys at once.
     public fun mset(values: [String: String]) -> Result[(), RedisError] {
-        var words = ["MSET"]
+        self.w.begin(1 + 2 * values.count)
+        self.w.word("MSET")
         for (k, v) in values {
-            words.append(k)
-            words.append(v)
+            self.w.word(k)
+            self.w.word(v)
         }
-        let _ = self.command(words)?
+        self.flush()?
+        let _ = self.readStatus("MSET")?
         ok(())
     }
 
@@ -337,12 +1424,73 @@ public class Client {
 
     /// Every field and value of the hash at `key` (empty when missing).
     public fun hGetAll(key: String) -> Result[[String: String], RedisError] {
-        let flat = self.texts(["HGETALL", key])?
+        self.w.begin(2)
+        self.w.word("HGETALL")
+        self.w.word(key)
+        self.flush()?
+        let n = self.arrayLength("HGETALL")?
         var out: [String: String] = [:]
+        out.reserveCapacity(n / 2)
+        var bad = ""
+        var invalid = false
         var i = 0
-        while i + 1 < flat.count {
-            out[flat[i]] = flat[i + 1]
+        while i + 1 < n {
+            let (fs, fl) = self.bulkHere()
+            if fs >= 0 {
+                // both all here (the common case): no optionals in between
+                let (vs, vl) = self.bulkAt(fs + fl + 2)
+                if vs >= 0 {
+                    self.pos = vs + vl + 2
+                    out[net.textOr(self.buf, fs, fs + fl, &invalid)] = net.textOr(self.buf, vs, vs + vl, &invalid)
+                    i += 2
+                    continue
+                }
+                let field = net.text(self.buf, from=fs, to=fs + fl)
+                self.pos = fs + fl + 2
+                // the value is not all here yet
+                let v = self.readText()
+                if let some(f) = field {
+                    when v {
+                        ok(some(x)) -> { out[f] = x }
+                        ok(nil) -> {}
+                        err(e) -> {
+                            when e {
+                                .unexpected(m) -> { bad = m }
+                                else -> return err(e)
+                            }
+                        }
+                    }
+                } else {
+                    bad = "a value is not UTF-8 text: read it as bytes"
+                }
+                i += 2
+                continue
+            }
+            let f = self.readText()
+            let v = self.readText()
+            when (f, v) {
+                (ok(some(x)), ok(some(y))) -> { out[x] = y }
+                (err(e), _) -> {
+                    when e {
+                        .unexpected(m) -> { bad = m }
+                        else -> return err(e)
+                    }
+                }
+                (_, err(e)) -> {
+                    when e {
+                        .unexpected(m) -> { bad = m }
+                        else -> return err(e)
+                    }
+                }
+                else -> {}
+            }
             i += 2
+        }
+        if invalid {
+            bad = "a value is not UTF-8 text: read it as bytes"
+        }
+        if bad != "" {
+            return err(RedisError.unexpected(bad))
         }
         ok(out)
     }
@@ -381,8 +1529,15 @@ public class Client {
     public fun rPop(key: String) -> Result[String?, RedisError] = self.optText(["RPOP", key])
 
     /// The values from index `start` to `stop` (inclusive; -1 is the last).
-    public fun lRange(key: String, start: Int = 0, stop: Int = -1) -> Result[[String], RedisError] =
-        self.texts(["LRANGE", key, start.toString(), stop.toString()])
+    public fun lRange(key: String, start: Int = 0, stop: Int = -1) -> Result[[String], RedisError] {
+        self.w.begin(4)
+        self.w.word("LRANGE")
+        self.w.word(key)
+        self.w.wordInt(start)
+        self.w.wordInt(stop)
+        self.flush()?
+        self.readTexts("LRANGE")
+    }
 
     /// The length of the list at `key` (0 when missing).
     public fun lLen(key: String) -> Result[Int, RedisError] = self.integer(["LLEN", key])
@@ -409,8 +1564,1115 @@ public class Client {
     /// Whether `member` is in the set at `key`.
     public fun sIsMember(key: String, member: String) -> Result[Bool, RedisError] =
         self.flag(["SISMEMBER", key, member])
+
+    fun status(words: [String]) -> Result[(), RedisError] {
+        self.w.command(words)
+        self.flush()?
+        let _ = self.readStatus(words[0])?
+        ok(())
+    }
+
+    /// A number the server writes as text (INCRBYFLOAT, ZINCRBY).
+    fun double(words: [String]) -> Result[Double, RedisError] {
+        let t = self.optText(words)? else {
+            return err(RedisError.unexpected("{words[0]} did not answer a number"))
+        }
+        scoreOf(t)
+    }
+
+    // ---------- more strings ----------
+
+    /// Takes the value at `key` and removes the key (Redis 6.2 and later), or `nil`.
+    public fun getDel(key: String) -> Result[String?, RedisError] = self.optText(["GETDEL", key])
+
+    /// The value at `key`, setting its time to live to `seconds` (Redis 6.2 and later;
+    /// 0: removes the time to live), or `nil`.
+    public fun getEx(key: String, seconds: Int) -> Result[String?, RedisError] =
+        if seconds > 0 { self.optText(["GETEX", key, "EX", seconds.toString()]) } else { self.optText(["GETEX", key, "PERSIST"]) }
+
+    /// Adds `by` to the number at `key` (0 when missing); returns the new number.
+    public fun incrFloat(key: String, by: Double) -> Result[Double, RedisError] =
+        self.double(["INCRBYFLOAT", key, "{by}"])
+
+    /// The length in bytes of the value at `key` (0 when missing).
+    public fun strLen(key: String) -> Result[Int, RedisError] = self.integer(["STRLEN", key])
+
+    /// The bytes `start` to `stop` (inclusive; negative counts from the end) of the value
+    /// at `key`, as text.
+    public fun getRange(key: String, start: Int, stop: Int) -> Result[String, RedisError] =
+        ok(self.optText(["GETRANGE", key, start.toString(), stop.toString()])? ?? "")
+
+    /// Writes `text` into the value at `key` from byte `offset`; returns its new length.
+    public fun setRange(key: String, offset: Int, text: String) -> Result[Int, RedisError] =
+        self.integer(["SETRANGE", key, offset.toString(), text])
+
+    /// Stores several keys only if none of them exists; true when they were stored.
+    public fun msetNew(values: [String: String]) -> Result[Bool, RedisError] {
+        var words = ["MSETNX"]
+        for (k, v) in values {
+            words.append(k)
+            words.append(v)
+        }
+        self.flag(words)
+    }
+
+    // ---------- more keys ----------
+
+    /// The type of the value at `key`: `string`, `list`, `set`, `zset`, `hash`,
+    /// `stream`, or `none` when there is no such key.
+    public fun keyType(key: String) -> Result[String, RedisError] {
+        self.w.command(["TYPE", key])
+        self.flush()?
+        self.readStatus("TYPE")
+    }
+
+    /// Renames `key` to `to`, replacing a key `to` that exists.
+    public fun rename(key: String, to: String) -> Result[(), RedisError] = self.status(["RENAME", key, to])
+
+    /// Renames `key` to `to` unless `to` exists; true when it was renamed.
+    public fun renameNew(key: String, to: String) -> Result[Bool, RedisError] = self.flag(["RENAMENX", key, to])
+
+    /// Sets the time to live of `key` in milliseconds; false when there is no such key.
+    public fun pExpire(key: String, ms: Int) -> Result[Bool, RedisError] = self.flag(["PEXPIRE", key, ms.toString()])
+
+    /// Makes `key` expire at a Unix time (seconds); false when there is no such key.
+    public fun expireAt(key: String, unixSeconds: Int) -> Result[Bool, RedisError] =
+        self.flag(["EXPIREAT", key, unixSeconds.toString()])
+
+    /// The milliseconds `key` has left: -1 when it does not expire, -2 when it does not
+    /// exist.
+    public fun pTtl(key: String) -> Result[Int, RedisError] = self.integer(["PTTL", key])
+
+    /// Removes keys, freeing their memory in the background; returns how many existed.
+    public fun unlink(keys: [String]) -> Result[Int, RedisError] {
+        var words = ["UNLINK"]
+        words.addAll(keys)
+        self.integer(words)
+    }
+
+    /// One step of a walk over the keys (SCAN): the cursor for the next step (0: the walk
+    /// is done) and some keys. A walk sees every key that exists from its start to its
+    /// end, maybe more than once; unlike [keys] it does not hold the server up.
+    ///
+    /// @param cursor 0 to start, then what the last step returned.
+    /// @param pattern only keys that match this glob pattern; empty: all.
+    /// @param count about how many keys a step looks at (the server's default: 10).
+    /// @param ofType only keys of this type (`string`, `hash`, …); empty: all.
+    public fun scan(cursor: Int = 0, pattern: String = "", count: Int = 0, ofType: String = "") -> Result[(Int, [String]), RedisError] {
+        var words = ["SCAN", cursor.toString()]
+        scanOptions(&words, pattern, count)
+        if ofType != "" {
+            words.append("TYPE")
+            words.append(ofType)
+        }
+        let (next, items) = self.scanStep(words)?
+        ok((next, textsOfReplies(items)?))
+    }
+
+    /// Every key that matches `pattern`, by a whole walk of [scan] steps (each key once).
+    public fun scanAll(pattern: String = "", count: Int = 1000, ofType: String = "") -> Result[[String], RedisError] {
+        var seen: Set[String] = Set([])
+        var out: [String] = []
+        var cursor = 0
+        loop {
+            let (next, keys) = self.scan(cursor=cursor, pattern=pattern, count=count, ofType=ofType)?
+            for k in keys {
+                if seen.insert(k) {
+                    out.append(k)
+                }
+            }
+            if next == 0 {
+                break
+            }
+            cursor = next
+        }
+        ok(out)
+    }
+
+    /// One step of a walk over the fields of the hash at `key` ([scan]'s cursor).
+    public fun hScan(key: String, cursor: Int = 0, pattern: String = "", count: Int = 0) -> Result[(Int, [String: String]), RedisError] {
+        var words = ["HSCAN", key, cursor.toString()]
+        scanOptions(&words, pattern, count)
+        let (next, items) = self.scanStep(words)?
+        let texts = textsOfReplies(items)?
+        var out: [String: String] = [:]
+        var i = 0
+        while i + 1 < texts.count {
+            out[texts[i]] = texts[i + 1]
+            i += 2
+        }
+        ok((next, out))
+    }
+
+    /// One step of a walk over the members of the set at `key` ([scan]'s cursor).
+    public fun sScan(key: String, cursor: Int = 0, pattern: String = "", count: Int = 0) -> Result[(Int, [String]), RedisError] {
+        var words = ["SSCAN", key, cursor.toString()]
+        scanOptions(&words, pattern, count)
+        let (next, items) = self.scanStep(words)?
+        ok((next, textsOfReplies(items)?))
+    }
+
+    /// One step of a walk over the members and scores of the sorted set at `key`
+    /// ([scan]'s cursor).
+    public fun zScan(key: String, cursor: Int = 0, pattern: String = "", count: Int = 0) -> Result[(Int, [(String, Double)]), RedisError] {
+        var words = ["ZSCAN", key, cursor.toString()]
+        scanOptions(&words, pattern, count)
+        let (next, items) = self.scanStep(words)?
+        ok((next, pairsWithScores(textsOfReplies(items)?)?))
+    }
+
+    fun scanStep(words: [String]) -> Result[(Int, [Reply]), RedisError] {
+        let r = self.command(words)?
+        if let .array(parts) = r {
+            if parts.count == 2 {
+                if let .array(items) = parts[1] {
+                    let cursor = (textOf(parts[0]) ?? "").parseInt().ok() else {
+                        return err(RedisError.unexpected("{words[0]}: a cursor that is not a number"))
+                    }
+                    return ok((cursor, items))
+                }
+            }
+        }
+        err(RedisError.unexpected("{words[0]} did not answer a cursor and items"))
+    }
+
+    // ---------- the server ----------
+
+    /// The number of keys in the database.
+    public fun dbSize() -> Result[Int, RedisError] = self.integer(["DBSIZE"])
+
+    /// Removes every key of the database.
+    ///
+    /// @param async free the memory in the background.
+    public fun flushDb(async: Bool = false) -> Result[(), RedisError] =
+        if async { self.status(["FLUSHDB", "ASYNC"]) } else { self.status(["FLUSHDB"]) }
+
+    /// The server's report (INFO): `field:value` lines under `# Section` headings.
+    ///
+    /// @param section one section (`server`, `memory`, `replication`, …); empty: the
+    ///   default ones.
+    public fun info(section: String = "") -> Result[String, RedisError] =
+        ok(self.optText(if section == "" { ["INFO"] } else { ["INFO", section] })? ?? "")
+
+    /// Switches the connection to database `db`.
+    public fun selectDb(db: Int) -> Result[(), RedisError] = self.status(["SELECT", db.toString()])
+
+    /// The server's clock, as a Unix time in seconds.
+    public fun serverTime() -> Result[Double, RedisError] {
+        let r = self.command(["TIME"])?
+        if let .array(parts) = r {
+            if parts.count == 2 {
+                let secs = (textOf(parts[0]) ?? "").parseInt().ok() ?? -1
+                let micros = (textOf(parts[1]) ?? "").parseInt().ok() ?? -1
+                if secs >= 0 && micros >= 0 {
+                    return ok(Double(secs) + Double(micros) / 1000000.0)
+                }
+            }
+        }
+        err(RedisError.unexpected("TIME did not answer seconds and microseconds"))
+    }
+
+    // ---------- more hashes ----------
+
+    /// Sets several fields of the hash at `key`; returns how many were new.
+    public fun hSetAll(key: String, values: [String: String]) -> Result[Int, RedisError] {
+        var words = ["HSET", key]
+        for (f, v) in values {
+            words.append(f)
+            words.append(v)
+        }
+        self.integer(words)
+    }
+
+    /// Sets `field` of the hash at `key` only if it has none; true when it was set.
+    public fun hSetNew(key: String, field: String, value: String) -> Result[Bool, RedisError] =
+        self.flag(["HSETNX", key, field, value])
+
+    /// Several fields of the hash at `key`, `nil` for those it has not.
+    public fun hMGet(key: String, fields: [String]) -> Result[[String?], RedisError] {
+        self.w.begin(fields.count + 2)
+        self.w.word("HMGET")
+        self.w.word(key)
+        for f in fields {
+            self.w.word(f)
+        }
+        self.flush()?
+        self.readOptTexts("HMGET")
+    }
+
+    /// Whether the hash at `key` has `field`.
+    public fun hExists(key: String, field: String) -> Result[Bool, RedisError] = self.flag(["HEXISTS", key, field])
+
+    /// The fields of the hash at `key`.
+    public fun hKeys(key: String) -> Result[[String], RedisError] = self.texts(["HKEYS", key])
+
+    /// The values of the hash at `key`.
+    public fun hVals(key: String) -> Result[[String], RedisError] = self.texts(["HVALS", key])
+
+    /// How many fields the hash at `key` has.
+    public fun hLen(key: String) -> Result[Int, RedisError] = self.integer(["HLEN", key])
+
+    /// Adds `by` to the number in `field` of the hash at `key`; returns the new number.
+    public fun hIncrFloat(key: String, field: String, by: Double) -> Result[Double, RedisError] =
+        self.double(["HINCRBYFLOAT", key, field, "{by}"])
+
+    // ---------- more lists ----------
+
+    /// The value at index `index` of the list at `key` (-1: the last), or `nil`.
+    public fun lIndex(key: String, index: Int) -> Result[String?, RedisError] =
+        self.optText(["LINDEX", key, index.toString()])
+
+    /// Replaces the value at index `index` of the list at `key`.
+    public fun lSet(key: String, index: Int, value: String) -> Result[(), RedisError] =
+        self.status(["LSET", key, index.toString(), value])
+
+    /// Removes values equal to `value` from the list at `key`: the first `count` from the
+    /// head (negative: from the tail; 0: all); returns how many.
+    public fun lRem(key: String, value: String, count: Int = 0) -> Result[Int, RedisError] =
+        self.integer(["LREM", key, count.toString(), value])
+
+    /// Keeps only the values from index `start` to `stop` (inclusive) of the list at `key`.
+    public fun lTrim(key: String, start: Int, stop: Int) -> Result[(), RedisError] =
+        self.status(["LTRIM", key, start.toString(), stop.toString()])
+
+    /// Puts `value` before (or after) the first `pivot` in the list at `key`; returns
+    /// the new length, or -1 when there is no `pivot`.
+    public fun lInsert(key: String, pivot: String, value: String, after: Bool = false) -> Result[Int, RedisError] =
+        self.integer(["LINSERT", key, if after { "AFTER" } else { "BEFORE" }, pivot, value])
+
+    /// Takes a value from one end of the list `from` and puts it at one end of `to`
+    /// (Redis 6.2 and later); `nil` when `from` is empty.
+    ///
+    /// @param fromEnd `LEFT` (the head) or `RIGHT` (the tail).
+    /// @param toEnd `LEFT` or `RIGHT`.
+    public fun lMove(from: String, to: String, fromEnd: String = "LEFT", toEnd: String = "RIGHT") -> Result[String?, RedisError] =
+        self.optText(["LMOVE", from, to, fromEnd, toEnd])
+
+    // ---------- blocking pops ----------
+
+    /// Takes the value at the head of the first of `keys` that has one, waiting up to
+    /// `seconds` (0: without limit) for one to be pushed: the key and the value, or `nil`
+    /// when the time ran out.
+    public fun bLPop(keys: [String], seconds: Double = 0.0) -> Result[(String, String)?, RedisError] =
+        self.blockingPop("BLPOP", keys, seconds)
+
+    /// [bLPop] at the tails of the lists.
+    public fun bRPop(keys: [String], seconds: Double = 0.0) -> Result[(String, String)?, RedisError] =
+        self.blockingPop("BRPOP", keys, seconds)
+
+    /// [lMove] that waits up to `seconds` (0: without limit) for `from` to have a value
+    /// (Redis 6.2 and later).
+    public fun bLMove(from: String, to: String, fromEnd: String = "LEFT", toEnd: String = "RIGHT",
+        seconds: Double = 0.0) -> Result[String?, RedisError] {
+        let r = self.blocking(["BLMOVE", from, to, fromEnd, toEnd, "{seconds}"], seconds)?
+        when r {
+            .none -> ok(nil)
+            else -> when textOf(r) {
+                some(t) -> ok(some(t))
+                nil -> err(RedisError.unexpected("BLMOVE did not answer a value"))
+            }
+        }
+    }
+
+    fun blockingPop(name: String, keys: [String], seconds: Double) -> Result[(String, String)?, RedisError] {
+        var words = [name]
+        words.addAll(keys)
+        words.append("{seconds}")
+        let r = self.blocking(words, seconds)?
+        when r {
+            .none -> ok(nil)
+            .array(parts) -> {
+                if parts.count == 2 {
+                    if let some(k) = textOf(parts[0]) {
+                        if let some(v) = textOf(parts[1]) {
+                            return ok(some((k, v)))
+                        }
+                    }
+                }
+                err(RedisError.unexpected("{name} did not answer a key and a value"))
+            }
+            else -> err(RedisError.unexpected("{name} did not answer a key and a value"))
+        }
+    }
+
+    /// A command that may wait `seconds` at the server (0: without limit): the reply may
+    /// take that long on top of the client's own timeout.
+    fun blocking(words: [String], seconds: Double) -> Result[Reply, RedisError] {
+        self.ioTimeout(if seconds <= 0.0 { 0.0 } else { seconds + self.timeout })
+        let r = self.command(words)
+        self.ioTimeout(self.timeout)
+        r
+    }
+
+    // ---------- more sets ----------
+
+    /// How many members the set at `key` has.
+    public fun sCard(key: String) -> Result[Int, RedisError] = self.integer(["SCARD", key])
+
+    /// The members in every one of the sets at `keys`, sorted.
+    public fun sInter(keys: [String]) -> Result[[String], RedisError] = self.setOp("SINTER", keys)
+
+    /// The members in any of the sets at `keys`, sorted.
+    public fun sUnion(keys: [String]) -> Result[[String], RedisError] = self.setOp("SUNION", keys)
+
+    /// The members of the first set at `keys` that are in none of the others, sorted.
+    public fun sDiff(keys: [String]) -> Result[[String], RedisError] = self.setOp("SDIFF", keys)
+
+    fun setOp(name: String, keys: [String]) -> Result[[String], RedisError] {
+        var words = [name]
+        words.addAll(keys)
+        ok((self.texts(words)?).sorted())
+    }
+
+    /// Takes a random member of the set at `key`, or `nil` when it is empty.
+    public fun sPop(key: String) -> Result[String?, RedisError] = self.optText(["SPOP", key])
+
+    /// A random member of the set at `key` (it stays), or `nil`.
+    public fun sRandMember(key: String) -> Result[String?, RedisError] = self.optText(["SRANDMEMBER", key])
+
+    /// Moves `member` from the set `from` to the set `to`; false when it was not in `from`.
+    public fun sMove(from: String, to: String, member: String) -> Result[Bool, RedisError] =
+        self.flag(["SMOVE", from, to, member])
+
+    // ---------- sorted sets ----------
+
+    /// Adds `member` with `score` to the sorted set at `key`, or changes its score;
+    /// true when it is new.
+    public fun zAdd(key: String, member: String, score: Double) -> Result[Bool, RedisError] =
+        self.flag(["ZADD", key, "{score}", member])
+
+    /// Adds members with their scores (or changes their scores); returns how many are new.
+    public fun zAddAll(key: String, members: [String: Double]) -> Result[Int, RedisError] {
+        var words = ["ZADD", key]
+        for (m, score) in members {
+            words.append("{score}")
+            words.append(m)
+        }
+        self.integer(words)
+    }
+
+    /// Removes members of the sorted set at `key`; returns how many were there.
+    public fun zRem(key: String, members: [String]) -> Result[Int, RedisError] {
+        var words = ["ZREM", key]
+        words.addAll(members)
+        self.integer(words)
+    }
+
+    /// The score of `member` in the sorted set at `key`, or `nil`.
+    public fun zScore(key: String, member: String) -> Result[Double?, RedisError] {
+        let t = self.optText(["ZSCORE", key, member])? else {
+            return ok(nil)
+        }
+        ok(some(scoreOf(t)?))
+    }
+
+    /// Adds `by` to the score of `member` (0 when missing); returns the new score.
+    public fun zIncr(key: String, member: String, by: Double = 1.0) -> Result[Double, RedisError] =
+        self.double(["ZINCRBY", key, "{by}", member])
+
+    /// How many members the sorted set at `key` has.
+    public fun zCard(key: String) -> Result[Int, RedisError] = self.integer(["ZCARD", key])
+
+    /// How many members have a score from `min` to `max`.
+    ///
+    /// @param min the lowest score: a number, `-inf`, or `(5` for "more than 5".
+    /// @param max the highest score: a number, `+inf`, or `(9` for "less than 9".
+    public fun zCount(key: String, min: String = "-inf", max: String = "+inf") -> Result[Int, RedisError] =
+        self.integer(["ZCOUNT", key, min, max])
+
+    /// The place of `member` by score (0: the lowest; `reverse`: 0 is the highest), or
+    /// `nil` when it is not in the set.
+    public fun zRank(key: String, member: String, reverse: Bool = false) -> Result[Int?, RedisError] {
+        let r = self.command([if reverse { "ZREVRANK" } else { "ZRANK" }, key, member])?
+        when r {
+            .integer(n) -> ok(some(n))
+            .none -> ok(nil)
+            else -> err(RedisError.unexpected("ZRANK did not answer a number"))
+        }
+    }
+
+    /// The members from place `start` to `stop` (inclusive; -1 is the last) by score,
+    /// lowest first (`reverse`: highest first).
+    public fun zRange(key: String, start: Int = 0, stop: Int = -1, reverse: Bool = false) -> Result[[String], RedisError] =
+        self.texts([if reverse { "ZREVRANGE" } else { "ZRANGE" }, key, start.toString(), stop.toString()])
+
+    /// [zRange] with each member's score.
+    public fun zRangeWithScores(key: String, start: Int = 0, stop: Int = -1, reverse: Bool = false) -> Result[[(String, Double)], RedisError] =
+        pairsWithScores(self.texts([if reverse { "ZREVRANGE" } else { "ZRANGE" }, key, start.toString(), stop.toString(),
+            "WITHSCORES"])?)
+
+    /// The members with a score from `min` to `max` ([zCount]'s form), lowest first
+    /// (`reverse`: highest first).
+    ///
+    /// @param offset how many to skip.
+    /// @param count the most to return; -1: all.
+    public fun zRangeByScore(key: String, min: String = "-inf", max: String = "+inf", offset: Int = 0,
+        count: Int = -1, reverse: Bool = false) -> Result[[String], RedisError] {
+        var words = if reverse { ["ZREVRANGEBYSCORE", key, max, min] } else { ["ZRANGEBYSCORE", key, min, max] }
+        if offset != 0 || count >= 0 {
+            words.append("LIMIT")
+            words.append(offset.toString())
+            words.append(count.toString())
+        }
+        self.texts(words)
+    }
+
+    /// Takes the `count` members with the lowest scores, with their scores.
+    public fun zPopMin(key: String, count: Int = 1) -> Result[[(String, Double)], RedisError] =
+        pairsWithScores(self.texts(["ZPOPMIN", key, count.toString()])?)
+
+    /// Takes the `count` members with the highest scores, with their scores.
+    public fun zPopMax(key: String, count: Int = 1) -> Result[[(String, Double)], RedisError] =
+        pairsWithScores(self.texts(["ZPOPMAX", key, count.toString()])?)
+
+    // ---------- transactions ----------
+
+    /// Runs the commands that `body` writes as one transaction (MULTI … EXEC), in one
+    /// round trip: no other client's command runs between them.
+    ///
+    /// ```
+    /// let replies = db.transaction { tx ->
+    ///     tx.incr("orders")
+    ///     tx.command(["LPUSH", "recent", "order:17"])
+    /// }?
+    /// ```
+    ///
+    /// @return the replies, in order (a command that failed while it ran gives a
+    ///   `Reply.error` in its place); `nil` when a key under [watch] changed, and nothing
+    ///   ran; `err(.server(…))` when the server refused a command before running any.
+    public fun transaction(body: (Commands) -> ()) -> Result[[Reply]?, RedisError] {
+        let p = Commands()
+        body(p)
+        let n = p.count
+        self.w.begin(1)
+        self.w.word("MULTI")
+        self.w.out.addAll(p.out)
+        self.w.count += n
+        self.w.begin(1)
+        self.w.word("EXEC")
+        self.flush()?
+        // EXEC ends a WATCH, whatever it answers
+        self.watching = false
+        var refused = ""
+        for _ in 0..<n + 1 {
+            if let .error(m) = self.readReply()? {
+                if refused == "" {
+                    refused = m
+                }
+            }
+        }
+        when self.readReply()? {
+            .array(items) -> ok(some(items))
+            .none -> ok(nil)
+            .error(m) -> err(RedisError.server(if refused != "" { refused } else { m }))
+            else -> err(RedisError.unexpected("EXEC did not answer the replies"))
+        }
+    }
+
+    /// Watches keys for the next [transaction]: if another client changes one before it,
+    /// the transaction does not run (it returns `nil`), and the caller can read again and
+    /// retry.
+    ///
+    /// ```
+    /// loop {
+    ///     db.watch(["balance"])?
+    ///     let balance = db.get("balance")?.parseInt() ?? 0
+    ///     if db.transaction { tx -> tx.set("balance", "{balance - 10}") }? != nil {
+    ///         break
+    ///     }
+    /// }
+    /// ```
+    public fun watch(keys: [String]) -> Result[(), RedisError] {
+        var words = ["WATCH"]
+        words.addAll(keys)
+        self.status(words)?
+        self.watching = true
+        ok(())
+    }
+
+    /// Stops watching the keys of [watch].
+    public fun unwatch() -> Result[(), RedisError] {
+        self.status(["UNWATCH"])?
+        self.watching = false
+        ok(())
+    }
+
+    // ---------- scripts ----------
+
+    /// Runs a Lua script at the server: [run] with a [Script] sends only its digest.
+    ///
+    /// @param keys the keys the script uses (`KEYS[1]`, …).
+    /// @param args its other arguments (`ARGV[1]`, …).
+    /// @return the script's reply; `err(.server(…))` when it failed.
+    public fun eval(source: String, keys: [String] = [], args: [String] = []) -> Result[Reply, RedisError] =
+        self.command(scriptWords("EVAL", source, keys, args))
+
+    /// Runs the script whose SHA-1 digest is `sha` (loaded before with [scriptLoad] or
+    /// [eval]).
+    public fun evalSha(sha: String, keys: [String] = [], args: [String] = []) -> Result[Reply, RedisError] =
+        self.command(scriptWords("EVALSHA", sha, keys, args))
+
+    /// Runs `script`: by its digest, and with its source only when the server does not
+    /// have it yet (after a restart, or the first time).
+    public fun run(script: Script, keys: [String] = [], args: [String] = []) -> Result[Reply, RedisError] {
+        when self.evalSha(script.sha, keys=keys, args=args) {
+            ok(r) -> ok(r)
+            err(e) -> {
+                if let .server(m) = e {
+                    if m.startsWith("NOSCRIPT") {
+                        return self.eval(script.source, keys=keys, args=args)
+                    }
+                }
+                err(e)
+            }
+        }
+    }
+
+    /// Loads a script into the server's cache without running it; returns its digest.
+    public fun scriptLoad(source: String) -> Result[String, RedisError] {
+        let r = self.command(["SCRIPT", "LOAD", source])?
+        let sha = textOf(r) else {
+            return err(RedisError.unexpected("SCRIPT LOAD did not answer a digest"))
+        }
+        ok(sha)
+    }
+
+    // ---------- publish and subscribe ----------
+
+    /// Sends `message` to the clients subscribed to `channel`; returns how many got it.
+    public fun publish(channel: String, message: String) -> Result[Int, RedisError] =
+        self.integer(["PUBLISH", channel, message])
+
+    /// Subscribes to channels: [nextMessage] then gives what is published to them. While
+    /// subscribed, the client runs no other command: use a client of its own for
+    /// subscriptions.
+    public fun subscribe(channels: [String]) -> Result[(), RedisError] = self.pubsub("SUBSCRIBE", channels)
+
+    /// Subscribes to the channels that match glob patterns (`news.*`).
+    public fun pSubscribe(patterns: [String]) -> Result[(), RedisError] = self.pubsub("PSUBSCRIBE", patterns)
+
+    /// Unsubscribes from channels; with none given, from every channel. The client runs
+    /// other commands again once it has no channel and no pattern left.
+    public fun unsubscribe(channels: [String] = []) -> Result[(), RedisError] = self.pubsub("UNSUBSCRIBE", channels)
+
+    /// Unsubscribes from patterns; with none given, from every pattern.
+    public fun pUnsubscribe(patterns: [String] = []) -> Result[(), RedisError] = self.pubsub("PUNSUBSCRIBE", patterns)
+
+    /// Sends a (un)subscribe command and reads its confirmations: one per name, or per
+    /// subscription it ends when no name is given.
+    fun pubsub(name: String, names: [String]) -> Result[(), RedisError] {
+        let unsub = name.startsWith("UN") || name.startsWith("PUN")
+        let patterns = name.startsWith("P")
+        let have = if patterns { self.patterns.count } else { self.channels.count }
+        if unsub && names.isEmpty && have == 0 {
+            return ok(())
+        }
+        var words = [name]
+        words.addAll(names)
+        self.pubsubCall = true
+        let sent = self.flushWords(words)
+        self.pubsubCall = false
+        sent?
+        var left = if names.isEmpty { have } else { names.count }
+        let kind = name.lowercased()
+        while left > 0 {
+            let r = self.readReply()?
+            if let .error(m) = r {
+                return err(RedisError.server(m))
+            }
+            if self.takeMessage(r) {
+                continue
+            }
+            let parts = when r {
+                .array(ps) -> ps
+                else -> return err(RedisError.unexpected("{name} did not answer a confirmation"))
+            }
+            if parts.count != 3 || textOf(parts[0]) != some(kind) {
+                return err(RedisError.unexpected("{name} did not answer a confirmation"))
+            }
+            let what = textOf(parts[1]) ?? ""
+            if patterns {
+                if unsub { let _ = self.patterns.remove(what) } else { let _ = self.patterns.insert(what) }
+            } else {
+                if unsub { let _ = self.channels.remove(what) } else { let _ = self.channels.insert(what) }
+            }
+            left -= 1
+        }
+        ok(())
+    }
+
+    fun flushWords(words: [String]) -> Result[(), RedisError] {
+        self.w.command(words)
+        self.flush()
+    }
+
+    /// Keeps `r` for [nextMessage] when it is a published message.
+    fun takeMessage(r: Reply) -> Bool {
+        if let some(m) = messageOf(r) {
+            self.pending.append(m)
+            return true
+        }
+        false
+    }
+
+    /// The next message published to a channel subscribed to, waiting up to `seconds`
+    /// for one (negative: without limit); `nil` when none came in time.
+    public fun nextMessage(seconds: Double = -1.0) -> Result[Message?, RedisError] {
+        if !self.pending.isEmpty {
+            return ok(some(self.pending.removeAt(0)))
+        }
+        if self.channels.isEmpty && self.patterns.isEmpty {
+            return err(RedisError.unexpected("nextMessage: the client is not subscribed to any channel"))
+        }
+        let until = time.now() + seconds
+        loop {
+            if self.pos >= self.buf.count {
+                let left = if seconds < 0.0 { -1.0 } else { (until - time.now()).max(0.0) }
+                let (readable, _) = when self.ioWait(read=true, write=false, seconds=left) {
+                    ok(rw) -> rw
+                    err(e) -> return err(self.fail(e.message()))
+                }
+                if !readable {
+                    return ok(nil)
+                }
+            }
+            let r = self.readReply()?
+            if let some(m) = messageOf(r) {
+                return ok(some(m))
+            }
+            // a late confirmation, or a pong: not a message
+            if seconds >= 0.0 && time.now() >= until {
+                return ok(nil)
+            }
+        }
+        ok(nil)
+    }
 }
 
-/// The bytes of a value as text.
-fun textOf(b: [UInt8]) -> Result[String, RedisError] =
-    net.text(b).orErr(RedisError.unexpected("a value is not UTF-8 text: read it as bytes"))
+/// A message published to a channel ([Client.nextMessage]).
+public struct Message {
+    /// the channel it was published to
+    channel: String
+    /// the pattern it matched ([Client.pSubscribe]); empty for a channel subscribed to
+    pattern: String
+    /// what was published
+    payload: [UInt8]
+
+    /// The payload as text, or `nil` when it is not UTF-8.
+    fun text() -> String? = net.text(self.payload)
+}
+
+/// The message in a reply of a subscribed connection, or `nil` when it is another one.
+fun messageOf(r: Reply) -> Message? {
+    let parts = when r {
+        .array(ps) -> ps
+        else -> return nil
+    }
+    let kind = textOf(parts[0]) ?? ""
+    if kind == "message" && parts.count == 3 {
+        if let .bulk(b) = parts[2] {
+            return some(Message(channel=textOf(parts[1]) ?? "", pattern="", payload=b))
+        }
+    }
+    if kind == "pmessage" && parts.count == 4 {
+        if let .bulk(b) = parts[3] {
+            return some(Message(channel=textOf(parts[2]) ?? "", pattern=textOf(parts[1]) ?? "", payload=b))
+        }
+    }
+    nil
+}
+
+/// A Lua script for [Client.run], with its SHA-1 digest worked out once.
+public class Script {
+    let source: String
+    let sha: String
+}
+
+/// A [Script] of `source`.
+///
+/// ```
+/// let take = redis.script("local n = redis.call('GET', KEYS[1]) redis.call('DEL', KEYS[1]) return n")
+/// let value = db.run(take, keys=["token"])?
+/// ```
+public fun script(source: String) -> Script = Script(source=source, sha=crypto.hex(crypto.sha1(source.bytes())))
+
+/// The words of EVAL / EVALSHA.
+fun scriptWords(name: String, body: String, keys: [String], args: [String]) -> [String] {
+    var words = [name, body, keys.count.toString()]
+    words.addAll(keys)
+    words.addAll(args)
+    words
+}
+
+fun scanOptions(inout words: [String], pattern: String, count: Int) {
+    if pattern != "" {
+        words.append("MATCH")
+        words.append(pattern)
+    }
+    if count > 0 {
+        words.append("COUNT")
+        words.append(count.toString())
+    }
+}
+
+/// The text of a status or bulk reply.
+fun textOf(r: Reply) -> String? = when r {
+    .bulk(b) -> net.text(b)
+    .simple(s) -> some(s)
+    else -> nil
+}
+
+/// The texts of bulk replies.
+fun textsOfReplies(items: [Reply]) -> Result[[String], RedisError] {
+    var out: [String] = []
+    for r in items {
+        let t = textOf(r) else {
+            return err(RedisError.unexpected("an item is not UTF-8 text"))
+        }
+        out.append(t)
+    }
+    ok(out)
+}
+
+/// A score as Redis writes it (`1.5`, `inf`, `-inf`).
+fun scoreOf(t: String) -> Result[Double, RedisError] =
+    when t.parseDouble() {
+        ok(x) -> ok(x)
+        err(_) -> err(RedisError.unexpected("a score that is not a number: {t}"))
+    }
+
+/// Member, score, member, score, … as pairs.
+fun pairsWithScores(texts: [String]) -> Result[[(String, Double)], RedisError] {
+    var out: [(String, Double)] = []
+    var i = 0
+    while i + 1 < texts.count {
+        out.append((texts[i], scoreOf(texts[i + 1])?))
+        i += 2
+    }
+    ok(out)
+}
+
+// ---------- pool ----------
+
+/// Up to `size` connections to the server at `addr`, opened as they are needed and
+/// shared by the tasks of a program ([Pool.with]). The parameters are [connect]'s; one
+/// connection is opened now, to check them.
+///
+/// @param size the most connections open at once.
+/// @param maxLifetime the most seconds a connection is used before it is replaced; 0:
+///   no limit.
+/// @param waitTimeout the most seconds a [Pool.with] waits for a connection when all are
+///   in use; 0: without limit.
+public fun pool(addr: String = "127.0.0.1:6379", password: String = "", username: String = "", db: Int = 0,
+    timeout: Double = 10.0, secure: Bool = false, tlsRoots: String = "", tlsInsecure: Bool = false, size: Int = 10,
+    maxLifetime: Double = 3600.0, waitTimeout: Double = 0.0) -> Result[Pool, RedisError] =
+        makePool(Settings(addr=addr, password=password, username=username, db=db, timeout=timeout, secure=secure,
+            tlsRoots=tlsRoots, tlsInsecure=tlsInsecure), size, maxLifetime, waitTimeout)
+
+/// [pool] with a URL of [connectUrl]'s form.
+public fun poolUrl(url: String, size: Int = 10, timeout: Double = 10.0, maxLifetime: Double = 3600.0,
+    waitTimeout: Double = 0.0) -> Result[Pool, RedisError] =
+        makePool(parseUrl(url, timeout)?, size, maxLifetime, waitTimeout)
+
+fun makePool(s: Settings, size: Int, maxLifetime: Double, waitTimeout: Double) -> Result[Pool, RedisError] {
+    if size < 1 {
+        panic("redis.pool: size {size}: a pool needs at least one connection")
+    }
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for _ in 0..<size {
+        slots.append(Mutex(Slot()))
+        busy.append(Atomic(false))
+    }
+    let p = Pool(settings=s, size=size, maxLifetime=maxLifetime, waitTimeout=waitTimeout, slots=slots, busy=busy,
+        wake=Channel[Int]())
+    p.with { _ -> ok(()) }?
+    ok(p)
+}
+
+/// A connection of a [Pool], when it was opened, and when it was last given back.
+class Slot {
+    client: Client? = nil
+    opened: Double = 0.0
+    used: Double = 0.0
+}
+
+/// What a [Pool] holds at one moment ([Pool.stats]).
+public struct PoolStats {
+    /// The most connections (the pool's `size`).
+    size: Int
+    /// The connections open now, in use or not.
+    open: Int
+    /// The connections in a [Pool.with] now.
+    inUse: Int
+    /// The connections opened since the pool was made: more than `open` when some were
+    /// replaced (closed by the server, broken, or past `maxLifetime`).
+    opened: Int
+    /// How many times a [Pool.with] waited because every connection was in use.
+    waited: Int
+}
+
+/// Connections to one server, shared by the tasks of a program: each [with] takes a
+/// connection that is not in use (opening one when there are fewer than `size`), runs
+/// its closure with it, and gives it back. Made by [pool] or [poolUrl].
+///
+/// ```
+/// let cache = redis.poolUrl(env.var("REDIS_URL") ?? "redis://127.0.0.1:6379", size=8)?
+/// scope {
+///     for id in ids {
+///         spawn {
+///             cache.with { db -> db.incr("seen:{id}") }
+///         }
+///     }
+/// }
+/// ```
+///
+/// A connection is given back as it was taken: a [Client.watch] still in force is
+/// ended, and a connection left subscribed to channels is closed (use a [Client] of its
+/// own for subscriptions). A [Client.selectDb] stays with the connection: pass `db` to
+/// [pool] instead.
+///
+/// A connection that broke, that the server closed while it was not in use, or that is
+/// older than `maxLifetime` is replaced by a new one. The pool closes its connections
+/// when it is no longer used, or at [close].
+///
+/// A `with` inside another `with` of the same pool takes a second connection: with
+/// every connection in use, it waits for itself.
+public class Pool {
+    let settings: Settings
+    let size: Int
+    let maxLifetime: Double
+    let waitTimeout: Double
+    let slots: [Mutex[Slot]]
+    /// Whether each slot is taken by a [with]: taken and given back with an atomic
+    /// instruction, so that callers do not wait for each other's lock.
+    let busy: [Atomic[Bool]]
+    /// The callers that wait for a slot and have not been sent a wake-up yet.
+    let waiting: Atomic[Int] = Atomic(0)
+    /// Wake-ups for the callers that wait: one is sent for each count taken from
+    /// [waiting], so none is lost and none is left over.
+    let wake: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nOpen: Atomic[Int] = Atomic(0)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nWaited: Atomic[Int] = Atomic(0)
+
+    /// Takes a slot not in use, the first one free, so that a quiet program keeps using
+    /// few connections; -1 when all are in use.
+    fun claim() -> Int {
+        for i in 0..<self.size {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    /// Gives slot `i` back: to a caller that waits for one, which gets it through
+    /// [wake], else to the free slots.
+    fun giveBack(i: Int) {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                break
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                self.wake.send(i)
+                return
+            }
+        }
+        // a read-modify-write, not a store: a caller that counted itself in [waiting]
+        // after the look above then finds the slot free
+        let _ = self.busy[i].compareSwap(true, false)
+    }
+
+    /// Takes back this caller's count in [waiting]; when a giver took it already and
+    /// sent a slot, passes that slot on.
+    fun stopWaiting() {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                self.giveBack(self.wake.receive() ?? 0)
+                return
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                return
+            }
+        }
+    }
+
+    /// Takes a slot, waiting while all are in use (up to `waitTimeout`).
+    fun acquire() -> Result[Int, RedisError] {
+        let first = self.claim()
+        if first >= 0 {
+            return ok(first)
+        }
+        let _ = self.nWaited.add(1)
+        let until = time.now() + self.waitTimeout
+        // counted before looking again: a slot given back after the look comes to us
+        let _ = self.waiting.add(1)
+        let i = self.claim()
+        if i >= 0 || self.closed.load() {
+            self.stopWaiting()
+            return if i >= 0 { ok(i) } else { err(RedisError.pool("the pool is closed")) }
+        }
+        var got = -1
+        if self.waitTimeout <= 0.0 {
+            got = self.wake.receive() ?? -1
+        } else {
+            // a channel has no timeout: look again after a nap that grows to 1 ms
+            var nap = 0.00005
+            while got < 0 {
+                select {
+                    j = self.wake.receive() -> { got = j ?? -1 }
+                    else -> {
+                        if time.now() >= until {
+                            self.stopWaiting()
+                            return err(RedisError.pool("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+                        }
+                        time.sleep(nap)
+                        nap = (nap * 2.0).min(0.001)
+                    }
+                }
+            }
+        }
+        if self.closed.load() {
+            self.giveBack(got)
+            return err(RedisError.pool("the pool is closed"))
+        }
+        ok(got)
+    }
+
+    /// Closes a slot's connection.
+    fun discard(s: Slot) {
+        if let some(c) = s.client {
+            c.close()
+            s.client = nil
+            let _ = self.nOpen.add(-1)
+        }
+    }
+
+    /// Runs `body` with a connection of the pool, and gives the connection back when it
+    /// returns (also when it panics). Waits while every connection is in use.
+    ///
+    /// @return what `body` returned; `err(.connect(…))` when a new connection was needed
+    ///   and could not be opened; `err(.pool(…))` when the pool is closed or no
+    ///   connection was free within `waitTimeout`.
+    public fun with[R](body: (Client) -> Result[R, RedisError]) -> Result[R, RedisError] {
+        if self.closed.load() {
+            return err(RedisError.pool("the pool is closed"))
+        }
+        let i = self.acquire()?
+        defer {
+            self.giveBack(i)
+        }
+        self.slots[i].with { inout s ->
+            let now = time.now()
+            if let some(c) = s.client {
+                let old = self.maxLifetime > 0.0 && now - s.opened > self.maxLifetime
+                // looking costs a call to the system: only after a second unused
+                if old || c.broken != "" || now - s.used > 1.0 && !c.alive() {
+                    self.discard(s)
+                } else if c.watching && c.unwatch().isErr() {
+                    // left so by a closure that panicked
+                    self.discard(s)
+                }
+            }
+            if s.client == nil {
+                let c = open(self.settings)?
+                // a pool serves several tasks: a read that spins before it sleeps
+                // ([Client.fill]) takes the processor from them and from the server
+                c.spin = 0.0
+                s.client = some(c)
+                s.opened = now
+                let _ = self.nOpen.add(1)
+                let _ = self.nOpened.add(1)
+            }
+            let c = s.client ?? panic("pool: no connection")
+            let r = body(c)
+            let subscribed = !c.channels.isEmpty || !c.patterns.isEmpty
+            if c.broken == "" && !subscribed && c.watching && c.unwatch().isErr() {
+                self.discard(s)
+            } else if c.broken != "" || subscribed || self.closed.load() {
+                self.discard(s)
+            } else {
+                s.used = time.now()
+            }
+            r
+        }
+    }
+
+    /// [Client.get] on a connection of the pool.
+    public fun get(key: String) -> Result[String?, RedisError] = self.with { db -> db.get(key) }
+
+    /// [Client.set] on a connection of the pool.
+    public fun set(key: String, value: String, seconds: Int = 0) -> Result[Bool, RedisError] =
+        self.with { db -> db.set(key, value, seconds=seconds) }
+
+    /// [Client.del] on a connection of the pool.
+    public fun del(keys: [String]) -> Result[Int, RedisError] = self.with { db -> db.del(keys) }
+
+    /// [Client.incr] on a connection of the pool.
+    public fun incr(key: String, by: Int = 1) -> Result[Int, RedisError] = self.with { db -> db.incr(key, by=by) }
+
+    /// [Client.command] on a connection of the pool.
+    public fun command(words: [String]) -> Result[Reply, RedisError] = self.with { db -> db.command(words) }
+
+    /// [Client.pipelined] on a connection of the pool.
+    public fun pipelined(body: (Commands) -> ()) -> Result[[Reply], RedisError] = self.with { db -> db.pipelined(body) }
+
+    /// [Client.transaction] on a connection of the pool.
+    public fun transaction(body: (Commands) -> ()) -> Result[[Reply]?, RedisError] =
+        self.with { db -> db.transaction(body) }
+
+    /// [Client.publish] on a connection of the pool.
+    public fun publish(channel: String, message: String) -> Result[Int, RedisError] =
+        self.with { db -> db.publish(channel, message) }
+
+    /// How many connections are open, in use, and were opened, and how often a caller
+    /// waited.
+    public fun stats() -> PoolStats =
+        PoolStats(size=self.size, open=self.nOpen.load(), inUse=self.busy.filter { b -> b.load() }.count,
+            opened=self.nOpened.load(), waited=self.nWaited.load())
+
+    /// Closes the connections not in use now, and each one in use when it is given
+    /// back. A [with] after this returns `err(.pool(…))`. Closing a closed pool does
+    /// nothing.
+    public fun close() {
+        self.closed.store(true)
+        for i in 0..<self.size {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s -> self.discard(s) }
+                self.giveBack(i)
+            }
+        }
+    }
+}
+
+/// The number written in `buf[from..<to]` (an optional `-`, then digits), or `nil`.
+fun parseNumber(buf: [UInt8], from: Int, to: Int) -> Int? {
+    if from >= to || to - from > 20 {
+        return nil
+    }
+    var i = from
+    let negative = buf[i] == 45
+    if negative {
+        i += 1
+        if i == to {
+            return nil
+        }
+    }
+    var n = 0
+    while i < to {
+        let d = Int(buf[i]) - 48
+        if d < 0 || d > 9 {
+            return nil
+        }
+        if n > (Int.MAX - d) / 10 {
+            return nil
+        }
+        n = n * 10 + d
+        i += 1
+    }
+    some(if negative { 0 - n } else { n })
+}
