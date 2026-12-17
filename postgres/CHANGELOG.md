@@ -10,6 +10,10 @@
   (`tls-server-end-point`), so a server in the middle cannot pass it on;
   `channel_binding=require` refuses any login without it.
 - MD5 login.
+- Unix sockets, as libpq names them: a directory (`/var/run/postgresql`, or
+  `/tmp:5433`) or the socket file as `addr`; `%2F…` as a URL's host, or `?host=/dir`
+  (and `?port=`). TLS is not used over them, as with libpq. Needs suraes 0.3's
+  `std.net`.
 
 ## 0.2.0
 

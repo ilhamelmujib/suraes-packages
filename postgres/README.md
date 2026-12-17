@@ -35,7 +35,7 @@ PostgreSQL 10 or later.
 
 | | |
 |---|---|
-| Connect | `postgres.connect(addr=, user=, password=, database=, timeout=, readTimeout=, options=, statementCache=)` or `postgres.connectUrl("postgres://user:pass@host:5432/db?application_name=api")`. Login with SCRAM-SHA-256 (with channel binding over TLS), MD5 or cleartext |
+| Connect | `postgres.connect(addr=, user=, password=, database=, timeout=, readTimeout=, options=, statementCache=)` or `postgres.connectUrl("postgres://user:pass@host:5432/db?application_name=api")`. A unix socket as libpq names it: `addr="/var/run/postgresql"` (the directory; `/tmp:5433` with a port) or the socket file, `postgres://user@%2Fvar%2Frun%2Fpostgresql/db`, or `?host=/var/run/postgresql`. Login with SCRAM-SHA-256 (with channel binding over TLS), MD5 or cleartext |
 | TLS | `sslmode=` `disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, `verify-full`; `sslrootcert=` a PEM file or `system`; `channel_binding=` `disable`, `prefer`, `require`. Parameters of `connect` and `pool` too; `db.encrypted()` |
 | Queries | `query(sql, params)` → `Rows`, `queryRow` (one row, or `.noRows`), `execute` (rows changed), `batch(sql)` (several statements, no parameters) |
 | Parameters | `$1`, `$2`, … from a `[Value]`: `.null` `.bool` `.int` `.double` `.text` `.bytes`. A value is never pasted into the SQL. `quoteIdent` and `quoteLiteral` are for names you build into SQL yourself |
@@ -224,6 +224,10 @@ Encryption costs this package about 5–13% (point 334 → 378 ms; rows 177 → 
 records are sealed and opened with the processor's AES instructions (arm64 and
 x86-64) at over 2 GB/s.
 
+Over the server's unix socket on the same Linux setup (`?host=/var/run/postgresql`;
+best of 3 runs), against libpq: point **263** / 457, rows **166** / 247, rows-named
+**173** / 285, insert **140** / 238, pipeline **13.9** / 14.4, copy **30.1** / 41.1.
+
 ### Pool
 
 16 callers share 8 connections: pgxpool (Go), deadpool-postgres 0.14 on tokio's
@@ -258,7 +262,7 @@ Not yet:
 
 - No TLS 1.2 (PostgreSQL 12 and later with OpenSSL 1.1.1 or later speak TLS 1.3), no
   client certificates (`sslcert`, `sslkey`), no `sslnegotiation=direct`.
-- No unix sockets, no GSSAPI or Kerberos login, no `COPY … FROM` of binary format, and
+- No GSSAPI or Kerberos login, no `COPY … FROM` of binary format, and
   no replication protocol.
 
 ## Tests
@@ -270,7 +274,9 @@ PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes test  # and against a serve
 
 `tests/tls_test.sur` needs a server with `ssl=on`: `PG_TLS_URL` (as `PG_URL`), and
 `PG_TLS_CA`, the root that signed the server's certificate (made for `127.0.0.1`);
-`PG_MD5_URL`, if set, a user that logs in with MD5.
+`PG_MD5_URL`, if set, a user that logs in with MD5. `tests/unix_test.sur` needs
+`PG_SOCKET_DIR`, the directory of the server's socket (`PG_SOCKET_PASSWORD` if it asks
+for one).
 
 The live tests use temporary tables only and leave the database's own tables alone.
 
