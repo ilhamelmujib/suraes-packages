@@ -17,7 +17,9 @@
   back and reported, the query log removed. Broken connections, ones the server
   closed while idle, and ones older than `maxLifetime` are replaced. `transaction`,
   `execute`, `batch`, `queryAs`, `stats()`, `close()`. New error `PgError.pool`.
-  Benchmarked against pgxpool, deadpool-postgres, psycopg_pool, and node-postgres.
+  Taking and giving back a connection takes no lock, and a connection given back
+  while callers wait goes straight to the first of them. Benchmarked against pgxpool,
+  deadpool-postgres, psycopg_pool, and node-postgres.
 - Faster: a read looks for the reply briefly before sleeping (a small round trip is a
   third shorter); binary numbers and the strs of text columns are made as each row
   arrives; the cells of a result and the read buffer get their room at once; a
