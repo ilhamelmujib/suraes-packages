@@ -197,13 +197,15 @@ multi-threaded runtime (Rust), psycopg_pool with threads (Python), and node-post
 | pool-point: 32,000 one-row queries | **177.5** | 232.2 | 198.2 | 1722 | 295.5 |
 | pool-rows: 3,200 × 100 rows into structs | **34.4** | 41.4 | 36.0 | 179 | 85.5 |
 
-- On macOS a suraes task is a lightweight task that suraes switches itself, on one
+- On macOS and Linux a suraes task is a lightweight task that suraes switches itself, on one
   thread per core, as Go and tokio do; a caller that waits for a connection or a reply
   costs no system thread. The pool takes no lock: a connection that comes back is
   handed straight to the caller that waited longest.
-- These numbers need suraes 0.3's runtime. On Linux and Windows a suraes task is still
-  a thread of the system; with tasks as threads (`SURAES_TASKS=threads`) pool-point
-  takes about 209 ms on the same machine.
+- These numbers need suraes 0.3's runtime. With a thread per task
+  (`SURAES_TASKS=threads`, and on Windows) pool-point takes about 209 ms.
+- On Linux (arm64, in Docker on the same machine, the server in a container beside
+  it): suraes 238 / 40.8 ms, deadpool-postgres 268 / 45.3, pgxpool 325 / 56.2,
+  node-postgres 441 / 110 (pool-point / pool-rows, median of 3 rounds).
 
 To run them, with `PG_URL=postgres://user:pass@127.0.0.1:5432/db`: `suraes run` in
 `bench/suraes` and `bench/suraes-pool`, `go run .` in `bench/go` and `bench/go-pool`,
