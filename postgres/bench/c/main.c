@@ -57,6 +57,26 @@ static void rows(void) {
     }
 }
 
+/* the same rows, each value found by its column's name (PQfnumber), as the
+   suraes client's r.int("id") does */
+static void rows_named(void) {
+    for (int k = 0; k < 10; k++) {
+        PGresult *r = PQexecPrepared(db, "rows", 0, NULL, NULL, NULL, 0);
+        check(db, r, PGRES_TUPLES_OK);
+        long sum = 0;
+        int n = PQntuples(r);
+        for (int i = 0; i < n; i++) {
+            sum += atol(PQgetvalue(r, i, PQfnumber(r, "id")));
+            volatile const char *name = PQgetvalue(r, i, PQfnumber(r, "name"));
+            volatile double price = strtod(PQgetvalue(r, i, PQfnumber(r, "price")), NULL);
+            volatile int ok = PQgetvalue(r, i, PQfnumber(r, "ok"))[0] == 't';
+            (void)name; (void)price; (void)ok;
+        }
+        if (sum != 5000050000L) exit(3);
+        PQclear(r);
+    }
+}
+
 static void insert_one(int i, int pipelined) {
     char a[32], b[48], c[48];
     snprintf(a, sizeof a, "%d", i);
@@ -142,6 +162,7 @@ int main(void) {
     PQclear(PQprepare(db, "ins", "insert into bench_items values ($1, $2, $3, $4)", 0, NULL));
     best("point", point);
     best("rows", rows);
+    best("rows-named", rows_named);
     best("insert", insert);
     best("pipeline", pipeline);
     best("copy", copy);
