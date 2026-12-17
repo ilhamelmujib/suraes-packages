@@ -1,16 +1,70 @@
-# suraes packages
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg" width="100%">
+</picture>
+</p>
 
-The official packages of [suraes](https://github.com/ilhamelmujib/suraes): libraries a
-project adds when it needs them, written and checked by the suraes project to the same
-rules as the standard library. The standard library holds what nearly every program
-needs; anything named after a product (Redis, Postgres, S3) is a package here.
+<p align="center">
+  <img alt="written in pure suraes" src="https://img.shields.io/badge/written%20in-pure%20suraes-c9a45c?style=flat-square">
+  <img alt="no C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
+  <img alt="TLS 1.3" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
+  <a href="LICENSE"><img alt="license Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
+</p>
 
-| Package | What | Add it |
-|---|---|---|
-| [redis](redis/) | Redis client: strings, hashes, lists, sets, pipelines | `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.1.0 --dir redis` |
-| [postgres](postgres/) | PostgreSQL client: parameters, transactions, migrations, pipelines, COPY, LISTEN/NOTIFY | `suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.1.0 --dir postgres` |
+<p align="center">
+  The official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: database clients written in suraes,<br>
+  with no C library and no OpenSSL, and faster than the best clients of C, Go and Rust.
+</p>
 
-Then `import pkg.redis` in your program.
+## Packages
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-postgres.svg" width="48" align="left" alt="">
+      <h3><a href="postgres/">postgres</a></h3>
+      PostgreSQL: rows into your structs, transactions, migrations, pools, pipelines,
+      COPY, LISTEN/NOTIFY, TLS 1.3 with SCRAM.
+      <br><br>
+      <b>Up to 1.9× faster than libpq</b>, and the fastest of six clients in every
+      workload on Linux.
+      <br><br>
+      <code>v0.2.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-redis.svg" width="48" align="left" alt="">
+      <h3><a href="redis/">redis</a></h3>
+      Redis: every data type, pools, pipelines, transactions, publish/subscribe, Lua
+      scripts, scans, TLS and unix sockets.
+      <br><br>
+      <b>At least 1.3× faster than hiredis, go-redis and redis-rs</b>, in every
+      workload on Linux.
+      <br><br>
+      <code>v0.2.0</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+</table>
+
+## Install
+
+Add a package to your project, then import it:
+
+```sh
+suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.2.0 --dir postgres
+suraes add redis    --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.0 --dir redis
+```
+
+```suraes
+import pkg.postgres
+import pkg.redis
+```
+
+## Why packages
+
+The standard library holds what nearly every program needs; anything named after a
+product (Redis, Postgres, S3) is a package here: a library a project adds when it needs
+it, written and checked by the suraes project to the same rules as the standard library.
 
 ## Rules every package follows
 
@@ -28,11 +82,24 @@ Then `import pkg.redis` in your program.
 - **Pure suraes first:** a protocol is written in suraes; a C library only when
   rewriting it makes no sense, and then loaded from the system.
 - **Dependencies:** the standard library and other official packages only.
-- **Versions:** semver per package, tags `<name>-v<version>` (`redis-v0.1.0`); `0.x`
+- **Versions:** semver per package, tags `<name>-v<version>` (`redis-v0.2.0`); `0.x`
   until the API has had a real user.
 
 `sh .ci/check.sh [package…]` runs the checks the CI runs: formatting, tests (live tests
 read a server's address from the environment, as `REDIS_ADDR` and `PG_URL`), the README's `suraes
 add` line, and every example built from a new project that adds the package.
 
-License: Apache 2.0 (`LICENSE`).
+`sh .ci/check.sh [package…]` runs the checks the CI runs: formatting, tests (live tests
+read a server's address from the environment, as `REDIS_ADDR` and `PG_URL`), the README's `suraes
+add` line, and every example built from a new project that adds the package.
+
+`python3 assets/make_assets.py` redraws the banners and charts in `assets/`.
+
+## License
+
+Apache 2.0 (`LICENSE`).
+
+<sub>PostgreSQL is a trademark of the PostgreSQL Community Association, and Redis a
+trademark of Redis Ltd. These packages are not made, endorsed or supported by them; the
+logos are shown only to say what each package talks to. The suraes logo belongs to the
+suraes project.</sub>

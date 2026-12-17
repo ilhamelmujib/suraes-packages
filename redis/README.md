@@ -1,122 +1,337 @@
-# redis
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-dark.svg">
+  <img alt="suraes + Redis" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-light.svg" width="100%">
+</picture>
+</p>
+
+<p align="center">
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/redis-v0.2.0-c9a45c?style=flat-square"></a>
+  <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
+  <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
+  <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
+  <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
+</p>
+
+<h3 align="center">The fastest Redis client we have measured.</h3>
+
+<p align="center">
+  On Linux, 1.3–1.8× faster than the fastest of hiredis, go-redis, redis-rs, ioredis and<br>
+  redis-py, in every one of seven workloads; ahead in all seven on macOS too. No C library, no OpenSSL.
+</p>
+
+<p align="center">
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-it-does">Features</a> ·
+  <a href="#guides">Guides</a> ·
+  <a href="bench/">Run the benchmarks</a>
+</p>
+
+## Benchmarks
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-dark.svg">
+  <img alt="pkg.redis against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-light.svg" width="100%">
+</picture>
+</p>
+
+Seven workloads, the same in six clients, each with one connection and RESP2, each
+turning replies into the values a program uses (text, a list, a map). Best of 5 runs,
+milliseconds, lower is better. [bench/](bench/) has the programs and how to run them.
+
+Linux (Docker on an M-series Mac, 4 CPUs, Redis 7.0 in the same container):
+
+| Workload | suraes | hiredis (C) | go-redis | redis-rs | ioredis (Node) | redis-py + hiredis |
+|---|---:|---:|---:|---:|---:|---:|
+| set: 20,000 `SET` of a 16-byte value, one round trip each | **269** | 459 | 638 | 457 | 605 | 750 |
+| get: 20,000 `GET`, one round trip each | **271** | 454 | 630 | 458 | 602 | 723 |
+| mget: 200 × `MGET` of 1,000 keys (32-byte values) | **22.7** | 29.1 | 32.1 | 42.1 | 38.1 | 76.2 |
+| pipeline: 10 × 10,000 `INCR` in one round trip | **17.9** | 35.5 | 25.4 | 32.0 | 100.1 | 201.6 |
+| big: 200 × `GET` of a 1 MB value, as bytes | **16.9** | 29.1 | 37.4 | 34.9 | 44.0 | 32.7 |
+| hgetall: 2,000 × `HGETALL` of a 100-field hash, into a map | **43.4** | 79.7 | 84.1 | 120.4 | 124.1 | 108.9 |
+| lrange: 1,000 × `LRANGE 0 -1` of a 1,000-value list | **51.8** | 85.9 | 76.0 | 153.3 | 107.0 | 74.6 |
+
+<details>
+<summary><b>macOS, and the versions</b></summary>
+
+macOS (M-series, Redis 8.12 on the same machine):
+
+| Workload | suraes | hiredis (C) | go-redis | redis-rs | ioredis (Node) | redis-py + hiredis |
+|---|---:|---:|---:|---:|---:|---:|
+| set: 20,000 `SET` of a 16-byte value, one round trip each | **869** | 1068 | 1114 | 1076 | 1141 | 1455 |
+| get: 20,000 `GET`, one round trip each | **869** | 1077 | 1112 | 1071 | 1134 | 1416 |
+| mget: 200 × `MGET` of 1,000 keys (32-byte values) | **40.7** | 42.6 | 42.6 | 47.7 | 51.2 | 102.1 |
+| pipeline: 10 × 10,000 `INCR` in one round trip | **27.6** | 60.2 | 31.8 | 39.3 | 76.3 | 226.5 |
+| big: 200 × `GET` of a 1 MB value, as bytes | **28.7** | 32.1 | 31.2 | 39.4 | 53.4 | 40.7 |
+| hgetall: 2,000 × `HGETALL` of a 100-field hash, into a map | **127.0** | 129.6 | 131.2 | 150.6 | 176.5 | 189.9 |
+| lrange: 1,000 × `LRANGE 0 -1` of a 1,000-value list | **91.8** | 108.2 | 99.3 | 137.6 | 135.6 | 115.5 |
+
+On macOS a round trip on the loopback costs more, and the server's own time is most of
+`hgetall`: there the clients are close. The versions: go-redis 9.24, redis-rs 0.27 (a
+sync connection), hiredis 1.5 (macOS) and 0.14 (Debian's, on Linux), ioredis 5.11
+(no auto-pipelining), redis-py 8.2 with hiredis 3.5.
+
+</details>
+
+### Why it is fast
+
+- A command is written straight into one buffer, with no list of words, and sent with
+  one write. A long pipeline goes out in pieces while it is still being written, so the
+  server starts on it early.
+- A reply is read in place: `get`, `lRange`, `hGetAll` and `mget` find each value in the
+  buffer and put its text straight into the list or map they return, with no `Reply`
+  and no extra copy. A large value (64 KB or more) is read straight into its own list.
+- Waiting for a reply, the client first looks for it for a few microseconds before it
+  sleeps: on a fast network the reply is often there before a sleep would end. A `Pool`
+  does not spin, since its tasks share the processors.
+
+## Install
 
 ```sh
 suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.0 --dir redis
 ```
 
+## Quick start
+
 ```suraes
 import pkg.redis
 
 fun main() -> Result[(), Error] {
-    let db = redis.connect("127.0.0.1:6379")?
+    let db = redis.connectUrl("redis://127.0.0.1:6379/0")?
     db.set("greeting", "hello", seconds=60)?
     print(db.get("greeting")?)          // some("hello")
     print(db.incr("visits")?)           // 1, then 2, …
+    let _ = db.zAdd("board", "ana", 42.0)?
+    print(db.zRangeWithScores("board", reverse=true)?)   // [("ana", 42.0)]
     ok(())
 }
 ```
 
-A Redis client in suraes: RESP2 over TCP, TLS or a unix socket, with no C library (TLS
-is `std.tls`, also in suraes). Works with Redis 2.6 and later, Valkey, KeyDB, Dragonfly,
-and other servers that speak RESP2; the commands marked 6.2 need that version.
+A Redis client in suraes. It speaks RESP2 over TCP, TLS (`std.tls`, TLS 1.3 written in
+suraes) or a unix socket, and needs no C library (no hiredis, no OpenSSL). It works with
+Redis 2.6 and later, Valkey, KeyDB, Dragonfly, and other servers that speak RESP2;
+`getDel`, `getEx`, `lMove` and `bLMove` need Redis 6.2, and ACL users and `scan(ofType=)`
+Redis 6. It is tested against Redis 7.0 and 8.
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><b>No C, no OpenSSL</b><br>RESP2 over TCP, unix sockets, and TLS 1.3 written in suraes. One static binary.</td>
+    <td width="33%" valign="top"><b>Pools for tasks</b><br><code>redis.pool</code> shares connections between tasks, with no lock.</td>
+    <td width="33%" valign="top"><b>Pipelines and transactions</b><br>10,000 commands in one round trip; MULTI/EXEC with <code>watch</code>.</td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top"><b>Publish/subscribe</b><br>Channels and patterns, with <code>nextMessage(seconds=)</code>.</td>
+    <td width="33%" valign="top"><b>Lua scripts</b><br><code>redis.script</code> sends the SHA-1 and the source only when needed.</td>
+    <td width="33%" valign="top"><b>Every command</b><br>Typed methods for strings, hashes, lists, sets and sorted sets; <code>command</code> for the rest.</td>
+  </tr>
+</table>
 
 ## What it does
 
 | | |
 |---|---|
-| Connect | `redis.connect(addr, password=, username=, db=, timeout=, secure=, tlsRoots=, tlsInsecure=)`; `redis.connectUrl("redis://user:pw@host:6379/0")`, `rediss://…` (TLS), `unix:///run/redis.sock?db=1` |
-| Pool | `redis.pool(addr, size=10, …)` / `redis.poolUrl(url, size=)`: `p.with { db -> … }` shares connections between tasks; `get set del incr command pipelined transaction publish stats close` |
-| Strings | `get` `getBytes` `set(key, value, seconds=, onlyNew=, onlyExisting=)` `setBytes` `mget` `mset` `msetNew` `append` `getDel` `getEx` `incrFloat` `strLen` `getRange` `setRange` |
-| Keys | `del` `unlink` `exists` `expire` `pExpire` `expireAt` `persist` `ttl` `pTtl` `keyType` `rename` `renameNew` `keys(pattern)` `scan` `scanAll` |
+| Connect | `redis.connect(addr, password=, username=, db=, timeout=, secure=, tlsRoots=, tlsInsecure=)`, or `redis.connectUrl("redis://user:pw@host:6379/0")`, `rediss://…` (TLS), `unix:///run/redis.sock?db=1`. `addr` may be a unix socket's path |
+| Pool | `redis.pool(…, size=10)` or `redis.poolUrl(url, size=)`: connections shared by tasks; `p.with { db -> … }`, `get` `set` `del` `incr` `command` `pipelined` `transaction` `publish` `stats()` `close()` |
+| Strings | `get` `getBytes` `set(key, value, seconds=, onlyNew=, onlyExisting=)` `setBytes` `mget` `mset` `msetNew` `append` `getDel` `getEx` `strLen` `getRange` `setRange` |
 | Counters | `incr(key, by=)` `decr(key, by=)` `incrFloat` |
-| Hashes | `hSet` `hSetAll` `hSetNew` `hGet` `hMGet` `hGetAll` `hDel` `hExists` `hKeys` `hVals` `hLen` `hIncr` `hIncrFloat` `hScan` |
-| Lists | `lPush` `rPush` `lPop` `rPop` `lRange` `lLen` `lIndex` `lSet` `lRem` `lTrim` `lInsert` `lMove`; blocking `bLPop` `bRPop` `bLMove` |
-| Sets | `sAdd` `sRem` `sMembers` `sIsMember` `sCard` `sInter` `sUnion` `sDiff` `sPop` `sRandMember` `sMove` `sScan` |
-| Sorted sets | `zAdd` `zAddAll` `zRem` `zScore` `zIncr` `zCard` `zCount` `zRank` `zRange` `zRangeWithScores` `zRangeByScore` `zPopMin` `zPopMax` `zScan` |
-| Transactions | `transaction { tx -> tx.incr("n"); tx.set("k", "v") }`: MULTI … EXEC in one round trip; `watch` `unwatch` (a changed key gives `nil`) |
-| Publish/subscribe | `publish`; `subscribe` `pSubscribe` `unsubscribe` `pUnsubscribe`, then `nextMessage(seconds=)` → `Message` (`channel pattern payload text()`) |
-| Lua scripts | `eval` `evalSha` `scriptLoad`; `redis.script(source)` + `db.run(script, keys=, args=)`: by digest, the source only when the server lacks it |
+| Keys | `del` `unlink` `exists` `expire` `pExpire` `expireAt` `persist` `ttl` `pTtl` `keyType` `rename` `renameNew` `keys(pattern)` |
+| Hashes | `hSet` `hSetAll` `hSetNew` `hGet` `hMGet` `hGetAll` `hDel` `hExists` `hKeys` `hVals` `hLen` `hIncr` `hIncrFloat` |
+| Lists | `lPush` `rPush` `lPop` `rPop` `lRange` `lLen` `lIndex` `lSet` `lRem` `lTrim` `lInsert` `lMove` |
+| Sets | `sAdd` `sRem` `sMembers` `sIsMember` `sCard` `sInter` `sUnion` `sDiff` `sPop` `sRandMember` `sMove` |
+| Sorted sets | `zAdd` `zAddAll` `zRem` `zScore` `zIncr` `zCard` `zCount` `zRank` `zRange` `zRangeWithScores` `zRangeByScore` `zPopMin` `zPopMax` |
+| Scans | `scan(cursor, pattern=, count=, ofType=)` `scanAll` `hScan` `sScan` `zScan` |
+| Blocking pops | `bLPop(keys, seconds=)` `bRPop` `bLMove` |
+| Pipelines | `pipelined { p -> p.incr("n") }`, `pipeline([["SET", "a", "1"], ["INCR", "n"]])`: many commands, one round trip |
+| Transactions | `transaction { tx -> … }`: MULTI … EXEC in one round trip; `watch` `unwatch` |
+| Publish/subscribe | `publish`; `subscribe` `pSubscribe` `unsubscribe` `pUnsubscribe`, `nextMessage(seconds=)` → `Message` |
+| Lua scripts | `eval` `evalSha` `scriptLoad`; `redis.script(source)` and `db.run(script, keys=, args=)` |
 | Server | `ping` `dbSize` `flushDb` `info` `selectDb` `serverTime` |
-| Anything else | `command(["XADD", "s", "*", "f", "v"])` → a `Reply` (`import pkg.redis.resp.{Reply}`) |
-| Pipelines | `pipelined { p -> for … { p.incr("n") } }`, `pipeline([[…], …])`: many commands, one round trip |
+| Anything else | `command(["XADD", "events", "*", "kind", "login"])` → a `Reply` (`import pkg.redis.resp.{Reply}`); `commandBytes` for bytes |
+
+## Guides
+
+### Connecting
 
 ```suraes
-// a queue between tasks, and a cache shared by them
+let local = redis.connect()                                       // 127.0.0.1:6379
+let app = redis.connectUrl(env.var("REDIS_URL") ?? "")            // redis://:secret@cache:6379/2
+let cloud = redis.connectUrl("rediss://default:secret@example.cloud:6380")
+let sock = redis.connect("/var/run/redis/redis.sock", db=1)
+```
+
+- A URL is `redis://[[user:]password@]host[:port][/db]` (a lone `password@` is the
+  password, as in redis-cli), `rediss://…` for TLS, or `unix:///path?db=N`. `%xx`
+  escapes are decoded. The query may give `db`, `password`, `username`, `tls_roots=ca.pem`
+  and `skip_verify=true`; another parameter is an error, not ignored.
+- TLS checks the server's certificate against the system's roots (or `tlsRoots`, a PEM
+  file) and that it is for the host. `tlsInsecure=true` (`skip_verify=true`) skips both,
+  for a test server: the traffic is still encrypted.
+- `timeout` (10 s by default) bounds the connection and each reply, so a server that
+  stops answering never blocks a program forever.
+
+### Pool
+
+A `Client` is one connection for one task at a time. Tasks that share connections use a
+`Pool`:
+
+```suraes
 let cache = redis.poolUrl(env.var("REDIS_URL") ?? "redis://127.0.0.1:6379", size=8)?
 scope {
-    for i in 0..<8 {
+    for id in ids {
         spawn {
-            cache.with { db -> db.rPush("jobs", ["job {i}"]) }
+            cache.incr("seen:{id}")
         }
     }
 }
-let worker = redis.connect()?
-while let some((_, job)) = worker.bLPop(["jobs"], seconds=1.0)? {
+let top = cache.with { db -> db.zRange("scores", start=0, stop=9, reverse=true) }?
+```
+
+- `p.with { db -> … }` takes a connection that is not in use, runs the closure with it,
+  and gives it back, also when the closure panics. When all `size` are in use it waits:
+  without limit by default, or up to `waitTimeout` seconds, then `.pool`.
+- The first connection is opened by `pool`/`poolUrl`, so a wrong address or password
+  shows at once; the others when they are needed.
+- A connection comes back as it was taken: a `watch` still in force is ended, and a
+  connection left subscribed to channels is closed. `selectDb` stays with the
+  connection: give the pool its `db` instead.
+- A connection that broke, that the server closed while it was not in use, or that is
+  older than `maxLifetime` (an hour by default) is replaced by a new one.
+- `p.stats()`: connections open, in use, opened in all, and how often a caller waited.
+  `p.close()` closes them; the pool also closes them when it is no longer used.
+
+### Pipelines and transactions
+
+```suraes
+// 10,000 commands, one round trip: the replies in order
+let replies = db.pipelined { p ->
+    for i in 0..<10000 {
+        p.incr("hits:{i % 10}")
+    }
+}?
+
+// all or nothing, and no other client's command in between
+let done = db.transaction { tx ->
+    tx.incr("orders")
+    tx.rPush("recent", "order:17")
+}?
+```
+
+- `Commands`, the `p` and `tx` above, has `get` `set` `incr` `del` `expire` `hSet`
+  `rPush`, and `command(words)` (or `begin` + `word`/`wordBytes`/`wordInt`) for any
+  other. A long pipeline goes to the server while it is still being written.
+- A command the server refuses gives a `Reply.error` in its place; the others still run.
+- `transaction` returns `nil` when a key under `watch` changed before it ran, and then
+  nothing ran: read again and retry.
+
+```suraes
+loop {
+    db.watch(["stock"])?
+    let left = ((db.get("stock")? ?? "0").parseInt()).unwrapOr(0)
+    if left == 0 {
+        db.unwatch()?
+        break
+    }
+    let done = db.transaction { tx -> tx.set("stock", "{left - 1}") }?
+    if done != nil {
+        break
+    }
+}
+```
+
+### Publish/subscribe
+
+```suraes
+let sub = redis.connect()?
+sub.subscribe(["news"])?
+sub.pSubscribe(["alerts.*"])?
+while let some(m) = sub.nextMessage(seconds=30.0)? {
+    print("{m.channel}: {m.text() ?? "(bytes)"}")    // m.pattern: the pattern it matched
+}
+```
+
+- `nextMessage(seconds=)` waits up to `seconds` (negative: without limit) and returns
+  `nil` when nothing came. The payload is bytes; `text()` reads it as UTF-8.
+- A subscribed client runs no other command (Redis's rule for RESP2): such a call
+  returns `.unexpected` without being sent. It is a client again once it has
+  unsubscribed from every channel and pattern. Publish with another client.
+
+### Lua scripts
+
+```suraes
+let takeToken = redis.script("""
+    local n = redis.call('GET', KEYS[1])
+    redis.call('DEL', KEYS[1])
+    return n
+    """)
+let token = db.run(takeToken, keys=["token:ana"])?
+```
+
+`run` sends only the script's SHA-1 (worked out once, in suraes), and the whole script
+only when the server does not have it yet (after a restart). `eval`, `evalSha` and
+`scriptLoad` are there too.
+
+### Scans and blocking pops
+
+```suraes
+// every session key, without holding the server up as KEYS does
+let sessions = db.scanAll(pattern="session:*")?
+
+// a worker that waits for jobs
+while let some((_, job)) = db.bLPop(["jobs:high", "jobs:low"], seconds=5.0)? {
     print(job)
 }
 ```
 
-- **Errors are values:** every call returns `Result[_, RedisError]`: `.connect`, `.io`
-  (the connection failed or timed out), `.server` (the server's own `ERR …` or
-  `WRONGTYPE …`), `.protocol`, `.unexpected`, `.pool`. A command the server refuses
-  leaves the client usable; a failed connection is closed, and later calls say so.
-- **Timeouts:** each call waits at most `timeout` seconds (10 by default), so a server
-  that stops answering never blocks a program forever. Blocking pops wait their own
-  `seconds` on top (0: without limit).
-- **Text and bytes:** `get` returns text (UTF-8); a value that is not text is an error
-  that says to use `getBytes`. `setBytes`, `commandBytes`, and `pipelineBytes` send any
-  bytes; a message's `payload` is bytes.
-- **TLS:** `secure=true` (or `rediss://`) checks the server's certificate against the
-  system's roots, or `tlsRoots` (a PEM file), and its name; `tlsInsecure=true` skips the
-  check (a test server).
-- **One client per task:** a `Client` is one connection; tasks share a `Pool`. A
-  subscribed client runs no other command until it unsubscribes from all: give
-  subscriptions a client of their own.
+- `scan` gives one step (a cursor and some keys); `scanAll` walks to the end and gives
+  each key once. `hScan`, `sScan` and `zScan` walk a hash, a set, and a sorted set.
+- A blocking pop waits its own `seconds` (0: without limit) on top of the client's
+  `timeout`, and returns `nil` when nothing came.
 
-Not supported: Cluster (keys over several servers), Sentinel, RESP3, client-side
-caching, and streams' own methods (use `command(["XADD", …])`).
+### Errors
 
-## Speed
+Every call returns `Result[_, RedisError]`:
 
-The same seven workloads in six clients, best of 5 runs, milliseconds (lower is better).
-[bench/](bench/) has the programs and how to run them.
+- `.connect`: the connection, the TLS handshake, the login, or `SELECT` failed.
+- `.io`: the connection failed or timed out during a command.
+- `.server(message)`: the server refused the command (`ERR …`, `WRONGTYPE …`, `NOSCRIPT …`).
+- `.unexpected`: the reply has another shape than the command gives (a value that is
+  not UTF-8: read it with `getBytes`), or the client is subscribed and cannot run it.
+- `.pool`: the pool is closed, or no connection was free within `waitTimeout`.
+- `.protocol`: the server sent bytes that are not RESP.
 
-Linux (Docker on an M-series Mac, 4 CPUs, Redis 7.0 in the same container):
+After a `.server` or `.unexpected` error the client is still usable. After an `.io` or
+`.protocol` error the connection is closed, and later calls return `.io` saying so.
 
-| | suraes | hiredis (C) | go-redis | redis-rs | ioredis (Node) | redis-py + hiredis |
-|---|---:|---:|---:|---:|---:|---:|
-| set (20,000) | **269** | 459 | 638 | 457 | 605 | 750 |
-| get (20,000) | **271** | 454 | 630 | 458 | 602 | 723 |
-| mget (200 × 1,000) | **22.7** | 29.1 | 32.1 | 42.1 | 38.1 | 76.2 |
-| pipeline (10 × 10,000) | **17.9** | 35.5 | 25.4 | 32.0 | 100.1 | 201.6 |
-| big (200 × 1 MB) | **16.9** | 29.1 | 37.4 | 34.9 | 44.0 | 32.7 |
-| hgetall (2,000 × 100 fields) | **43.4** | 79.7 | 84.1 | 120.4 | 124.1 | 108.9 |
-| lrange (1,000 × 1,000) | **51.8** | 85.9 | 76.0 | 153.3 | 107.0 | 74.6 |
+## Limits
 
-macOS (M-series, Redis 8.12 on the same machine):
+Not yet:
 
-| | suraes | hiredis (C) | go-redis | redis-rs | ioredis (Node) | redis-py + hiredis |
-|---|---:|---:|---:|---:|---:|---:|
-| set | **869** | 1068 | 1114 | 1076 | 1141 | 1455 |
-| get | **869** | 1077 | 1112 | 1071 | 1134 | 1416 |
-| mget | **40.7** | 42.6 | 42.6 | 47.7 | 51.2 | 102.1 |
-| pipeline | **27.6** | 60.2 | 31.8 | 39.3 | 76.3 | 226.5 |
-| big | **28.7** | 32.1 | 31.2 | 39.4 | 53.4 | 40.7 |
-| hgetall | **127.0** | 129.6 | 131.2 | 150.6 | 176.5 | 189.9 |
-| lrange | **91.8** | 108.2 | 99.3 | 137.6 | 135.6 | 115.5 |
-
-Where the time goes: one round trip each (set, get) is mostly the wait for the server,
-which suraes spends spinning briefly instead of sleeping; a long pipeline is sent while
-it is still being written; replies are parsed in place, values going straight into
-their list or map; a large value is read straight into its own list.
+- No Redis Cluster (keys spread over several servers) and no Sentinel: a client talks
+  to one server, or to a proxy in front of a cluster.
+- RESP2 only (no RESP3, so no client-side caching or push replies on the same
+  connection as commands).
+- No TLS 1.2 and no client certificates (Redis 6 and later with OpenSSL 1.1.1 speak
+  TLS 1.3).
+- Streams, geo, HyperLogLog, bitmaps and JSON have no methods of their own: use
+  `command(["XADD", …])`.
 
 ## Tests
 
 ```sh
 suraes test                                  # the protocol; the live tests do nothing
 REDIS_ADDR=127.0.0.1:6379 suraes test        # and against a server (keys `suraesTest:*`)
-# also a unix socket and a TLS port (redis-server --unixsocket … --tls-port …)
-REDIS_UNIX=/tmp/redis.sock REDIS_TLS_ADDR=127.0.0.1:6380 REDIS_TLS_ROOTS=ca.pem REDIS_ADDR=… suraes test
 ```
 
-License: Apache 2.0.
+`REDIS_PASSWORD` if the server asks for one. `REDIS_UNIX`, the path of the server's unix
+socket, tests `unix://` URLs; `REDIS_TLS_ADDR` (the server's `tls-port`) and
+`REDIS_TLS_ROOTS` (the root that signed its certificate, made for `127.0.0.1`) test TLS.
+The live tests use keys that start with `suraesTest:` and remove their own.
+
+## License
+
+Apache 2.0.
+
+<sub>Redis is a trademark of its owner (Redis Ltd.). This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The suraes logo belongs to the suraes project.</sub>

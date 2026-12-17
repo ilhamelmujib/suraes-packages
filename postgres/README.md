@@ -1,8 +1,182 @@
-# postgres
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-dark.svg">
+  <img alt="suraes + PostgreSQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-light.svg" width="100%">
+</picture>
+</p>
+
+<p align="center">
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/postgres-v0.2.0-c9a45c?style=flat-square"></a>
+  <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
+  <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
+  <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
+  <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
+</p>
+
+<h3 align="center">Faster than libpq. Written in suraes.</h3>
+
+<p align="center">
+  On Linux, faster than libpq, pgx, tokio-postgres, psycopg and node-postgres in every workload:<br>
+  up to 1.9× on point queries and inserts, over TLS too. No libpq, no OpenSSL.
+</p>
+
+<p align="center">
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-it-does">Features</a> ·
+  <a href="#guides">Guides</a> ·
+  <a href="bench/">Run the benchmarks</a>
+</p>
+
+## Benchmarks
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-dark.svg">
+  <img alt="pkg.postgres against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-light.svg" width="100%">
+</picture>
+</p>
+
+Seven workloads, the same in six clients, each in its library's fastest usual way
+(prepared statements, pipelining, and binary COPY where it has them): libpq (C), pgx 5.7
+(Go), tokio-postgres 0.7 (Rust), psycopg 3.3 with its C implementation (Python), and
+node-postgres 8.13 (Node.js). Linux (arm64, in Docker on an Apple M5), PostgreSQL 17 in a
+container beside the clients, with `fsync=off` and checkpoints out of the way so that
+the server's disk does not hide the clients' differences. Median of 3 rounds of best of
+5; milliseconds, lower is better.
+
+| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
+|---|---|---|---|---|---|---|
+| point: 20,000 one-row queries | **334** | 654 | 820 | 671 | 643 | 686 |
+| rows: 10 × 100,000 rows as they arrive | **180** | 255 | 188 | 185 | 563 | 300 |
+| rows-all: the same into structs | **178** | — | 241 | 209 | 372 | 357 |
+| rows-named: fields found by column name | **177** | 293 | 272 | 212 | 557 | 373 |
+| insert: 10,000 in one transaction | **172** | 336 | 348 | 345 | 334 | 372 |
+| pipeline: 10 × 1,000 inserts | **12.3** | 13.2 | 16.7 | 59.1 | 71.2 | 372 |
+| copy: 200,000 rows | **28.7** | 38.0 | 32.5 | 29.1 | 37.9 | 38.7 |
+
+This package is the fastest in every workload. On macOS pgx is about 5% ahead in
+rows-all, from how macOS schedules the two processes, and copy is within the server's
+noise there (below). On Linux tokio-postgres is within 2% in copy, about the noise.
+
+<details>
+<summary><b>macOS</b></summary>
+
+A local PostgreSQL 17.12 over TCP on an Apple M5 (on battery), with the same settings
+and clients. Best of 5 runs, then the median of 3 rounds that took turns; milliseconds,
+lower is better.
+
+| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
+|---|---|---|---|---|---|---|
+| point: 20,000 one-row queries | **196** | 311 | 374 | 562 | 444 | 464 |
+| rows: 10 × 100,000 rows as they arrive | **183** | 213 | 187 | 191 | 554 | 296 |
+| rows-all: the same into structs | 187 | — | **178** | 209 | 313 | 313 |
+| rows-named: fields found by column name | **187** | 248 | 208 | 212 | 531 | 328 |
+| insert: 10,000 in one transaction | **113** | 166 | 200 | 294 | 231 | 243 |
+| pipeline: 10 × 1,000 inserts | **13.8** | 14.3 | 16.4 | 40.2 | 59.4 | 241 |
+| copy: 200,000 rows | 48.9 | 54.5 | 50.7 | 49.1 | 55.1 | 46.9 |
+
+What this shows:
+
+- **point, insert:** a round trip takes about a third less than with any other client:
+  the reply is taken without the thread sleeping (see [Why it is fast](#why-it-is-fast)).
+- **rows, rows-named:** the fastest. `queryAs` reads the rows into the program's
+  structs while they arrive; rows-named in libpq looks each value up with
+  `PQfnumber`.
+- **rows-all:** pgx is about 5% faster on this machine, though this package uses about
+  half the processor time pgx uses for it: the difference is in when macOS runs the
+  server and the client. With another core busy, or with pgx on one thread
+  (`GOMAXPROCS=1`), this package is the faster one.
+- **pipeline:** the fastest; tokio-postgres and node-postgres send one statement after
+  another.
+- **copy:** every client waits for the server; the results stay within the server's
+  own variation from run to run (the same client takes 35 to 55 ms).
+
+</details>
+
+<details>
+<summary><b>Over TLS and over a unix socket</b></summary>
+
+Linux as above, with the server's `ssl=on` and `?sslmode=require` (TLS 1.3, AES-GCM;
+best of 3 runs):
+
+| Workload | suraes | libpq (C) | pgx (Go) | psycopg 3 (Python) |
+|---|---|---|---|---|
+| point | **378** | 738 | 786 | 822 |
+| rows | **176** | 265 | 189 | 591 |
+| rows-all | **187** | — | 239 | 393 |
+| rows-named | **187** | 300 | 261 | 571 |
+| insert | **195** | 379 | 363 | 410 |
+| pipeline | **13.9** | 14.9 | 18.5 | 76.5 |
+| copy | **31.8** | 40.6 | 35.1 | 42.1 |
+
+Encryption costs this package about 5–13% (point 334 → 378 ms; rows 177 → 176–187):
+records are sealed and opened with the processor's AES instructions (arm64 and
+x86-64) at over 2 GB/s.
+
+Over the server's unix socket on the same Linux setup (`?host=/var/run/postgresql`;
+best of 3 runs), against libpq: point **263** / 457, rows **166** / 247, rows-named
+**173** / 285, insert **140** / 238, pipeline **13.9** / 14.4, copy **30.1** / 41.1.
+
+</details>
+
+<details>
+<summary><b>Pool: 16 tasks sharing 8 connections</b></summary>
+
+16 callers share 8 connections: pgxpool (Go), deadpool-postgres 0.14 on tokio's
+multi-threaded runtime (Rust), psycopg_pool with threads (Python), and node-postgres's
+`Pool`. The same server and settings, on AC power; median of 3 rounds of best of 5.
+
+| Workload | suraes | pgxpool (Go) | deadpool-postgres (Rust) | psycopg_pool (Python) | node-postgres |
+|---|---|---|---|---|---|
+| pool-point: 32,000 one-row queries | **177.5** | 232.2 | 198.2 | 1722 | 295.5 |
+| pool-rows: 3,200 × 100 rows into structs | **34.4** | 41.4 | 36.0 | 179 | 85.5 |
+
+- On macOS and Linux a suraes task is a lightweight task that suraes switches itself, on one
+  thread per core, as Go and tokio do; a caller that waits for a connection or a reply
+  costs no system thread. The pool takes no lock: a connection that comes back is
+  handed straight to the caller that waited longest.
+- These numbers need suraes 0.3's runtime. With a thread per task
+  (`SURAES_TASKS=threads`, and on Windows) pool-point takes about 209 ms.
+- On Linux (arm64, in Docker on the same machine, the server in a container beside
+  it): suraes 238 / 40.8 ms, deadpool-postgres 268 / 45.3, pgxpool 325 / 56.2,
+  node-postgres 441 / 110 (pool-point / pool-rows, median of 3 rounds).
+
+</details>
+
+To run them, with `PG_URL=postgres://user:pass@127.0.0.1:5432/db`: `suraes run` in
+`bench/suraes` and `bench/suraes-pool`, `go run .` in `bench/go` and `bench/go-pool`,
+`cargo run --release` (and `--bin pool`) in `bench/rust`, `python main.py` and `python
+pool.py` in `bench/python` (with `psycopg[binary]` and `psycopg-pool`), `npm install &&
+node main.js` (and `node pool.js`) in `bench/node`, and `bench/c/main.c` built against
+libpq (with `?sslmode=disable`).
+
+### Why it is fast
+
+- Each statement is prepared once per connection (up to `statementCache`, 256 by
+  default) and after that only bound and run. A statement that runs again costs one
+  round trip, with no parsing or planning on the server. Pass `statementCache=0` behind
+  PgBouncer in transaction mode.
+- Results arrive in binary for integers, `double precision`, booleans, and `bytea`.
+  Those values, and the strs of text columns, are made as each row arrives, while the
+  next rows are still on their way.
+- A read looks for the reply for up to 0.2 ms before the thread goes to sleep, so a
+  quick reply is taken without a sleep and a wake-up (a round trip of a small
+  statement is about a third shorter). How long it looks follows how long replies
+  take; it costs that much CPU while waiting. The connections of a pool do not look:
+  there the processor is shared with the other tasks and the server.
+- `pipelined` sends statements while the program is still adding them, and reads
+  replies while it sends, so a pipeline of any size cannot stall on full socket
+  buffers. `copyRows` does the same for COPY, in the binary format.
+
+## Install
 
 ```sh
 suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.2.0 --dir postgres
 ```
+
+## Quick start
 
 ```suraes
 import pkg.postgres
@@ -31,6 +205,19 @@ encrypted with `std.tls` (TLS 1.3, written in suraes), and needs no C library (n
 libpq, no OpenSSL). It is tested against PostgreSQL 17; the SCRAM login needs
 PostgreSQL 10 or later.
 
+<table>
+  <tr>
+    <td width="33%" valign="top"><b>No libpq, no OpenSSL</b><br>The wire protocol, SCRAM and TLS 1.3 written in suraes. One static binary.</td>
+    <td width="33%" valign="top"><b>Rows into your structs</b><br><code>queryAs</code> fills <code>@derive(Record)</code> structs while rows arrive.</td>
+    <td width="33%" valign="top"><b>Pools for tasks</b><br><code>postgres.pool</code> hands a returned connection straight to the next caller.</td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top"><b>Migrations</b><br>Numbered SQL files, checksummed, under an advisory lock, with rollbacks.</td>
+    <td width="33%" valign="top"><b>Pipelines and COPY</b><br>Many statements in one round trip; binary COPY for bulk loads.</td>
+    <td width="33%" valign="top"><b>LISTEN/NOTIFY</b><br>Notifications, query logs, and cancelling a running statement.</td>
+  </tr>
+</table>
+
 ## What it does
 
 | | |
@@ -50,6 +237,8 @@ PostgreSQL 10 or later.
 | Query log | `onQuery { e -> print(e) }`: SQL, parameter count, time, and rows of every statement; `onNotice { m -> … }` for the server's notices |
 | Cancel | `db.cancelToken()`, then `token.cancel()` from another task; the statement fails with `57014` |
 | Pool | `postgres.poolUrl(url, size=10)` or `postgres.pool(…)`: connections shared by tasks; `db.with { c -> … }`, `transaction`, `execute`, `batch`, `queryAs`, `stats()`, `close()` |
+
+## Guides
 
 ### Migrations
 
@@ -133,129 +322,6 @@ Every call returns `Result[_, PgError]`:
 After a `.server` error the client is still usable. After an `.io` or `.protocol`
 error the connection is closed, and later calls return `.io` saying so.
 
-### Speed
-
-- Each statement is prepared once per connection (up to `statementCache`, 256 by
-  default) and after that only bound and run. A statement that runs again costs one
-  round trip, with no parsing or planning on the server. Pass `statementCache=0` behind
-  PgBouncer in transaction mode.
-- Results arrive in binary for integers, `double precision`, booleans, and `bytea`.
-  Those values, and the strs of text columns, are made as each row arrives, while the
-  next rows are still on their way.
-- A read looks for the reply for up to 0.2 ms before the thread goes to sleep, so a
-  quick reply is taken without a sleep and a wake-up (a round trip of a small
-  statement is about a third shorter). How long it looks follows how long replies
-  take; it costs that much CPU while waiting. The connections of a pool do not look:
-  there the processor is shared with the other tasks and the server.
-- `pipelined` sends statements while the program is still adding them, and reads
-  replies while it sends, so a pipeline of any size cannot stall on full socket
-  buffers. `copyRows` does the same for COPY, in the binary format.
-
-## Benchmarks
-
-The same seven workloads with this package and with the fastest common client of
-other languages (`bench/`): libpq (C), pgx 5.7 (Go), tokio-postgres 0.7 (Rust),
-psycopg 3.3 with its C implementation (Python), and node-postgres 8.13 (Node.js). Each
-uses its library's fastest usual way: prepared statements, pipelining, and binary
-COPY where it has them. A local PostgreSQL 17.12 over TCP on an Apple M5 (on battery),
-with `fsync=off` and checkpoints out of the way so that the server's disk does not
-hide the clients' differences. Best of 5 runs, then the median of 3 rounds that took
-turns; milliseconds, lower is better.
-
-| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
-|---|---|---|---|---|---|---|
-| point: 20,000 one-row queries | **196** | 311 | 374 | 562 | 444 | 464 |
-| rows: 10 × 100,000 rows as they arrive | **183** | 213 | 187 | 191 | 554 | 296 |
-| rows-all: the same into structs | 187 | — | **178** | 209 | 313 | 313 |
-| rows-named: fields found by column name | **187** | 248 | 208 | 212 | 531 | 328 |
-| insert: 10,000 in one transaction | **113** | 166 | 200 | 294 | 231 | 243 |
-| pipeline: 10 × 1,000 inserts | **13.8** | 14.3 | 16.4 | 40.2 | 59.4 | 241 |
-| copy: 200,000 rows | 48.9 | 54.5 | 50.7 | 49.1 | 55.1 | 46.9 |
-
-What this shows:
-
-- **point, insert:** a round trip takes about a third less than with any other client:
-  the reply is taken without the thread sleeping (see Speed).
-- **rows, rows-named:** the fastest. `queryAs` reads the rows into the program's
-  structs while they arrive; rows-named in libpq looks each value up with
-  `PQfnumber`.
-- **rows-all:** pgx is about 5% faster on this machine, though this package uses about
-  half the processor time pgx uses for it: the difference is in when macOS runs the
-  server and the client. With another core busy, or with pgx on one thread
-  (`GOMAXPROCS=1`), this package is the faster one.
-- **pipeline:** the fastest; tokio-postgres and node-postgres send one statement after
-  another.
-- **copy:** every client waits for the server; the results stay within the server's
-  own variation from run to run (the same client takes 35 to 55 ms).
-
-On Linux (arm64, in Docker on the same machine; PostgreSQL 17 in a container beside
-the clients, with the same settings; median of 3 rounds of best of 5):
-
-| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
-|---|---|---|---|---|---|---|
-| point | **334** | 654 | 820 | 671 | 643 | 686 |
-| rows | **180** | 255 | 188 | 185 | 563 | 300 |
-| rows-all | **178** | — | 241 | 209 | 372 | 357 |
-| rows-named | **177** | 293 | 272 | 212 | 557 | 373 |
-| insert | **172** | 336 | 348 | 345 | 334 | 372 |
-| pipeline | **12.3** | 13.2 | 16.7 | 59.1 | 71.2 | 372 |
-| copy | **28.7** | 38.0 | 32.5 | 29.1 | 37.9 | 38.7 |
-
-Here this package is the fastest in every workload, rows-all included: the gap to pgx
-on macOS comes from how macOS schedules the two processes. (copy: tokio-postgres is
-within 2%, about the noise.)
-
-### Over TLS
-
-Linux as above, with the server's `ssl=on` and `?sslmode=require` (TLS 1.3, AES-GCM;
-best of 3 runs):
-
-| Workload | suraes | libpq (C) | pgx (Go) | psycopg 3 (Python) |
-|---|---|---|---|---|
-| point | **378** | 738 | 786 | 822 |
-| rows | **176** | 265 | 189 | 591 |
-| rows-all | **187** | — | 239 | 393 |
-| rows-named | **187** | 300 | 261 | 571 |
-| insert | **195** | 379 | 363 | 410 |
-| pipeline | **13.9** | 14.9 | 18.5 | 76.5 |
-| copy | **31.8** | 40.6 | 35.1 | 42.1 |
-
-Encryption costs this package about 5–13% (point 334 → 378 ms; rows 177 → 176–187):
-records are sealed and opened with the processor's AES instructions (arm64 and
-x86-64) at over 2 GB/s.
-
-Over the server's unix socket on the same Linux setup (`?host=/var/run/postgresql`;
-best of 3 runs), against libpq: point **263** / 457, rows **166** / 247, rows-named
-**173** / 285, insert **140** / 238, pipeline **13.9** / 14.4, copy **30.1** / 41.1.
-
-### Pool
-
-16 callers share 8 connections: pgxpool (Go), deadpool-postgres 0.14 on tokio's
-multi-threaded runtime (Rust), psycopg_pool with threads (Python), and node-postgres's
-`Pool`. The same server and settings, on AC power; median of 3 rounds of best of 5.
-
-| Workload | suraes | pgxpool (Go) | deadpool-postgres (Rust) | psycopg_pool (Python) | node-postgres |
-|---|---|---|---|---|---|
-| pool-point: 32,000 one-row queries | **177.5** | 232.2 | 198.2 | 1722 | 295.5 |
-| pool-rows: 3,200 × 100 rows into structs | **34.4** | 41.4 | 36.0 | 179 | 85.5 |
-
-- On macOS and Linux a suraes task is a lightweight task that suraes switches itself, on one
-  thread per core, as Go and tokio do; a caller that waits for a connection or a reply
-  costs no system thread. The pool takes no lock: a connection that comes back is
-  handed straight to the caller that waited longest.
-- These numbers need suraes 0.3's runtime. With a thread per task
-  (`SURAES_TASKS=threads`, and on Windows) pool-point takes about 209 ms.
-- On Linux (arm64, in Docker on the same machine, the server in a container beside
-  it): suraes 238 / 40.8 ms, deadpool-postgres 268 / 45.3, pgxpool 325 / 56.2,
-  node-postgres 441 / 110 (pool-point / pool-rows, median of 3 rounds).
-
-To run them, with `PG_URL=postgres://user:pass@127.0.0.1:5432/db`: `suraes run` in
-`bench/suraes` and `bench/suraes-pool`, `go run .` in `bench/go` and `bench/go-pool`,
-`cargo run --release` (and `--bin pool`) in `bench/rust`, `python main.py` and `python
-pool.py` in `bench/python` (with `psycopg[binary]` and `psycopg-pool`), `npm install &&
-node main.js` (and `node pool.js`) in `bench/node`, and `bench/c/main.c` built against
-libpq (with `?sslmode=disable`).
-
 ## Limits
 
 Not yet:
@@ -280,4 +346,8 @@ for one).
 
 The live tests use temporary tables only and leave the database's own tables alone.
 
-License: Apache 2.0.
+## License
+
+Apache 2.0.
+
+<sub>PostgreSQL is a trademark of its owner (the PostgreSQL Community Association). This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The suraes logo belongs to the suraes project.</sub>
