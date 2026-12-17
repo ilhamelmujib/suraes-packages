@@ -1272,6 +1272,11 @@ fun textOrdOf(types: [Int], formats: [Int]) -> ([Int], Int) {
     (ord, j)
 }
 
+/// Whether [Client.copyRows] writes a column of type `oid` in the binary format.
+fun binaryCopyType(oid: Int) -> Bool =
+    oid == INT2 || oid == INT4 || oid == INT8 || oid == FLOAT8 || oid == BOOL || oid == BYTEA ||
+    oid == JSON || oid == JSONB || isTextType(oid)
+
 /// Whether a column of type `oid` holds text (its values are made into strs as they
 /// come, see [Table.strs]).
 fun isTextType(oid: Int) -> Bool = oid == TEXT || oid == VARCHAR || oid == NAME || oid == BPCHAR
@@ -1321,6 +1326,77 @@ public class CopyWriter {
     data: [UInt8] = [100, 0, 0, 0, 0]
     first: Bool = true
     failed: PgError? = nil
+    /// The binary format ([Client.copyRows]): each value as its column's type takes it.
+    binary: Bool = false
+    /// The type of each column, in the binary format.
+    types: [Int] = []
+    /// The column of the next value of the row, in the binary format.
+    col: Int = 0
+
+    /// In the binary format: starts the next value (the row's column count before its
+    /// first one), or false when the row has all its values already.
+    fun next() -> Bool {
+        if self.col == 0 {
+            self.data.append(UInt8((self.types.count >> 8) & 255))
+            self.data.append(UInt8(self.types.count & 255))
+        }
+        if self.col >= self.types.count {
+            self.fail("a row with more values than its {self.types.count} columns")
+            return false
+        }
+        true
+    }
+
+    /// The type of the column of the next value.
+    fun colType() -> Int = self.types[self.col]
+
+    /// Stops the COPY with `why` (the first reason is kept).
+    fun fail(why: String) {
+        if self.failed == nil {
+            self.failed = some(PgError.decode(why))
+        }
+    }
+
+    /// In the binary format: a value of `n` bytes `x` (big-endian), with its length.
+    fun word(x: Int, n: Int) {
+        self.be4(n)
+        if n == 8 {
+            self.be4(x >> 32)
+            self.be4(x)
+        } else if n == 4 {
+            self.be4(x)
+        } else if n == 2 {
+            self.data.append(UInt8((x >> 8) & 255))
+            self.data.append(UInt8(x & 255))
+        } else {
+            self.data.append(UInt8(x & 255))
+        }
+        self.col += 1
+    }
+
+    /// Appends the 4 low bytes of `x`, the highest first.
+    fun be4(x: Int) {
+        self.data.append(UInt8((x >> 24) & 255))
+        self.data.append(UInt8((x >> 16) & 255))
+        self.data.append(UInt8((x >> 8) & 255))
+        self.data.append(UInt8(x & 255))
+    }
+
+    /// In the binary format: `bs` as a value, with its length.
+    fun raw(bs: [UInt8], prefix: Int) {
+        let extra = if prefix >= 0 { 1 } else { 0 }
+        self.be4(bs.count + extra)
+        if prefix >= 0 {
+            self.data.append(UInt8(prefix))
+        }
+        self.data.addAll(bs)
+        self.col += 1
+    }
+
+    /// The name of the next value's column type, for an error.
+    fun wrong(what: String) {
+        self.fail("{what} for column {self.col + 1}, of type {self.colType()}")
+    }
 
     fun sep() {
         if !self.first {
@@ -1352,6 +1428,24 @@ public class CopyWriter {
 
     /// An integer.
     public fun int(n: Int) {
+        if self.binary {
+            if !self.next() {
+                return
+            }
+            let t = self.colType()
+            if t == INT8 {
+                self.word(n, 8)
+            } else if t == INT4 && n >= -2147483648 && n <= 2147483647 {
+                self.word(n, 4)
+            } else if t == INT2 && n >= -32768 && n <= 32767 {
+                self.word(n, 2)
+            } else if t == FLOAT8 {
+                self.word(Double(n).toBits(), 8)
+            } else {
+                self.wrong("the integer {n}")
+            }
+            return
+        }
         self.sep()
         if n == SMALLEST {
             self.data.addAll(n.toString().bytes())
@@ -1394,6 +1488,18 @@ public class CopyWriter {
 
     /// A floating-point number.
     public fun double(d: Double) {
+        if self.binary {
+            if !self.next() {
+                return
+            }
+            let t = self.colType()
+            if t == FLOAT8 {
+                self.word(d.toBits(), 8)
+            } else {
+                self.wrong("the number {d}")
+            }
+            return
+        }
         self.sep()
         if let some((m, k)) = shortDecimal(d) {
             self.fixed(m, k, d < 0.0 || d.toBits() == SMALLEST)
@@ -1420,12 +1526,30 @@ public class CopyWriter {
 
     /// A boolean.
     public fun bool(b: Bool) {
+        if self.binary {
+            if !self.next() {
+                return
+            }
+            if self.colType() == BOOL {
+                self.word(if b { 1 } else { 0 }, 1)
+            } else {
+                self.wrong("a boolean")
+            }
+            return
+        }
         self.sep()
         self.data.append(if b { 116 } else { 102 })
     }
 
     /// `NULL`.
     public fun null() {
+        if self.binary {
+            if self.next() {
+                self.be4(-1)
+                self.col += 1
+            }
+            return
+        }
         self.sep()
         self.data.append(92)
         self.data.append(78)
@@ -1433,6 +1557,21 @@ public class CopyWriter {
 
     /// Text (tabs, line breaks, and backslashes are escaped).
     public fun text(s: String) {
+        if self.binary {
+            if !self.next() {
+                return
+            }
+            let t = self.colType()
+            if isTextType(t) || t == JSON {
+                self.raw(s.bytes(), -1)
+            } else if t == JSONB {
+                // jsonb's binary form: version 1, then the text
+                self.raw(s.bytes(), 1)
+            } else {
+                self.wrong("text")
+            }
+            return
+        }
         self.sep()
         let bs = s.bytes()
         var plain = true
@@ -1458,6 +1597,17 @@ public class CopyWriter {
 
     /// Bytes, for a `bytea` column.
     public fun bytes(b: [UInt8]) {
+        if self.binary {
+            if !self.next() {
+                return
+            }
+            if self.colType() == BYTEA {
+                self.raw(b, -1)
+            } else {
+                self.wrong("bytes")
+            }
+            return
+        }
         self.sep()
         self.data.append(92)
         self.data.append(92)
@@ -1479,6 +1629,14 @@ public class CopyWriter {
 
     /// Ends the row.
     public fun endRow() {
+        if self.binary {
+            if self.col != self.types.count {
+                self.fail("a row with {self.col} values for {self.types.count} columns")
+            }
+            self.col = 0
+            self.flush()
+            return
+        }
         self.data.append(10)
         self.first = true
         self.flush()
@@ -2697,13 +2855,55 @@ public class Client: Drop {
     /// @param sql the statement, like `copy items (name, price) from stdin`.
     /// @return the number of rows loaded; when `body` returns an error, nothing is
     ///   loaded and that error is returned.
-    public fun copyFrom(sql: String, body: (CopyWriter) -> Result[(), PgError]) -> Result[Int, PgError] {
+    public fun copyFrom(sql: String, body: (CopyWriter) -> Result[(), PgError]) -> Result[Int, PgError] =
+        self.copyWith(sql, CopyWriter(db=self), body)
+
+    /// Writes rows into `columns` of `table` (as it is written in SQL: `items`,
+    /// `app.items`) with `body`, in one COPY: the fastest way to load many rows. The
+    /// columns' types are read first; when all of them have a binary form here
+    /// (integers, `double precision`, `bool`, text types, `bytea`, `json`,
+    /// `jsonb`), the rows go in PostgreSQL's binary format, which the server reads
+    /// without parsing numbers; otherwise as text, as [Client.copyFrom] sends them.
+    ///
+    /// ```
+    /// db.copyRows("items", ["id", "name", "price"]) { w ->
+    ///     for it in items {
+    ///         w.int(it.id)
+    ///         w.text(it.name)
+    ///         w.double(it.price)
+    ///         w.endRow()
+    ///     }
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// Each row must have one value per column, of a kind its column takes (an
+    /// integer for an integer column, …); otherwise the COPY stops and nothing is
+    /// written.
+    ///
+    /// @return the number of rows written.
+    public fun copyRows(table: String, columns: [String], body: (CopyWriter) -> Result[(), PgError]) -> Result[Int, PgError] {
+        let cols = columns.map { quoteIdent(it) }.join(", ")
+        let shape = self.query("select {cols} from {table} limit 0")?
+        let w = CopyWriter(db=self)
+        let binary = shape.types.all { binaryCopyType(it) }
+        if binary {
+            w.binary = true
+            w.types = shape.types
+            // the binary format's signature, flags, and header extension
+            w.data.addAll([80, 71, 67, 79, 80, 89, 10, 255, 13, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            return self.copyWith("copy {table} ({cols}) from stdin (format binary)", w, body)
+        }
+        self.copyWith("copy {table} ({cols}) from stdin", w, body)
+    }
+
+    /// A COPY … FROM STDIN of the rows `body` writes with `w`.
+    fun copyWith(sql: String, w: CopyWriter, body: (CopyWriter) -> Result[(), PgError]) -> Result[Int, PgError] {
         let started = self.clock()
         if let err(e) = self.copyStart(sql) {
             self.log(sql, 0, started, 0, e.message())
             return err(e)
         }
-        let w = CopyWriter(db=self)
         let r = body(w)
         var failure: PgError? = w.failed
         if failure == nil {
@@ -2719,7 +2919,11 @@ public class Client: Drop {
             out.finish()
             self.send(out.out)?
         } else {
-            // the last data, then CopyDone (a simple query needs no Sync)
+            // the last data (with the binary format's trailer), then CopyDone (a simple
+            // query needs no Sync)
+            if w.binary {
+                w.data.addAll([255, 255])
+            }
             if w.data.count > 5 {
                 w.length()
             } else {
