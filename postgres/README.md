@@ -186,6 +186,23 @@ What this shows:
 - **copy:** every client waits for the server; the results stay within the server's
   own variation from run to run (the same client takes 35 to 55 ms).
 
+On Linux (arm64, in Docker on the same machine; PostgreSQL 17 in a container beside
+the clients, with the same settings; median of 3 rounds of best of 5):
+
+| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
+|---|---|---|---|---|---|---|
+| point | **334** | 654 | 820 | 671 | 643 | 686 |
+| rows | **180** | 255 | 188 | 185 | 563 | 300 |
+| rows-all | **178** | — | 241 | 209 | 372 | 357 |
+| rows-named | **177** | 293 | 272 | 212 | 557 | 373 |
+| insert | **172** | 336 | 348 | 345 | 334 | 372 |
+| pipeline | **12.3** | 13.2 | 16.7 | 59.1 | 71.2 | 372 |
+| copy | **28.7** | 38.0 | 32.5 | 29.1 | 37.9 | 38.7 |
+
+Here this package is the fastest in every workload, rows-all included: the gap to pgx
+on macOS comes from how macOS schedules the two processes. (copy: tokio-postgres is
+within 2%, about the noise.)
+
 ### Pool
 
 16 callers share 8 connections: pgxpool (Go), deadpool-postgres 0.14 on tokio's
