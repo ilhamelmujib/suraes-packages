@@ -26,15 +26,17 @@ fun main() -> Result[(), Error] {
 }
 ```
 
-A PostgreSQL client in suraes. It speaks the wire protocol (version 3) over `std.net`
-and needs no C library (no libpq). It is tested against PostgreSQL 17; the SCRAM
-login needs PostgreSQL 10 or later.
+A PostgreSQL client in suraes. It speaks the wire protocol (version 3) over `std.net`,
+encrypted with `std.tls` (TLS 1.3, written in suraes), and needs no C library (no
+libpq, no OpenSSL). It is tested against PostgreSQL 17; the SCRAM login needs
+PostgreSQL 10 or later.
 
 ## What it does
 
 | | |
 |---|---|
-| Connect | `postgres.connect(addr=, user=, password=, database=, timeout=, readTimeout=, options=, statementCache=)` or `postgres.connectUrl("postgres://user:pass@host:5432/db?application_name=api")`. Login with SCRAM-SHA-256 or cleartext |
+| Connect | `postgres.connect(addr=, user=, password=, database=, timeout=, readTimeout=, options=, statementCache=)` or `postgres.connectUrl("postgres://user:pass@host:5432/db?application_name=api")`. Login with SCRAM-SHA-256 (with channel binding over TLS), MD5 or cleartext |
+| TLS | `sslmode=` `disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, `verify-full`; `sslrootcert=` a PEM file or `system`; `channel_binding=` `disable`, `prefer`, `require`. Parameters of `connect` and `pool` too; `db.encrypted()` |
 | Queries | `query(sql, params)` → `Rows`, `queryRow` (one row, or `.noRows`), `execute` (rows changed), `batch(sql)` (several statements, no parameters) |
 | Parameters | `$1`, `$2`, … from a `[Value]`: `.null` `.bool` `.int` `.double` `.text` `.bytes`. A value is never pasted into the SQL. `quoteIdent` and `quoteLiteral` are for names you build into SQL yourself |
 | Into your structs | `let todos: [Todo] = db.queryAs(sql, params)?` for a `@derive(Record)` struct: each field from the column of its name, read while the rows arrive; `rows.records()` for a result already received |
@@ -203,6 +205,25 @@ Here this package is the fastest in every workload, rows-all included: the gap t
 on macOS comes from how macOS schedules the two processes. (copy: tokio-postgres is
 within 2%, about the noise.)
 
+### Over TLS
+
+Linux as above, with the server's `ssl=on` and `?sslmode=require` (TLS 1.3, AES-GCM;
+best of 3 runs):
+
+| Workload | suraes | libpq (C) | pgx (Go) | psycopg 3 (Python) |
+|---|---|---|---|---|
+| point | **378** | 738 | 786 | 822 |
+| rows | **176** | 265 | 189 | 591 |
+| rows-all | **187** | — | 239 | 393 |
+| rows-named | **187** | 300 | 261 | 571 |
+| insert | **195** | 379 | 363 | 410 |
+| pipeline | **13.9** | 14.9 | 18.5 | 76.5 |
+| copy | **31.8** | 40.6 | 35.1 | 42.1 |
+
+Encryption costs this package about 5–13% (point 334 → 378 ms; rows 177 → 176–187):
+records are sealed and opened with the processor's AES instructions (arm64 and
+x86-64) at over 2 GB/s.
+
 ### Pool
 
 16 callers share 8 connections: pgxpool (Go), deadpool-postgres 0.14 on tokio's
@@ -235,10 +256,10 @@ libpq (with `?sslmode=disable`).
 
 Not yet:
 
-- **No TLS.** The connection is never encrypted, and `sslmode` in a URL is ignored. Use
-  it on a local machine, a private network, or through a TLS tunnel.
-- No MD5 or Kerberos login, no `COPY … FROM` of binary format, and no replication
-  protocol.
+- No TLS 1.2 (PostgreSQL 12 and later with OpenSSL 1.1.1 or later speak TLS 1.3), no
+  client certificates (`sslcert`, `sslkey`), no `sslnegotiation=direct`.
+- No unix sockets, no GSSAPI or Kerberos login, no `COPY … FROM` of binary format, and
+  no replication protocol.
 
 ## Tests
 
@@ -246,6 +267,10 @@ Not yet:
 suraes test                                                # protocol and parsing; live tests do nothing
 PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes test  # and against a server
 ```
+
+`tests/tls_test.sur` needs a server with `ssl=on`: `PG_TLS_URL` (as `PG_URL`), and
+`PG_TLS_CA`, the root that signed the server's certificate (made for `127.0.0.1`);
+`PG_MD5_URL`, if set, a user that logs in with MD5.
 
 The live tests use temporary tables only and leave the database's own tables alone.
 

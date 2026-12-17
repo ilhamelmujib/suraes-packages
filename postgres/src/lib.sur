@@ -33,12 +33,16 @@
 //! [Pool] ([pool], [poolUrl]).
 
 import std.crypto
+import std.env
+import std.fs
 import std.json
 import std.math
 import std.net
 import std.record
 import std.task
 import std.time
+import std.tls
+import std.x509
 import wire
 import wire.{Message, Writer, int32At, int16At, cstringAt}
 import scram
@@ -308,8 +312,8 @@ public struct Pipeline {
 ///
 /// @param addr `host:port`.
 /// @param user the database user.
-/// @param password the password; the server chooses the login method (SCRAM-SHA-256 or
-///   cleartext: the older MD5 method is not supported).
+/// @param password the password; the server chooses the login method (SCRAM-SHA-256,
+///   with channel binding over TLS, MD5 or cleartext).
 /// @param database the database; empty: the one named like the user.
 /// @param timeout the most seconds to wait for the connection and the login.
 /// @param readTimeout the most seconds to wait for each reply afterwards; 0 (the
@@ -319,19 +323,181 @@ public struct Pipeline {
 ///   "statement_timeout": "5s", "search_path": "app"]`.
 /// @param statementCache the most statements kept prepared; 0: prepare none (for a
 ///   pooler in transaction mode, such as PgBouncer).
+/// @param sslmode whether the connection is encrypted (TLS 1.3), as libpq's: `disable`
+///   (never), `allow` (only when the server refuses a connection that is not),
+///   `prefer` (the default: when the server can), `require` (always, without checking
+///   the server's certificate unless `sslrootcert` is given), `verify-ca` (always, the
+///   certificate signed by a trusted root), `verify-full` (also for the host's name).
+/// @param sslrootcert the trusted roots: a PEM file, or `system` (the system's; then
+///   `verify-full` is the least `sslmode`); empty: `~/.postgresql/root.crt` if there is
+///   one, otherwise the system's.
+/// @param channelBinding whether a SCRAM login over TLS also signs the server's
+///   certificate (`SCRAM-SHA-256-PLUS`), so that a server in the middle cannot relay it:
+///   `disable`, `prefer` (the default: when the server offers it) or `require` (fail
+///   unless it is used).
 /// @return the client, or `err(.connect(…))` / `err(.auth(…))`.
 public fun connect(addr: String = "127.0.0.1:5432", user: String = "postgres", password: String = "",
     database: String = "", timeout: Double = 10.0, options: [String: String] = [:],
-    statementCache: Int = 256, readTimeout: Double = 0.0) -> Result[Client, PgError] {
+    statementCache: Int = 256, readTimeout: Double = 0.0, sslmode: String = "prefer",
+    sslrootcert: String = "", channelBinding: String = "prefer") -> Result[Client, PgError] {
+    let modes = ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+    if !modes.contains(sslmode) {
+        return err(PgError.connect("sslmode `{sslmode}`: not one of {modes}"))
+    }
+    if !["disable", "prefer", "require"].contains(channelBinding) {
+        return err(PgError.connect("channel_binding `{channelBinding}`: not disable, prefer or require"))
+    }
+    var mode = sslmode
+    if sslrootcert == "system" && mode != "disable" && mode != "allow" && mode != "prefer" {
+        mode = "verify-full"
+    } else if sslrootcert == "system" && (mode == "prefer" || mode == "allow") {
+        return err(PgError.connect("sslrootcert=system needs sslmode verify-full"))
+    }
+    if channelBinding == "require" && (mode == "disable" || mode == "allow") {
+        return err(PgError.connect("channel_binding=require needs TLS: sslmode `{sslmode}` may not use it"))
+    }
+    let first = if mode == "allow" { "disable" } else { mode }
+    when dial(addr, user, password, database, timeout, options, statementCache, readTimeout, first, sslrootcert, channelBinding) {
+        ok(c) -> ok(c)
+        err(e) -> {
+            // allow: encrypted only when the server refuses the plain connection
+            if mode == "allow" {
+                if let .auth(_) = e {
+                    return dial(addr, user, password, database, timeout, options, statementCache, readTimeout, "require", sslrootcert, channelBinding)
+                }
+                if let .connect(_) = e {
+                    return dial(addr, user, password, database, timeout, options, statementCache, readTimeout, "require", sslrootcert, channelBinding)
+                }
+            }
+            err(e)
+        }
+    }
+}
+
+/// The trusted roots for `sslrootcert`.
+fun loadRoots(sslrootcert: String) -> Result[[x509.Cert], PgError] {
+    var file = sslrootcert
+    if file == "" {
+        let home = env.var("HOME") ?? ""
+        let dflt = "{home}/.postgresql/root.crt"
+        if home != "" && fs.exists(dflt) {
+            file = dflt
+        } else {
+            file = "system"
+        }
+    }
+    if file == "system" {
+        let roots = x509.systemRoots()
+        if roots.isEmpty {
+            return err(PgError.connect("no system root certificates were found"))
+        }
+        return ok(roots)
+    }
+    let text = when fs.readText(file) {
+        ok(t) -> t
+        err(e) -> return err(PgError.connect("sslrootcert {file}: {e.message()}"))
+    }
+    let roots = x509.parsePem(text)
+    if roots.isEmpty {
+        return err(PgError.connect("sslrootcert {file}: no certificates in it"))
+    }
+    ok(roots)
+}
+
+/// The host part of `host:port` (`[::1]:5432` → `::1`).
+fun hostOf(addr: String) -> String {
+    if addr.startsWith("[") {
+        if let some(i) = addr.find("]") {
+            return addr[1:i]
+        }
+    }
+    var cut = -1
+    var i = 0
+    for ch in addr.bytes() {
+        if ch == 58 {
+            cut = i
+        }
+        i += 1
+    }
+    if cut < 0 { addr } else { addr[:cut] }
+}
+
+/// One connection with `sslmode` (not `allow`): TLS asked for first unless `disable`.
+fun dial(addr: String, user: String, password: String, database: String, timeout: Double,
+    options: [String: String], statementCache: Int, readTimeout: Double, mode: String,
+    sslrootcert: String, channelBinding: String) -> Result[Client, PgError] {
     let conn = when net.connect(addr, timeout=timeout) {
         ok(c) -> c
         err(e) -> return err(PgError.connect(e.message()))
     }
     conn.setTimeout(timeout)
-    let c = Client(conn=conn, addr=addr, timeout=readTimeout, cacheSize=statementCache)
+    var sec: tls.TlsConn? = nil
+    if mode != "disable" {
+        // SSLRequest: the server answers one byte, S (TLS follows) or N
+        var w = Writer()
+        w.begin(0)
+        w.int32(80877103)
+        w.finish()
+        if let err(e) = conn.write(w.out) {
+            conn.close()
+            return err(PgError.connect(e.message()))
+        }
+        var answer: [UInt8] = []
+        let n = when conn.readInto(&answer, max=1) {
+            ok(n) -> n
+            err(e) -> {
+                conn.close()
+                return err(PgError.connect(e.message()))
+            }
+        }
+        let yes = n == 1 && answer[0] == 83
+        if n == 1 && answer[0] == 69 {
+            // an error message: a server older than 7.3, or one that refuses
+            conn.close()
+            return err(PgError.connect("the server refused the TLS request"))
+        }
+        if yes {
+            // bytes after the S came before the handshake: someone in the middle
+            var extra: [UInt8] = []
+            if let ok(some(k)) = conn.tryReadInto(&extra, max=1) {
+                if k > 0 {
+                    conn.close()
+                    return err(PgError.connect("the server sent data before the TLS handshake"))
+                }
+            }
+            let check = mode == "verify-ca" || mode == "verify-full" || mode == "require" && sslrootcert != ""
+            var roots: [x509.Cert] = []
+            if check {
+                roots = when loadRoots(sslrootcert) {
+                    ok(r) -> r
+                    err(e) -> {
+                        conn.close()
+                        return err(e)
+                    }
+                }
+            }
+            let cfg = tls.Config(serverName=hostOf(addr), verifyChain=check, verifyName=mode == "verify-full",
+                roots=roots)
+            sec = when tls.client(conn, cfg) {
+                ok(t) -> some(t)
+                err(e) -> {
+                    conn.close()
+                    return err(PgError.connect(e.message()))
+                }
+            }
+        } else if mode != "prefer" {
+            conn.close()
+            return err(PgError.connect("the server does not support TLS (sslmode {mode})"))
+        } else if channelBinding == "require" {
+            conn.close()
+            return err(PgError.connect("channel_binding=require: the server does not support TLS"))
+        }
+    }
+    let c = Client(conn=conn, addr=addr, timeout=readTimeout, cacheSize=statementCache, sec=sec,
+        binding=channelBinding)
     c.startup(user, password, database, options)?
     if readTimeout != timeout {
-        conn.setTimeout(readTimeout)
+        c.ioTimeout(readTimeout)
     }
     ok(c)
 }
@@ -370,9 +536,9 @@ fun unescape(s: String) -> String? {
 }
 
 /// Connects with a URL like `postgres://user:password@host:5432/database`, the form of
-/// a `DATABASE_URL`. `%xx` escapes are decoded; `?application_name=…` and other query
-/// parameters become session settings, except `sslmode`, which is ignored: the
-/// connection is never encrypted.
+/// a `DATABASE_URL`. `%xx` escapes are decoded; `sslmode`, `sslrootcert` and
+/// `channel_binding` in the query are [connect]'s parameters, and the other query
+/// parameters (`?application_name=…`) become session settings.
 ///
 /// @return the client, or `err(.connect(…))` when the URL is not of that form.
 public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int = 256,
@@ -390,11 +556,15 @@ struct Settings {
     options: [String: String]
     statementCache: Int
     readTimeout: Double
+    sslmode: String = "prefer"
+    sslrootcert: String = ""
+    channelBinding: String = "prefer"
 }
 
 fun open(s: Settings) -> Result[Client, PgError] =
     connect(addr=s.addr, user=s.user, password=s.password, database=s.database, timeout=s.timeout,
-        options=s.options, statementCache=s.statementCache, readTimeout=s.readTimeout)
+        options=s.options, statementCache=s.statementCache, readTimeout=s.readTimeout, sslmode=s.sslmode,
+        sslrootcert=s.sslrootcert, channelBinding=s.channelBinding)
 
 /// The settings of a URL of [connectUrl]'s form.
 fun parseUrl(url: String, timeout: Double, statementCache: Int, readTimeout: Double) -> Result[Settings, PgError] {
@@ -407,12 +577,23 @@ fun parseUrl(url: String, timeout: Double, statementCache: Int, readTimeout: Dou
         return err(PgError.connect("not a postgres:// URL"))
     }
     var options: [String: String] = [:]
+    var sslmode = "prefer"
+    var sslrootcert = ""
+    var channelBinding = "prefer"
     if let some((before, query)) = rest.splitOnce("?") {
         rest = before
         for pair in query.split("&") {
             let (k, v) = pair.splitOnce("=") ?? (pair, "")
-            if k != "" && k != "sslmode" {
-                options[unescape(k) ?? k] = unescape(v) ?? v
+            let key = unescape(k) ?? k
+            let value = unescape(v) ?? v
+            if key == "sslmode" {
+                sslmode = value
+            } else if key == "sslrootcert" {
+                sslrootcert = value
+            } else if key == "channel_binding" {
+                channelBinding = value
+            } else if key != "" {
+                options[key] = value
             }
         }
     }
@@ -439,7 +620,8 @@ fun parseUrl(url: String, timeout: Double, statementCache: Int, readTimeout: Dou
         addr += ":5432"
     }
     ok(Settings(addr=addr, user=user, password=password, database=database, timeout=timeout,
-        options=options, statementCache=statementCache, readTimeout=readTimeout))
+        options=options, statementCache=statementCache, readTimeout=readTimeout, sslmode=sslmode,
+        sslrootcert=sslrootcert, channelBinding=channelBinding))
 }
 
 /// The bytes of a statement's result as they arrived, shared by its rows: each value
@@ -1678,6 +1860,10 @@ public class CopyWriter {
 /// last reference goes away.
 public class Client: Drop {
     conn: net.Conn
+    /// The TLS session over `conn`, when the connection is encrypted.
+    sec: tls.TlsConn? = nil
+    /// `channel_binding`: disable, prefer or require.
+    binding: String = "prefer"
     addr: String
     /// The most seconds each reply may take (0: no limit).
     timeout: Double
@@ -1736,11 +1922,53 @@ public class Client: Drop {
 
     // ---------- the connection ----------
 
+    // Reads and writes go through TLS when the connection is encrypted.
+
+    fun ioWrite(bytes: [UInt8]) -> Result[(), Error] = when self.sec {
+        some(t) -> t.write(bytes)
+        nil -> self.conn.write(bytes)
+    }
+
+    fun ioReadInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.readInto(&buf, max=max)
+        nil -> self.conn.readInto(&buf, max=max)
+    }
+
+    fun ioTryReadInto(inout buf: [UInt8], max: Int = 65536) -> Result[Int?, Error] = when self.sec {
+        some(t) -> t.tryReadInto(&buf, max=max)
+        nil -> self.conn.tryReadInto(&buf, max=max)
+    }
+
+    fun ioTrySend(bytes: [UInt8], from: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.trySend(bytes, from=from)
+        nil -> self.conn.trySend(bytes, from=from)
+    }
+
+    fun ioWait(read: Bool, write: Bool) -> Result[(Bool, Bool), Error] = when self.sec {
+        some(t) -> t.wait(read=read, write=write)
+        nil -> self.conn.wait(read=read, write=write)
+    }
+
+    fun ioTimeout(seconds: Double) {
+        self.conn.setTimeout(seconds)
+    }
+
+    /// Closes the connection, telling the server first when it is encrypted.
+    fun ioClose() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> self.conn.close()
+        }
+    }
+
+    /// Whether the connection is encrypted (TLS).
+    public fun encrypted() -> Bool = self.sec != nil
+
     fun send(out: [UInt8]) -> Result[(), PgError] {
         if self.broken != "" {
             return err(PgError.io(self.broken))
         }
-        if let err(e) = self.conn.write(out) {
+        if let err(e) = self.ioWrite(out) {
             return err(self.fail(e.message()))
         }
         self.awaiting = true
@@ -1791,7 +2019,7 @@ public class Client: Drop {
         if looked {
             let until = time.now() + self.spin
             loop {
-                when self.conn.tryReadInto(&self.buf, max=self.readSize) {
+                when self.ioTryReadInto(&self.buf, max=self.readSize) {
                     ok(some(0)) -> return err(self.fail("the server closed the connection"))
                     ok(some(_)) -> return ok(true)
                     ok(nil) -> {}
@@ -1804,7 +2032,7 @@ public class Client: Drop {
         }
         // received straight onto the end of the buffer; reads grow while results are big
         let slept = time.now()
-        let n = when self.conn.readInto(&self.buf, max=self.readSize) {
+        let n = when self.ioReadInto(&self.buf, max=self.readSize) {
             ok(n) -> n
             err(e) -> {
                 let m = e.message()
@@ -1926,6 +2154,10 @@ public class Client: Drop {
         self.send(w.out)?
         let nonce = scram.newNonce()
         var expected: [UInt8] = []
+        // the channel binding of the SCRAM login: its header, data, and whether it is used
+        var gs2 = "n,,"
+        var cbData: [UInt8] = []
+        var bound = false
         while true {
             let m = when self.next() {
                 ok(m) -> m
@@ -1934,6 +2166,11 @@ public class Client: Drop {
             when m.kind {
                 82 -> {
                     let code = if m.body.count >= 4 { int32At(m.body, 0) } else { -1 }
+                    if self.binding == "require" && !bound && code != 10 && code != 11 && code != 12 {
+                        // without SCRAM-SHA-256-PLUS the server could be one in the middle
+                        self.close()
+                        return err(PgError.auth("channel_binding=require: the server logs in without channel binding (method {code})"))
+                    }
                     when code {
                         0 -> {}
                         3 -> {
@@ -1943,7 +2180,16 @@ public class Client: Drop {
                             p.finish()
                             self.send(p.out)?
                         }
-                        5 -> return err(PgError.auth("the server asks for MD5, which is not supported: use scram-sha-256"))
+                        5 -> {
+                            if m.body.count < 8 {
+                                return err(self.protocolError("a short MD5 request"))
+                            }
+                            var p = Writer()
+                            p.begin(112)
+                            p.cstring(scram.md5Password(user, password, m.body[4:8]))
+                            p.finish()
+                            self.send(p.out)?
+                        }
                         10 -> {
                             var methods: [String] = []
                             var at = 4
@@ -1954,13 +2200,30 @@ public class Client: Drop {
                                 methods.append(name)
                                 at = next
                             }
-                            if !methods.contains("SCRAM-SHA-256") {
+                            var mech = "SCRAM-SHA-256"
+                            let plus = methods.contains("SCRAM-SHA-256-PLUS")
+                            if let some(t) = self.sec {
+                                if plus && self.binding != "disable" {
+                                    mech = "SCRAM-SHA-256-PLUS"
+                                    gs2 = "p=tls-server-end-point,,"
+                                    cbData = t.serverEndPoint()
+                                    bound = true
+                                } else if self.binding != "disable" {
+                                    // the client could bind, the server offers no -PLUS
+                                    gs2 = "y,,"
+                                }
+                            }
+                            if self.binding == "require" && !bound {
+                                self.close()
+                                return err(PgError.auth("channel_binding=require: the server offers {methods}, without SCRAM-SHA-256-PLUS"))
+                            }
+                            if !bound && !methods.contains("SCRAM-SHA-256") {
                                 return err(PgError.auth("the server offers {methods}, not SCRAM-SHA-256"))
                             }
-                            let first = scram.clientFirst("", nonce).bytes()
+                            let first = scram.clientFirst("", nonce, gs2=gs2).bytes()
                             var p = Writer()
                             p.begin(112)
-                            p.cstring("SCRAM-SHA-256")
+                            p.cstring(mech)
                             p.int32(first.count)
                             p.bytes(first)
                             p.finish()
@@ -1968,7 +2231,7 @@ public class Client: Drop {
                         }
                         11 -> {
                             let serverFirst = net.text(m.body, from=4) ?? ""
-                            let f = when scram.clientFinal("", password, nonce, serverFirst) {
+                            let f = when scram.clientFinal("", password, nonce, serverFirst, gs2=gs2, binding=cbData) {
                                 ok(f) -> f
                                 err(why) -> return err(PgError.auth(why))
                             }
@@ -2007,6 +2270,10 @@ public class Client: Drop {
                     }
                 }
                 90 -> {
+                    if self.binding == "require" && !bound {
+                        self.close()
+                        return err(PgError.auth("channel_binding=require: the login did not use channel binding"))
+                    }
                     self.state = m.body[0]
                     return ok(())
                 }
@@ -2458,7 +2725,7 @@ public class Client: Drop {
     /// more than 1 MiB waits; with `all` it returns once everything is sent.
     fun pump(all: Bool) -> Result[(), PgError] {
         while self.w.out.count > self.streamOff {
-            let n = when self.conn.trySend(self.w.out, from=self.streamOff) {
+            let n = when self.ioTrySend(self.w.out, from=self.streamOff) {
                 ok(n) -> n
                 err(e) -> return err(self.fail(e.message()))
             }
@@ -2475,7 +2742,7 @@ public class Client: Drop {
             }
             var read = false
             loop {
-                when self.conn.tryReadInto(&self.buf) {
+                when self.ioTryReadInto(&self.buf) {
                     ok(some(0)) -> return err(self.fail("the server closed the connection"))
                     ok(some(_)) -> { read = true }
                     ok(nil) -> break
@@ -2486,7 +2753,7 @@ public class Client: Drop {
                 return ok(())
             }
             if n == 0 && !read {
-                if let err(e) = self.conn.wait(read=true, write=true) {
+                if let err(e) = self.ioWait(read=true, write=true) {
                     return err(self.fail(e.message()))
                 }
             }
@@ -2520,7 +2787,7 @@ public class Client: Drop {
             if off == self.w.out.count {
                 break
             }
-            let n = when self.conn.trySend(self.w.out, from=off) {
+            let n = when self.ioTrySend(self.w.out, from=off) {
                 ok(n) -> n
                 err(e) -> return err(self.fail(e.message()))
             }
@@ -2539,7 +2806,7 @@ public class Client: Drop {
             // not all taken: the server may be waiting for its replies to be read
             var read = false
             loop {
-                when self.conn.tryReadInto(&self.buf) {
+                when self.ioTryReadInto(&self.buf) {
                     ok(some(0)) -> return err(self.fail("the server closed the connection"))
                     ok(some(_)) -> { read = true }
                     ok(nil) -> break
@@ -2547,7 +2814,7 @@ public class Client: Drop {
                 }
             }
             if n == 0 && !read {
-                if let err(e) = self.conn.wait(read=true, write=true) {
+                if let err(e) = self.ioWait(read=true, write=true) {
                     return err(self.fail(e.message()))
                 }
             }
@@ -3316,13 +3583,13 @@ public class Client: Drop {
     /// @return the messages; empty when none came in time.
     public fun notifications(timeout: Double = 0.0) -> Result[[Notification], PgError] {
         if self.pending.isEmpty && timeout > 0.0 {
-            self.conn.setTimeout(timeout)
+            self.ioTimeout(timeout)
             var waiting = true
             while waiting && self.pending.isEmpty {
                 if self.whole() {
                     let m = self.next()?
                     if !self.async(m) {
-                        self.conn.setTimeout(self.timeout)
+                        self.ioTimeout(self.timeout)
                         return err(self.protocolError("an unexpected message while waiting"))
                     }
                 } else {
@@ -3333,7 +3600,7 @@ public class Client: Drop {
                     }
                 }
             }
-            self.conn.setTimeout(self.timeout)
+            self.ioTimeout(self.timeout)
         }
         let out = self.pending
         self.pending = []
@@ -3357,7 +3624,7 @@ public class Client: Drop {
             return false
         }
         loop {
-            when self.conn.tryReadInto(&self.buf, max=self.readSize) {
+            when self.ioTryReadInto(&self.buf, max=self.readSize) {
                 ok(some(0)) -> {
                     let _ = self.fail("the server closed the connection")
                     return false
@@ -3390,9 +3657,9 @@ public class Client: Drop {
             var w = Writer()
             w.begin(88)
             w.finish()
-            let _ = self.conn.write(w.out)
+            let _ = self.ioWrite(w.out)
             self.broken = "the client was closed"
-            self.conn.close()
+            self.ioClose()
         }
     }
 }
@@ -3416,9 +3683,11 @@ public class Client: Drop {
 public fun pool(addr: String = "127.0.0.1:5432", user: String = "postgres", password: String = "",
     database: String = "", timeout: Double = 10.0, options: [String: String] = [:],
     statementCache: Int = 256, readTimeout: Double = 0.0, size: Int = 10, maxLifetime: Double = 3600.0,
-    waitTimeout: Double = 0.0) -> Result[Pool, PgError] =
+    waitTimeout: Double = 0.0, sslmode: String = "prefer", sslrootcert: String = "",
+    channelBinding: String = "prefer") -> Result[Pool, PgError] =
         makePool(Settings(addr=addr, user=user, password=password, database=database, timeout=timeout,
-            options=options, statementCache=statementCache, readTimeout=readTimeout), size, maxLifetime, waitTimeout)
+            options=options, statementCache=statementCache, readTimeout=readTimeout, sslmode=sslmode,
+            sslrootcert=sslrootcert, channelBinding=channelBinding), size, maxLifetime, waitTimeout)
 
 /// [pool] with a URL of [connectUrl]'s form.
 public fun poolUrl(url: String, size: Int = 10, timeout: Double = 10.0, statementCache: Int = 256,

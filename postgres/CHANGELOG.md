@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- TLS: connections are encrypted with suraes's own `std.tls` (TLS 1.3), with
+  libpq's `sslmode` (`disable`, `allow`, `prefer` — the default now —, `require`,
+  `verify-ca`, `verify-full`) and `sslrootcert` (a PEM file or `system`), as
+  parameters of `connect` and `pool` and in a URL. `db.encrypted()`. Needs suraes 0.3.
+- SCRAM-SHA-256-PLUS: over TLS the login signs the server's certificate
+  (`tls-server-end-point`), so a server in the middle cannot pass it on;
+  `channel_binding=require` refuses any login without it.
+- MD5 login.
+
 ## 0.2.0
 
 - `db.queryAs(sql, params)` reads rows into a `@derive(Record)` struct while they
