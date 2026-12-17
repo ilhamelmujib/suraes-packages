@@ -29,13 +29,15 @@
 //! statement that runs again costs one round trip and no parsing or planning.
 //!
 //! Every call waits at most `timeout` seconds (from [connect]) for the server. A client
-//! is one connection, used by one task at a time; give each task its own.
+//! is one connection, used by one task at a time; tasks that share connections use a
+//! [Pool] ([pool], [poolUrl]).
 
 import std.crypto
 import std.json
 import std.math
 import std.net
 import std.record
+import std.task
 import std.time
 import wire
 import wire.{Message, Writer, int32At, int16At, cstringAt}
@@ -62,6 +64,9 @@ public enum PgError: Error {
     noRows
     /// A migration cannot be read, applied, or rolled back.
     migration(String)
+    /// A [Pool] is closed, gave no connection within its `waitTimeout`, or was given
+    /// back a connection with a transaction still open.
+    pool(String)
 
     fun message() -> String = when self {
         .connect(m) -> "postgres: cannot connect: {m}"
@@ -72,6 +77,7 @@ public enum PgError: Error {
         .decode(m) -> "postgres: {m}"
         .noRows -> "postgres: the query returned no rows"
         .migration(m) -> "postgres: migration: {m}"
+        .pool(m) -> "postgres: pool: {m}"
     }
 
     /// The SQLSTATE code of a server error (`23505`, …), or "".
@@ -370,7 +376,28 @@ fun unescape(s: String) -> String? {
 ///
 /// @return the client, or `err(.connect(…))` when the URL is not of that form.
 public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int = 256,
-    readTimeout: Double = 0.0) -> Result[Client, PgError] {
+    readTimeout: Double = 0.0) -> Result[Client, PgError] =
+        open(parseUrl(url, timeout, statementCache, readTimeout)?)
+
+/// Where and how to connect, as [connect] takes it: what a [Pool] keeps to open each of
+/// its connections.
+struct Settings {
+    addr: String
+    user: String
+    password: String
+    database: String
+    timeout: Double
+    options: [String: String]
+    statementCache: Int
+    readTimeout: Double
+}
+
+fun open(s: Settings) -> Result[Client, PgError] =
+    connect(addr=s.addr, user=s.user, password=s.password, database=s.database, timeout=s.timeout,
+        options=s.options, statementCache=s.statementCache, readTimeout=s.readTimeout)
+
+/// The settings of a URL of [connectUrl]'s form.
+fun parseUrl(url: String, timeout: Double, statementCache: Int, readTimeout: Double) -> Result[Settings, PgError] {
     var rest = ""
     if url.startsWith("postgres://") {
         rest = url[11:]
@@ -411,8 +438,8 @@ public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int =
     if !addr.contains(":") || addr.startsWith("[") && addr.endsWith("]") {
         addr += ":5432"
     }
-    connect(addr=addr, user=user, password=password, database=database, timeout=timeout,
-        options=options, statementCache=statementCache, readTimeout=readTimeout)
+    ok(Settings(addr=addr, user=user, password=password, database=database, timeout=timeout,
+        options=options, statementCache=statementCache, readTimeout=readTimeout))
 }
 
 /// The bytes of a statement's result as they arrived, shared by its rows: each value
@@ -3321,6 +3348,42 @@ public class Client: Drop {
     /// The server's version, like `17.2`.
     public fun serverVersion() -> String = self.settings.get("server_version") ?? ""
 
+    /// Whether a connection that was not used for a while can still be used: looks,
+    /// without waiting, at what the server sent meanwhile. A server that closed the
+    /// connection (a restart, `idle_session_timeout`, a proxy) leaves it closed, and so
+    /// does an error it sent; settings, notifications, and notices are kept as usual.
+    fun alive() -> Bool {
+        if self.broken != "" {
+            return false
+        }
+        loop {
+            when self.conn.tryReadInto(&self.buf, max=self.readSize) {
+                ok(some(0)) -> {
+                    let _ = self.fail("the server closed the connection")
+                    return false
+                }
+                ok(some(_)) -> {}
+                ok(nil) -> break
+                err(e) -> {
+                    let _ = self.fail(e.message())
+                    return false
+                }
+            }
+        }
+        while self.whole() {
+            let m = when self.next() {
+                ok(m) -> m
+                err(_) -> return false
+            }
+            if !self.async(m) {
+                let why = if m.kind == 69 { serverError(m.body).message() } else { "an unexpected message" }
+                let _ = self.fail("the server ended the session: {why}")
+                return false
+            }
+        }
+        true
+    }
+
     /// Closes the connection. Further calls fail with `.io`.
     public fun close() {
         if self.broken == "" {
@@ -3330,6 +3393,279 @@ public class Client: Drop {
             let _ = self.conn.write(w.out)
             self.broken = "the client was closed"
             self.conn.close()
+        }
+    }
+}
+
+// ---------- the pool ----------
+
+/// Connects to the server at `addr` with up to `size` connections, shared by the tasks
+/// of a program ([Pool]). The first connection is opened now, so that a wrong address
+/// or password shows here; the others when they are needed.
+///
+/// The connection parameters are those of [connect].
+///
+/// @param size the most connections open at once; a [Pool.with] past that waits for
+///   one to be given back. A caller's bug if it is less than 1.
+/// @param maxLifetime a connection opened longer ago than this many seconds is closed
+///   and opened again when it is next taken (so that, after a failover, the pool
+///   reaches the new server); 0: kept as long as it works.
+/// @param waitTimeout the most seconds a [Pool.with] waits for a connection when all
+///   are in use, then `err(.pool(…))`; 0 (the default) waits without limit.
+/// @return the pool, or the error of its first connection.
+public fun pool(addr: String = "127.0.0.1:5432", user: String = "postgres", password: String = "",
+    database: String = "", timeout: Double = 10.0, options: [String: String] = [:],
+    statementCache: Int = 256, readTimeout: Double = 0.0, size: Int = 10, maxLifetime: Double = 3600.0,
+    waitTimeout: Double = 0.0) -> Result[Pool, PgError] =
+        makePool(Settings(addr=addr, user=user, password=password, database=database, timeout=timeout,
+            options=options, statementCache=statementCache, readTimeout=readTimeout), size, maxLifetime, waitTimeout)
+
+/// [pool] with a URL of [connectUrl]'s form.
+public fun poolUrl(url: String, size: Int = 10, timeout: Double = 10.0, statementCache: Int = 256,
+    readTimeout: Double = 0.0, maxLifetime: Double = 3600.0, waitTimeout: Double = 0.0) -> Result[Pool, PgError] =
+        makePool(parseUrl(url, timeout, statementCache, readTimeout)?, size, maxLifetime, waitTimeout)
+
+fun makePool(s: Settings, size: Int, maxLifetime: Double, waitTimeout: Double) -> Result[Pool, PgError] {
+    if size < 1 {
+        panic("postgres.pool: size {size}: a pool needs at least one connection")
+    }
+    var slots: [Mutex[Slot]] = []
+    var empty: [Int] = []
+    for i in 0..<size {
+        slots.append(Mutex(Slot()))
+        empty.append(size - 1 - i)
+    }
+    let free = Channel[Int](capacity=size)
+    for _ in 0..<size {
+        free.send(1)
+    }
+    let p = Pool(settings=s, size=size, maxLifetime=maxLifetime, waitTimeout=waitTimeout, slots=slots,
+        idle=Mutex(Idle(empty=empty)), free=free)
+    p.with { _ -> ok(()) }?
+    ok(p)
+}
+
+/// A connection of a [Pool], when it was opened, and when it was last given back.
+class Slot {
+    client: Client? = nil
+    opened: Double = 0.0
+    used: Double = 0.0
+}
+
+/// The connections of a [Pool] not in use: the open ones (the one given back last at
+/// the end, so that a quiet program keeps using few) and the slots with none.
+class Idle {
+    open: [Int] = []
+    empty: [Int] = []
+}
+
+/// What a [Pool] holds at one moment ([Pool.stats]).
+public struct PoolStats {
+    /// The most connections (the pool's `size`).
+    size: Int
+    /// The connections open now, in use or not.
+    open: Int
+    /// The connections in a [Pool.with] now.
+    inUse: Int
+    /// The connections opened since the pool was made: more than `open` when some were
+    /// replaced (closed by the server, broken, or past `maxLifetime`).
+    opened: Int
+    /// How many times a [Pool.with] waited because every connection was in use.
+    waited: Int
+}
+
+/// Connections to one server, shared by the tasks of a program: each [with] takes a
+/// connection that is not in use (opening one when there are fewer than `size`), runs
+/// its closure with it, and gives it back. Made by [pool] or [poolUrl].
+///
+/// ```
+/// let db = postgres.poolUrl(env.var("DATABASE_URL") ?? "", size=8)?
+/// scope {
+///     for id in ids {
+///         spawn {
+///             db.execute("update item set seen = now() where id = $1", [postgres.Value.int(id)])
+///         }
+///     }
+/// }
+/// let items: [Item] = db.queryAs("select id, name from item")?
+/// ```
+///
+/// A connection belongs to one closure at a time, so what the closure returns should
+/// not keep a part of it: read [Rows] and [Row] into values inside the closure (or use
+/// [Client.queryAs], as [queryAs] does), since they read from objects of the connection.
+/// A connection is given back as it was
+/// taken: an open transaction is rolled back (and `with` returns `err(.pool(…))` if the
+/// closure succeeded), and [Client.onQuery] and [Client.onNotice] are removed. Session
+/// settings (`SET`) and `LISTEN` stay with the connection: for notifications, use a
+/// [Client] of its own.
+///
+/// A connection that broke, that the server closed while it was not in use, or that is
+/// older than `maxLifetime` is replaced by a new one. The pool closes its connections
+/// when it is no longer used, or at [close].
+///
+/// A `with` inside another `with` of the same pool takes a second connection: with
+/// every connection in use, it waits for itself.
+public class Pool {
+    let settings: Settings
+    let size: Int
+    let maxLifetime: Double
+    let waitTimeout: Double
+    let slots: [Mutex[Slot]]
+    let idle: Mutex[Idle]
+    /// One item for each connection not in use: [with] receives one before it takes a
+    /// connection and sends it back after, so that at most `size` run at once.
+    let free: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nOpen: Atomic[Int] = Atomic(0)
+    let nInUse: Atomic[Int] = Atomic(0)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nWaited: Atomic[Int] = Atomic(0)
+    /// The callers waiting for a connection now.
+    let nWaiting: Atomic[Int] = Atomic(0)
+
+    /// Waits for a connection not in use, up to `waitTimeout`.
+    fun waitFree() -> Result[(), PgError] {
+        // a connection given back while others wait is theirs: taking it first would
+        // wake the one waiting for nothing
+        if self.nWaiting.load() == 0 {
+            select {
+                _got = self.free.receive() -> return ok(())
+                else -> {}
+            }
+        }
+        let _ = self.nWaited.add(1)
+        if self.waitTimeout <= 0.0 {
+            let _ = self.nWaiting.add(1)
+            let _ = self.free.receive()
+            let _ = self.nWaiting.add(-1)
+            return ok(())
+        }
+        // a channel has no timeout: look again after a nap that grows to 1 ms
+        let until = time.now() + self.waitTimeout
+        var nap = 0.00005
+        loop {
+            select {
+                _got = self.free.receive() -> return ok(())
+                else -> {}
+            }
+            if time.now() >= until {
+                return err(PgError.pool("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+            }
+            time.sleep(nap)
+            nap = (nap * 2.0).min(0.001)
+        }
+        ok(())
+    }
+
+    /// Closes a slot's connection.
+    fun discard(s: Slot) {
+        if let some(c) = s.client {
+            c.close()
+            s.client = nil
+            let _ = self.nOpen.add(-1)
+        }
+    }
+
+    /// Runs `body` with a connection of the pool, and gives the connection back when it
+    /// returns (also when it panics). Waits while every connection is in use.
+    ///
+    /// @return what `body` returned; `err(.connect(…))` / `err(.auth(…))` when a new
+    ///   connection was needed and could not be opened; `err(.pool(…))` when the pool is
+    ///   closed, no connection was free within `waitTimeout`, or `body` left a
+    ///   transaction open.
+    public fun with[R](body: (Client) -> Result[R, PgError]) -> Result[R, PgError] {
+        if self.closed.load() {
+            return err(PgError.pool("the pool is closed"))
+        }
+        self.waitFree()?
+        let i = self.idle.with { inout f -> f.open.removeLast() ?? f.empty.removeLast() ?? panic("pool: a free turn with no connection") }
+        let _ = self.nInUse.add(1)
+        var kept = false
+        defer {
+            let _ = self.nInUse.add(-1)
+            self.idle.with { inout f ->
+                if kept {
+                    f.open.append(i)
+                } else {
+                    f.empty.append(i)
+                }
+            }
+            self.free.send(1)
+        }
+        self.slots[i].with { inout s ->
+            let now = time.now()
+            if let some(c) = s.client {
+                let old = self.maxLifetime > 0.0 && now - s.opened > self.maxLifetime
+                // looking costs a call to the system: only after a second unused
+                if old || c.broken != "" || now - s.used > 1.0 && !c.alive() {
+                    self.discard(s)
+                } else if c.inTransaction() && c.rollback().isErr() {
+                    // left so by a closure that panicked
+                    self.discard(s)
+                }
+            }
+            if s.client == nil {
+                let c = open(self.settings)?
+                // a pool serves several tasks: a read that spins before it sleeps
+                // ([Client.fill]) takes the processor from them and from the server
+                c.spin = 0.0
+                s.client = some(c)
+                s.opened = now
+                let _ = self.nOpen.add(1)
+                let _ = self.nOpened.add(1)
+            }
+            let c = s.client ?? panic("pool: no connection")
+            var r = body(c)
+            c.logger = nil
+            c.noticer = nil
+            if c.broken == "" && c.inTransaction() {
+                let _ = c.rollback()
+                if r.isOk() {
+                    r = err(PgError.pool("the closure left a transaction open; it was rolled back"))
+                }
+            }
+            if c.broken != "" || self.closed.load() {
+                self.discard(s)
+            } else {
+                s.used = time.now()
+                kept = true
+            }
+            r
+        }
+    }
+
+    /// Runs `body` in a transaction ([Client.transaction]) on a connection of the pool.
+    public fun transaction[T](body: (Client) -> Result[T, PgError]) -> Result[T, PgError] =
+        self.with { db -> db.transaction(body) }
+
+    /// [Client.execute] on a connection of the pool.
+    public fun execute(sql: String, params: [Value] = []) -> Result[Int, PgError] =
+        self.with { db -> db.execute(sql, params) }
+
+    /// [Client.batch] on a connection of the pool.
+    public fun batch(sql: String) -> Result[(), PgError] = self.with { db -> db.batch(sql) }
+
+    /// [Client.queryAs] on a connection of the pool.
+    public fun queryAs[T: record.Record](sql: String, params: [Value] = []) -> Result[[T], PgError] =
+        self.with { db -> db.queryAs(sql, params) }
+
+    /// How many connections are open, in use, and were opened, and how often a caller
+    /// waited.
+    public fun stats() -> PoolStats =
+        PoolStats(size=self.size, open=self.nOpen.load(), inUse=self.nInUse.load(), opened=self.nOpened.load(),
+            waited=self.nWaited.load())
+
+    /// Closes the connections not in use now, and each one in use when it is given
+    /// back. A [with] after this returns `err(.pool(…))`. Closing a closed pool does
+    /// nothing.
+    public fun close() {
+        self.closed.store(true)
+        self.idle.with { inout f ->
+            for i in f.open {
+                self.slots[i].with { inout s -> self.discard(s) }
+                f.empty.append(i)
+            }
+            f.open = []
         }
     }
 }

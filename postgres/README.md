@@ -47,6 +47,7 @@ login needs PostgreSQL 10 or later.
 | LISTEN/NOTIFY | `listen`, `unlisten`, `notify(channel, payload)`, `notifications(timeout=)` → `[Notification]` |
 | Query log | `onQuery { e -> print(e) }`: SQL, parameter count, time, and rows of every statement; `onNotice { m -> … }` for the server's notices |
 | Cancel | `db.cancelToken()`, then `token.cancel()` from another task; the statement fails with `57014` |
+| Pool | `postgres.poolUrl(url, size=10)` or `postgres.pool(…)`: connections shared by tasks; `db.with { c -> … }`, `transaction`, `execute`, `batch`, `queryAs`, `stats()`, `close()` |
 
 ### Migrations
 
@@ -73,6 +74,45 @@ migrations/
 - `migrateList([migrate.Migration(…)])` takes the migrations from the program instead
   of a folder, so one binary carries its schema.
 
+### Pool
+
+A `Client` is one connection for one task at a time. Tasks that share connections use a
+`Pool`:
+
+```suraes
+let db = postgres.poolUrl(env.var("DATABASE_URL") ?? "", size=8)?
+scope {
+    for id in ids {
+        spawn {
+            db.execute("update item set seen = now() where id = $1", [postgres.Value.int(id)])
+        }
+    }
+}
+let items: [Item] = db.queryAs("select id, name from item")?
+let total = db.with { c ->
+    let r = c.queryRow("select count(*) as n from item")?
+    r.int("n")
+}?
+```
+
+- `db.with { c -> … }` takes a connection that is not in use, runs the closure with
+  it, and gives it back, also when the closure panics. When all `size` are in use it
+  waits: without limit by default, or up to `waitTimeout` seconds, then `.pool`.
+- The first connection is opened by `pool`/`poolUrl`, so a wrong address or password
+  shows at once; the others when they are needed.
+- A connection comes back as it was taken: a transaction left open is rolled back
+  (and `with` returns `.pool`, so the bug shows), and `onQuery`/`onNotice` set inside
+  the closure are removed. `SET` and `LISTEN` stay with the connection: for
+  notifications, use a `Client` of its own.
+- A connection that broke, that the server closed while it was not in use (a restart,
+  `idle_session_timeout`), or that is older than `maxLifetime` (an hour by default) is
+  replaced by a new one. Looking costs no round trip.
+- Read `Rows` and `Row` into values inside the closure (or use `queryAs`): they read
+  from the connection's objects.
+- `db.stats()`: connections open, in use, opened in all, and how often a caller
+  waited. `db.close()` closes them; the pool also closes them when it is no longer
+  used.
+
 ### Errors
 
 Every call returns `Result[_, PgError]`:
@@ -84,6 +124,8 @@ Every call returns `Result[_, PgError]`:
 - `.decode`: a column is missing or holds another type than the one asked for.
 - `.noRows`: `queryRow` found nothing.
 - `.migration`: a migration cannot be read, applied, or rolled back.
+- `.pool`: the pool is closed, no connection was free within `waitTimeout`, or a
+  closure left a transaction open.
 - `.protocol`: the server sent bytes that are not the protocol.
 
 After a `.server` error the client is still usable. After an `.io` or `.protocol`
@@ -101,7 +143,8 @@ error the connection is closed, and later calls return `.io` saying so.
 - A read looks for the reply for up to 0.2 ms before the thread goes to sleep, so a
   quick reply is taken without a sleep and a wake-up (a round trip of a small
   statement is about a third shorter). How long it looks follows how long replies
-  take; it costs that much CPU while waiting.
+  take; it costs that much CPU while waiting. The connections of a pool do not look:
+  there the processor is shared with the other tasks and the server.
 - `pipelined` sends statements while the program is still adding them, and reads
   replies while it sends, so a pipeline of any size cannot stall on full socket
   buffers. `copyRows` does the same for COPY, in the binary format.
@@ -134,26 +177,47 @@ What this shows:
 - **rows, rows-named:** the fastest. `queryAs` reads the rows into the program's
   structs while they arrive; rows-named in libpq looks each value up with
   `PQfnumber`.
-- **rows-all:** pgx is about 5% faster. Its rows also come about 1 ms sooner from the
-  same server; the reason is not known yet.
+- **rows-all:** pgx is about 5% faster on this machine, though this package uses about
+  half the processor time pgx uses for it: the difference is in when macOS runs the
+  server and the client. With another core busy, or with pgx on one thread
+  (`GOMAXPROCS=1`), this package is the faster one.
 - **pipeline:** the fastest; tokio-postgres and node-postgres send one statement after
   another.
 - **copy:** every client waits for the server; the results stay within the server's
   own variation from run to run (the same client takes 35 to 55 ms).
 
+### Pool
+
+16 callers share 8 connections: pgxpool (Go), deadpool-postgres 0.14 on tokio's
+multi-threaded runtime (Rust), psycopg_pool with threads (Python), and node-postgres's
+`Pool`. The same server and settings, on AC power; median of 3 rounds of best of 5.
+
+| Workload | suraes | pgxpool (Go) | deadpool-postgres (Rust) | psycopg_pool (Python) | node-postgres |
+|---|---|---|---|---|---|
+| pool-point: 32,000 one-row queries | 216 | 239 | **213** | 1744 | 337 |
+| pool-rows: 3,200 × 100 rows into structs | **37.7** | 43.6 | 38.9 | 179 | 81.9 |
+
+- A suraes task is a thread of the system. While a caller waits for a connection it
+  sleeps, and the system wakes it when one comes back; Go and Rust switch their own
+  tasks without the system, which costs less. With as many callers as connections
+  (8 and 8), nobody waits: suraes 189 ms, deadpool-postgres 194, pgxpool 221.
+- These numbers need suraes 0.3's runtime: before it, every task took one shared lock
+  to count references to objects, and a channel woke all its waiting tasks for each
+  item (pool-point took 385 ms).
+
 To run them, with `PG_URL=postgres://user:pass@127.0.0.1:5432/db`: `suraes run` in
-`bench/suraes`, `go run .` in `bench/go`, `cargo run --release` in `bench/rust`, `python
-main.py` in `bench/python` (with `psycopg[binary]`), `npm install && node main.js` in
-`bench/node`, and `bench/c/main.c` built against libpq (with `?sslmode=disable`).
+`bench/suraes` and `bench/suraes-pool`, `go run .` in `bench/go` and `bench/go-pool`,
+`cargo run --release` (and `--bin pool`) in `bench/rust`, `python main.py` and `python
+pool.py` in `bench/python` (with `psycopg[binary]` and `psycopg-pool`), `npm install &&
+node main.js` (and `node pool.js`) in `bench/node`, and `bench/c/main.c` built against
+libpq (with `?sslmode=disable`).
 
 ## Limits
 
-These are not in 0.1:
+Not yet:
 
 - **No TLS.** The connection is never encrypted, and `sslmode` in a URL is ignored. Use
   it on a local machine, a private network, or through a TLS tunnel.
-- **One client per task.** A `Client` is one connection; give each task its own. There
-  is no connection pool yet.
 - No MD5 or Kerberos login, no `COPY … FROM` of binary format, and no replication
   protocol.
 

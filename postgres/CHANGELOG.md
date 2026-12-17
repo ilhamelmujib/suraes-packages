@@ -11,6 +11,13 @@
 - `db.copyRows(table, columns) { w -> … }` writes rows in PostgreSQL's binary COPY
   format when every column has one (integers, `double precision`, `bool`, text types,
   `bytea`, `json`, `jsonb`), and as text otherwise.
+- `postgres.pool(…)` / `postgres.poolUrl(url, size=10)`: connections shared by the
+  tasks of a program. `with { c -> … }` takes a free connection (waiting, up to
+  `waitTimeout` if set), and gives it back clean: a transaction left open is rolled
+  back and reported, the query log removed. Broken connections, ones the server
+  closed while idle, and ones older than `maxLifetime` are replaced. `transaction`,
+  `execute`, `batch`, `queryAs`, `stats()`, `close()`. New error `PgError.pool`.
+  Benchmarked against pgxpool, deadpool-postgres, psycopg_pool, and node-postgres.
 - Faster: a read looks for the reply briefly before sleeping (a small round trip is a
   third shorter); binary numbers and the strs of text columns are made as each row
   arrives; the cells of a result and the read buffer get their room at once; a

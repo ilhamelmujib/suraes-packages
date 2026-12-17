@@ -1,0 +1,175 @@
+// The pool against a running server (PG_URL, as in live_test.sur): connections shared
+// by tasks, given back clean, replaced when they break or grow old, and a pool that
+// waits, gives up, and closes. Without PG_URL the live tests pass without doing
+// anything.
+import std.env
+import std.task
+import std.time
+import lib.{Client, PgError, Pool, Value, connectUrl, pool, poolUrl}
+
+fun url() -> String = env.var("PG_URL") ?? ""
+
+fun server(size: Int = 3, maxLifetime: Double = 3600.0, waitTimeout: Double = 0.0) -> Pool? {
+    if url() == "" {
+        return nil
+    }
+    some(poolUrl(url(), size=size, timeout=5.0, maxLifetime=maxLifetime, waitTimeout=waitTimeout).unwrap())
+}
+
+@derive(Record)
+struct Pair {
+    n: Int
+    label: String
+}
+
+fun pid(db: Pool) -> Result[Int, PgError] = db.with { c -> (c.queryRow("select pg_backend_pid() as p")?).int("p") }
+
+@test
+fun unreachableServer() {
+    // nothing listens on port 1
+    when pool(addr="127.0.0.1:1", timeout=1.0) {
+        err(PgError.connect(_)) -> {}
+        else -> panic("expected a connect error")
+    }
+    when poolUrl("mysql://x@y/z") {
+        err(PgError.connect(_)) -> {}
+        else -> panic("expected a connect error for a foreign URL")
+    }
+}
+
+@test
+fun tasksShareTheConnections() -> Result[(), Error] {
+    let db = server(size=3) else { return ok(()) }
+    assertEq(db.stats().open, 1)
+    let sum = Atomic(0)
+    scope {
+        for t in 0..<8 {
+            spawn {
+                for k in 0..<40 {
+                    let n = db.with { c -> (c.queryRow("select $1::int + 1 as n", [Value.int(t * 100 + k)])?).int("n") }
+                    let _ = sum.add(n.unwrap())
+                }
+            }
+        }
+    }
+    var want = 0
+    for t in 0..<8 {
+        for k in 0..<40 {
+            want += t * 100 + k + 1
+        }
+    }
+    assertEq(sum.load(), want)
+    let st = db.stats()
+    assertEq(st.size, 3)
+    assert(st.open >= 1 && st.open <= 3, "{st.open} open")
+    assertEq(st.opened, st.open)
+    assertEq(st.inUse, 0)
+    // a detached task reaches the pool as well
+    let d = task.spawnDetached { pid(db).unwrap() }
+    assert(d.join() > 0)
+    ok(())
+}
+
+@test
+fun shortcutsAndTransactions() -> Result[(), Error] {
+    // one connection, so that its temporary table is seen by every call
+    let db = server(size=1) else { return ok(()) }
+    db.batch("create temporary table kv (n int, label text)")?
+    assertEq(db.execute("insert into kv values ($1, $2), ($3, $4)", [Value.int(1), Value.text("a"), Value.int(2), Value.text("b")])?, 2)
+    let pairs: [Pair] = db.queryAs("select n, label from kv order by n")?
+    assertEq(pairs.count, 2)
+    assertEq(pairs[1].label, "b")
+    // committed
+    let added = db.transaction { c -> c.execute("insert into kv values (3, 'c')") }?
+    assertEq(added, 1)
+    // rolled back
+    let failed = db.transaction { c ->
+        c.execute("insert into kv values (4, 'd')")?
+        err(PgError.decode("changed my mind"))
+    }
+    assert(failed.isErr())
+    assertEq(db.with { c -> (c.queryRow("select count(*) as k from kv")?).int("k") }?, 3)
+    ok(())
+}
+
+@test
+fun connectionsComeBackClean() -> Result[(), Error] {
+    let db = server(size=1) else { return ok(()) }
+    // a transaction left open: rolled back, and the call fails so that the bug shows
+    let left = db.with { c -> c.begin() }
+    when left {
+        err(PgError.pool(_)) -> {}
+        else -> panic("expected a pool error for a transaction left open")
+    }
+    assert(!db.with { c -> ok(c.inTransaction()) }?)
+    // a failed statement does not leave the connection unusable
+    assert(db.execute("select * from no_such_table").isErr())
+    assertEq(db.with { c -> (c.queryRow("select 7 as n")?).int("n") }?, 7)
+    // a query log set inside a call ends with it
+    let count = Atomic(0)
+    db.with { c ->
+        c.onQuery { _ -> let _ = count.add(1) }
+        c.batch("select 1")
+    }?
+    db.batch("select 2")?
+    assertEq(count.load(), 1)
+    assertEq(db.stats().opened, 1)
+    ok(())
+}
+
+@test
+fun brokenAndOldConnectionsAreReplaced() -> Result[(), Error] {
+    let db = server(size=1) else { return ok(()) }
+    let first = pid(db)?
+    // the server ends the session while the connection is not in use
+    let admin = connectUrl(url(), timeout=5.0)?
+    let ended = admin.queryRow("select pg_terminate_backend($1) as ok", [Value.int(first)])?
+    assert(ended.bool("ok")?)
+    time.sleep(1.2)
+    let second = pid(db)?
+    assert(second != first, "a new connection")
+    assertEq(db.stats().opened, 2)
+    assertEq(db.stats().open, 1)
+    // ended while in use: that call fails, the next one gets a new connection
+    let failed = db.with { c ->
+        let _ = admin.queryRow("select pg_terminate_backend($1) as ok", [Value.int(second)])?
+        time.sleep(0.2)
+        c.batch("select 1")
+    }
+    assert(failed.isErr())
+    let third = pid(db)?
+    assert(third != second)
+    // past maxLifetime: opened again when next taken
+    let young = server(size=1, maxLifetime=0.2) else { return ok(()) }
+    let a = pid(young)?
+    assertEq(pid(young)?, a)
+    time.sleep(0.3)
+    assert(pid(young)? != a)
+    ok(())
+}
+
+@test
+fun waitingAndClosing() -> Result[(), Error] {
+    let db = server(size=1, waitTimeout=0.1) else { return ok(()) }
+    var gaveUp = false
+    scope {
+        let busy = spawn db.with { c -> c.batch("select pg_sleep(0.5)") }
+        time.sleep(0.1)
+        gaveUp = when db.batch("select 1") {
+            err(PgError.pool(_)) -> true
+            else -> false
+        }
+        busy.join().unwrap()
+    }
+    assert(gaveUp, "no connection within waitTimeout")
+    assert(db.stats().waited >= 1)
+    db.batch("select 1")?
+    db.close()
+    assertEq(db.stats().open, 0)
+    when db.batch("select 1") {
+        err(PgError.pool(_)) -> {}
+        else -> panic("expected a closed pool")
+    }
+    db.close()
+    ok(())
+}
