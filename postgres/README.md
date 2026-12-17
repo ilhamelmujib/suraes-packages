@@ -1,13 +1,13 @@
 # postgres
 
 ```sh
-suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.1.0 --dir postgres
+suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.2.0 --dir postgres
 ```
 
 ```suraes
 import pkg.postgres
 
-@derive(Json)
+@derive(Record)
 struct Todo {
     id: Int
     title: String
@@ -18,7 +18,7 @@ fun main() -> Result[(), Error] {
     let db = postgres.connectUrl("postgres://app:secret@127.0.0.1:5432/app")?
     db.migrate("migrations")?                    // 001_todo.up.sql, 002_….up.sql, …
     db.execute("insert into todo (title) values ($1)", [postgres.Value.text("write the docs")])?
-    let todos: [Todo] = (db.query("select id, title, done from todo order by id")?).decode()?
+    let todos: [Todo] = db.queryAs("select id, title, done from todo order by id")?
     for t in todos {
         print("{t.id} {t.title} {t.done}")
     }
@@ -37,12 +37,13 @@ login needs PostgreSQL 10 or later.
 | Connect | `postgres.connect(addr=, user=, password=, database=, timeout=, readTimeout=, options=, statementCache=)` or `postgres.connectUrl("postgres://user:pass@host:5432/db?application_name=api")`. Login with SCRAM-SHA-256 or cleartext |
 | Queries | `query(sql, params)` → `Rows`, `queryRow` (one row, or `.noRows`), `execute` (rows changed), `batch(sql)` (several statements, no parameters) |
 | Parameters | `$1`, `$2`, … from a `[Value]`: `.null` `.bool` `.int` `.double` `.text` `.bytes`. A value is never pasted into the SQL. `quoteIdent` and `quoteLiteral` are for names you build into SQL yourself |
+| Into your structs | `let todos: [Todo] = db.queryAs(sql, params)?` for a `@derive(Record)` struct: each field from the column of its name, read while the rows arrive; `rows.records()` for a result already received |
 | Reading rows | `rows.row(i)`, `rows.first()`, `rows.rows()`; by name `r.int("id")`, `r.text`, `r.double`, `r.bool`, `r.bytes`, `r.get` (text or `nil`), `r.isNull`; by position `r.intAt(0)`, …; `rows.decode[T]()` into your own `@derive(Json)` struct |
 | Streaming | `queryEach(sql, params) { row -> … }` reads rows as they arrive, without holding the whole result |
 | Transactions | `transaction { tx -> … }` commits on `ok` and rolls back on `err`; nested, it uses a savepoint. Also `begin`, `commit`, `rollback`, `savepoint`, `rollbackTo`, `release`, `inTransaction()` |
 | Migrations | `migrate(dir)`, `migrateList(list)`, `rollbackMigrations(dir, steps=)`, `migrationStatus(dir)` |
-| Pipelines | `pipeline(p)` sends many statements in one round trip and returns their `[Rows]` |
-| COPY | `copyFrom("copy t from stdin") { w -> … }` writes rows with `w.int`, `w.text`, `w.double`, `w.bool`, `w.bytes`, `w.null`, `w.endRow()`; `copyIn(sql, rows)`; `copyOut(sql)` → text |
+| Pipelines | `pipelined { p -> p.add(sql, params) }` sends each statement as it is added, all in one round trip and one transaction, and returns their `[Rows]`; `pipeline(p)` for a `Pipeline` built first |
+| COPY | `copyRows(table, columns) { w -> … }` writes rows with `w.int`, `w.text`, `w.double`, `w.bool`, `w.bytes`, `w.null`, `w.endRow()`, in PostgreSQL's binary format when every column has one; `copyFrom("copy t from stdin") { w -> … }` in text; `copyIn(sql, rows)`; `copyOut(sql)` → text |
 | LISTEN/NOTIFY | `listen`, `unlisten`, `notify(channel, payload)`, `notifications(timeout=)` → `[Notification]` |
 | Query log | `onQuery { e -> print(e) }`: SQL, parameter count, time, and rows of every statement; `onNotice { m -> … }` for the server's notices |
 | Cancel | `db.cancelToken()`, then `token.cancel()` from another task; the statement fails with `57014` |
@@ -95,38 +96,55 @@ error the connection is closed, and later calls return `.io` saying so.
   round trip, with no parsing or planning on the server. Pass `statementCache=0` behind
   PgBouncer in transaction mode.
 - Results arrive in binary for integers, `double precision`, booleans, and `bytea`.
-  Values are read from the bytes received only when you ask for them.
-- A pipeline sends while it reads, so a pipeline of any size cannot stall on full
-  socket buffers.
+  Those values, and the strs of text columns, are made as each row arrives, while the
+  next rows are still on their way.
+- A read looks for the reply for up to 0.2 ms before the thread goes to sleep, so a
+  quick reply is taken without a sleep and a wake-up (a round trip of a small
+  statement is about a third shorter). How long it looks follows how long replies
+  take; it costs that much CPU while waiting.
+- `pipelined` sends statements while the program is still adding them, and reads
+  replies while it sends, so a pipeline of any size cannot stall on full socket
+  buffers. `copyRows` does the same for COPY, in the binary format.
 
 ## Benchmarks
 
-The same five workloads written with this package and with libpq in C (`bench/`),
-against a local PostgreSQL 17 over TCP on an Apple M5. Best of 5 runs, in
-milliseconds; lower is better. The ranges come from repeated runs.
+The same seven workloads with this package and with the fastest common client of
+other languages (`bench/`): libpq (C), pgx 5.7 (Go), tokio-postgres 0.7 (Rust),
+psycopg 3.3 with its C implementation (Python), and node-postgres 8.13 (Node.js). Each
+uses its library's fastest usual way: prepared statements, pipelining, and binary
+COPY where it has them. A local PostgreSQL 17.12 over TCP on an Apple M5 (on battery),
+with `fsync=off` and checkpoints out of the way so that the server's disk does not
+hide the clients' differences. Best of 5 runs, then the median of 3 rounds that took
+turns; milliseconds, lower is better.
 
-| Workload | What it does | suraes `postgres` | libpq (C) |
-|---|---|---|---|
-| point | 20,000 queries `select $1::int + 1`, one row each | 309–312 | 310–312 |
-| rows | 10 × 100,000 rows of 4 columns, read by position | **183–185** (streaming, `queryEach`) | 212–213 |
-| rows-all | the same, the whole result first, read by column name | 255–260 | (no equivalent) |
-| insert | 10,000 inserts of 4 parameters in one transaction | **165–167** | 167–169 |
-| pipeline | 10 pipelines of 1,000 inserts | 15.6 | 15.0–15.4 |
-| copy | `COPY FROM STDIN` of 200,000 rows | 53–64 | 46–57 |
+| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
+|---|---|---|---|---|---|---|
+| point: 20,000 one-row queries | **196** | 311 | 374 | 562 | 444 | 464 |
+| rows: 10 × 100,000 rows as they arrive | **183** | 213 | 187 | 191 | 554 | 296 |
+| rows-all: the same into structs | 187 | — | **178** | 209 | 313 | 313 |
+| rows-named: fields found by column name | **187** | 248 | 208 | 212 | 531 | 328 |
+| insert: 10,000 in one transaction | **113** | 166 | 200 | 294 | 231 | 243 |
+| pipeline: 10 × 1,000 inserts | **13.8** | 14.3 | 16.4 | 40.2 | 59.4 | 241 |
+| copy: 200,000 rows | 48.9 | 54.5 | 50.7 | 49.1 | 55.1 | 46.9 |
 
 What this shows:
 
-- **rows:** reading rows as they arrive is about 14% faster than libpq, which holds the
-  whole result first. If you also hold the whole result and read by column name
-  (`rows-all`), it is slower than libpq.
-- **insert:** about 1% faster.
-- **point, copy:** the same as libpq. Most of the time is the round trip and the
-  server; the copy numbers vary more between runs than between the two clients.
-- **pipeline:** about 2–4% slower.
+- **point, insert:** a round trip takes about a third less than with any other client:
+  the reply is taken without the thread sleeping (see Speed).
+- **rows, rows-named:** the fastest. `queryAs` reads the rows into the program's
+  structs while they arrive; rows-named in libpq looks each value up with
+  `PQfnumber`.
+- **rows-all:** pgx is about 5% faster. Its rows also come about 1 ms sooner from the
+  same server; the reason is not known yet.
+- **pipeline:** the fastest; tokio-postgres and node-postgres send one statement after
+  another.
+- **copy:** every client waits for the server; the results stay within the server's
+  own variation from run to run (the same client takes 35 to 55 ms).
 
-To run them: `PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes run` in
-`bench/suraes`, and `bench/c/main.c` built against libpq with the same URL plus
-`?sslmode=disable`.
+To run them, with `PG_URL=postgres://user:pass@127.0.0.1:5432/db`: `suraes run` in
+`bench/suraes`, `go run .` in `bench/go`, `cargo run --release` in `bench/rust`, `python
+main.py` in `bench/python` (with `psycopg[binary]`), `npm install && node main.js` in
+`bench/node`, and `bench/c/main.c` built against libpq (with `?sslmode=disable`).
 
 ## Limits
 

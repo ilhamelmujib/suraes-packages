@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0
+
+- `db.queryAs(sql, params)` reads rows into a `@derive(Record)` struct while they
+  arrive, each field from the column of its name; `rows.records()` for a result
+  already received. Needs suraes's `std.record` (0.3).
+- `db.pipelined { p -> p.add(sql, params) }` sends each statement as it is added, in
+  one round trip and one transaction; when the closure fails after some were sent,
+  they are rolled back.
+- `db.copyRows(table, columns) { w -> … }` writes rows in PostgreSQL's binary COPY
+  format when every column has one (integers, `double precision`, `bool`, text types,
+  `bytea`, `json`, `jsonb`), and as text otherwise.
+- Faster: a read looks for the reply briefly before sleeping (a small round trip is a
+  third shorter); binary numbers and the strs of text columns are made as each row
+  arrives; the cells of a result and the read buffer get their room at once; a
+  statement run again is not looked up; COPY sends sooner and writes numbers faster.
+- Fixed: reading `Int.MIN` (or a number outside `Int`) in text format panicked; it is
+  now a value or a decode error.
+
 ## 0.1.0
 
 - First version: a PostgreSQL client over the wire protocol (version 3), with no C
