@@ -52,8 +52,6 @@ public class Request {
     public let path: String
     /// The query string after `?`, without the `?` (still encoded).
     public let rawQuery: String
-    /// The headers; names are lowercase. Repeated ones are joined with `, `.
-    public let headers: [String: String]
     /// The body.
     public let body: [UInt8]
     /// The values of the route's `:params` and `*rest`, decoded.
@@ -63,6 +61,20 @@ public class Request {
     values: [String: String] = [:]
     pairs: [(String, String)]? = nil
     jar: [String: String]? = nil
+    // the header lines as they came, read into a map when a header is asked for
+    lines: [UInt8] = []
+    parsed: [String: String]? = nil
+
+    /// The headers; names are lowercase. Repeated ones are joined with `, `. (They are
+    /// read from the request the first time they are asked for.)
+    public fun headers() -> [String: String] {
+        if let some(h) = parsed {
+            return h
+        }
+        let h = parseHeaderLines(lines, 0, lines.count)
+        parsed = some(h)
+        h
+    }
 
     /// The value of the route parameter `name` (`/users/:id`), or `""`.
     public fun param(name: String) -> String = params.get(name) ?? ""
@@ -88,14 +100,14 @@ public class Request {
     }
 
     /// The header `name` (any case), or `nil`.
-    public fun header(name: String) -> String? = headers.get(name.lowercased())
+    public fun header(name: String) -> String? = headers().get(name.lowercased())
 
     /// The cookie `name`, or `nil`.
     public fun cookie(name: String) -> String? {
         if let some(j) = jar {
             return j.get(name)
         }
-        let j = codec.parseCookies(headers.get("cookie") ?? "")
+        let j = codec.parseCookies(headers().get("cookie") ?? "")
         jar = some(j)
         j.get(name)
     }
@@ -134,7 +146,7 @@ public class Request {
     /// The parts of a `multipart/form-data` body (a form with file inputs), in order; an
     /// error of status 400 when the body is not one.
     public fun multipart() -> Result[[Part], Error] {
-        let ct = headers.get("content-type") ?? ""
+        let ct = headers().get("content-type") ?? ""
         if !ct.lowercased().startsWith("multipart/form-data") {
             return err(fail(415, "the body is not multipart/form-data"))
         }
@@ -296,7 +308,7 @@ public fun request(method: String, target: String, body: String = "", headers: [
     for (k, v) in headers {
         hs[k.lowercased()] = v
     }
-    Request(method=method, path=path, rawQuery=query, headers=hs, body=body.bytes())
+    Request(method=method, path=path, rawQuery=query, body=body.bytes(), parsed=some(hs))
 }
 
 /// What a response carries.
@@ -309,6 +321,18 @@ public enum Body {
     bytes([UInt8])
     /// A stream of server-sent events, written by the function while the client listens.
     events((Events) -> ())
+    /// Another protocol on the connection (status 101): after the head is sent, the
+    /// function owns the connection, which is closed when it returns.
+    upgrade((Upgraded) -> ())
+}
+
+/// A connection switched to another protocol by a `101` response ([upgrade]).
+public struct Upgraded {
+    /// The connection.
+    public conn: net.Conn
+    /// The bytes the client sent after its request that the server had already read:
+    /// the start of the new protocol, to be read before the connection.
+    public rest: [UInt8]
 }
 
 /// A response: a status, headers, and a body.
@@ -348,12 +372,13 @@ public struct Response {
         nil
     }
 
-    /// The body as text (`""` for an event stream or bytes that are not UTF-8).
+    /// The body as text (`""` for an event stream, an upgrade, or bytes that are not UTF-8).
     public fun text() -> String = when body {
         .none -> ""
         .text(t) -> t
         .bytes(b) -> net.text(b) ?? ""
         .events(_) -> ""
+        .upgrade(_) -> ""
     }
 }
 
@@ -393,6 +418,16 @@ public fun status(code: Int) -> Response = Response(status=code, body=Body.none)
 public fun events(take write: (Events) -> ()) -> Response = Response(status=200,
     headers=[("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no")],
     body=Body.events(write))
+
+/// A `101 Switching Protocols` response to `name` (the `Upgrade` header), with
+/// `headers` more; once it is sent, `run` gets the connection (as WebSocket servers do).
+public fun upgrade(name: String, headers: [(String, String)] = [], take run: (Upgraded) -> ()) -> Response {
+    var hs = [("Upgrade", name), ("Connection", "Upgrade")]
+    for h in headers {
+        hs.append(h)
+    }
+    Response(status=101, headers=hs, body=Body.upgrade(run))
+}
 
 /// A cookie to set with [Response.cookie].
 public struct Cookie {
@@ -644,9 +679,9 @@ public struct App {
     /// The response to `req`: the middleware, the router, and the errors made into
     /// responses. The server calls it for each request; tests may too, with [request].
     public fun handle(req: Request) -> Response {
-        let app = self
-        let last: Handler = { r -> dispatch(app, r) }
-        let result = Next(chain=middleware, at=0, last=last).run(req)
+        // (no middleware: the routes are read where they are, with no copy of the app
+        // and no closure, so the tasks of a server share nothing they would count)
+        let result = if middleware.isEmpty { dispatch(self, req) } else { chained(req) }
         when result {
             ok(resp) -> resp
             err(e) -> {
@@ -655,6 +690,13 @@ public struct App {
                 errorResponse(req, st, msg)
             }
         }
+    }
+
+    /// `req` through the middleware, then the routes.
+    fun chained(req: Request) -> Result[Response, Error] {
+        let app = self
+        let last: Handler = { r -> dispatch(app, r) }
+        Next(chain=middleware, at=0, last=last).run(req)
     }
 
     /// The response for an error, from [App.onError] or the default (text).
@@ -1029,7 +1071,8 @@ class Reader {
 
     fun compact() {
         if pos > 0 && pos == buf.count {
-            buf = []
+            // (the room stays for the next read: a connection reads into one buffer)
+            buf.clear()
             pos = 0
             scanned = 0
         } else if pos > 65536 {
@@ -1138,16 +1181,89 @@ class Reader {
     }
 }
 
-/// The parts of a request head: method, target, version, headers.
+/// The parts of a request head: method, target, version, the headers the server itself
+/// reads, and where the header lines are (the others are read when the handler asks).
 struct Head {
     method: String
     target: String
     version: String
-    headers: [String: String]
+    contentLength: String?
+    transferEncoding: String?
+    expect: String?
+    connection: String?
+    linesFrom: Int
+    linesTo: Int
+}
+
+/// The names of the headers the server reads itself, in lowercase, and their bytes, made
+/// once for a connection: a request is matched against them without making strings.
+class Names {
+    bytes: [[UInt8]] = []
+    get: [UInt8] = []
+    http11: [UInt8] = []
+
+    fun fill() {
+        if bytes.isEmpty {
+            for w in ["content-length", "transfer-encoding", "expect", "connection"] {
+                bytes.append(w.bytes())
+            }
+            get = "GET".bytes()
+            http11 = "HTTP/1.1".bytes()
+        }
+    }
+
+    /// Which of the names `b[from:to]` is, in any case (an index of [Names.fill]'s list), or -1.
+    fun index(b: [UInt8], from: Int, to: Int) -> Int {
+        let n = to - from
+        for (k, w) in bytes.enumerate() {
+            if w.count == n {
+                var same = true
+                var i = 0
+                while i < n {
+                    let c = b[from + i]
+                    let low = if c >= 65 && c <= 90 { c + 32 } else { c }
+                    if low != w[i] {
+                        same = false
+                        break
+                    }
+                    i += 1
+                }
+                if same {
+                    return k
+                }
+            }
+        }
+        -1
+    }
+}
+
+/// `b[from:to]` as text, kept as the literal `known` when the bytes are those of
+/// `known` (`GET`, `HTTP/1.1`): most requests make no string for their method or version.
+fun textOf(b: [UInt8], from: Int, to: Int, known: String, knownBytes: [UInt8], inout bad: Bool) -> String {
+    if to - from == knownBytes.count {
+        var same = true
+        for i in 0..<knownBytes.count {
+            if b[from + i] != knownBytes[i] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return known
+        }
+    }
+    net.textOr(b, from, to, &bad)
+}
+
+/// A header value seen again: the values joined with `, ` (two `Content-Length` headers
+/// then make a length that does not parse, and the request is refused).
+fun joined(old: String?, value: String) -> String? = when old {
+    some(o) -> some(o + ", " + value)
+    nil -> some(value)
 }
 
 /// Parses the head in `b[from:to]`; `nil` when it is not a request head.
-fun parseHead(b: [UInt8], from: Int, to: Int) -> Head? {
+fun parseHead(b: [UInt8], from: Int, to: Int, names: Names) -> Head? {
     var i = from
     // the request line
     var sp1 = -1
@@ -1168,16 +1284,71 @@ fun parseHead(b: [UInt8], from: Int, to: Int) -> Head? {
         return nil
     }
     var bad = false
-    let method = net.textOr(b, from, sp1, &bad)
+    let method = textOf(b, from, sp1, "GET", names.get, &bad)
     let target = net.textOr(b, sp1 + 1, sp2, &bad)
-    let version = net.textOr(b, sp2 + 1, i, &bad)
+    let version = textOf(b, sp2 + 1, i, "HTTP/1.1", names.http11, &bad)
     if bad {
         return nil
     }
-    var headers: [String: String] = [:]
+    var cl: String? = nil
+    var te: String? = nil
+    var expect: String? = nil
+    var connection: String? = nil
     i += 2
+    let linesFrom = if i < to { i } else { to }
     while i < to {
         // one header line: name ":" value "\r\n"
+        var colon = -1
+        var j = i
+        while j < to && b[j] != 13 {
+            if colon < 0 {
+                if b[j] == 58 {
+                    colon = j
+                } else if b[j] <= 32 || b[j] == 127 {
+                    // a name has no space or control byte
+                    return nil
+                }
+            }
+            j += 1
+        }
+        if colon <= i {
+            return nil
+        }
+        let k = names.index(b, i, colon)
+        if k >= 0 {
+            var vs = colon + 1
+            while vs < j && (b[vs] == 32 || b[vs] == 9) {
+                vs += 1
+            }
+            var ve = j
+            while ve > vs && (b[ve - 1] == 32 || b[ve - 1] == 9) {
+                ve -= 1
+            }
+            let value = net.textOr(b, vs, ve, &bad)
+            if bad {
+                return nil
+            }
+            if k == 0 {
+                cl = joined(cl, value)
+            } else if k == 1 {
+                te = joined(te, value)
+            } else if k == 2 {
+                expect = joined(expect, value)
+            } else {
+                connection = joined(connection, value)
+            }
+        }
+        i = j + 2
+    }
+    some(Head(method=method, target=target, version=version, contentLength=cl, transferEncoding=te, expect=expect, connection=connection, linesFrom=linesFrom, linesTo=to))
+}
+
+/// The header lines `b[from:to]` (`name: value\r\n`…) as a map of lowercase names; a
+/// line that is not text is left out.
+fun parseHeaderLines(b: [UInt8], from: Int, to: Int) -> [String: String] {
+    var headers: [String: String] = [:]
+    var i = from
+    while i < to {
         var colon = -1
         var j = i
         while j < to && b[j] != 13 {
@@ -1186,36 +1357,37 @@ fun parseHead(b: [UInt8], from: Int, to: Int) -> Head? {
             }
             j += 1
         }
-        if colon <= i {
-            return nil
-        }
-        var vs = colon + 1
-        while vs < j && (b[vs] == 32 || b[vs] == 9) {
-            vs += 1
-        }
-        var ve = j
-        while ve > vs && (b[ve - 1] == 32 || b[ve - 1] == 9) {
-            ve -= 1
-        }
-        let name = net.textOr(b, i, colon, &bad).lowercased()
-        let value = net.textOr(b, vs, ve, &bad)
-        if bad || name.contains(" ") {
-            return nil
-        }
-        if let some(old) = headers.get(name) {
-            headers[name] = old + ", " + value
-        } else {
-            headers[name] = value
+        if colon > i {
+            var vs = colon + 1
+            while vs < j && (b[vs] == 32 || b[vs] == 9) {
+                vs += 1
+            }
+            var ve = j
+            while ve > vs && (b[ve - 1] == 32 || b[ve - 1] == 9) {
+                ve -= 1
+            }
+            var bad = false
+            let name = net.textOr(b, i, colon, &bad).lowercased()
+            let value = net.textOr(b, vs, ve, &bad)
+            if !bad {
+                if let some(old) = headers.get(name) {
+                    headers[name] = old + ", " + value
+                } else {
+                    headers[name] = value
+                }
+            }
         }
         i = j + 2
     }
-    some(Head(method=method, target=target, version=version, headers=headers))
+    headers
 }
 
 /// Serves the requests of one connection, in order, until it closes or must close.
 fun serveConn(app: App, conn: net.Conn) {
     conn.setTimeout(app.idleTimeout)
     let rd = Reader(conn=conn)
+    let names = Names()
+    let sent = Sent()
     // responses not sent yet: those of pipelined requests leave together
     var out = ""
     var dateAt = -1
@@ -1228,7 +1400,8 @@ fun serveConn(app: App, conn: net.Conn) {
             }
             break
         }
-        let head = parseHead(rd.buf, rd.pos, e + 2) else {
+        names.fill()
+        let head = parseHead(rd.buf, rd.pos, e + 2, names) else {
             out += plain(400, "a bad request head")
             break
         }
@@ -1238,13 +1411,16 @@ fun serveConn(app: App, conn: net.Conn) {
             break
         }
         var body: [UInt8] = []
-        let te = head.headers.get("transfer-encoding")
-        let cl = head.headers.get("content-length")
+        let te = head.transferEncoding
+        let cl = head.contentLength
         if te != nil && cl != nil {
             out += plain(400, "both Transfer-Encoding and Content-Length")
             break
         }
-        let expect = (head.headers.get("expect") ?? "").lowercased() == "100-continue"
+        var expect = false
+        if let some(x) = head.expect {
+            expect = x.lowercased() == "100-continue"
+        }
         if let some(t) = te {
             if t.lowercased() != "chunked" {
                 out += plain(501, "only the chunked transfer coding")
@@ -1287,15 +1463,19 @@ fun serveConn(app: App, conn: net.Conn) {
                 }
             }
         }
-        let connection = (head.headers.get("connection") ?? "").lowercased()
-        let keep = if head.version == "HTTP/1.1" { !connection.contains("close") } else { connection.contains("keep-alive") }
+        var keep = head.version == "HTTP/1.1"
+        if let some(c) = head.connection {
+            let connection = c.lowercased()
+            keep = if keep { !connection.contains("close") } else { connection.contains("keep-alive") }
+        }
         var path = head.target
         var query = ""
         if let some((a, b)) = head.target.splitOnce("?") {
             path = a
             query = b
         }
-        let req = Request(method=head.method, path=path, rawQuery=query, headers=head.headers, body=body)
+        let lines = if head.linesTo > head.linesFrom { rd.buf[head.linesFrom:head.linesTo] } else { [] }
+        let req = Request(method=head.method, path=path, rawQuery=query, body=body, lines=lines)
         let resp = app.handle(req)
         let now = time.now()
         if Int(now) != dateAt {
@@ -1303,9 +1483,42 @@ fun serveConn(app: App, conn: net.Conn) {
             date = codec.httpDate(now)
         }
         let isHead = head.method == "HEAD"
+        let length = when resp.body {
+            .events(_) -> -1
+            .upgrade(_) -> 0
+            .bytes(b) -> b.count
+            .text(t) -> t.byteCount()
+            .none -> 0
+        }
+        // the head, added to `out` itself (a local string grows where it is)
+        if resp.status == 200 {
+            out += "HTTP/1.1 200 OK\r\n"
+        } else {
+            out += "HTTP/1.1 {resp.status} {codec.reason(resp.status)}\r\n"
+        }
+        for (k, v) in resp.headers {
+            if sent.safe(k, v) {
+                out += k
+                out += ": "
+                out += v
+                out += "\r\n"
+            }
+        }
+        out += "Date: "
+        out += date
+        if length < 0 {
+            out += "\r\nTransfer-Encoding: chunked"
+        } else if resp.status != 204 && resp.status != 304 && (resp.status >= 200 || resp.status < 100) {
+            out += "\r\nContent-Length: "
+            out += sent.lengthOf(length)
+        }
+        if !keep {
+            out += "\r\nConnection: close"
+        }
+        out += "\r\n\r\n"
+        let withBody = !isHead && resp.status != 304 && resp.status != 204
         when resp.body {
             .events(write) -> {
-                out += headOf(resp, -1, keep, date)
                 if let err(_) = conn.writeText(out) {
                     break
                 }
@@ -1320,8 +1533,7 @@ fun serveConn(app: App, conn: net.Conn) {
                 out = "0\r\n\r\n"
             }
             .bytes(b) -> {
-                out += headOf(resp, b.count, keep, date)
-                if !isHead && !b.isEmpty && resp.status != 304 && resp.status != 204 {
+                if withBody && !b.isEmpty {
                     if let err(_) = conn.writeText(out) {
                         break
                     }
@@ -1332,12 +1544,26 @@ fun serveConn(app: App, conn: net.Conn) {
                 }
             }
             .text(t) -> {
-                out += headOf(resp, t.byteCount(), keep, date)
-                if !isHead && resp.status != 304 && resp.status != 204 {
+                if withBody {
                     out += t
                 }
             }
-            .none -> { out += headOf(resp, 0, keep, date) }
+            .upgrade(run) -> {
+                if resp.status == 101 {
+                    if let err(_) = conn.writeText(out) {
+                        out = ""
+                        break
+                    }
+                    out = ""
+                    // the bytes after the request belong to the new protocol
+                    let rest = if rd.pos < rd.buf.count { rd.buf[rd.pos:] } else { [] }
+                    rd.pos = rd.buf.count
+                    conn.setTimeout(0.0)
+                    run(Upgraded(conn=conn, rest=rest))
+                    break
+                }
+            }
+            .none -> {}
         }
         if !keep {
             break
@@ -1359,25 +1585,40 @@ fun serveConn(app: App, conn: net.Conn) {
     conn.close()
 }
 
-/// The head of `resp` with a body of `length` bytes (-1: chunked).
-fun headOf(resp: Response, length: Int, keep: Bool, date: String) -> String {
-    var h = "HTTP/1.1 {resp.status} {codec.reason(resp.status)}\r\n"
-    for (k, v) in resp.headers {
-        if codec.safeHeader(k) && codec.safeHeader(v) && !k.contains(":") {
-            h += "{k}: {v}\r\n"
+/// What a connection keeps between its responses: the headers it found safe to send
+/// (the same strings come back, as `Content-Type` from [text], and are then compared by
+/// address), and the text of the last `Content-Length`.
+class Sent {
+    names: [String] = []
+    values: [String] = []
+    length: Int = -1
+    lengthText: String = ""
+
+    /// Whether the header `k: v` can be sent.
+    fun safe(k: String, v: String) -> Bool {
+        for (i, n) in names.enumerate() {
+            if n == k && values[i] == v {
+                return true
+            }
         }
+        if !(codec.safeName(k) && codec.safeHeader(v)) {
+            return false
+        }
+        if names.count < 16 {
+            names.append(k)
+            values.append(v)
+        }
+        true
     }
-    h += "Date: {date}\r\n"
-    if length < 0 {
-        h += "Transfer-Encoding: chunked\r\n"
-    } else if resp.status != 204 && resp.status != 304 && (resp.status >= 200 || resp.status < 100) {
-        h += "Content-Length: {length}\r\n"
+
+    /// `n` as text.
+    fun lengthOf(n: Int) -> String {
+        if n != length {
+            length = n
+            lengthText = "{n}"
+        }
+        lengthText
     }
-    if !keep {
-        h += "Connection: close\r\n"
-    }
-    h += "\r\n"
-    h
 }
 
 /// A whole response of text that closes the connection, for requests that cannot be read.

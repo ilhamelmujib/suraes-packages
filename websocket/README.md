@@ -1,0 +1,100 @@
+# websocket
+
+WebSocket (RFC 6455) for suraes, written in suraes: a client (`ws://` and `wss://`) and the
+server side of a connection, on its own or behind the [web](../web) package.
+
+- Pings answered, fragmented messages joined, text checked to be UTF-8, the close handshake.
+- A peer that breaks the protocol gets the close code RFC 6455 names (1002, 1007, 1009).
+- One task receives while others send: frames go out whole.
+- `wss://` through `std.tls` (TLS 1.3 and 1.2): no OpenSSL.
+
+## Install
+
+```sh
+suraes add websocket            # or websocket@0.1.0
+```
+
+## Client
+
+```suraes
+import pkg.websocket
+
+fun main() -> Result[(), Error] {
+    let ws = websocket.connect("wss://echo.example.com/", protocols=["chat"])?
+    ws.send("hello")?
+    while let some(m) = ws.receive()? {
+        when m {
+            .text(t) -> print(t)
+            .binary(b) -> print("{b.count} bytes")
+        }
+    }
+    print("closed: {ws.closeCode()} {ws.closeReason()}")
+    ok(())
+}
+```
+
+`receive()` returns `nil` once the peer has closed the connection. `receive(timeout=5.0)` gives
+`err(.timeout)` when nothing came in time, and the connection stays open.
+
+## Server, with web
+
+```suraes
+import pkg.web
+import pkg.websocket
+
+app.get("/chat") { req ->
+    when websocket.handshake(req.method, { n -> req.header(n) }, protocols=["chat"]) {
+        ok(h) -> ok(web.upgrade("websocket", h.headers) { up ->
+            let ws = websocket.server(up.conn, rest=up.rest, subprotocol=h.subprotocol)
+            while let ok(some(m)) = ws.receive() {
+                let _ = ws.sendMessage(m)
+            }
+        })
+        err(r) -> ok(web.text(r.message).status(r.status))
+    }
+}
+```
+
+`handshake` refuses a request that is not GET (405), has no `Upgrade: websocket` or
+`Connection: Upgrade`, or a bad `Sec-WebSocket-Key` (400), or another version (426, with
+`Sec-WebSocket-Version: 13`).
+
+## Server, on its own
+
+```suraes
+let l = net.listen("127.0.0.1:9001")?
+loop {
+    let c = l.accept()?
+    task.spawnDetached {
+        if let ok(ws) = websocket.accept(c) {
+            while let ok(some(m)) = ws.receive() {
+                let _ = ws.sendMessage(m)
+            }
+        }
+    }
+}
+```
+
+A browser (or Node's `WebSocket`) that asks for subprotocols drops the connection when the
+server chooses none of them: pass the ones you speak in `protocols=`.
+
+## API
+
+| | |
+|---|---|
+| `connect(url, headers, protocols, timeout, maxMessage, tlsInsecure, tlsRoots)` | a client connection |
+| `handshake(method, header, protocols)` | the `101` headers for an upgrade request, or why it is refused |
+| `server(conn, rest, subprotocol, maxMessage)` | the server side, after the `101` |
+| `accept(conn, protocols, maxMessage, timeout)` | the handshake and the server side on a raw connection |
+| `ws.receive(timeout)` | the next `Message` (`.text(String)` or `.binary([UInt8])`), `nil` once closed |
+| `ws.send(text)`, `ws.sendBytes(data)`, `ws.sendMessage(m)` | send a message |
+| `ws.ping(data)` | send a ping |
+| `ws.close(code, reason, wait)` | the close handshake |
+| `ws.isOpen()`, `ws.closeCode()`, `ws.closeReason()`, `ws.subprotocol` | |
+
+## Limits
+
+- No extensions yet (permessage-deflate is planned); a server that picks one is refused.
+- A fragmented text message is checked for UTF-8 once it is whole, not frame by frame.
+- `close()` waits for the peer's close frame itself: call it from the task that receives, or
+  once that task has stopped.

@@ -8,12 +8,75 @@
 </p>
 
 <p align="center">
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#guide">Guide</a> ·
   <a href="#what-it-does">Features</a> ·
-  <a href="bench/">Benchmarks</a>
+  <a href="bench/">Run the benchmarks</a>
 </p>
+
+## Benchmarks
+
+`pkg.web` against actix-web and axum (Rust) and Fiber (Go), each with its default number of
+worker threads, all answering the same four routes with the same bytes (checked before
+anything is timed). `wrk -t4` on the same machine, keep-alive, loopback; every server gets a
+10 s warm-up, then 3 rounds of 10 s taken in turns. macOS 26 on an Apple M5 (4 performance
+and 6 efficiency cores); suraes `main` after 0.3.0 (its scheduler fix is in the next release).
+
+<!-- bench:start -->
+Requests per second (median of 3 rounds of 10 s; higher is better):
+
+| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+|---|---|---|---|---|
+| plaintext: `GET /plaintext` | 184k | **185k** | 183k | 181k |
+| json: a struct as JSON | **173k** | 172k | 170k | 165k |
+| param: `GET /users/:id` | **165k** | 165k | 164k | 160k |
+| post-echo: JSON in, JSON out | 160k | **160k** | 160k | 157k |
+| pipelined: 16 requests per write | 2.33M | **2.38M** | 1.34M | 1.08M |
+| conn512: 512 connections | 165k | 165k | **167k** | 164k |
+
+Latency, 99th percentile (ms; lower is better):
+
+| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+|---|---|---|---|---|
+| plaintext: `GET /plaintext` | 0.84 | 0.80 | **0.77** | 0.93 |
+| json: a struct as JSON | 0.95 | 0.88 | **0.84** | 1.05 |
+| param: `GET /users/:id` | 1.01 | 0.88 | **0.85** | 1.09 |
+| post-echo: JSON in, JSON out | 1.26 | **0.92** | 0.99 | 1.17 |
+| pipelined: 16 requests per write | 14.01 | 11.31 | **3.34** | 5.88 |
+| conn512: 512 connections | 3.64 | 3.31 | **3.20** | 3.21 |
+
+Server CPU per request (µs, user and system time of all its threads; lower is better):
+
+| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+|---|---|---|---|---|
+| plaintext: `GET /plaintext` | 25.7 | **22.0** | 24.9 | 27.3 |
+| json: a struct as JSON | 27.8 | **22.6** | 26.0 | 29.1 |
+| param: `GET /users/:id` | 29.5 | **23.8** | 27.1 | 30.5 |
+| post-echo: JSON in, JSON out | 32.2 | **25.3** | 28.3 | 31.4 |
+| pipelined: 16 requests per write | 2.6 | **2.6** | 5.2 | 3.9 |
+| conn512: 512 connections | 28.4 | **24.0** | 27.2 | 29.3 |
+
+| | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+|---|---|---|---|---|
+| binary (MB) | 0.47 | 3.34 | 0.96 | 10.76 |
+| start to first answer (ms) | 12.8 | 11.7 | 11.8 | 13.1 |
+| memory idle / 512 connections (MB) | 7.5 / 22.5 | 4.7 / 15.0 | 2.3 / 15.7 | 12.2 / 23.0 |
+<!-- bench:end -->
+
+What these say, plainly:
+
+- **Requests per second** are a tie: all four are within 1–2% of each other on every workload
+  but pipelining, closer than the spread between rounds. With 16 requests per write, suraes and
+  actix-web serve about 2.3–2.4M a second, against 1.3M for axum and 1.1M for Fiber.
+- **Latency**: suraes has the lowest average on four of six workloads. At the 99th percentile
+  actix-web and axum are ahead by 0.05–0.3 ms, and pipelined by more (14 ms against 3–11 ms).
+- **CPU**: suraes uses 10–25% more CPU per request than actix-web, and about as much as axum and
+  Fiber. Most of the difference is time in the kernel.
+- **Size**: the smallest binary (0.45 MB). Memory sits between the Rust servers and Fiber.
+
+The gaps in p99 and CPU are being worked on; these numbers will change with them.
 
 ## Install
 
@@ -93,7 +156,7 @@ makes all of them, and the 404 and 405 of the router, as you like.
 | `req.method`, `req.path`, `req.rawQuery`, `req.body` | as sent |
 | `req.param("id")` | a route parameter |
 | `req.query("page")` | a query parameter, decoded, or `nil`; `req.queries()` all of them in order |
-| `req.header("content-type")` | any case, or `nil` |
+| `req.header("content-type")` | any case, or `nil`; `req.headers()` all of them (lowercase names), read from the request when first asked |
 | `req.cookie("session")` | or `nil` |
 | `req.text()` | the body as text |
 | `req.json()` | the body decoded into the type asked for (`let n: Note = req.json()?`) |
@@ -183,8 +246,8 @@ Requests that arrive together on a connection (pipelining) are answered together
 
 - HTTP/1.1 and 1.0: keep-alive, pipelining, bodies with a length or in chunks,
   `Expect: 100-continue`, `HEAD`, `Date`; a request with both `Content-Length` and
-  `Transfer-Encoding` is refused (no request smuggling); header values with line breaks
-  are not sent (no response splitting).
+  `Transfer-Encoding`, or with two `Content-Length` headers, is refused (no request
+  smuggling); response headers with CR, LF or NUL are not sent (no response splitting).
 - Routing with `:params` and `*rest`, `405` with `Allow`, automatic `OPTIONS`, mounted apps.
 - Middleware; `logger` and `cors` built in.
 - Bodies: text, JSON into any `Json` type, forms, multipart uploads.

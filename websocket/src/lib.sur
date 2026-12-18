@@ -1,0 +1,950 @@
+//! WebSocket (RFC 6455) for suraes: a client ([connect], `ws://` and `wss://`) and the
+//! server side of a connection ([handshake] and [server], with any HTTP server that
+//! can hand over its connection, such as `web.upgrade`).
+//!
+//! Pings are answered, fragmented messages joined, text checked to be UTF-8, and the
+//! close handshake done; a peer that breaks the protocol gets the close code RFC 6455
+//! names for it. One task may receive while others send: sends are serialized.
+//!
+//!     import pkg.websocket
+//!
+//!     let ws = websocket.connect("ws://localhost:8080/chat")?
+//!     ws.send("hello")?
+//!     while let some(m) = ws.receive()? {
+//!         when m {
+//!             .text(t) -> print(t)
+//!             .binary(b) -> print("{b.count} bytes")
+//!         }
+//!     }
+import std.crypto
+import std.net
+import std.tls
+import std.task
+import std.task.{Mutex, Atomic}
+import std.x509
+import b64
+
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// The largest message [WebSocket.receive] accepts by default (16 MiB).
+public const MAX_MESSAGE = 16777216
+
+// opcodes
+const CONT = 0
+const TEXT = 1
+const BINARY = 2
+const CLOSE = 8
+const PING = 9
+const PONG = 10
+
+/// What went wrong with a WebSocket.
+public enum WebSocketError: Error {
+    /// The server could not be reached, or refused the handshake.
+    connect(String)
+    /// The connection failed, or closed without a close frame.
+    io(String)
+    /// The peer broke the protocol (or sent a message past the size limit); the
+    /// connection was closed with the code RFC 6455 names for it.
+    violation(String)
+    /// The connection is closed (by [WebSocket.close] or by the peer).
+    closed
+    /// Nothing came within the time asked for ([WebSocket.receive]).
+    timeout
+
+    fun message() -> String = when self {
+        .connect(m) -> "websocket: cannot connect: {m}"
+        .io(m) -> "websocket: {m}"
+        .violation(m) -> "websocket: protocol error: {m}"
+        .closed -> "websocket: the connection is closed"
+        .timeout -> "websocket: timed out"
+    }
+}
+
+/// A message: text (UTF-8) or bytes.
+public enum Message {
+    text(String)
+    binary([UInt8])
+}
+
+// ---------- server handshake ----------
+
+/// What to answer an upgrade request with, from [handshake]: the headers of the `101`
+/// response and the subprotocol chosen.
+public struct Handshake {
+    /// `Sec-WebSocket-Accept` and, when one was chosen, `Sec-WebSocket-Protocol`
+    /// (`Upgrade` and `Connection` are left to the HTTP server, as `web.upgrade` adds them)
+    public headers: [(String, String)]
+    /// the subprotocol chosen, or `""`
+    public subprotocol: String
+}
+
+/// Why an upgrade request was refused by [handshake]: the HTTP status and headers to
+/// answer it with.
+public struct Refused {
+    /// 400 (not a WebSocket request), 405 (not GET) or 426 (another version)
+    public status: Int
+    public message: String
+    public headers: [(String, String)] = []
+}
+
+/// Whether the comma-separated header `value` holds `token` (case ignored).
+fun hasToken(value: String, token: String) -> Bool {
+    for part in value.split(",") {
+        if part.trim().lowercased() == token {
+            return true
+        }
+    }
+    false
+}
+
+/// The `Sec-WebSocket-Accept` value for a client's `Sec-WebSocket-Key`.
+public fun acceptKey(key: String) -> String = b64.encode(crypto.sha1("{key}{GUID}".bytes()))
+
+/// Checks an HTTP upgrade request: its method, and its headers looked up by `header`
+/// (by name, case ignored, as `req.header`). The subprotocol is the first of
+/// `protocols` the client offers (none if it offers none of them).
+///
+///     app.get("/chat") { req ->
+///         when websocket.handshake(req.method, { n -> req.header(n) }) {
+///             ok(h) -> ok(web.upgrade("websocket", h.headers) { up ->
+///                 let ws = websocket.server(up.conn, rest=up.rest)
+///                 while let ok(some(m)) = ws.receive() {
+///                     if let .text(t) = m {
+///                         ws.send(t)
+///                     }
+///                 }
+///             })
+///             err(r) -> ok(web.text(r.message).status(r.status))
+///         }
+///     }
+public fun handshake(method: String, header: (String) -> String?, protocols: [String] = []) -> Result[Handshake, Refused] {
+    if method != "GET" {
+        return err(Refused(status=405, message="a WebSocket handshake is a GET request", headers=[("Allow", "GET")]))
+    }
+    if !hasToken(header("Upgrade") ?? "", "websocket") {
+        return err(Refused(status=400, message="not a WebSocket request (Upgrade: websocket is missing)"))
+    }
+    if !hasToken(header("Connection") ?? "", "upgrade") {
+        return err(Refused(status=400, message="not a WebSocket request (Connection: Upgrade is missing)"))
+    }
+    if (header("Sec-WebSocket-Version") ?? "").trim() != "13" {
+        return err(Refused(status=426, message="WebSocket version 13 is needed", headers=[("Sec-WebSocket-Version", "13")]))
+    }
+    let key = (header("Sec-WebSocket-Key") ?? "").trim()
+    if !b64.isKey(key) {
+        return err(Refused(status=400, message="Sec-WebSocket-Key is missing or not 16 bytes of base64"))
+    }
+    var hs = [("Sec-WebSocket-Accept", acceptKey(key))]
+    var chosen = ""
+    if let some(offered) = header("Sec-WebSocket-Protocol") {
+        var asked: Set[String] = Set([])
+        for p in offered.split(",") {
+            asked.insert(p.trim())
+        }
+        for p in protocols {
+            if asked.contains(p) {
+                chosen = p
+                break
+            }
+        }
+        if chosen != "" {
+            hs.append(("Sec-WebSocket-Protocol", chosen))
+        }
+    }
+    ok(Handshake(headers=hs, subprotocol=chosen))
+}
+
+/// A WebSocket over `conn`, the connection of an upgrade request the server answered
+/// with `101` (after [handshake]). `rest` holds the bytes that came after the request
+/// (`web.Upgraded.rest`).
+///
+/// @param maxMessage the largest message [WebSocket.receive] takes; a bigger one closes
+///   the connection with 1009.
+public fun server(conn: net.Conn, rest: [UInt8] = [], subprotocol: String = "", maxMessage: Int = MAX_MESSAGE) -> WebSocket {
+    conn.setTimeout(0.0)
+    let r = Reader(buf=rest, maxMessage=maxMessage)
+    WebSocket(conn=conn, client=false, secure=false, subprotocol=subprotocol, io=Mutex(Io()), rd=Mutex(r), state=Atomic(0))
+}
+
+/// Serves the WebSocket handshake on `conn`, a connection a server accepted itself
+/// (without an HTTP server): reads the upgrade request, answers it (`101`, or the
+/// refusal from [handshake], after which the connection is closed) and returns the
+/// WebSocket.
+///
+///     let l = net.listen("127.0.0.1:8080")?
+///     loop {
+///         let c = l.accept()?
+///         spawn {
+///             if let ok(ws) = websocket.accept(c) {
+///                 while let ok(some(m)) = ws.receive() {
+///                     let _ = ws.sendMessage(m)
+///                 }
+///             }
+///         }
+///     }
+///
+/// @param timeout the most seconds the request may take to come
+public fun accept(conn: net.Conn, protocols: [String] = [], maxMessage: Int = MAX_MESSAGE, timeout: Double = 10.0) -> Result[WebSocket, WebSocketError] {
+    conn.setTimeout(timeout)
+    var got: [UInt8] = []
+    var end = -1
+    while end < 0 {
+        if got.count > 16384 {
+            let _ = conn.writeText("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            conn.close()
+            return err(WebSocketError.connect("the request head is over 16 KiB"))
+        }
+        let n = when conn.readInto(&got) {
+            ok(n) -> n
+            err(e) -> {
+                conn.close()
+                return err(WebSocketError.io(e.message()))
+            }
+        }
+        if n == 0 {
+            conn.close()
+            return err(WebSocketError.io("the client closed the connection before its request ended"))
+        }
+        end = headEnd(got)
+    }
+    let lines = (net.text(got, 0, end) ?? "").split("\r\n")
+    let h = headerMap(lines)
+    let method = lines[0].split(" ")[0]
+    let hs = when handshake(method, { n -> h.get(n.lowercased()) }, protocols=protocols) {
+        ok(x) -> x
+        err(r) -> {
+            var extra = ""
+            for (k, v) in r.headers {
+                extra += "{k}: {v}\r\n"
+            }
+            let _ = conn.writeText("HTTP/1.1 {r.status} {reasonOf(r.status)}\r\n{extra}Content-Length: {r.message.byteCount()}\r\nConnection: close\r\n\r\n{r.message}")
+            conn.close()
+            return err(WebSocketError.connect(r.message))
+        }
+    }
+    var head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    for (k, v) in hs.headers {
+        head += "{k}: {v}\r\n"
+    }
+    if let err(e) = conn.writeText("{head}\r\n") {
+        conn.close()
+        return err(WebSocketError.io(e.message()))
+    }
+    ok(server(conn, rest=got[end + 4:], subprotocol=hs.subprotocol, maxMessage=maxMessage))
+}
+
+fun reasonOf(status: Int) -> String = when status {
+    405 -> "Method Not Allowed"
+    426 -> "Upgrade Required"
+    _ -> "Bad Request"
+}
+
+/// The header lines of a head (after its first line), names lowercased; a header given
+/// twice has its values joined with commas.
+fun headerMap(lines: [String]) -> [String: String] {
+    var h: [String: String] = [:]
+    for i in 1..<lines.count {
+        if let some(c) = lines[i].find(":") {
+            let name = lines[i][:c].trim().lowercased()
+            let value = lines[i][c + 1:].trim()
+            h[name] = when h.get(name) {
+                some(old) -> "{old}, {value}"
+                nil -> value
+            }
+        }
+    }
+    h
+}
+
+// ---------- client ----------
+
+struct Target {
+    secure: Bool
+    host: String
+    /// `host:port`, for net.connect
+    addr: String
+    /// the Host header
+    hostHeader: String
+    path: String
+}
+
+fun parseUrl(url: String) -> Result[Target, WebSocketError] {
+    var secure = false
+    var rest = ""
+    if url.startsWith("ws://") {
+        rest = url[5:]
+    } else if url.startsWith("wss://") {
+        secure = true
+        rest = url[6:]
+    } else {
+        return err(WebSocketError.connect("{url}: the URL must start with ws:// or wss://"))
+    }
+    var authority = rest
+    var path = "/"
+    if let some(i) = rest.find("/") {
+        authority = rest[:i]
+        path = rest[i:]
+    } else if let some(i) = rest.find("?") {
+        authority = rest[:i]
+        path = "/{rest[i:]}"
+    }
+    if let some(i) = path.find("#") {
+        path = path[:i]
+    }
+    if authority.isEmpty || authority.contains("@") {
+        return err(WebSocketError.connect("{url}: no host, or user info in it"))
+    }
+    let port = if secure { "443" } else { "80" }
+    // [v6]:port, host:port, or no port
+    var host = authority
+    var hostPort = ""
+    if authority.startsWith("[") {
+        let end = authority.find("]") else {
+            return err(WebSocketError.connect("{url}: the IPv6 address has no ]"))
+        }
+        host = authority[:end + 1]
+        let after = authority[end + 1:]
+        if after.startsWith(":") {
+            hostPort = after[1:]
+        }
+    } else if let some(i) = authority.find(":") {
+        host = authority[:i]
+        hostPort = authority[i + 1:]
+    }
+    let usePort = if hostPort.isEmpty { port } else { hostPort }
+    let header = if hostPort.isEmpty || hostPort == port { host } else { "{host}:{hostPort}" }
+    let bare = if host.startsWith("[") { host[1:host.count - 1] } else { host }
+    ok(Target(secure=secure, host=bare, addr="{host}:{usePort}", hostHeader=header, path=path))
+}
+
+/// Opens a WebSocket to `url` (`ws://host[:port]/path` or `wss://…`, over TLS).
+///
+/// @param headers more request headers (an `Origin`, `Authorization`, cookies)
+/// @param protocols the subprotocols to offer; [WebSocket.subprotocol] is the one the
+///   server chose
+/// @param timeout the most seconds connecting and the handshake may take
+/// @param tlsInsecure skip checking the server's certificate (for testing only)
+/// @param tlsRoots trusted roots in place of the system's
+public fun connect(url: String, headers: [(String, String)] = [], protocols: [String] = [], timeout: Double = 10.0,
+    maxMessage: Int = MAX_MESSAGE, tlsInsecure: Bool = false, tlsRoots: [x509.Cert] = []) -> Result[WebSocket, WebSocketError] {
+    let t = parseUrl(url)?
+    let conn = when net.connect(t.addr, timeout=timeout) {
+        ok(c) -> c
+        err(e) -> return err(WebSocketError.connect("{t.addr}: {e.message()}"))
+    }
+    conn.setTimeout(timeout)
+    let io = Io()
+    if t.secure {
+        let cfg = tls.Config(serverName=t.host, verifyChain=!tlsInsecure, verifyName=!tlsInsecure, roots=tlsRoots,
+            alpn=["http/1.1"])
+        io.sec = when tls.client(conn, cfg) {
+            ok(s) -> some(s)
+            err(e) -> {
+                conn.close()
+                return err(WebSocketError.connect("TLS: {e.message()}"))
+            }
+        }
+    }
+    let key = b64.encode(crypto.randomBytes(16))
+    var req = "GET {t.path} HTTP/1.1\r\nHost: {t.hostHeader}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    req += "Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+    if !protocols.isEmpty {
+        req += "Sec-WebSocket-Protocol: {protocols.join(", ")}\r\n"
+    }
+    for (k, v) in headers {
+        if !safe(k) || !safe(v) || k.contains(":") {
+            io.close(conn)
+            return err(WebSocketError.connect("header {k}: a line break or a colon in it"))
+        }
+        req += "{k}: {v}\r\n"
+    }
+    req += "\r\n"
+    io.buf = req.bytes()
+    if let err(e) = io.flush(conn) {
+        io.close(conn)
+        return err(WebSocketError.connect(e.message()))
+    }
+    // the response head, then whatever frames came with it
+    var got: [UInt8] = []
+    var end = -1
+    while end < 0 {
+        if got.count > 16384 {
+            io.close(conn)
+            return err(WebSocketError.connect("the response head is over 16 KiB"))
+        }
+        let n = when io.readInto(conn, &got) {
+            ok(n) -> n
+            err(e) -> {
+                io.close(conn)
+                return err(WebSocketError.connect(e.message()))
+            }
+        }
+        if n == 0 {
+            io.close(conn)
+            return err(WebSocketError.connect("the server closed the connection during the handshake"))
+        }
+        end = headEnd(got)
+    }
+    let head = net.text(got, 0, end) ?? ""
+    let lines = head.split("\r\n")
+    let status = lines[0]
+    if !(status.startsWith("HTTP/1.1 101") || status.startsWith("HTTP/1.0 101")) {
+        io.close(conn)
+        return err(WebSocketError.connect("the server answered {status}"))
+    }
+    let h = headerMap(lines)
+    let problem = if !hasToken((h.get("upgrade") ?? ""), "websocket") {
+        "Upgrade: websocket is missing"
+    } else if !hasToken((h.get("connection") ?? ""), "upgrade") {
+        "Connection: Upgrade is missing"
+    } else if ((h.get("sec-websocket-accept") ?? "")) != acceptKey(key) {
+        "Sec-WebSocket-Accept does not match the key"
+    } else if h.containsKey("sec-websocket-extensions") {
+        "the server chose an extension that was not offered"
+    } else {
+        ""
+    }
+    if problem != "" {
+        io.close(conn)
+        return err(WebSocketError.connect("the server's answer: {problem}"))
+    }
+    let chosen = (h.get("sec-websocket-protocol") ?? "")
+    if chosen != "" && !protocols.contains(chosen) {
+        io.close(conn)
+        return err(WebSocketError.connect("the server chose the subprotocol {chosen}, which was not offered"))
+    }
+    conn.setTimeout(0.0)
+    io.buf = []
+    let r = Reader(buf=got[end + 4:], maxMessage=maxMessage)
+    ok(WebSocket(conn=conn, client=true, secure=t.secure, subprotocol=chosen, io=Mutex(io), rd=Mutex(r), state=Atomic(0)))
+}
+
+fun safe(s: String) -> Bool = !(s.contains("\r") || s.contains("\n") || s.contains("\u{0}"))
+
+/// Where `\r\n\r\n` starts in `b`, or -1.
+fun headEnd(b: [UInt8]) -> Int {
+    var i = 0
+    while i + 3 < b.count {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+// ---------- the connection ----------
+
+/// The sending side: the TLS session (when there is one) and the frame being written.
+class Io {
+    sec: tls.TlsConn? = nil
+    buf: [UInt8] = []
+
+    fun flush(conn: net.Conn) -> Result[(), Error] = when self.sec {
+        some(t) -> t.write(self.buf)
+        nil -> conn.write(self.buf)
+    }
+
+    fun writeAll(conn: net.Conn, bytes: [UInt8]) -> Result[(), Error] = when self.sec {
+        some(t) -> t.write(bytes)
+        nil -> conn.write(bytes)
+    }
+
+    fun readInto(conn: net.Conn, inout buf: [UInt8]) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.readInto(&buf, max=65536)
+        nil -> conn.readInto(&buf, max=65536)
+    }
+
+    /// The bytes TLS has decrypted without waiting: nil when none came, `[]` when the
+    /// server closed.
+    fun tryRead() -> Result[[UInt8]?, Error] {
+        var got: [UInt8] = []
+        when self.sec {
+            some(t) -> when t.tryReadInto(&got, max=65536)? {
+                some(_) -> ok(some(got))
+                nil -> ok(nil)
+            }
+            nil -> ok(some(got))
+        }
+    }
+
+    fun close(conn: net.Conn) {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> conn.close()
+        }
+    }
+}
+
+/// The receiving side: bytes received, and the message being joined from fragments.
+class Reader {
+    buf: [UInt8] = []
+    pos: Int = 0
+    maxMessage: Int = MAX_MESSAGE
+    /// the opcode of the fragmented message being joined (0: none)
+    partOp: Int = 0
+    parts: [UInt8] = []
+    /// the frame [frame] found
+    op: Int = 0
+    fin: Bool = false
+    from: Int = 0
+    to: Int = 0
+    /// why the last frame was refused, and the close code for it
+    why: String = ""
+    code: Int = 0
+    /// the close code and reason the peer sent
+    closeCode: Int = 0
+    closeReason: String = ""
+
+    /// Takes the next frame from `buf` (unmasking it in place): 1 when one is here, 0 when
+    /// more bytes are needed, -1 when the peer broke the protocol (`why`, `code`).
+    fun frame(masked: Bool) -> Int {
+        let b = self.pos
+        let avail = self.buf.count - b
+        if avail < 2 {
+            return 0
+        }
+        let b0 = Int(self.buf[b])
+        let b1 = Int(self.buf[b + 1])
+        if (b0 & 0x70) != 0 {
+            return self.refuse(1002, "reserved bits set without an extension")
+        }
+        let op = b0 & 15
+        let fin = (b0 & 0x80) != 0
+        if (op > 2 && op < 8) || op > 10 {
+            return self.refuse(1002, "unknown opcode {op}")
+        }
+        if ((b1 & 0x80) != 0) != masked {
+            return self.refuse(1002, if masked { "a client frame that is not masked" } else { "a server frame that is masked" })
+        }
+        var len = b1 & 127
+        var at = b + 2
+        if op >= 8 && (!fin || len > 125) {
+            return self.refuse(1002, "a control frame that is fragmented or over 125 bytes")
+        }
+        if len == 126 {
+            if avail < 4 {
+                return 0
+            }
+            len = (Int(self.buf[at]) << 8) | Int(self.buf[at + 1])
+            at += 2
+        } else if len == 127 {
+            if avail < 10 {
+                return 0
+            }
+            if (Int(self.buf[at]) & 0x80) != 0 {
+                return self.refuse(1002, "a frame length with its top bit set")
+            }
+            len = 0
+            for i in 0..<8 {
+                len = (len << 8) | Int(self.buf[at + i])
+            }
+            at += 8
+        }
+        if len > self.maxMessage || (op == CONT && self.parts.count + len > self.maxMessage) {
+            return self.refuse(1009, "a message over {self.maxMessage} bytes")
+        }
+        let keyAt = at
+        if masked {
+            at += 4
+        }
+        if self.buf.count - at < len {
+            return 0
+        }
+        if masked {
+            let k0 = self.buf[keyAt]
+            let k1 = self.buf[keyAt + 1]
+            let k2 = self.buf[keyAt + 2]
+            let k3 = self.buf[keyAt + 3]
+            var i = at
+            let end = at + len
+            while i + 3 < end {
+                self.buf[i] = self.buf[i] ^ k0
+                self.buf[i + 1] = self.buf[i + 1] ^ k1
+                self.buf[i + 2] = self.buf[i + 2] ^ k2
+                self.buf[i + 3] = self.buf[i + 3] ^ k3
+                i += 4
+            }
+            var j = 0
+            while i < end {
+                let k = if j == 0 { k0 } else if j == 1 { k1 } else { k2 }
+                self.buf[i] = self.buf[i] ^ k
+                i += 1
+                j += 1
+            }
+        }
+        self.op = op
+        self.fin = fin
+        self.from = at
+        self.to = at + len
+        self.pos = at + len
+        1
+    }
+
+    fun refuse(code: Int, why: String) -> Int {
+        self.code = code
+        self.why = why
+        -1
+    }
+
+    /// Drops the bytes already taken, before more are read.
+    fun compact() {
+        if self.pos >= self.buf.count {
+            self.buf.clear()
+            self.pos = 0
+        } else if self.pos > 65536 && self.pos * 2 > self.buf.count {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+    }
+}
+
+fun validCloseCode(c: Int) -> Bool = (c >= 1000 && c <= 1003) || (c >= 1007 && c <= 1011) || (c >= 3000 && c <= 4999)
+
+/// One WebSocket connection, from [connect] or [server]. One task at a time may
+/// [receive]; any task may send.
+public class WebSocket {
+    let conn: net.Conn
+    /// a client masks the frames it sends
+    let client: Bool
+    /// over TLS
+    let secure: Bool
+    /// The subprotocol agreed in the handshake, or `""`.
+    public let subprotocol: String
+    let io: Mutex[Io]
+    let rd: Mutex[Reader]
+    /// 0 open, 1 a close frame was sent, 2 closed
+    let state: Atomic[Int]
+
+    /// Sends a text message.
+    public fun send(text: String) -> Result[(), WebSocketError] = self.frame(TEXT, text.bytes())
+
+    /// Sends a binary message.
+    public fun sendBytes(data: [UInt8]) -> Result[(), WebSocketError] = self.frame(BINARY, data)
+
+    /// Sends `m`.
+    public fun sendMessage(m: Message) -> Result[(), WebSocketError] = when m {
+        .text(t) -> self.frame(TEXT, t.bytes())
+        .binary(b) -> self.frame(BINARY, b)
+    }
+
+    /// Sends a ping (the peer answers with a pong, which [receive] takes in).
+    public fun ping(data: [UInt8] = []) -> Result[(), WebSocketError] {
+        if data.count > 125 {
+            return err(WebSocketError.violation("a ping carries at most 125 bytes"))
+        }
+        self.frame(PING, data)
+    }
+
+    /// Whether the connection is still open (no close frame sent or received).
+    public fun isOpen() -> Bool = self.state.load() == 0
+
+    /// The close code the peer sent (1005 when it sent none, 0 while open).
+    public fun closeCode() -> Int = self.rd.with { inout r -> r.closeCode }
+
+    /// The close reason the peer sent.
+    public fun closeReason() -> String = self.rd.with { inout r -> r.closeReason }
+
+    /// Waits for the next message. Pings are answered and pongs taken in on the way.
+    ///
+    /// @param timeout the most seconds to wait (negative: no limit); past it,
+    ///   `err(.timeout)` and the connection stays open
+    /// @return the message, `nil` once the peer has closed the connection (the close
+    ///   handshake done: [closeCode] says why), or `err(…)` when it failed or the peer
+    ///   broke the protocol (the connection is then closed)
+    public fun receive(timeout: Double = -1.0) -> Result[Message?, WebSocketError] =
+        self.rd.with { inout r -> self.next(r, timeout) }
+
+    fun next(r: Reader, timeout: Double) -> Result[Message?, WebSocketError] {
+        loop {
+            if self.state.load() == 2 {
+                return ok(nil)
+            }
+            let found = r.frame(!self.client)
+            if found < 0 {
+                self.fail(r.code, r.why)
+                return err(WebSocketError.violation(r.why))
+            }
+            if found == 0 {
+                self.fill(r, timeout)?
+                continue
+            }
+            let op = r.op
+            if op == PING {
+                let data = r.buf[r.from:r.to]
+                // a pong after our close frame is not allowed; the close reply is coming
+                if self.state.load() == 0 {
+                    let _ = self.frame(PONG, data)
+                }
+                continue
+            }
+            if op == PONG {
+                continue
+            }
+            if op == CLOSE {
+                return self.closing(r)
+            }
+            if op == CONT {
+                if r.partOp == 0 {
+                    self.fail(1002, "a continuation frame with no message to continue")
+                    return err(WebSocketError.violation("a continuation frame with no message to continue"))
+                }
+                for i in r.from..<r.to {
+                    r.parts.append(r.buf[i])
+                }
+                if !r.fin {
+                    continue
+                }
+                let whole = r.parts
+                let kind = r.partOp
+                r.parts = []
+                r.partOp = 0
+                return self.message(kind, whole, 0, whole.count)
+            }
+            // TEXT or BINARY
+            if r.partOp != 0 {
+                self.fail(1002, "a new message before the fragmented one ended")
+                return err(WebSocketError.violation("a new message before the fragmented one ended"))
+            }
+            if !r.fin {
+                r.partOp = op
+                r.parts.clear()
+                for i in r.from..<r.to {
+                    r.parts.append(r.buf[i])
+                }
+                continue
+            }
+            return self.message(op, r.buf, r.from, r.to)
+        }
+    }
+
+    fun message(op: Int, b: [UInt8], from: Int, to: Int) -> Result[Message?, WebSocketError] {
+        if op == TEXT {
+            let t = net.text(b, from, to) else {
+                self.fail(1007, "a text message that is not UTF-8")
+                return err(WebSocketError.violation("a text message that is not UTF-8"))
+            }
+            return ok(some(Message.text(t)))
+        }
+        ok(some(Message.binary(b[from:to])))
+    }
+
+    /// The peer's close frame: answer it (unless we closed first) and close.
+    fun closing(r: Reader) -> Result[Message?, WebSocketError] {
+        let n = r.to - r.from
+        var code = 1005
+        var reason = ""
+        if n == 1 {
+            self.fail(1002, "a close frame with a 1-byte body")
+            return err(WebSocketError.violation("a close frame with a 1-byte body"))
+        }
+        if n >= 2 {
+            code = (Int(r.buf[r.from]) << 8) | Int(r.buf[r.from + 1])
+            if !validCloseCode(code) {
+                self.fail(1002, "the close code {code}")
+                return err(WebSocketError.violation("the close code {code}"))
+            }
+            let t = net.text(r.buf, r.from + 2, r.to) else {
+                self.fail(1007, "a close reason that is not UTF-8")
+                return err(WebSocketError.violation("a close reason that is not UTF-8"))
+            }
+            reason = t
+        }
+        r.closeCode = code
+        r.closeReason = reason
+        if self.state.load() == 0 {
+            self.state.store(1)
+            let echo = if code == 1005 { [] } else { r.buf[r.from:r.from + 2] }
+            let _ = self.write(CLOSE, echo)
+        }
+        self.shut()
+        ok(nil)
+    }
+
+    /// Reads more bytes into `r`.
+    fun fill(r: Reader, timeout: Double) -> Result[(), WebSocketError] {
+        r.compact()
+        if !self.secure {
+            if timeout >= 0.0 {
+                self.waitRead(timeout)?
+            }
+            let n = when self.conn.readInto(&r.buf, max=65536) {
+                ok(n) -> n
+                err(e) -> {
+                    self.shut()
+                    return err(WebSocketError.io(e.message()))
+                }
+            }
+            if n == 0 {
+                return self.lost(r)
+            }
+            return ok(())
+        }
+        loop {
+            // TLS may hold decrypted bytes already: take them before waiting on the socket
+            let tried = self.io.with { inout s -> s.tryRead() }
+            let got = when tried {
+                ok(g) -> g
+                err(e) -> {
+                    self.shut()
+                    return err(WebSocketError.io(e.message()))
+                }
+            }
+            if let some(b) = got {
+                if b.isEmpty {
+                    return self.lost(r)
+                }
+                for x in b {
+                    r.buf.append(x)
+                }
+                return ok(())
+            }
+            self.waitRead(timeout)?
+        }
+    }
+
+    /// Waits until the socket has bytes to read (`timeout` negative: without limit).
+    fun waitRead(timeout: Double) -> Result[(), WebSocketError] {
+        let (ready, _) = when self.conn.wait(read=true, seconds=timeout) {
+            ok(w) -> w
+            err(e) -> {
+                self.shut()
+                return err(WebSocketError.io(e.message()))
+            }
+        }
+        if !ready {
+            return err(WebSocketError.timeout)
+        }
+        ok(())
+    }
+
+    /// The connection ended without a close frame from the peer.
+    fun lost(r: Reader) -> Result[(), WebSocketError] {
+        let was = self.state.load()
+        self.shut()
+        if was == 1 {
+            // we closed and the peer just dropped the connection: closed all the same
+            r.closeCode = 1006
+            return ok(())
+        }
+        r.closeCode = 1006
+        err(WebSocketError.io("the connection closed without a close frame"))
+    }
+
+    /// Closes the connection after a protocol error, telling the peer `code`.
+    fun fail(code: Int, why: String) {
+        if self.state.load() == 0 {
+            self.state.store(1)
+            let body = [UInt8((code >> 8) & 255), UInt8(code & 255)]
+            let _ = why
+            let _ = self.write(CLOSE, body)
+        }
+        self.shut()
+    }
+
+    fun shut() {
+        if self.state.load() == 2 {
+            return
+        }
+        self.state.store(2)
+        self.io.with { inout s -> s.close(self.conn) }
+    }
+
+    /// Starts the close handshake: sends a close frame with `code` and `reason`, then
+    /// waits up to `wait` seconds for the peer's (taking in, and dropping, the messages
+    /// that come before it). Call it from the task that receives, or once that task has
+    /// stopped. Closing a closed connection does nothing.
+    public fun close(code: Int = 1000, reason: String = "", wait: Double = 2.0) -> Result[(), WebSocketError] {
+        if self.state.load() != 0 {
+            return ok(())
+        }
+        if !validCloseCode(code) {
+            return err(WebSocketError.violation("{code} is not a close code an endpoint may send"))
+        }
+        let rb = reason.bytes()
+        if rb.count > 123 {
+            return err(WebSocketError.violation("a close reason is at most 123 bytes"))
+        }
+        var body = [UInt8((code >> 8) & 255), UInt8(code & 255)]
+        for x in rb {
+            body.append(x)
+        }
+        self.state.store(1)
+        if let err(e) = self.write(CLOSE, body) {
+            self.shut()
+            return err(e)
+        }
+        // the peer's close frame; anything else that comes first is dropped
+        while self.state.load() != 2 {
+            when self.receive(timeout=wait) {
+                ok(some(_)) -> {}
+                ok(nil) -> break
+                err(_) -> break
+            }
+        }
+        self.shut()
+        ok(())
+    }
+
+    /// Sends a data or ping frame (refused once a close frame went out).
+    fun frame(op: Int, payload: [UInt8]) -> Result[(), WebSocketError] {
+        if self.state.load() != 0 {
+            return err(WebSocketError.closed)
+        }
+        self.write(op, payload)
+    }
+
+    /// Writes one whole frame.
+    fun write(op: Int, payload: [UInt8]) -> Result[(), WebSocketError] {
+        let client = self.client
+        let conn = self.conn
+        let res = self.io.with { inout s ->
+            s.buf.clear()
+            s.buf.append(UInt8(0x80 | op))
+            let n = payload.count
+            let m = if client { 0x80 } else { 0 }
+            if n < 126 {
+                s.buf.append(UInt8(m | n))
+            } else if n < 65536 {
+                s.buf.append(UInt8(m | 126))
+                s.buf.append(UInt8((n >> 8) & 255))
+                s.buf.append(UInt8(n & 255))
+            } else {
+                s.buf.append(UInt8(m | 127))
+                var sh = 56
+                while sh >= 0 {
+                    s.buf.append(UInt8((n >> sh) & 255))
+                    sh -= 8
+                }
+            }
+            if client {
+                let key = crypto.randomBytes(4)
+                for k in key {
+                    s.buf.append(k)
+                }
+                var i = 0
+                while i < n {
+                    s.buf.append(payload[i] ^ key[i & 3])
+                    i += 1
+                }
+                return s.flush(conn)
+            }
+            // a big payload goes out on its own, not copied after the header
+            if n > 16384 {
+                s.flush(conn)?
+                return s.writeAll(conn, payload)
+            }
+            for x in payload {
+                s.buf.append(x)
+            }
+            s.flush(conn)
+        }
+        when res {
+            ok(_) -> ok(())
+            err(e) -> {
+                self.shut()
+                err(WebSocketError.io(e.message()))
+            }
+        }
+    }
+}
