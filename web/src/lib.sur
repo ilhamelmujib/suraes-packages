@@ -1006,19 +1006,15 @@ public class Server {
 
 /// The tasks that serve `server`: a pool that takes the connections (a finished task
 /// keeps its stack, so one for each connection would make the server grow), and a
-/// detached task for a connection that finds them all busy.
+/// detached task for a connection that finds them all busy. The pool grows as
+/// connections come, up to `pool` tasks: an idle server keeps no stacks it never used.
 fun serveAll(app: App, server: Server) {
     let pool = 256
     let jobs: Channel[net.Conn] = Channel()
+    // pool tasks waiting for a connection; only the accepting loop takes one away
+    let idle: Atomic[Int] = Atomic(0)
+    var tasks = 0
     scope {
-        for _ in 0..<pool {
-            spawn {
-                for conn in jobs {
-                    track(app, server, conn)
-                    let _ = server.active.add(-1)
-                }
-            }
-        }
         loop {
             let accepted = server.listener.accept()
             if server.stopped.load() {
@@ -1028,8 +1024,22 @@ fun serveAll(app: App, server: Server) {
                 break
             }
             let ok(conn) = accepted else { continue }
-            if server.active.add(1) < pool {
+            let _ = server.active.add(1)
+            if idle.load() > 0 {
+                let _ = idle.add(-1)
                 jobs.send(conn)
+            } else if tasks < pool {
+                tasks += 1
+                spawn {
+                    track(app, server, conn)
+                    let _ = server.active.add(-1)
+                    let _ = idle.add(1)
+                    for next in jobs {
+                        track(app, server, next)
+                        let _ = server.active.add(-1)
+                        let _ = idle.add(1)
+                    }
+                }
             } else {
                 let _ = task.spawnDetached {
                     track(app, server, conn)
@@ -1062,10 +1072,16 @@ class Reader {
     buf: [UInt8] = []
     pos: Int = 0
     scanned: Int = 0
+    /// how much one read asks for: small for a connection of small requests (its buffer
+    /// stays small), growing when a read fills it (large bodies, pipelined requests)
+    readSize: Int = 1024
 
     /// Reads more; false when the other side closed.
     fun fill() -> Result[Bool, Error] {
-        let n = conn.readInto(&buf)?
+        let n = conn.readInto(&buf, max=readSize)?
+        if n == readSize && readSize < 65536 {
+            readSize *= 4
+        }
         ok(n > 0)
     }
 
@@ -1388,33 +1404,34 @@ fun serveConn(app: App, conn: net.Conn) {
     let rd = Reader(conn=conn)
     let names = Names()
     let sent = Sent()
-    // responses not sent yet: those of pipelined requests leave together
-    var out = ""
+    // responses not sent yet: those of pipelined requests leave together (a buffer
+    // that keeps its room from one response to the next)
+    var out: [UInt8] = []
     var dateAt = -1
     var date = ""
     loop {
         let e = rd.headEnd(app.maxHead)
         if e < 0 {
             if e == -2 {
-                out += plain(431, "the request head is too large")
+                out.addAll(plain(431, "the request head is too large").bytes())
             }
             break
         }
         names.fill()
         let head = parseHead(rd.buf, rd.pos, e + 2, names) else {
-            out += plain(400, "a bad request head")
+            out.addAll(plain(400, "a bad request head").bytes())
             break
         }
         rd.pos = e + 4
         if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" {
-            out += plain(505, "only HTTP/1.1 and HTTP/1.0")
+            out.addAll(plain(505, "only HTTP/1.1 and HTTP/1.0").bytes())
             break
         }
         var body: [UInt8] = []
         let te = head.transferEncoding
         let cl = head.contentLength
         if te != nil && cl != nil {
-            out += plain(400, "both Transfer-Encoding and Content-Length")
+            out.addAll(plain(400, "both Transfer-Encoding and Content-Length").bytes())
             break
         }
         var expect = false
@@ -1423,39 +1440,41 @@ fun serveConn(app: App, conn: net.Conn) {
         }
         if let some(t) = te {
             if t.lowercased() != "chunked" {
-                out += plain(501, "only the chunked transfer coding")
+                out.addAll(plain(501, "only the chunked transfer coding").bytes())
                 break
             }
             if expect {
-                let _ = conn.writeText(out + "HTTP/1.1 100 Continue\r\n\r\n")
-                out = ""
+                out.addAll("HTTP/1.1 100 Continue\r\n\r\n".bytes())
+                let _ = conn.write(out)
+                out.clear()
             }
             let got = when rd.readChunked(app.maxBody) {
                 ok(b) -> b
                 err(_) -> {
-                    out += plain(400, "a bad chunked body")
+                    out.addAll(plain(400, "a bad chunked body").bytes())
                     break
                 }
             }
             let some(b) = got else {
-                out += plain(413, "the body is too large")
+                out.addAll(plain(413, "the body is too large").bytes())
                 break
             }
             body = b
         } else if let some(c) = cl {
             let n = c.parseInt().ok() ?? -1
             if n < 0 {
-                out += plain(400, "a bad Content-Length")
+                out.addAll(plain(400, "a bad Content-Length").bytes())
                 break
             }
             if n > app.maxBody {
-                out += plain(413, "the body is too large")
+                out.addAll(plain(413, "the body is too large").bytes())
                 break
             }
             if n > 0 {
                 if expect {
-                    let _ = conn.writeText(out + "HTTP/1.1 100 Continue\r\n\r\n")
-                    out = ""
+                    out.addAll("HTTP/1.1 100 Continue\r\n\r\n".bytes())
+                    let _ = conn.write(out)
+                    out.clear()
                 }
                 body = when rd.readExact(n) {
                     ok(b) -> b
@@ -1490,39 +1509,39 @@ fun serveConn(app: App, conn: net.Conn) {
             .text(t) -> t.byteCount()
             .none -> 0
         }
-        // the head, added to `out` itself (a local string grows where it is)
+        // the head, added to `out` itself
         if resp.status == 200 {
-            out += "HTTP/1.1 200 OK\r\n"
+            out.addAll("HTTP/1.1 200 OK\r\n".bytes())
         } else {
-            out += "HTTP/1.1 {resp.status} {codec.reason(resp.status)}\r\n"
+            out.addAll("HTTP/1.1 {resp.status} {codec.reason(resp.status)}\r\n".bytes())
         }
         for (k, v) in resp.headers {
             if sent.safe(k, v) {
-                out += k
-                out += ": "
-                out += v
-                out += "\r\n"
+                out.addAll(k.bytes())
+                out.addAll(": ".bytes())
+                out.addAll(v.bytes())
+                out.addAll("\r\n".bytes())
             }
         }
-        out += "Date: "
-        out += date
+        out.addAll("Date: ".bytes())
+        out.addAll(date.bytes())
         if length < 0 {
-            out += "\r\nTransfer-Encoding: chunked"
+            out.addAll("\r\nTransfer-Encoding: chunked".bytes())
         } else if resp.status != 204 && resp.status != 304 && (resp.status >= 200 || resp.status < 100) {
-            out += "\r\nContent-Length: "
-            out += sent.lengthOf(length)
+            out.addAll("\r\nContent-Length: ".bytes())
+            out.addAll(sent.lengthOf(length).bytes())
         }
         if !keep {
-            out += "\r\nConnection: close"
+            out.addAll("\r\nConnection: close".bytes())
         }
-        out += "\r\n\r\n"
+        out.addAll("\r\n\r\n".bytes())
         let withBody = !isHead && resp.status != 304 && resp.status != 204
         when resp.body {
             .events(write) -> {
-                if let err(_) = conn.writeText(out) {
+                if let err(_) = conn.write(out) {
                     break
                 }
-                out = ""
+                out.clear()
                 if !isHead {
                     let ev = Events(conn=conn, broken=Atomic(false))
                     write(ev)
@@ -1530,14 +1549,15 @@ fun serveConn(app: App, conn: net.Conn) {
                         break
                     }
                 }
-                out = "0\r\n\r\n"
+                out.clear()
+                out.addAll("0\r\n\r\n".bytes())
             }
             .bytes(b) -> {
                 if withBody && !b.isEmpty {
-                    if let err(_) = conn.writeText(out) {
+                    if let err(_) = conn.write(out) {
                         break
                     }
-                    out = ""
+                    out.clear()
                     if let err(_) = conn.write(b) {
                         break
                     }
@@ -1545,16 +1565,16 @@ fun serveConn(app: App, conn: net.Conn) {
             }
             .text(t) -> {
                 if withBody {
-                    out += t
+                    out.addAll(t.bytes())
                 }
             }
             .upgrade(run) -> {
                 if resp.status == 101 {
-                    if let err(_) = conn.writeText(out) {
-                        out = ""
+                    if let err(_) = conn.write(out) {
+                        out.clear()
                         break
                     }
-                    out = ""
+                    out.clear()
                     // the bytes after the request belong to the new protocol
                     let rest = if rd.pos < rd.buf.count { rd.buf[rd.pos:] } else { [] }
                     rd.pos = rd.buf.count
@@ -1569,18 +1589,18 @@ fun serveConn(app: App, conn: net.Conn) {
             break
         }
         // more requests already here: answer them before sending (pipelining)
-        if rd.available() == 0 || out.byteCount() > 65536 {
+        if rd.available() == 0 || out.count > 65536 {
             if !out.isEmpty {
-                if let err(_) = conn.writeText(out) {
-                    out = ""
+                if let err(_) = conn.write(out) {
+                    out.clear()
                     break
                 }
-                out = ""
+                out.clear()
             }
         }
     }
     if !out.isEmpty {
-        let _ = conn.writeText(out)
+        let _ = conn.write(out)
     }
     conn.close()
 }

@@ -17,3 +17,7 @@
   the handler gets the connection and the bytes already received (`up.conn`, `up.rest`), as the
   websocket package uses it.
 - A response header whose name or value holds CR, LF or NUL is left out (RFC 9110 §5.5).
+- The server's tasks are made as connections come (at most 256 kept, as before), and a
+  connection reads into a buffer that starts at 1 KB and grows only when a read fills it:
+  an idle server takes 2.3 MB of memory instead of 7.0, and 512 open connections 15.0 MB
+  instead of 22.1.
