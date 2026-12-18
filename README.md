@@ -13,8 +13,9 @@
 </p>
 
 <p align="center">
-  The official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: database clients written in suraes,<br>
-  with no C library and no OpenSSL, and faster than the best clients of C, Go and Rust.
+  The official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: database clients, a web framework<br>
+  and protocol libraries written in suraes, with no C library and no OpenSSL,<br>
+  each measured against the best libraries of C, Go and Rust.
 </p>
 
 ## Packages
@@ -81,6 +82,55 @@
       <br><br>
       <code>v0.1.0</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
     </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-web.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="web/">web</a></h3>
+      A web framework: routes with parameters, middleware, JSON into your structs, forms and
+      uploads, cookies, static files and server-sent events, on its own HTTP/1.1 server.
+      <br><br>
+      <b>Level with actix-web and axum in requests a second</b>, with half the idle memory of
+      actix-web and a 0.47 MB binary.
+      <br><br>
+      <code>v0.1.0 · not tagged yet</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-websocket.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="websocket/">websocket</a></h3>
+      WebSocket (RFC 6455): a client for <code>ws://</code> and <code>wss://</code>, and the server
+      side on its own or behind <a href="web/">web</a>; pings, fragments, the close handshake,
+      the right close code for a peer that breaks the protocol.
+      <br><br>
+      Benchmarks and the Autobahn test suite are still to come.
+      <br><br>
+      <code>v0.1.0 · not tagged yet</code> · <a href="websocket/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="mongodb/">mongodb</a></h3>
+      MongoDB: BSON, typed documents, cursors, bulk writes, aggregation, indexes, sessions and
+      transactions, retryable writes, pools, SCRAM logins, TLS.
+      <br><br>
+      <b>Faster than the official Go and Rust drivers on inserts, lookups and BSON</b>, with about
+      3× less CPU per operation; behind them on start-up with a password login and on decoding
+      into nested structs.
+      <br><br>
+      <code>v0.1.0 · not tagged yet</code> · <a href="mongodb/#benchmarks">benchmarks</a> · <a href="mongodb/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-yaml.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="yaml/">yaml</a></h3>
+      YAML 1.2: documents as values or as your <code>@derive(Json)</code> structs, every scalar
+      style, anchors and aliases, tags, several documents in one text, and an emitter.
+      <br><br>
+      <b>Passes all 402 cases of the yaml-test-suite</b>, and stops alias bombs and deep nesting
+      at set limits.
+      <br><br>
+      <code>v0.1.0 · not tagged yet</code> · <a href="yaml/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
@@ -94,11 +144,16 @@ suraes add mysql
 suraes add redis
 suraes add sqlite
 suraes add mcp
+suraes add mongodb
+suraes add web
+suraes add websocket
+suraes add yaml
 ```
 
 `suraes add` picks the newest release that works with your suraes (`suraes add redis@0.2.1`
 picks one), and pins it in `suraes.toml`. Adding by name needs suraes 0.4; with suraes 0.3,
 give the source: `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`.
+mongodb, web, websocket and yaml have no release tag yet.
 
 ```suraes
 import pkg.postgres
@@ -106,6 +161,10 @@ import pkg.mysql
 import pkg.redis
 import pkg.sqlite
 import pkg.mcp
+import pkg.mongodb
+import pkg.web
+import pkg.websocket
+import pkg.yaml
 ```
 
 ## Why packages
@@ -142,17 +201,15 @@ it, written and checked by the suraes project to the same rules as the standard 
 read a server's address from the environment, as `REDIS_ADDR` and `PG_URL`), the README's `suraes
 add` line, and every example built from a new project that adds the package.
 
-`sh .ci/check.sh [package…]` runs the checks the CI runs: formatting, tests (live tests
-read a server's address from the environment, as `REDIS_ADDR` and `PG_URL`), the README's `suraes
-add` line, and every example built from a new project that adds the package.
-
-`python3 assets/make_assets.py` redraws the banners and charts in `assets/`.
+`python3 assets/make_assets.py` redraws the banners and charts in `assets/`;
+`python3 assets/make_glyph_icons.py` the icons of mongodb, web, websocket and yaml.
 
 ## License
 
 Apache 2.0 (`LICENSE`).
 
 <sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL a trademark
-of Oracle and/or its affiliates, Redis a trademark of Redis Ltd., and SQLite a trademark of Hipp, Wyrick & Company, Inc. These packages are not made, endorsed or supported by them; the
+of Oracle and/or its affiliates, Redis a trademark of Redis Ltd., SQLite a trademark of Hipp, Wyrick & Company, Inc., and
+MongoDB a trademark of MongoDB, Inc. These packages are not made, endorsed or supported by them; the
 logos are shown only to say what each package talks to. The suraes logo belongs to the
 suraes project.</sub>
