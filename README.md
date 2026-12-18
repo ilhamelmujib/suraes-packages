@@ -33,19 +33,6 @@
       <code>v0.2.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mysql.svg?v=3" width="48" align="left" alt="">
-      <h3><a href="mysql/">mysql</a></h3>
-      MySQL: prepared statements, rows into your structs, transactions, migrations, pools,
-      pipelines, LOAD DATA, TLS 1.2/1.3, caching_sha2 and native logins, unix sockets.
-      <br><br>
-      <b>Up to 4.6× faster than libmysqlclient and the clients of Rust, Go, JavaScript
-      and Python</b> where the client is the cost; level where the server is.
-      <br><br>
-      <code>v0.2.0</code> · <a href="mysql/#benchmarks">benchmarks</a> · <a href="mysql/CHANGELOG.md">changes</a>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-redis.svg?v=3" width="48" align="left" alt="">
       <h3><a href="redis/">redis</a></h3>
       Redis: every data type, pools, pipelines, transactions, publish/subscribe, Lua
@@ -65,7 +52,6 @@ Add a package to your project, then import it:
 
 ```sh
 suraes add postgres
-suraes add mysql
 suraes add redis
 ```
 
@@ -75,7 +61,6 @@ give the source: `suraes add redis --git https://github.com/ilhamelmujib/suraes-
 
 ```suraes
 import pkg.postgres
-import pkg.mysql
 import pkg.redis
 ```
 
@@ -123,7 +108,7 @@ add` line, and every example built from a new project that adds the package.
 
 Apache 2.0 (`LICENSE`).
 
-<sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL a trademark
-of Oracle and/or its affiliates, and Redis a trademark of Redis Ltd. These packages are not made, endorsed or supported by them; the
+<sub>PostgreSQL is a trademark of the PostgreSQL Community Association, and Redis a
+trademark of Redis Ltd. These packages are not made, endorsed or supported by them; the
 logos are shown only to say what each package talks to. The suraes logo belongs to the
 suraes project.</sub>
