@@ -1,0 +1,1384 @@
+//! A web framework in suraes, on `std` only: a router with `:params` and `*rest`, middleware,
+//! JSON bodies into your structs, forms, cookies, static files, server-sent events, and
+//! its own HTTP/1.1 server (keep-alive, pipelining, chunked bodies), one lightweight
+//! task for each connection.
+//!
+//! ```
+//! import pkg.web
+//!
+//! @derive(Json)
+//! struct Note {
+//!     title: String
+//!     done: Bool = false
+//! }
+//!
+//! fun main() -> Result[(), Error] {
+//!     var app = web.App()
+//!     app.get("/") { req -> ok(web.text("hello")) }
+//!     app.get("/hello/:name") { req -> ok(web.text("hello, {req.param("name")}")) }
+//!     app.post("/notes") { req ->
+//!         let note: Note = req.json()?
+//!         ok(web.json(note, status=201))
+//!     }
+//!     app.listen("127.0.0.1:8080")
+//! }
+//! ```
+//!
+//! A handler returns `Result[Response, Error]`. An error becomes a response: the status
+//! of [Request.fail] (`return err(req.fail(404, "no such note"))`), 400 for a body that
+//! does not decode, and 500 for any other error (whose message is not sent unless
+//! [App.debug] is on).
+
+import std.net
+import std.task
+import std.task.{Mutex, Channel}
+import std.time
+import std.fs
+import std.json as js
+import codec
+
+/// What answers a request.
+public typealias Handler = (Request) -> Result[Response, Error]
+
+/// What runs around the handlers: it may answer at once, or call `next.run(req)` and
+/// change what comes back.
+public typealias Middleware = (Request, Next) -> Result[Response, Error]
+
+/// A request as the server read it.
+public class Request {
+    /// The method, such as `GET`.
+    public let method: String
+    /// The path as it was sent (still percent-encoded), without the query.
+    public let path: String
+    /// The query string after `?`, without the `?` (still encoded).
+    public let rawQuery: String
+    /// The headers; names are lowercase. Repeated ones are joined with `, `.
+    public let headers: [String: String]
+    /// The body.
+    public let body: [UInt8]
+    /// The values of the route's `:params` and `*rest`, decoded.
+    public params: [String: String] = [:]
+    /// The status that an error returned by the handler becomes; 0: 500.
+    failStatus: Int = 0
+    values: [String: String] = [:]
+    pairs: [(String, String)]? = nil
+    jar: [String: String]? = nil
+
+    /// The value of the route parameter `name` (`/users/:id`), or `""`.
+    public fun param(name: String) -> String = params.get(name) ?? ""
+
+    /// The first value of the query parameter `name` (decoded), or `nil`.
+    public fun query(name: String) -> String? {
+        for (k, v) in queries() {
+            if k == name {
+                return some(v)
+            }
+        }
+        nil
+    }
+
+    /// Every query parameter, in order, decoded.
+    public fun queries() -> [(String, String)] {
+        if let some(q) = pairs {
+            return q
+        }
+        let q = codec.parsePairs(rawQuery)
+        pairs = some(q)
+        q
+    }
+
+    /// The header `name` (any case), or `nil`.
+    public fun header(name: String) -> String? = headers.get(name.lowercased())
+
+    /// The cookie `name`, or `nil`.
+    public fun cookie(name: String) -> String? {
+        if let some(j) = jar {
+            return j.get(name)
+        }
+        let j = codec.parseCookies(headers.get("cookie") ?? "")
+        jar = some(j)
+        j.get(name)
+    }
+
+    /// The body as text; an error of status 400 when it is not UTF-8.
+    public fun text() -> Result[String, Error] {
+        let some(t) = net.text(body) else {
+            return err(fail(400, "the body is not UTF-8"))
+        }
+        ok(t)
+    }
+
+    /// The body decoded from JSON into a `T` (a struct with `@derive(Json)`, a list, a
+    /// `js.Value`, …); an error of status 400 when it does not decode.
+    public fun json[T: Json]() -> Result[T, Error] {
+        let t = text()?
+        when js.decode[T](t) {
+            ok(v) -> ok(v)
+            err(e) -> err(fail(400, "the body is not the JSON expected: {e.message()}"))
+        }
+    }
+
+    /// The fields of a form (`application/x-www-form-urlencoded`), decoded; a field
+    /// sent more than once keeps its first value.
+    public fun form() -> Result[[String: String], Error] {
+        let t = text()?
+        var out: [String: String] = [:]
+        for (k, v) in codec.parsePairs(t) {
+            if !out.containsKey(k) {
+                out[k] = v
+            }
+        }
+        ok(out)
+    }
+
+    /// The parts of a `multipart/form-data` body (a form with file inputs), in order; an
+    /// error of status 400 when the body is not one.
+    public fun multipart() -> Result[[Part], Error] {
+        let ct = headers.get("content-type") ?? ""
+        if !ct.lowercased().startsWith("multipart/form-data") {
+            return err(fail(415, "the body is not multipart/form-data"))
+        }
+        var boundary = ""
+        for param in ct.split(";") {
+            let some((k, v)) = param.splitOnce("=") else { continue }
+            if k.trim().lowercased() == "boundary" {
+                boundary = v.trim()
+                if boundary.count >= 2 && boundary.startsWith("\"") && boundary.endsWith("\"") {
+                    boundary = boundary[1:boundary.count - 1]
+                }
+            }
+        }
+        if boundary.isEmpty {
+            return err(fail(400, "multipart/form-data without a boundary"))
+        }
+        let some(parts) = parseMultipart(body, boundary) else {
+            return err(fail(400, "a bad multipart/form-data body"))
+        }
+        ok(parts)
+    }
+
+    /// An error that the server answers with `status` and `message` (as text).
+    ///
+    /// ```
+    /// return err(req.fail(404, "no note {id}"))
+    /// ```
+    public fun fail(status: Int, message: String) -> Error {
+        failStatus = status
+        Error.msg(message)
+    }
+
+    /// Keeps a value with the request, for the middleware and handlers after this one
+    /// (the user that a session belongs to, a request id).
+    public fun set(key: String, value: String) {
+        values[key] = value
+    }
+
+    /// A value kept with [Request.set], or `nil`.
+    public fun get(key: String) -> String? = values.get(key)
+}
+
+/// A part of a `multipart/form-data` body: a field, or a file.
+public struct Part {
+    /// The name of the form field.
+    public name: String
+    /// The name of the file, for a file input.
+    public filename: String? = nil
+    /// The media type (`text/plain` when the part does not say).
+    public contentType: String = "text/plain"
+    /// The bytes.
+    public data: [UInt8]
+
+    /// The bytes as text, or `nil` when they are not UTF-8.
+    public fun text() -> String? = net.text(data)
+}
+
+/// Where `pat` starts in `b` at or after `from`, or -1.
+fun indexOf(b: [UInt8], pat: [UInt8], from: Int) -> Int {
+    let n = pat.count
+    if n == 0 {
+        return from
+    }
+    let first = pat[0]
+    var i = from
+    let last = b.count - n
+    while i <= last {
+        if b[i] == first {
+            var k = 1
+            while k < n && b[i + k] == pat[k] {
+                k += 1
+            }
+            if k == n {
+                return i
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+/// The value of `key="…"` (or `key=…`) in a `Content-Disposition` header.
+fun dispositionParam(header: String, key: String) -> String? {
+    for piece in header.split(";") {
+        let some((k, v)) = piece.splitOnce("=") else { continue }
+        if k.trim().lowercased() == key {
+            var value = v.trim()
+            if value.count >= 2 && value.startsWith("\"") && value.endsWith("\"") {
+                value = value[1:value.count - 1]
+            }
+            return some(value)
+        }
+    }
+    nil
+}
+
+/// The parts of a multipart body with `boundary`; `nil` when it is not well formed.
+fun parseMultipart(body: [UInt8], boundary: String) -> [Part]? {
+    let dash = "--{boundary}".bytes()
+    let delim = "\r\n--{boundary}".bytes()
+    var out: [Part] = []
+    var at = indexOf(body, dash, 0)
+    if at < 0 {
+        return nil
+    }
+    at += dash.count
+    loop {
+        // after a delimiter: `--` ends the body, `\r\n` starts a part
+        if at + 1 < body.count && body[at] == 45 && body[at + 1] == 45 {
+            return some(out)
+        }
+        if at + 1 >= body.count || body[at] != 13 || body[at + 1] != 10 {
+            return nil
+        }
+        at += 2
+        let headEnd = indexOf(body, [UInt8(13), UInt8(10), UInt8(13), UInt8(10)], at)
+        if headEnd < 0 {
+            return nil
+        }
+        var name = ""
+        var filename: String? = nil
+        var ctype = "text/plain"
+        var bad = false
+        let headText = net.textOr(body, at, headEnd, &bad)
+        if bad {
+            return nil
+        }
+        for line in headText.split("\r\n") {
+            let some((k, v)) = line.splitOnce(":") else { continue }
+            let key = k.trim().lowercased()
+            if key == "content-disposition" {
+                name = dispositionParam(v, "name") ?? ""
+                filename = dispositionParam(v, "filename")
+            } else if key == "content-type" {
+                ctype = v.trim()
+            }
+        }
+        let start = headEnd + 4
+        let end = indexOf(body, delim, start)
+        if end < 0 {
+            return nil
+        }
+        out.append(Part(name=name, filename=filename, contentType=ctype, data=body[start:end]))
+        at = end + delim.count
+    }
+    nil
+}
+
+/// A request made in a program, without a connection: for tests of an [App] with
+/// [App.handle]. `target` is the path and the query (`/notes?page=2`).
+public fun request(method: String, target: String, body: String = "", headers: [String: String] = [:]) -> Request {
+    var path = target
+    var query = ""
+    if let some((a, b)) = target.splitOnce("?") {
+        path = a
+        query = b
+    }
+    var hs: [String: String] = [:]
+    for (k, v) in headers {
+        hs[k.lowercased()] = v
+    }
+    Request(method=method, path=path, rawQuery=query, headers=hs, body=body.bytes())
+}
+
+/// What a response carries.
+public enum Body {
+    /// Nothing.
+    none
+    /// Text (sent as UTF-8).
+    text(String)
+    /// Bytes.
+    bytes([UInt8])
+    /// A stream of server-sent events, written by the function while the client listens.
+    events((Events) -> ())
+}
+
+/// A response: a status, headers, and a body.
+public struct Response {
+    /// The status code.
+    public status: Int = 200
+    /// The headers, in order (a name may come more than once, as `Set-Cookie`).
+    public headers: [(String, String)] = []
+    /// The body.
+    public body: Body = Body.none
+
+    /// The response with one more header.
+    public fun header(name: String, value: String) -> Response {
+        var r = self
+        r.headers.append((name, value))
+        r
+    }
+
+    /// The response with another status.
+    public fun withStatus(status: Int) -> Response {
+        var r = self
+        r.status = status
+        r
+    }
+
+    /// The response with a `Set-Cookie` header for `c`.
+    public fun cookie(c: Cookie) -> Response = header("Set-Cookie", c.toString())
+
+    /// The value of the header `name` (any case), or `nil`.
+    public fun get(name: String) -> String? {
+        let low = name.lowercased()
+        for (k, v) in headers {
+            if k.lowercased() == low {
+                return some(v)
+            }
+        }
+        nil
+    }
+
+    /// The body as text (`""` for an event stream or bytes that are not UTF-8).
+    public fun text() -> String = when body {
+        .none -> ""
+        .text(t) -> t
+        .bytes(b) -> net.text(b) ?? ""
+        .events(_) -> ""
+    }
+}
+
+/// A text response (`text/plain; charset=utf-8`).
+public fun text(body: String, status: Int = 200) -> Response = Response(status=status,
+    headers=[("Content-Type", "text/plain; charset=utf-8")], body=Body.text(body))
+
+/// An HTML response.
+public fun html(body: String, status: Int = 200) -> Response = Response(status=status,
+    headers=[("Content-Type", "text/html; charset=utf-8")], body=Body.text(body))
+
+/// `value` as JSON (`application/json`).
+public fun json[T: Json](value: T, status: Int = 200) -> Response = Response(status=status,
+    headers=[("Content-Type", "application/json")], body=Body.text(js.encode(value)))
+
+/// A response of bytes.
+public fun bytes(body: [UInt8], contentType: String = "application/octet-stream", status: Int = 200) -> Response = Response(
+    status=status, headers=[("Content-Type", contentType)], body=Body.bytes(body))
+
+/// A redirect to `location` (302 Found; 301, 303, 307 and 308 too).
+public fun redirect(location: String, status: Int = 302) -> Response = Response(status=status,
+    headers=[("Location", location)], body=Body.none)
+
+/// A response with a status and no body (`204`, `202`, …).
+public fun status(code: Int) -> Response = Response(status=code, body=Body.none)
+
+/// A stream of server-sent events (`text/event-stream`): `write` sends them, and the
+/// stream ends when it returns.
+///
+/// ```
+/// app.get("/ticks") { req -> ok(web.events { s ->
+///     for i in 0..<3 {
+///         if !s.send("tick {i}") { break }
+///     }
+/// }) }
+/// ```
+public fun events(take write: (Events) -> ()) -> Response = Response(status=200,
+    headers=[("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no")],
+    body=Body.events(write))
+
+/// A cookie to set with [Response.cookie].
+public struct Cookie {
+    /// The name.
+    public name: String
+    /// The value (sent as it is: encode it if it may hold `;`, `,` or spaces).
+    public value: String
+    /// The paths it is sent for.
+    public path: String = "/"
+    /// The domain, or `""` for the host that set it.
+    public domain: String = ""
+    /// Seconds it lives: -1 until the browser closes, 0 to delete it now.
+    public maxAge: Int = -1
+    /// Only over HTTPS.
+    public secure: Bool = false
+    /// Out of reach of scripts in the page.
+    public httpOnly: Bool = true
+    /// `Lax`, `Strict` or `None`.
+    public sameSite: String = "Lax"
+
+    /// The value of a `Set-Cookie` header.
+    public fun toString() -> String {
+        var s = "{name}={value}"
+        if !path.isEmpty {
+            s += "; Path={path}"
+        }
+        if !domain.isEmpty {
+            s += "; Domain={domain}"
+        }
+        if maxAge >= 0 {
+            s += "; Max-Age={maxAge}"
+        }
+        if secure {
+            s += "; Secure"
+        }
+        if httpOnly {
+            s += "; HttpOnly"
+        }
+        if !sameSite.isEmpty {
+            s += "; SameSite={sameSite}"
+        }
+        s
+    }
+}
+
+/// The rest of the chain after a middleware: the next middleware, then the router.
+public class Next {
+    let chain: [Middleware]
+    let at: Int
+    let last: Handler
+
+    /// Runs the rest of the chain for `req`.
+    public fun run(req: Request) -> Result[Response, Error] {
+        if at < chain.count {
+            let m = chain[at]
+            return m(req, Next(chain=chain, at=at + 1, last=last))
+        }
+        last(req)
+    }
+}
+
+/// A part of a route's pattern.
+enum Seg {
+    lit(String)
+    param(String)
+    rest(String)
+}
+
+/// A route: a method (`*` for any), its pattern, and its handler.
+struct Route {
+    method: String
+    pattern: String
+    segs: [Seg]
+    dynamic: Bool
+    handler: Handler
+}
+
+/// The parts of a path, without the empty one before the first `/`.
+fun pieces(path: String) -> [String] {
+    var out = path.split("/")
+    if !out.isEmpty && out[0].isEmpty {
+        out.remove_at(0)
+    }
+    out
+}
+
+fun compile(pattern: String) -> ([Seg], Bool) {
+    var segs: [Seg] = []
+    var dynamic = false
+    if pattern == "/" {
+        return (segs, false)
+    }
+    for p in pieces(pattern) {
+        if p.startsWith(":") {
+            segs.append(Seg.param(p[1:]))
+            dynamic = true
+        } else if p.startsWith("*") {
+            segs.append(Seg.rest(p[1:]))
+            dynamic = true
+        } else {
+            segs.append(Seg.lit(p))
+        }
+    }
+    (segs, dynamic)
+}
+
+/// The parameters of `path` when it matches `segs`, or `nil`.
+fun matchPath(segs: [Seg], parts: [String]) -> [String: String]? {
+    var out: [String: String] = [:]
+    var i = 0
+    for s in segs {
+        when s {
+            .lit(t) -> {
+                if i >= parts.count || parts[i] != t {
+                    return nil
+                }
+            }
+            .param(name) -> {
+                if i >= parts.count || parts[i].isEmpty {
+                    return nil
+                }
+                let some(v) = codec.percentDecode(parts[i]) else { return nil }
+                out[name] = v
+            }
+            .rest(name) -> {
+                let rest = parts[i:].join("/")
+                let some(v) = codec.percentDecode(rest) else { return nil }
+                out[name] = v
+                return some(out)
+            }
+        }
+        i += 1
+    }
+    if i != parts.count {
+        return nil
+    }
+    some(out)
+}
+
+/// The routes and middleware of a web application, and its settings.
+public struct App {
+    routes: [Route] = []
+    exact: [String: Int] = [:]
+    middleware: [Middleware] = []
+    /// The largest body accepted (413 above it).
+    public maxBody: Int = 10485760
+    /// The largest head (request line and headers) accepted (431 above it).
+    public maxHead: Int = 65536
+    /// Seconds a connection may wait for its next request, or for the rest of one.
+    public idleTimeout: Double = 60.0
+    /// Sends the message of a 500 error to the client (for development).
+    public debug: Bool = false
+    /// Makes the response for an error: request, status, message.
+    public onError: ((Request, Int, String) -> Response)? = nil
+
+    /// Answers `GET` requests for `pattern` (`HEAD` too). A pattern is a path whose parts
+    /// may be `:name` (one part) or, at the end, `*name` (the rest of the path).
+    public mutating fun get(pattern: String, take handler: Handler) {
+        route("GET", pattern, handler)
+    }
+
+    /// Answers `POST` requests for `pattern`.
+    public mutating fun post(pattern: String, take handler: Handler) {
+        route("POST", pattern, handler)
+    }
+
+    /// Answers `PUT` requests for `pattern`.
+    public mutating fun put(pattern: String, take handler: Handler) {
+        route("PUT", pattern, handler)
+    }
+
+    /// Answers `PATCH` requests for `pattern`.
+    public mutating fun patch(pattern: String, take handler: Handler) {
+        route("PATCH", pattern, handler)
+    }
+
+    /// Answers `DELETE` requests for `pattern`.
+    public mutating fun delete(pattern: String, take handler: Handler) {
+        route("DELETE", pattern, handler)
+    }
+
+    /// Answers requests of any method for `pattern`.
+    public mutating fun any(pattern: String, take handler: Handler) {
+        route("*", pattern, handler)
+    }
+
+    /// Answers requests of `method` for `pattern`. The first route that matches wins;
+    /// a pattern without parameters is found without looking through the others.
+    public mutating fun route(method: String, pattern: String, take handler: Handler) {
+        let (segs, dynamic) = compile(pattern)
+        let m = method.uppercased()
+        routes.append(Route(method=m, pattern=pattern, segs=segs, dynamic=dynamic, handler=handler))
+        if !dynamic {
+            let key = "{m} {pattern}"
+            if !exact.containsKey(key) {
+                exact[key] = routes.count - 1
+            }
+        }
+    }
+
+    /// Adds a middleware; they run in the order they were added, before the router.
+    public mutating fun use(take m: Middleware) {
+        middleware.append(m)
+    }
+
+    /// Adds the routes of `sub` under `prefix` (`/api`): `sub`'s middleware runs for its
+    /// routes only, after this app's.
+    ///
+    /// ```
+    /// var api = web.App()
+    /// api.use(auth)
+    /// api.get("/notes") { req -> … }
+    /// app.mount("/api", api)      // GET /api/notes
+    /// ```
+    public mutating fun mount(prefix: String, sub: App) {
+        var p = prefix
+        while p.endsWith("/") {
+            p = p[:p.count - 1]
+        }
+        for r in sub.routes {
+            let pattern = if r.pattern == "/" { if p.isEmpty { "/" } else { p } } else { p + r.pattern }
+            if sub.middleware.isEmpty {
+                route(r.method, pattern, r.handler)
+            } else {
+                let chain = sub.middleware
+                let inner = r.handler
+                let h: Handler = { req -> Next(chain=chain, at=0, last=inner).run(req) }
+                route(r.method, pattern, h)
+            }
+        }
+    }
+
+    /// Serves the files under the folder `dir` at `prefix` (`/assets`): `GET
+    /// /assets/app.css` reads `dir/app.css`, a folder answers with its `index.html`.
+    /// Paths that leave the folder are not found. Responses carry an entity tag (a
+    /// request with `If-None-Match` gets 304) and `Cache-Control: max-age=` when
+    /// `maxAge` is above 0; `Range` requests get the bytes asked for.
+    public mutating fun files(prefix: String, dir: String, maxAge: Int = 0) {
+        var p = prefix
+        while p.endsWith("/") {
+            p = p[:p.count - 1]
+        }
+        let folder = dir
+        let age = maxAge
+        let h: Handler = { req -> serveFile(req, folder, req.param("file"), age) }
+        route("GET", "{p}/*file", h)
+    }
+
+    /// The response to `req`: the middleware, the router, and the errors made into
+    /// responses. The server calls it for each request; tests may too, with [request].
+    public fun handle(req: Request) -> Response {
+        let app = self
+        let last: Handler = { r -> dispatch(app, r) }
+        let result = Next(chain=middleware, at=0, last=last).run(req)
+        when result {
+            ok(resp) -> resp
+            err(e) -> {
+                let st = if req.failStatus >= 400 && req.failStatus <= 599 { req.failStatus } else { 500 }
+                let msg = if st >= 500 && !debug { codec.reason(st) } else { e.message() }
+                errorResponse(req, st, msg)
+            }
+        }
+    }
+
+    /// The response for an error, from [App.onError] or the default (text).
+    fun errorResponse(req: Request, status: Int, message: String) -> Response {
+        if let some(f) = onError {
+            return f(req, status, message)
+        }
+        text(message, status=status)
+    }
+
+    /// Starts listening on `addr` (`host:port`, port 0 for a free one, or a unix socket
+    /// path); [App.serve] then serves it.
+    public fun bind(addr: String) -> Result[Server, Error] {
+        let l = net.listen(addr)?
+        let pieces = l.address.split(":")
+        let port = pieces[pieces.count - 1].parseInt().ok() ?? 0
+        let wake = if l.address.startsWith("unix:") { l.address } else { "127.0.0.1:{port}" }
+        ok(Server(listener=l, address=l.address, wake=wake, stopped=Atomic(false)))
+    }
+
+    /// Serves requests on `server` until [Server.stop].
+    public fun serve(server: Server) {
+        serveAll(self, server)
+    }
+
+    /// Listens on `addr` and serves until the process ends.
+    public fun listen(addr: String) -> Result[(), Error] {
+        let s = bind(addr)?
+        serve(s)
+        ok(())
+    }
+}
+
+/// The route for `req`, run; 404, 405 (with `Allow`) or, for `OPTIONS`, 204 when there is none.
+/// (`allowed` holds a few method names, in the order of the routes.)
+@allow(slow)
+fun dispatch(app: App, req: Request) -> Result[Response, Error] {
+    let method = if req.method == "HEAD" { "GET" } else { req.method }
+    if let some(i) = app.exact.get("{method} {req.path}") {
+        return app.routes[i].handler(req)
+    }
+    if let some(i) = app.exact.get("* {req.path}") {
+        return app.routes[i].handler(req)
+    }
+    let parts = pieces(req.path)
+    var allowed: [String] = []
+    for r in app.routes {
+        let matched = if r.dynamic { matchPath(r.segs, parts) } else if r.pattern == req.path { some([:]) } else { nil }
+        let some(params) = matched else { continue }
+        if r.method == method || r.method == "*" {
+            req.params = params
+            return r.handler(req)
+        }
+        if !allowed.contains(r.method) {
+            allowed.append(r.method)
+        }
+    }
+    if allowed.isEmpty {
+        return ok(app.errorResponse(req, 404, "Not Found"))
+    }
+    if allowed.contains("GET") && !allowed.contains("HEAD") {
+        allowed.append("HEAD")
+    }
+    allowed.append("OPTIONS")
+    let allow = allowed.join(", ")
+    if req.method == "OPTIONS" {
+        return ok(status(204).header("Allow", allow))
+    }
+    ok(app.errorResponse(req, 405, "Method Not Allowed").header("Allow", allow))
+}
+
+/// The file at `path` as a response (its media type from the extension, an entity
+/// tag, `Range` requests), or 404 when it cannot be read: for a single page
+/// application's `index.html`, a download.
+public fun file(req: Request, path: String, maxAge: Int = 0) -> Response {
+    when sendFile(req, path, maxAge) {
+        ok(r) -> r
+        err(_) -> text("Not Found", status=404)
+    }
+}
+
+/// A file under `dir` for the static handler.
+fun serveFile(req: Request, dir: String, rel: String, maxAge: Int) -> Result[Response, Error] {
+    for part in rel.split("/") {
+        if part == ".." || part.contains("\\") || part.contains("\u{0}") {
+            return ok(text("Not Found", status=404))
+        }
+    }
+    var path = if rel.isEmpty { dir } else { "{dir}/{rel}" }
+    if rel.isEmpty || rel.endsWith("/") {
+        path = "{path}/index.html"
+    }
+    sendFile(req, path, maxAge)
+}
+
+/// The file at `path` (or `path/index.html`) for `req`; 404 when neither can be read.
+fun sendFile(req: Request, file: String, maxAge: Int) -> Result[Response, Error] {
+    var path = file
+    let data = when fs.readBytes(path) {
+        ok(b) -> b
+        err(_) -> when fs.readBytes("{path}/index.html") {
+            ok(b) -> {
+                path = "{path}/index.html"
+                b
+            }
+            err(_) -> return ok(text("Not Found", status=404))
+        }
+    }
+    let tag = "W/\"{codec.hex(data.count)}-{codec.hex(codec.fnv(data) & 0xffffffffffff)}\""
+    var r = Response(status=200, headers=[("Content-Type", codec.mediaType(path)), ("ETag", tag), ("Accept-Ranges", "bytes")])
+    if maxAge > 0 {
+        r.headers.append(("Cache-Control", "max-age={maxAge}"))
+    }
+    if let some(inm) = req.header("if-none-match") {
+        for t in inm.split(",") {
+            let x = t.trim()
+            if x == tag || x == "*" || "W/{x}" == tag {
+                r.status = 304
+                return ok(r)
+            }
+        }
+    }
+    if let some(range) = req.header("range") {
+        let some((a, b)) = byteRange(range, data.count) else {
+            r.status = 416
+            r.headers.append(("Content-Range", "bytes */{data.count}"))
+            return ok(r)
+        }
+        r.status = 206
+        r.headers.append(("Content-Range", "bytes {a}-{b}/{data.count}"))
+        r.body = Body.bytes(data[a:b + 1])
+        return ok(r)
+    }
+    r.body = Body.bytes(data)
+    ok(r)
+}
+
+/// The first range of a `Range: bytes=…` header, as the first and last byte, or `nil`
+/// when it cannot be served.
+fun byteRange(header: String, size: Int) -> (Int, Int)? {
+    let h = header.trim()
+    if !h.startsWith("bytes=") || size == 0 {
+        return nil
+    }
+    let first = (h[6:].split(","))[0].trim()
+    let some((a, b)) = first.splitOnce("-") else { return nil }
+    if a.isEmpty {
+        let n = b.parseInt().ok() ?? -1
+        if n <= 0 {
+            return nil
+        }
+        return some((if n >= size { 0 } else { size - n }, size - 1))
+    }
+    let start = a.parseInt().ok() ?? -1
+    if start < 0 || start >= size {
+        return nil
+    }
+    var end = size - 1
+    if !b.isEmpty {
+        let e = b.parseInt().ok() ?? -1
+        if e < start {
+            return nil
+        }
+        end = e.min(size - 1)
+    }
+    some((start, end))
+}
+
+/// Allows requests from other origins (CORS): `origins` are the allowed ones (`*` for
+/// any). It answers preflight requests (`OPTIONS` with `Access-Control-Request-Method`)
+/// itself.
+public fun cors(origins: [String] = ["*"], methods: String = "GET, HEAD, POST, PUT, PATCH, DELETE",
+    headers: String = "Content-Type, Authorization", credentials: Bool = false, maxAge: Int = 600) -> Middleware {
+    let allowAll = origins.contains("*")
+    let list = origins
+    let m: Middleware = { req, next ->
+        let origin = req.header("origin") ?? ""
+        if origin.isEmpty {
+            return next.run(req)
+        }
+        if !allowAll && !list.contains(origin) {
+            return next.run(req)
+        }
+        let value = if allowAll && !credentials { "*" } else { origin }
+        if req.method == "OPTIONS" && req.header("access-control-request-method") != nil {
+            var r = status(204).header("Access-Control-Allow-Origin", value).header("Access-Control-Allow-Methods", methods)
+                .header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? headers)
+                .header("Access-Control-Max-Age", "{maxAge}").header("Vary", "Origin")
+            if credentials {
+                r = r.header("Access-Control-Allow-Credentials", "true")
+            }
+            return ok(r)
+        }
+        var resp = next.run(req)?
+        resp = resp.header("Access-Control-Allow-Origin", value).header("Vary", "Origin")
+        if credentials {
+            resp = resp.header("Access-Control-Allow-Credentials", "true")
+        }
+        ok(resp)
+    }
+    m
+}
+
+/// Writes a line for each request with `write`: method, path, status and milliseconds
+/// (`GET /notes 200 41µs`, `… 12.5ms`). Errors are logged with their status.
+public fun logger(take write: (String) -> ()) -> Middleware {
+    let out = write
+    let m: Middleware = { req, next ->
+        let t0 = time.now()
+        let r = next.run(req)
+        let us = Int(((time.now() - t0) * 1000000.0).round())
+        let took = if us < 1000 { "{us}µs" } else { "{Double(us / 100) / 10.0}ms" }
+        let st = when r {
+            ok(resp) -> resp.status
+            err(_) -> if req.failStatus > 0 { req.failStatus } else { 500 }
+        }
+        out("{req.method} {req.path} {st} {took}")
+        r
+    }
+    m
+}
+
+/// A stream of server-sent events, open while the function given to [events] runs.
+public class Events {
+    let conn: net.Conn
+    broken: Atomic[Bool]
+    lock: Mutex[Int] = Mutex(0)
+
+    /// Sends an event: `data` (each line a `data:` line), with a name and an id when
+    /// given. False once the client has gone away.
+    public fun send(data: String, event: String = "", id: String = "") -> Bool {
+        var s = ""
+        if !event.isEmpty {
+            s += "event: {event}\n"
+        }
+        if !id.isEmpty {
+            s += "id: {id}\n"
+        }
+        for line in data.split("\n") {
+            s += "data: {line}\n"
+        }
+        s += "\n"
+        chunk(s)
+    }
+
+    /// Sends a comment, which keeps a quiet stream open through proxies.
+    public fun comment(text: String = "") -> Bool = chunk(":{text}\n\n")
+
+    /// Whether the client is still there.
+    public fun connected() -> Bool {
+        if broken.load() {
+            return false
+        }
+        let (r, _) = conn.wait(read=true, seconds=0.0).unwrapOr((true, false))
+        if r {
+            broken.store(true)
+            return false
+        }
+        true
+    }
+
+    fun chunk(text: String) -> Bool {
+        if broken.load() {
+            return false
+        }
+        let good = lock.with { inout _ ->
+            if let err(_) = conn.writeText("{codec.hex(text.byteCount())}\r\n{text}\r\n") {
+                return false
+            }
+            true
+        }
+        if !good {
+            broken.store(true)
+        }
+        good
+    }
+}
+
+/// A listening server: [App.bind] makes it, [App.serve] serves it.
+public class Server {
+    let listener: net.Listener
+    /// The address it listens on: `host:port`, or `unix:` and a path.
+    public let address: String
+    let wake: String
+    stopped: Atomic[Bool]
+    open: Mutex[[Int: net.Conn]] = Mutex([:])
+    next: Atomic[Int] = Atomic(0)
+    active: Atomic[Int] = Atomic(0)
+
+    /// Stops serving: [App.serve] returns once the open connections have ended (each
+    /// is shut down; a request being answered is cut off).
+    public fun stop() {
+        if stopped.load() {
+            return
+        }
+        stopped.store(true)
+        // wake the task waiting in accept
+        if let ok(c) = net.connect(wake, timeout=1.0) {
+            c.close()
+        }
+        let all = open.get()
+        for (_, conn) in all {
+            conn.shutdown()
+        }
+    }
+}
+
+/// The tasks that serve `server`: a pool that takes the connections (a finished task
+/// keeps its stack, so one for each connection would make the server grow), and a
+/// detached task for a connection that finds them all busy.
+fun serveAll(app: App, server: Server) {
+    let pool = 256
+    let jobs: Channel[net.Conn] = Channel()
+    scope {
+        for _ in 0..<pool {
+            spawn {
+                for conn in jobs {
+                    track(app, server, conn)
+                    let _ = server.active.add(-1)
+                }
+            }
+        }
+        loop {
+            let accepted = server.listener.accept()
+            if server.stopped.load() {
+                if let ok(c) = accepted {
+                    c.close()
+                }
+                break
+            }
+            let ok(conn) = accepted else { continue }
+            if server.active.add(1) < pool {
+                jobs.send(conn)
+            } else {
+                let _ = task.spawnDetached {
+                    track(app, server, conn)
+                    let _ = server.active.add(-1)
+                }
+            }
+        }
+        let all = server.open.get()
+        for (_, c) in all {
+            c.shutdown()
+        }
+        jobs.close()
+    }
+    while server.active.load() > 0 {
+        time.sleep(0.002)
+    }
+    server.listener.close()
+}
+
+fun track(app: App, server: Server, conn: net.Conn) {
+    let id = server.next.add(1)
+    server.open.with { inout m -> m[id] = conn }
+    serveConn(app, conn)
+    server.open.with { inout m -> m.remove(id) }
+}
+
+/// A buffered reader over a connection, owned by its task.
+class Reader {
+    let conn: net.Conn
+    buf: [UInt8] = []
+    pos: Int = 0
+    scanned: Int = 0
+
+    /// Reads more; false when the other side closed.
+    fun fill() -> Result[Bool, Error] {
+        let n = conn.readInto(&buf)?
+        ok(n > 0)
+    }
+
+    fun compact() {
+        if pos > 0 && pos == buf.count {
+            buf = []
+            pos = 0
+            scanned = 0
+        } else if pos > 65536 {
+            buf = buf[pos:]
+            scanned = if scanned > pos { scanned - pos } else { 0 }
+            pos = 0
+        }
+    }
+
+    fun available() -> Int = buf.count - pos
+
+    /// The position of the blank line that ends the head starting at `pos`, reading
+    /// as needed: -1 when the client closed before a byte, -2 when the head is longer
+    /// than `limit`, -3 when the connection failed or closed in the middle.
+    fun headEnd(limit: Int) -> Int {
+        compact()
+        var i = if scanned > pos { scanned } else { pos }
+        loop {
+            let end = buf.count - 3
+            while i < end {
+                if buf[i + 3] == 10 && buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 {
+                    scanned = 0
+                    return i
+                }
+                i += 1
+            }
+            if buf.count - pos > limit {
+                return -2
+            }
+            let more = when fill() {
+                ok(m) -> m
+                err(_) -> return -3
+            }
+            if !more {
+                return if buf.count == pos { -1 } else { -3 }
+            }
+        }
+        -3
+    }
+
+    fun readExact(n: Int) -> Result[[UInt8], Error] {
+        while buf.count - pos < n {
+            if !fill()? {
+                return err(Error.msg("the connection closed in the middle of a body"))
+            }
+        }
+        let out = buf[pos:pos + n]
+        pos += n
+        ok(out)
+    }
+
+    fun readLine() -> Result[String, Error] {
+        var from = pos
+        loop {
+            var i = from
+            let end = buf.count - 1
+            while i < end {
+                if buf[i] == 13 && buf[i + 1] == 10 {
+                    var bad = false
+                    let line = net.textOr(buf, pos, i, &bad)
+                    pos = i + 2
+                    return ok(line)
+                }
+                i += 1
+            }
+            from = if end > pos { end } else { pos }
+            if buf.count - pos > 8192 {
+                return err(Error.msg("a chunk line is too long"))
+            }
+            if !fill()? {
+                return err(Error.msg("the connection closed in the middle of a chunk"))
+            }
+        }
+        ok("")
+    }
+
+    /// A chunked body; `nil` when it is longer than `limit`.
+    fun readChunked(limit: Int) -> Result[[UInt8]?, Error] {
+        var out: [UInt8] = []
+        loop {
+            let line = readLine()?
+            var size = line
+            if let some((a, _)) = line.splitOnce(";") {
+                size = a
+            }
+            let some(n) = codec.parseHex(size.trim()) else {
+                return err(Error.msg("a bad chunk size"))
+            }
+            if n == 0 {
+                loop {
+                    let l = readLine()?
+                    if l.isEmpty {
+                        break
+                    }
+                }
+                return ok(some(out))
+            }
+            if out.count + n > limit {
+                return ok(nil)
+            }
+            let data = readExact(n)?
+            out.addAll(data)
+            let _ = readLine()?
+        }
+        ok(some(out))
+    }
+}
+
+/// The parts of a request head: method, target, version, headers.
+struct Head {
+    method: String
+    target: String
+    version: String
+    headers: [String: String]
+}
+
+/// Parses the head in `b[from:to]`; `nil` when it is not a request head.
+fun parseHead(b: [UInt8], from: Int, to: Int) -> Head? {
+    var i = from
+    // the request line
+    var sp1 = -1
+    var sp2 = -1
+    while i < to && b[i] != 13 {
+        if b[i] == 32 {
+            if sp1 < 0 {
+                sp1 = i
+            } else if sp2 < 0 {
+                sp2 = i
+            } else {
+                return nil
+            }
+        }
+        i += 1
+    }
+    if sp1 <= from || sp2 <= sp1 + 1 || sp2 + 1 >= i {
+        return nil
+    }
+    var bad = false
+    let method = net.textOr(b, from, sp1, &bad)
+    let target = net.textOr(b, sp1 + 1, sp2, &bad)
+    let version = net.textOr(b, sp2 + 1, i, &bad)
+    if bad {
+        return nil
+    }
+    var headers: [String: String] = [:]
+    i += 2
+    while i < to {
+        // one header line: name ":" value "\r\n"
+        var colon = -1
+        var j = i
+        while j < to && b[j] != 13 {
+            if colon < 0 && b[j] == 58 {
+                colon = j
+            }
+            j += 1
+        }
+        if colon <= i {
+            return nil
+        }
+        var vs = colon + 1
+        while vs < j && (b[vs] == 32 || b[vs] == 9) {
+            vs += 1
+        }
+        var ve = j
+        while ve > vs && (b[ve - 1] == 32 || b[ve - 1] == 9) {
+            ve -= 1
+        }
+        let name = net.textOr(b, i, colon, &bad).lowercased()
+        let value = net.textOr(b, vs, ve, &bad)
+        if bad || name.contains(" ") {
+            return nil
+        }
+        if let some(old) = headers.get(name) {
+            headers[name] = old + ", " + value
+        } else {
+            headers[name] = value
+        }
+        i = j + 2
+    }
+    some(Head(method=method, target=target, version=version, headers=headers))
+}
+
+/// Serves the requests of one connection, in order, until it closes or must close.
+fun serveConn(app: App, conn: net.Conn) {
+    conn.setTimeout(app.idleTimeout)
+    let rd = Reader(conn=conn)
+    // responses not sent yet: those of pipelined requests leave together
+    var out = ""
+    var dateAt = -1
+    var date = ""
+    loop {
+        let e = rd.headEnd(app.maxHead)
+        if e < 0 {
+            if e == -2 {
+                out += plain(431, "the request head is too large")
+            }
+            break
+        }
+        let head = parseHead(rd.buf, rd.pos, e + 2) else {
+            out += plain(400, "a bad request head")
+            break
+        }
+        rd.pos = e + 4
+        if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" {
+            out += plain(505, "only HTTP/1.1 and HTTP/1.0")
+            break
+        }
+        var body: [UInt8] = []
+        let te = head.headers.get("transfer-encoding")
+        let cl = head.headers.get("content-length")
+        if te != nil && cl != nil {
+            out += plain(400, "both Transfer-Encoding and Content-Length")
+            break
+        }
+        let expect = (head.headers.get("expect") ?? "").lowercased() == "100-continue"
+        if let some(t) = te {
+            if t.lowercased() != "chunked" {
+                out += plain(501, "only the chunked transfer coding")
+                break
+            }
+            if expect {
+                let _ = conn.writeText(out + "HTTP/1.1 100 Continue\r\n\r\n")
+                out = ""
+            }
+            let got = when rd.readChunked(app.maxBody) {
+                ok(b) -> b
+                err(_) -> {
+                    out += plain(400, "a bad chunked body")
+                    break
+                }
+            }
+            let some(b) = got else {
+                out += plain(413, "the body is too large")
+                break
+            }
+            body = b
+        } else if let some(c) = cl {
+            let n = c.parseInt().ok() ?? -1
+            if n < 0 {
+                out += plain(400, "a bad Content-Length")
+                break
+            }
+            if n > app.maxBody {
+                out += plain(413, "the body is too large")
+                break
+            }
+            if n > 0 {
+                if expect {
+                    let _ = conn.writeText(out + "HTTP/1.1 100 Continue\r\n\r\n")
+                    out = ""
+                }
+                body = when rd.readExact(n) {
+                    ok(b) -> b
+                    err(_) -> break
+                }
+            }
+        }
+        let connection = (head.headers.get("connection") ?? "").lowercased()
+        let keep = if head.version == "HTTP/1.1" { !connection.contains("close") } else { connection.contains("keep-alive") }
+        var path = head.target
+        var query = ""
+        if let some((a, b)) = head.target.splitOnce("?") {
+            path = a
+            query = b
+        }
+        let req = Request(method=head.method, path=path, rawQuery=query, headers=head.headers, body=body)
+        let resp = app.handle(req)
+        let now = time.now()
+        if Int(now) != dateAt {
+            dateAt = Int(now)
+            date = codec.httpDate(now)
+        }
+        let isHead = head.method == "HEAD"
+        when resp.body {
+            .events(write) -> {
+                out += headOf(resp, -1, keep, date)
+                if let err(_) = conn.writeText(out) {
+                    break
+                }
+                out = ""
+                if !isHead {
+                    let ev = Events(conn=conn, broken=Atomic(false))
+                    write(ev)
+                    if ev.broken.load() {
+                        break
+                    }
+                }
+                out = "0\r\n\r\n"
+            }
+            .bytes(b) -> {
+                out += headOf(resp, b.count, keep, date)
+                if !isHead && !b.isEmpty && resp.status != 304 && resp.status != 204 {
+                    if let err(_) = conn.writeText(out) {
+                        break
+                    }
+                    out = ""
+                    if let err(_) = conn.write(b) {
+                        break
+                    }
+                }
+            }
+            .text(t) -> {
+                out += headOf(resp, t.byteCount(), keep, date)
+                if !isHead && resp.status != 304 && resp.status != 204 {
+                    out += t
+                }
+            }
+            .none -> { out += headOf(resp, 0, keep, date) }
+        }
+        if !keep {
+            break
+        }
+        // more requests already here: answer them before sending (pipelining)
+        if rd.available() == 0 || out.byteCount() > 65536 {
+            if !out.isEmpty {
+                if let err(_) = conn.writeText(out) {
+                    out = ""
+                    break
+                }
+                out = ""
+            }
+        }
+    }
+    if !out.isEmpty {
+        let _ = conn.writeText(out)
+    }
+    conn.close()
+}
+
+/// The head of `resp` with a body of `length` bytes (-1: chunked).
+fun headOf(resp: Response, length: Int, keep: Bool, date: String) -> String {
+    var h = "HTTP/1.1 {resp.status} {codec.reason(resp.status)}\r\n"
+    for (k, v) in resp.headers {
+        if codec.safeHeader(k) && codec.safeHeader(v) && !k.contains(":") {
+            h += "{k}: {v}\r\n"
+        }
+    }
+    h += "Date: {date}\r\n"
+    if length < 0 {
+        h += "Transfer-Encoding: chunked\r\n"
+    } else if resp.status != 204 && resp.status != 304 && (resp.status >= 200 || resp.status < 100) {
+        h += "Content-Length: {length}\r\n"
+    }
+    if !keep {
+        h += "Connection: close\r\n"
+    }
+    h += "\r\n"
+    h
+}
+
+/// A whole response of text that closes the connection, for requests that cannot be read.
+fun plain(status: Int, message: String) -> String = "HTTP/1.1 {status} {codec.reason(status)}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {message.byteCount()}\r\nConnection: close\r\n\r\n{message}"
