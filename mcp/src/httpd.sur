@@ -1,0 +1,318 @@
+// An HTTP/1.1 server on `std.net`: one lightweight task for each connection, keep-alive,
+// bodies with a length or in chunks, and responses that are one piece or a stream of
+// server-sent events. (`std.http.serve` takes one connection at a time.)
+import std.net
+import std.task
+import std.task.{Mutex, Channel}
+import std.time
+import wire
+import wire.{Wire, Reader}
+
+/// A request: the parts of its head and its body.
+public struct HttpRequest {
+    /// The HTTP method.
+    public method: String
+    /// The target without its query.
+    public path: String
+    /// The query string after `?`, without the `?`.
+    public query: String
+    /// Header names are lowercase.
+    public headers: [String: String]
+    /// The body.
+    public body: [UInt8]
+}
+
+/// The reason phrase of a status code.
+fun reason(status: Int) -> String = when status {
+    200 -> "OK"
+    202 -> "Accepted"
+    204 -> "No Content"
+    400 -> "Bad Request"
+    401 -> "Unauthorized"
+    403 -> "Forbidden"
+    404 -> "Not Found"
+    405 -> "Method Not Allowed"
+    406 -> "Not Acceptable"
+    413 -> "Payload Too Large"
+    415 -> "Unsupported Media Type"
+    500 -> "Internal Server Error"
+    else -> "Status"
+}
+
+/// Writes the answer to one request: a whole response, or a stream of events.
+public class Responder {
+    /// The connection.
+    public let link: Wire
+    /// Whether the connection stays open after this request.
+    public let keepAlive: Bool
+    streaming: Atomic[Bool]
+    finished: Atomic[Bool]
+    broken: Atomic[Bool]
+    lock: Mutex[Int] = Mutex(0)
+
+    /// Whether the client is still there: false once it closed its end or a write
+    /// failed. (A client that closes an event stream cancels its request.)
+    public fun connected() -> Bool {
+        if broken.load() {
+            return false
+        }
+        if link.readable(0.0) {
+            broken.store(true)
+            return false
+        }
+        true
+    }
+
+    /// Whether anything of the answer was sent already.
+    public fun started() -> Bool = streaming.load() || finished.load()
+
+    /// Sends a whole response. Ignored after a stream started or a response was sent.
+    public fun send(status: Int, contentType: String, body: String, headers: [String: String] = [:]) {
+        if streaming.load() || finished.load() {
+            return
+        }
+        finished.store(true)
+        var head = "HTTP/1.1 {status} {reason(status)}\r\n"
+        if !contentType.isEmpty {
+            head += "Content-Type: {contentType}\r\n"
+        }
+        for (k, v) in headers {
+            head += "{k}: {v}\r\n"
+        }
+        head += "Content-Length: {body.byteCount()}\r\n"
+        if !keepAlive {
+            head += "Connection: close\r\n"
+        }
+        head += "\r\n"
+        head += body
+        if let err(_) = link.writeText(head) {
+            broken.store(true)
+        }
+    }
+
+    /// Starts an event stream (if none) and sends `data` as one event.
+    ///
+    /// @return false when the client has gone away.
+    public fun event(data: String) -> Bool {
+        if finished.load() || broken.load() {
+            return false
+        }
+        lock.with { inout _ ->
+            if !streaming.load() {
+                streaming.store(true)
+                var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n"
+                if !keepAlive {
+                    head += "Connection: close\r\n"
+                }
+                head += "\r\n"
+                if let err(_) = link.writeText(head) {
+                    broken.store(true)
+                }
+            }
+        }
+        if broken.load() {
+            return false
+        }
+        writeChunk("event: message\ndata: {data}\n\n")
+    }
+
+    /// Sends a comment line, which keeps a quiet stream open.
+    public fun keepalive() -> Bool {
+        if !streaming.load() || finished.load() || broken.load() {
+            return false
+        }
+        writeChunk(":\n\n")
+    }
+
+    fun writeChunk(text: String) -> Bool {
+        let n = text.byteCount()
+        let ok = lock.with { inout _ ->
+            if let err(_) = link.writeText("{hex(n)}\r\n{text}\r\n") {
+                return false
+            }
+            true
+        }
+        if !ok {
+            broken.store(true)
+        }
+        ok
+    }
+
+    /// Ends the stream, if one started.
+    public fun finish() {
+        if streaming.load() && !finished.load() {
+            finished.store(true)
+            if let err(_) = link.writeText("0\r\n\r\n") {
+                broken.store(true)
+            }
+        }
+    }
+
+    /// Whether the connection can serve another request.
+    public fun reusable() -> Bool = keepAlive && !broken.load() && (finished.load() || !streaming.load())
+}
+
+fun hex(n: Int) -> String {
+    if n == 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef".bytes()
+    var out: [UInt8] = []
+    var v = n
+    while v > 0 {
+        out.append(digits[v % 16])
+        v = v / 16
+    }
+    net.text(out.reversed()) ?? "0"
+}
+
+/// A listening socket and the connections it accepted.
+public class Listening {
+    let listener: net.Listener
+    /// The address, `host:port`.
+    public let address: String
+    stopped: Atomic[Bool]
+    open: Mutex[[Int: net.Conn]] = Mutex([:])
+    next: Atomic[Int] = Atomic(0)
+    let port: Int
+
+    /// Stops serving: [serve] returns once the open connections have ended.
+    public fun stop() {
+        if stopped.load() {
+            return
+        }
+        stopped.store(true)
+        // wake the task waiting in accept
+        let c = net.connect("127.0.0.1:{port}", timeout=1.0)
+        if let ok(conn) = c {
+            conn.close()
+        }
+        let all = open.get()
+        for (_, conn) in all {
+            conn.shutdown()
+        }
+    }
+}
+
+/// Starts listening on `addr` (`host:port`; port 0 picks a free one).
+public fun listen(addr: String) -> Result[Listening, Error] {
+    let l = net.listen(addr)?
+    let pieces = l.address.split(":")
+    let port = pieces[pieces.count - 1].parseInt().ok() ?? 0
+    ok(Listening(listener=l, address=l.address, stopped=Atomic(false), port=port))
+}
+
+/// Serves requests with `handler` until [Listening.stop].
+///
+/// A pool of tasks that live as long as the server takes the connections (a finished task
+/// keeps its stack, so a task for each connection would grow the server by that much for
+/// each one); a connection that finds them all busy gets a detached task of its own.
+public fun serve(l: Listening, maxBody: Int, take handler: (HttpRequest, Responder) -> ()) {
+    let active: Atomic[Int] = Atomic(0)
+    let pool = 256
+    let jobs: Channel[net.Conn] = Channel()
+    scope {
+        for _ in 0..<pool {
+            spawn {
+                for conn in jobs {
+                    handle(l, conn, maxBody, handler)
+                    let _ = active.add(-1)
+                }
+            }
+        }
+        loop {
+            let accepted = l.listener.accept()
+            if l.stopped.load() {
+                break
+            }
+            let ok(conn) = accepted else { continue }
+            if active.add(1) < pool {
+                jobs.send(conn)
+            } else {
+                let _ = task.spawnDetached {
+                    handle(l, conn, maxBody, handler)
+                    let _ = active.add(-1)
+                }
+            }
+        }
+        let all = l.open.get()
+        for (_, c) in all {
+            c.shutdown()
+        }
+        jobs.close()
+    }
+    while active.load() > 0 {
+        time.sleep(0.002)
+    }
+    l.listener.close()
+}
+
+fun handle(l: Listening, conn: net.Conn, maxBody: Int, handler: (HttpRequest, Responder) -> ()) {
+    let id = l.next.add(1)
+    l.open.with { inout m -> m[id] = conn }
+    serveConn(conn, maxBody, handler)
+    l.open.with { inout m -> m.remove(id) }
+}
+
+fun serveConn(conn: net.Conn, maxBody: Int, handler: (HttpRequest, Responder) -> ()) {
+    conn.setTimeout(600.0)
+    let w = Wire.plain(conn)
+    let rd = Reader(wire=w)
+    loop {
+        let headText = when rd.readHead() {
+            ok(h) -> h
+            err(_) -> break
+        }
+        let text = headText else { break }
+        let head = wire.parseHead(text) else { break }
+        let parts = head.first.split(" ")
+        if parts.count != 3 {
+            quick(w, 400, "bad request line")
+            break
+        }
+        var body: [UInt8] = []
+        if let some(te) = head.headers.get("transfer-encoding") {
+            if te.lowercased().contains("chunked") {
+                body = when rd.readChunked(maxBody) {
+                    ok(b) -> b
+                    err(_) -> break
+                }
+            }
+        } else if let some(cl) = head.headers.get("content-length") {
+            let n = cl.parseInt().ok() ?? -1
+            if n < 0 {
+                quick(w, 400, "bad content-length")
+                break
+            }
+            if n > maxBody {
+                quick(w, 413, "body too large")
+                break
+            }
+            body = when rd.readExact(n) {
+                ok(b) -> b
+                err(_) -> break
+            }
+        }
+        let target = parts[1]
+        var path = target
+        var query = ""
+        if let some((a, b)) = target.splitOnce("?") {
+            path = a
+            query = b
+        }
+        let connHeader = (head.headers.get("connection") ?? "").lowercased()
+        let keep = parts[2] == "HTTP/1.1" && connHeader != "close"
+        let req = HttpRequest(method=parts[0], path=path, query=query, headers=head.headers, body=body)
+        let out = Responder(link=w, keepAlive=keep, streaming=Atomic(false), finished=Atomic(false), broken=Atomic(false))
+        handler(req, out)
+        out.finish()
+        if !out.reusable() {
+            break
+        }
+    }
+    conn.close()
+}
+
+fun quick(w: Wire, status: Int, message: String) {
+    let _ = w.writeText("HTTP/1.1 {status} {reason(status)}\r\nContent-Type: text/plain\r\nContent-Length: {message.byteCount()}\r\nConnection: close\r\n\r\n{message}")
+}

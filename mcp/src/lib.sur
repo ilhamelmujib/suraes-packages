@@ -1,0 +1,2745 @@
+//! The Model Context Protocol, as a server and as a client: tools, resources and
+//! prompts, over stdio and Streamable HTTP, in the modern revision (2026-07-28) and the
+//! legacy ones (2025-11-25 down to 2024-11-05). Written in suraes, on `std` only.
+//!
+//! A server with two tools, for a client such as Claude Code (`claude mcp add weather
+//! -- ./weather`):
+//!
+//! ```
+//! import pkg.mcp
+//!
+//! /// Returns the weather in a city.
+//! /// @param city the city's name in English.
+//! @tool
+//! fun weather(city: String) -> String = if city == "Paris" { "sunny, 21 °C" } else { "rain" }
+//!
+//! fun main() -> Result[(), Error] {
+//!     var server = mcp.Server(name="weather", version="0.1.0")
+//!     server.tools([weatherTool()])
+//!     server.serveStdio()
+//! }
+//! ```
+//!
+//! And a client that calls it:
+//!
+//! ```
+//! import pkg.mcp
+//!
+//! fun main() -> Result[(), Error] {
+//!     let client = mcp.connectStdio("./weather", [])?
+//!     let result = client.callTool("weather", "{{\"city\": \"Paris\"}}")?
+//!     print(result.text())
+//!     client.close()
+//!     ok(())
+//! }
+//! ```
+//!
+//! A server speaks both eras at once: a request that carries the per-request metadata of
+//! 2026-07-28 is served statelessly, and one that starts with `initialize` gets the
+//! session of the revision it negotiates. A client sends `server/discover` first and
+//! falls back to `initialize` when the server answers with anything that is not a
+//! modern error. Every call a client makes waits at most `timeout` seconds.
+//!
+//! Not supported: an HTTPS server (`std.tls` is a client; put a proxy in front), the
+//! authorization framework, the HTTP+SSE transport of 2024-11-05, and resumable streams.
+
+import std.crypto
+import std.io
+import std.json
+import std.net
+import std.task
+import std.task.{Mutex, Channel}
+import std.time
+import std.ai.llm.{Tool}
+import b64
+import httpc
+import httpd
+import jrpc
+import proc
+import state
+import wire
+import wire.{Wire, Reader}
+
+/// What can go wrong in a client or a transport.
+public enum McpError: Error {
+    /// The server could not be started or reached.
+    connect(String)
+    /// The connection failed or timed out while a request was on its way.
+    io(String)
+    /// The server answered the request with a JSON-RPC error: its code and message.
+    server(Int, String)
+    /// The server sent something that is not MCP, or the other side broke the protocol.
+    protocol(String)
+    /// The client was closed, or a request was cancelled.
+    closed(String)
+
+    /// The text of the error.
+    fun message() -> String = when self {
+        .connect(m) -> "mcp: cannot connect: {m}"
+        .io(m) -> "mcp: {m}"
+        .server(c, m) -> "mcp: server error {c}: {m}"
+        .protocol(m) -> "mcp: protocol error: {m}"
+        .closed(m) -> "mcp: {m}"
+    }
+}
+
+/// The newest revision this package speaks.
+public const LATEST = "2026-07-28"
+
+/// The revisions this package speaks, newest first.
+public fun supportedVersions() -> [String] {
+    var v = [jrpc.MODERN]
+    v.addAll(jrpc.legacyVersions())
+    v
+}
+
+/// Who a client or server is.
+public struct Implementation {
+    /// The name.
+    public name: String
+    /// The version.
+    public version: String = "0.0.0"
+    /// A name for people, when it differs from `name`.
+    public title: String? = nil
+    /// What it is, in a sentence.
+    public description: String? = nil
+
+    /// The JSON of it.
+    public fun toJson() -> json.Value {
+        var m: [String: json.Value] = ["name": jrpc.jstr(name), "version": jrpc.jstr(version)]
+        if let some(t) = title {
+            m["title"] = jrpc.jstr(t)
+        }
+        if let some(d) = description {
+            m["description"] = jrpc.jstr(d)
+        }
+        json.Value.obj(m)
+    }
+}
+
+/// One piece of what a tool or prompt returns.
+public enum Content {
+    /// Text.
+    text(String)
+    /// An image: base64 data and its MIME type.
+    image(data: String, mimeType: String)
+    /// Audio: base64 data and its MIME type.
+    audio(data: String, mimeType: String)
+    /// A link to a resource the client may read.
+    link(uri: String, name: String, mimeType: String?)
+    /// A resource inside the result.
+    embedded(ResourceContents)
+
+    /// The JSON of it.
+    public fun toJson() -> json.Value = when self {
+        .text(t) -> jrpc.obj([("type", jrpc.jstr("text")), ("text", jrpc.jstr(t))])
+        .image(d, m) -> jrpc.obj([("type", jrpc.jstr("image")), ("data", jrpc.jstr(d)), ("mimeType", jrpc.jstr(m))])
+        .audio(d, m) -> jrpc.obj([("type", jrpc.jstr("audio")), ("data", jrpc.jstr(d)), ("mimeType", jrpc.jstr(m))])
+        .link(u, n, m) -> {
+            var o: [(String, json.Value)] = [("type", jrpc.jstr("resource_link")), ("uri", jrpc.jstr(u)), ("name", jrpc.jstr(n))]
+            if let some(mt) = m {
+                o.append(("mimeType", jrpc.jstr(mt)))
+            }
+            jrpc.obj(o)
+        }
+        .embedded(r) -> jrpc.obj([("type", jrpc.jstr("resource")), ("resource", r.toJson())])
+    }
+}
+
+/// The contents of a resource: text, or bytes as base64.
+public struct ResourceContents {
+    /// The URI.
+    public uri: String
+    /// The MIME type.
+    public mimeType: String? = nil
+    /// The text.
+    public text: String? = nil
+    /// Base64, for binary contents.
+    public blob: String? = nil
+
+    /// Text contents of `uri`.
+    public static fun ofText(uri: String, text: String, mimeType: String = "text/plain") -> ResourceContents =
+        ResourceContents(uri=uri, mimeType=some(mimeType), text=some(text))
+
+    /// Binary contents of `uri`.
+    public static fun ofBytes(uri: String, bytes: [UInt8], mimeType: String = "application/octet-stream") -> ResourceContents =
+        ResourceContents(uri=uri, mimeType=some(mimeType), blob=some(b64.encode(bytes)))
+
+    /// The JSON of it.
+    public fun toJson() -> json.Value {
+        var o: [(String, json.Value)] = [("uri", jrpc.jstr(uri))]
+        if let some(m) = mimeType {
+            o.append(("mimeType", jrpc.jstr(m)))
+        }
+        if let some(t) = text {
+            o.append(("text", jrpc.jstr(t)))
+        }
+        if let some(b) = blob {
+            o.append(("blob", jrpc.jstr(b)))
+        }
+        jrpc.obj(o)
+    }
+
+    /// Reads contents from JSON.
+    public static fun fromJson(v: json.Value) -> ResourceContents = ResourceContents(
+        uri=jrpc.getStr(v, "uri") ?? "", mimeType=jrpc.getStr(v, "mimeType"), text=jrpc.getStr(v, "text"), blob=jrpc.getStr(v, "blob"))
+}
+
+/// What a tool call returns.
+public struct ToolResult {
+    /// The content.
+    public content: [Content] = []
+    /// A JSON value a program can use without parsing the text (for a tool with an output schema).
+    public structured: json.Value? = nil
+    /// Whether the call failed in a way the model should see and may fix.
+    public isError: Bool = false
+
+    /// A result of one text.
+    public static fun ofText(t: String) -> ToolResult = ToolResult(content=[Content.text(t)])
+
+    /// A failed call, with the reason as text.
+    public static fun failure(t: String) -> ToolResult = ToolResult(content=[Content.text(t)], isError=true)
+
+    /// A result of structured JSON, also given as text for clients that read only text.
+    public static fun ofJson(v: json.Value) -> ToolResult = ToolResult(content=[Content.text(v.toString())], structured=some(v))
+
+    /// The text of every text part, joined with newlines.
+    public fun text() -> String {
+        var parts: [String] = []
+        for c in content {
+            if let .text(t) = c {
+                parts.append(t)
+            }
+        }
+        parts.join("\n")
+    }
+
+    /// The JSON of it.
+    public fun toJson() -> json.Value {
+        var m: [String: json.Value] = ["content": jrpc.arr([c.toJson() for c in content])]
+        if let some(s) = structured {
+            m["structuredContent"] = s
+        }
+        if isError {
+            m["isError"] = jrpc.flag(true)
+        }
+        json.Value.obj(m)
+    }
+
+    /// Reads a result from JSON.
+    public static fun fromJson(v: json.Value) -> ToolResult {
+        var parts: [Content] = []
+        for c in (v.get("content")?.asList() ?? []) {
+            parts.append(contentFromJson(c))
+        }
+        ToolResult(content=parts, structured=v.get("structuredContent"), isError=jrpc.isTrue(v, "isError"))
+    }
+}
+
+/// Reads a content part from JSON.
+public fun contentFromJson(c: json.Value) -> Content {
+    let kind = jrpc.getStr(c, "type") ?? "text"
+    if kind == "image" {
+        return Content.image(data=jrpc.getStr(c, "data") ?? "", mimeType=jrpc.getStr(c, "mimeType") ?? "")
+    }
+    if kind == "audio" {
+        return Content.audio(data=jrpc.getStr(c, "data") ?? "", mimeType=jrpc.getStr(c, "mimeType") ?? "")
+    }
+    if kind == "resource_link" {
+        return Content.link(uri=jrpc.getStr(c, "uri") ?? "", name=jrpc.getStr(c, "name") ?? "", mimeType=jrpc.getStr(c, "mimeType"))
+    }
+    if kind == "resource" {
+        return Content.embedded(ResourceContents.fromJson(c.get("resource") ?? jrpc.empty()))
+    }
+    Content.text(jrpc.getStr(c, "text") ?? "")
+}
+
+/// A message of a prompt: who says it, and what.
+public struct PromptMessage {
+    /// `user` or `assistant`.
+    public role: String
+    /// The content.
+    public content: Content
+
+    /// A message of the user.
+    public static fun user(text: String) -> PromptMessage = PromptMessage(role="user", content=Content.text(text))
+
+    /// A message of the assistant.
+    public static fun assistant(text: String) -> PromptMessage = PromptMessage(role="assistant", content=Content.text(text))
+}
+
+/// What `prompts/get` returns.
+public struct PromptResult {
+    /// What it is, in a sentence.
+    public description: String? = nil
+    /// The messages.
+    public messages: [PromptMessage] = []
+}
+
+/// An argument of a prompt.
+public struct PromptArgument {
+    /// The name.
+    public name: String
+    /// What it is, in a sentence.
+    public description: String? = nil
+    /// Whether it must be given.
+    public required: Bool = false
+}
+
+/// A tool: what `tools/list` says about it and the code that runs it.
+struct ToolDef {
+    name: String
+    title: String?
+    description: String
+    inputSchema: json.Value
+    outputSchema: json.Value?
+    annotations: json.Value?
+    run: (String, Context) -> Result[ToolResult, Error]
+}
+
+/// A resource.
+struct ResourceDef {
+    uri: String
+    name: String
+    title: String?
+    description: String?
+    mimeType: String?
+    size: Int?
+    read: (Context) -> Result[[ResourceContents], Error]
+}
+
+/// A resource template.
+struct TemplateDef {
+    uriTemplate: String
+    name: String
+    title: String?
+    description: String?
+    mimeType: String?
+    read: (String, [String: String], Context) -> Result[[ResourceContents], Error]
+}
+
+/// A prompt.
+struct PromptDef {
+    name: String
+    title: String?
+    description: String?
+    arguments: [PromptArgument]
+    get: ([String: String], Context) -> Result[PromptResult, Error]
+}
+
+/// How a request reaches its client, as a transport provides it.
+struct Link {
+    /// Sends a message line on the stream of the request; false when the client is gone.
+    notify: (String) -> Bool
+    /// Whether the client is still there.
+    alive: () -> Bool
+    /// Whether the transport can carry requests from the server (a legacy session).
+    canAsk: Bool
+}
+
+/// Notifications for clients that listen, requests that wait for an answer, and the
+/// requests that were cancelled: the state a server shares between its tasks. Make one
+/// with [Hub] and give it to the server (`server.hub = hub`) to call [Hub.toolsChanged]
+/// and the others from any task.
+public class Hub {
+    cancelled: Mutex[[String: Bool]] = Mutex([:])
+    answers: Mutex[[String: json.Value]] = Mutex([:])
+    outbox: Mutex[[Int: [String]]] = Mutex([:])
+    filters: Mutex[[Int: json.Value]] = Mutex([:])
+    modernSubs: Mutex[[Int: json.Value]] = Mutex([:])
+    closing: Atomic[Bool] = Atomic(false)
+    sessions: Mutex[[String: json.Value]] = Mutex([:])
+    nextId: Atomic[Int] = Atomic(0)
+
+    /// Ends the streams of the clients that listen, as a server does when it shuts down.
+    public fun close() {
+        closing.store(true)
+    }
+
+    /// Tells the clients that listen that the list of tools changed.
+    public fun toolsChanged() {
+        broadcast("toolsListChanged", "notifications/tools/list_changed", jrpc.empty(), nil)
+    }
+
+    /// Tells the clients that listen that the list of prompts changed.
+    public fun promptsChanged() {
+        broadcast("promptsListChanged", "notifications/prompts/list_changed", jrpc.empty(), nil)
+    }
+
+    /// Tells the clients that listen that the list of resources changed.
+    public fun resourcesChanged() {
+        broadcast("resourcesListChanged", "notifications/resources/list_changed", jrpc.empty(), nil)
+    }
+
+    /// Tells the clients that subscribed to `uri` that it changed.
+    public fun resourceUpdated(uri: String) {
+        broadcast("", "notifications/resources/updated", jrpc.obj([("uri", jrpc.jstr(uri))]), some(uri))
+    }
+
+    /// Queues a notification for each subscriber whose filter wants it.
+    fun broadcast(flag: String, method: String, params: json.Value, uri: String?) {
+        let fs = filters.get()
+        for (sid, f) in fs {
+            var wanted = false
+            if let some(u) = uri {
+                for s in (f.get("resourceSubscriptions")?.asList() ?? []) {
+                    if s.asStr() == some(u) {
+                        wanted = true
+                    }
+                }
+            } else {
+                wanted = jrpc.isTrue(f, flag)
+            }
+            if !wanted {
+                continue
+            }
+            var p = params
+            var line = ""
+            if let some(rid) = modernSubs.get().get(sid) {
+                var meta: [String: json.Value] = [:]
+                meta[jrpc.META_SUBSCRIPTION] = rid
+                p = jrpc.with(p, "_meta", json.Value.obj(meta))
+            }
+            line = jrpc.notification(method, p)
+            outbox.with { inout o ->
+                var q = o.get(sid) ?? []
+                q.append(line)
+                o[sid] = q
+            }
+        }
+    }
+
+    /// A new subscriber with `filter`; `requestId` is that of a `subscriptions/listen` request.
+    fun subscribe(filter: json.Value, requestId: json.Value?) -> Int {
+        let sid = nextId.add(1) + 1
+        filters.with { inout f -> f[sid] = filter }
+        outbox.with { inout o -> o[sid] = [] }
+        if let some(rid) = requestId {
+            modernSubs.with { inout m -> m[sid] = rid }
+        }
+        sid
+    }
+
+    fun unsubscribe(sid: Int) {
+        filters.with { inout f -> f.remove(sid) }
+        outbox.with { inout o -> o.remove(sid) }
+        modernSubs.with { inout m -> m.remove(sid) }
+    }
+
+    /// The lines queued for subscriber `sid`.
+    fun drain(sid: Int) -> [String] {
+        outbox.with { inout o ->
+            let q = o.get(sid) ?? []
+            if !q.isEmpty {
+                o[sid] = []
+            }
+            q
+        }
+    }
+
+    /// Adds `uri` to what a legacy subscriber wants.
+    fun watch(sid: Int, uri: String, on: Bool) {
+        filters.with { inout f ->
+            let cur = f.get(sid) ?? jrpc.empty()
+            var uris: [json.Value] = []
+            for s in (cur.get("resourceSubscriptions")?.asList() ?? []) {
+                if s.asStr() != some(uri) {
+                    uris.append(s)
+                }
+            }
+            if on {
+                uris.append(jrpc.jstr(uri))
+            }
+            f[sid] = jrpc.with(cur, "resourceSubscriptions", jrpc.arr(uris))
+        }
+    }
+
+    /// Notes that request `key` was cancelled.
+    fun cancel(key: String) {
+        cancelled.with { inout c -> c[key] = true }
+    }
+
+    fun isCancelled(key: String) -> Bool = cancelled.with { c -> c.containsKey(key) }
+
+    /// Forgets a finished request; whether it had been cancelled.
+    fun finish(key: String) -> Bool {
+        cancelled.with { inout c -> c.remove(key) != nil }
+    }
+
+    /// Stores the answer of the client to a request of the server.
+    fun answer(key: String, msg: json.Value) {
+        answers.with { inout a -> a[key] = msg }
+    }
+
+    fun takeAnswer(key: String) -> json.Value? {
+        answers.with { inout a -> a.remove(key) }
+    }
+}
+
+/// An answer to an `elicitation/create` request.
+public struct Elicited {
+    /// `accept`, `decline` or `cancel`.
+    public action: String
+    /// The values the user entered (for `accept`).
+    public content: json.Value? = nil
+}
+
+/// The request being served, as a tool, resource or prompt handler sees it: who asked,
+/// whether they still wait, and ways to report progress, to ask the client for input
+/// (sampling, elicitation, roots), and to learn the answers to earlier rounds.
+public class Context {
+    /// Whether the client speaks the modern era (stateless requests).
+    public let modern: Bool
+    /// The protocol revision of the request.
+    public let version: String
+    /// The method of the request (`tools/call`, …).
+    public let method: String
+    /// What the client says it can do (`sampling`, `elicitation`, `roots`, …).
+    public let capabilities: json.Value
+    /// Who the client is.
+    public let client: json.Value
+    let link: Link
+    let hub: Hub
+    let key: String
+    let token: json.Value?
+    let logRank: Int
+    let inputs: json.Value
+    let carried: String?
+    needs: Mutex[[json.Value]] = Mutex([])
+    progressed: Mutex[Double] = Mutex(-1.0)
+    stateOut: Mutex[String] = Mutex("")
+
+    /// Whether the client gave up (cancelled the request or closed the connection): a
+    /// handler that does long work checks this now and then and stops.
+    public fun cancelled() -> Bool = hub.isCancelled(key) || !link.alive()
+
+    /// Sleeps `seconds`, or less when the request is cancelled.
+    ///
+    /// @return false when it was cancelled.
+    public fun sleep(seconds: Double) -> Bool {
+        var left = seconds
+        while left > 0.0 {
+            if cancelled() {
+                return false
+            }
+            let step = if left < 0.01 { left } else { 0.01 }
+            time.sleep(step)
+            left -= step
+        }
+        !cancelled()
+    }
+
+    /// Reports progress of the request (when the client asked for it: no one hears it
+    /// otherwise). `done` must grow with each call.
+    public fun progress(done: Double, total: Double? = nil, message: String? = nil) {
+        let t = token else { return }
+        let ok = progressed.with { inout p ->
+            if done <= p {
+                return false
+            }
+            p = done
+            true
+        }
+        if !ok {
+            return
+        }
+        var m: [String: json.Value] = ["progressToken": t, "progress": jrpc.num(done)]
+        if let some(x) = total {
+            m["total"] = jrpc.num(x)
+        }
+        if let some(x) = message {
+            m["message"] = jrpc.jstr(x)
+        }
+        let _ = link.notify(jrpc.notification("notifications/progress", json.Value.obj(m)))
+    }
+
+    /// Sends a log message to the client, if it asked for messages of this level or
+    /// above (`debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency`).
+    public fun log(level: String, data: json.Value, logger: String? = nil) {
+        if logRank < 0 || levelRank(level) < logRank {
+            return
+        }
+        var m: [String: json.Value] = ["level": jrpc.jstr(level), "data": data]
+        if let some(l) = logger {
+            m["logger"] = jrpc.jstr(l)
+        }
+        let _ = link.notify(jrpc.notification("notifications/message", json.Value.obj(m)))
+    }
+
+    /// The value a handler stored with [Context.keep] in an earlier round of this request.
+    public fun kept() -> String? = carried
+
+    /// Stores `text` for the next round of this request (it travels sealed in `requestState`).
+    public fun keep(text: String) {
+        stateOut.with { inout s -> s = text }
+    }
+
+    /// Asks the user for input with a form (`schema`: a JSON Schema of flat properties).
+    ///
+    /// In the modern era the first call ends the round: the handler's result is replaced
+    /// by a request for input, and the client calls again with the answer, which this
+    /// then returns (give each question its own `key`). In a legacy session the call
+    /// waits for the answer. Either way, write the handler as if it simply returned it,
+    /// and pass an `err` on with `?`.
+    public fun elicit(key: String, message: String, schema: json.Value) -> Result[Elicited, Error] {
+        if capabilities.get("elicitation") == nil {
+            return err(Error.msg("the client does not support elicitation"))
+        }
+        let params = jrpc.obj([("mode", jrpc.jstr("form")), ("message", jrpc.jstr(message)), ("requestedSchema", schema)])
+        let r = ask(key, "elicitation/create", params)?
+        ok(Elicited(action=jrpc.getStr(r, "action") ?? "cancel", content=r.get("content")))
+    }
+
+    /// Asks the client's model for a completion (sampling); returns its text.
+    public fun sample(key: String, prompt: String, maxTokens: Int = 512, system: String? = nil) -> Result[String, Error] {
+        if capabilities.get("sampling") == nil {
+            return err(Error.msg("the client does not support sampling"))
+        }
+        let msg = jrpc.obj([("role", jrpc.jstr("user")), ("content", Content.text(prompt).toJson())])
+        var m: [String: json.Value] = ["messages": jrpc.arr([msg]), "maxTokens": jrpc.integer(maxTokens)]
+        if let some(s) = system {
+            m["systemPrompt"] = jrpc.jstr(s)
+        }
+        let r = ask(key, "sampling/createMessage", json.Value.obj(m))?
+        let c = r.get("content") ?? jrpc.empty()
+        if let some(first) = c.at(0) {
+            return ok(jrpc.getStr(first, "text") ?? "")
+        }
+        ok(jrpc.getStr(c, "text") ?? "")
+    }
+
+    /// Asks the client for its roots (the folders it works in): their URIs.
+    public fun roots(key: String) -> Result[[String], Error] {
+        if capabilities.get("roots") == nil {
+            return err(Error.msg("the client does not support roots"))
+        }
+        let r = ask(key, "roots/list", jrpc.empty())?
+        var out: [String] = []
+        for x in (r.get("roots")?.asList() ?? []) {
+            out.append(jrpc.getStr(x, "uri") ?? "")
+        }
+        ok(out)
+    }
+
+    /// One request of the server to the client, by the means of the era.
+    fun ask(k: String, m: String, params: json.Value) -> Result[json.Value, Error] {
+        if modern {
+            if let some(r) = inputs.get(k) {
+                return ok(r)
+            }
+            needs.with { inout n -> n.append(jrpc.obj([("key", jrpc.jstr(k)), ("method", jrpc.jstr(m)), ("params", params)])) }
+            return err(Error.msg("input required: {k}"))
+        }
+        if !link.canAsk {
+            return err(Error.msg("this connection cannot carry a request to the client"))
+        }
+        let id = "srv-{hub.nextId.add(1) + 1}"
+        if !link.notify(jrpc.requestLine(jrpc.jstr(id), m, params)) {
+            return err(Error.msg("the client is gone"))
+        }
+        let idKey = jrpc.jstr(id).toString()
+        var waited = 0.0
+        while waited < 300.0 {
+            if let some(a) = hub.takeAnswer(idKey) {
+                if let some(e) = a.get("error") {
+                    return err(Error.msg(jrpc.getStr(e, "message") ?? "the client refused"))
+                }
+                return ok(a.get("result") ?? jrpc.empty())
+            }
+            if cancelled() {
+                return err(Error.msg("cancelled"))
+            }
+            time.sleep(0.003)
+            waited += 0.003
+        }
+        err(Error.msg("the client did not answer"))
+    }
+}
+
+/// The rank of a log level (higher is more severe); -1 when it is not one.
+public fun levelRank(level: String) -> Int = when level {
+    "debug" -> 0
+    "info" -> 1
+    "notice" -> 2
+    "warning" -> 3
+    "error" -> 4
+    "critical" -> 5
+    "alert" -> 6
+    "emergency" -> 7
+    else -> -1
+}
+
+/// What a request leads to.
+enum Outcome {
+    /// A result.
+    done(json.Value)
+    /// A JSON-RPC error: code, message, data.
+    failed(Int, String, json.Value?)
+    /// Nothing to send (a notification, or a request that was cancelled).
+    silent
+}
+
+/// Who is asking and under which revision.
+struct Peer {
+    modern: Bool
+    version: String
+    caps: json.Value
+    info: json.Value
+    logRank: Int
+    /// The id of the legacy session, on HTTP.
+    session: String?
+    /// The queue of the legacy subscriber of the session or process (0: none).
+    subscriber: Int
+}
+
+/// A server: what it offers (tools, resources, prompts) and how it answers. Build one
+/// with `mcp.Server(name=…, version=…)`, add what it offers, then serve it with
+/// [Server.serveStdio] or [Server.serveHttp]. It speaks the modern revision of 2026-07-28
+/// and the legacy ones at once; `modern=false` or `legacy=false` turns an era off.
+public struct Server {
+    /// The name.
+    public name: String
+    /// The version.
+    public version: String = "0.0.0"
+    /// A name for people.
+    public title: String? = nil
+    /// What it is, in a sentence.
+    public description: String? = nil
+    /// What the model should know about using this server.
+    public instructions: String? = nil
+    /// The most items of a list in one reply (0: all of them, with no cursor).
+    public pageSize: Int = 0
+    /// How long clients may keep a list or a resource they read, in milliseconds (modern).
+    public ttlMs: Int = 0
+    /// `public`: the same for every client; `private`: depends on who asks (modern).
+    public cacheScope: String = "public"
+    /// Whether the modern revision (2026-07-28) is served.
+    public modern: Bool = true
+    /// Whether the legacy revisions (2025-11-25 and older) are served.
+    public legacy: Bool = true
+    /// The largest request body over HTTP, in bytes.
+    public maxBody: Int = 8388608
+    /// The `Origin`s allowed over HTTP besides this machine's own (`*`: any).
+    public allowedOrigins: [String] = []
+    /// How many requests of stdio are served at the same time; the others wait for one to
+    /// finish (a cancellation, or the answer to a request of the server, never waits).
+    public stdioWorkers: Int = 8
+    /// The path of the MCP endpoint over HTTP.
+    public endpoint: String = "/mcp"
+    /// The key that seals `requestState`: give every instance of a server behind one
+    /// address the same key; by default each instance has its own.
+    public stateKey: [UInt8] = crypto.randomBytes(32)
+    /// How long a `requestState` stays valid, in seconds.
+    public stateTtl: Int = 300
+    /// Notifications and shared state: keep a handle to call `hub.toolsChanged()`.
+    public hub: Hub = Hub()
+    toolDefs: [ToolDef] = []
+    toolIndex: [String: Int] = [:]
+    resourceDefs: [ResourceDef] = []
+    templateDefs: [TemplateDef] = []
+    promptDefs: [PromptDef] = []
+
+    /// Adds tools made with `@tool` (`server.tools([weatherTool()])`): the function's
+    /// `///` comment is the description, its parameters the schema.
+    public mutating fun tools(list: [Tool]) {
+        for t in list {
+            let schema = json.decode[json.Value](t.parameters).unwrapOr(jrpc.obj([("type", jrpc.jstr("object"))]))
+            let run = t.run
+            addTool(ToolDef(name=t.name, title=nil, description=t.description, inputSchema=schema, outputSchema=nil, annotations=nil, run={ args, _ ->
+                let text = run(args)?
+                ok(toolResultOf(text))
+            }))
+        }
+    }
+
+    /// Adds a tool whose arguments are the fields of a `@derive(Json)` struct `A`: its
+    /// JSON Schema is the tool's input schema (the `///` comments of the fields are the
+    /// descriptions), and the handler gets the decoded value. The handler's text is the
+    /// result; an `err` is a failed call the model sees (`isError`).
+    public mutating fun tool[A: Json](name: String, description: String, title: String? = nil, readOnly: Bool? = nil, take handler: (A) -> Result[String, Error]) {
+        let schema = json.decode[json.Value](json.schema[A]()).unwrapOr(jrpc.empty())
+        addTool(ToolDef(name=name, title=title, description=description, inputSchema=schema, outputSchema=nil, annotations=hints(readOnly), run={ args, _ ->
+            let a = json.decode[A](args)?
+            let t = handler(a)?
+            ok(ToolResult.ofText(t))
+        }))
+    }
+
+    /// Like [Server.tool], with the handler's value `R` (a `@derive(Json)` type) as the
+    /// result: the tool gets an output schema, and the result goes as `structuredContent`
+    /// and as text.
+    public mutating fun toolAs[A: Json, R: Json](name: String, description: String, title: String? = nil, readOnly: Bool? = nil, take handler: (A) -> Result[R, Error]) {
+        let schema = json.decode[json.Value](json.schema[A]()).unwrapOr(jrpc.empty())
+        let out = json.decode[json.Value](json.schema[R]()).unwrapOr(jrpc.empty())
+        addTool(ToolDef(name=name, title=title, description=description, inputSchema=schema, outputSchema=some(out), annotations=hints(readOnly), run={ args, _ ->
+            let a = json.decode[A](args)?
+            let r = handler(a)?
+            let v = json.decode[json.Value](json.encode(r))?
+            ok(ToolResult.ofJson(v))
+        }))
+    }
+
+    /// Like [Server.tool], with the whole [ToolResult] and the request's [Context] (for
+    /// progress, cancellation, and asking the client for input).
+    public mutating fun toolWith[A: Json](name: String, description: String, title: String? = nil, readOnly: Bool? = nil, take handler: (A, Context) -> Result[ToolResult, Error]) {
+        let schema = json.decode[json.Value](json.schema[A]()).unwrapOr(jrpc.empty())
+        addTool(ToolDef(name=name, title=title, description=description, inputSchema=schema, outputSchema=nil, annotations=hints(readOnly), run={ args, ctx ->
+            let a = json.decode[A](args)?
+            handler(a, ctx)
+        }))
+    }
+
+    /// Adds a tool with its own JSON Schema (as text) and the arguments as JSON text.
+    public mutating fun rawTool(name: String, description: String, inputSchema: String, take handler: (String, Context) -> Result[ToolResult, Error]) {
+        let schema = json.decode[json.Value](inputSchema).unwrapOr(jrpc.empty())
+        addTool(ToolDef(name=name, title=nil, description=description, inputSchema=schema, outputSchema=nil, annotations=nil, run=handler))
+    }
+
+    /// Adds a resource whose contents are text.
+    public mutating fun resource(uri: String, name: String, description: String? = nil, mimeType: String = "text/plain", take handler: () -> Result[String, Error]) {
+        resourceDefs.append(ResourceDef(uri=uri, name=name, title=nil, description=description, mimeType=some(mimeType), size=nil, read={ _ ->
+            let t = handler()?
+            ok([ResourceContents.ofText(uri, t, mimeType=mimeType)])
+        }))
+    }
+
+    /// Adds a resource with any contents, and the request's [Context].
+    public mutating fun resourceWith(uri: String, name: String, description: String? = nil, mimeType: String? = nil, take handler: (Context) -> Result[[ResourceContents], Error]) {
+        resourceDefs.append(ResourceDef(uri=uri, name=name, title=nil, description=description, mimeType=mimeType, size=nil, read=handler))
+    }
+
+    /// Adds a family of resources named by a URI template (`file:///logs/{name}`; `{+path}` also matches `/`).
+    public mutating fun template(uriTemplate: String, name: String, description: String? = nil, mimeType: String = "text/plain", take handler: ([String: String]) -> Result[String, Error]) {
+        templateDefs.append(TemplateDef(uriTemplate=uriTemplate, name=name, title=nil, description=description, mimeType=some(mimeType), read={ uri, vars, _ ->
+            let t = handler(vars)?
+            ok([ResourceContents.ofText(uri, t, mimeType=mimeType)])
+        }))
+    }
+
+    /// Adds a resource template with any contents, and the request's [Context].
+    public mutating fun templateWith(uriTemplate: String, name: String, description: String? = nil, mimeType: String? = nil, take handler: (String, [String: String], Context) -> Result[[ResourceContents], Error]) {
+        templateDefs.append(TemplateDef(uriTemplate=uriTemplate, name=name, title=nil, description=description, mimeType=mimeType, read=handler))
+    }
+
+    /// Adds a prompt: a template of messages that a client offers its user.
+    public mutating fun prompt(name: String, description: String? = nil, arguments: [PromptArgument] = [], take handler: ([String: String]) -> Result[PromptResult, Error]) {
+        promptDefs.append(PromptDef(name=name, title=nil, description=description, arguments=arguments, get={ args, _ -> handler(args) }))
+    }
+
+    /// Adds a prompt whose handler gets the request's [Context].
+    public mutating fun promptWith(name: String, description: String? = nil, arguments: [PromptArgument] = [], take handler: ([String: String], Context) -> Result[PromptResult, Error]) {
+        promptDefs.append(PromptDef(name=name, title=nil, description=description, arguments=arguments, get=handler))
+    }
+
+    mutating fun addTool(t: ToolDef) {
+        if let some(i) = toolIndex.get(t.name) {
+            toolDefs[i] = t
+            return
+        }
+        toolIndex[t.name] = toolDefs.count
+        toolDefs.append(t)
+    }
+}
+
+/// Tool annotations from the hints given.
+fun hints(readOnly: Bool?) -> json.Value? {
+    let r = readOnly else { return nil }
+    some(jrpc.obj([("readOnlyHint", jrpc.flag(r))]))
+}
+
+/// The result of a `std.ai` tool: its JSON text as the content (a JSON string as the
+/// string itself), and an object also as structured content.
+fun toolResultOf(text: String) -> ToolResult {
+    let v = json.decode[json.Value](text).ok() else { return ToolResult.ofText(text) }
+    if let some(s) = v.asStr() {
+        return ToolResult.ofText(s)
+    }
+    if v.asMap() != nil {
+        return ToolResult.ofJson(v)
+    }
+    ToolResult.ofText(text)
+}
+
+/// The items `lo..<hi` of a page and the cursor of the next one; `nil` for a bad cursor.
+fun pageOf(total: Int, size: Int, cursor: String?) -> (Int, Int, String?)? {
+    var lo = 0
+    if let some(c) = cursor {
+        let t = b64.decodeText(c) else { return nil }
+        if !t.startsWith("o:") {
+            return nil
+        }
+        lo = t[2:].parseInt().ok() ?? -1
+        if lo < 0 || lo > total {
+            return nil
+        }
+    }
+    if size <= 0 || lo + size >= total {
+        return some((lo, total, nil))
+    }
+    let hi = lo + size
+    some((lo, hi, some(b64.encodeUrl("o:{hi}".bytes()))))
+}
+
+/// The variables of `uri` when it matches the URI template `tpl` (`{name}` takes up to
+/// the next `/`, `{+name}` anything), or `nil`.
+fun matchTemplate(tpl: String, uri: String) -> [String: String]? {
+    var vars: [String: String] = [:]
+    var t = tpl
+    var u = uri
+    while !t.isEmpty {
+        let openAt = t.find("{{")
+        if openAt == nil {
+            if t == u {
+                return some(vars)
+            }
+            return nil
+        }
+        let o = openAt ?? 0
+        if !u.startsWith(t[:o]) {
+            return nil
+        }
+        u = u[o:]
+        let rest = t[o + 1:]
+        let closeAt = rest.find("}}") else { return nil }
+        var name = rest[:closeAt]
+        let reserved = name.startsWith("+")
+        if reserved {
+            name = name[1:]
+        }
+        t = rest[closeAt + 1:]
+        var width = 0
+        if t.isEmpty {
+            width = u.count
+        } else {
+            let nextOpen = t.find("{{") ?? t.count
+            let at = u.find(t[:nextOpen]) else { return nil }
+            width = at
+        }
+        let value = u[:width]
+        if value.isEmpty || (!reserved && value.contains("/")) {
+            return nil
+        }
+        vars[name] = value
+        u = u[width:]
+    }
+    if u.isEmpty {
+        return some(vars)
+    }
+    nil
+}
+
+extension Server {
+    /// The capabilities this server declares.
+    fun capabilities() -> json.Value {
+        var m: [String: json.Value] = [:]
+        if !toolDefs.isEmpty {
+            m["tools"] = jrpc.obj([("listChanged", jrpc.flag(true))])
+        }
+        if !resourceDefs.isEmpty || !templateDefs.isEmpty {
+            m["resources"] = jrpc.obj([("subscribe", jrpc.flag(true)), ("listChanged", jrpc.flag(true))])
+        }
+        if !promptDefs.isEmpty {
+            m["prompts"] = jrpc.obj([("listChanged", jrpc.flag(true))])
+        }
+        m["logging"] = jrpc.empty()
+        json.Value.obj(m)
+    }
+
+    /// Who this server is.
+    fun info() -> json.Value = Implementation(name=name, version=version, title=title, description=description).toJson()
+
+    /// The revisions served.
+    fun versions() -> [String] {
+        var v: [String] = []
+        if modern {
+            v.append(jrpc.MODERN)
+        }
+        if legacy {
+            v.addAll(jrpc.legacyVersions())
+        }
+        v
+    }
+
+    /// The result of `initialize` for the legacy revision negotiated with `params`.
+    fun initialize(params: json.Value) -> (json.Value, String) {
+        let asked = jrpc.getStr(params, "protocolVersion") ?? ""
+        var chosen = jrpc.legacyVersions()[0]
+        if jrpc.legacyVersions().contains(asked) {
+            chosen = asked
+        }
+        var m: [String: json.Value] = ["protocolVersion": jrpc.jstr(chosen), "capabilities": capabilities(), "serverInfo": info()]
+        if let some(i) = instructions {
+            m["instructions"] = jrpc.jstr(i)
+        }
+        (json.Value.obj(m), chosen)
+    }
+
+    /// The caching hints of a list or a read, in the modern era.
+    fun cached(result: json.Value, peer: Peer) -> json.Value {
+        var m: [String: json.Value] = [:]
+        if peer.modern {
+            m["resultType"] = jrpc.jstr("complete")
+        }
+        for (k, v) in (result.asMap() ?? [:]) {
+            m[k] = v
+        }
+        if peer.modern {
+            m["ttlMs"] = jrpc.integer(ttlMs)
+            m["cacheScope"] = jrpc.jstr(cacheScope)
+        }
+        json.Value.obj(m)
+    }
+
+    /// A result with `resultType: complete` first, in the modern era.
+    fun complete(result: json.Value, peer: Peer) -> json.Value {
+        if !peer.modern {
+            return result
+        }
+        var m: [String: json.Value] = ["resultType": jrpc.jstr("complete")]
+        for (k, v) in (result.asMap() ?? [:]) {
+            m[k] = v
+        }
+        json.Value.obj(m)
+    }
+
+    /// A list of `key`: the items `build` makes, one page of them.
+    fun listing(key: String, total: Int, params: json.Value, peer: Peer, build: (Int) -> json.Value) -> Outcome {
+        let cursor = jrpc.getStr(params, "cursor")
+        let (lo, hi, next) = pageOf(total, pageSize, cursor) else {
+            return Outcome.failed(jrpc.INVALID_PARAMS, "invalid cursor", nil)
+        }
+        var items: [json.Value] = []
+        var i = lo
+        while i < hi {
+            items.append(build(i))
+            i += 1
+        }
+        var m: [String: json.Value] = [key: jrpc.arr(items)]
+        if let some(n) = next {
+            m["nextCursor"] = jrpc.jstr(n)
+        }
+        Outcome.done(cached(json.Value.obj(m), peer))
+    }
+
+    /// The JSON of tool `i` for `tools/list`.
+    fun toolJson(i: Int) -> json.Value {
+        let t = toolDefs[i]
+        var m: [String: json.Value] = ["name": jrpc.jstr(t.name)]
+        if let some(x) = t.title {
+            m["title"] = jrpc.jstr(x)
+        }
+        m["description"] = jrpc.jstr(t.description)
+        m["inputSchema"] = t.inputSchema
+        if let some(o) = t.outputSchema {
+            m["outputSchema"] = o
+        }
+        if let some(a) = t.annotations {
+            m["annotations"] = a
+        }
+        json.Value.obj(m)
+    }
+
+    /// The JSON of resource `i` for `resources/list`.
+    fun resourceJson(i: Int) -> json.Value {
+        let r = resourceDefs[i]
+        var m: [String: json.Value] = ["uri": jrpc.jstr(r.uri), "name": jrpc.jstr(r.name)]
+        if let some(x) = r.title {
+            m["title"] = jrpc.jstr(x)
+        }
+        if let some(x) = r.description {
+            m["description"] = jrpc.jstr(x)
+        }
+        if let some(x) = r.mimeType {
+            m["mimeType"] = jrpc.jstr(x)
+        }
+        if let some(x) = r.size {
+            m["size"] = jrpc.integer(x)
+        }
+        json.Value.obj(m)
+    }
+
+    /// The JSON of resource template `i`.
+    fun templateJson(i: Int) -> json.Value {
+        let r = templateDefs[i]
+        var m: [String: json.Value] = ["uriTemplate": jrpc.jstr(r.uriTemplate), "name": jrpc.jstr(r.name)]
+        if let some(x) = r.title {
+            m["title"] = jrpc.jstr(x)
+        }
+        if let some(x) = r.description {
+            m["description"] = jrpc.jstr(x)
+        }
+        if let some(x) = r.mimeType {
+            m["mimeType"] = jrpc.jstr(x)
+        }
+        json.Value.obj(m)
+    }
+
+    /// The JSON of prompt `i` for `prompts/list`.
+    fun promptJson(i: Int) -> json.Value {
+        let p = promptDefs[i]
+        var m: [String: json.Value] = ["name": jrpc.jstr(p.name)]
+        if let some(x) = p.title {
+            m["title"] = jrpc.jstr(x)
+        }
+        if let some(x) = p.description {
+            m["description"] = jrpc.jstr(x)
+        }
+        var args: [json.Value] = []
+        for a in p.arguments {
+            var am: [String: json.Value] = ["name": jrpc.jstr(a.name)]
+            if let some(d) = a.description {
+                am["description"] = jrpc.jstr(d)
+            }
+            if a.required {
+                am["required"] = jrpc.flag(true)
+            }
+            args.append(json.Value.obj(am))
+        }
+        if !args.isEmpty {
+            m["arguments"] = jrpc.arr(args)
+        }
+        json.Value.obj(m)
+    }
+
+    /// The request's context, or the error when its `requestState` is not valid.
+    fun makeContext(method: String, params: json.Value, peer: Peer, link: Link, key: String) -> Result[Context, Outcome] {
+        let meta = params.get("_meta") ?? jrpc.empty()
+        var carried: String? = nil
+        if peer.modern {
+            if let some(tok) = jrpc.getStr(params, "requestState") {
+                let payload = state.open(stateKey, state.binding(method, params), tok) else {
+                    return err(Outcome.failed(jrpc.INVALID_PARAMS, "invalid or expired requestState", nil))
+                }
+                carried = some(payload)
+            }
+        }
+        ok(Context(modern=peer.modern, version=peer.version, method=method, capabilities=peer.caps, client=peer.info,
+            link=link, hub=hub, key=key, token=meta.get("progressToken"), logRank=peer.logRank,
+            inputs=params.get("inputResponses") ?? json.Value.null, carried=carried))
+    }
+
+    /// The reply of a handler that may ask for input: the result, or (modern era) the
+    /// request for the input it needs.
+    fun round(ctx: Context, params: json.Value, peer: Peer, result: json.Value) -> Outcome {
+        let needs = ctx.needs.get()
+        if peer.modern && !needs.isEmpty {
+            var reqs: [String: json.Value] = [:]
+            for n in needs {
+                reqs[jrpc.getStr(n, "key") ?? ""] = jrpc.obj([("method", n.get("method") ?? jrpc.jstr("")), ("params", n.get("params") ?? jrpc.empty())])
+            }
+            let sealed = state.seal(stateKey, state.binding(ctx.method, params), ctx.stateOut.get(), stateTtl)
+            return Outcome.done(jrpc.obj([("resultType", jrpc.jstr("input_required")), ("inputRequests", json.Value.obj(reqs)), ("requestState", jrpc.jstr(sealed))]))
+        }
+        Outcome.done(result)
+    }
+
+    /// Serves `tools/call`.
+    fun callTool(params: json.Value, peer: Peer, link: Link, key: String) -> Outcome {
+        let name = jrpc.getStr(params, "name") else {
+            return Outcome.failed(jrpc.INVALID_PARAMS, "tools/call needs a tool name", nil)
+        }
+        let idx = toolIndex.get(name) else {
+            return Outcome.failed(jrpc.INVALID_PARAMS, "Unknown tool: {name}", nil)
+        }
+        let ctx = when makeContext("tools/call", params, peer, link, key) {
+            ok(c) -> c
+            err(o) -> return o
+        }
+        let tool = toolDefs[idx]
+        let argsText = when params.get("arguments") {
+            some(a) -> if a.isNull() { "{{}}" } else { a.toString() }
+            nil -> "{{}}"
+        }
+        let r = when tool.run(argsText, ctx) {
+            ok(x) -> x
+            err(e) -> ToolResult.failure(e.message())
+        }
+        round(ctx, params, peer, complete(r.toJson(), peer))
+    }
+
+    /// Serves `resources/read`.
+    fun readResource(params: json.Value, peer: Peer, link: Link, key: String) -> Outcome {
+        let uri = jrpc.getStr(params, "uri") else {
+            return Outcome.failed(jrpc.INVALID_PARAMS, "resources/read needs a uri", nil)
+        }
+        let ctx = when makeContext("resources/read", params, peer, link, key) {
+            ok(c) -> c
+            err(o) -> return o
+        }
+        var found: Result[[ResourceContents], Error]? = nil
+        for r in resourceDefs {
+            if r.uri == uri {
+                found = some(r.read(ctx))
+                break
+            }
+        }
+        if found == nil {
+            for t in templateDefs {
+                if let some(vars) = matchTemplate(t.uriTemplate, uri) {
+                    found = some(t.read(uri, vars, ctx))
+                    break
+                }
+            }
+        }
+        let outcome = found else {
+            let code = if peer.modern { jrpc.INVALID_PARAMS } else { -32002 }
+            return Outcome.failed(code, "Resource not found", some(jrpc.obj([("uri", jrpc.jstr(uri))])))
+        }
+        let contents = when outcome {
+            ok(c) -> c
+            err(e) -> {
+                if peer.modern && !ctx.needs.get().isEmpty {
+                    return round(ctx, params, peer, jrpc.empty())
+                }
+                return Outcome.failed(jrpc.INTERNAL_ERROR, e.message(), nil)
+            }
+        }
+        let body = jrpc.obj([("contents", jrpc.arr([c.toJson() for c in contents]))])
+        round(ctx, params, peer, cached(body, peer))
+    }
+
+    /// Serves `prompts/get`.
+    fun getPrompt(params: json.Value, peer: Peer, link: Link, key: String) -> Outcome {
+        let name = jrpc.getStr(params, "name") else {
+            return Outcome.failed(jrpc.INVALID_PARAMS, "prompts/get needs a name", nil)
+        }
+        var found: PromptDef? = nil
+        for p in promptDefs {
+            if p.name == name {
+                found = some(p)
+            }
+        }
+        let p = found else {
+            return Outcome.failed(jrpc.INVALID_PARAMS, "Unknown prompt: {name}", nil)
+        }
+        var args: [String: String] = [:]
+        for (k, v) in (params.get("arguments")?.asMap() ?? [:]) {
+            args[k] = v.asStr() ?? v.toString()
+        }
+        for a in p.arguments {
+            if a.required && !args.containsKey(a.name) {
+                return Outcome.failed(jrpc.INVALID_PARAMS, "Missing required argument: {a.name}", nil)
+            }
+        }
+        let ctx = when makeContext("prompts/get", params, peer, link, key) {
+            ok(c) -> c
+            err(o) -> return o
+        }
+        let r = when p.get(args, ctx) {
+            ok(x) -> x
+            err(e) -> {
+                if peer.modern && !ctx.needs.get().isEmpty {
+                    return round(ctx, params, peer, jrpc.empty())
+                }
+                return Outcome.failed(jrpc.INTERNAL_ERROR, e.message(), nil)
+            }
+        }
+        var msgs: [json.Value] = []
+        for m in r.messages {
+            msgs.append(jrpc.obj([("role", jrpc.jstr(m.role)), ("content", m.content.toJson())]))
+        }
+        var body: [String: json.Value] = [:]
+        if let some(d) = r.description {
+            body["description"] = jrpc.jstr(d)
+        }
+        body["messages"] = jrpc.arr(msgs)
+        round(ctx, params, peer, complete(json.Value.obj(body), peer))
+    }
+
+    /// `subscriptions/listen`: acknowledges, then delivers notifications until the client goes.
+    fun listen(id: json.Value, params: json.Value, link: Link, key: String) -> Outcome {
+        let want = params.get("notifications") ?? jrpc.empty()
+        var honored: [String: json.Value] = [:]
+        if jrpc.isTrue(want, "toolsListChanged") && !toolDefs.isEmpty {
+            honored["toolsListChanged"] = jrpc.flag(true)
+        }
+        if jrpc.isTrue(want, "promptsListChanged") && !promptDefs.isEmpty {
+            honored["promptsListChanged"] = jrpc.flag(true)
+        }
+        if jrpc.isTrue(want, "resourcesListChanged") && (!resourceDefs.isEmpty || !templateDefs.isEmpty) {
+            honored["resourcesListChanged"] = jrpc.flag(true)
+        }
+        if let some(uris) = want.get("resourceSubscriptions") {
+            honored["resourceSubscriptions"] = uris
+        }
+        let filter = json.Value.obj(honored)
+        let sid = hub.subscribe(filter, some(id))
+        var meta: [String: json.Value] = [:]
+        meta[jrpc.META_SUBSCRIPTION] = id
+        let ack = jrpc.notification("notifications/subscriptions/acknowledged", jrpc.obj([("_meta", json.Value.obj(meta)), ("notifications", filter)]))
+        if !link.notify(ack) {
+            hub.unsubscribe(sid)
+            return Outcome.silent
+        }
+        var idle = 0
+        var ended = false
+        while link.alive() && !hub.isCancelled(key) {
+            if hub.closing.load() {
+                ended = true
+                break
+            }
+            let lines = hub.drain(sid)
+            if lines.isEmpty {
+                idle += 1
+                if idle >= 500 {
+                    idle = 0
+                    if !link.notify("") {
+                        break
+                    }
+                }
+                time.sleep(0.01)
+                continue
+            }
+            idle = 0
+            var gone = false
+            for l in lines {
+                if !link.notify(l) {
+                    gone = true
+                }
+            }
+            if gone {
+                break
+            }
+        }
+        hub.unsubscribe(sid)
+        if ended {
+            return Outcome.done(jrpc.obj([("resultType", jrpc.jstr("complete")), ("_meta", json.Value.obj(meta))]))
+        }
+        Outcome.silent
+    }
+
+    /// Runs one request of a peer: the result or the error to answer with.
+    fun run(id: json.Value, method: String, params: json.Value, peer: Peer, link: Link) -> Outcome {
+        let key = id.toString()
+        if method == "tools/call" {
+            return callTool(params, peer, link, key)
+        }
+        if method == "tools/list" {
+            return listing("tools", toolDefs.count, params, peer, { toolJson(it) })
+        }
+        if method == "resources/list" {
+            return listing("resources", resourceDefs.count, params, peer, { resourceJson(it) })
+        }
+        if method == "resources/templates/list" {
+            return listing("resourceTemplates", templateDefs.count, params, peer, { templateJson(it) })
+        }
+        if method == "prompts/list" {
+            return listing("prompts", promptDefs.count, params, peer, { promptJson(it) })
+        }
+        if method == "resources/read" {
+            return readResource(params, peer, link, key)
+        }
+        if method == "prompts/get" {
+            return getPrompt(params, peer, link, key)
+        }
+        if method == "server/discover" && peer.modern {
+            var m: [String: json.Value] = ["resultType": jrpc.jstr("complete"), "supportedVersions": jrpc.arr([jrpc.jstr(v) for v in versions()]), "capabilities": capabilities()]
+            var meta: [String: json.Value] = [:]
+            meta[jrpc.META_SERVER_INFO] = info()
+            m["_meta"] = json.Value.obj(meta)
+            if let some(i) = instructions {
+                m["instructions"] = jrpc.jstr(i)
+            }
+            m["ttlMs"] = jrpc.integer(ttlMs)
+            m["cacheScope"] = jrpc.jstr(cacheScope)
+            return Outcome.done(json.Value.obj(m))
+        }
+        if method == "subscriptions/listen" && peer.modern {
+            return listen(id, params, link, key)
+        }
+        if !peer.modern {
+            if method == "ping" {
+                return Outcome.done(jrpc.empty())
+            }
+            if method == "resources/subscribe" || method == "resources/unsubscribe" {
+                let uri = jrpc.getStr(params, "uri") else {
+                    return Outcome.failed(jrpc.INVALID_PARAMS, "needs a uri", nil)
+                }
+                if peer.subscriber > 0 {
+                    hub.watch(peer.subscriber, uri, method == "resources/subscribe")
+                }
+                return Outcome.done(jrpc.empty())
+            }
+            if method == "completion/complete" {
+                return Outcome.done(jrpc.obj([("completion", jrpc.obj([("values", jrpc.arr([])), ("hasMore", jrpc.flag(false))]))]))
+            }
+        }
+        Outcome.failed(jrpc.METHOD_NOT_FOUND, "Method not found: {method}", nil)
+    }
+}
+
+/// What a connection that carries lines (stdio, or in memory) remembers: the legacy
+/// session, if the client opened one with `initialize`.
+class LineState {
+    session: Mutex[json.Value] = Mutex(json.Value.null)
+    subscriber: Atomic[Int] = Atomic(0)
+    logRank: Atomic[Int] = Atomic(-1)
+    closed: Atomic[Bool] = Atomic(false)
+}
+
+/// The filter of a legacy session: every notification of every kind.
+fun everything() -> json.Value = jrpc.obj([("toolsListChanged", jrpc.flag(true)), ("promptsListChanged", jrpc.flag(true)),
+    ("resourcesListChanged", jrpc.flag(true)), ("resourceSubscriptions", jrpc.arr([]))])
+
+/// The line that answers request `id` with `outcome` (`nil` for none).
+fun lineOf(id: json.Value, outcome: Outcome) -> String? = when outcome {
+    .done(r) -> jrpc.resultLine(id, r)
+    .failed(c, m, d) -> jrpc.errorLine(id, c, m, data=d)
+    .silent -> nil
+}
+
+extension Server {
+    /// The peer of a request with modern metadata, or the error to answer with.
+    fun modernPeer(params: json.Value) -> Result[Peer, Outcome] {
+        let meta = params.get("_meta") ?? jrpc.empty()
+        let asked = jrpc.getStr(meta, jrpc.META_VERSION) ?? ""
+        if asked != jrpc.MODERN || !modern {
+            let data = jrpc.obj([("supported", jrpc.arr([jrpc.jstr(v) for v in versions()])), ("requested", jrpc.jstr(asked))])
+            return err(Outcome.failed(jrpc.UNSUPPORTED_VERSION, "Unsupported protocol version", some(data)))
+        }
+        var rank = -1
+        if let some(l) = jrpc.getStr(meta, jrpc.META_LOG_LEVEL) {
+            rank = levelRank(l)
+            if rank < 0 {
+                return err(Outcome.failed(jrpc.INVALID_PARAMS, "Invalid log level: {l}", nil))
+            }
+        }
+        ok(Peer(modern=true, version=asked, caps=meta.get(jrpc.META_CLIENT_CAPS) ?? jrpc.empty(), info=meta.get(jrpc.META_CLIENT_INFO) ?? jrpc.empty(),
+            logRank=rank, session=nil, subscriber=0))
+    }
+
+    /// Serves one message of a line transport; the line to send back, if any. `emit`
+    /// sends other lines (notifications, requests to the client).
+    fun serveMessage(msg: json.Value, st: LineState, take emit: (String) -> Bool) -> String? {
+        let kind = jrpc.kind(msg)
+        if kind == jrpc.Kind.response {
+            hub.answer((msg.get("id") ?? json.Value.null).toString(), msg)
+            return nil
+        }
+        if kind == jrpc.Kind.notification {
+            if jrpc.getStr(msg, "method") == some("notifications/cancelled") {
+                if let some(rid) = msg.get("params")?.get("requestId") {
+                    hub.cancel(rid.toString())
+                }
+            }
+            return nil
+        }
+        if kind != jrpc.Kind.request {
+            return jrpc.errorLine(json.Value.null, jrpc.INVALID_REQUEST, "Invalid Request")
+        }
+        let id = msg.get("id") ?? json.Value.null
+        let method = jrpc.getStr(msg, "method") ?? ""
+        let params = msg.get("params") ?? jrpc.empty()
+        let key = id.toString()
+        var peer: Peer? = nil
+        let hasMeta = params.get("_meta")?.get(jrpc.META_VERSION) != nil
+        if hasMeta {
+            when modernPeer(params) {
+                ok(p) -> { peer = some(p) }
+                err(o) -> return lineOf(id, o)
+            }
+        } else if method == "initialize" {
+            if !legacy {
+                let data = jrpc.obj([("supported", jrpc.arr([jrpc.jstr(v) for v in versions()]))])
+                return jrpc.errorLine(id, jrpc.INVALID_REQUEST, "This server speaks protocol version {jrpc.MODERN} only: send server/discover", data=some(data))
+            }
+            let (result, version) = initialize(params)
+            let s = jrpc.obj([("version", jrpc.jstr(version)), ("caps", params.get("capabilities") ?? jrpc.empty()),
+                ("info", params.get("clientInfo") ?? jrpc.empty())])
+            // the session is set once: assigning a new value over a heap value inside a mutex leaks (suraes 0.4.0-dev)
+            if st.session.get().isNull() {
+                st.session.with { inout x -> x = s }
+            }
+            st.logRank.store(-1)
+            if st.subscriber.load() == 0 {
+                st.subscriber.store(hub.subscribe(everything(), nil))
+            }
+            return jrpc.resultLine(id, result)
+        } else if method == "ping" {
+            return jrpc.resultLine(id, jrpc.empty())
+        } else {
+            let s = st.session.get()
+            if s.isNull() {
+                return jrpc.errorLine(id, jrpc.INVALID_REQUEST, "The connection is not initialized: send initialize, or server/discover with the request metadata of {jrpc.MODERN}")
+            }
+            if method == "logging/setLevel" {
+                let rank = levelRank(jrpc.getStr(params, "level") ?? "")
+                if rank < 0 {
+                    return jrpc.errorLine(id, jrpc.INVALID_PARAMS, "Invalid log level")
+                }
+                st.logRank.store(rank)
+                return jrpc.resultLine(id, jrpc.empty())
+            }
+            peer = some(Peer(modern=false, version=jrpc.getStr(s, "version") ?? "", caps=s.get("caps") ?? jrpc.empty(), info=s.get("info") ?? jrpc.empty(),
+                logRank=st.logRank.load(), session=nil, subscriber=st.subscriber.load()))
+        }
+        let p = peer ?? panic("peer")
+        let link = Link(notify={ line -> if line.isEmpty { true } else { emit(line) } }, alive={ !st.closed.load() }, canAsk=!p.modern)
+        let outcome = run(id, method, params, p, link)
+        if hub.finish(key) {
+            return nil
+        }
+        lineOf(id, outcome)
+    }
+
+    /// One line of a line transport: its answer, if any, is sent with `emit`.
+    fun serveLine(line: String, st: LineState, take emit: (String) -> Bool) {
+        let msg = when json.decode[json.Value](line) {
+            ok(v) -> v
+            err(e) -> {
+                let _ = emit(jrpc.errorLine(json.Value.null, jrpc.PARSE_ERROR, e.message()))
+                return
+            }
+        }
+        if let some(out) = serveMessage(msg, st, emit) {
+            let _ = emit(out)
+        }
+    }
+
+    /// Serves the standard input and output: one JSON-RPC message a line, until the
+    /// input ends. Requests are served concurrently, each in its own task; a client can
+    /// cancel one with `notifications/cancelled`. The messages are written with one
+    /// task at a time; nothing else is ever written to the output (log to stderr).
+    ///
+    /// @return `ok` when the input ended.
+    public fun serveStdio() -> Result[(), Error] {
+        let st = LineState()
+        let outLock: Mutex[Int] = Mutex(0)
+        let emit = { line: String ->
+            outLock.with { inout _ ->
+                io.write(line)
+                io.write("\n")
+                io.flush()
+            }
+            true
+        }
+        // A few tasks that live as long as the input serve the requests: a task for each
+        // request would leave a stack of memory behind for each, and many tasks writing
+        // at once wait for each other. A request waits when they are all busy.
+        let jobs: Channel[String] = Channel()
+        let workers = stdioWorkers
+        scope {
+            for _ in 0..<workers {
+                spawn {
+                    for line in jobs {
+                        serveLine(line, st, emit)
+                    }
+                }
+            }
+            var pumping = false
+            loop {
+                let line = io.readLine() else { break }
+                if line.trim().isEmpty {
+                    continue
+                }
+                // A response to a request of ours, or a cancellation, is handled here and
+                // now: it must not wait behind requests. Anything else goes to a worker, which
+                // reads the JSON itself (a message is made and freed by the same thread).
+                if !line.contains("\"method\"") || line.contains("notifications/cancelled") {
+                    serveLine(line, st, emit)
+                    continue
+                }
+                if !pumping && line.contains("\"initialize\"") {
+                    pumping = true
+                    spawn {
+                        while !st.closed.load() {
+                            let sid = st.subscriber.load()
+                            if sid > 0 {
+                                for l in hub.drain(sid) {
+                                    let _ = emit(l)
+                                }
+                            }
+                            time.sleep(0.02)
+                        }
+                    }
+                }
+                jobs.send(line)
+            }
+            jobs.close()
+            st.closed.store(true)
+            hub.close()
+        }
+        ok(())
+    }
+
+    /// An in-memory connection to this server, for tests and for carrying MCP over a
+    /// transport this package does not have.
+    public fun connection() -> Connection = Connection(server=self, st=LineState())
+}
+
+/// A server's end of a connection that is not a process or a socket: give it each
+/// message line that arrives, and send what it returns.
+public class Connection {
+    let server: Server
+    let st: LineState
+
+    /// Serves one line and returns the lines to send: notifications first, then the
+    /// response (none for a notification). Requests the server would send to the client
+    /// cannot be carried here.
+    public fun handle(line: String) -> [String] {
+        var out: [String] = []
+        let msg = when json.decode[json.Value](line) {
+            ok(v) -> v
+            err(e) -> return [jrpc.errorLine(json.Value.null, jrpc.PARSE_ERROR, e.message())]
+        }
+        let sink: Mutex[[String]] = Mutex([])
+        let r = server.serveMessage(msg, st, { l ->
+            sink.with { inout s -> s.append(l) }
+            true
+        })
+        out.addAll(sink.get())
+        if let some(l) = r {
+            out.append(l)
+        }
+        out
+    }
+}
+
+/// A server listening on HTTP: its address, and [HttpServer.stop].
+public class HttpServer {
+    let listening: httpd.Listening
+    /// The address it listens on, `host:port` (with the port the system chose for port 0).
+    public let address: String
+
+    /// Stops serving: [Server.serve] returns once the open connections have ended.
+    public fun stop() {
+        listening.stop()
+    }
+}
+
+fun originAllowed(origin: String, host: String, allowed: [String]) -> Bool {
+    if allowed.contains("*") || allowed.contains(origin) {
+        return true
+    }
+    var rest = origin
+    if let some(i) = origin.find("://") {
+        rest = origin[i + 3:]
+    }
+    var name = rest
+    if rest.startsWith("[") {
+        if let some(j) = rest.find("]") {
+            name = rest[:j + 1]
+        }
+    } else if let some(j) = rest.find(":") {
+        name = rest[:j]
+    }
+    if name == "localhost" || name == "127.0.0.1" || name == "[::1]" {
+        return true
+    }
+    var hostName = host
+    if let some(j) = host.find(":") {
+        if !host.startsWith("[") {
+            hostName = host[:j]
+        }
+    }
+    name == hostName
+}
+
+/// The value of an `Mcp-Name` header, decoded when it is in the base64 form.
+fun headerValue(v: String) -> String {
+    if v.startsWith("=?base64?") && v.endsWith("?=") {
+        let inner = v[9:v.count - 2]
+        return b64.decodeText(inner) ?? v
+    }
+    v
+}
+
+/// The HTTP status of an outcome.
+fun statusOf(o: Outcome, modern: Bool) -> Int = when o {
+    .failed(c, _, _) -> if c == jrpc.HEADER_MISMATCH || c == jrpc.UNSUPPORTED_VERSION || c == jrpc.MISSING_CLIENT_CAPABILITY || c == jrpc.PARSE_ERROR {
+        400
+    } else if c == jrpc.METHOD_NOT_FOUND && modern {
+        404
+    } else {
+        200
+    }
+    else -> 200
+}
+
+extension Server {
+    /// Answers a request with an HTTP error and a JSON-RPC error without an id.
+    fun reject(out: httpd.Responder, status: Int, code: Int, message: String) {
+        out.send(status, "application/json", jrpc.errorLine(json.Value.null, code, message))
+    }
+
+    /// Answers one HTTP request to the MCP endpoint.
+    fun handleHttp(req: httpd.HttpRequest, out: httpd.Responder) {
+        if req.path != endpoint {
+            out.send(404, "text/plain", "not found")
+            return
+        }
+        if let some(o) = req.headers.get("origin") {
+            if !originAllowed(o, req.headers.get("host") ?? "", allowedOrigins) {
+                reject(out, 403, jrpc.INVALID_REQUEST, "Forbidden: the Origin is not allowed")
+                return
+            }
+        }
+        if req.method == "DELETE" {
+            if let some(sid) = req.headers.get("mcp-session-id") {
+                if let some(s) = hub.sessions.with({ inout m -> m.remove(sid) }) {
+                    let sub = s.get("sub")?.asInt() ?? 0
+                    if sub > 0 {
+                        hub.unsubscribe(sub)
+                    }
+                    out.send(200, "", "")
+                    return
+                }
+                out.send(404, "text/plain", "unknown session")
+                return
+            }
+            out.send(405, "text/plain", "method not allowed", headers=["Allow": "POST"])
+            return
+        }
+        if req.method == "GET" {
+            streamLegacy(req, out)
+            return
+        }
+        if req.method != "POST" {
+            out.send(405, "text/plain", "method not allowed", headers=["Allow": "POST"])
+            return
+        }
+        let text = net.text(req.body) else {
+            reject(out, 400, jrpc.PARSE_ERROR, "the body is not UTF-8")
+            return
+        }
+        let msg = when json.decode[json.Value](text) {
+            ok(v) -> v
+            err(e) -> {
+                reject(out, 400, jrpc.PARSE_ERROR, e.message())
+                return
+            }
+        }
+        let kind = jrpc.kind(msg)
+        if kind == jrpc.Kind.response {
+            hub.answer((msg.get("id") ?? json.Value.null).toString(), msg)
+            out.send(202, "", "")
+            return
+        }
+        if kind == jrpc.Kind.notification {
+            if jrpc.getStr(msg, "method") == some("notifications/cancelled") {
+                if let some(rid) = msg.get("params")?.get("requestId") {
+                    hub.cancel(rid.toString())
+                }
+            }
+            out.send(202, "", "")
+            return
+        }
+        if kind != jrpc.Kind.request {
+            reject(out, 400, jrpc.INVALID_REQUEST, "Invalid Request")
+            return
+        }
+        let id = msg.get("id") ?? json.Value.null
+        let method = jrpc.getStr(msg, "method") ?? ""
+        let params = msg.get("params") ?? jrpc.empty()
+        var peer: Peer? = nil
+        var sessionHeader: [String: String] = [:]
+        if params.get("_meta")?.get(jrpc.META_VERSION) != nil {
+            let p = when modernPeer(params) {
+                ok(x) -> x
+                err(o) -> {
+                    send(out, id, o, true, [:])
+                    return
+                }
+            }
+            // the headers must say what the body says
+            if (req.headers.get("mcp-protocol-version") ?? "") != p.version {
+                send(out, id, Outcome.failed(jrpc.HEADER_MISMATCH, "Header mismatch: MCP-Protocol-Version does not match the protocol version of the request", nil), true, [:])
+                return
+            }
+            if (req.headers.get("mcp-method") ?? "") != method {
+                send(out, id, Outcome.failed(jrpc.HEADER_MISMATCH, "Header mismatch: Mcp-Method does not match the method of the request", nil), true, [:])
+                return
+            }
+            var nameField = ""
+            if method == "tools/call" || method == "prompts/get" {
+                nameField = "name"
+            } else if method == "resources/read" {
+                nameField = "uri"
+            }
+            if !nameField.isEmpty {
+                let expected = jrpc.getStr(params, nameField) ?? ""
+                let got = headerValue(req.headers.get("mcp-name") ?? "")
+                if got != expected {
+                    send(out, id, Outcome.failed(jrpc.HEADER_MISMATCH, "Header mismatch: Mcp-Name does not match the request", nil), true, [:])
+                    return
+                }
+            }
+            peer = some(p)
+        } else if method == "initialize" {
+            if !legacy {
+                let data = jrpc.obj([("supported", jrpc.arr([jrpc.jstr(v) for v in versions()]))])
+                out.send(400, "application/json", jrpc.errorLine(id, jrpc.INVALID_REQUEST, "This server speaks protocol version {jrpc.MODERN} only: send server/discover", data=some(data)))
+                return
+            }
+            let (result, version) = initialize(params)
+            let sid = crypto.hex(crypto.randomBytes(16))
+            let sub = hub.subscribe(everything(), nil)
+            let s = jrpc.obj([("version", jrpc.jstr(version)), ("caps", params.get("capabilities") ?? jrpc.empty()),
+                ("info", params.get("clientInfo") ?? jrpc.empty()), ("logRank", jrpc.integer(-1)), ("sub", jrpc.integer(sub))])
+            hub.sessions.with { inout m -> m[sid] = s }
+            out.send(200, "application/json", jrpc.resultLine(id, result), headers=["Mcp-Session-Id": sid])
+            return
+        } else {
+            let sid = req.headers.get("mcp-session-id") ?? ""
+            if sid.isEmpty {
+                if method == "ping" {
+                    out.send(200, "application/json", jrpc.resultLine(id, jrpc.empty()))
+                    return
+                }
+                out.send(400, "application/json", jrpc.errorLine(id, jrpc.INVALID_REQUEST, "Missing Mcp-Session-Id: send initialize first, or send the request metadata of {jrpc.MODERN}"))
+                return
+            }
+            let found = hub.sessions.get().get(sid)
+            let s = found else {
+                out.send(404, "application/json", jrpc.errorLine(id, jrpc.INVALID_REQUEST, "Unknown session"))
+                return
+            }
+            if method == "logging/setLevel" {
+                let rank = levelRank(jrpc.getStr(params, "level") ?? "")
+                if rank < 0 {
+                    out.send(200, "application/json", jrpc.errorLine(id, jrpc.INVALID_PARAMS, "Invalid log level"))
+                    return
+                }
+                hub.sessions.with { inout m -> m[sid] = jrpc.with(s, "logRank", jrpc.integer(rank)) }
+                out.send(200, "application/json", jrpc.resultLine(id, jrpc.empty()))
+                return
+            }
+            peer = some(Peer(modern=false, version=jrpc.getStr(s, "version") ?? "", caps=s.get("caps") ?? jrpc.empty(), info=s.get("info") ?? jrpc.empty(),
+                logRank=s.get("logRank")?.asInt() ?? -1, session=some(sid), subscriber=s.get("sub")?.asInt() ?? 0))
+        }
+        let p = peer ?? panic("peer")
+        let link = Link(notify={ line -> if line.isEmpty { out.keepalive() } else { out.event(line) } }, alive={ out.connected() }, canAsk=!p.modern)
+        let outcome = run(id, method, params, p, link)
+        let _ = hub.finish(id.toString())
+        send(out, id, outcome, p.modern, sessionHeader)
+    }
+
+    /// Sends the outcome as the end of the HTTP response.
+    fun send(out: httpd.Responder, id: json.Value, outcome: Outcome, modern: Bool, headers: [String: String]) {
+        let line = lineOf(id, outcome) else { return }
+        if out.started() {
+            let _ = out.event(line)
+            out.finish()
+            return
+        }
+        out.send(statusOf(outcome, modern), "application/json", line, headers=headers)
+    }
+
+    /// The legacy stream a client opens with GET: the notifications of its session.
+    fun streamLegacy(req: httpd.HttpRequest, out: httpd.Responder) {
+        let sid = req.headers.get("mcp-session-id") ?? ""
+        let found = hub.sessions.get().get(sid)
+        let s = found else {
+            out.send(405, "text/plain", "this server has no stream to open: it sends messages with its responses", headers=["Allow": "POST, DELETE"])
+            return
+        }
+        let sub = s.get("sub")?.asInt() ?? 0
+        var idle = 0
+        while out.connected() && !hub.closing.load() {
+            let lines = hub.drain(sub)
+            if lines.isEmpty {
+                idle += 1
+                if idle >= 1500 {
+                    idle = 0
+                    if !out.event("") {
+                        break
+                    }
+                }
+                time.sleep(0.01)
+                continue
+            }
+            idle = 0
+            for l in lines {
+                let _ = out.event(l)
+            }
+        }
+        out.finish()
+    }
+
+    /// Starts listening for HTTP on `addr` (`host:port`; port 0 picks a free port).
+    /// Serve it with [Server.serve].
+    public fun listenHttp(addr: String) -> Result[HttpServer, Error] {
+        let l = httpd.listen(addr)?
+        ok(HttpServer(listening=l, address=l.address))
+    }
+
+    /// Serves HTTP requests on a server from [Server.listenHttp] until it stops: the MCP
+    /// endpoint is [Server.endpoint]. Each connection has its own task; a request whose
+    /// client closes the connection is cancelled.
+    public fun serve(h: HttpServer) {
+        httpd.serve(h.listening, maxBody) { req, out -> handleHttp(req, out) }
+        hub.close()
+    }
+
+    /// Listens on `addr` and serves until the process ends.
+    ///
+    /// ```
+    /// let ok = server.serveHttp("127.0.0.1:8080")
+    /// ```
+    public fun serveHttp(addr: String = "127.0.0.1:8080") -> Result[(), Error] {
+        let h = listenHttp(addr)?
+        serve(h)
+        ok(())
+    }
+}
+
+/// What the server asks of a client, and how the client answers: give the ones the
+/// client supports (each also declares the matching capability). Each answers with the
+/// JSON of the result the specification defines for the request.
+public struct Handlers {
+    /// `sampling/createMessage`: params in, a `CreateMessageResult` out.
+    public sampling: ((json.Value) -> Result[json.Value, Error])? = nil
+    /// `elicitation/create`: params in, an `ElicitResult` (`action`, `content`) out.
+    public elicitation: ((json.Value) -> Result[json.Value, Error])? = nil
+    /// `roots/list`: the URIs of the folders the client works in.
+    public roots: (() -> [String])? = nil
+    /// `notifications/message`: the level and the data of a log message.
+    public onLog: ((String, json.Value) -> ())? = nil
+    /// Any other notification of the server (`notifications/tools/list_changed`, …): method and params.
+    public onNotification: ((String, json.Value) -> ())? = nil
+}
+
+/// A tool of a server, as `tools/list` describes it.
+public struct ToolInfo {
+    /// The name.
+    public name: String
+    /// A name for people.
+    public title: String? = nil
+    /// What it is, in a sentence.
+    public description: String = ""
+    /// The JSON Schema of the arguments.
+    public inputSchema: json.Value
+    /// The JSON Schema of the result, if there is one.
+    public outputSchema: json.Value? = nil
+}
+
+/// A resource of a server.
+public struct ResourceInfo {
+    /// The URI.
+    public uri: String
+    /// The name.
+    public name: String
+    /// What it is, in a sentence.
+    public description: String? = nil
+    /// The MIME type.
+    public mimeType: String? = nil
+}
+
+/// A resource template of a server.
+public struct TemplateInfo {
+    /// The URI template.
+    public uriTemplate: String
+    /// The name.
+    public name: String
+    /// What it is, in a sentence.
+    public description: String? = nil
+    /// The MIME type.
+    public mimeType: String? = nil
+}
+
+/// A prompt of a server.
+public struct PromptInfo {
+    /// The name.
+    public name: String
+    /// What it is, in a sentence.
+    public description: String? = nil
+    /// The arguments.
+    public arguments: [PromptArgument] = []
+}
+
+/// The answer of a server to the first request, as the client keeps it.
+struct Hello {
+    modern: Bool
+    version: String
+    capabilities: json.Value
+    info: json.Value
+    instructions: String
+}
+
+/// The connection to a program started by a client, and the requests waiting for it.
+class StdioLink {
+    let child: proc.Child
+    writeLock: Mutex[Int] = Mutex(0)
+    pending: Mutex[[String: Channel[json.Value]]] = Mutex([:])
+    deadlines: Mutex[[String: Double]] = Mutex([:])
+    finished: Atomic[Bool] = Atomic(false)
+    stopped: Atomic[Bool] = Atomic(false)
+    closing: Atomic[Bool] = Atomic(false)
+
+    fun send(line: String) -> Result[(), McpError] {
+        let r = writeLock.with { inout _ -> child.stream.writeText(line + "\n") }
+        when r {
+            ok(_) -> ok(())
+            err(e) -> err(McpError.io(e.message()))
+        }
+    }
+}
+
+/// Answers a request of the server with the client's handlers.
+fun answerServer(method: String, params: json.Value, h: Handlers) -> Result[json.Value, Error] {
+    if method == "ping" {
+        return ok(jrpc.empty())
+    }
+    if method == "sampling/createMessage" {
+        let f = h.sampling else { return err(Error.msg("this client does not support sampling")) }
+        return f(params)
+    }
+    if method == "elicitation/create" {
+        let f = h.elicitation else { return err(Error.msg("this client does not support elicitation")) }
+        return f(params)
+    }
+    if method == "roots/list" {
+        let f = h.roots else { return err(Error.msg("this client does not support roots")) }
+        var rs: [json.Value] = []
+        for u in f() {
+            rs.append(jrpc.obj([("uri", jrpc.jstr(u))]))
+        }
+        return ok(jrpc.obj([("roots", jrpc.arr(rs))]))
+    }
+    err(Error.msg("method not found: {method}"))
+}
+
+/// The line that answers a request of the server.
+fun answerLine(id: json.Value, r: Result[json.Value, Error]) -> String = when r {
+    ok(v) -> jrpc.resultLine(id, v)
+    err(e) -> jrpc.errorLine(id, jrpc.METHOD_NOT_FOUND, e.message())
+}
+
+/// Reads what a started program writes: responses go to the task that waits for them,
+/// requests of the server to the handlers; every half second without a message it ends
+/// the requests whose time ran out.
+fun readLoop(link: StdioLink, h: Handlers) {
+    pump(link, h)
+    link.stopped.store(true)
+}
+
+fun pump(link: StdioLink, h: Handlers) {
+    let rd = Reader(wire=Wire.stream(link.child.stream))
+    loop {
+        if link.closing.load() {
+            break
+        }
+        let got = rd.tryNl()
+        let line = when got {
+            ok(l) -> l
+            err(_) -> break
+        }
+        if let some(text) = line {
+            if text.trim().isEmpty {
+                continue
+            }
+            let msg = when json.decode[json.Value](text) {
+                ok(v) -> v
+                err(_) -> continue
+            }
+            deliver(link, h, msg)
+            continue
+        }
+        if !rd.wire.readable(0.05) {
+            sweep(link)
+            continue
+        }
+        let more = when rd.fill() {
+            ok(b) -> b
+            err(_) -> false
+        }
+        if !more {
+            break
+        }
+    }
+    link.finished.store(true)
+    let all = link.pending.with { inout p ->
+        let c = p
+        p.clear()
+        c
+    }
+    for (_, ch) in all {
+        ch.close()
+    }
+}
+
+/// Ends the requests whose deadline has passed.
+fun sweep(link: StdioLink) {
+    let now = time.now()
+    let due = link.deadlines.with { inout d ->
+        var out: [String] = []
+        for (k, t) in d {
+            if t < now {
+                out.append(k)
+            }
+        }
+        for k in out {
+            d.remove(k)
+        }
+        out
+    }
+    for k in due {
+        let ch = link.pending.with { inout p -> p.remove(k) }
+        if let some(c) = ch {
+            c.send(json.Value.null)
+        }
+    }
+}
+
+/// Routes one message from the server.
+fun deliver(link: StdioLink, h: Handlers, msg: json.Value) {
+    let kind = jrpc.kind(msg)
+    if kind == jrpc.Kind.response {
+        let key = (msg.get("id") ?? json.Value.null).toString()
+        let ch = link.pending.with { inout p -> p.remove(key) }
+        link.deadlines.with { inout d -> d.remove(key) }
+        if let some(c) = ch {
+            c.send(msg)
+        }
+        return
+    }
+    let method = jrpc.getStr(msg, "method") ?? ""
+    let params = msg.get("params") ?? jrpc.empty()
+    if kind == jrpc.Kind.request {
+        let id = msg.get("id") ?? json.Value.null
+        task.spawnDetached {
+            let line = answerLine(id, answerServer(method, params, h))
+            let _ = link.send(line)
+        }
+        return
+    }
+    if kind != jrpc.Kind.notification {
+        return
+    }
+    if method == "notifications/progress" {
+        let tok = (params.get("progressToken") ?? json.Value.null).toString()
+        let target = link.pending.with { p -> p.get(tok) }
+        if let some(c) = target {
+            c.send(msg)
+        }
+        return
+    }
+    if method == "notifications/message" {
+        if let some(f) = h.onLog {
+            f(jrpc.getStr(params, "level") ?? "info", params.get("data") ?? json.Value.null)
+        }
+        return
+    }
+    if let some(f) = h.onNotification {
+        f(method, params)
+    }
+}
+
+/// A connection to a server: list and call its tools, read its resources, get its
+/// prompts. Made with [connectStdio] or [connectHttp], which find out which era the
+/// server speaks. A client may be shared by tasks: calls run concurrently. Every call
+/// waits at most `timeout` seconds for the server (set when connecting, or per call).
+public class Client: Drop {
+    let link: StdioLink?
+    let pool: httpc.Pool?
+    let handlers: Handlers
+    let info: json.Value
+    let extra: [String: String]
+    let timeout: Double
+    hello: Mutex[json.Value] = Mutex(json.Value.null)
+    session: Mutex[String] = Mutex("")
+    ids: Atomic[Int] = Atomic(0)
+    closed: Atomic[Bool] = Atomic(false)
+    cache: Mutex[[String: json.Value]] = Mutex([:])
+    fresh: Mutex[[String: Double]] = Mutex([:])
+    /// The log level asked for on each request, or empty.
+    public let logLevel: String
+
+    /// Whether the server speaks the modern revision (2026-07-28).
+    public fun isModern() -> Bool = jrpc.isTrue(hello.get(), "modern")
+
+    /// The protocol revision in use.
+    public fun protocolVersion() -> String = jrpc.getStr(hello.get(), "version") ?? ""
+
+    /// Who the server says it is (`name`, `version`).
+    public fun serverInfo() -> json.Value = hello.get().get("info") ?? jrpc.empty()
+
+    /// What the server can do: its capabilities object.
+    public fun serverCapabilities() -> json.Value = hello.get().get("capabilities") ?? jrpc.empty()
+
+    /// What the server says about using it (empty when it says nothing).
+    public fun instructions() -> String = jrpc.getStr(hello.get(), "instructions") ?? ""
+
+    /// What this client declares to the server.
+    fun clientCaps() -> json.Value {
+        var m: [String: json.Value] = [:]
+        if let some(_) = handlers.sampling {
+            m["sampling"] = jrpc.empty()
+        }
+        if let some(_) = handlers.elicitation {
+            m["elicitation"] = jrpc.obj([("form", jrpc.empty())])
+        }
+        if let some(_) = handlers.roots {
+            m["roots"] = jrpc.empty()
+        }
+        json.Value.obj(m)
+    }
+
+    /// The per-request metadata of the modern revision.
+    fun metaOf(token: json.Value?) -> json.Value {
+        var m: [String: json.Value] = [jrpc.META_VERSION: jrpc.jstr(jrpc.MODERN), jrpc.META_CLIENT_INFO: info, jrpc.META_CLIENT_CAPS: clientCaps()]
+        if let some(t) = token {
+            m["progressToken"] = t
+        }
+        if !logLevel.isEmpty {
+            m[jrpc.META_LOG_LEVEL] = jrpc.jstr(logLevel)
+        }
+        json.Value.obj(m)
+    }
+
+    /// One request, once: the whole response message.
+    fun exchange(method: String, params: json.Value, id: json.Value, wait: Double, onProgress: ((Double, Double?, String?) -> ())?, modern: Bool) -> Result[json.Value, McpError] {
+        if closed.load() {
+            return err(McpError.closed("the client is closed"))
+        }
+        let line = jrpc.requestLine(id, method, params)
+        if let some(l) = link {
+            return stdioCall(l, id, line, wait, onProgress)
+        }
+        let p = pool ?? panic("no transport")
+        httpCall(p, id, method, params, line, wait, onProgress, modern)
+    }
+
+    fun stdioCall(l: StdioLink, id: json.Value, line: String, wait: Double, onProgress: ((Double, Double?, String?) -> ())?) -> Result[json.Value, McpError] {
+        let key = id.toString()
+        let ch: Channel[json.Value] = Channel()
+        if l.finished.load() {
+            return err(McpError.closed("the server has ended"))
+        }
+        l.pending.with { inout p -> p[key] = ch }
+        l.deadlines.with { inout d -> d[key] = time.now() + wait }
+        if let err(e) = l.send(line) {
+            l.pending.with { inout p -> p.remove(key) }
+            l.deadlines.with { inout d -> d.remove(key) }
+            return err(e)
+        }
+        loop {
+            let m = ch.receive() else {
+                return err(McpError.closed("the server has ended"))
+            }
+            if m.isNull() {
+                let note = jrpc.notification("notifications/cancelled", jrpc.obj([("requestId", id), ("reason", jrpc.jstr("timed out"))]))
+                let _ = l.send(note)
+                return err(McpError.io("timed out after {wait} s waiting for the server"))
+            }
+            if jrpc.kind(m) == jrpc.Kind.notification {
+                if let some(f) = onProgress {
+                    let p = m.get("params") ?? jrpc.empty()
+                    f(p.get("progress")?.asDouble() ?? 0.0, p.get("total")?.asDouble(), jrpc.getStr(p, "message"))
+                }
+                continue
+            }
+            return ok(m)
+        }
+        err(McpError.closed("the server has ended"))
+    }
+
+    fun httpCall(p: httpc.Pool, id: json.Value, method: String, params: json.Value, line: String, wait: Double, onProgress: ((Double, Double?, String?) -> ())?, modern: Bool) -> Result[json.Value, McpError] {
+        var headers: [String: String] = [:]
+        if modern {
+            headers["MCP-Protocol-Version"] = jrpc.MODERN
+            headers["Mcp-Method"] = method
+            if method == "tools/call" || method == "prompts/get" {
+                headers["Mcp-Name"] = headerName(jrpc.getStr(params, "name") ?? "")
+            } else if method == "resources/read" {
+                headers["Mcp-Name"] = headerName(jrpc.getStr(params, "uri") ?? "")
+            }
+        } else if method != "initialize" {
+            let v = protocolVersion()
+            if !v.isEmpty {
+                headers["MCP-Protocol-Version"] = v
+            }
+            let sid = session.get()
+            if !sid.isEmpty {
+                headers["Mcp-Session-Id"] = sid
+            }
+        }
+        for (k, v) in extra {
+            headers[k] = v
+        }
+        let key = id.toString()
+        let deadline = time.now() + wait
+        let gotBox: Mutex[[json.Value]] = Mutex([])
+        let timedBox: Atomic[Bool] = Atomic(false)
+        let r = httpc.post(p, line, headers) { text ->
+            let m = json.decode[json.Value](text).unwrapOr(json.Value.null)
+            let kind = jrpc.kind(m)
+            if kind == jrpc.Kind.response {
+                if (m.get("id") ?? json.Value.null).toString() == key {
+                    gotBox.with { inout g -> g.append(m) }
+                    return true
+                }
+                return false
+            }
+            let mm = jrpc.getStr(m, "method") ?? ""
+            let mp = m.get("params") ?? jrpc.empty()
+            if kind == jrpc.Kind.notification {
+                if mm == "notifications/progress" {
+                    if let some(f) = onProgress {
+                        f(mp.get("progress")?.asDouble() ?? 0.0, mp.get("total")?.asDouble(), jrpc.getStr(mp, "message"))
+                    }
+                } else if mm == "notifications/message" {
+                    if let some(f) = handlers.onLog {
+                        f(jrpc.getStr(mp, "level") ?? "info", mp.get("data") ?? json.Value.null)
+                    }
+                } else if let some(f) = handlers.onNotification {
+                    f(mm, mp)
+                }
+            } else if kind == jrpc.Kind.request {
+                let sid = session.get()
+                var hs = extra
+                if !sid.isEmpty {
+                    hs["Mcp-Session-Id"] = sid
+                    hs["MCP-Protocol-Version"] = protocolVersion()
+                }
+                let reply = answerLine(m.get("id") ?? json.Value.null, answerServer(mm, mp, handlers))
+                let _ = httpc.post(p, reply, hs) { _ -> true }
+            }
+            if time.now() > deadline {
+                timedBox.store(true)
+                return true
+            }
+            false
+        }
+        let resp = when r {
+            ok(x) -> x
+            err(e) -> {
+                if e.message().contains("cannot connect") {
+                    return err(McpError.connect(e.message()))
+                }
+                return err(McpError.io(e.message()))
+            }
+        }
+        if method == "initialize" {
+            if let some(sid) = resp.headers.get("mcp-session-id") {
+                session.with { inout s -> s = sid }
+            }
+        }
+        if timedBox.load() {
+            return err(McpError.io("timed out after {wait} s waiting for the server"))
+        }
+        if let some(m) = gotBox.get().first() {
+            return ok(m)
+        }
+        if resp.body.isEmpty {
+            return err(McpError.io("http {resp.status} with no body"))
+        }
+        let m = when json.decode[json.Value](resp.body) {
+            ok(v) -> v
+            err(_) -> return err(McpError.protocol("http {resp.status}: {resp.body}"))
+        }
+        if jrpc.kind(m) != jrpc.Kind.response {
+            return err(McpError.protocol("http {resp.status}: {resp.body}"))
+        }
+        ok(m)
+    }
+
+    /// A request and its result, with the rounds of input of the modern era.
+    ///
+    /// @param wait the most seconds to wait for each round (0: the client's timeout).
+    public fun request(method: String, params: json.Value, onProgress: ((Double, Double?, String?) -> ())? = nil, wait: Double = 0.0) -> Result[json.Value, McpError] {
+        let limit = if wait > 0.0 { wait } else { timeout }
+        var p = params
+        var rounds = 0
+        loop {
+            let id = jrpc.integer(ids.add(1) + 1)
+            let modern = isModern()
+            var sent = p
+            var wantsProgress = false
+            if let some(_) = onProgress {
+                wantsProgress = true
+            }
+            if modern {
+                sent = jrpc.with(p, "_meta", metaOf(if wantsProgress { some(id) } else { nil }))
+            } else if wantsProgress {
+                sent = jrpc.with(p, "_meta", jrpc.obj([("progressToken", id)]))
+            }
+            let resp = exchange(method, sent, id, limit, onProgress, modern)?
+            if let some(e) = resp.get("error") {
+                return err(McpError.server(e.get("code")?.asInt() ?? 0, jrpc.getStr(e, "message") ?? ""))
+            }
+            let result = resp.get("result") ?? jrpc.empty()
+            if !modern || jrpc.getStr(result, "resultType") != some("input_required") {
+                return ok(result)
+            }
+            rounds += 1
+            if rounds > 8 {
+                return err(McpError.protocol("the server asked for input more than 8 times"))
+            }
+            var answers: [String: json.Value] = [:]
+            for (k, rq) in (result.get("inputRequests")?.asMap() ?? [:]) {
+                let m = jrpc.getStr(rq, "method") ?? ""
+                let a = answerServer(m, rq.get("params") ?? jrpc.empty(), handlers)
+                when a {
+                    ok(v) -> { answers[k] = v }
+                    err(e) -> return err(McpError.protocol("the server asked for input this client cannot give: {e.message()}"))
+                }
+            }
+            p = jrpc.without(jrpc.without(params, "inputResponses"), "requestState")
+            if !answers.isEmpty {
+                p = jrpc.with(p, "inputResponses", json.Value.obj(answers))
+            }
+            if let some(st) = jrpc.getStr(result, "requestState") {
+                p = jrpc.with(p, "requestState", jrpc.jstr(st))
+            }
+        }
+        err(McpError.protocol("unreachable"))
+    }
+
+    /// A notification (no answer).
+    fun notify(method: String, params: json.Value) -> Result[(), McpError] {
+        let line = jrpc.notification(method, params)
+        if let some(l) = link {
+            return l.send(line)
+        }
+        let p = pool ?? panic("no transport")
+        var headers = extra
+        let sid = session.get()
+        if !sid.isEmpty {
+            headers["Mcp-Session-Id"] = sid
+            headers["MCP-Protocol-Version"] = protocolVersion()
+        }
+        let r = httpc.post(p, line, headers) { _ -> true }
+        when r {
+            ok(_) -> ok(())
+            err(e) -> err(McpError.io(e.message()))
+        }
+    }
+
+    /// All the pages of a list, from the cache when the server said it is still fresh.
+    fun listAll(method: String, key: String) -> Result[[json.Value], McpError] {
+        let now = time.now()
+        let until = fresh.get().get(method)
+        if let some(t) = until {
+            if t > now {
+                if let some(c) = cache.get().get(method) {
+                    return ok(c.asList() ?? [])
+                }
+            }
+        }
+        var out: [json.Value] = []
+        var cursor: String? = nil
+        var ttl = 0
+        var pages = 0
+        loop {
+            var params = jrpc.empty()
+            if let some(c) = cursor {
+                params = jrpc.obj([("cursor", jrpc.jstr(c))])
+            }
+            let r = request(method, params)?
+            out.addAll(r.get(key)?.asList() ?? [])
+            ttl = r.get("ttlMs")?.asInt() ?? 0
+            cursor = jrpc.getStr(r, "nextCursor")
+            pages += 1
+            if cursor == nil || pages > 1000 {
+                break
+            }
+        }
+        if ttl > 0 {
+            cache.with { inout c -> c[method] = jrpc.arr(out) }
+            fresh.with { inout f -> f[method] = now + Double(ttl) / 1000.0 }
+        }
+        ok(out)
+    }
+
+    /// Forgets the lists kept for their `ttlMs`.
+    public fun refresh() {
+        cache.with { inout c -> c.clear() }
+        fresh.with { inout f -> f.clear() }
+    }
+
+    /// The tools of the server.
+    public fun listTools() -> Result[[ToolInfo], McpError] {
+        let items = listAll("tools/list", "tools")?
+        var out: [ToolInfo] = []
+        for t in items {
+            out.append(ToolInfo(name=jrpc.getStr(t, "name") ?? "", title=jrpc.getStr(t, "title"), description=jrpc.getStr(t, "description") ?? "",
+                inputSchema=t.get("inputSchema") ?? jrpc.empty(), outputSchema=t.get("outputSchema")))
+        }
+        ok(out)
+    }
+
+    /// Calls a tool with `arguments` (a JSON object as text).
+    ///
+    /// A tool that fails in a way the model should see comes back as `ok` with
+    /// `isError` set; `err` is for a request that failed (an unknown tool, a timeout).
+    ///
+    /// @param onProgress told of the progress the tool reports: done, total, message.
+    /// @param wait the most seconds to wait (0: the client's timeout).
+    public fun callTool(name: String, arguments: String = "{{}}", onProgress: ((Double, Double?, String?) -> ())? = nil, wait: Double = 0.0) -> Result[ToolResult, McpError] {
+        let args = json.decode[json.Value](arguments).mapErr { e -> McpError.protocol("the arguments are not JSON: {e.message()}") }?
+        let r = request("tools/call", jrpc.obj([("name", jrpc.jstr(name)), ("arguments", args)]), onProgress=onProgress, wait=wait)?
+        ok(ToolResult.fromJson(r))
+    }
+
+    /// The resources of the server.
+    public fun listResources() -> Result[[ResourceInfo], McpError] {
+        let items = listAll("resources/list", "resources")?
+        var out: [ResourceInfo] = []
+        for t in items {
+            out.append(ResourceInfo(uri=jrpc.getStr(t, "uri") ?? "", name=jrpc.getStr(t, "name") ?? "", description=jrpc.getStr(t, "description"), mimeType=jrpc.getStr(t, "mimeType")))
+        }
+        ok(out)
+    }
+
+    /// The resource templates of the server.
+    public fun listResourceTemplates() -> Result[[TemplateInfo], McpError] {
+        let items = listAll("resources/templates/list", "resourceTemplates")?
+        var out: [TemplateInfo] = []
+        for t in items {
+            out.append(TemplateInfo(uriTemplate=jrpc.getStr(t, "uriTemplate") ?? "", name=jrpc.getStr(t, "name") ?? "", description=jrpc.getStr(t, "description"), mimeType=jrpc.getStr(t, "mimeType")))
+        }
+        ok(out)
+    }
+
+    /// Reads a resource.
+    public fun readResource(uri: String, wait: Double = 0.0) -> Result[[ResourceContents], McpError] {
+        let r = request("resources/read", jrpc.obj([("uri", jrpc.jstr(uri))]), wait=wait)?
+        var out: [ResourceContents] = []
+        for c in (r.get("contents")?.asList() ?? []) {
+            out.append(ResourceContents.fromJson(c))
+        }
+        ok(out)
+    }
+
+    /// The prompts of the server.
+    public fun listPrompts() -> Result[[PromptInfo], McpError] {
+        let items = listAll("prompts/list", "prompts")?
+        var out: [PromptInfo] = []
+        for t in items {
+            var args: [PromptArgument] = []
+            for a in (t.get("arguments")?.asList() ?? []) {
+                args.append(PromptArgument(name=jrpc.getStr(a, "name") ?? "", description=jrpc.getStr(a, "description"), required=jrpc.isTrue(a, "required")))
+            }
+            out.append(PromptInfo(name=jrpc.getStr(t, "name") ?? "", description=jrpc.getStr(t, "description"), arguments=args))
+        }
+        ok(out)
+    }
+
+    /// Gets a prompt with `arguments`.
+    public fun getPrompt(name: String, arguments: [String: String] = [:], wait: Double = 0.0) -> Result[PromptResult, McpError] {
+        var a: [String: json.Value] = [:]
+        for (k, v) in arguments {
+            a[k] = jrpc.jstr(v)
+        }
+        let r = request("prompts/get", jrpc.obj([("name", jrpc.jstr(name)), ("arguments", json.Value.obj(a))]), wait=wait)?
+        var msgs: [PromptMessage] = []
+        for m in (r.get("messages")?.asList() ?? []) {
+            msgs.append(PromptMessage(role=jrpc.getStr(m, "role") ?? "user", content=contentFromJson(m.get("content") ?? jrpc.empty())))
+        }
+        ok(PromptResult(description=jrpc.getStr(r, "description"), messages=msgs))
+    }
+
+    /// The tools of the server as `std.ai` tools, for a `Chat` (or any code that runs
+    /// tools): each calls the server and returns the structured result as JSON, or the
+    /// text; a call that fails is an `err`.
+    public fun asTools() -> Result[[Tool], McpError] {
+        let infos = listTools()?
+        var out: [Tool] = []
+        for t in infos {
+            let name = t.name
+            out.append(Tool(name=name, description=t.description, parameters=t.inputSchema.toString(), run={ args ->
+                let r = when self.callTool(name, args) {
+                    ok(x) -> x
+                    err(e) -> return err(Error.msg(e.message()))
+                }
+                if r.isError {
+                    return err(Error.msg(r.text()))
+                }
+                if let some(s) = r.structured {
+                    return ok(s.toString())
+                }
+                ok(r.text())
+            }))
+        }
+        ok(out)
+    }
+
+    /// Ends the connection: for a program, closes its input, waits for it to exit, and
+    /// stops it if it does not; for HTTP, ends the session and closes the connections.
+    /// Calls waiting for the server end with an error.
+    public fun close() {
+        if !closed.compareSwap(false, true) {
+            return
+        }
+        if let some(l) = link {
+            l.closing.store(true)
+            l.child.stop(grace=1.0)
+            // the task that reads the program's output ends before the client does
+            var waited = 0
+            while !l.stopped.load() && waited < 2000 {
+                time.sleep(0.001)
+                waited += 1
+            }
+        }
+        if let some(p) = pool {
+            let sid = session.get()
+            if !sid.isEmpty {
+                // end the session; a server that has no use for the request says so, which is fine
+                var hs = extra
+                hs["Mcp-Session-Id"] = sid
+                hs["MCP-Protocol-Version"] = protocolVersion()
+                let _ = httpc.delete(p, hs)
+            }
+            p.close()
+        }
+    }
+
+    fun drop() {
+        self.close()
+    }
+}
+
+/// The value of an `Mcp-Name` header for `name`: as is when plain ASCII, otherwise base64.
+fun headerName(name: String) -> String {
+    var plain = !name.isEmpty
+    for c in name.bytes() {
+        if c < 32 || c > 126 {
+            plain = false
+        }
+    }
+    if name.startsWith(" ") || name.endsWith(" ") || (name.startsWith("=?base64?") && name.endsWith("?=")) {
+        plain = false
+    }
+    if plain {
+        return name
+    }
+    "=?base64?{b64.encodeText(name)}?="
+}
+
+extension Client {
+    /// Finds out which era the server speaks and agrees on a revision.
+    fun negotiate(mode: String) -> Result[(), McpError] {
+        let probe = if timeout < 5.0 { timeout } else { 5.0 }
+        if mode != "legacy" {
+            let id = jrpc.integer(ids.add(1) + 1)
+            let params = jrpc.obj([("_meta", metaOf(nil))])
+            let r = exchange("server/discover", params, id, probe, nil, true)
+            var useLegacy = false
+            when r {
+                ok(resp) -> {
+                    if let some(e) = resp.get("error") {
+                        let code = e.get("code")?.asInt() ?? 0
+                        if code == jrpc.UNSUPPORTED_VERSION {
+                            let theirs = e.get("data")?.get("supported")?.asList() ?? []
+                            var common = false
+                            for v in theirs {
+                                if jrpc.legacyVersions().contains(v.asStr() ?? "") {
+                                    common = true
+                                }
+                            }
+                            if !common || mode == "modern" {
+                                return err(McpError.protocol("the server does not speak revision {jrpc.MODERN}: it supports {json.Value.arr(theirs).toString()}"))
+                            }
+                            useLegacy = true
+                        } else if code == jrpc.HEADER_MISMATCH || code == jrpc.MISSING_CLIENT_CAPABILITY {
+                            return err(McpError.server(code, jrpc.getStr(e, "message") ?? ""))
+                        } else {
+                            useLegacy = true
+                        }
+                    } else {
+                        let res = resp.get("result") ?? jrpc.empty()
+                        let versions = res.get("supportedVersions")?.asList() ?? []
+                        var has = false
+                        for v in versions {
+                            if v.asStr() == some(jrpc.MODERN) {
+                                has = true
+                            }
+                        }
+                        if !has {
+                            useLegacy = true
+                        } else {
+                            let meta = res.get("_meta") ?? jrpc.empty()
+                            let h = jrpc.obj([("modern", jrpc.flag(true)), ("version", jrpc.jstr(jrpc.MODERN)), ("capabilities", res.get("capabilities") ?? jrpc.empty()),
+                                ("info", meta.get(jrpc.META_SERVER_INFO) ?? jrpc.empty()), ("instructions", jrpc.jstr(jrpc.getStr(res, "instructions") ?? ""))])
+                            hello.with { inout x -> x = h }
+                            return ok(())
+                        }
+                    }
+                }
+                err(e) -> {
+                    let msg = e.message()
+                    var gone = false
+                    if let .closed(_) = e {
+                        gone = true
+                    }
+                    if let .connect(_) = e {
+                        gone = true
+                    }
+                    if gone || mode == "modern" {
+                        return err(e)
+                    }
+                    if link == nil && msg.contains("cannot connect") {
+                        return err(e)
+                    }
+                    useLegacy = true
+                }
+            }
+            if !useLegacy {
+                return ok(())
+            }
+        }
+        // the legacy handshake
+        let id = jrpc.integer(ids.add(1) + 1)
+        let params = jrpc.obj([("protocolVersion", jrpc.jstr(jrpc.legacyVersions()[0])), ("capabilities", clientCaps()), ("clientInfo", info)])
+        let resp = exchange("initialize", params, id, timeout, nil, false)?
+        if let some(e) = resp.get("error") {
+            return err(McpError.server(e.get("code")?.asInt() ?? 0, jrpc.getStr(e, "message") ?? ""))
+        }
+        let res = resp.get("result") ?? jrpc.empty()
+        let v = jrpc.getStr(res, "protocolVersion") ?? ""
+        if !jrpc.legacyVersions().contains(v) {
+            return err(McpError.protocol("the server chose protocol version `{v}`, which this client does not speak"))
+        }
+        let h = jrpc.obj([("modern", jrpc.flag(false)), ("version", jrpc.jstr(v)), ("capabilities", res.get("capabilities") ?? jrpc.empty()),
+            ("info", res.get("serverInfo") ?? jrpc.empty()), ("instructions", jrpc.jstr(jrpc.getStr(res, "instructions") ?? ""))])
+        hello.with { inout x -> x = h }
+        notify("notifications/initialized", jrpc.empty())?
+        ok(())
+    }
+}
+
+/// Starts a program that speaks MCP over its standard input and output and connects to it.
+///
+/// @param command the program (looked up in `PATH`) and `args` its arguments.
+/// @param env variables added to the environment the program inherits.
+/// @param timeout the most seconds to wait for the server, for each call.
+/// @param handlers what the client answers when the server asks (sampling, elicitation, roots).
+/// @param era `auto` (the default: modern, falling back to legacy), `modern` or `legacy`.
+/// @param logLevel the level of the log messages to ask for (modern era), or empty.
+/// @param quiet discard the program's standard error (it goes to this program's by default).
+public fun connectStdio(command: String, args: [String] = [], env: [String: String] = [:], timeout: Double = 30.0,
+    name: String = "suraes-mcp", version: String = "0.1.0", handlers: Handlers = Handlers(), era: String = "auto",
+    logLevel: String = "", quiet: Bool = false) -> Result[Client, McpError] {
+    let child = when proc.start(command, args, env=env, quiet=quiet) {
+        ok(c) -> c
+        err(e) -> return err(McpError.connect(e.message()))
+    }
+    let l = StdioLink(child=child)
+    task.spawnDetached { readLoop(l, handlers) }
+    let c = Client(link=some(l), pool=nil, handlers=handlers, info=Implementation(name=name, version=version).toJson(), extra=[:], timeout=timeout, logLevel=logLevel)
+    if let err(e) = c.negotiate(era) {
+        c.close()
+        return err(e)
+    }
+    ok(c)
+}
+
+/// Connects to the MCP endpoint at `url` (`http://host:port/mcp` or `https://…`).
+///
+/// @param headers sent with every request (an `Authorization` header, for example).
+/// @param timeout the most seconds to wait for the server, for each read.
+/// @param era `auto` (the default: modern, falling back to legacy), `modern` or `legacy`.
+public fun connectHttp(url: String, headers: [String: String] = [:], timeout: Double = 30.0,
+    name: String = "suraes-mcp", version: String = "0.1.0", handlers: Handlers = Handlers(), era: String = "auto",
+    logLevel: String = "") -> Result[Client, McpError] {
+    let u = wire.parseUrl(url) else {
+        return err(McpError.connect("`{url}` is not an http:// or https:// URL"))
+    }
+    let c = Client(link=nil, pool=some(httpc.pool(u, timeout)), handlers=handlers, info=Implementation(name=name, version=version).toJson(), extra=headers, timeout=timeout, logLevel=logLevel)
+    if let err(e) = c.negotiate(era) {
+        c.close()
+        return err(e)
+    }
+    ok(c)
+}

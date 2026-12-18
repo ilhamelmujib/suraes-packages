@@ -1,0 +1,419 @@
+// What the HTTP transports share: a connection that is plain TCP or TLS, a buffered
+// reader over it, and the HTTP/1.1 framing (heads, bodies with a length, chunks).
+import std.net
+import std.tls
+import std.json
+import proc
+
+/// A connection: TCP, or TLS over TCP. The two have the same methods in `std`; this
+/// makes them one type.
+public enum Wire {
+    /// A TCP connection.
+    plain(net.Conn)
+    /// A TLS connection.
+    secure(tls.TlsConn)
+    /// A connection to a started program.
+    stream(proc.Stream)
+
+    /// Adds the bytes that arrive to `buf`; 0 when the other side closed.
+    public fun readInto(inout buf: [UInt8], max: Int = 65536) -> Result[Int, Error] = when self {
+        .plain(c) -> c.readInto(&buf, max=max)
+        .secure(c) -> c.readInto(&buf, max=max)
+        .stream(c) -> c.readInto(&buf, max=max)
+    }
+
+    /// Sends all the bytes.
+    public fun write(bytes: [UInt8]) -> Result[(), Error] = when self {
+        .plain(c) -> c.write(bytes)
+        .secure(c) -> c.write(bytes)
+        .stream(c) -> c.write(bytes)
+    }
+
+    /// Sends the UTF-8 bytes of `text`.
+    public fun writeText(text: String) -> Result[(), Error] = when self {
+        .plain(c) -> c.writeText(text)
+        .secure(c) -> c.write(text.bytes())
+        .stream(c) -> c.writeText(text)
+    }
+
+    /// Waits until the connection can be read, at most `seconds`; whether it can.
+    public fun readable(seconds: Double) -> Bool = when self {
+        .plain(c) -> (c.wait(read=true, seconds=seconds).unwrapOr((true, false))).0
+        .secure(c) -> (c.wait(read=true, seconds=seconds).unwrapOr((true, false))).0
+        .stream(c) -> c.readable(seconds)
+    }
+
+    /// Limits each later read and write to `seconds` (0: no limit).
+    public fun setTimeout(seconds: Double) {
+        when self {
+            .plain(c) -> c.setTimeout(seconds)
+            .secure(c) -> c.setTimeout(seconds)
+            .stream(c) -> c.setTimeout(seconds)
+        }
+    }
+
+    /// Ends the connection in both directions, waking a task that reads it.
+    public fun shutdown() {
+        when self {
+            .plain(c) -> c.shutdown()
+            .secure(c) -> c.shutdown()
+            .stream(c) -> c.shutdown()
+        }
+    }
+
+    /// Closes the connection.
+    public fun close() {
+        when self {
+            .plain(c) -> c.close()
+            .secure(c) -> c.close()
+            .stream(c) -> c.close()
+        }
+    }
+}
+
+/// A buffered reader over a [Wire], owned by one task.
+public class Reader {
+    /// The connection.
+    public let wire: Wire
+    /// Bytes read and not yet used start at `pos`.
+    public buf: [UInt8] = []
+    /// Where the bytes not used yet start.
+    public pos: Int = 0
+    scanned: Int = 0
+
+    /// Reads more bytes into the buffer.
+    ///
+    /// @return false when the other side closed.
+    public fun fill() -> Result[Bool, Error] {
+        let n = wire.readInto(&buf)?
+        ok(n > 0)
+    }
+
+    /// Drops the bytes already used (called between messages).
+    public fun compact() {
+        if pos > 0 && pos == buf.count {
+            buf = []
+            pos = 0
+            scanned = 0
+        } else if pos > 262144 {
+            buf = buf[pos:]
+            scanned = 0
+            pos = 0
+        }
+    }
+
+    /// Bytes buffered and not used yet.
+    public fun available() -> Int = buf.count - pos
+
+    /// The head of a message (up to the blank line, without it) as text.
+    ///
+    /// @return `nil` when the other side closed before any byte of a head.
+    public fun readHead(limit: Int = 65536) -> Result[String?, Error] {
+        compact()
+        var from = if scanned > pos { scanned } else { pos }
+        loop {
+            // look for \r\n\r\n from `from`
+            var i = from
+            let end = buf.count - 3
+            while i < end {
+                if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+                    var bad = false
+                    let head = net.textOr(buf, pos, i, &bad)
+                    if bad {
+                        return err(Error.msg("http: the head is not UTF-8"))
+                    }
+                    pos = i + 4
+                    scanned = pos
+                    return ok(some(head))
+                }
+                i += 1
+            }
+            from = if end > pos { end } else { pos }
+            if buf.count - pos > limit {
+                return err(Error.msg("http: the head is too long"))
+            }
+            if !fill()? {
+                if buf.count == pos {
+                    return ok(nil)
+                }
+                return err(Error.msg("http: the connection closed in the middle of a head"))
+            }
+        }
+        ok(nil)
+    }
+
+    /// The next `n` bytes.
+    public fun readExact(n: Int) -> Result[[UInt8], Error] {
+        while buf.count - pos < n {
+            if !fill()? {
+                return err(Error.msg("http: the connection closed in the middle of a body"))
+            }
+        }
+        let out = buf[pos:pos + n]
+        pos += n
+        ok(out)
+    }
+
+    /// One line ending with `\n` (the `\n` and a `\r` before it are dropped); `nil` when the
+    /// other side closed with nothing left.
+    public fun readNl() -> Result[String?, Error] {
+        compact()
+        var from = pos
+        loop {
+            var i = from
+            let end = buf.count
+            while i < end {
+                if buf[i] == 10 {
+                    var stop = i
+                    if stop > pos && buf[stop - 1] == 13 {
+                        stop -= 1
+                    }
+                    var bad = false
+                    let line = net.textOr(buf, pos, stop, &bad)
+                    if bad {
+                        return err(Error.msg("a line is not UTF-8"))
+                    }
+                    pos = i + 1
+                    return ok(some(line))
+                }
+                i += 1
+            }
+            from = end
+            if buf.count - pos > 67108864 {
+                return err(Error.msg("a line is too long"))
+            }
+            if !fill()? {
+                return ok(nil)
+            }
+        }
+        ok(nil)
+    }
+
+    /// The next complete line ending with `\n` among the bytes already read, without
+    /// reading more; `nil` when there is none.
+    public fun tryNl() -> Result[String?, Error] {
+        var i = if scanned > pos { scanned } else { pos }
+        let end = buf.count
+        while i < end {
+            if buf[i] == 10 {
+                var stop = i
+                if stop > pos && buf[stop - 1] == 13 {
+                    stop -= 1
+                }
+                var bad = false
+                let line = net.textOr(buf, pos, stop, &bad)
+                if bad {
+                    return err(Error.msg("a line is not UTF-8"))
+                }
+                pos = i + 1
+                scanned = pos
+                return ok(some(line))
+            }
+            i += 1
+        }
+        scanned = end
+        compact()
+        ok(nil)
+    }
+
+    /// One line (up to `\r\n`, without it).
+    public fun readLine() -> Result[String, Error] {
+        var from = pos
+        loop {
+            var i = from
+            let end = buf.count - 1
+            while i < end {
+                if buf[i] == 13 && buf[i + 1] == 10 {
+                    var bad = false
+                    let line = net.textOr(buf, pos, i, &bad)
+                    if bad {
+                        return err(Error.msg("http: a line is not UTF-8"))
+                    }
+                    pos = i + 2
+                    return ok(line)
+                }
+                i += 1
+            }
+            from = if end > pos { end } else { pos }
+            if buf.count - pos > 65536 {
+                return err(Error.msg("http: a line is too long"))
+            }
+            if !fill()? {
+                return err(Error.msg("http: the connection closed in the middle of a line"))
+            }
+        }
+        ok("")
+    }
+
+    /// The next chunk of a chunked body; `nil` after the last one (its trailers are read).
+    public fun readChunk() -> Result[[UInt8]?, Error] {
+        let sizeLine = readLine()?
+        var hex = sizeLine
+        if let some((a, _)) = sizeLine.splitOnce(";") {
+            hex = a
+        }
+        let n = parseHex(hex.trim()) else {
+            return err(Error.msg("http: bad chunk size `{sizeLine}`"))
+        }
+        if n == 0 {
+            // trailers up to the blank line
+            loop {
+                let l = readLine()?
+                if l.isEmpty {
+                    break
+                }
+            }
+            return ok(nil)
+        }
+        let data = readExact(n)?
+        let _ = readLine()?
+        ok(some(data))
+    }
+
+    /// The rest of a chunked body.
+    public fun readChunked(limit: Int) -> Result[[UInt8], Error] {
+        var out: [UInt8] = []
+        loop {
+            let c = readChunk()? else { break }
+            out.addAll(c)
+            if out.count > limit {
+                return err(Error.msg("http: the body is too large"))
+            }
+        }
+        ok(out)
+    }
+}
+
+/// A new reader over `wire`.
+public fun reader(wire: Wire) -> Reader = Reader(wire=wire)
+
+/// The number written in hexadecimal by `s`.
+public fun parseHex(s: String) -> Int? {
+    if s.isEmpty {
+        return nil
+    }
+    var n = 0
+    for c in s.bytes() {
+        var d = 0
+        if c >= 48 && c <= 57 {
+            d = Int(c) - 48
+        } else if c >= 97 && c <= 102 {
+            d = Int(c) - 87
+        } else if c >= 65 && c <= 70 {
+            d = Int(c) - 55
+        } else {
+            return nil
+        }
+        n = n * 16 + d
+        if n > 0x7fffffff {
+            return nil
+        }
+    }
+    some(n)
+}
+
+/// The first line and the headers (names in lowercase; repeated ones joined with `, `) of a head.
+public struct Head {
+    /// The first line.
+    public first: String
+    /// The headers, with names in lowercase.
+    public headers: [String: String]
+}
+
+/// Splits a head into its first line and headers.
+public fun parseHead(text: String) -> Head? {
+    let lines = text.split("\r\n")
+    if lines.isEmpty {
+        return nil
+    }
+    var headers: [String: String] = [:]
+    var i = 1
+    while i < lines.count {
+        let l = lines[i]
+        if let some((k, v)) = l.splitOnce(":") {
+            let name = k.trim().lowercased()
+            let val = v.trim()
+            if let some(old) = headers.get(name) {
+                headers[name] = old + ", " + val
+            } else {
+                headers[name] = val
+            }
+        }
+        i += 1
+    }
+    some(Head(first=lines[0], headers=headers))
+}
+
+/// A URL split into its parts.
+public struct Url {
+    /// Whether it is TLS.
+    public secure: Bool
+    /// The host name.
+    public host: String
+    /// The port.
+    public port: Int
+    /// The path.
+    public path: String
+    /// `host:port`, for connecting.
+    public fun address() -> String = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+    /// The value of the `Host` header.
+    public fun hostHeader() -> String {
+        let h = if host.contains(":") { "[{host}]" } else { host }
+        if (secure && port == 443) || (!secure && port == 80) {
+            return h
+        }
+        "{h}:{port}"
+    }
+}
+
+/// Splits `http://host:port/path` or `https://…`.
+public fun parseUrl(url: String) -> Url? {
+    var rest = ""
+    var secure = false
+    if url.startsWith("http://") {
+        rest = url[7:]
+    } else if url.startsWith("https://") {
+        rest = url[8:]
+        secure = true
+    } else {
+        return nil
+    }
+    var hostPort = rest
+    var path = "/"
+    if let some(i) = rest.find("/") {
+        hostPort = rest[:i]
+        path = rest[i:]
+    }
+    if hostPort.contains("@") {
+        return nil
+    }
+    var host = hostPort
+    var port = if secure { 443 } else { 80 }
+    if hostPort.startsWith("[") {
+        let close = hostPort.find("]") else { return nil }
+        host = hostPort[1:close]
+        let after = hostPort[close + 1:]
+        if after.startsWith(":") {
+            port = after[1:].parseInt().ok() ?? -1
+        }
+    } else if let some(i) = hostPort.find(":") {
+        host = hostPort[:i]
+        port = hostPort[i + 1:].parseInt().ok() ?? -1
+    }
+    if host.isEmpty || port <= 0 || port > 65535 {
+        return nil
+    }
+    some(Url(secure=secure, host=host, port=port, path=path))
+}
+
+/// Opens a connection to the URL's host.
+public fun open(url: Url, timeout: Double) -> Result[Wire, Error] {
+    if url.secure {
+        let c = tls.connect(url.address(), tls.Config(serverName=url.host))?
+        c.setTimeout(timeout)
+        return ok(Wire.secure(c))
+    }
+    let c = net.connect(url.address(), timeout=timeout)?
+    c.setTimeout(timeout)
+    ok(Wire.plain(c))
+}

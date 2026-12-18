@@ -1,0 +1,343 @@
+// Starts a program with its standard input and output connected to one socket, which
+// the client then reads and writes like any connection. (A socket pair, not two pipes:
+// the runtime waits for sockets without blocking a thread.)
+import std.fs
+import std.net
+import std.time
+import std.unsafe as mem
+
+@extern("malloc")
+unsafe fun cMalloc(n: Int) -> *UInt8
+@extern("free")
+unsafe fun cFree(p: *UInt8)
+
+/// A copy of `s` in C memory, ending with a zero byte.
+unsafe fun cStrdup(s: String) -> *UInt8 {
+    let b = s.bytes()
+    let p = cMalloc(b.count + 1)
+    var i = 0
+    while i < b.count {
+        p.offset(i).write(b[i])
+        i += 1
+    }
+    p.offset(b.count).write(0)
+    p
+}
+@extern("socketpair")
+unsafe fun cSocketpair(domain: Int32, kind: Int32, proto: Int32, fds: *Int32) -> Int32
+@extern("fcntl")
+unsafe fun cFcntl(fd: Int32, cmd: Int32, arg: Int32) -> Int32
+@extern("close")
+unsafe fun cClose(fd: Int32) -> Int32
+@extern("posix_spawn_file_actions_init")
+unsafe fun faInit(fa: *UInt8) -> Int32
+@extern("posix_spawn_file_actions_destroy")
+unsafe fun faDestroy(fa: *UInt8) -> Int32
+@extern("posix_spawn_file_actions_adddup2")
+unsafe fun faDup2(fa: *UInt8, fd: Int32, to: Int32) -> Int32
+@extern("posix_spawn_file_actions_addclose")
+unsafe fun faClose(fa: *UInt8, fd: Int32) -> Int32
+@extern("posix_spawn_file_actions_addopen")
+unsafe fun faOpen(fa: *UInt8, fd: Int32, path: *UInt8, flags: Int32, mode: Int32) -> Int32
+@extern("posix_spawnp")
+unsafe fun cSpawnp(pid: *Int32, file: *UInt8, fa: *UInt8, attr: *UInt8, argv: *UInt8, envp: *UInt8) -> Int32
+@extern("kill")
+unsafe fun cKill(pid: Int32, sig: Int32) -> Int32
+@extern("waitpid")
+unsafe fun cWaitpid(pid: Int32, status: *Int32, options: Int32) -> Int32
+@extern("sr_net_read_into")
+unsafe fun srReadInto(fd: Int, into: [UInt8], max: Int) -> Int
+@extern("sr_net_write")
+unsafe fun srWrite(fd: Int, bytes: [UInt8], from: Int, to: Int) -> Int
+@extern("sr_net_write_text")
+unsafe fun srWriteText(fd: Int, text: String, out: *Int) -> Bool
+@extern("sr_net_wait")
+unsafe fun srWait(fd: Int, events: Int, ms: Int) -> Int
+@extern("sr_net_timeout")
+unsafe fun srTimeout(fd: Int, secs: Double)
+@extern("sr_net_shutdown")
+unsafe fun srShutdown(fd: Int)
+@extern("sr_net_close")
+unsafe fun srClose(fd: Int)
+
+@cfg("macos")
+@extern("_NSGetEnviron")
+unsafe fun cEnviron() -> *UInt8
+
+/// One end of a connection to a child program: the same methods as `net.Conn`.
+public class Stream: Drop {
+    fd: Atomic[Int]
+
+    /// Adds the bytes that arrive to `buf`; 0 when the other side closed.
+    public fun readInto(inout buf: [UInt8], max: Int = 65536) -> Result[Int, Error] {
+        let fd = self.fd.load()
+        if fd < 0 {
+            return ok(0)
+        }
+        buf.append(0)
+        let _ = buf.removeLast()
+        unsafe {
+            let n = srReadInto(fd, buf, max)
+            if n < 0 {
+                return err(Error.msg(mem.transmute[String](-n)))
+            }
+            ok(n)
+        }
+    }
+
+    /// Sends all the bytes.
+    public fun write(bytes: [UInt8]) -> Result[(), Error] {
+        let fd = self.fd.load()
+        if fd < 0 {
+            return err(Error.msg("write failed: closed"))
+        }
+        unsafe {
+            let m = srWrite(fd, bytes, 0, bytes.count)
+            if m != 0 {
+                return err(Error.msg(mem.transmute[String](m)))
+            }
+        }
+        ok(())
+    }
+
+    /// Sends the UTF-8 bytes of `text`.
+    public fun writeText(text: String) -> Result[(), Error] {
+        let fd = self.fd.load()
+        if fd < 0 {
+            return err(Error.msg("write failed: closed"))
+        }
+        unsafe {
+            let p = cMalloc(8).cast[Int]()
+            p.write(0)
+            if !srWriteText(fd, text, p) {
+                let msg = mem.transmute[String](p.read())
+                cFree(p.cast[UInt8]())
+                return err(Error.msg(msg))
+            }
+            cFree(p.cast[UInt8]())
+        }
+        ok(())
+    }
+
+    /// Waits until it can be read, at most `seconds` (negative: without limit).
+    public fun readable(seconds: Double) -> Bool {
+        let fd = self.fd.load()
+        if fd < 0 {
+            return true
+        }
+        let ms = if seconds < 0.0 { -1 } else { Int(seconds * 1000.0) }
+        unsafe {
+            let r = srWait(fd, 1, ms)
+            if r < 0 {
+                return true
+            }
+            (r & 1) != 0
+        }
+    }
+
+    /// Limits each later read and write to `seconds` (0: no limit).
+    public fun setTimeout(seconds: Double) {
+        let fd = self.fd.load()
+        if fd >= 0 {
+            unsafe { srTimeout(fd, seconds) }
+        }
+    }
+
+    /// Ends the connection in both directions, waking a task that reads it.
+    public fun shutdown() {
+        let fd = self.fd.load()
+        if fd >= 0 {
+            unsafe { srShutdown(fd) }
+        }
+    }
+
+    /// Closes the socket.
+    public fun close() {
+        let fd = self.fd.load()
+        if fd >= 0 && self.fd.compareSwap(fd, -1) {
+            unsafe { srClose(fd) }
+        }
+    }
+
+    fun drop() {
+        self.close()
+    }
+}
+
+/// A program started with [start]: its connection and its process.
+public class Child: Drop {
+    /// The connection to its standard input and output.
+    public let stream: Stream
+    let pid: Int
+    let reaped: Atomic[Bool]
+
+    /// Whether the process has ended (and reaps it).
+    public fun exited() -> Bool {
+        if reaped.load() {
+            return true
+        }
+        unsafe {
+            let st = cMalloc(8).cast[Int32]()
+            let r = Int(cWaitpid(Int32(pid), st, Int32(1)))
+            cFree(st.cast[UInt8]())
+            if r == pid || r < 0 {
+                reaped.store(true)
+                return true
+            }
+        }
+        false
+    }
+
+    /// Ends the program the way a client should: closes its input, waits up to
+    /// `grace` seconds for it to exit, then asks it to stop (SIGTERM), then makes it.
+    public fun stop(grace: Double = 1.0) {
+        if reaped.load() {
+            stream.close()
+            return
+        }
+        stream.shutdown()
+        stream.close()
+        var waited = 0.0
+        while !exited() && waited < grace {
+            time.sleep(0.005)
+            waited += 0.005
+        }
+        if !exited() {
+            unsafe { cKill(Int32(pid), Int32(15)) }
+            waited = 0.0
+            while !exited() && waited < grace {
+                time.sleep(0.005)
+                waited += 0.005
+            }
+        }
+        if !exited() {
+            unsafe { cKill(Int32(pid), Int32(9)) }
+            while !exited() {
+                time.sleep(0.002)
+            }
+        }
+    }
+
+    fun drop() {
+        self.stop(grace=0.2)
+    }
+}
+
+/// An array of C strings ending with a null pointer: `words`.
+unsafe fun cArray(words: [String]) -> *UInt8 {
+    let a = cMalloc(8 * (words.count + 1)).cast[Int]()
+    var i = 0
+    for w in words {
+        a.offset(i).write(cStrdup(w).addr())
+        i += 1
+    }
+    a.offset(i).write(0)
+    a.cast[UInt8]()
+}
+
+unsafe fun freeArray(a: *UInt8) {
+    let p = a.cast[Int]()
+    var i = 0
+    loop {
+        let w = p.offset(i).read()
+        if w == 0 {
+            break
+        }
+        cFree(mem.ptr[UInt8](w))
+        i += 1
+    }
+    cFree(a)
+}
+
+/// The current environment as a C array.
+@cfg("macos")
+unsafe fun currentEnv() -> *UInt8 {
+    let envp = cEnviron().cast[Int]().read()
+    mem.ptr[UInt8](envp)
+}
+
+@cfg("linux")
+unsafe fun currentEnv() -> *UInt8 {
+    let bytes = fs.readBytes("/proc/self/environ").unwrapOr([])
+    var words: [String] = []
+    var start = 0
+    var i = 0
+    while i < bytes.count {
+        if bytes[i] == 0 {
+            if i > start {
+                words.append(net.text(bytes, start, i) ?? "")
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    cArray(words)
+}
+
+@cfg("macos")
+fun ownsEnv() -> Bool = false
+
+@cfg("linux")
+fun ownsEnv() -> Bool = true
+
+/// Starts `command` with `args`, its standard input and output connected to the
+/// returned [Child]'s stream. Its standard error is the caller's, or `/dev/null` when
+/// `quiet`. `env` adds variables to the environment the child inherits.
+public fun start(command: String, args: [String], env: [String: String] = [:], quiet: Bool = false) -> Result[Child, Error] {
+    var argv: [String] = []
+    if env.isEmpty {
+        argv.append(command)
+        argv.addAll(args)
+    } else {
+        argv.append("env")
+        for (k, v) in env {
+            argv.append("{k}={v}")
+        }
+        argv.append(command)
+        argv.addAll(args)
+    }
+    unsafe {
+        let fds = cMalloc(8).cast[Int32]()
+        if cSocketpair(Int32(1), Int32(1), Int32(0), fds) != 0 {
+            cFree(fds.cast[UInt8]())
+            return err(Error.msg("cannot start `{command}`: no socket pair"))
+        }
+        let mine = Int(fds.read())
+        let theirs = Int(fds.offset(1).read())
+        cFree(fds.cast[UInt8]())
+        // the parent's end is not inherited
+        cFcntl(Int32(mine), Int32(2), Int32(1))
+        cFcntl(Int32(theirs), Int32(2), Int32(1))
+        let fa = cMalloc(512)
+        faInit(fa)
+        faDup2(fa, Int32(theirs), Int32(0))
+        faDup2(fa, Int32(theirs), Int32(1))
+        if quiet {
+            let nul = cStrdup("/dev/null")
+            faOpen(fa, Int32(2), nul, Int32(2), Int32(0))
+            cFree(nul)
+        }
+        let cargv = cArray(argv)
+        let cenv = currentEnv()
+        let pid = cMalloc(8).cast[Int32]()
+        pid.write(Int32(0))
+        let prog = if env.isEmpty { command } else { "env" }
+        let cprog = cStrdup(prog)
+        let rc = Int(cSpawnp(pid, cprog, fa, mem.ptr[UInt8](0), cargv, cenv))
+        cFree(cprog)
+        let child = Int(pid.read())
+        cFree(pid.cast[UInt8]())
+        faDestroy(fa)
+        cFree(fa)
+        freeArray(cargv)
+        if ownsEnv() {
+            freeArray(cenv)
+        }
+        cClose(Int32(theirs))
+        if rc != 0 {
+            cClose(Int32(mine))
+            return err(Error.msg("cannot start `{command}`: error {rc}"))
+        }
+        ok(Child(stream=Stream(fd=Atomic(mine)), pid=child, reaped=Atomic(false)))
+    }
+}

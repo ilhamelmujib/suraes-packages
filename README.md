@@ -69,6 +69,19 @@
       <code>v0.1.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mcp.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="mcp/">mcp</a></h3>
+      The Model Context Protocol: a server (stdio and HTTP) and a client, for both eras
+      of the protocol, tools, resources, prompts, progress, cancellation.
+      <br><br>
+      <b>More calls a second than the official SDKs of Rust, Go, TypeScript and Python</b>
+      in every workload measured on macOS.
+      <br><br>
+      <code>v0.1.0</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
 </table>
 
 ## Install
@@ -80,6 +93,7 @@ suraes add postgres
 suraes add mysql
 suraes add redis
 suraes add sqlite
+suraes add mcp
 ```
 
 `suraes add` picks the newest release that works with your suraes (`suraes add redis@0.2.1`
@@ -91,6 +105,7 @@ import pkg.postgres
 import pkg.mysql
 import pkg.redis
 import pkg.sqlite
+import pkg.mcp
 ```
 
 ## Why packages

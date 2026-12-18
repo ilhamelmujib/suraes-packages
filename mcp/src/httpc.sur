@@ -1,0 +1,229 @@
+// The client side of Streamable HTTP: POST a message, read a JSON body or a stream of
+// server-sent events, keep connections alive between requests.
+import std.net
+import std.task.{Mutex}
+import std.time
+import wire
+import wire.{Wire, Reader}
+
+/// The answer to a POST: its status and headers, and the body unless it was an event stream.
+public struct Response {
+    /// The HTTP status.
+    public status: Int
+    /// The headers, with names in lowercase.
+    public headers: [String: String]
+    /// The body.
+    public body: String
+}
+
+/// Connections to one origin, kept for the next request.
+public class Pool {
+    let url: wire.Url
+    let timeout: Double
+    idle: Mutex[[wire.Wire]] = Mutex([])
+
+    fun checkout() -> Result[Wire, Error] {
+        let w = idle.with { inout l -> l.removeLast() }
+        if let some(x) = w {
+            return ok(x)
+        }
+        wire.open(url, timeout)
+    }
+
+    fun give(w: Wire) {
+        idle.with { inout l -> l.append(w) }
+    }
+
+    /// The seconds each read waits.
+    public fun timeoutOf() -> Double = timeout
+
+    /// Closes every idle connection.
+    public fun close() {
+        let all = idle.with { inout l ->
+            let c = l
+            l.clear()
+            c
+        }
+        for w in all {
+            w.close()
+        }
+    }
+}
+
+/// A pool for `url`: its requests wait at most `timeout` seconds for each read.
+public fun pool(url: wire.Url, timeout: Double) -> Pool = Pool(url=url, timeout=timeout)
+
+/// The data of each event of the text of an event stream, with the part after the last
+/// blank line.
+public fun events(text: String) -> ([String], String) {
+    var out: [String] = []
+    var rest = text.replace("\r\n", "\n")
+    loop {
+        let cut = rest.find("\n\n") else { break }
+        let block = rest[:cut]
+        rest = rest[cut + 2:]
+        var data: [String] = []
+        for l in block.split("\n") {
+            if l.startsWith("data:") {
+                var d = l[5:]
+                if d.startsWith(" ") {
+                    d = d[1:]
+                }
+                data.append(d)
+            }
+        }
+        if !data.isEmpty {
+            out.append(data.join("\n"))
+        }
+    }
+    (out, rest)
+}
+
+/// Sends `body` to the URL and reads the answer. For an event stream, `onMessage` gets
+/// the data of each event (a JSON-RPC message) and returns true once it has seen the
+/// message it waits for, which ends the read and closes the stream (cancelling the
+/// request); for any other answer the body is in the [Response].
+public fun post(p: Pool, body: String, headers: [String: String], onMessage: (String) -> Bool) -> Result[Response, Error] {
+    var attempt = 0
+    loop {
+        let w = p.checkout()?
+        let reused = attempt == 0
+        let r = exchange(p, w, body, headers, onMessage)
+        when r {
+            ok((resp, keep)) -> {
+                if keep {
+                    p.give(w)
+                } else {
+                    w.close()
+                }
+                return ok(resp)
+            }
+            err(e) -> {
+                w.close()
+                // a connection kept from before may have been closed by the server: try again once
+                if attempt == 0 && e.message().contains("closed") {
+                    attempt += 1
+                    continue
+                }
+                if reused && attempt == 0 {
+                    return err(e)
+                }
+                return err(e)
+            }
+        }
+    }
+    err(Error.msg("unreachable"))
+}
+
+fun exchange(p: Pool, w: Wire, body: String, headers: [String: String], onMessage: (String) -> Bool) -> Result[(Response, Bool), Error] {
+    var head = "POST {p.url.path} HTTP/1.1\r\nHost: {p.url.hostHeader()}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {body.byteCount()}\r\n"
+    for (k, v) in headers {
+        head += "{k}: {v}\r\n"
+    }
+    head += "\r\n"
+    w.setTimeout(p.timeout)
+    w.writeText(head + body)?
+    let rd = Reader(wire=w)
+    let headText = rd.readHead()? else {
+        return err(Error.msg("http: the connection closed before an answer"))
+    }
+    let h = wire.parseHead(headText) else {
+        return err(Error.msg("http: bad response"))
+    }
+    let parts = h.first.split(" ")
+    if parts.count < 2 {
+        return err(Error.msg("http: bad status line `{h.first}`"))
+    }
+    let status = parts[1].parseInt()?
+    let ctype = (h.headers.get("content-type") ?? "").lowercased()
+    let chunked = (h.headers.get("transfer-encoding") ?? "").lowercased().contains("chunked")
+    var length: Int? = nil
+    if let some(cl) = h.headers.get("content-length") {
+        length = cl.parseInt().ok()
+    }
+    var keep = parts[0] == "HTTP/1.1" && (h.headers.get("connection") ?? "").lowercased() != "close"
+    if status == 202 || status == 204 || (length == some(0)) {
+        return ok((Response(status=status, headers=h.headers, body=""), keep))
+    }
+    if ctype.contains("text/event-stream") && status == 200 {
+        var pending = ""
+        var done = false
+        loop {
+            var piece: [UInt8] = []
+            if chunked {
+                let c = rd.readChunk()? else { break }
+                piece = c
+            } else if let some(n) = length {
+                // a fixed length: take all of it
+                piece = rd.readExact(n)?
+                done = true
+            } else {
+                // until the connection closes
+                let n = rd.available()
+                if n == 0 {
+                    if !rd.fill()? {
+                        keep = false
+                        break
+                    }
+                    continue
+                }
+                piece = rd.readExact(n)?
+                keep = false
+            }
+            pending += net.text(piece) ?? ""
+            let (evs, rest) = events(pending)
+            pending = rest
+            for e in evs {
+                if onMessage(e) {
+                    // the answer is here; what the server still sends is not wanted
+                    return ok((Response(status=status, headers=h.headers, body=""), chunked && false))
+                }
+            }
+            if done {
+                break
+            }
+        }
+        return ok((Response(status=status, headers=h.headers, body=""), keep && chunked))
+    }
+    var data: [UInt8] = []
+    if chunked {
+        data = rd.readChunked(268435456)?
+    } else if let some(n) = length {
+        data = rd.readExact(n)?
+    } else {
+        keep = false
+        loop {
+            if !rd.fill()? {
+                break
+            }
+        }
+        data = rd.readExact(rd.available())?
+    }
+    ok((Response(status=status, headers=h.headers, body=net.text(data) ?? ""), keep))
+}
+
+/// Ends a session with a DELETE request.
+public fun delete(p: Pool, headers: [String: String]) -> Result[Response, Error] {
+    let w = p.checkout()?
+    var head = "DELETE {p.url.path} HTTP/1.1\r\nHost: {p.url.hostHeader()}\r\nContent-Length: 0\r\nConnection: close\r\n"
+    for (k, v) in headers {
+        head += "{k}: {v}\r\n"
+    }
+    head += "\r\n"
+    w.setTimeout(p.timeout)
+    let sent = w.writeText(head)
+    if let err(e) = sent {
+        w.close()
+        return err(e)
+    }
+    let rd = Reader(wire=w)
+    let r = rd.readHead()
+    w.close()
+    var headText = ""
+    if let ok(t) = r {
+        headText = t ?? ""
+    }
+    let h = wire.parseHead(headText) ?? wire.Head(first="", headers=[:])
+    let parts = h.first.split(" ")
+    ok(Response(status=if parts.count > 1 { parts[1].parseInt().ok() ?? 0 } else { 0 }, headers=h.headers, body=""))
+}
