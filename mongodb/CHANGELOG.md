@@ -1,0 +1,37 @@
+# Changelog
+
+## 0.1.0
+
+The first release.
+
+- **BSON**: every type (double, string, document, array, binary, ObjectId, bool, date,
+  null, regex, int32, int64, timestamp, decimal128 as its 16 raw bytes, min/max key,
+  JavaScript, symbol), an encoder and a decoder that check what they read, and an ObjectId
+  generator.
+- **Extended JSON**, relaxed and canonical, both ways (`$oid`, `$date`, `$numberLong`, …).
+- **Your own structs**: `@derive(Json)` types are stored and read back
+  (`insertAs`, `findOneAs`, `findAllAs`, `Cursor.nextAs`); a text `_id` of 24 hex digits is
+  an ObjectId.
+- **The wire**: OP_MSG with a document sequence for inserts, updates and deletes, the
+  `hello` handshake, TCP, TLS (`tls=true`, `tlsCAFile`, `tlsInsecure`) and unix sockets.
+- **Login**: SCRAM-SHA-256 and SCRAM-SHA-1, with the salted password remembered for the
+  next connection of the pool.
+- **Connection strings**: hosts, credentials with `%` escapes, database, `authSource`,
+  `authMechanism`, `tls`, `replicaSet`, `directConnection`, the timeouts, the pool sizes,
+  `w`, `journal`, `wtimeoutMS`, `readPreference`, `readConcernLevel`, `retryWrites`,
+  `retryReads`. `mongodb+srv://` is refused with an explanation (suraes has no DNS SRV
+  lookup).
+- **A pool** of connections for programs with many tasks; the primary of a replica set is
+  found and found again after a failover.
+- **Reading and writing**: `insertOne`, `insertMany`, `find` (filter, projection, sort,
+  skip, limit, batchSize, hint) as a cursor with `getMore` and `killCursors`, `findOne`,
+  `updateOne`, `updateMany`, `replaceOne` with `upsert`, `deleteOne`, `deleteMany`,
+  `countDocuments`, `estimatedDocumentCount`, `distinct`, `findOneAndUpdate`,
+  `findOneAndReplace`, `findOneAndDelete`, `bulkWrite`, `aggregate`.
+- **Indexes** (create, list, drop), **collections and databases** (list, create with options,
+  drop), and `runCommand` for everything else.
+- **Sessions and transactions** on a replica set, with `withTransaction` retrying the
+  transient failures and the unknown commit results.
+- **Write concern, read concern and read preference**, per client and per collection.
+- **Retryable writes and reads**: a network failure or a `not primary` answer is retried
+  once, with the same transaction number.

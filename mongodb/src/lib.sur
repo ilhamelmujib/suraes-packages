@@ -1,0 +1,2329 @@
+//! A MongoDB driver: documents as BSON values or as your own `@derive(Json)` structs;
+//! insert, find (with a cursor), update, delete, aggregate, indexes, bulk writes,
+//! sessions and transactions, retryable writes, a [Pool] of connections for programs
+//! with many tasks. It speaks the OP_MSG wire protocol over TCP or TLS, logs in with
+//! SCRAM-SHA-256 or SCRAM-SHA-1, in suraes, with no C library.
+//!
+//! ```
+//! import pkg.mongodb
+//!
+//! @derive(Json)
+//! struct User {
+//!     _id: String = ""
+//!     name: String
+//!     age: Int
+//! }
+//!
+//! fun main() -> Result[(), Error] {
+//!     let client = mongodb.connect("mongodb://127.0.0.1:27017")?
+//!     let users = client.database("app").collection("users")
+//!     users.insertAs(User(name="Ani", age=31))?
+//!     let found = users.findOneAs[User]([("name", .string("Ani"))])?
+//!     print(found)
+//!     ok(())
+//! }
+//! ```
+//!
+//! Not supported: `mongodb+srv://` (suraes has no DNS SRV lookup: list the hosts),
+//! change streams, GridFS, client-side field-level encryption, wire compression, and
+//! the legacy authentication mechanisms (`MONGODB-X509`, `GSSAPI`, `PLAIN`, `MONGODB-AWS`).
+//! Reads always go to the primary (a `readPreference` is sent along for a `mongos`).
+
+import std.crypto
+import std.fs
+import std.json
+import std.net
+import std.record
+import std.task
+import std.time
+import std.tls
+import std.x509
+import bson
+import bson.{Bson, Doc, ObjectId, ObjectIdGen, newIdGen, scanBatch, putI32, putCString, putFields, putElementAt, patch, encodeInto, decodeAt,
+    plainJsonList, plainJsonAt, fromPlainJson, toPlainJson}
+import scram
+import uri.{Settings, parseUri, hostOf}
+
+// ---------- errors ----------
+/// What can go wrong talking to MongoDB.
+public enum MongoError: Error {
+    /// A server could not be reached, or did not accept the login.
+    connect(String)
+    /// The connection failed or timed out while a command was on its way.
+    io(String)
+    /// The server answered with an error: its code, its message and its error labels
+    /// (`RetryableWriteError`, `TransientTransactionError`, …).
+    server(Int, String, [String])
+    /// A write broke a unique index (server code 11000): the server's message.
+    duplicateKey(String)
+    /// The server sent bytes that are not a valid reply; the connection is closed.
+    protocol(String)
+    /// A document could not be turned into a value of the type asked for, or back.
+    decode(String)
+    /// The call is wrong: a bad URI, an empty list of documents, a missing field.
+    invalid(String)
+    /// The [Pool] is closed, or no connection was free in time.
+    pool(String)
+
+    fun message() -> String = when self {
+        .connect(m) -> "mongodb: cannot connect: {m}"
+        .io(m) -> "mongodb: {m}"
+        .server(code, m, _) -> "mongodb: server error {code}: {m}"
+        .duplicateKey(m) -> "mongodb: duplicate key: {m}"
+        .protocol(m) -> "mongodb: protocol error: {m}"
+        .decode(m) -> "mongodb: decode: {m}"
+        .invalid(m) -> "mongodb: {m}"
+        .pool(m) -> "mongodb: pool: {m}"
+    }
+
+    /// The server's error code, or 0 for an error that did not come from the server.
+    fun code() -> Int = when self {
+        .server(c, _, _) -> c
+        .duplicateKey(_) -> 11000
+        else -> 0
+    }
+
+    /// Whether the server labelled the error with `label`.
+    fun hasLabel(label: String) -> Bool = when self {
+        .server(_, _, labels) -> labels.contains(label)
+        else -> false
+    }
+
+    /// Whether a write that failed like this may be sent once more (a network error, or
+    /// a server that was not the primary, was shutting down, or said `RetryableWriteError`).
+    fun retryable() -> Bool = when self {
+        .io(_) -> true
+        .server(c, _, labels) -> labels.contains("RetryableWriteError") || isRetryableCode(c)
+        else -> false
+    }
+}
+
+/// The server codes of a retryable error (the retryable writes and reads specification).
+fun isRetryableCode(c: Int) -> Bool = when c {
+    6 | 7 | 89 | 91 | 189 | 262 | 9001 | 10107 | 11600 | 11602 | 13435 | 13436 -> true
+    else -> false
+}
+
+// ---------- helpers ----------
+
+fun lookup(fields: [(String, Bson)], key: String) -> Bson? {
+    for (k, v) in fields {
+        if k == key {
+            return some(v)
+        }
+    }
+    nil
+}
+
+fun hasKey(fields: [(String, Bson)], key: String) -> Bool {
+    for (k, _) in fields {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+fun labelsOf(fields: [(String, Bson)]) -> [String] {
+    var out: [String] = []
+    if let some(.array(items)) = lookup(fields, "errorLabels") {
+        for x in items {
+            if let some(s) = x.asString() {
+                out.append(s)
+            }
+        }
+    }
+    out
+}
+
+/// The error a reply carries, if it carries one: `ok: 0`, or a write error inside a
+/// reply that says `ok: 1`.
+fun errorOf(fields: [(String, Bson)]) -> MongoError? {
+    let okv = lookup(fields, "ok")
+    let good = (okv?.asDouble() ?? 0.0) == 1.0
+    if !good {
+        let code = lookup(fields, "code")?.asInt() ?? 0
+        let name = lookup(fields, "codeName")?.asString() ?? ""
+        let msg = lookup(fields, "errmsg")?.asString() ?? "the command failed"
+        if code == 11000 || code == 11001 || code == 12582 {
+            return some(MongoError.duplicateKey(msg))
+        }
+        return some(MongoError.server(code, if name == "" { msg } else { "{name}: {msg}" }, labelsOf(fields)))
+    }
+    if let some(.array(errs)) = lookup(fields, "writeErrors") {
+        if let some(first) = errs.first() {
+            let code = first.get("code")?.asInt() ?? 0
+            let msg = first.get("errmsg")?.asString() ?? "a write failed"
+            let index = first.get("index")?.asInt() ?? 0
+            if code == 11000 {
+                return some(MongoError.duplicateKey(msg))
+            }
+            return some(MongoError.server(code, "{msg} (document {index})", labelsOf(fields)))
+        }
+    }
+    if let some(wce) = lookup(fields, "writeConcernError") {
+        let code = wce.get("code")?.asInt() ?? 0
+        let msg = wce.get("errmsg")?.asString() ?? "the write concern was not satisfied"
+        return some(MongoError.server(code, msg, labelsOf(fields)))
+    }
+    nil
+}
+
+// ---------- the connection ----------
+
+/// What a command answered: the fields (the `cursor` of a cursor reply is taken out),
+/// and for a cursor reply its id, namespace, and where each document of its batch lies in `buf`.
+struct Reply {
+    buf: [UInt8]
+    fields: [(String, Bson)]
+    hasCursor: Bool
+    cursorId: Int
+    ns: String
+    starts: [Int]
+}
+
+/// What the servers of a deployment have in common, shared by the connections.
+class Shared {
+    let settings: Settings
+    /// hosts learned from the servers' `hello` (a replica set's members)
+    let known: Mutex[[String]] = Mutex([])
+    let lastGood: Mutex[[String]] = Mutex([])
+    /// salted passwords of past logins, by user, salt and rounds
+    let saltCache: Mutex[[String: String]] = Mutex([:])
+    let gen: ObjectIdGen
+    /// the logical sessions not in use: id and last transaction number
+    let sessions: Mutex[[SessionState]] = Mutex([])
+    let replica: Atomic[Bool] = Atomic(false)
+    let maxBatch: Atomic[Int] = Atomic(100000)
+    let maxMsg: Atomic[Int] = Atomic(48000000)
+}
+
+struct SessionState {
+    id: [UInt8]
+    txn: Int
+}
+
+fun newSessionState() -> SessionState {
+    var id = crypto.randomBytes(16)
+    // a random (version 4) UUID
+    id[6] = (id[6] & 15) | 64
+    id[8] = (id[8] & 63) | 128
+    SessionState(id=id, txn=0)
+}
+
+class Connection: Drop {
+    conn: net.Conn
+    sec: tls.TlsConn? = nil
+    addr: String = ""
+    broken: String = ""
+    reqId: Int = 1
+    maxBson: Int = 16777216
+    maxMsg: Int = 48000000
+    maxBatch: Int = 100000
+    /// a replica set member or a mongos: retryable writes and transactions work
+    replica: Bool = false
+    primary: Bool = false
+    wire: Int = 0
+    primaryAddr: String = ""
+    hosts: [String] = []
+    mechs: [String] = []
+    out: [UInt8] = []
+    spin: Double = 0.0001
+
+    fun drop() {
+        self.ioClose()
+    }
+
+    fun ioWrite(bytes: [UInt8]) -> Result[(), Error] = when self.sec {
+        some(t) -> t.write(bytes)
+        nil -> self.conn.write(bytes)
+    }
+
+    fun ioReadInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.readInto(&buf, max=max)
+        nil -> self.conn.readInto(&buf, max=max)
+    }
+
+    fun ioClose() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> self.conn.close()
+        }
+    }
+
+    fun close() {
+        self.broken = "the connection is closed"
+        self.ioClose()
+    }
+
+    fun fail(why: String) -> MongoError {
+        self.broken = "{why} (the connection was closed)"
+        self.ioClose()
+        MongoError.io(why)
+    }
+
+    /// Whether nothing the server sent is waiting (the server closing the connection,
+    /// for one).
+    fun alive() -> Bool {
+        if self.broken != "" {
+            return false
+        }
+        let w = when self.sec {
+            some(t) -> t.wait(read=true, write=false, seconds=0.0)
+            nil -> self.conn.wait(read=true, write=false, seconds=0.0)
+        }
+        when w {
+            ok((r, _)) -> !r
+            err(_) -> false
+        }
+    }
+
+    /// Reads one message: `[length][…]`.
+    fun readMessage() -> Result[[UInt8], MongoError] {
+        var b: [UInt8] = []
+        b.reserveCapacity(4096)
+        var want = 0
+        loop {
+            let max = if want == 0 { 65536 } else { want - b.count }
+            let n = when self.ioReadInto(&b, max) {
+                ok(n) -> n
+                err(e) -> return err(self.fail(e.message()))
+            }
+            if n == 0 {
+                return err(self.fail("the server closed the connection"))
+            }
+            if want == 0 && b.count >= 4 {
+                want = Int(b[0]) | (Int(b[1]) << 8) | (Int(b[2]) << 16) | (Int(b[3]) << 24)
+                if want < 21 || want > self.maxMsg + 1024 {
+                    return err(self.protocolError("a message of {want} bytes"))
+                }
+                b.reserveCapacity(want)
+            }
+            if want > 0 && b.count >= want {
+                break
+            }
+        }
+        ok(b)
+    }
+
+    fun protocolError(why: String) -> MongoError {
+        self.broken = "the connection is unusable after a protocol error"
+        self.ioClose()
+        MongoError.protocol(why)
+    }
+
+    /// Sends a command (an OP_MSG with a body section, and a document sequence when
+    /// `seqName` is not empty) and reads its reply.
+    fun exec(db: String, cmd: [(String, Bson)], extra: [(String, Bson)], seqName: String,
+        seq: [UInt8]) -> Result[Reply, MongoError] {
+        if self.broken != "" {
+            return err(MongoError.io(self.broken))
+        }
+        self.out.truncate(0)
+        let id = self.reqId
+        self.reqId += 1
+        putI32(&self.out, 0)
+        putI32(&self.out, id)
+        putI32(&self.out, 0)
+        putI32(&self.out, 2013)
+        putI32(&self.out, 0)
+        self.out.append(0)
+        let at = self.out.count
+        putI32(&self.out, 0)
+        for (k, v) in cmd {
+            putElementAt(&self.out, k, -1, v)
+        }
+        for (k, v) in extra {
+            putElementAt(&self.out, k, -1, v)
+        }
+        putElementAt(&self.out, "$db", -1, Bson.string(db))
+        self.out.append(0)
+        patch(&self.out, at, self.out.count - at)
+        if seqName != "" {
+            self.out.append(1)
+            let sat = self.out.count
+            putI32(&self.out, 0)
+            putCString(&self.out, seqName)
+            self.out.addAll(seq)
+            patch(&self.out, sat, self.out.count - sat)
+        }
+        patch(&self.out, 0, self.out.count)
+        if self.out.count > self.maxMsg + 16384 {
+            return err(MongoError.invalid("the command is {self.out.count} bytes, more than the server takes ({self.maxMsg})"))
+        }
+        if let err(e) = self.ioWrite(self.out) {
+            return err(self.fail(e.message()))
+        }
+        let msg = self.readMessage()?
+        if msg.count < 22 {
+            return err(self.protocolError("a short reply"))
+        }
+        let op = Int(msg[12]) | (Int(msg[13]) << 8) | (Int(msg[14]) << 16) | (Int(msg[15]) << 24)
+        if op != 2013 {
+            return err(self.protocolError("a reply with opcode {op}"))
+        }
+        // flags at 16..<20, then the sections: the body (kind 0) first
+        if msg[20] != 0 {
+            return err(self.protocolError("a reply whose first section is not a body"))
+        }
+        let b = when scanBatch(msg, 21) {
+            ok(b) -> b
+            err(e) -> return err(self.protocolError(e.message()))
+        }
+        if let some(e) = errorOf(b.fields) {
+            return err(e)
+        }
+        ok(Reply(buf=msg, fields=b.fields, hasCursor=b.hasCursor, cursorId=b.cursorId, ns=b.ns, starts=b.starts))
+    }
+}
+
+fun driverInfo(appName: String) -> Bson {
+    var f: [(String, Bson)] = []
+    if appName != "" {
+        f.append(("application", Bson.doc([("name", Bson.string(appName))])))
+    }
+    f.append(("driver", Bson.doc([("name", Bson.string("suraes-mongodb")), ("version", Bson.string("0.1.0"))])))
+    f.append(("os", Bson.doc([("type", Bson.string("unknown"))])))
+    Bson.doc(f)
+}
+
+/// Opens a connection to `addr`, says hello, and (when it is wanted) logs in.
+fun openAt(sh: Shared, addr: String, login: Bool) -> Result[Connection, MongoError] {
+    let s = sh.settings
+    let raw = when net.connect(addr, timeout=s.connectTimeout) {
+        ok(c) -> c
+        err(e) -> return err(MongoError.connect("{addr}: {e.message()}"))
+    }
+    raw.setTimeout(if s.socketTimeout > 0.0 { s.socketTimeout } else { s.connectTimeout.max(30.0) })
+    var sec: tls.TlsConn? = nil
+    if s.tls {
+        var roots: [x509.Cert] = []
+        if s.tlsCAFile != "" && !s.tlsInsecure {
+            let text = when fs.readText(s.tlsCAFile) {
+                ok(t) -> t
+                err(e) -> {
+                    raw.close()
+                    return err(MongoError.connect("tlsCAFile {s.tlsCAFile}: {e.message()}"))
+                }
+            }
+            roots = x509.parsePem(text)
+            if roots.isEmpty {
+                raw.close()
+                return err(MongoError.connect("tlsCAFile {s.tlsCAFile}: no certificates in it"))
+            }
+        }
+        let unix = addr.startsWith("/")
+        let cfg = tls.Config(serverName=if unix { "" } else { hostOf(addr) }, verifyChain=!s.tlsInsecure,
+            verifyName=!s.tlsInsecure && !unix, roots=roots)
+        sec = when tls.client(raw, cfg) {
+            ok(t) -> some(t)
+            err(e) -> {
+                raw.close()
+                return err(MongoError.connect("TLS: {e.message()}"))
+            }
+        }
+    }
+    let c = Connection(conn=raw, sec=sec, addr=addr)
+    var hello: [(String, Bson)] = [("hello", Bson.int32(1)), ("client", driverInfo(s.appName))]
+    if s.user != "" && s.authMechanism == "" {
+        hello.append(("saslSupportedMechs", Bson.string("{s.authSource}.{s.user}")))
+    }
+    let r = when c.exec("admin", hello, [], "", []) {
+        ok(r) -> r
+        err(e) -> {
+            c.close()
+            return err(MongoError.connect("{addr}: {e.message()}"))
+        }
+    }
+    let f = r.fields
+    c.maxBson = lookup(f, "maxBsonObjectSize")?.asInt() ?? 16777216
+    c.maxMsg = lookup(f, "maxMessageSizeBytes")?.asInt() ?? 48000000
+    c.maxBatch = lookup(f, "maxWriteBatchSize")?.asInt() ?? 100000
+    c.wire = lookup(f, "maxWireVersion")?.asInt() ?? 0
+    let setName = lookup(f, "setName")?.asString() ?? ""
+    let msg = lookup(f, "msg")?.asString() ?? ""
+    c.replica = setName != "" || msg == "isdbgrid"
+    c.primary = (lookup(f, "isWritablePrimary")?.asBool() ?? false) || msg == "isdbgrid"
+    c.primaryAddr = lookup(f, "primary")?.asString() ?? ""
+    if let some(.array(hs)) = lookup(f, "hosts") {
+        for h in hs {
+            if let some(t) = h.asString() {
+                c.hosts.append(t)
+            }
+        }
+    }
+    if let some(.array(ms)) = lookup(f, "saslSupportedMechs") {
+        for m in ms {
+            if let some(t) = m.asString() {
+                c.mechs.append(t)
+            }
+        }
+    }
+    if c.wire < 6 {
+        c.close()
+        return err(MongoError.connect("{addr}: the server is too old (wire version {c.wire}; MongoDB 3.6 or later is needed)"))
+    }
+    if login && s.user != "" && (c.primary || s.directConnection || !c.replica) {
+        if let err(e) = authenticate(sh, c) {
+            c.close()
+            return err(e)
+        }
+    }
+    ok(c)
+}
+
+fun authenticate(sh: Shared, c: Connection) -> Result[(), MongoError] {
+    let s = sh.settings
+    var mech = scram.Mech.sha256
+    if s.authMechanism == "SCRAM-SHA-1" {
+        mech = scram.Mech.sha1
+    } else if s.authMechanism == "SCRAM-SHA-256" {
+        mech = scram.Mech.sha256
+    } else if s.authMechanism != "" {
+        return err(MongoError.connect("the authentication mechanism {s.authMechanism} is not supported (SCRAM-SHA-256 and SCRAM-SHA-1 are)"))
+    } else if !c.mechs.contains("SCRAM-SHA-256") && c.mechs.contains("SCRAM-SHA-1") {
+        mech = scram.Mech.sha1
+    }
+    let nonce = scram.newNonce()
+    let first = scram.clientFirst(s.user, nonce)
+    let r1 = when c.exec(s.authSource, [("saslStart", Bson.int32(1)), ("mechanism", Bson.string(mech.name())),
+        ("payload", Bson.binary(0, first.bytes())), ("autoAuthorize", Bson.int32(1)),
+        ("options", Bson.doc([("skipEmptyExchange", Bson.bool(true))]))], [], "", []) {
+        ok(r) -> r
+        err(e) -> return err(MongoError.connect("login failed: {e.message()}"))
+    }
+    let convId = lookup(r1.fields, "conversationId")?.asInt() ?? 1
+    var serverFirst = ""
+    if let some(.binary(_, bs)) = lookup(r1.fields, "payload") {
+        serverFirst = net.text(bs) ?? ""
+    }
+    let cacheKey = "{mech.name()}:{s.user}:{scram.saltKeyOf(serverFirst)}"
+    let cachedHex = sh.saltCache.with { m -> m.get(cacheKey) ?? "" }
+    let cached = crypto.fromHex(cachedHex) ?? []
+    let fin = when scram.clientFinal(mech, s.user, s.password, nonce, serverFirst, cached) {
+        ok(f) -> f
+        err(why) -> return err(MongoError.connect("login failed: {why}"))
+    }
+    if cached.isEmpty {
+        let saltedHex = crypto.hex(fin.salted)
+        sh.saltCache.with { inout m -> m[cacheKey] = saltedHex }
+    }
+    let r2 = when c.exec(s.authSource, [("saslContinue", Bson.int32(1)), ("conversationId", Bson.int32(convId)),
+        ("payload", Bson.binary(0, fin.message.bytes()))], [], "", []) {
+        ok(r) -> r
+        err(e) -> return err(MongoError.connect("login failed: {e.message()}"))
+    }
+    var serverFinal = ""
+    if let some(.binary(_, bs)) = lookup(r2.fields, "payload") {
+        serverFinal = net.text(bs) ?? ""
+    }
+    if !scram.checkServerFinal(serverFinal, fin.serverSignature) {
+        return err(MongoError.connect("login failed: the server's signature is wrong"))
+    }
+    var done = lookup(r2.fields, "done")?.asBool() ?? false
+    var guardN = 0
+    while !done && guardN < 3 {
+        let r3 = when c.exec(s.authSource, [("saslContinue", Bson.int32(1)), ("conversationId", Bson.int32(convId)),
+            ("payload", Bson.binary(0, []))], [], "", []) {
+            ok(r) -> r
+            err(e) -> return err(MongoError.connect("login failed: {e.message()}"))
+        }
+        done = lookup(r3.fields, "done")?.asBool() ?? false
+        guardN += 1
+    }
+    if !done {
+        return err(MongoError.connect("login failed: the server did not finish the conversation"))
+    }
+    ok(())
+}
+
+/// Replaces what a mutex holds. (Assigning the list inside the closure leaks the old one.)
+fun setList(m: Mutex[[String]], items: [String]) {
+    m.with { inout l ->
+        l.truncate(0)
+        for x in items {
+            l.append(x)
+        }
+    }
+}
+
+fun addUnique(inout list: [String], x: String) {
+    if !list.contains(x) {
+        list.append(x)
+    }
+}
+
+/// Opens a connection to the server that takes writes: the last one that did, the
+/// seeds, then the members the servers told of.
+fun openPrimary(sh: Shared) -> Result[Connection, MongoError] {
+    let s = sh.settings
+    let until = time.now() + s.selectionTimeout
+    var lastErr = "no host to try"
+    var round = 0
+    loop {
+        var queue: [String] = []
+        let lg = sh.lastGood.with { l -> l.join(",") }
+        if lg != "" {
+            queue.append(lg)
+        }
+        for h in s.hosts {
+            addUnique(&queue, h)
+        }
+        let known = sh.known.with { l -> l.join(",") }
+        if known != "" {
+            for h in known.split(",") {
+                addUnique(&queue, h)
+            }
+        }
+        var i = 0
+        var hops = 0
+        while i < queue.count {
+            let addr = queue[i]
+            i += 1
+            when openAt(sh, addr, true) {
+                ok(c) -> {
+                    let direct = s.directConnection || (s.replicaSet == "" && !c.replica)
+                    if c.primary || direct {
+                        setList(sh.lastGood, [addr])
+                        if !c.hosts.isEmpty {
+                            setList(sh.known, c.hosts)
+                        }
+                        return ok(c)
+                    }
+                    if !c.hosts.isEmpty {
+                        setList(sh.known, c.hosts)
+                    }
+                    if c.primaryAddr != "" && c.primaryAddr != addr && hops < 8 {
+                        hops += 1
+                        queue.insert(i, c.primaryAddr)
+                    }
+                    lastErr = "{addr} is not the primary"
+                    c.close()
+                }
+                err(e) -> {
+                    lastErr = e.message()
+                    // a login that failed will fail on the other hosts as well
+                    if lastErr.contains("login failed") {
+                        return err(e)
+                    }
+                }
+            }
+        }
+        if time.now() >= until {
+            break
+        }
+        round += 1
+        time.sleep(if round < 5 { 0.05 } else { 0.25 })
+    }
+    err(MongoError.connect("no primary was found: {lastErr}"))
+}
+
+// ---------- the pool ----------
+
+/// A connection of a [Pool], when it was opened, and when it was last given back.
+class Slot {
+    client: Connection? = nil
+    opened: Double = 0.0
+    used: Double = 0.0
+}
+
+/// What a [Pool] holds at one moment ([Pool.stats]).
+public struct PoolStats {
+    /// The most connections.
+    size: Int
+    /// The connections open now, in use or not.
+    open: Int
+    /// The connections in use now.
+    inUse: Int
+    /// The connections opened since the pool was made.
+    opened: Int
+    /// How many times a caller waited because every connection was in use.
+    waited: Int
+}
+
+/// Connections to one deployment, shared by the tasks of a program: each call takes a
+/// connection that is not in use (opening one when there are fewer than the most),
+/// runs, and gives it back. The [Client] holds one.
+public class Pool {
+    let shared: Shared
+    let size: Int
+    let waitTimeout: Double
+    let maxIdle: Double
+    let slots: [Mutex[Slot]]
+    let busy: [Atomic[Bool]]
+    let waiting: Atomic[Int] = Atomic(0)
+    let wake: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nOpen: Atomic[Int] = Atomic(0)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nWaited: Atomic[Int] = Atomic(0)
+
+    fun claim() -> Int {
+        for i in 0..<self.size {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    fun giveBack(i: Int) {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                break
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                self.wake.send(i)
+                return
+            }
+        }
+        let _ = self.busy[i].compareSwap(true, false)
+    }
+
+    fun stopWaiting() {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                self.giveBack(self.wake.receive() ?? 0)
+                return
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                return
+            }
+        }
+    }
+
+    fun acquire() -> Result[Int, MongoError] {
+        let first = self.claim()
+        if first >= 0 {
+            return ok(first)
+        }
+        let _ = self.nWaited.add(1)
+        let until = time.now() + self.waitTimeout
+        let _ = self.waiting.add(1)
+        let i = self.claim()
+        if i >= 0 || self.closed.load() {
+            self.stopWaiting()
+            return if i >= 0 { ok(i) } else { err(MongoError.pool("the pool is closed")) }
+        }
+        var got = -1
+        if self.waitTimeout <= 0.0 {
+            got = self.wake.receive() ?? -1
+        } else {
+            var nap = 0.00005
+            while got < 0 {
+                select {
+                    j = self.wake.receive() -> { got = j ?? -1 }
+                    else -> {
+                        if time.now() >= until {
+                            self.stopWaiting()
+                            return err(MongoError.pool("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+                        }
+                        time.sleep(nap)
+                        nap = (nap * 2.0).min(0.001)
+                    }
+                }
+            }
+        }
+        if self.closed.load() {
+            self.giveBack(got)
+            return err(MongoError.pool("the pool is closed"))
+        }
+        ok(got)
+    }
+
+    fun discard(s: Slot) {
+        if let some(c) = s.client {
+            c.close()
+            s.client = nil
+            let _ = self.nOpen.add(-1)
+        }
+    }
+
+    /// Runs `body` with a connection of the pool, and gives the connection back when it
+    /// returns (also when it panics). Waits while every connection is in use.
+    public fun with[R](body: (Connection) -> Result[R, MongoError]) -> Result[R, MongoError] {
+        if self.closed.load() {
+            return err(MongoError.pool("the pool is closed"))
+        }
+        let i = self.acquire()?
+        defer {
+            self.giveBack(i)
+        }
+        self.slots[i].with { inout s ->
+            let now = time.now()
+            if let some(c) = s.client {
+                let old = self.maxIdle > 0.0 && now - s.used > self.maxIdle
+                if old || c.broken != "" || now - s.used > 1.0 && !c.alive() {
+                    self.discard(s)
+                }
+            }
+            if s.client == nil {
+                let c = openPrimary(self.shared)?
+                c.spin = 0.0
+                s.client = some(c)
+                s.opened = now
+                let _ = self.nOpen.add(1)
+                let _ = self.nOpened.add(1)
+            }
+            let c = s.client ?? panic("pool: no connection")
+            let r = body(c)
+            if c.broken != "" || self.closed.load() {
+                self.discard(s)
+            } else {
+                s.used = time.now()
+            }
+            r
+        }
+    }
+
+    public fun stats() -> PoolStats =
+        PoolStats(size=self.size, open=self.nOpen.load(), inUse=self.busy.filter { b -> b.load() }.count,
+            opened=self.nOpened.load(), waited=self.nWaited.load())
+
+    /// Closes the connections not in use now, and each one in use when it is given back.
+    public fun close() {
+        self.closed.store(true)
+        for i in 0..<self.size {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s -> self.discard(s) }
+                self.giveBack(i)
+            }
+        }
+    }
+}
+
+fun makePool(sh: Shared) -> Pool {
+    let s = sh.settings
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for _ in 0..<s.maxPoolSize {
+        slots.append(Mutex(Slot()))
+        busy.append(Atomic(false))
+    }
+    Pool(shared=sh, size=s.maxPoolSize, waitTimeout=s.waitTimeout, maxIdle=s.maxIdleTime, slots=slots, busy=busy,
+        wake=Channel[Int]())
+}
+
+// ---------- concerns and preferences ----------
+
+/// How many servers must have a write before it is answered.
+public struct WriteConcern {
+    /// the number of servers, or `majority`; empty: the server's default
+    w: String = ""
+    /// whether the write is in the journal
+    journal: Int = -1
+    timeoutMs: Int = 0
+
+    fun doc() -> [(String, Bson)] {
+        var f: [(String, Bson)] = []
+        if self.w != "" {
+            if let ok(n) = self.w.parseInt() {
+                f.append(("w", Bson.int32(n)))
+            } else {
+                f.append(("w", Bson.string(self.w)))
+            }
+        }
+        if self.journal >= 0 {
+            f.append(("j", Bson.bool(self.journal == 1)))
+        }
+        if self.timeoutMs > 0 {
+            f.append(("wtimeout", Bson.int32(self.timeoutMs)))
+        }
+        f
+    }
+
+    fun isEmpty() -> Bool = self.w == "" && self.journal < 0 && self.timeoutMs == 0
+}
+
+/// The server a read may be answered by.
+public enum ReadPreference {
+    primary
+    primaryPreferred
+    secondary
+    secondaryPreferred
+    nearest
+
+    fun mode() -> String = when self {
+        .primary -> "primary"
+        .primaryPreferred -> "primaryPreferred"
+        .secondary -> "secondary"
+        .secondaryPreferred -> "secondaryPreferred"
+        .nearest -> "nearest"
+    }
+
+    static fun parse(text: String) -> ReadPreference = when text {
+        "primaryPreferred" -> ReadPreference.primaryPreferred
+        "secondary" -> ReadPreference.secondary
+        "secondaryPreferred" -> ReadPreference.secondaryPreferred
+        "nearest" -> ReadPreference.nearest
+        else -> ReadPreference.primary
+    }
+}
+
+/// One command on its way.
+struct Call {
+    db: String
+    cmd: [(String, Bson)]
+    seqName: String = ""
+    seq: [UInt8] = []
+    /// 0: sent once; 1: a read (tried again once on a network error); 2: a retryable write
+    kind: Int = 0
+    session: Session? = nil
+    /// the commit or abort of a transaction: its write concern is sent
+    commit: Bool = false
+    /// a write: the write concern is added
+    write: Bool = false
+    /// a read: the read concern and preference are added
+    read: Bool = false
+    wc: WriteConcern = WriteConcern()
+    rc: String = ""
+    pref: ReadPreference = ReadPreference.primary
+}
+
+// ---------- the client ----------
+
+/// The write concern of a deployment's URI.
+fun concernOf(s: Settings) -> WriteConcern = WriteConcern(w=s.w, journal=s.journal, timeoutMs=s.wtimeoutMs)
+
+/// A connection to a deployment (a server, or a replica set) through a [Pool]: made by
+/// [connect]. Share one among all the tasks of a program.
+public class Client {
+    let shared: Shared
+    let pool: Pool
+
+    /// The database `name`.
+    public fun database(name: String) -> Database = Database(client=self, name=name, session=nil)
+
+    /// The database the connection string names (`mongodb://host/app`), or `test`.
+    public fun defaultDatabase() -> Database =
+        self.database(if self.shared.settings.database == "" { "test" } else { self.shared.settings.database })
+
+    /// Sends a command with the retries its kind allows.
+    fun send(call: Call) -> Result[Reply, MongoError] {
+        let s = self.shared.settings
+        var extra: [(String, Bson)] = []
+        var lsid: [UInt8] = []
+        var txnNo = 0
+        var implicit: SessionState? = nil
+        var inTxn = false
+        if let some(sess) = call.session {
+            lsid = sess.id
+            let d = sess.st.get()
+            if d.inTxn {
+                inTxn = true
+                txnNo = d.txn
+                if !d.started {
+                    sess.st.with { inout x -> x.started = true }
+                    extra.append(("startTransaction", Bson.bool(true)))
+                    if d.txnRc != "" {
+                        extra.append(("readConcern", Bson.doc([("level", Bson.string(d.txnRc))])))
+                    }
+                }
+                extra.append(("autocommit", Bson.bool(false)))
+            } else if call.kind == 2 && s.retryWrites && self.shared.replica.load() {
+                txnNo = sess.st.with { inout x ->
+                    x.txn += 1
+                    x.txn
+                }
+            }
+        } else if call.kind == 2 && s.retryWrites && self.shared.replica.load() {
+            var st = self.shared.sessions.with { inout l -> l.removeLast() } ?? newSessionState()
+            st.txn += 1
+            txnNo = st.txn
+            lsid = st.id
+            implicit = some(st)
+        }
+        if lsid.count > 0 {
+            extra.append(("lsid", Bson.doc([("id", Bson.binary(4, lsid))])))
+        }
+        if txnNo > 0 {
+            extra.append(("txnNumber", Bson.int64(txnNo)))
+        }
+        if call.write && (!inTxn || call.commit) {
+            let wc = if call.wc.isEmpty() { concernOf(s) } else { call.wc }
+            if !wc.isEmpty() {
+                extra.append(("writeConcern", Bson.doc(wc.doc())))
+            }
+        }
+        if call.read && !inTxn {
+            let level = if call.rc == "" { s.readConcern } else { call.rc }
+            if level != "" {
+                extra.append(("readConcern", Bson.doc([("level", Bson.string(level))])))
+            }
+        }
+        if call.read {
+            let pref = if call.pref == ReadPreference.primary { ReadPreference.parse(s.readPreference) } else { call.pref }
+            if pref != ReadPreference.primary {
+                extra.append(("$readPreference", Bson.doc([("mode", Bson.string(pref.mode()))])))
+            }
+        }
+        var attempt = 0
+        var result: Result[Reply, MongoError] = err(MongoError.invalid("not sent"))
+        loop {
+            result = self.pool.with { c -> c.exec(call.db, call.cmd, extra, call.seqName, call.seq) }
+            if let err(e) = result {
+                let again = attempt == 0 && !inTxn && e.retryable() &&
+                    ((call.kind == 1 && s.retryReads) || (call.kind == 2 && txnNo > 0))
+                if again {
+                    attempt += 1
+                    continue
+                }
+            }
+            break
+        }
+        if let some(st) = implicit {
+            self.shared.sessions.with { inout l -> l.append(st) }
+        }
+        result
+    }
+
+    /// Runs any command on database `db` and returns the reply's fields.
+    ///
+    /// ```
+    /// let r = client.runCommand("admin", [("ping", .int32(1))])?
+    /// ```
+    public fun runCommand(db: String, cmd: [(String, Bson)]) -> Result[[(String, Bson)], MongoError] {
+        let r = self.send(Call(db=db, cmd=cmd))?
+        ok(r.fields)
+    }
+
+    /// Whether the deployment answers.
+    public fun ping() -> Result[(), MongoError] {
+        let _ = self.runCommand("admin", [("ping", Bson.int32(1))])?
+        ok(())
+    }
+
+    /// The names of the databases.
+    public fun listDatabaseNames() -> Result[[String], MongoError] {
+        let r = self.runCommand("admin", [("listDatabases", Bson.int32(1)), ("nameOnly", Bson.bool(true))])?
+        var out: [String] = []
+        if let some(.array(items)) = lookup(r, "databases") {
+            for x in items {
+                if let some(n) = x.get("name")?.asString() {
+                    out.append(n)
+                }
+            }
+        }
+        ok(out)
+    }
+
+    /// Drops database `name`.
+    public fun dropDatabase(name: String) -> Result[(), MongoError] {
+        let _ = self.runCommand(name, [("dropDatabase", Bson.int32(1))])?
+        ok(())
+    }
+
+    /// Starts a session (for a transaction, or for operations that should be ordered).
+    public fun startSession() -> Session {
+        let st = newSessionState()
+        Session(client=self, id=st.id, st=Mutex(SessData()))
+    }
+
+    /// Runs `body` with a new session and ends the session when it returns.
+    public fun withSession[R](body: (Session) -> Result[R, MongoError]) -> Result[R, MongoError] {
+        let s = self.startSession()
+        defer {
+            s.end()
+        }
+        body(s)
+    }
+
+    /// Closes the sockets of the idle connections without telling the pool, as a network
+    /// failure would: the next call finds them broken (the tests of retries use it).
+    public fun severConnections() {
+        for i in 0..<self.pool.size {
+            self.pool.slots[i].with { inout s ->
+                if let some(c) = s.client {
+                    c.ioClose()
+                }
+            }
+        }
+    }
+
+    /// The connections the client has open and used.
+    public fun poolStats() -> PoolStats = self.pool.stats()
+
+    /// Ends the sessions the client made and closes its connections.
+    public fun close() {
+        var ids: [Bson] = []
+        let live = self.shared.sessions.get()
+        for st in live {
+            ids.append(Bson.doc([("id", Bson.binary(4, st.id))]))
+        }
+        if !ids.isEmpty && self.shared.replica.load() {
+            let _ = self.send(Call(db="admin", cmd=[("endSessions", Bson.array(ids))]))
+        }
+        self.pool.close()
+    }
+}
+
+/// Connects to a deployment with a connection string (`mongodb://[user:password@]host[:port][,host…]/[db][?options]`):
+/// opens one connection to check it, finds the primary, and logs in. `MONGO_URL`-style
+/// strings work as they are.
+///
+/// ```
+/// let client = mongodb.connect("mongodb://app:secret@db1:27017,db2:27017/shop?replicaSet=rs0&tls=true")?
+/// ```
+///
+/// The options of the string are listed at [uri.parseUri]; `maxPoolSize` (100) is how many
+/// connections the client opens at most.
+public fun connect(uri: String = "mongodb://127.0.0.1:27017") -> Result[Client, MongoError] =
+    when parseUri(uri) {
+    ok(s) -> connectWith(s)
+    err(why) -> err(MongoError.invalid(why))
+}
+
+/// Connects with [Settings] built in code.
+public fun connectWith(s: Settings) -> Result[Client, MongoError] {
+    let sh = Shared(settings=s, gen=newIdGen())
+    let pool = makePool(sh)
+    pool.with { c ->
+        sh.replica.store(c.replica)
+        sh.maxBatch.store(c.maxBatch)
+        sh.maxMsg.store(c.maxMsg)
+        ok(())
+    }?
+    ok(Client(shared=sh, pool=pool))
+}
+
+// ---------- sessions and transactions ----------
+
+/// A logical session: the commands sent with it belong to one conversation of the
+/// server, and a transaction runs inside it (transactions need a replica set).
+///
+/// ```
+/// client.withSession { s ->
+///     let orders = s.database("shop").collection("orders")
+///     s.withTransaction { _ ->
+///         orders.insertOne([("sku", .string("a1"))])?
+///         ok(())
+///     }
+/// }
+/// ```
+public class Session {
+    let client: Client
+    let id: [UInt8]
+    let st: Mutex[SessData]
+
+    /// A database whose commands run in this session.
+    public fun database(name: String) -> Database = Database(client=self.client, name=name, session=some(self))
+
+    /// Begins a transaction.
+    ///
+    /// @param readConcern the read concern of the transaction's reads (`snapshot`, `majority`, …)
+    /// @param writeConcern the `w` of its commit (`majority`, …)
+    public fun startTransaction(readConcern: String = "", writeConcern: String = "") -> Result[(), MongoError] {
+        if self.st.get().inTxn {
+            return err(MongoError.invalid("a transaction is already in progress"))
+        }
+        if !self.client.shared.replica.load() {
+            return err(MongoError.invalid("transactions need a replica set or a mongos"))
+        }
+        self.st.with { inout x ->
+            x.txn += 1
+            x.inTxn = true
+            x.started = false
+            x.txnRc = readConcern
+            x.txnWc = WriteConcern(w=writeConcern)
+        }
+        ok(())
+    }
+
+    fun finish() {
+        self.st.with { inout x ->
+            x.inTxn = false
+            x.started = false
+        }
+    }
+
+    /// Commits the transaction (tried again when the network failed or the result is not known).
+    public fun commit() -> Result[(), MongoError] {
+        let d = self.st.get()
+        if !d.inTxn {
+            return err(MongoError.invalid("no transaction is in progress"))
+        }
+        if !d.started {
+            self.finish()
+            return ok(())
+        }
+        var wc = d.txnWc
+        var last: MongoError = MongoError.invalid("not sent")
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                // the server may have committed already: ask for a majority this time
+                wc = WriteConcern(w="majority", journal=wc.journal, timeoutMs=wc.timeoutMs)
+            }
+            let r = self.client.send(Call(db="admin", cmd=[("commitTransaction", Bson.int32(1))], session=some(self),
+                write=true, commit=true, wc=wc))
+            when r {
+                ok(_) -> {
+                    self.finish()
+                    return ok(())
+                }
+                err(e) -> {
+                    last = e
+                    if !(e.retryable() || e.hasLabel("UnknownTransactionCommitResult")) {
+                        break
+                    }
+                }
+            }
+        }
+        self.finish()
+        err(last)
+    }
+
+    /// Rolls the transaction back.
+    public fun abort() -> Result[(), MongoError] {
+        let d = self.st.get()
+        if !d.inTxn {
+            return err(MongoError.invalid("no transaction is in progress"))
+        }
+        var res: Result[(), MongoError] = ok(())
+        if d.started {
+            let r = self.client.send(Call(db="admin", cmd=[("abortTransaction", Bson.int32(1))], session=some(self),
+                write=true, commit=true, wc=d.txnWc))
+            if let err(e) = r {
+                // a transaction the server already forgot is as good as aborted
+                if e.code() != 251 && e.code() != 244 {
+                    res = err(e)
+                }
+            }
+        }
+        self.finish()
+        res
+    }
+
+    /// Runs `body` in a transaction and commits it; rolls back when `body` fails. A
+    /// transient failure (a write conflict, a lost connection) runs `body` again, up to
+    /// 120 seconds, so `body` must be safe to run more than once. The commit is retried
+    /// when its result is unknown.
+    public fun withTransaction[R](body: (Session) -> Result[R, MongoError], readConcern: String = "",
+        writeConcern: String = "") -> Result[R, MongoError] {
+        let until = time.now() + 120.0
+        loop {
+            self.startTransaction(readConcern=readConcern, writeConcern=writeConcern)?
+            let r = body(self)
+            when r {
+                ok(v) -> {
+                    when self.commit() {
+                        ok(_) -> return ok(v)
+                        err(e) -> {
+                            if e.hasLabel("TransientTransactionError") && time.now() < until {
+                                continue
+                            }
+                            return err(e)
+                        }
+                    }
+                }
+                err(e) -> {
+                    let _ = self.abort()
+                    if e.hasLabel("TransientTransactionError") && time.now() < until {
+                        continue
+                    }
+                    return err(e)
+                }
+            }
+        }
+    }
+
+    /// Ends the session (a transaction still open is rolled back).
+    public fun end() {
+        let d = self.st.get()
+        if d.ended {
+            return
+        }
+        self.st.with { inout x -> x.ended = true }
+        if d.inTxn {
+            let _ = self.abort()
+        }
+    }
+}
+
+/// The part of a [Session] that changes.
+struct SessData {
+    txn: Int = 0
+    inTxn: Bool = false
+    started: Bool = false
+    ended: Bool = false
+    txnWc: WriteConcern = WriteConcern()
+    txnRc: String = ""
+}
+
+// ---------- results ----------
+
+/// What [Collection.insertOne] returns.
+public struct InsertOneResult {
+    insertedId: Bson
+}
+
+/// What [Collection.insertMany] returns.
+public struct InsertManyResult {
+    insertedIds: [Bson]
+    insertedCount: Int
+}
+
+/// What the update and replace calls return.
+public struct UpdateResult {
+    matchedCount: Int
+    modifiedCount: Int
+    /// the `_id` of the document an upsert made
+    upsertedId: Bson?
+    upsertedCount: Int
+}
+
+/// What the delete calls return.
+public struct DeleteResult {
+    deletedCount: Int
+}
+
+/// What [Collection.bulkWrite] returns.
+public struct BulkWriteResult {
+    insertedCount: Int
+    matchedCount: Int
+    modifiedCount: Int
+    deletedCount: Int
+    upsertedCount: Int
+    /// the `_id`s of the upserts, with the index of the operation that made each
+    upsertedIds: [(Int, Bson)]
+}
+
+/// One operation of a [Collection.bulkWrite].
+public enum WriteModel {
+    insertOne(Doc)
+    /// filter, update, upsert
+    updateOne(Doc, Doc, Bool)
+    updateMany(Doc, Doc, Bool)
+    /// filter, replacement, upsert
+    replaceOne(Doc, Doc, Bool)
+    deleteOne(Doc)
+    deleteMany(Doc)
+}
+
+/// An index to create.
+public struct IndexModel {
+    /// the fields and their direction: `[("age", .int32(1)), ("name", .int32(-1))]`
+    keys: Doc
+    /// empty: made from the keys (`age_1_name_-1`)
+    name: String = ""
+    unique: Bool = false
+    sparse: Bool = false
+    /// delete documents this many seconds after the time in the field (a TTL index); -1: none
+    expireAfterSeconds: Int = -1
+    partialFilter: Doc = []
+}
+
+fun indexName(keys: Doc) -> String {
+    var parts: [String] = []
+    for (k, v) in keys {
+        let dir = when v {
+            .string(s) -> s
+            else -> (v.asInt() ?? 1).toString()
+        }
+        parts.append("{k}_{dir}")
+    }
+    parts.join("_")
+}
+
+fun docOf[T: Json](value: T) -> Result[Doc, MongoError] {
+    var d = when fromPlainJson(json.encode(value)) {
+        ok(d) -> d
+        err(e) -> return err(MongoError.decode(e.message()))
+    }
+    // an `_id: String = ""` that was left empty: the server makes the id
+    if let some((k, .string(s))) = d.first() {
+        if k == "_id" && s == "" {
+            d.remove(0)
+        }
+    }
+    ok(d)
+}
+
+fun decodeAs[T: Json](text: String) -> Result[T, MongoError] = when json.decode[T](text) {
+    ok(v) -> ok(v)
+    err(e) -> err(MongoError.decode(e.message()))
+}
+
+// ---------- databases ----------
+
+/// A database of a [Client] (or of a [Session], whose commands then run in it).
+public class Database {
+    let client: Client
+    let name: String
+    let session: Session?
+
+    /// The collection `name` of the database.
+    public fun collection(name: String) -> Collection =
+        Collection(client=self.client, db=self.name, name=name, session=self.session, wc=WriteConcern(), rc="",
+            pref=ReadPreference.primary)
+
+    /// Runs a command of this database and returns the reply's fields.
+    public fun runCommand(cmd: [(String, Bson)]) -> Result[[(String, Bson)], MongoError] {
+        let r = self.client.send(Call(db=self.name, cmd=cmd, session=self.session))?
+        ok(r.fields)
+    }
+
+    /// The collections: a document for each, with its `name`, `type` and `options`.
+    public fun listCollections(filter: Doc = []) -> Result[[Doc], MongoError] {
+        let r = self.client.send(Call(db=self.name, kind=1, read=true, session=self.session,
+            cmd=[("listCollections", Bson.int32(1)), ("filter", Bson.doc(filter)), ("cursor", Bson.doc([]))]))?
+        let cur = Cursor(client=self.client, db=self.name, coll="$cmd.listCollections", id=r.cursorId, buf=r.buf,
+            starts=r.starts, session=self.session)
+        cur.all()
+    }
+
+    /// The names of the collections.
+    public fun listCollectionNames() -> Result[[String], MongoError] {
+        let docs = self.listCollections()?
+        var out: [String] = []
+        for d in docs {
+            if let some(n) = lookup(d, "name")?.asString() {
+                out.append(n)
+            }
+        }
+        ok(out)
+    }
+
+    /// Creates a collection (they are made by the first insert anyway; this sets options).
+    ///
+    /// @param capped a collection of fixed `size` bytes (and at most `max` documents, when not 0)
+    /// @param validator a `$jsonSchema` or a query every document must match
+    public fun createCollection(name: String, capped: Bool = false, size: Int = 0, max: Int = 0,
+        validator: Doc = []) -> Result[(), MongoError] {
+        var cmd: Doc = [("create", Bson.string(name))]
+        if capped {
+            cmd.append(("capped", Bson.bool(true)))
+            cmd.append(("size", Bson.int64(size)))
+            if max > 0 {
+                cmd.append(("max", Bson.int64(max)))
+            }
+        }
+        if !validator.isEmpty {
+            cmd.append(("validator", Bson.doc(validator)))
+        }
+        let _ = self.client.send(Call(db=self.name, cmd=cmd, session=self.session))?
+        ok(())
+    }
+
+    /// Drops the database.
+    public fun drop() -> Result[(), MongoError] {
+        let _ = self.runCommand([("dropDatabase", Bson.int32(1))])?
+        ok(())
+    }
+}
+
+// ---------- cursors ----------
+
+/// The documents a query matches, read batch by batch: [next] one by one, or [all] at
+/// once. The server keeps the cursor for 10 minutes of not being asked; [close] frees it
+/// (a cursor read to its end is closed already).
+public class Cursor: Drop {
+    let client: Client
+    let db: String
+    let coll: String
+    id: Int
+    buf: [UInt8]
+    starts: [Int]
+    let session: Session?
+    idx: Int = 0
+    batchSize: Int = 0
+    /// the most documents still to come (the query's `limit`), 0: no limit
+    remaining: Int = 0
+
+    fun drop() {
+        self.close()
+    }
+
+    /// Asks the server for the next batch; false when there is none.
+    fun refill() -> Result[Bool, MongoError] {
+        if self.id == 0 {
+            return ok(false)
+        }
+        var cmd: Doc = [("getMore", Bson.int64(self.id)), ("collection", Bson.string(self.coll))]
+        if self.batchSize > 0 {
+            cmd.append(("batchSize", Bson.int32(self.batchSize)))
+        }
+        let r = self.client.send(Call(db=self.db, cmd=cmd, session=self.session))?
+        self.buf = r.buf
+        self.starts = r.starts
+        self.idx = 0
+        self.id = r.cursorId
+        ok(true)
+    }
+
+    /// The next document, or `nil` at the end.
+    public fun next() -> Result[Doc?, MongoError] {
+        loop {
+            if self.idx < self.starts.count {
+                let at = self.starts[self.idx]
+                self.idx += 1
+                let (d, _) = when decodeAt(self.buf, at) {
+                    ok(x) -> x
+                    err(e) -> return err(MongoError.protocol(e.message()))
+                }
+                return ok(some(d))
+            }
+            if !self.refill()? {
+                return ok(nil)
+            }
+        }
+    }
+
+    /// The next document as a `T` (a struct with `@derive(Json)`), or `nil` at the end.
+    public fun nextAs[T: Json]() -> Result[T?, MongoError] {
+        loop {
+            if self.idx < self.starts.count {
+                let at = self.starts[self.idx]
+                self.idx += 1
+                let text = when plainJsonAt(self.buf, at) {
+                    ok(t) -> t
+                    err(e) -> return err(MongoError.protocol(e.message()))
+                }
+                return ok(some(decodeAs[T](text)?))
+            }
+            if !self.refill()? {
+                return ok(nil)
+            }
+        }
+    }
+
+    /// All the documents that are left.
+    public fun all() -> Result[[Doc], MongoError] {
+        var out: [Doc] = []
+        loop {
+            while self.idx < self.starts.count {
+                let at = self.starts[self.idx]
+                self.idx += 1
+                let (d, _) = when decodeAt(self.buf, at) {
+                    ok(x) -> x
+                    err(e) -> return err(MongoError.protocol(e.message()))
+                }
+                out.append(d)
+            }
+            if !self.refill()? {
+                break
+            }
+        }
+        ok(out)
+    }
+
+    /// All the documents that are left, as values of `T`.
+    public fun allAs[T: Json]() -> Result[[T], MongoError] {
+        var out: [T] = []
+        loop {
+            if self.idx < self.starts.count {
+                var body: [UInt8] = []
+                body.reserveCapacity(self.buf.count + self.starts.count * 2 + 16)
+                let rest = if self.idx == 0 { self.starts } else { self.starts[self.idx:] }
+                self.idx = self.starts.count
+                if let err(e) = plainJsonList(self.buf, rest, &body) {
+                    return err(MongoError.protocol(e.message()))
+                }
+                let s = net.text(body) ?? "[]"
+                let items = when json.decode[List[T]](s) {
+                    ok(v) -> v
+                    err(e) -> return err(MongoError.decode(e.message()))
+                }
+                if out.isEmpty {
+                    out = items
+                } else {
+                    out.addAll(items)
+                }
+            }
+            if !self.refill()? {
+                break
+            }
+        }
+        ok(out)
+    }
+
+    /// All the documents that are left, as values of `T`, a struct with `@derive(Record)`
+    /// (fields of text, integer, number or boolean type, or optionals of them): the
+    /// fastest way to read, as no text is made on the way.
+    public fun allRecords[T: record.Record]() -> Result[[T], MongoError] {
+        var out: [T] = []
+        let rd = BsonRecord(buf=[])
+        loop {
+            if self.idx < self.starts.count {
+                rd.buf = self.buf
+                out.reserveCapacity(out.count + self.starts.count - self.idx)
+                while self.idx < self.starts.count {
+                    rd.setDoc(self.starts[self.idx])
+                    self.idx += 1
+                    when T.fromRecord(rd) {
+                        ok(v) -> out.append(v)
+                        err(e) -> return err(MongoError.decode(e.message()))
+                    }
+                }
+                rd.buf = []
+            }
+            if !self.refill()? {
+                break
+            }
+        }
+        ok(out)
+    }
+
+    /// Frees the cursor on the server.
+    public fun close() {
+        if self.id != 0 {
+            let id = self.id
+            self.id = 0
+            let _ = self.client.send(Call(db=self.db, session=self.session,
+                cmd=[("killCursors", Bson.string(self.coll)), ("cursors", Bson.array([Bson.int64(id)]))]))
+        }
+    }
+}
+
+// ---------- flat structs, without JSON ----------
+
+/// A document read into a struct with `@derive(Record)`: each field from the element of
+/// its name, with no text made on the way.
+class BsonRecord: record.RecordReader {
+    buf: [UInt8]
+    /// the byte after the document's length, where its first element starts
+    first: Int = 0
+    end: Int = 0
+    /// the bytes of the names of the struct's fields, by position
+    names: [[UInt8]] = []
+
+    fun setDoc(at: Int) {
+        let n = Int(self.buf[at]) | (Int(self.buf[at + 1]) << 8) | (Int(self.buf[at + 2]) << 16) | (Int(self.buf[at + 3]) << 24)
+        self.first = at + 4
+        self.end = at + n - 1
+    }
+
+    /// The type of the element called `name` and the position of its value; -1 when the
+    /// document has no such element.
+    fun locate(at: Int, name: String) -> (Int, Int) {
+        while self.names.count <= at {
+            self.names.append([])
+        }
+        if self.names[at].isEmpty {
+            self.names[at] = name.bytes()
+        }
+        let want = self.names[at]
+        let buf = self.buf
+        var p = self.first
+        while p < self.end {
+            let t = Int(buf[p])
+            let k = p + 1
+            var q = k
+            while buf[q] != 0 {
+                q += 1
+            }
+            var same = q - k == want.count
+            if same {
+                var i = 0
+                while i < want.count {
+                    if buf[k + i] != want[i] {
+                        same = false
+                        break
+                    }
+                    i += 1
+                }
+            }
+            if same {
+                return (t, q + 1)
+            }
+            p = skipValue(buf, t, q + 1)
+            if p < 0 {
+                return (-1, 0)
+            }
+        }
+        (-1, 0)
+    }
+
+    fun fieldInt(at: Int, name: String) -> Result[Int, Error] {
+        let (t, v) = self.locate(at, name)
+        if t == 16 {
+            let x = Int(self.buf[v]) | (Int(self.buf[v + 1]) << 8) | (Int(self.buf[v + 2]) << 16) | (Int(self.buf[v + 3]) << 24)
+            return ok(if x >= 2147483648 { x - 4294967296 } else { x })
+        }
+        if t == 18 || t == 9 {
+            return ok(le64(self.buf, v))
+        }
+        if t == 1 {
+            let d = Double.fromBits(le64(self.buf, v))
+            if d == d.floor() && d.abs() < 9.0e18 {
+                return ok(Int(d))
+            }
+        }
+        err(Error.msg("field {name} is not an integer"))
+    }
+
+    fun fieldDouble(at: Int, name: String) -> Result[Double, Error] {
+        let (t, v) = self.locate(at, name)
+        if t == 1 {
+            return ok(Double.fromBits(le64(self.buf, v)))
+        }
+        if t == 16 {
+            return ok(Double(self.fieldInt(at, name)?))
+        }
+        if t == 18 {
+            return ok(Double(le64(self.buf, v)))
+        }
+        err(Error.msg("field {name} is not a number"))
+    }
+
+    fun fieldBool(at: Int, name: String) -> Result[Bool, Error] {
+        let (t, v) = self.locate(at, name)
+        if t == 8 {
+            return ok(self.buf[v] != 0)
+        }
+        err(Error.msg("field {name} is not a boolean"))
+    }
+
+    fun fieldText(at: Int, name: String) -> Result[String, Error] {
+        let (t, v) = self.locate(at, name)
+        if t == 2 {
+            let n = Int(self.buf[v]) | (Int(self.buf[v + 1]) << 8) | (Int(self.buf[v + 2]) << 16) | (Int(self.buf[v + 3]) << 24)
+            var bad = false
+            let s = net.textOr(self.buf, v + 4, v + 4 + n - 1, &bad)
+            if bad {
+                return err(Error.msg("field {name} is not UTF-8"))
+            }
+            return ok(s)
+        }
+        if t == 7 {
+            return ok(crypto.hex(self.buf[v:v + 12]))
+        }
+        err(Error.msg("field {name} is not text"))
+    }
+
+    fun fieldIsNull(at: Int, name: String) -> Result[Bool, Error] {
+        let (t, _) = self.locate(at, name)
+        ok(t == -1 || t == 10 || t == 6)
+    }
+}
+
+fun le32(buf: [UInt8], v: Int) -> Int {
+    let x = Int(buf[v]) | (Int(buf[v + 1]) << 8) | (Int(buf[v + 2]) << 16) | (Int(buf[v + 3]) << 24)
+    if x >= 2147483648 { x - 4294967296 } else { x }
+}
+
+fun le64(buf: [UInt8], v: Int) -> Int {
+    var x = 0
+    for i in 0..<8 {
+        x = x | (Int(buf[v + i]) << (8 * i))
+    }
+    x
+}
+
+/// The position after the value of type `t` that starts at `v`; -1 for a type that
+/// cannot be skipped.
+fun skipValue(buf: [UInt8], t: Int, v: Int) -> Int {
+    let n = le32(buf, v)
+    when t {
+        1 | 9 | 17 | 18 -> v + 8
+        2 | 13 | 14 -> v + 4 + n
+        3 | 4 | 15 -> v + n
+        5 -> v + 5 + n
+        6 | 10 | 127 | 255 -> v
+        7 -> v + 12
+        8 -> v + 1
+        16 -> v + 4
+        19 -> v + 16
+        11 -> {
+            var q = v
+            while buf[q] != 0 {
+                q += 1
+            }
+            q += 1
+            while buf[q] != 0 {
+                q += 1
+            }
+            q + 1
+        }
+        else -> -1
+    }
+}
+
+// ---------- collections ----------
+
+/// A collection of a database: the calls that read and write its documents. Made by
+/// [Database.collection]. The calls take documents as lists of fields
+/// (`[("age", .int32(31))]`, filters and updates too), or, with the `…As` names, as
+/// values of your own `@derive(Json)` structs.
+public class Collection {
+    let client: Client
+    let db: String
+    let name: String
+    let session: Session?
+    let wc: WriteConcern
+    let rc: String
+    let pref: ReadPreference
+
+    /// The collection with another write concern (`w`: a number or `majority`).
+    public fun withWriteConcern(w: String, journal: Bool = false, timeoutMs: Int = 0) -> Collection =
+        Collection(client=self.client, db=self.db, name=self.name, session=self.session,
+            wc=WriteConcern(w=w, journal=if journal { 1 } else { -1 }, timeoutMs=timeoutMs), rc=self.rc, pref=self.pref)
+
+    /// The collection with another read concern (`local`, `majority`, `snapshot`, …).
+    public fun withReadConcern(level: String) -> Collection =
+        Collection(client=self.client, db=self.db, name=self.name, session=self.session, wc=self.wc, rc=level,
+            pref=self.pref)
+
+    /// The collection with another read preference.
+    public fun withReadPreference(p: ReadPreference) -> Collection =
+        Collection(client=self.client, db=self.db, name=self.name, session=self.session, wc=self.wc, rc=self.rc,
+            pref=p)
+
+    fun call(cmd: Doc, kind: Int, write: Bool, read: Bool, seqName: String = "", seq: [UInt8] = []) -> Call =
+        Call(db=self.db, cmd=cmd, seqName=seqName, seq=seq, kind=kind, session=self.session, write=write, read=read,
+            wc=self.wc, rc=self.rc, pref=self.pref)
+
+    fun cmdName(command: String) -> (String, Bson) = (command, Bson.string(self.name))
+
+    // ---------- insert ----------
+
+    /// Adds `doc` to the collection; a missing `_id` is made (an ObjectId).
+    public fun insertOne(doc: Doc) -> Result[InsertOneResult, MongoError] {
+        let ids = self.insertDocs([doc], true)?
+        ok(InsertOneResult(insertedId=ids[0]))
+    }
+
+    /// Adds a value of a `@derive(Json)` struct. A text field `_id` of 24 hex digits is
+    /// stored as an ObjectId, and an empty one is left for the server to make.
+    public fun insertAs[T: Json](value: T) -> Result[InsertOneResult, MongoError] =
+        self.insertOne(docOf(value)?)
+
+    /// Adds the documents. With `ordered` the first failure stops the call (the ones
+    /// before it stay); without, the others are still added.
+    public fun insertMany(docs: [Doc], ordered: Bool = true) -> Result[InsertManyResult, MongoError] {
+        let ids = self.insertDocs(docs, ordered)?
+        ok(InsertManyResult(insertedIds=ids, insertedCount=ids.count))
+    }
+
+    /// Adds values of a `@derive(Json)` struct.
+    public fun insertManyAs[T: Json](values: [T], ordered: Bool = true) -> Result[InsertManyResult, MongoError] {
+        var docs: [Doc] = []
+        docs.reserveCapacity(values.count)
+        for v in values {
+            docs.append(docOf(v)?)
+        }
+        self.insertMany(docs, ordered=ordered)
+    }
+
+    fun insertDocs(docs: [Doc], ordered: Bool) -> Result[[Bson], MongoError] {
+        if docs.isEmpty {
+            return err(MongoError.invalid("insertMany needs at least one document"))
+        }
+        let sh = self.client.shared
+        let maxBatch = sh.maxBatch.load()
+        let limit = sh.maxMsg.load() - 32768
+        var ids: [Bson] = []
+        ids.reserveCapacity(docs.count)
+        var i = 0
+        while i < docs.count {
+            var seq: [UInt8] = []
+            seq.reserveCapacity(if docs.count == 1 { 256 } else { 65536 })
+            var n = 0
+            while i < docs.count && n < maxBatch {
+                let before = seq.count
+                let id = encodeWithId(&seq, docs[i], sh.gen)
+                if n == 0 && docs.count > 1 {
+                    // the rest are probably as big as the first: room for them at once
+                    seq.reserveCapacity((seq.count * (docs.count - i)).min(limit))
+                }
+                if seq.count > limit && n > 0 {
+                    seq.truncate(before)
+                    break
+                }
+                ids.append(id)
+                n += 1
+                i += 1
+            }
+            let cmd: Doc = [self.cmdName("insert"), ("ordered", Bson.bool(ordered))]
+            let _ = self.client.send(self.call(cmd, 2, true, false, "documents", seq))?
+        }
+        ok(ids)
+    }
+
+    // ---------- find ----------
+
+    fun findCmd(filter: Doc, projection: Doc, sort: Doc, skip: Int, limit: Int, batchSize: Int, hint: Doc,
+        maxTimeMs: Int, allowDiskUse: Bool, comment: String, collation: Doc) -> Doc {
+        var cmd: Doc = [self.cmdName("find"), ("filter", Bson.doc(filter))]
+        if !projection.isEmpty {
+            cmd.append(("projection", Bson.doc(projection)))
+        }
+        if !sort.isEmpty {
+            cmd.append(("sort", Bson.doc(sort)))
+        }
+        if skip > 0 {
+            cmd.append(("skip", Bson.int64(skip)))
+        }
+        if limit > 0 {
+            cmd.append(("limit", Bson.int64(limit)))
+        } else if limit < 0 {
+            cmd.append(("limit", Bson.int64(0 - limit)))
+            cmd.append(("singleBatch", Bson.bool(true)))
+        }
+        if batchSize > 0 {
+            cmd.append(("batchSize", Bson.int32(batchSize)))
+        }
+        if !hint.isEmpty {
+            cmd.append(("hint", Bson.doc(hint)))
+        }
+        if maxTimeMs > 0 {
+            cmd.append(("maxTimeMS", Bson.int64(maxTimeMs)))
+        }
+        if allowDiskUse {
+            cmd.append(("allowDiskUse", Bson.bool(true)))
+        }
+        if comment != "" {
+            cmd.append(("comment", Bson.string(comment)))
+        }
+        if !collation.isEmpty {
+            cmd.append(("collation", Bson.doc(collation)))
+        }
+        cmd
+    }
+
+    /// The documents that match `filter` (all, when it is empty), as a [Cursor].
+    ///
+    /// @param projection the fields to return: `[("name", .int32(1))]`
+    /// @param sort `[("age", .int32(-1))]`
+    /// @param limit the most documents (a negative number: that many, in one batch)
+    /// @param batchSize how many documents the server sends at a time (0: its default)
+    public fun find(filter: Doc = [], projection: Doc = [], sort: Doc = [], skip: Int = 0, limit: Int = 0,
+        batchSize: Int = 0, hint: Doc = [], maxTimeMs: Int = 0, allowDiskUse: Bool = false, comment: String = "",
+        collation: Doc = []) -> Result[Cursor, MongoError] {
+        let cmd = self.findCmd(filter, projection, sort, skip, limit, batchSize, hint, maxTimeMs, allowDiskUse, comment,
+            collation)
+        let r = self.client.send(self.call(cmd, 1, false, true))?
+        ok(Cursor(client=self.client, db=self.db, coll=self.name, id=r.cursorId, buf=r.buf, starts=r.starts,
+            session=self.session, batchSize=batchSize))
+    }
+
+    /// The first document that matches, or `nil`.
+    public fun findOne(filter: Doc = [], projection: Doc = [], sort: Doc = [], skip: Int = 0,
+        hint: Doc = []) -> Result[Doc?, MongoError] {
+        let cmd = self.findCmd(filter, projection, sort, skip, -1, 0, hint, 0, false, "", [])
+        let r = self.client.send(self.call(cmd, 1, false, true))?
+        if r.starts.isEmpty {
+            return ok(nil)
+        }
+        let (d, _) = when decodeAt(r.buf, r.starts[0]) {
+            ok(x) -> x
+            err(e) -> return err(MongoError.protocol(e.message()))
+        }
+        ok(some(d))
+    }
+
+    /// The first document that matches, as a `T` (a struct with `@derive(Json)`), or `nil`.
+    public fun findOneAs[T: Json](filter: Doc = [], projection: Doc = [], sort: Doc = [], skip: Int = 0,
+        hint: Doc = []) -> Result[T?, MongoError] {
+        let cmd = self.findCmd(filter, projection, sort, skip, -1, 0, hint, 0, false, "", [])
+        let r = self.client.send(self.call(cmd, 1, false, true))?
+        if r.starts.isEmpty {
+            return ok(nil)
+        }
+        let text = when plainJsonAt(r.buf, r.starts[0]) {
+            ok(t) -> t
+            err(e) -> return err(MongoError.protocol(e.message()))
+        }
+        ok(some(decodeAs[T](text)?))
+    }
+
+    /// Every document that matches, as values of `T`.
+    public fun findAllAs[T: Json](filter: Doc = [], projection: Doc = [], sort: Doc = [], skip: Int = 0,
+        limit: Int = 0, batchSize: Int = 0) -> Result[[T], MongoError] {
+        let c = self.find(filter, projection, sort, skip, limit, batchSize)?
+        c.allAs[T]()
+    }
+
+    /// Every document that matches, as values of `T`, a struct with `@derive(Record)`:
+    /// flat structs of text, integer, number and boolean fields are read straight from
+    /// the bytes, without JSON.
+    public fun findAllRecords[T: record.Record](filter: Doc = [], projection: Doc = [], sort: Doc = [],
+        skip: Int = 0, limit: Int = 0, batchSize: Int = 0) -> Result[[T], MongoError] {
+        let c = self.find(filter, projection, sort, skip, limit, batchSize)?
+        c.allRecords[T]()
+    }
+
+    // ---------- update ----------
+
+    fun updateCmd(updates: [Doc], ordered: Bool) -> (Doc, [UInt8]) {
+        var seq: [UInt8] = []
+        for u in updates {
+            encodeInto(&seq, u)
+        }
+        ([self.cmdName("update"), ("ordered", Bson.bool(ordered))], seq)
+    }
+
+    fun runUpdate(filter: Doc, u: Doc, multi: Bool, upsert: Bool, arrayFilters: [Doc], hint: Doc,
+        collation: Doc) -> Result[UpdateResult, MongoError] {
+        var spec: Doc = [("q", Bson.doc(filter)), ("u", Bson.doc(u)), ("multi", Bson.bool(multi)),
+            ("upsert", Bson.bool(upsert))]
+        if !arrayFilters.isEmpty {
+            spec.append(("arrayFilters", Bson.array(arrayFilters.map { f -> Bson.doc(f) })))
+        }
+        if !hint.isEmpty {
+            spec.append(("hint", Bson.doc(hint)))
+        }
+        if !collation.isEmpty {
+            spec.append(("collation", Bson.doc(collation)))
+        }
+        let (cmd, seq) = self.updateCmd([spec], true)
+        let r = self.client.send(self.call(cmd, if multi { 0 } else { 2 }, true, false, "updates", seq))?
+        ok(updateResultOf(r.fields))
+    }
+
+    /// Changes the first document that matches `filter` with the operators of `update`
+    /// (`[("$set", .doc([("age", .int32(32))]))]`).
+    ///
+    /// @param upsert add a document made from the filter and the update when none matches
+    public fun updateOne(filter: Doc, update: Doc, upsert: Bool = false, arrayFilters: [Doc] = [],
+        hint: Doc = [], collation: Doc = []) -> Result[UpdateResult, MongoError] =
+            self.runUpdate(filter, update, false, upsert, arrayFilters, hint, collation)
+
+    /// Changes every document that matches `filter`.
+    public fun updateMany(filter: Doc, update: Doc, upsert: Bool = false, arrayFilters: [Doc] = [],
+        hint: Doc = [], collation: Doc = []) -> Result[UpdateResult, MongoError] =
+            self.runUpdate(filter, update, true, upsert, arrayFilters, hint, collation)
+
+    /// Replaces the first document that matches `filter` with `replacement` (a document
+    /// without operators; its `_id`, when it has one, must be the same).
+    public fun replaceOne(filter: Doc, replacement: Doc, upsert: Bool = false, hint: Doc = [],
+        collation: Doc = []) -> Result[UpdateResult, MongoError] =
+            self.runUpdate(filter, replacement, false, upsert, [], hint, collation)
+
+    /// [replaceOne] with a value of a `@derive(Json)` struct.
+    public fun replaceOneAs[T: Json](filter: Doc, replacement: T, upsert: Bool = false) -> Result[UpdateResult, MongoError] =
+        self.replaceOne(filter, docOf(replacement)?, upsert=upsert)
+
+    // ---------- delete ----------
+
+    fun runDelete(filter: Doc, many: Bool, collation: Doc) -> Result[DeleteResult, MongoError] {
+        var spec: Doc = [("q", Bson.doc(filter)), ("limit", Bson.int32(if many { 0 } else { 1 }))]
+        if !collation.isEmpty {
+            spec.append(("collation", Bson.doc(collation)))
+        }
+        var seq: [UInt8] = []
+        encodeInto(&seq, spec)
+        let r = self.client.send(self.call([self.cmdName("delete"), ("ordered", Bson.bool(true))], if many { 0 } else { 2 },
+            true, false, "deletes", seq))?
+        ok(DeleteResult(deletedCount=lookup(r.fields, "n")?.asInt() ?? 0))
+    }
+
+    /// Deletes the first document that matches `filter`.
+    public fun deleteOne(filter: Doc, collation: Doc = []) -> Result[DeleteResult, MongoError] =
+        self.runDelete(filter, false, collation)
+
+    /// Deletes every document that matches `filter` (all of them, when it is empty).
+    public fun deleteMany(filter: Doc = [], collation: Doc = []) -> Result[DeleteResult, MongoError] =
+        self.runDelete(filter, true, collation)
+
+    // ---------- counting, distinct, aggregate ----------
+
+    /// How many documents match `filter` (an exact count).
+    public fun countDocuments(filter: Doc = [], skip: Int = 0, limit: Int = 0) -> Result[Int, MongoError] {
+        var pipeline: [Doc] = [[("$match", Bson.doc(filter))]]
+        if skip > 0 {
+            pipeline.append([("$skip", Bson.int64(skip))])
+        }
+        if limit > 0 {
+            pipeline.append([("$limit", Bson.int64(limit))])
+        }
+        pipeline.append([("$group", Bson.doc([("_id", Bson.int32(1)), ("n", Bson.doc([("$sum", Bson.int32(1))]))]))])
+        let docs = (self.aggregate(pipeline)?).all()?
+        if let some(first) = docs.first() {
+            return ok(lookup(first, "n")?.asInt() ?? 0)
+        }
+        ok(0)
+    }
+
+    /// The number of documents, read from the collection's metadata: fast, and
+    /// approximate after an unclean shutdown.
+    public fun estimatedDocumentCount() -> Result[Int, MongoError] {
+        let r = self.client.send(self.call([self.cmdName("count")], 1, false, true))?
+        ok(lookup(r.fields, "n")?.asInt() ?? 0)
+    }
+
+    /// The different values of `field` in the documents that match `filter`.
+    public fun distinct(field: String, filter: Doc = []) -> Result[[Bson], MongoError] {
+        let r = self.client.send(self.call([self.cmdName("distinct"), ("key", Bson.string(field)),
+            ("query", Bson.doc(filter))], 1, false, true))?
+        if let some(.array(items)) = lookup(r.fields, "values") {
+            return ok(items)
+        }
+        ok([])
+    }
+
+    /// Runs an aggregation pipeline: `[[("$match", …)], [("$group", …)]]`.
+    public fun aggregate(pipeline: [Doc], batchSize: Int = 0, allowDiskUse: Bool = false, hint: Doc = [],
+        maxTimeMs: Int = 0) -> Result[Cursor, MongoError] {
+        var cursor: Doc = []
+        if batchSize > 0 {
+            cursor.append(("batchSize", Bson.int32(batchSize)))
+        }
+        var cmd: Doc = [self.cmdName("aggregate"), ("pipeline", Bson.array(pipeline.map { p -> Bson.doc(p) })),
+            ("cursor", Bson.doc(cursor))]
+        if allowDiskUse {
+            cmd.append(("allowDiskUse", Bson.bool(true)))
+        }
+        if !hint.isEmpty {
+            cmd.append(("hint", Bson.doc(hint)))
+        }
+        if maxTimeMs > 0 {
+            cmd.append(("maxTimeMS", Bson.int64(maxTimeMs)))
+        }
+        // a pipeline that writes ($out, $merge) is a write: no read preference
+        var writes = false
+        if let some(last) = pipeline.last() {
+            if let some((k, _)) = last.first() {
+                writes = k == "$out" || k == "$merge"
+            }
+        }
+        let r = self.client.send(self.call(cmd, if writes { 0 } else { 1 }, writes, !writes))?
+        ok(Cursor(client=self.client, db=self.db, coll=self.name, id=r.cursorId, buf=r.buf, starts=r.starts,
+            session=self.session, batchSize=batchSize))
+    }
+
+    // ---------- find and modify ----------
+
+    fun findAndModify(filter: Doc, change: [(String, Bson)], sort: Doc, projection: Doc,
+        arrayFilters: [Doc]) -> Result[Doc?, MongoError] {
+        var cmd: Doc = [self.cmdName("findAndModify"), ("query", Bson.doc(filter))]
+        for f in change {
+            cmd.append(f)
+        }
+        if !sort.isEmpty {
+            cmd.append(("sort", Bson.doc(sort)))
+        }
+        if !projection.isEmpty {
+            cmd.append(("fields", Bson.doc(projection)))
+        }
+        if !arrayFilters.isEmpty {
+            cmd.append(("arrayFilters", Bson.array(arrayFilters.map { f -> Bson.doc(f) })))
+        }
+        let r = self.client.send(self.call(cmd, 2, true, false))?
+        if let some(.doc(d)) = lookup(r.fields, "value") {
+            return ok(some(d))
+        }
+        ok(nil)
+    }
+
+    /// Changes the first document that matches and returns it: as it was, or as it is
+    /// now with `returnNew`.
+    public fun findOneAndUpdate(filter: Doc, update: Doc, upsert: Bool = false, returnNew: Bool = false,
+        sort: Doc = [], projection: Doc = [], arrayFilters: [Doc] = []) -> Result[Doc?, MongoError] =
+            self.findAndModify(filter, [("update", Bson.doc(update)), ("new", Bson.bool(returnNew)),
+                ("upsert", Bson.bool(upsert))], sort, projection, arrayFilters)
+
+    /// Replaces the first document that matches and returns it.
+    public fun findOneAndReplace(filter: Doc, replacement: Doc, upsert: Bool = false, returnNew: Bool = false,
+        sort: Doc = [], projection: Doc = []) -> Result[Doc?, MongoError] =
+            self.findAndModify(filter, [("update", Bson.doc(replacement)), ("new", Bson.bool(returnNew)),
+                ("upsert", Bson.bool(upsert))], sort, projection, [])
+
+    /// Deletes the first document that matches and returns it.
+    public fun findOneAndDelete(filter: Doc, sort: Doc = [], projection: Doc = []) -> Result[Doc?, MongoError] =
+        self.findAndModify(filter, [("remove", Bson.bool(true))], sort, projection, [])
+
+    // ---------- bulk ----------
+
+    /// Runs many operations with as few round trips as it can (a run of the same kind is
+    /// one command).
+    ///
+    /// @param ordered stop at the first failure, and run in the order given; without, the
+    ///   operations of one kind are grouped and the others still run after a failure.
+    public fun bulkWrite(models: [WriteModel], ordered: Bool = true) -> Result[BulkWriteResult, MongoError] {
+        if models.isEmpty {
+            return err(MongoError.invalid("bulkWrite needs at least one operation"))
+        }
+        var res = BulkWriteResult(insertedCount=0, matchedCount=0, modifiedCount=0, deletedCount=0, upsertedCount=0,
+            upsertedIds=[])
+        // the kind of each operation: 0 insert, 1 update, 2 delete
+        var order: [Int] = []
+        if ordered {
+            for i in 0..<models.count {
+                order.append(i)
+            }
+        } else {
+            for kind in 0..<3 {
+                for i in 0..<models.count {
+                    if kindOf(models[i]) == kind {
+                        order.append(i)
+                    }
+                }
+            }
+        }
+        var at = 0
+        while at < order.count {
+            let kind = kindOf(models[order[at]])
+            var end = at
+            while end < order.count && kindOf(models[order[end]]) == kind {
+                end += 1
+            }
+            let run = order[at:end]
+            if kind == 0 {
+                var docs: [Doc] = []
+                for i in run {
+                    if let .insertOne(d) = models[i] {
+                        docs.append(d)
+                    }
+                }
+                let ids = self.insertDocs(docs, ordered)?
+                res.insertedCount += ids.count
+            } else if kind == 1 {
+                var specs: [Doc] = []
+                var multi = false
+                for i in run {
+                    when models[i] {
+                        .updateOne(f, u, up) -> specs.append(updateSpec(f, u, false, up))
+                        .updateMany(f, u, up) -> {
+                            multi = true
+                            specs.append(updateSpec(f, u, true, up))
+                        }
+                        .replaceOne(f, u, up) -> specs.append(updateSpec(f, u, false, up))
+                        else -> {}
+                    }
+                }
+                let (cmd, seq) = self.updateCmd(specs, ordered)
+                let r = self.client.send(self.call(cmd, if multi { 0 } else { 2 }, true, false, "updates", seq))?
+                let u = updateResultOf(r.fields)
+                res.matchedCount += u.matchedCount
+                res.modifiedCount += u.modifiedCount
+                if let some(.array(ups)) = lookup(r.fields, "upserted") {
+                    for x in ups {
+                        res.upsertedCount += 1
+                        res.upsertedIds.append((at + (x.get("index")?.asInt() ?? 0), x.get("_id") ?? Bson.null))
+                    }
+                }
+            } else {
+                var seq: [UInt8] = []
+                var multi = false
+                for i in run {
+                    when models[i] {
+                        .deleteOne(f) -> encodeInto(&seq, [("q", Bson.doc(f)), ("limit", Bson.int32(1))])
+                        .deleteMany(f) -> {
+                            multi = true
+                            encodeInto(&seq, [("q", Bson.doc(f)), ("limit", Bson.int32(0))])
+                        }
+                        else -> {}
+                    }
+                }
+                let r = self.client.send(self.call([self.cmdName("delete"), ("ordered", Bson.bool(ordered))],
+                    if multi { 0 } else { 2 }, true, false, "deletes", seq))?
+                res.deletedCount += lookup(r.fields, "n")?.asInt() ?? 0
+            }
+            at = end
+        }
+        ok(res)
+    }
+
+    // ---------- indexes ----------
+
+    /// Creates an index; returns its name. Creating one that exists with the same options
+    /// changes nothing.
+    public fun createIndex(keys: Doc, unique: Bool = false, sparse: Bool = false, expireAfterSeconds: Int = -1,
+        partialFilter: Doc = [], name: String = "") -> Result[String, MongoError] {
+        let names = self.createIndexes([IndexModel(keys=keys, name=name, unique=unique, sparse=sparse,
+            expireAfterSeconds=expireAfterSeconds, partialFilter=partialFilter)])?
+        ok(names[0])
+    }
+
+    /// Creates indexes; returns their names.
+    public fun createIndexes(models: [IndexModel]) -> Result[[String], MongoError] {
+        var specs: [Bson] = []
+        var names: [String] = []
+        for m in models {
+            let n = if m.name == "" { indexName(m.keys) } else { m.name }
+            names.append(n)
+            var spec: Doc = [("key", Bson.doc(m.keys)), ("name", Bson.string(n))]
+            if m.unique {
+                spec.append(("unique", Bson.bool(true)))
+            }
+            if m.sparse {
+                spec.append(("sparse", Bson.bool(true)))
+            }
+            if m.expireAfterSeconds >= 0 {
+                spec.append(("expireAfterSeconds", Bson.int32(m.expireAfterSeconds)))
+            }
+            if !m.partialFilter.isEmpty {
+                spec.append(("partialFilterExpression", Bson.doc(m.partialFilter)))
+            }
+            specs.append(Bson.doc(spec))
+        }
+        let _ = self.client.send(self.call([self.cmdName("createIndexes"), ("indexes", Bson.array(specs))], 0, true,
+            false))?
+        ok(names)
+    }
+
+    /// The indexes: a document for each, with its `name`, `key`, and options.
+    public fun listIndexes() -> Result[[Doc], MongoError] {
+        let r = self.client.send(self.call([self.cmdName("listIndexes"), ("cursor", Bson.doc([]))], 1, false, true))?
+        let cur = Cursor(client=self.client, db=self.db, coll=self.name, id=r.cursorId, buf=r.buf, starts=r.starts,
+            session=self.session)
+        cur.all()
+    }
+
+    /// Drops the index `name`.
+    public fun dropIndex(name: String) -> Result[(), MongoError] {
+        let _ = self.client.send(self.call([self.cmdName("dropIndexes"), ("index", Bson.string(name))], 0, true,
+            false))?
+        ok(())
+    }
+
+    /// Drops every index but the one on `_id`.
+    public fun dropIndexes() -> Result[(), MongoError] = self.dropIndex("*")
+
+    /// Drops the collection and its indexes. A collection that does not exist is not an error.
+    public fun drop() -> Result[(), MongoError] {
+        when self.client.send(self.call([self.cmdName("drop")], 0, true, false)) {
+            ok(_) -> ok(())
+            err(e) -> if e.code() == 26 { ok(()) } else { err(e) }
+        }
+    }
+}
+
+fun kindOf(m: WriteModel) -> Int = when m {
+    .insertOne(_) -> 0
+    .updateOne(_, _, _) | .updateMany(_, _, _) | .replaceOne(_, _, _) -> 1
+    .deleteOne(_) | .deleteMany(_) -> 2
+}
+
+fun updateSpec(filter: Doc, u: Doc, multi: Bool, upsert: Bool) -> Doc =
+    [("q", Bson.doc(filter)), ("u", Bson.doc(u)), ("multi", Bson.bool(multi)), ("upsert", Bson.bool(upsert))]
+
+fun updateResultOf(f: [(String, Bson)]) -> UpdateResult {
+    let n = lookup(f, "n")?.asInt() ?? 0
+    var upserted = 0
+    var upId: Bson? = nil
+    if let some(.array(ups)) = lookup(f, "upserted") {
+        upserted = ups.count
+        if let some(first) = ups.first() {
+            upId = first.get("_id")
+        }
+    }
+    UpdateResult(matchedCount=n - upserted, modifiedCount=lookup(f, "nModified")?.asInt() ?? 0, upsertedId=upId,
+        upsertedCount=upserted)
+}
+
+/// Writes `doc` onto `out`, with an `_id` first when it has none; returns the `_id`.
+fun encodeWithId(inout out: [UInt8], doc: Doc, gen: ObjectIdGen) -> Bson {
+    if let some((k, v)) = doc.first() {
+        if k == "_id" {
+            encodeInto(&out, doc)
+            return v
+        }
+    }
+    if let some(v) = lookup(doc, "_id") {
+        encodeInto(&out, doc)
+        return v
+    }
+    let id = Bson.objectId(gen.next())
+    let at = out.count
+    putI32(&out, 0)
+    putElementAt(&out, "_id", -1, id)
+    for (k, v) in doc {
+        putElementAt(&out, k, -1, v)
+    }
+    out.append(0)
+    patch(&out, at, out.count - at)
+    id
+}
