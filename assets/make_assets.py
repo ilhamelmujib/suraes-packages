@@ -25,6 +25,9 @@ BRANDS = {
     "redis": ("#FF4438", "#ff6a5f", None),
 }
 
+# the version each package's banner shows
+VERSIONS = {"postgres": "0.2.0", "redis": "0.2.0"}
+
 
 def brand_path(name):
     # the icon paths are long: each is kept in <name>-icon.path, next to this script
@@ -123,7 +126,7 @@ def package_banner(pkg, product, lines, sub, dark):
     t = theme(dark)
     W, H = 1280, 480
     out = backdrop(W, H, t, 1010, 110, 560)
-    out.append(eyebrow(80, 112, f"suraes packages · {pkg} v0.2.0", t))
+    out.append(eyebrow(80, 112, f"suraes packages · {pkg} v{VERSIONS[pkg]}", t))
     words, y = headline(76, 196, lines, t)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">{esc(sub)}</text>')

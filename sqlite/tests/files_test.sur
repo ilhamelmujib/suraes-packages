@@ -1,0 +1,283 @@
+// Connections to files: opening modes, two connections and the busy handler, WAL, backups,
+// blobs read in pieces, the library that is loaded.
+import std.fs
+import std.time
+import lib.{Blob, Checkpoint, Database, SqliteError, TxMode, Value, libraryVersion, open}
+
+fun tmp(name: String) -> String {
+    let path = "/tmp/sursq-files-{name}.db"
+    wipe(path)
+    path
+}
+
+fun wipe(path: String) {
+    let _ = fs.remove(path)
+    let _ = fs.remove("{path}-wal")
+    let _ = fs.remove("{path}-shm")
+    let _ = fs.remove("{path}-journal")
+}
+
+@test
+fun theDataStaysInTheFile() -> Result[(), Error] {
+    let path = tmp("stays")
+    let db = open(path)?
+    assertEq(db.filename().endsWith("sursq-files-stays.db"), true)
+    db.exec("create table t (a integer, b text)")?
+    db.execute("insert into t values (?, ?)", [Value.int(7), Value.text("kept")])?
+    db.close()
+    let again = open(path)?
+    assertEq(again.queryText("select b from t where a = 7")?, "kept")
+    again.close()
+    wipe(path)
+    ok(())
+}
+
+@test
+fun openingModes() -> Result[(), Error] {
+    let path = tmp("modes")
+    // a missing file is not made when `create` is off
+    when open(path, create=false) {
+        err(e) -> {
+            assertEq(e.code(), 14)
+            assertEq(e.message().startsWith("sqlite: cannot open the database: "), true)
+            when e {
+                .open(_, _) -> {}
+                else -> assert(false, e.message())
+            }
+        }
+        ok(_) -> assert(false, "opened a file that is not there")
+    }
+    when open(path, readOnly=true) {
+        err(e) -> assertEq(e.code(), 14)
+        ok(_) -> assert(false, "opened a file that is not there")
+    }
+    let w = open(path)?
+    w.exec("create table t (a)")?
+    w.execute("insert into t values (1)")?
+    let r = open(path, readOnly=true)?
+    assertEq(r.queryInt("select count(*) from t")?, 1)
+    when r.execute("insert into t values (2)") {
+        err(e) -> {
+            assertEq(e.code(), 8)
+            when e {
+                .readonly(_, _) -> {}
+                else -> assert(false, e.message())
+            }
+        }
+        ok(_) -> assert(false, "wrote to a read-only connection")
+    }
+    r.close()
+    w.close()
+    // a URI
+    let uri = open("file:{path}?mode=ro")?
+    assertEq(uri.queryInt("select count(*) from t")?, 1)
+    when uri.exec("drop table t") {
+        err(e) -> assertEq(e.code(), 8)
+        ok(_) -> assert(false, "dropped through mode=ro")
+    }
+    uri.close()
+    // a directory that is not there
+    when open("/tmp/sursq-no-such-dir/x.db") {
+        err(e) -> assertEq(e.code(), 14)
+        ok(_) -> assert(false, "opened a file in a missing directory")
+    }
+    wipe(path)
+    ok(())
+}
+
+@test
+fun aBusyDatabaseIsTold() -> Result[(), Error] {
+    let path = tmp("busy")
+    let a = open(path, busyTimeout=0.0)?
+    a.exec("create table t (a integer)")?
+    let b = open(path, busyTimeout=0.05)?
+    // a takes the write lock; b cannot
+    a.begin(TxMode.immediate)?
+    a.execute("insert into t values (1)")?
+    let started = time.now()
+    let r = b.execute("insert into t values (2)")
+    let waited = time.now() - started
+    when r {
+        err(e) -> {
+            assertEq(e.code(), 5)
+            when e {
+                .busy(_, m) -> assertEq(m, "database is locked")
+                else -> assert(false, e.message())
+            }
+        }
+        ok(_) -> assert(false, "wrote while another connection held the lock")
+    }
+    assert(waited >= 0.04, "the busy handler waited {waited} s")
+    assert(waited < 2.0, "the busy handler waited {waited} s")
+    assertEq(b.begin(TxMode.immediate).isErr(), true)
+    assert(!b.inTransaction())
+    // the lock goes away at commit
+    a.commit()?
+    assertEq(b.execute("insert into t values (2)")?, 1)
+    assertEq(a.queryInt("select count(*) from t")?, 2)
+    // a long enough timeout waits for a lock that goes away
+    b.setBusyTimeout(5.0)
+    a.begin(TxMode.immediate)?
+    a.execute("insert into t values (3)")?
+    a.commit()?
+    assertEq(b.execute("insert into t values (4)")?, 1)
+    a.close()
+    b.close()
+    wipe(path)
+    ok(())
+}
+
+@test
+fun walLetsReadersAndTheWriterBeSimultaneous() -> Result[(), Error] {
+    let path = tmp("wal")
+    let w = open(path)?
+    assertEq(w.enableWal()?, "wal")
+    assertEq(w.pragma("journal_mode")?, Value.text("wal"))
+    w.exec("create table t (a integer)")?
+    w.execute("insert into t values (1)")?
+    let r = open(path, readOnly=true, busyTimeout=0.0)?
+    // a read transaction that stays open while the writer writes
+    r.begin()?
+    assertEq(r.queryInt("select count(*) from t")?, 1)
+    w.execute("insert into t values (2)")?
+    assertEq(r.queryInt("select count(*) from t")?, 1)
+    r.commit()?
+    assertEq(r.queryInt("select count(*) from t")?, 2)
+    let (frames, moved) = w.checkpoint(Checkpoint.passive)?
+    assert(frames >= 0 && moved >= 0)
+    let _ = w.checkpoint(Checkpoint.truncate)?
+    r.close()
+    w.close()
+    wipe(path)
+    ok(())
+}
+
+@test
+fun journalModeAtOpen() -> Result[(), Error] {
+    let path = tmp("journal")
+    let db = open(path, journalMode="wal", synchronous="normal")?
+    assertEq(db.pragma("journal_mode")?, Value.text("wal"))
+    assertEq(db.pragma("synchronous")?, Value.int(1))
+    assertEq(db.pragma("foreign_keys")?, Value.int(1))
+    db.setPragma("user_version", Value.int(42))?
+    assertEq(db.pragma("user_version")?, Value.int(42))
+    db.close()
+    let plain = open(path, foreignKeys=false)?
+    assertEq(plain.pragma("foreign_keys")?, Value.int(0))
+    assertEq(plain.pragma("user_version")?, Value.int(42))
+    plain.close()
+    wipe(path)
+    ok(())
+}
+
+@test
+fun aBackupIsAConsistentCopy() -> Result[(), Error] {
+    let from = tmp("backup-from")
+    let to = tmp("backup-to")
+    let db = open(from)?
+    db.exec("create table t (a integer, b text)")?
+    let rows = (0..<500).map { i -> [Value.int(i), Value.text("row {i}")] }
+    db.executeMany("insert into t values (?, ?)", rows)?
+    db.backupTo(to)?
+    db.execute("insert into t values (999, 'after')")?
+    let copy = open(to, readOnly=true)?
+    assertEq(copy.queryInt("select count(*) from t")?, 500)
+    assertEq(copy.queryText("select b from t where a = 499")?, "row 499")
+    copy.close()
+    // in small steps, and into a memory database from the file
+    db.backupTo(to, pagesPerStep=1)?
+    let mem = open()?
+    mem.restoreFrom(to)?
+    assertEq(mem.queryInt("select count(*) from t")?, 501)
+    // the other way: a memory database into a file
+    mem.execute("insert into t values (1000, 'mem')")?
+    mem.backupTo(from)?
+    let back = open(from, readOnly=true)?
+    assertEq(back.queryInt("select count(*) from t")?, 502)
+    back.close()
+    // a compact copy (of the file as the backup left it)
+    let compact = tmp("backup-vacuum")
+    db.vacuumInto(compact)?
+    let c = open(compact, readOnly=true)?
+    assertEq(c.queryInt("select count(*) from t")?, 502)
+    c.close()
+    mem.close()
+    db.close()
+    wipe(from)
+    wipe(to)
+    wipe(compact)
+    ok(())
+}
+
+@test
+fun blobsAreReadAndWrittenInPieces() -> Result[(), Error] {
+    let db = open()?
+    db.exec("create table f (id integer primary key, data blob)")?
+    db.exec("insert into f (data) values (zeroblob(100)), (x'0102030405060708')")?
+    let b = db.openBlob("f", "data", 2)?
+    assertEq(b.size(), 8)
+    assertEq(b.read(2, 3)?, [3, 4, 5])
+    assertEq(b.read(0, 8)?, [1, 2, 3, 4, 5, 6, 7, 8])
+    assertEq(b.read(6, 4).isErr(), true)
+    assertEq(b.write(0, [9]).isErr(), true)
+    b.close()
+    let w = db.openBlob("f", "data", 1, write=true)?
+    assertEq(w.size(), 100)
+    w.write(10, [1, 2, 3])?
+    w.write(97, [7, 8, 9])?
+    assertEq(w.write(98, [1, 2, 3]).isErr(), true)
+    w.close()
+    let row = db.queryRow("select data from f where id = 1")?
+    let data = row.blob("data")?
+    assertEq(data.count, 100)
+    assertEq(data[10], 1)
+    assertEq(data[12], 3)
+    assertEq(data[99], 9)
+    assertEq(data[50], 0)
+    assertEq(db.openBlob("f", "data", 77).isErr(), true)
+    ok(())
+}
+
+@test
+fun listsTheTables() -> Result[(), Error] {
+    let db = open()?
+    db.exec("create table b (x); create table a (y); create index ia on a (y)")?
+    assertEq(db.tables()?, ["a", "b"])
+    ok(())
+}
+
+/// A library that is on the system and is not SQLite.
+@cfg("macos")
+fun notSqlite() -> String = "/usr/lib/libm.dylib"
+
+@cfg("linux")
+fun notSqlite() -> String = "libm.so.6"
+
+@test
+fun theLibraryIsNamedAndMissingOnesAreExplained() -> Result[(), Error] {
+    let db = open()?
+    assert(db.version().startsWith("3."), db.version())
+    assert(db.libraryPath().contains("sqlite3"), db.libraryPath())
+    assert(db.threadMode() >= 0 && db.threadMode() <= 2)
+    let (v, mode) = libraryVersion()?
+    assertEq(v, db.version())
+    assertEq(mode, db.threadMode())
+    when open(library="/nonexistent/libsqlite3.so") {
+        err(e) -> {
+            let m = e.message()
+            assert(m.startsWith("sqlite: cannot load libsqlite3 (tried `/nonexistent/libsqlite3.so`): "), m)
+            assert(m.contains("Check the path given by the `library` argument"), m)
+            when e {
+                .library(_) -> {}
+                else -> assert(false, m)
+            }
+        }
+        ok(_) -> assert(false, "opened with a library that is not there")
+    }
+    // a library that exists but is not SQLite
+    when libraryVersion(notSqlite()) {
+        err(e) -> assertEq(e.message().contains("is not a usable SQLite library"), true)
+        ok(_) -> assert(false, "libm is not SQLite")
+    }
+    ok(())
+}

@@ -1,0 +1,2607 @@
+//! An SQLite client: queries with parameters, rows read by column name or decoded into
+//! your own types, transactions with savepoints, migrations, prepared statements kept per
+//! connection, functions written in suraes, backups, and a [Pool] for tasks. It talks to
+//! the system's `libsqlite3`, loaded with `dlopen` when a database is opened: no header,
+//! no development package and no linking are needed to build.
+//!
+//! ```
+//! import pkg.sqlite
+//!
+//! @derive(Record)
+//! struct Todo {
+//!     id: Int
+//!     title: String
+//!     done: Bool
+//! }
+//!
+//! fun main() -> Result[(), Error] {
+//!     let db = sqlite.open("app.db")?
+//!     db.migrate("migrations")?                        // 001_todo.up.sql, …
+//!     db.execute("insert into todo (title) values (?)", [sqlite.Value.text("write the docs")])?
+//!     let todos: [Todo] = db.queryAs("select id, title, done from todo order by id")?
+//!     for t in todos {
+//!         print("{t.id} {t.title} {t.done}")
+//!     }
+//!     ok(())
+//! }
+//! ```
+//!
+//! Each statement is prepared once per connection and then only bound and run. A
+//! [Database] is one connection, used by one task at a time; tasks that share a file use
+//! a [Pool] ([pool]): one writer and several readers (WAL).
+//!
+//! SQLite is dynamically typed: a column holds whatever was stored in it, and the typed
+//! reads of [Row] check the value they find (`NULL` is an error for [Row.int] and the
+//! others, and a `TEXT` value is not an integer).
+
+import std.env
+import std.fs
+import std.net
+import std.record
+import std.task
+import std.time
+import std.unsafe as mem
+import native
+import native.{Lib, OK, ROW, DONE}
+import migrate
+
+/// What can go wrong using SQLite.
+public enum SqliteError: Error {
+    /// The system's libsqlite3 could not be loaded (not installed, or not a SQLite).
+    library(String)
+    /// The database could not be opened: its extended result code and message.
+    open(Int, String)
+    /// `SQLITE_BUSY`: another connection holds a lock that did not go away within
+    /// `busyTimeout`. The extended result code and the message.
+    busy(Int, String)
+    /// `SQLITE_LOCKED`: a table of this connection's own process is locked (a
+    /// shared-cache conflict, or a statement that is still reading).
+    locked(Int, String)
+    /// A constraint was broken (`UNIQUE`, `NOT NULL`, `FOREIGN KEY`, `CHECK`, …): the
+    /// extended result code (see [SqliteError.isUnique] and the others) and the message.
+    constraint(Int, String)
+    /// The database or the statement is read-only.
+    readonly(Int, String)
+    /// Any other error of SQLite (a syntax error, a missing table, a full disk, …): its
+    /// extended result code and message.
+    sqlite(Int, String)
+    /// A value has another type than the one asked for, a column or parameter does not
+    /// exist, or the wrong number of parameters was given.
+    decode(String)
+    /// [Database.queryRow] found no row.
+    noRows
+    /// A migration cannot be read, applied, or rolled back.
+    migration(String)
+    /// A [Pool] is closed, gave no connection within its `waitTimeout`, or was given
+    /// back a connection with a transaction still open.
+    pool(String)
+    /// The connection was closed.
+    closed
+
+    /// The message, which starts with `sqlite:`.
+    fun message() -> String = when self {
+        .library(m) -> "sqlite: {m}"
+        .open(_, m) -> "sqlite: cannot open the database: {m}"
+        .busy(_, m) -> "sqlite: {m} (the database is busy)"
+        .locked(_, m) -> "sqlite: {m} (locked)"
+        .constraint(_, m) -> "sqlite: {m}"
+        .readonly(_, m) -> "sqlite: {m}"
+        .sqlite(_, m) -> "sqlite: {m}"
+        .decode(m) -> "sqlite: {m}"
+        .noRows -> "sqlite: the query returned no rows"
+        .migration(m) -> "sqlite: migration: {m}"
+        .pool(m) -> "sqlite: pool: {m}"
+        .closed -> "sqlite: the connection is closed"
+    }
+
+    /// The extended result code of SQLite (`2067` is `SQLITE_CONSTRAINT_UNIQUE`), or 0
+    /// for an error that does not come from SQLite itself.
+    public fun extendedCode() -> Int = when self {
+        .open(c, _) -> c
+        .busy(c, _) -> c
+        .locked(c, _) -> c
+        .constraint(c, _) -> c
+        .readonly(c, _) -> c
+        .sqlite(c, _) -> c
+        else -> 0
+    }
+
+    /// The primary result code of SQLite (`5` busy, `6` locked, `19` constraint, …), or
+    /// 0 for an error that does not come from SQLite itself.
+    public fun code() -> Int = self.extendedCode() & 255
+
+    /// Whether a `UNIQUE` or `PRIMARY KEY` constraint was broken.
+    public fun isUnique() -> Bool {
+        let c = self.extendedCode()
+        c == 2067 || c == 1555
+    }
+
+    /// Whether a `FOREIGN KEY` constraint was broken.
+    public fun isForeignKey() -> Bool = self.extendedCode() == 787
+
+    /// Whether a `NOT NULL` constraint was broken.
+    public fun isNotNull() -> Bool = self.extendedCode() == 1299
+
+    /// Whether a `CHECK` constraint was broken.
+    public fun isCheck() -> Bool = self.extendedCode() == 275
+}
+
+/// A parameter of a statement, or a value read from a row. SQLite has five storage
+/// classes; a `Bool` is stored as the integer 0 or 1.
+public enum Value {
+    /// SQL `NULL`.
+    null
+    /// Stored as the integer 0 or 1.
+    bool(Bool)
+    /// An `INTEGER`, up to 64 bits.
+    int(Int)
+    /// A `REAL`.
+    double(Double)
+    /// `TEXT` (UTF-8).
+    text(String)
+    /// A `BLOB`.
+    blob([UInt8])
+
+    /// The value as text for messages and logs (`NULL`, `42`, `'it''s'`, `x'ff00'`).
+    public fun toString() -> String = when self {
+        .null -> "NULL"
+        .bool(b) -> if b { "1" } else { "0" }
+        .int(n) -> "{n}"
+        .double(d) -> "{d}"
+        .text(s) -> quoteLiteral(s)
+        .blob(b) -> "x'{hexOf(b)}'"
+    }
+}
+
+extension Value {
+    /// The value of an optional integer: `NULL` for `nil`.
+    public static fun optInt(n: Int?) -> Value = if let some(v) = n { Value.int(v) } else { Value.null }
+
+    /// The value of an optional real: `NULL` for `nil`.
+    public static fun optDouble(d: Double?) -> Value = if let some(v) = d { Value.double(v) } else { Value.null }
+
+    /// The value of an optional string: `NULL` for `nil`.
+    public static fun optText(s: String?) -> Value = if let some(v) = s { Value.text(v) } else { Value.null }
+
+    /// The value of an optional boolean: `NULL` for `nil`.
+    public static fun optBool(b: Bool?) -> Value = if let some(v) = b { Value.bool(v) } else { Value.null }
+}
+
+fun hexOf(b: [UInt8]) -> String {
+    let digits = "0123456789abcdef".bytes()
+    var out: [UInt8] = []
+    for x in b {
+        out.append(digits[Int(x) >> 4])
+        out.append(digits[Int(x) & 15])
+    }
+    net.text(out) ?? ""
+}
+
+/// `name` quoted as an SQL identifier (`"my table"`).
+public fun quoteIdent(name: String) -> String = "\"{name.replace("\"", "\"\"")}\""
+
+/// `s` quoted as an SQL string literal (`'it''s'`).
+public fun quoteLiteral(s: String) -> String = "'{s.replace("'", "''")}'"
+
+/// How a transaction begins ([Database.begin], [Database.transaction]).
+public enum TxMode {
+    /// No lock until the first read or write (SQLite's default).
+    deferred
+    /// The write lock now: no other connection can write, and the transaction cannot
+    /// fail with `busy` later on.
+    immediate
+    /// The write lock now, and no other connection can read either (in a journal mode
+    /// other than WAL).
+    exclusive
+}
+
+/// A statement that ran, for the query log ([Database.onQuery]).
+public struct QueryEvent {
+    sql: String
+    /// The number of parameters.
+    params: Int
+    /// How long it took.
+    seconds: Double
+    /// The rows it returned or changed.
+    rows: Int
+    /// The error, or "" when it succeeded.
+    error: String = ""
+
+    /// The event as one line: how long it took, the SQL, and its rows or error.
+    public fun toString() -> String {
+        let ms = (self.seconds * 1000000.0).round() / 1000.0
+        let tail = if self.error == "" { "{self.rows} rows" } else { "error: {self.error}" }
+        "[{ms} ms] {self.sql} ({tail})"
+    }
+}
+
+/// The state of one migration, from [Database.migrationStatus].
+public struct MigrationState {
+    version: Int
+    name: String
+    applied: Bool
+    /// When it was applied (UTC, as text), or "".
+    appliedAt: String = ""
+}
+
+// ---------- statements and columns ----------
+
+/// The columns of a statement: their names, and where each field of a struct read with
+/// `queryAs` is (found once, then reused for every row).
+class Columns {
+    names: [String]
+    /// (`nil` until a struct is read: no list is made for a statement that reads none)
+    fieldAt: [Int]? = nil
+    /// The lists of the last wide row copied from these columns ([Database.queryRow]):
+    /// used again for the next row when that row is gone (copy-on-write copies them
+    /// when it is still kept); `nil` until there is one.
+    lastCells: [Int]? = nil
+    lastStrs: [String]? = nil
+
+    fun find(name: String) -> Int {
+        for k in 0..<self.names.count {
+            if self.names[k] == name {
+                return k
+            }
+        }
+        -1
+    }
+}
+
+/// A prepared statement kept by a connection.
+class Stmt {
+    sql: String
+    ptr: Int
+    nparams: Int
+    cols: Columns
+    /// Whether it is running (a statement used again from inside its own `queryEach`
+    /// gets another, uncached one).
+    inUse: Bool = false
+    /// Whether the cache holds it (else it is finalized when it is done).
+    cached: Bool = false
+    /// The last use (a counter), to drop the one used longest ago.
+    tick: Int = 0
+    /// How to count the rows it changes, found when it first runs with `execute` (-1 until
+    /// then): 0 it changes none (`select`, `create`, …), 1 it
+    /// is an `insert`, `update`, `delete` or `replace` (SQLite's `changes` is its count),
+    /// 2 it may be either (it starts with `with`).
+    kind: Int = -1
+    /// Whether it was prepared as long-lived (`SQLITE_PREPARE_PERSISTENT`): a cached
+    /// statement is, from its second use on (see [Database.acquire]).
+    persistent: Bool = false
+}
+
+/// How many parameters were given, for the log.
+fun argc(params: [Value], named: [String: Value]?) -> Int {
+    if let some(m) = named {
+        return params.count + m.count
+    }
+    params.count
+}
+
+/// Whether any parameter was given by name.
+fun hasNamed(named: [String: Value]?) -> Bool {
+    if let some(m) = named {
+        return !m.isEmpty
+    }
+    false
+}
+
+/// How the statement `sql` changes rows (see [Stmt.kind]), from its first word.
+fun changeKind(sql: String) -> Int {
+    let b = sql.bytes()
+    var i = 0
+    let n = b.count
+    while i < n {
+        let c = Int(b[i])
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+        } else if c == 45 && i + 1 < n && b[i + 1] == 45 {
+            while i < n && b[i] != 10 {
+                i += 1
+            }
+        } else if c == 47 && i + 1 < n && b[i + 1] == 42 {
+            i += 2
+            while i + 1 < n && !(b[i] == 42 && b[i + 1] == 47) {
+                i += 1
+            }
+            i += 2
+        } else {
+            break
+        }
+    }
+    var word = ""
+    var k = i
+    while k < n && k < i + 8 {
+        let c = Int(b[k])
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            word += Char(c | 32).toString()
+            k += 1
+        } else {
+            break
+        }
+    }
+    if word == "insert" || word == "update" || word == "delete" || word == "replace" {
+        return 1
+    }
+    if word == "with" {
+        return 2
+    }
+    0
+}
+
+type Udfs = [Udf]
+
+/// A copied row of more than four columns or with a blob: two words a column, its type
+/// (`TYPE_…`) and its value (an integer, a real's bits, or the place of its text in
+/// `strs` or of its blob in `blobs`).
+class Wide {
+    cells: [Int]
+    strs: [String]
+    blobs: [[UInt8]]
+}
+
+/// A function defined in suraes, called by SQLite ([Database.createFunction]).
+class Udf {
+    lib: Lib
+    body: ([Value]) -> Result[Value, String]
+}
+
+/// The values of one row of a result, read by column name or position. A row from
+/// [Database.queryEach] is only valid inside its closure; the rows of a [Rows] stay.
+public class Row {
+    cols: Columns
+    lib: Lib
+    /// The statement being read, or 0 for a row that was copied (then `cells` or `vals`
+    /// holds it).
+    st: Int
+    /// The values of a row of [Rows].
+    vals: [Value]? = nil
+    /// A copied row of more than four columns, or with a blob ([Database.queryRow]).
+    wide: Wide? = nil
+    /// A copied row of up to four columns and no blob is kept in these fields instead
+    /// (`small` columns; -1: not such a row): no list is made for it.
+    small: Int = -1
+    t0: Int = 0
+    t1: Int = 0
+    t2: Int = 0
+    t3: Int = 0
+    v0: Int = 0
+    v1: Int = 0
+    v2: Int = 0
+    v3: Int = 0
+    s0: String = ""
+    s1: String = ""
+    s2: String = ""
+    s3: String = ""
+
+    /// Whether the row was copied ([cells] or the fields of a small row).
+    fun copied() -> Bool = self.small >= 0 || self.wide != nil
+
+    /// The type of column `k` of a copied row.
+    fun ctype(k: Int) -> Int {
+        if self.small < 0 {
+            if let some(w) = self.wide {
+                return w.cells[2 * k]
+            }
+            return native.TYPE_NULL
+        }
+        if k == 0 { self.t0 } else if k == 1 { self.t1 } else if k == 2 { self.t2 } else { self.t3 }
+    }
+
+    /// The value word of column `k` of a copied row: an integer, or a real's bits.
+    fun cval(k: Int) -> Int {
+        if self.small < 0 {
+            if let some(w) = self.wide {
+                return w.cells[2 * k + 1]
+            }
+            return 0
+        }
+        if k == 0 { self.v0 } else if k == 1 { self.v1 } else if k == 2 { self.v2 } else { self.v3 }
+    }
+
+    /// The text of column `k` of a copied row.
+    fun ctext(k: Int) -> String {
+        if self.small < 0 {
+            if let some(w) = self.wide {
+                return w.strs[w.cells[2 * k + 1]]
+            }
+            return ""
+        }
+        if k == 0 { self.s0 } else if k == 1 { self.s1 } else if k == 2 { self.s2 } else { self.s3 }
+    }
+
+    /// The blob of column `k` of a copied row (never a small one).
+    fun cblob(k: Int) -> [UInt8] {
+        if let some(w) = self.wide {
+            return w.blobs[w.cells[2 * k + 1]]
+        }
+        []
+    }
+
+    /// Value `k` of a row of [Rows].
+    fun val(k: Int) -> Value {
+        if let some(v) = self.vals {
+            return v[k]
+        }
+        Value.null
+    }
+
+    /// The names of the columns.
+    public fun columns() -> [String] = self.cols.names
+
+    /// The position of `column`.
+    fun index(column: String) -> Result[Int, SqliteError] {
+        let k = self.cols.find(column)
+        if k < 0 {
+            return err(SqliteError.decode("no column \"{column}\""))
+        }
+        ok(k)
+    }
+
+    fun noColumn(k: Int) -> SqliteError = SqliteError.decode("no column {k}")
+
+    fun kindAt(k: Int) -> Int {
+        if self.st != 0 {
+            return self.lib.columnType(self.st, k)
+        }
+        if self.copied() {
+            return self.ctype(k)
+        }
+        when self.val(k) {
+            .null -> native.TYPE_NULL
+            .bool(_) -> native.TYPE_INTEGER
+            .int(_) -> native.TYPE_INTEGER
+            .double(_) -> native.TYPE_FLOAT
+            .text(_) -> native.TYPE_TEXT
+            .blob(_) -> native.TYPE_BLOB
+        }
+    }
+
+    fun mismatch(k: Int, want: String) -> SqliteError {
+        let kind = self.kindAt(k)
+        let got = if kind == native.TYPE_NULL {
+            "NULL"
+        } else if kind == native.TYPE_INTEGER {
+            "an integer"
+        } else if kind == native.TYPE_FLOAT {
+            "a real"
+        } else if kind == native.TYPE_TEXT {
+            "text"
+        } else {
+            "a blob"
+        }
+        SqliteError.decode("column \"{self.cols.names[k]}\" holds {got}, not {want}")
+    }
+
+    /// Whether the value at position `k` (0 for the first column) is `NULL`.
+    public fun isNullAt(k: Int) -> Result[Bool, SqliteError] {
+        if k < 0 || k >= self.cols.names.count {
+            return err(self.noColumn(k))
+        }
+        ok(self.kindAt(k) == native.TYPE_NULL)
+    }
+
+    /// The value at position `k` as a [Value].
+    public fun valueAt(k: Int) -> Result[Value, SqliteError] {
+        if k < 0 || k >= self.cols.names.count {
+            return err(self.noColumn(k))
+        }
+        if self.st == 0 {
+            if self.copied() {
+                return ok(self.cellValue(k))
+            }
+            return ok(self.val(k))
+        }
+        ok(readValue(self.lib, self.st, k))
+    }
+
+    /// An integer, by position. An integral real is accepted too.
+    public fun intAt(k: Int) -> Result[Int, SqliteError] {
+        if k < 0 || k >= self.cols.names.count {
+            return err(self.noColumn(k))
+        }
+        if self.st != 0 {
+            let t = self.lib.columnType(self.st, k)
+            if t == native.TYPE_INTEGER {
+                return ok(self.lib.columnInt(self.st, k))
+            }
+            if t == native.TYPE_FLOAT {
+                let d = self.lib.columnDouble(self.st, k)
+                if d == d.floor() && d.abs() < 9.2e18 {
+                    return ok(asInt(d))
+                }
+            }
+            return err(self.mismatch(k, "an integer"))
+        }
+        if self.copied() {
+            let t = self.ctype(k)
+            if t == native.TYPE_INTEGER {
+                return ok(self.cval(k))
+            }
+            if t == native.TYPE_FLOAT {
+                let d = fromBits(self.cval(k))
+                if d == d.floor() && d.abs() < 9.2e18 {
+                    return ok(asInt(d))
+                }
+            }
+            return err(self.mismatch(k, "an integer"))
+        }
+        when self.val(k) {
+            .int(n) -> ok(n)
+            .bool(b) -> ok(if b { 1 } else { 0 })
+            .double(d) -> if d == d.floor() && d.abs() < 9.2e18 { ok(asInt(d)) } else { err(self.mismatch(k, "an integer")) }
+            else -> err(self.mismatch(k, "an integer"))
+        }
+    }
+
+    /// A real, by position (an integer is widened).
+    public fun doubleAt(k: Int) -> Result[Double, SqliteError] {
+        if k < 0 || k >= self.cols.names.count {
+            return err(self.noColumn(k))
+        }
+        if self.st != 0 {
+            let t = self.lib.columnType(self.st, k)
+            if t == native.TYPE_FLOAT {
+                return ok(self.lib.columnDouble(self.st, k))
+            }
+            if t == native.TYPE_INTEGER {
+                return ok(asDouble(self.lib.columnInt(self.st, k)))
+            }
+            return err(self.mismatch(k, "a real"))
+        }
+        if self.copied() {
+            let t = self.ctype(k)
+            if t == native.TYPE_FLOAT {
+                return ok(fromBits(self.cval(k)))
+            }
+            if t == native.TYPE_INTEGER {
+                return ok(asDouble(self.cval(k)))
+            }
+            return err(self.mismatch(k, "a real"))
+        }
+        when self.val(k) {
+            .double(d) -> ok(d)
+            .int(n) -> ok(asDouble(n))
+            .bool(b) -> ok(if b { 1.0 } else { 0.0 })
+            else -> err(self.mismatch(k, "a real"))
+        }
+    }
+
+    /// A boolean, by position: an integer that is not 0.
+    public fun boolAt(k: Int) -> Result[Bool, SqliteError] {
+        if k < 0 || k >= self.cols.names.count {
+            return err(self.noColumn(k))
+        }
+        if self.st != 0 {
+            if self.lib.columnType(self.st, k) == native.TYPE_INTEGER {
+                return ok(self.lib.columnInt(self.st, k) != 0)
+            }
+            return err(self.mismatch(k, "a boolean (0 or 1)"))
+        }
+        if self.copied() {
+            if self.ctype(k) == native.TYPE_INTEGER {
+                return ok(self.cval(k) != 0)
+            }
+            return err(self.mismatch(k, "a boolean (0 or 1)"))
+        }
+        when self.val(k) {
+            .bool(b) -> ok(b)
+            .int(n) -> ok(n != 0)
+            else -> err(self.mismatch(k, "a boolean (0 or 1)"))
+        }
+    }
+
+    /// Text, by position. A number is converted to text, as SQLite does.
+    public fun textAt(k: Int) -> Result[String, SqliteError] {
+        if k < 0 || k >= self.cols.names.count {
+            return err(self.noColumn(k))
+        }
+        if self.st != 0 {
+            let t = self.lib.columnType(self.st, k)
+            if t == native.TYPE_TEXT || t == native.TYPE_INTEGER || t == native.TYPE_FLOAT {
+                return ok(self.lib.columnText(self.st, k))
+            }
+            return err(self.mismatch(k, "text"))
+        }
+        if self.copied() {
+            let t = self.ctype(k)
+            let v = self.cval(k)
+            if t == native.TYPE_TEXT {
+                return ok(self.ctext(k))
+            }
+            if t == native.TYPE_INTEGER {
+                return ok("{v}")
+            }
+            if t == native.TYPE_FLOAT {
+                return ok("{fromBits(v)}")
+            }
+            return err(self.mismatch(k, "text"))
+        }
+        when self.val(k) {
+            .text(s) -> ok(s)
+            .int(n) -> ok("{n}")
+            .double(d) -> ok("{d}")
+            .bool(b) -> ok(if b { "1" } else { "0" })
+            else -> err(self.mismatch(k, "text"))
+        }
+    }
+
+    /// A blob, by position.
+    public fun blobAt(k: Int) -> Result[[UInt8], SqliteError] {
+        if k < 0 || k >= self.cols.names.count {
+            return err(self.noColumn(k))
+        }
+        if self.st != 0 {
+            if self.lib.columnType(self.st, k) == native.TYPE_BLOB {
+                return ok(self.lib.columnBlob(self.st, k))
+            }
+            return err(self.mismatch(k, "a blob"))
+        }
+        if self.copied() {
+            if self.ctype(k) == native.TYPE_BLOB {
+                return ok(self.cblob(k))
+            }
+            return err(self.mismatch(k, "a blob"))
+        }
+        when self.val(k) {
+            .blob(b) -> ok(b)
+            else -> err(self.mismatch(k, "a blob"))
+        }
+    }
+
+    /// Whether the value of `column` is `NULL`.
+    public fun isNull(column: String) -> Result[Bool, SqliteError] = self.isNullAt(self.index(column)?)
+
+    /// The value of `column` as a [Value].
+    public fun value(column: String) -> Result[Value, SqliteError] = self.valueAt(self.index(column)?)
+
+    /// The integer in `column`.
+    public fun int(column: String) -> Result[Int, SqliteError] = self.intAt(self.index(column)?)
+
+    /// The real in `column`.
+    public fun double(column: String) -> Result[Double, SqliteError] = self.doubleAt(self.index(column)?)
+
+    /// The boolean in `column`.
+    public fun bool(column: String) -> Result[Bool, SqliteError] = self.boolAt(self.index(column)?)
+
+    /// The text in `column`.
+    public fun text(column: String) -> Result[String, SqliteError] = self.textAt(self.index(column)?)
+
+    /// The blob in `column`.
+    public fun blob(column: String) -> Result[[UInt8], SqliteError] = self.blobAt(self.index(column)?)
+
+    /// All the values of the row, in column order.
+    public fun values() -> [Value] {
+        if self.st == 0 && !self.copied() {
+            return self.vals ?? []
+        }
+        if self.st == 0 {
+            var copied: [Value] = []
+            for k in 0..<self.cols.names.count {
+                copied.append(self.cellValue(k))
+            }
+            return copied
+        }
+        var out: [Value] = []
+        for k in 0..<self.cols.names.count {
+            out.append(readValue(self.lib, self.st, k))
+        }
+        out
+    }
+
+    /// The value of column `k` of a copied row ([cells]).
+    fun cellValue(k: Int) -> Value {
+        let t = self.ctype(k)
+        let v = self.cval(k)
+        if t == native.TYPE_INTEGER {
+            return Value.int(v)
+        }
+        if t == native.TYPE_FLOAT {
+            return Value.double(fromBits(v))
+        }
+        if t == native.TYPE_TEXT {
+            return Value.text(self.ctext(k))
+        }
+        if t == native.TYPE_BLOB {
+            return Value.blob(self.cblob(k))
+        }
+        Value.null
+    }
+
+    /// The column of field `at` (named `name`) of a struct read with `@derive(Record)`.
+    fun fieldCol(at: Int, name: String) -> Result[Int, SqliteError] {
+        if let some(fa) = self.cols.fieldAt {
+            if at < fa.count {
+                let k = fa[at]
+                if k >= 0 {
+                    return ok(k)
+                }
+            }
+        }
+        let k = self.index(name)?
+        var fa = self.cols.fieldAt ?? []
+        self.cols.fieldAt = nil
+        while fa.count <= at {
+            fa.append(-1)
+        }
+        fa[at] = k
+        self.cols.fieldAt = some(fa)
+        ok(k)
+    }
+}
+
+// (the conversions are written outside [Row]: inside it, `Int(…)` is taken for its `int` method)
+fun asInt(d: Double) -> Int = Int(d)
+
+fun asDouble(n: Int) -> Double = Double(n)
+
+fun fromBits(b: Int) -> Double = Double.fromBits(b)
+
+/// The value of column `k` of the current row of `st`.
+fun readValue(lib: Lib, st: Int, k: Int) -> Value {
+    let t = lib.columnType(st, k)
+    if t == native.TYPE_INTEGER {
+        return Value.int(lib.columnInt(st, k))
+    }
+    if t == native.TYPE_FLOAT {
+        return Value.double(lib.columnDouble(st, k))
+    }
+    if t == native.TYPE_TEXT {
+        return Value.text(lib.columnText(st, k))
+    }
+    if t == native.TYPE_BLOB {
+        return Value.blob(lib.columnBlob(st, k))
+    }
+    Value.null
+}
+
+/// A row read into a struct with `@derive(Record)` ([Database.queryAs], [Rows.records]):
+/// each field from the column of its name, in the field's type.
+extension Row: record.RecordReader {
+    /// Field `at` of a record, named `name`, as an integer.
+    fun fieldInt(at: Int, name: String) -> Result[Int, Error] = ok(self.intAt(self.fieldCol(at, name)?)?)
+
+    /// As a real.
+    fun fieldDouble(at: Int, name: String) -> Result[Double, Error] = ok(self.doubleAt(self.fieldCol(at, name)?)?)
+
+    /// As a boolean.
+    fun fieldBool(at: Int, name: String) -> Result[Bool, Error] = ok(self.boolAt(self.fieldCol(at, name)?)?)
+
+    /// As text.
+    fun fieldText(at: Int, name: String) -> Result[String, Error] = ok(self.textAt(self.fieldCol(at, name)?)?)
+
+    /// Whether it is NULL.
+    fun fieldIsNull(at: Int, name: String) -> Result[Bool, Error] = ok(self.isNullAt(self.fieldCol(at, name)?)?)
+}
+
+/// The values a query reads into a list ([Database.queryAs]).
+class Gathered[T] {
+    items: [T] = []
+}
+
+/// The result of a statement, all of it in memory: its columns and rows.
+public struct Rows {
+    /// The names of the columns, in order.
+    columns: [String] = []
+    /// How many rows came.
+    count: Int = 0
+    cols: Columns = Columns(names=[])
+    data: [[Value]] = []
+    lib: Lib? = nil
+
+    /// Row `i` (0 for the first); it panics when there is no such row, like a list.
+    public fun row(i: Int) -> Row {
+        if i < 0 || i >= self.count {
+            panic("row {i} of {self.count}")
+        }
+        let l = self.lib ?? panic("row of an empty result")
+        Row(cols=self.cols, lib=l, st=0, vals=some(self.data[i]))
+    }
+
+    /// The rows as a list.
+    public fun rows() -> [Row] {
+        var out: [Row] = []
+        for i in 0..<self.count {
+            out.append(self.row(i))
+        }
+        out
+    }
+
+    /// The first row, or `nil` when there is none.
+    public fun first() -> Row? = if self.count == 0 { nil } else { some(self.row(0)) }
+
+    /// The position of `column` (0 for the first), for [Row.intAt] and the other accessors
+    /// by position.
+    public fun column(name: String) -> Result[Int, SqliteError] {
+        let k = self.cols.find(name)
+        if k < 0 {
+            return err(SqliteError.decode("no column \"{name}\""))
+        }
+        ok(k)
+    }
+
+    /// The rows as values of a struct with `@derive(Record)`: each field from the column
+    /// of its name. Write the type where the values go: `let todos: [Todo] =
+    /// rows.records()?`. [Database.queryAs] reads them while the rows arrive.
+    ///
+    /// @return the values, or `err(.decode(…))` when a column is missing or has another
+    ///   type.
+    public fun records[T: record.Record]() -> Result[[T], SqliteError] {
+        var out: [T] = []
+        out.reserveCapacity(self.count)
+        for i in 0..<self.count {
+            when T.fromRecord(self.row(i)) {
+                ok(v) -> out.append(v)
+                err(e) -> return err(SqliteError.decode(e.message()))
+            }
+        }
+        ok(out)
+    }
+}
+
+/// Where a result code belongs among the errors.
+fun classify(code: Int, msg: String) -> SqliteError {
+    let primary = code & 255
+    if primary == 5 {
+        return SqliteError.busy(code, msg)
+    }
+    if primary == 6 {
+        return SqliteError.locked(code, msg)
+    }
+    if primary == 19 {
+        return SqliteError.constraint(code, msg)
+    }
+    if primary == 8 {
+        return SqliteError.readonly(code, msg)
+    }
+    SqliteError.sqlite(code, msg)
+}
+
+// ---------- opening ----------
+
+/// Opens (and, unless `readOnly`, creates) the database at `path`.
+///
+/// @param path a file, `:memory:` (a private database in memory, the default), `""` (a
+///   private temporary file), or a URI like `file:data.db?mode=ro` (a path that starts
+///   with `file:`).
+/// @param readOnly open it for reading only; the file must exist.
+/// @param create create the file when it does not exist (ignored when `readOnly`).
+/// @param busyTimeout how many seconds a statement waits for a lock that another
+///   connection holds before it fails with [SqliteError.busy]; 0 fails at once. The
+///   thread waits (it does not switch to another task) while it does.
+/// @param statementCache the most statements kept prepared; 0 prepares each time.
+/// @param foreignKeys turn `PRAGMA foreign_keys` on (SQLite's own default is off).
+/// @param journalMode set `PRAGMA journal_mode` (`"wal"`, `"delete"`, …); empty leaves
+///   the file's.
+/// @param synchronous set `PRAGMA synchronous` (`"normal"`, `"full"`, `"off"`); empty
+///   leaves SQLite's default.
+/// @param library the path of the libsqlite3 to load, for this and the later opens of
+///   the program; empty: `SURAES_SQLITE_LIB`, else the system's.
+/// @return the connection, or `err(.library(…))` when libsqlite3 cannot be loaded and
+///   `err(.open(…))` when the database cannot be opened.
+public fun open(path: String = ":memory:", readOnly: Bool = false, create: Bool = true, busyTimeout: Double = 5.0,
+    statementCache: Int = 128, foreignKeys: Bool = true, journalMode: String = "", synchronous: String = "",
+    library: String = "") -> Result[Database, SqliteError] {
+    let lib = when native.load(library) {
+        ok(l) -> l
+        err(m) -> return err(SqliteError.library(m))
+    }
+    openWith(lib, path, readOnly, create, busyTimeout, statementCache, foreignKeys, journalMode, synchronous)
+}
+
+fun openWith(lib: Lib, path: String, readOnly: Bool, create: Bool, busyTimeout: Double, statementCache: Int,
+    foreignKeys: Bool, journalMode: String, synchronous: String) -> Result[Database, SqliteError] {
+    var flags = native.OPEN_NOMUTEX | native.OPEN_EXRESCODE
+    if readOnly {
+        flags = flags | native.OPEN_READONLY
+    } else {
+        flags = flags | native.OPEN_READWRITE
+        if create {
+            flags = flags | native.OPEN_CREATE
+        }
+    }
+    if path.startsWith("file:") {
+        flags = flags | native.OPEN_URI
+    }
+    let scratch = native.alloc(32)
+    let name = native.cStringOf(path)
+    let rc = lib.openV2(name, scratch, flags, 0)
+    native.release(name)
+    let db = native.peek(scratch)
+    if rc != OK {
+        var msg = lib.errstr(rc)
+        var code = rc
+        if db != 0 {
+            msg = lib.errmsg(db)
+            code = lib.extendedErrcode(db)
+            let _ = lib.closeV2(db)
+        }
+        native.release(scratch)
+        return err(SqliteError.open(code, "{msg}: {path}"))
+    }
+    if lib.versionNumber() < 3037000 {
+        // the open flag for extended result codes is newer
+        lib.extendedResultCodes(db, true)
+    }
+    lib.busyTimeout(db, Int(busyTimeout * 1000.0))
+    let conn = Database(lib=lib, db=db, path=path, scratch=scratch, cap=statementCache, readOnly=readOnly)
+    if foreignKeys && !lib.enableForeignKeys(db) {
+        conn.exec("PRAGMA foreign_keys = ON")?
+    }
+    if journalMode != "" && !readOnly {
+        let _ = conn.query("PRAGMA journal_mode = {journalMode}")?
+    }
+    if synchronous != "" {
+        conn.exec("PRAGMA synchronous = {synchronous}")?
+    }
+    ok(conn)
+}
+
+/// The version of the libsqlite3 that [open] would load, like `3.51.0`, and the threading
+/// mode it was built with: 0 single-thread, 1 serialized, 2 multi-thread.
+///
+/// @param library the path of the library; empty: `SURAES_SQLITE_LIB`, else the system's.
+public fun libraryVersion(library: String = "") -> Result[(String, Int), SqliteError] {
+    let lib = when native.load(library) {
+        ok(l) -> l
+        err(m) -> return err(SqliteError.library(m))
+    }
+    ok((lib.version(), lib.threadsafe()))
+}
+
+/// One connection to a database, from [open]. It closes itself when its last reference
+/// goes away. Use it from one task at a time; tasks that share a database use a [Pool].
+public class Database: Drop {
+    lib: Lib
+    db: Int
+    /// The path it was opened with.
+    public let path: String
+    /// Words for the C functions' out parameters.
+    scratch: Int
+    cap: Int
+    readOnly: Bool
+    /// (`nil` until a statement is kept: a map takes four blocks to make)
+    cache: [String: Stmt]? = nil
+    /// The cached statement used last.
+    recent: Stmt? = nil
+    /// An empty list for the rows read live, which hold no values of their own.
+    tick: Int = 0
+    isClosed: Bool = false
+    savepoints: Int = 0
+    logger: ((QueryEvent) -> ())? = nil
+    logging: Bool = false
+
+    fun drop() {
+        self.close()
+    }
+
+    /// The version of the libsqlite3 this connection uses, like `3.51.0`.
+    public fun version() -> String = self.lib.version()
+
+    /// The file the library was loaded from.
+    public fun libraryPath() -> String = self.lib.path()
+
+    /// SQLite's threading mode in this library: 0 single-thread (use it from one thread
+    /// only), 1 serialized, 2 multi-thread (a connection by one task at a time, as here).
+    public fun threadMode() -> Int = self.lib.threadsafe()
+
+    /// The error SQLite recorded on this connection.
+    fun lastError() -> SqliteError = classify(self.lib.extendedErrcode(self.db), self.lib.errmsg(self.db))
+
+    // ---------- prepared statements ----------
+
+    /// Prepares `sql` (not through the cache); `persistent` for a statement that is kept
+    /// and used many times (SQLite then takes its memory from the heap, not from the
+    /// connection's small lookaside store, which is quicker for one use).
+    fun prepareStmt(sql: String, persistent: Bool) -> Result[Stmt, SqliteError] {
+        let rc = self.lib.prepareSql(self.db, sql, if persistent { native.PREPARE_PERSISTENT } else { 0 }, self.scratch)
+        if rc != OK {
+            return err(self.lastError())
+        }
+        let ptr = native.peek(self.scratch)
+        if ptr == 0 {
+            return err(SqliteError.decode("the statement is empty"))
+        }
+        if native.peek(self.scratch + 16) != 0 {
+            self.lib.finalize(ptr)
+            return err(SqliteError.decode("more than one statement: use exec for a script, or run them one by one"))
+        }
+        let n = self.lib.columnCount(ptr)
+        var names: [String] = []
+        for k in 0..<n {
+            names.append(self.lib.columnName(ptr, k))
+        }
+        ok(Stmt(sql=sql, ptr=ptr, nparams=self.lib.bindParameterCount(ptr), cols=Columns(names=names), persistent=persistent))
+    }
+
+    /// A cached statement used a second time is prepared again as long-lived: the first
+    /// use (a query run once, as after opening) is prepared the quick way.
+    fun keepLong(s: Stmt) -> Result[(), SqliteError] {
+        if s.persistent {
+            return ok(())
+        }
+        let rc = self.lib.prepareSql(self.db, s.sql, native.PREPARE_PERSISTENT, self.scratch)
+        if rc != OK {
+            return err(self.lastError())
+        }
+        self.lib.finalize(s.ptr)
+        s.ptr = native.peek(self.scratch)
+        s.persistent = true
+        ok(())
+    }
+
+    /// The statement for `sql`: the cached one, or a new one (cached unless the cache is
+    /// off or the cached one is running).
+    fun acquire(sql: String) -> Result[Stmt, SqliteError] {
+        if self.isClosed {
+            return err(SqliteError.closed)
+        }
+        self.tick += 1
+        // the statement that ran last often runs again (a loop): no lookup for it
+        if let some(l) = self.recent {
+            if !l.inUse && l.sql == sql {
+                if !l.persistent {
+                    self.keepLong(l)?
+                }
+                l.inUse = true
+                l.tick = self.tick
+                return ok(l)
+            }
+        }
+        if self.cache == nil {
+            if let some(l) = self.recent {
+                if l.sql == sql {
+                    // the statement kept alone is running (a query inside its own loop):
+                    // one more, not kept
+                    let t = self.prepareStmt(sql, false)?
+                    t.inUse = true
+                    return ok(t)
+                }
+            }
+        }
+        let hit = if let some(c) = self.cache { c.get(sql) } else { nil }
+        if let some(s) = hit {
+            if !s.inUse {
+                if !s.persistent {
+                    self.keepLong(s)?
+                }
+                s.inUse = true
+                s.tick = self.tick
+                self.recent = some(s)
+                return ok(s)
+            }
+            let t = self.prepareStmt(sql, false)?
+            t.inUse = true
+            return ok(t)
+        }
+        let s = self.prepareStmt(sql, false)?
+        s.inUse = true
+        if self.cap > 0 {
+            s.cached = true
+            s.tick = self.tick
+            if self.cache == nil && self.recent == nil && self.cap >= 2 {
+                // the first statement kept: in `recent` alone, no map yet (a connection
+                // opened for one query needs none)
+                self.recent = some(s)
+                return ok(s)
+            }
+            if (if let some(c) = self.cache { c.count } else { 0 }) >= self.cap {
+                self.evict()
+            }
+            var c = self.cache ?? [:]
+            self.cache = nil
+            if c.isEmpty {
+                // the statement kept alone so far goes into the map first
+                if let some(r) = self.recent {
+                    c[r.sql] = r
+                }
+            }
+            c[sql] = s
+            self.cache = some(c)
+            self.recent = some(s)
+        }
+        ok(s)
+    }
+
+    /// Finalizes the cached statement used longest ago (not one that is running).
+    fun evict() {
+        var oldest = ""
+        var at = -1
+        var c = self.cache ?? [:]
+        self.cache = nil
+        for (k, s) in c {
+            if !s.inUse && (at < 0 || s.tick < at) {
+                at = s.tick
+                oldest = k
+            }
+        }
+        if at >= 0 {
+            if let some(s) = c.get(oldest) {
+                self.lib.finalize(s.ptr)
+            }
+            c.remove(oldest)
+            self.recent = nil
+        }
+        self.cache = some(c)
+    }
+
+    /// Column `k` of the current row of `st` for a small [Row]: its type, its value word
+    /// (an integer, a real's bits) and its text.
+    fun cellOf(st: Int, k: Int) -> (Int, Int, String) {
+        let t = self.lib.columnType(st, k)
+        if t == native.TYPE_INTEGER {
+            return (t, self.lib.columnInt(st, k), "")
+        }
+        if t == native.TYPE_FLOAT {
+            return (t, self.lib.columnDouble(st, k).toBits(), "")
+        }
+        if t == native.TYPE_TEXT {
+            return (t, 0, self.lib.columnText(st, k))
+        }
+        (t, 0, "")
+    }
+
+    /// Ends a use of `s`: the statement is reset, to run again or to be finalized.
+    fun finish(s: Stmt, bound: Bool) {
+        let _ = self.lib.reset(s.ptr)
+        if bound {
+            self.lib.clearBindings(s.ptr)
+        }
+        s.inUse = false
+        if !s.cached {
+            self.lib.finalize(s.ptr)
+        }
+    }
+
+    /// Binds the parameters of a statement.
+    fun bind(s: Stmt, params: [Value], named: [String: Value]?) -> Result[(), SqliteError] {
+        let byName = if let some(m) = named { !m.isEmpty } else { false }
+        if params.count != s.nparams && !byName {
+            return err(SqliteError.decode("the statement takes {s.nparams} parameters, {params.count} given"))
+        }
+        let st = s.ptr
+        var i = 0
+        for v in params {
+            i += 1
+            let rc = self.bindValue(st, i, v)
+            if rc != OK {
+                return err(self.lastError())
+            }
+        }
+        if let some(m) = named {
+            for (name, v) in m {
+                var k = 0
+                if name.startsWith(":") || name.startsWith("@") || name.startsWith("$") {
+                    k = self.lib.bindParameterIndex(st, name)
+                } else {
+                    k = self.lib.bindParameterIndex(st, ":{name}")
+                    if k == 0 {
+                        k = self.lib.bindParameterIndex(st, "@{name}")
+                    }
+                    if k == 0 {
+                        k = self.lib.bindParameterIndex(st, "${name}")
+                    }
+                }
+                if k == 0 {
+                    return err(SqliteError.decode("the statement has no parameter named {name}"))
+                }
+                let rc = self.bindValue(st, k, v)
+                if rc != OK {
+                    return err(self.lastError())
+                }
+            }
+        }
+        ok(())
+    }
+
+    fun bindValue(st: Int, i: Int, v: Value) -> Int = when v {
+        .int(n) -> self.lib.bindInt(st, i, n)
+        .text(s) -> self.lib.bindText(st, i, s)
+        .double(d) -> self.lib.bindDouble(st, i, d)
+        .null -> self.lib.bindNull(st, i)
+        .bool(b) -> self.lib.bindInt(st, i, if b { 1 } else { 0 })
+        .blob(b) -> self.lib.bindBlob(st, i, b)
+    }
+
+    /// Prepares `sql` and binds its parameters.
+    fun start(sql: String, params: [Value], named: [String: Value]?, started: Double) -> Result[Stmt, SqliteError] {
+        let s = when self.acquire(sql) {
+            ok(t) -> t
+            err(e) -> {
+                if self.logging {
+                    self.logEvent(sql, argc(params, named), started, 0, e.message())
+                }
+                return err(e)
+            }
+        }
+        if s.nparams > 0 || hasNamed(named) {
+            when self.bind(s, params, named) {
+                ok(_) -> {}
+                err(e) -> {
+                    self.finish(s, true)
+                    if self.logging {
+                        self.logEvent(sql, argc(params, named), started, 0, e.message())
+                    }
+                    return err(e)
+                }
+            }
+        } else if !params.isEmpty {
+            self.finish(s, false)
+            let e = SqliteError.decode("the statement takes 0 parameters, {params.count} given")
+            if self.logging {
+                self.logEvent(sql, argc(params, named), started, 0, e.message())
+            }
+            return err(e)
+        }
+        ok(s)
+    }
+
+    /// Refreshes the column names of `s` when a schema change made SQLite prepare it again.
+    fun refresh(s: Stmt) {
+        let n = self.lib.columnCount(s.ptr)
+        if n != s.cols.names.count {
+            var names: [String] = []
+            for k in 0..<n {
+                names.append(self.lib.columnName(s.ptr, k))
+            }
+            s.cols = Columns(names=names)
+        }
+    }
+
+    /// The changes count before `s` runs, when it needs one (see [Stmt.kind]).
+    fun changesBefore(s: Stmt) -> Int {
+        if s.kind < 0 {
+            s.kind = changeKind(s.sql)
+        }
+        if s.kind == 2 {
+            return self.lib.totalChanges(self.db)
+        }
+        0
+    }
+
+    /// The rows `s` changed, after it ran.
+    fun changesAfter(s: Stmt, before: Int) -> Int {
+        if s.kind == 1 || (s.kind == 2 && self.lib.totalChanges(self.db) != before) {
+            return self.lib.changes(self.db)
+        }
+        0
+    }
+
+    fun logEvent(sql: String, params: Int, started: Double, rows: Int, error: String) {
+        if !self.logging {
+            return
+        }
+        if let some(f) = self.logger {
+            f(QueryEvent(sql=sql, params=params, seconds=time.now() - started, rows=rows, error=error))
+        }
+    }
+
+    // ---------- running statements ----------
+
+    /// Runs the statements of the script `sql`, which may hold several separated by `;`
+    /// and takes no parameters (it is not prepared, so it is not cached).
+    ///
+    /// @return `err(.sqlite(…))` (or the error's own kind) at the first statement that fails.
+    public fun exec(sql: String) -> Result[(), SqliteError] {
+        if self.isClosed {
+            return err(SqliteError.closed)
+        }
+        let started = if !self.logging { 0.0 } else { time.now() }
+        let rc = self.lib.exec(self.db, sql)
+        if rc != OK {
+            let e = self.lastError()
+            if self.logging {
+                self.logEvent(sql, 0, started, 0, e.message())
+            }
+            return err(e)
+        }
+        if self.logging {
+            self.logEvent(sql, 0, started, 0, "")
+        }
+        ok(())
+    }
+
+    /// Runs one statement with parameters (`?` and `?1` by position, `:name`, `@name` and
+    /// `$name` by name) and returns the number of rows it changed (inserted, updated,
+    /// deleted; 0 for other statements).
+    ///
+    /// @param params the values of the parameters in order (`?1` is the first).
+    /// @param named the values of named parameters, by name with or without the `:`.
+    public fun execute(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Int, SqliteError] {
+        let started = if !self.logging { 0.0 } else { time.now() }
+        let s = self.start(sql, params, named, started)?
+        let before = self.changesBefore(s)
+        var rc = self.lib.step(s.ptr)
+        while rc == ROW {
+            rc = self.lib.step(s.ptr)
+        }
+        if rc != DONE {
+            let e = self.lastError()
+            self.finish(s, s.nparams > 0)
+            if self.logging {
+                self.logEvent(sql, argc(params, named), started, 0, e.message())
+            }
+            return err(e)
+        }
+        let n = self.changesAfter(s, before)
+        self.finish(s, s.nparams > 0)
+        if self.logging {
+            self.logEvent(sql, argc(params, named), started, n, "")
+        }
+        ok(n)
+    }
+
+    /// Runs a query and calls `body` with each row as it is read, without keeping the
+    /// rows: the way to read a result too big for memory. The [Row] is valid only inside
+    /// `body`; a failure of `body` stops the query and is returned.
+    ///
+    /// @return the number of rows read, or the error of the statement or of `body`.
+    public fun queryEach(sql: String, params: [Value] = [], named: [String: Value]? = nil,
+        body: (Row) -> Result[(), SqliteError]) -> Result[Int, SqliteError] {
+        let started = if !self.logging { 0.0 } else { time.now() }
+        let s = self.start(sql, params, named, started)?
+        var rows = 0
+        var rc = self.lib.step(s.ptr)
+        // (a schema change makes SQLite prepare the statement again while it steps: the
+        // columns are read after the first step)
+        self.refresh(s)
+        let row = Row(cols=s.cols, lib=self.lib, st=s.ptr)
+        loop {
+            if rc == ROW {
+                rows += 1
+                when body(row) {
+                    ok(_) -> {}
+                    err(e) -> {
+                        self.finish(s, s.nparams > 0)
+                        if self.logging {
+                            self.logEvent(sql, argc(params, named), started, rows, e.message())
+                        }
+                        return err(e)
+                    }
+                }
+            } else if rc == DONE {
+                break
+            } else {
+                let e = self.lastError()
+                self.finish(s, s.nparams > 0)
+                if self.logging {
+                    self.logEvent(sql, argc(params, named), started, rows, e.message())
+                }
+                return err(e)
+            }
+            rc = self.lib.step(s.ptr)
+        }
+        self.finish(s, s.nparams > 0)
+        if self.logging {
+            self.logEvent(sql, argc(params, named), started, rows, "")
+        }
+        ok(rows)
+    }
+
+    /// Runs a query and returns all its rows (kept in memory: for a big result use
+    /// [Database.queryEach] or [Database.queryAs]).
+    public fun query(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Rows, SqliteError] {
+        let started = if !self.logging { 0.0 } else { time.now() }
+        let s = self.start(sql, params, named, started)?
+        var data: [[Value]] = []
+        var first = true
+        loop {
+            let rc = self.lib.step(s.ptr)
+            if rc == ROW {
+                if first {
+                    self.refresh(s)
+                    first = false
+                }
+                var vals: [Value] = []
+                for k in 0..<s.cols.names.count {
+                    vals.append(readValue(self.lib, s.ptr, k))
+                }
+                data.append(vals)
+            } else if rc == DONE {
+                break
+            } else {
+                let e = self.lastError()
+                self.finish(s, s.nparams > 0)
+                if self.logging {
+                    self.logEvent(sql, argc(params, named), started, data.count, e.message())
+                }
+                return err(e)
+            }
+        }
+        let cols = s.cols
+        self.finish(s, s.nparams > 0)
+        if self.logging {
+            self.logEvent(sql, argc(params, named), started, data.count, "")
+        }
+        ok(Rows(columns=cols.names, count=data.count, cols=cols, data=data, lib=self.lib))
+    }
+
+    /// Runs a query and reads each row into a `T`, a struct with `@derive(Record)`: each
+    /// field from the column of its name, in the field's type (an optional field takes
+    /// `NULL` as `nil`).
+    ///
+    /// ```
+    /// let todos: [Todo] = db.queryAs("select id, title, done from todo where id > ?", [sqlite.Value.int(10)])?
+    /// ```
+    ///
+    /// @return the values, or `err(.decode(…))` when a column is missing or has another
+    ///   type.
+    public fun queryAs[T: record.Record](sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[[T], SqliteError] {
+        let got = Gathered[T]()
+        let _ = self.queryEach(sql, params, named) { r ->
+            when T.fromRecord(r) {
+                ok(v) -> {
+                    got.items.append(v)
+                    ok(())
+                }
+                err(e) -> err(SqliteError.decode(e.message()))
+            }
+        }?
+        ok(got.items)
+    }
+
+    /// The first row of a query, or `err(.noRows)` when it returns none. The row stays
+    /// valid after the call.
+    public fun queryRow(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Row, SqliteError] {
+        let started = if !self.logging { 0.0 } else { time.now() }
+        let s = self.start(sql, params, named, started)?
+        let rc = self.lib.step(s.ptr)
+        if rc == ROW {
+            self.refresh(s)
+            let n = s.cols.names.count
+            if n <= 4 {
+                // a small row: in the fields of the [Row], given when it is made
+                let (a0, b0, c0) = if n > 0 { self.cellOf(s.ptr, 0) } else { (0, 0, "") }
+                let (a1, b1, c1) = if n > 1 { self.cellOf(s.ptr, 1) } else { (0, 0, "") }
+                let (a2, b2, c2) = if n > 2 { self.cellOf(s.ptr, 2) } else { (0, 0, "") }
+                let (a3, b3, c3) = if n > 3 { self.cellOf(s.ptr, 3) } else { (0, 0, "") }
+                if a0 != native.TYPE_BLOB && a1 != native.TYPE_BLOB && a2 != native.TYPE_BLOB && a3 != native.TYPE_BLOB {
+                    let cols = s.cols
+                    self.finish(s, s.nparams > 0)
+                    if self.logging {
+                        self.logEvent(sql, argc(params, named), started, 1, "")
+                    }
+                    return ok(Row(cols=cols, lib=self.lib, st=0, small=n, t0=a0, t1=a1, t2=a2, t3=a3, v0=b0, v1=b1, v2=b2, v3=b3, s0=c0, s1=c1, s2=c2, s3=c3))
+                }
+            }
+            // copied in two words a column, no [Value] each
+            var cells = s.cols.lastCells ?? []
+            s.cols.lastCells = nil
+            cells.truncate(0)
+            var strs = s.cols.lastStrs ?? []
+            s.cols.lastStrs = nil
+            strs.truncate(0)
+            var blobs: [[UInt8]] = []
+            for k in 0..<n {
+                let t = self.lib.columnType(s.ptr, k)
+                cells.append(t)
+                if t == native.TYPE_INTEGER {
+                    cells.append(self.lib.columnInt(s.ptr, k))
+                } else if t == native.TYPE_FLOAT {
+                    cells.append(self.lib.columnDouble(s.ptr, k).toBits())
+                } else if t == native.TYPE_TEXT {
+                    cells.append(strs.count)
+                    strs.append(self.lib.columnText(s.ptr, k))
+                } else if t == native.TYPE_BLOB {
+                    cells.append(blobs.count)
+                    blobs.append(self.lib.columnBlob(s.ptr, k))
+                } else {
+                    cells.append(0)
+                }
+            }
+            let cols = s.cols
+            cols.lastCells = some(cells)
+            cols.lastStrs = some(strs)
+            self.finish(s, s.nparams > 0)
+            if self.logging {
+                self.logEvent(sql, argc(params, named), started, 1, "")
+            }
+            return ok(Row(cols=cols, lib=self.lib, st=0, wide=some(Wide(cells=cells, strs=strs, blobs=blobs))))
+        }
+        if rc == DONE {
+            self.finish(s, s.nparams > 0)
+            if self.logging {
+                self.logEvent(sql, argc(params, named), started, 0, "")
+            }
+            return err(SqliteError.noRows)
+        }
+        let e = self.lastError()
+        self.finish(s, s.nparams > 0)
+        if self.logging {
+            self.logEvent(sql, argc(params, named), started, 0, e.message())
+        }
+        err(e)
+    }
+
+    /// The first row of a query as a `T` (`@derive(Record)`), or `err(.noRows)`.
+    public fun queryOneAs[T: record.Record](sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[T, SqliteError] {
+        let r = self.queryRow(sql, params, named)?
+        when T.fromRecord(r) {
+            ok(v) -> ok(v)
+            err(e) -> err(SqliteError.decode(e.message()))
+        }
+    }
+
+    /// The first column of the first row of a query as a [Value], or `err(.noRows)`.
+    public fun queryValue(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Value, SqliteError] {
+        let r = self.queryRow(sql, params, named)?
+        r.valueAt(0)
+    }
+
+    /// The first column of the first row as an integer (`select count(*) …`).
+    public fun queryInt(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Int, SqliteError] {
+        let r = self.queryRow(sql, params, named)?
+        r.intAt(0)
+    }
+
+    /// The first column of the first row as text.
+    public fun queryText(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[String, SqliteError] {
+        let r = self.queryRow(sql, params, named)?
+        r.textAt(0)
+    }
+
+    /// Runs `sql` once for each list of `rows` (one prepared statement, in one
+    /// transaction: all of them take effect or, at the first error, none).
+    ///
+    /// ```
+    /// db.executeMany("insert into point (x, y) values (?, ?)", [[Value.int(1), Value.int(2)], [Value.int(3), Value.int(4)]])?
+    /// ```
+    ///
+    /// @return the number of rows changed.
+    public fun executeMany(sql: String, rows: [[Value]]) -> Result[Int, SqliteError] {
+        self.transaction { db ->
+            let s = db.acquire(sql)?
+            var total = 0
+            for params in rows {
+                if params.count != s.nparams {
+                    db.finish(s, true)
+                    return err(SqliteError.decode("the statement takes {s.nparams} parameters, {params.count} given"))
+                }
+                let before = db.changesBefore(s)
+                var i = 0
+                for v in params {
+                    i += 1
+                    if db.bindValue(s.ptr, i, v) != OK {
+                        let e = db.lastError()
+                        db.finish(s, true)
+                        return err(e)
+                    }
+                }
+                var rc = db.lib.step(s.ptr)
+                while rc == ROW {
+                    rc = db.lib.step(s.ptr)
+                }
+                if rc != DONE {
+                    let e = db.lastError()
+                    db.finish(s, true)
+                    return err(e)
+                }
+                total += db.changesAfter(s, before)
+                let _ = db.lib.reset(s.ptr)
+            }
+            db.finish(s, true)
+            ok(total)
+        }
+    }
+
+    /// The rows changed by the last `INSERT`, `UPDATE` or `DELETE` that finished.
+    public fun changes() -> Int = self.lib.changes(self.db)
+
+    /// The rows changed since the connection opened.
+    public fun totalChanges() -> Int = self.lib.totalChanges(self.db)
+
+    /// The rowid of the last row inserted by this connection.
+    public fun lastInsertRowid() -> Int = self.lib.lastInsertRowid(self.db)
+
+    /// Calls `f` after each statement with what ran, how long it took, and its rows or
+    /// error: `db.onQuery { e -> if e.seconds > 0.1 { print(e) } }` logs the slow ones.
+    public fun onQuery(f: (QueryEvent) -> ()) {
+        self.logger = some(f)
+        self.logging = true
+    }
+
+    /// Stops calling the function of [Database.onQuery].
+    public fun offQuery() {
+        self.logger = nil
+        self.logging = false
+    }
+
+    // ---------- transactions ----------
+
+    /// Starts a transaction.
+    public fun begin(mode: TxMode = TxMode.deferred) -> Result[(), SqliteError] = when mode {
+        .deferred -> self.exec("BEGIN DEFERRED")
+        .immediate -> self.exec("BEGIN IMMEDIATE")
+        .exclusive -> self.exec("BEGIN EXCLUSIVE")
+    }
+
+    /// Commits the transaction. When the commit itself fails (`busy`, a deferred foreign
+    /// key, a full disk), the transaction is still open: roll it back or try again.
+    public fun commit() -> Result[(), SqliteError] = self.exec("COMMIT")
+
+    /// Rolls the transaction back.
+    public fun rollback() -> Result[(), SqliteError] = self.exec("ROLLBACK")
+
+    /// Marks a point inside the transaction to roll back to ([Database.rollbackTo]); it
+    /// also starts a transaction when none is open.
+    public fun savepoint(name: String) -> Result[(), SqliteError] = self.exec("SAVEPOINT {quoteIdent(name)}")
+
+    /// Undoes what was done since the savepoint, which stays.
+    public fun rollbackTo(name: String) -> Result[(), SqliteError] = self.exec("ROLLBACK TO {quoteIdent(name)}")
+
+    /// Forgets the savepoint, keeping what was done since.
+    public fun release(name: String) -> Result[(), SqliteError] = self.exec("RELEASE {quoteIdent(name)}")
+
+    /// Whether a transaction is open (begun and not yet committed or rolled back).
+    public fun inTransaction() -> Bool = !self.isClosed && !self.lib.getAutocommit(self.db)
+
+    /// Runs `body` in a transaction: it commits when `body` returns `ok`, and rolls back
+    /// when it returns `err` (or when the commit fails). Inside another transaction it
+    /// uses a savepoint, so an inner failure undoes only the inner part.
+    ///
+    /// @param mode how the transaction begins; `immediate` takes the write lock first, so
+    ///   that a transaction that writes cannot fail with `busy` halfway.
+    /// @return what `body` returned, or the error of the commit.
+    public fun transaction[T](mode: TxMode = TxMode.deferred, body: (Database) -> Result[T, SqliteError]) -> Result[T, SqliteError] {
+        let nested = self.inTransaction()
+        let sp = "suraes_sp_{self.savepoints}"
+        if nested {
+            self.savepoints += 1
+            self.savepoint(sp)?
+        } else {
+            self.begin(mode)?
+        }
+        let r = body(self)
+        if nested {
+            self.savepoints -= 1
+        }
+        when r {
+            ok(v) -> {
+                if nested {
+                    self.release(sp)?
+                } else if let err(e) = self.commit() {
+                    let _ = self.rollback()
+                    return err(e)
+                }
+                ok(v)
+            }
+            err(e) -> {
+                if nested {
+                    let _ = self.rollbackTo(sp)
+                    let _ = self.release(sp)
+                } else {
+                    let _ = self.rollback()
+                }
+                err(e)
+            }
+        }
+    }
+
+    // ---------- closing ----------
+
+    /// Closes the connection, finalizing its statements. Further calls fail with
+    /// `.closed`; closing twice does nothing.
+    public fun close() {
+        if self.isClosed {
+            return
+        }
+        self.isClosed = true
+        if let some(c) = self.cache {
+            for (_, s) in c {
+                self.lib.finalize(s.ptr)
+            }
+        } else if let some(r) = self.recent {
+            // the statement kept alone, without a map
+            self.lib.finalize(r.ptr)
+        }
+        self.cache = nil
+        self.recent = nil
+        let _ = self.lib.closeV2(self.db)
+        native.release(self.scratch)
+    }
+}
+
+// ---------- the pool ----------
+
+/// A connection of a [Gate].
+class Slot {
+    db: Database? = nil
+}
+
+/// What a [Pool] holds at one moment ([Pool.stats]).
+public struct PoolStats {
+    /// The reader connections (the pool's `readers`).
+    readers: Int
+    /// The readers in a [Pool.read] now.
+    readersInUse: Int
+    /// Whether the writer is in a [Pool.write] now.
+    writerInUse: Bool
+    /// How many times a call waited because every connection of its kind was in use.
+    waited: Int
+}
+
+/// A set of connections that tasks take one at a time, waiting when all are in use.
+class Gate {
+    let size: Int
+    let waitTimeout: Double
+    let slots: [Mutex[Slot]]
+    /// Whether each slot is taken: taken and given back with an atomic instruction, so
+    /// that callers do not wait for each other's lock.
+    let busy: [Atomic[Bool]]
+    /// The callers that wait for a slot and have not been sent a wake-up yet.
+    let waiting: Atomic[Int] = Atomic(0)
+    /// Wake-ups for the callers that wait: one is sent for each count taken from
+    /// [waiting], so none is lost and none is left over.
+    let wake: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nWaited: Atomic[Int] = Atomic(0)
+
+    /// Takes a slot not in use, the first one free; -1 when all are in use.
+    fun claim() -> Int {
+        for i in 0..<self.size {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    /// Gives slot `i` back: to a caller that waits for one, which gets it through
+    /// [wake], else to the free slots.
+    fun giveBack(i: Int) {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                break
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                self.wake.send(i)
+                return
+            }
+        }
+        // an atomic read-modify-write, not a store: a caller that counted itself in
+        // [waiting] after the look above then finds the slot free
+        let _ = self.busy[i].compareSwap(true, false)
+    }
+
+    /// Takes back this caller's count in [waiting]; when a giver took it already and
+    /// sent a slot, passes that slot on.
+    fun stopWaiting() {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                self.giveBack(self.wake.receive() ?? 0)
+                return
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                return
+            }
+        }
+    }
+
+    /// Takes a slot, waiting while all are in use (up to `waitTimeout`).
+    fun acquire() -> Result[Int, SqliteError] {
+        let first = self.claim()
+        if first >= 0 {
+            return ok(first)
+        }
+        let _ = self.nWaited.add(1)
+        let until = time.now() + self.waitTimeout
+        // counted before looking again: a slot given back after the look comes to us
+        let _ = self.waiting.add(1)
+        let i = self.claim()
+        if i >= 0 || self.closed.load() {
+            self.stopWaiting()
+            return if i >= 0 { ok(i) } else { err(SqliteError.pool("the pool is closed")) }
+        }
+        var got = -1
+        if self.waitTimeout <= 0.0 {
+            got = self.wake.receive() ?? -1
+        } else {
+            // a channel has no timeout: look again after a nap that grows to 1 ms
+            var nap = 0.00005
+            while got < 0 {
+                select {
+                    j = self.wake.receive() -> { got = j ?? -1 }
+                    else -> {
+                        if time.now() >= until {
+                            self.stopWaiting()
+                            return err(SqliteError.pool("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+                        }
+                        time.sleep(nap)
+                        nap = (nap * 2.0).min(0.001)
+                    }
+                }
+            }
+        }
+        if self.closed.load() {
+            // passed on: the next caller that waits learns it too
+            self.giveBack(got)
+            return err(SqliteError.pool("the pool is closed"))
+        }
+        ok(got)
+    }
+
+    /// Runs `body` with a connection, and gives it back when it returns (also when it
+    /// panics). A transaction `body` left open is rolled back.
+    fun with[R](body: (Database) -> Result[R, SqliteError]) -> Result[R, SqliteError] {
+        if self.closed.load() {
+            return err(SqliteError.pool("the pool is closed"))
+        }
+        let i = self.acquire()?
+        defer {
+            self.giveBack(i)
+        }
+        // (the closure ends with an `if`, not a `var` assigned and returned: with a `defer` in the
+        // function, the compiler of suraes 0.4-dev loses the result's address)
+        self.slots[i].with { inout s ->
+            let c = s.db ?? panic("pool: no connection")
+            let r = body(c)
+            c.offQuery()
+            if c.inTransaction() {
+                let _ = c.rollback()
+                if r.isOk() {
+                    err(SqliteError.pool("the closure left a transaction open; it was rolled back"))
+                } else {
+                    r
+                }
+            } else {
+                r
+            }
+        }
+    }
+
+    fun close() {
+        self.closed.store(true)
+        // each slot given back goes to a caller that waits, which sees the pool closed
+        // and passes it on
+        for i in 0..<self.size {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s ->
+                    if let some(c) = s.db {
+                        c.close()
+                    }
+                    s.db = nil
+                }
+                self.giveBack(i)
+            }
+        }
+    }
+}
+
+fun makeGate(dbs: [Database], waitTimeout: Double) -> Gate {
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for d in dbs {
+        let s = Slot()
+        s.db = some(d)
+        slots.append(Mutex(s))
+        busy.append(Atomic(false))
+    }
+    Gate(size=dbs.count, waitTimeout=waitTimeout, slots=slots, busy=busy, wake=Channel[Int]())
+}
+
+/// Opens a [Pool] on the database file `path`: one connection that writes and `readers`
+/// that only read, so that tasks read at the same time (and while the writer writes: the
+/// file is put in WAL mode). Opened here, so that a wrong path shows now.
+///
+/// @param path the database file (a pool needs a file, not `:memory:`).
+/// @param readers how many read-only connections; 0 makes the one connection serve
+///   reads as well.
+/// @param busyTimeout how long a statement waits for a lock, as for [open].
+/// @param statementCache the statements each connection keeps prepared, as for [open].
+/// @param foreignKeys foreign key enforcement, as for [open].
+/// @param library the libsqlite3 to load, as for [open].
+/// @param synchronous `PRAGMA synchronous` of the writer; `normal` is safe in WAL mode.
+/// @param waitTimeout the most seconds a [Pool.read] or [Pool.write] waits for a
+///   connection when all are in use, then `err(.pool(…))`; 0 (the default) waits without
+///   limit.
+/// @return the pool, or the error of opening a connection.
+public fun pool(path: String, readers: Int = 4, busyTimeout: Double = 5.0, statementCache: Int = 128,
+    foreignKeys: Bool = true, synchronous: String = "normal", waitTimeout: Double = 0.0,
+    library: String = "") -> Result[Pool, SqliteError] {
+    if readers < 0 {
+        panic("sqlite.pool: readers {readers}: a count cannot be negative")
+    }
+    if path == "" || path == ":memory:" || path.contains("mode=memory") {
+        return err(SqliteError.pool("a pool needs a database file: each connection to {path} would be a database of its own"))
+    }
+    let lib = when native.load(library) {
+        ok(l) -> l
+        err(m) -> return err(SqliteError.library(m))
+    }
+    if lib.threadsafe() == 0 {
+        return err(SqliteError.library("the libsqlite3 at {lib.path()} was built single-threaded (SQLITE_THREADSAFE=0), so connections cannot be used from several threads"))
+    }
+    let writer = openWith(lib, path, false, true, busyTimeout, statementCache, foreignKeys, "wal", synchronous)?
+    var rs: [Database] = []
+    for _ in 0..<readers {
+        // opened for writing (but made to only read) so that it can create the WAL's
+        // shared memory file if no connection has yet
+        let r = openWith(lib, path, false, false, busyTimeout, statementCache, foreignKeys, "", "")?
+        r.exec("PRAGMA query_only = ON")?
+        rs.append(r)
+    }
+    let w = makeGate([writer], waitTimeout)
+    ok(Pool(writer=w, readers=if readers == 0 { w } else { makeGate(rs, waitTimeout) }, nReaders=readers))
+}
+
+/// Connections to one database file, shared by the tasks of a program: [Pool.write]
+/// takes the writer (one task at a time), [Pool.read] a reader; each runs its closure
+/// with the connection and gives it back. Made by [pool].
+///
+/// ```
+/// let db = sqlite.pool("app.db", readers=4)?
+/// scope {
+///     for id in ids {
+///         spawn {
+///             db.execute("update item set seen = 1 where id = ?", [sqlite.Value.int(id)])
+///         }
+///     }
+/// }
+/// let items: [Item] = db.queryAs("select id, name from item")?
+/// ```
+///
+/// A connection belongs to one closure at a time, so what the closure returns should not
+/// keep a part of it: read [Row] values inside the closure (or use [Pool.queryAs], as
+/// [Database.queryAs] does). A connection is given back as it was taken: an open
+/// transaction is rolled back (and the call returns `err(.pool(…))` if the closure
+/// succeeded), and the log of [Database.onQuery] is removed.
+///
+/// A task that waits for a lock of the database (`busyTimeout`) holds its thread while
+/// it does; with a WAL file, readers never wait for the writer and the writer waits only
+/// for other processes. A `read` inside a `read` of the same pool takes a second reader:
+/// with every reader in use, it waits for itself.
+public class Pool {
+    let writer: Gate
+    let readers: Gate
+    let nReaders: Int
+
+    /// Runs `body` with a read-only connection.
+    public fun read[R](body: (Database) -> Result[R, SqliteError]) -> Result[R, SqliteError] = self.readers.with(body)
+
+    /// Runs `body` with the connection that writes.
+    public fun write[R](body: (Database) -> Result[R, SqliteError]) -> Result[R, SqliteError] = self.writer.with(body)
+
+    /// Runs `body` in a transaction that takes the write lock first (`BEGIN IMMEDIATE`)
+    /// on the writer: it commits when `body` returns `ok`, and rolls back on `err`.
+    public fun transaction[T](body: (Database) -> Result[T, SqliteError]) -> Result[T, SqliteError] =
+        self.writer.with { db -> db.transaction(TxMode.immediate, body) }
+
+    /// [Database.execute] on the writer.
+    public fun execute(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Int, SqliteError] =
+        self.writer.with { db -> db.execute(sql, params, named) }
+
+    /// [Database.exec] on the writer.
+    public fun exec(sql: String) -> Result[(), SqliteError] = self.writer.with { db -> db.exec(sql) }
+
+    /// [Database.executeMany] on the writer.
+    public fun executeMany(sql: String, rows: [[Value]]) -> Result[Int, SqliteError] =
+        self.writer.with { db -> db.executeMany(sql, rows) }
+
+    /// [Database.migrate] on the writer.
+    public fun migrate(dir: String = "migrations") -> Result[[String], SqliteError] =
+        self.writer.with { db -> db.migrate(dir) }
+
+    /// [Database.queryAs] on a reader.
+    public fun queryAs[T: record.Record](sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[[T], SqliteError] =
+        self.readers.with { db -> db.queryAs(sql, params, named) }
+
+    /// [Database.queryOneAs] on a reader.
+    public fun queryOneAs[T: record.Record](sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[T, SqliteError] =
+        self.readers.with { db -> db.queryOneAs(sql, params, named) }
+
+    /// [Database.queryInt] on a reader.
+    public fun queryInt(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Int, SqliteError] =
+        self.readers.with { db -> db.queryInt(sql, params, named) }
+
+    /// [Database.queryText] on a reader.
+    public fun queryText(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[String, SqliteError] =
+        self.readers.with { db -> db.queryText(sql, params, named) }
+
+    /// [Database.queryValue] on a reader.
+    public fun queryValue(sql: String, params: [Value] = [], named: [String: Value]? = nil) -> Result[Value, SqliteError] =
+        self.readers.with { db -> db.queryValue(sql, params, named) }
+
+    /// How many connections are in use, and how often a caller waited.
+    public fun stats() -> PoolStats =
+        PoolStats(readers=self.nReaders, readersInUse=self.readers.busy.filter { b -> b.load() }.count,
+            writerInUse=self.writer.busy[0].load(), waited=self.writer.nWaited.load() + (if self.nReaders == 0 { 0 } else { self.readers.nWaited.load() }))
+
+    /// Closes the connections not in use now, and each one in use when it is given
+    /// back. A call after this returns `err(.pool(…))`. Closing a closed pool does
+    /// nothing.
+    public fun close() {
+        self.writer.close()
+        if self.nReaders > 0 {
+            self.readers.close()
+        }
+    }
+}
+
+// ---------- more of the connection ----------
+
+/// How much of the write-ahead log [Database.checkpoint] moves into the database file.
+public enum Checkpoint {
+    /// As much as it can without waiting for readers or writers.
+    passive
+    /// Waits for writers and readers to be done, then moves it all.
+    full
+    /// As `full`, and waits until readers use the start of the log, so the next writer
+    /// starts it over.
+    restart
+    /// As `restart`, and the log file is made empty.
+    truncate
+}
+
+/// The blob of one cell, read and written in pieces without loading it ([Database.openBlob]).
+public class Blob: Drop {
+    lib: Lib
+    handle: Int
+    db: Database
+    isClosed: Bool = false
+
+    fun drop() {
+        self.close()
+    }
+
+    /// The size of the blob in bytes.
+    public fun size() -> Int = if self.isClosed { 0 } else { self.lib.blobBytes(self.handle) }
+
+    /// Reads `count` bytes starting at `offset`.
+    ///
+    /// @return the bytes, or an error when the range is outside the blob.
+    public fun read(offset: Int, count: Int) -> Result[[UInt8], SqliteError] {
+        if self.isClosed {
+            return err(SqliteError.closed)
+        }
+        let (bytes, rc) = self.lib.blobReadBytes(self.handle, offset, count)
+        if rc != OK {
+            return err(self.db.lastError())
+        }
+        ok(bytes)
+    }
+
+    /// Writes `data` at `offset`, over bytes that exist: a blob does not grow (create it
+    /// with `zeroblob(n)`). The blob must have been opened for writing.
+    public fun write(offset: Int, data: [UInt8]) -> Result[(), SqliteError] {
+        if self.isClosed {
+            return err(SqliteError.closed)
+        }
+        if self.lib.blobWriteBytes(self.handle, data, offset) != OK {
+            return err(self.db.lastError())
+        }
+        ok(())
+    }
+
+    /// Closes the handle (a [Database] cannot close while one is open and busy).
+    public fun close() {
+        if !self.isClosed {
+            self.isClosed = true
+            let _ = self.lib.blobClose(self.handle)
+        }
+    }
+}
+
+/// A function written in suraes, called by SQLite.
+fun udfCall(ctx: Int, argc: Int32, argv: Int) {
+    unsafe {
+        let l = mem.transmute[Udfs](native.shared(native.userDataOf(ctx)))
+        let u = l[0]
+        var args: [Value] = []
+        for i in 0..<Int(argc) {
+            args.append(valueOfArg(u.lib, native.wordAt(argv, i)))
+        }
+        when u.body(args) {
+            ok(v) -> setResult(u.lib, ctx, v)
+            err(m) -> u.lib.resultError(ctx, m)
+        }
+    }
+}
+
+/// Frees what a registered function was given, when SQLite drops the function.
+fun udfFree(app: Int) {
+    unsafe {
+        // the list takes over the reference [Database.createFunction] kept, and releases it
+        // (with the function it holds) when this function ends
+        let l = mem.transmute[Udfs](app)
+        let _ = l.count
+    }
+}
+
+fun valueOfArg(lib: Lib, v: Int) -> Value {
+    let t = lib.valueType(v)
+    if t == native.TYPE_INTEGER {
+        return Value.int(lib.valueInt(v))
+    }
+    if t == native.TYPE_FLOAT {
+        return Value.double(lib.valueDouble(v))
+    }
+    if t == native.TYPE_TEXT {
+        return Value.text(lib.valueText(v))
+    }
+    if t == native.TYPE_BLOB {
+        return Value.blob(lib.valueBlob(v))
+    }
+    Value.null
+}
+
+fun setResult(lib: Lib, ctx: Int, v: Value) {
+    when v {
+        .null -> lib.resultNull(ctx)
+        .int(n) -> lib.resultInt(ctx, n)
+        .bool(b) -> lib.resultInt(ctx, if b { 1 } else { 0 })
+        .double(d) -> lib.resultDouble(ctx, d)
+        .text(s) -> lib.resultText(ctx, s)
+        .blob(b) -> lib.resultBlob(ctx, b)
+    }
+}
+
+/// A prepared statement you drive yourself: bind values, step through the rows, read them,
+/// reset, and run it again. The calls of [Database.query] and the others do the same
+/// with a statement kept by the connection; use a `Statement` when a loop runs one
+/// statement many times and the values are better bound one by one than in a list.
+///
+/// ```
+/// let st = db.prepare("insert into point (x, y) values (?, ?)")?
+/// for p in points {
+///     st.bindInt(1, p.x)?
+///     st.bindInt(2, p.y)?
+///     let _ = st.step()?
+///     st.reset()?
+/// }
+/// ```
+///
+/// It is finalized when its last reference goes away, or at [Statement.close]; it belongs
+/// to the task that uses it, like its [Database].
+public class Statement: Drop {
+    db: Database
+    s: Stmt
+    /// The row being read: valid after [Statement.step] returned true.
+    public let row: Row
+    isClosed: Bool = false
+
+    fun drop() {
+        self.close()
+    }
+
+    fun failed(rc: Int) -> Result[(), SqliteError] {
+        if rc != OK {
+            return err(self.db.lastError())
+        }
+        ok(())
+    }
+
+    /// Binds the parameters in order (`?1` is the first of the list).
+    public fun bind(params: [Value]) -> Result[(), SqliteError] {
+        if self.isClosed || self.db.isClosed {
+            return err(SqliteError.closed)
+        }
+        self.db.bind(self.s, params, nil)
+    }
+
+    /// Binds an integer to parameter `i` (1 for the first).
+    public fun bindInt(i: Int, v: Int) -> Result[(), SqliteError] = self.failed(self.db.lib.bindInt(self.s.ptr, i, v))
+
+    /// Binds a real to parameter `i` (1 for the first).
+    public fun bindDouble(i: Int, v: Double) -> Result[(), SqliteError] = self.failed(self.db.lib.bindDouble(self.s.ptr, i, v))
+
+    /// Binds text to parameter `i` (1 for the first).
+    public fun bindText(i: Int, v: String) -> Result[(), SqliteError] = self.failed(self.db.lib.bindText(self.s.ptr, i, v))
+
+    /// Binds a blob to parameter `i` (1 for the first).
+    public fun bindBlob(i: Int, v: [UInt8]) -> Result[(), SqliteError] = self.failed(self.db.lib.bindBlob(self.s.ptr, i, v))
+
+    /// Binds `NULL` to parameter `i` (1 for the first).
+    public fun bindNull(i: Int) -> Result[(), SqliteError] = self.failed(self.db.lib.bindNull(self.s.ptr, i))
+
+    /// Binds a [Value] to parameter `i` (1 for the first).
+    public fun bindValue(i: Int, v: Value) -> Result[(), SqliteError] = self.failed(self.db.bindValue(self.s.ptr, i, v))
+
+    /// The index of the parameter called `name` (`:id`, `@id`, `$id`), for the `bind…`
+    /// calls; 0 when there is none.
+    public fun parameterIndex(name: String) -> Int = self.db.lib.bindParameterIndex(self.s.ptr, name)
+
+    /// Runs the statement up to its next row: true when [Statement.row] holds one, false
+    /// when it is done (a statement that does not return rows is done at once).
+    public fun step() -> Result[Bool, SqliteError] {
+        if self.isClosed || self.db.isClosed {
+            return err(SqliteError.closed)
+        }
+        let rc = self.db.lib.step(self.s.ptr)
+        if rc == ROW {
+            return ok(true)
+        }
+        if rc == DONE {
+            return ok(false)
+        }
+        err(self.db.lastError())
+    }
+
+    /// Makes the statement ready to run again (the bound values stay until bound again).
+    public fun reset() -> Result[(), SqliteError] {
+        if self.isClosed || self.db.isClosed {
+            return err(SqliteError.closed)
+        }
+        let _ = self.db.lib.reset(self.s.ptr)
+        ok(())
+    }
+
+    /// Binds `params`, runs the statement to its end, resets it, and returns the rows it
+    /// changed.
+    public fun execute(params: [Value] = []) -> Result[Int, SqliteError] {
+        self.bind(params)?
+        let before = self.db.changesBefore(self.s)
+        var rc = self.db.lib.step(self.s.ptr)
+        while rc == ROW {
+            rc = self.db.lib.step(self.s.ptr)
+        }
+        if rc != DONE {
+            let e = self.db.lastError()
+            let _ = self.db.lib.reset(self.s.ptr)
+            return err(e)
+        }
+        let _ = self.db.lib.reset(self.s.ptr)
+        ok(self.db.changesAfter(self.s, before))
+    }
+
+    /// The address of the C statement (for tests and benchmarks of the package).
+    public fun stmtPointer() -> Int = self.s.ptr
+
+    /// The names of the result's columns.
+    public fun columns() -> [String] = self.s.cols.names
+
+    /// Finalizes the statement.
+    public fun close() {
+        if !self.isClosed {
+            self.isClosed = true
+            self.db.lib.finalize(self.s.ptr)
+        }
+    }
+}
+
+extension Database {
+    /// Prepares `sql` as a [Statement] of its own (not the connection's cache), to run
+    /// again and again.
+    public fun prepare(sql: String) -> Result[Statement, SqliteError] {
+        if self.isClosed {
+            return err(SqliteError.closed)
+        }
+        let s = self.prepareStmt(sql, true)?
+        ok(Statement(db=self, s=s, row=Row(cols=s.cols, lib=self.lib, st=s.ptr)))
+    }
+
+    /// The path of the main database file ("" for a memory or temporary database).
+    public fun filename() -> String = self.lib.dbFilename(self.db, "main")
+
+    /// The value of `PRAGMA name` (`foreign_keys`, `user_version`, …).
+    public fun pragma(name: String) -> Result[Value, SqliteError] {
+        let r = self.query("PRAGMA {name}")?
+        if r.count == 0 {
+            return ok(Value.null)
+        }
+        r.row(0).valueAt(0)
+    }
+
+    /// Sets `PRAGMA name = value` (`db.setPragma("user_version", Value.int(3))`).
+    public fun setPragma(name: String, value: Value) -> Result[(), SqliteError] {
+        let _ = self.query("PRAGMA {name} = {value.toString()}")?
+        ok(())
+    }
+
+    /// Puts the database in WAL mode (readers and the writer do not wait for each other),
+    /// and `synchronous=normal`, which is safe with it. Returns the journal mode now
+    /// (`wal`; `memory` for a memory database, which cannot).
+    public fun enableWal() -> Result[String, SqliteError] {
+        let r = self.queryText("PRAGMA journal_mode = wal")?
+        self.exec("PRAGMA synchronous = normal")?
+        ok(r)
+    }
+
+    /// Sets how long a statement waits for a lock another connection holds, in seconds.
+    public fun setBusyTimeout(seconds: Double) {
+        self.lib.busyTimeout(self.db, Int(seconds * 1000.0))
+    }
+
+    /// Makes the statement that is running (from another task) stop with an error.
+    public fun interrupt() {
+        self.lib.interrupt(self.db)
+    }
+
+    /// Moves the write-ahead log into the database file (WAL mode).
+    ///
+    /// @return the frames in the log and the frames moved.
+    public fun checkpoint(mode: Checkpoint = Checkpoint.passive) -> Result[(Int, Int), SqliteError] {
+        let m = when mode {
+            .passive -> 0
+            .full -> 1
+            .restart -> 2
+            .truncate -> 3
+        }
+        let out = native.alloc(16)
+        let rc = self.lib.walCheckpoint(self.db, m, out)
+        let a = native.peek(out) & 4294967295
+        let b = native.peek(out) >> 32
+        native.release(out)
+        if rc != OK {
+            return err(self.lastError())
+        }
+        ok((a, b))
+    }
+
+    /// The names of the tables (not the `sqlite_` ones).
+    public fun tables() -> Result[[String], SqliteError] {
+        let r = self.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+        var out: [String] = []
+        for row in r.rows() {
+            out.append(row.textAt(0)?)
+        }
+        ok(out)
+    }
+
+    // ---------- functions ----------
+
+    /// Defines an SQL function `name` that calls `body` with its arguments: `select
+    /// shout(name) from user`. `body` returns the value, or an error message that makes
+    /// the statement fail. The function exists for this connection only.
+    ///
+    /// ```
+    /// db.createFunction("shout", 1) { args -> ok(sqlite.Value.text(args[0].toString().uppercased())) }?
+    /// ```
+    ///
+    /// All connections of a program that define functions must use the same libsqlite3.
+    ///
+    /// @param nArgs how many arguments; -1 accepts any number.
+    /// @param deterministic the result depends only on the arguments (SQLite may then
+    ///   use it in indexes and compute it once).
+    public fun createFunction(name: String, nArgs: Int, deterministic: Bool = false,
+        take body: ([Value]) -> Result[Value, String]) -> Result[(), SqliteError] {
+        if self.isClosed {
+            return err(SqliteError.closed)
+        }
+        if !native.rememberUserData(self.lib) {
+            return err(SqliteError.library("functions can be defined only with one libsqlite3 in a program"))
+        }
+        unsafe {
+            let held: Udfs = [Udf(lib=self.lib, body=body)]
+            let app = native.addressOfList(held)
+            let rc = self.lib.createFunction(self.db, name, nArgs, deterministic, app, mem.fn_addr(udfCall).addr(), mem.fn_addr(udfFree).addr())
+            if rc != OK {
+                // SQLite called the destructor already: the reference we took is gone
+                return err(self.lastError())
+            }
+        }
+        ok(())
+    }
+
+    // ---------- backup ----------
+
+    /// Copies this database into the database file `path` while it stays in use (SQLite's
+    /// online backup): the file is made (or overwritten) and holds a consistent snapshot.
+    ///
+    /// @param pagesPerStep how many pages are copied between waits (-1: all at once).
+    public fun backupTo(path: String, pagesPerStep: Int = -1) -> Result[(), SqliteError] {
+        let dest = openWith(self.lib, path, false, true, 5.0, 0, false, "", "")?
+        let r = copyDatabase(self, dest, pagesPerStep)
+        dest.close()
+        r
+    }
+
+    /// Copies the database file `path` into this database (replacing what it holds).
+    public fun restoreFrom(path: String, pagesPerStep: Int = -1) -> Result[(), SqliteError] {
+        let src = openWith(self.lib, path, true, false, 5.0, 0, false, "", "")?
+        let r = copyDatabase(src, self, pagesPerStep)
+        src.close()
+        r
+    }
+
+    /// Writes a compact copy of the database into the new file `path` (`VACUUM INTO`).
+    public fun vacuumInto(path: String) -> Result[(), SqliteError] {
+        let _ = self.execute("VACUUM INTO ?", [Value.text(path)])?
+        ok(())
+    }
+
+    // ---------- incremental blob I/O ----------
+
+    /// Opens the blob in `column` of the row with `rowid` of `table`, to read (and with
+    /// `write`, overwrite) it in pieces.
+    public fun openBlob(table: String, column: String, rowid: Int, write: Bool = false) -> Result[Blob, SqliteError] {
+        if self.isClosed {
+            return err(SqliteError.closed)
+        }
+        if !self.lib.has(native.F_BLOB_OPEN) {
+            return err(SqliteError.library("this libsqlite3 has no incremental blob I/O"))
+        }
+        let rc = self.lib.blobOpen(self.db, table, column, rowid, write, self.scratch)
+        if rc != OK {
+            return err(self.lastError())
+        }
+        ok(Blob(lib=self.lib, handle=native.peek(self.scratch), db=self))
+    }
+
+    // ---------- migrations ----------
+
+    /// Makes the table that records the applied migrations.
+    fun migrationTable() -> Result[(), SqliteError] =
+        self.exec("CREATE TABLE IF NOT EXISTS suraes_migrations (version INTEGER PRIMARY KEY, " +
+            "name TEXT NOT NULL, checksum TEXT NOT NULL, " +
+            "applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')))")
+
+    /// The applied migrations: version → name, checksum, when.
+    fun applied() -> Result[[Int: (String, String, String)], SqliteError] {
+        var out: [Int: (String, String, String)] = [:]
+        let rs = self.query("SELECT version, name, checksum, applied_at FROM suraes_migrations ORDER BY version")?
+        for r in rs.rows() {
+            out[r.int("version")?] = (r.text("name")?, r.text("checksum")?, r.text("applied_at")?)
+        }
+        ok(out)
+    }
+
+    /// Applies the migrations in `dir` that are not applied yet, in order of their
+    /// numbers, each in its own transaction (unless its first line is
+    /// `-- no transaction`). Files are named `001_create_users.up.sql`, with an
+    /// optional `001_create_users.down.sql` that undoes it ([Database.rollbackMigrations]).
+    /// Two programs that migrate at once do not both apply one: each migration takes the
+    /// write lock first.
+    ///
+    /// @return the names of the migrations applied now; `err(.migration(…))` when an
+    ///   applied migration's file was changed since.
+    public fun migrate(dir: String = "migrations") -> Result[[String], SqliteError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(SqliteError.migration(why))
+        }
+        self.migrateList(list)
+    }
+
+    /// [Database.migrate] with the migrations given in the program (so that one binary
+    /// carries its schema).
+    public fun migrateList(list: [migrate.Migration]) -> Result[[String], SqliteError] {
+        self.migrationTable()?
+        let done = self.applied()?
+        var ran: [String] = []
+        for m in list {
+            let sum = migrate.checksum(m.up)
+            if let some((name, old, _)) = done.get(m.version) {
+                if old != sum {
+                    return err(SqliteError.migration("{m.version}_{name} was changed after it was applied"))
+                }
+                continue
+            }
+            let label = "{m.version}_{m.name}"
+            let record = [Value.int(m.version), Value.text(m.name), Value.text(sum)]
+            let insert = "INSERT INTO suraes_migrations (version, name, checksum) VALUES (?, ?, ?)"
+            if migrate.outsideTransaction(m.up) {
+                if let err(e) = self.exec(m.up) {
+                    return err(SqliteError.migration("{label}: {e.message()}"))
+                }
+                self.execute(insert, record)?
+                ran.append(label)
+            } else {
+                let r = self.transaction(TxMode.immediate) { db ->
+                    // another program may have applied it since the list was read
+                    let n = db.queryInt("SELECT count(*) FROM suraes_migrations WHERE version = ?", [Value.int(m.version)])?
+                    if n > 0 {
+                        return ok(false)
+                    }
+                    db.exec(m.up)?
+                    db.execute(insert, record)?
+                    ok(true)
+                }
+                when r {
+                    ok(did) -> if did {
+                        ran.append(label)
+                    }
+                    err(e) -> return err(SqliteError.migration("{label}: {e.message()}"))
+                }
+            }
+        }
+        ok(ran)
+    }
+
+    /// Undoes the last `steps` applied migrations with their `.down.sql` files, newest
+    /// first.
+    ///
+    /// @return the names of the migrations rolled back.
+    public fun rollbackMigrations(dir: String = "migrations", steps: Int = 1) -> Result[[String], SqliteError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(SqliteError.migration(why))
+        }
+        self.rollbackList(list, steps=steps)
+    }
+
+    /// [Database.rollbackMigrations] with the migrations given in the program.
+    public fun rollbackList(list: [migrate.Migration], steps: Int = 1) -> Result[[String], SqliteError] {
+        self.migrationTable()?
+        var byVersion: [Int: migrate.Migration] = [:]
+        for m in list {
+            byVersion[m.version] = m
+        }
+        let done = self.applied()?
+        var versions: [Int] = []
+        for (v, _) in done {
+            versions.append(v)
+        }
+        let newest = versions.sorted().reversed()
+        var undone: [String] = []
+        for v in newest {
+            if undone.count >= steps {
+                break
+            }
+            let (name, _, _) = done[v]
+            let label = "{v}_{name}"
+            let m = byVersion.get(v) else {
+                return err(SqliteError.migration("{label} is applied but its file is gone"))
+            }
+            if m.down == "" {
+                return err(SqliteError.migration("{label} has no .down.sql"))
+            }
+            let remove = "DELETE FROM suraes_migrations WHERE version = ?"
+            if migrate.outsideTransaction(m.down) {
+                if let err(e) = self.exec(m.down) {
+                    return err(SqliteError.migration("{label}: {e.message()}"))
+                }
+                self.execute(remove, [Value.int(v)])?
+            } else {
+                let r = self.transaction(TxMode.immediate) { db ->
+                    db.exec(m.down)?
+                    db.execute(remove, [Value.int(v)])
+                }
+                if let err(e) = r {
+                    return err(SqliteError.migration("{label}: {e.message()}"))
+                }
+            }
+            undone.append(label)
+        }
+        ok(undone)
+    }
+
+    /// Each migration in `dir` and whether it is applied.
+    public fun migrationStatus(dir: String = "migrations") -> Result[[MigrationState], SqliteError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(SqliteError.migration(why))
+        }
+        self.migrationTable()?
+        let done = self.applied()?
+        var out: [MigrationState] = []
+        for m in list {
+            if let some((_, _, at)) = done.get(m.version) {
+                out.append(MigrationState(version=m.version, name=m.name, applied=true, appliedAt=at))
+            } else {
+                out.append(MigrationState(version=m.version, name=m.name, applied=false))
+            }
+        }
+        ok(out)
+    }
+}
+
+/// Copies all of `from` into `into` with SQLite's backup.
+fun copyDatabase(from: Database, into: Database, pages: Int) -> Result[(), SqliteError] {
+    let b = from.lib.backupInit(into.db, "main", from.db, "main")
+    if b == 0 {
+        return err(into.lastError())
+    }
+    var rc = OK
+    loop {
+        rc = from.lib.backupStep(b, pages)
+        if rc == DONE {
+            break
+        }
+        if rc == OK {
+            continue
+        }
+        if (rc & 255) == 5 || (rc & 255) == 6 {
+            time.sleep(0.01)
+            continue
+        }
+        break
+    }
+    let fin = from.lib.backupFinish(b)
+    if rc != DONE {
+        return err(classify(fin, into.lib.errmsg(into.db)))
+    }
+    ok(())
+}

@@ -1,0 +1,2 @@
+ALTER TABLE item ADD COLUMN price REAL NOT NULL DEFAULT 0;
+UPDATE item SET price = 9.5;

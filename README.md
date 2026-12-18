@@ -44,6 +44,20 @@
       <code>v0.2.1</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="sqlite/">sqlite</a></h3>
+      SQLite: rows into your structs, prepared statements, transactions, migrations, a pool for
+      tasks, functions in suraes. Loads the system's <code>libsqlite3</code> at run time: no
+      header, no linking.
+      <br><br>
+      <b>Level with rusqlite</b>, and 2–4.5× ahead of the Go, JavaScript and Python clients
+      on scans.
+      <br><br>
+      <code>v0.1.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
 </table>
 
 ## Install
@@ -53,6 +67,7 @@ Add a package to your project, then import it:
 ```sh
 suraes add postgres
 suraes add redis
+suraes add sqlite
 ```
 
 `suraes add` picks the newest release that works with your suraes (`suraes add redis@0.2.1`
@@ -62,6 +77,7 @@ give the source: `suraes add redis --git https://github.com/ilhamelmujib/suraes-
 ```suraes
 import pkg.postgres
 import pkg.redis
+import pkg.sqlite
 ```
 
 ## Why packages
@@ -108,7 +124,7 @@ add` line, and every example built from a new project that adds the package.
 
 Apache 2.0 (`LICENSE`).
 
-<sub>PostgreSQL is a trademark of the PostgreSQL Community Association, and Redis a
-trademark of Redis Ltd. These packages are not made, endorsed or supported by them; the
+<sub>PostgreSQL is a trademark of the PostgreSQL Community Association, Redis a
+trademark of Redis Ltd., and SQLite a trademark of Hipp, Wyrick & Company, Inc. These packages are not made, endorsed or supported by them; the
 logos are shown only to say what each package talks to. The suraes logo belongs to the
 suraes project.</sub>
