@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+- **TLS 1.2 servers**: with suraes 0.3.0, whose `std.tls` speaks TLS 1.2 as well as 1.3,
+  `secure=true` and `rediss://` reach a Redis built with OpenSSL that offers only TLS
+  1.2 (`tls-protocols "TLSv1.2"`). Tested against Redis 8.12 limited to TLS 1.2.
+- The example of `watch` in the API documentation is corrected.
+- The README: a banner, the benchmarks first, and the same languages as every other
+  benchmark of suraes (C, Rust, Go, JavaScript, Python).
+
 ## 0.2.0
 
 - **Faster than every other client measured** (hiredis, go-redis, redis-rs, ioredis,

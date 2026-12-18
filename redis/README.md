@@ -6,10 +6,10 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/redis-v0.2.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.1" src="https://img.shields.io/badge/redis-v0.2.1-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
-  <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
+  <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3%20%C2%B7%201.2-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
@@ -92,7 +92,7 @@ auto-pipelining), redis-py 8.2 with hiredis 3.5.
 ## Install
 
 ```sh
-suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.0 --dir redis
+suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis
 ```
 
 ## Quick start
@@ -111,7 +111,7 @@ fun main() -> Result[(), Error] {
 }
 ```
 
-A Redis client in suraes. It speaks RESP2 over TCP, TLS (`std.tls`, TLS 1.3 written in
+A Redis client in suraes. It speaks RESP2 over TCP, TLS (`std.tls`, TLS 1.3 and 1.2 written in
 suraes) or a unix socket, and needs no C library (no hiredis, no OpenSSL). It works with
 Redis 2.6 and later, Valkey, KeyDB, Dragonfly, and other servers that speak RESP2;
 `getDel`, `getEx`, `lMove` and `bLMove` need Redis 6.2, and ACL users and `scan(ofType=)`
@@ -119,7 +119,7 @@ Redis 6. It is tested against Redis 7.0 and 8.
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>No C, no OpenSSL</b><br>RESP2 over TCP, unix sockets, and TLS 1.3 written in suraes. One static binary.</td>
+    <td width="33%" valign="top"><b>No C, no OpenSSL</b><br>RESP2 over TCP, unix sockets, and TLS 1.3 or 1.2 written in suraes. One static binary.</td>
     <td width="33%" valign="top"><b>Pools for tasks</b><br><code>redis.pool</code> shares connections between tasks, with no lock.</td>
     <td width="33%" valign="top"><b>Pipelines and transactions</b><br>10,000 commands in one round trip; MULTI/EXEC with <code>watch</code>.</td>
   </tr>
@@ -314,8 +314,8 @@ Not yet:
   to one server, or to a proxy in front of a cluster.
 - RESP2 only (no RESP3, so no client-side caching or push replies on the same
   connection as commands).
-- No TLS 1.2 and no client certificates (Redis 6 and later with OpenSSL 1.1.1 speak
-  TLS 1.3).
+- No client certificates (`tls-auth-clients yes`). TLS 1.2 servers work with suraes
+  0.3.0 or later (TLS 1.3 is used when the server has it).
 - Streams, geo, HyperLogLog, bitmaps and JSON have no methods of their own: use
   `command(["XADD", …])`.
 
