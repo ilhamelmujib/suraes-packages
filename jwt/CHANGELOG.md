@@ -17,3 +17,5 @@ First release: JSON Web Tokens (RFC 7519) with JWS (RFC 7515) and JWK/JWKS (RFC 
 - `JwksClient`: keys fetched from a URL, cached, refreshed on an unknown `kid` (rate limited).
 - Signing and verifying with RSA and ECDSA are `std.crypto`'s (`rsa.signPkcs1`, `signPss`,
   `verifyPkcs1`, `verifyPss`, `ec.sign`, `ec.verify`), so the package needs suraes 0.4.
+- An HMAC key keeps its states for SHA-256, SHA-384 and SHA-512 (`crypto.hmacKey`), made
+  when the key is made: HS256 signing 1.76 → 1.42 µs.
