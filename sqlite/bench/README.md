@@ -16,7 +16,9 @@ checksums differ. The results and the method are in [RESULTS.md](RESULTS.md).
 
 `sh run-macos.sh [rounds]` builds them all and runs them (it needs suraes, a C compiler,
 cargo, go, node and python3; `SQLITE_PREFIX` names the SQLite to link, Homebrew's by
-default). `STEP=build` only builds and `STEP=run` only runs. `linux/run.sh` runs the
+default). `STEP=build` only builds and `STEP=run` only runs. `run-macos.sh` also compiles the SQLite of `rusqlite-bundled` (the `libsqlite3-sys` crate's amalgamation and flags) and
+that of better-sqlite3 (its amalgamation and `deps/defines.gypi`) into libraries and runs suraes and C on each beside the client
+that carries it, so that those clients are compared on the same SQLite code. `linux/run.sh` runs the
 package's tests in Docker. `chart.py` redraws the banner and chart of the README.
 
 The workloads, on `:memory:` unless said otherwise (a table `t` of 1,000,000 rows made by

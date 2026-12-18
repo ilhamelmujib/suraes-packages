@@ -52,19 +52,21 @@ milliseconds, lower is better.
 
 | Workload | suraes | C<br><sub>MariaDB Connector/C</sub> | Rust<br><sub>mysql</sub> | Go<br><sub>go-sql-driver</sub> | JavaScript<br><sub>mysql2</sub> | Python<br><sub>mysqlclient</sub> |
 |---|---|---|---|---|---|---|
-| point: 20,000 one-row queries | **340** | 629 | 750 | 659 | 829 | 738 |
-| rows: 10 × 100,000 rows as they arrive | 103 | 104 | **102** | 106 | 213 | 404 |
-| rows-all: the same into structs | **107** | 127 | 110 | 110 | 237 | 383 |
-| rows-named: fields found by column name | 105 | 103 | **102** | 112 | 199 | 351 |
-| insert: 10,000 in one transaction | **194** | 340 | 407 | 366 | 441 | 428 |
-| batch: 10 × 1,000 inserts, pipelined | **74.8** | 344 | 415 | 363 | 428 | 423 |
-| load: 200,000 rows by `LOAD DATA` | 129 | 130 | 130 | **129** | 131 | 182 |
+| point: 20,000 one-row queries | **344** | 626 | 738 | 662 | 812 | 756 |
+| rows: 10 × 100,000 rows as they arrive | **102** | 110 | 106 | 123 | 218 | 411 |
+| rows-all: the same into structs | **107** | 132 | 115 | 123 | 230 | 390 |
+| rows-named: fields found by column name | **100** | 111 | 108 | 136 | 203 | 364 |
+| insert: 10,000 in one transaction | **194** | 343 | 400 | 358 | 438 | 430 |
+| batch: 10 × 1,000 inserts, pipelined | **75.0** | 343 | 403 | 364 | 416 | 428 |
+| load: 200,000 rows by `LOAD DATA` | **129** | 132 | 133 | 136 | **129** | 181 |
 
 Where the client is the cost (point, insert, batch, the pool below) this package is the
-fastest by 1.15–4.6×. In rows and load, every client waits for the server (about 100 ms
-for ten 100,000-row results): the fastest ones are within a few percent of each other,
-about the noise from run to run, and this package is one of them (3% behind the Rust
-crate in rows-named, level or ahead in the others). The other clients have no pipelining for MySQL, so batch is one round
+fastest by 1.15–4.6×. In rows and load every client waits for the server (about 100 ms
+for ten 100,000-row results): the fastest ones are within a few percent of each other, about
+the noise from run to run. In this run suraes is first in every row (load is a tie with
+JavaScript at 129 ms); a second run of 5 rounds, on a busier machine (load average 3 to 5.6), had it
+level with C in rows-named (116 and 116), first in rows and rows-all, and tied in load (128 with Go and
+JavaScript). The other clients have no pipelining for MySQL, so batch is one round
 trip a statement for them. Full tables and the method: [bench/RESULTS.md](bench/RESULTS.md).
 
 <details>

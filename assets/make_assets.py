@@ -248,14 +248,14 @@ PG_LINUX = [
 ]
 
 MYSQL_LINUX = [
-    ("point queries", 340, [("MariaDB Connector/C", 629), ("go-sql-driver", 659), ("mysql crate", 750), ("mysqlclient", 738), ("mysql2", 829)]),
-    ("rows", 103, [("MariaDB Connector/C", 104), ("go-sql-driver", 106), ("mysql crate", 102), ("mysqlclient", 404), ("mysql2", 213)]),
-    ("rows into structs", 107, [("go-sql-driver", 110), ("mysql crate", 110), ("MariaDB Connector/C", 127), ("mysqlclient", 383), ("mysql2", 237)]),
-    ("rows by name", 105, [("MariaDB Connector/C", 103), ("go-sql-driver", 112), ("mysql crate", 102), ("mysqlclient", 351), ("mysql2", 199)]),
-    ("inserts", 194, [("MariaDB Connector/C", 340), ("go-sql-driver", 366), ("mysql crate", 407), ("mysqlclient", 428), ("mysql2", 441)]),
-    ("batch inserts", 74.8, [("MariaDB Connector/C", 344), ("go-sql-driver", 363), ("mysql crate", 415), ("mysqlclient", 423), ("mysql2", 428)]),
-    ("LOAD DATA", 129, [("MariaDB Connector/C", 130), ("go-sql-driver", 129), ("mysql crate", 130), ("mysqlclient", 182), ("mysql2", 131)]),
-    ("pool, 16 tasks", 251, [("go-sql-driver", 302), ("mysql crate", 931), ("mysql2", 408), ("mysqlclient", 1668)]),
+    ("point queries", 344, [("MariaDB Connector/C", 626), ("go-sql-driver", 662), ("mysql crate", 738), ("mysqlclient", 756), ("mysql2", 812)]),
+    ("rows", 102, [("MariaDB Connector/C", 110), ("go-sql-driver", 123), ("mysql crate", 106), ("mysqlclient", 411), ("mysql2", 218)]),
+    ("rows into structs", 107, [("go-sql-driver", 123), ("mysql crate", 115), ("MariaDB Connector/C", 132), ("mysqlclient", 390), ("mysql2", 230)]),
+    ("rows by name", 100, [("MariaDB Connector/C", 111), ("go-sql-driver", 136), ("mysql crate", 108), ("mysqlclient", 364), ("mysql2", 203)]),
+    ("inserts", 194, [("MariaDB Connector/C", 343), ("go-sql-driver", 358), ("mysql crate", 400), ("mysqlclient", 430), ("mysql2", 438)]),
+    ("batch inserts", 75.0, [("MariaDB Connector/C", 343), ("go-sql-driver", 364), ("mysql crate", 403), ("mysqlclient", 428), ("mysql2", 416)]),
+    ("LOAD DATA", 129, [("MariaDB Connector/C", 132), ("go-sql-driver", 136), ("mysql crate", 133), ("mysqlclient", 181), ("mysql2", 129)]),
+    ("pool, 16 tasks", 250, [("go-sql-driver", 292), ("mysql crate", 947), ("mysql2", 404), ("mysqlclient", 1664)]),
 ]
 
 if __name__ == "__main__":

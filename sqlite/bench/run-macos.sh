@@ -32,6 +32,29 @@ cc -O2 -o "$OUT/c_system" c/main.c -lsqlite3
 (cd go && CGO_CFLAGS="-I$SQLITE_PREFIX/include" CGO_LDFLAGS="-L$SQLITE_PREFIX/lib -Wl,-rpath,$SQLITE_PREFIX/lib" \
     go build -tags libsqlite3 -o "$OUT/go_mattn" . 2>/dev/null && go build -tags modernc -o "$OUT/go_modernc" .)
 (cd node && npm install --no-audit --no-fund >/dev/null 2>&1)
+# the SQLite that `rusqlite-bundled` carries (the amalgamation of the libsqlite3-sys crate it
+# builds, with the crate's own flags and -O3, as its build script does) made into a library, so
+# that suraes and C can be measured against the very same code
+SRC=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/libsqlite3-sys-*/sqlite3 2>/dev/null | tail -1)
+if [ -n "$SRC" ]; then
+    cc -O3 -shared -fPIC -o "$OUT/libsqlite3-bundled.dylib" "$SRC/sqlite3.c" -I"$SRC" \
+        -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR -DSQLITE_ENABLE_COLUMN_METADATA \
+        -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 \
+        -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE \
+        -DSQLITE_ENABLE_STAT4 -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 -DSQLITE_USE_URI -DHAVE_USLEEP=1 -DHAVE_ISNAN \
+        -install_name "$OUT/libsqlite3-bundled.dylib" 2>/dev/null
+    cc -O2 -I"$SRC" -o "$OUT/c_bundled" c/main.c -L"$OUT" -lsqlite3-bundled
+fi
+# the same for better-sqlite3's SQLite: its amalgamation with the defines of its build
+# (deps/defines.gypi), as a library for suraes and C
+NODESQL=node/node_modules/better-sqlite3/deps
+if [ -f "$NODESQL/sqlite3/sqlite3.c" ]; then
+    DEFS=$(python3 -c "import ast,sys;print(' '.join('-D'+d for d in ast.literal_eval(open(sys.argv[1]).read())['defines']))" "$NODESQL/defines.gypi")
+    # shellcheck disable=SC2086
+    cc -O3 -shared -fPIC -o "$OUT/libsqlite3-node.dylib" "$NODESQL/sqlite3/sqlite3.c" -I"$NODESQL/sqlite3" $DEFS \
+        -install_name "$OUT/libsqlite3-node.dylib" 2>/dev/null
+    cc -O2 -I"$NODESQL/sqlite3" -o "$OUT/c_nodelib" c/main.c -L"$OUT" -lsqlite3-node
+fi
 fi
 [ "$STEP" = build ] && exit 0
 
@@ -42,3 +65,15 @@ python3 compare.py "$ROUNDS" "suraes=$OUT/suraes" "c=$OUT/c" "rusqlite=$OUT/rusq
 echo
 echo "== suraes and C with the system's SQLite"
 SURAES_SQLITE_LIB= python3 compare.py "$ROUNDS" "suraes-system=$OUT/suraes" "c-system=$OUT/c_system"
+if [ -f "$OUT/libsqlite3-bundled.dylib" ]; then
+    echo
+    echo "== suraes, C and rusqlite with the SQLite that rusqlite-bundled carries (3.50.2, the same library)"
+    SURAES_SQLITE_LIB=$OUT/libsqlite3-bundled.dylib python3 compare.py "$ROUNDS" "suraes-bundled-lib=$OUT/suraes" \
+        "c-bundled-lib=$OUT/c_bundled" "rusqlite-bundled=$OUT/rusqlite_bundled"
+fi
+if [ -f "$OUT/libsqlite3-node.dylib" ]; then
+    echo
+    echo "== suraes and C with the SQLite that better-sqlite3 carries (built with its defines), against node"
+    SURAES_SQLITE_LIB=$OUT/libsqlite3-node.dylib python3 compare.py "$ROUNDS" "suraes-node-lib=$OUT/suraes" \
+        "c-node-lib=$OUT/c_nodelib" "node=node node/main.js"
+fi

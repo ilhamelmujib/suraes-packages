@@ -56,9 +56,10 @@ the server's disk does not hide the clients' differences. Median of 3 rounds of 
 | pipeline: 10 × 1,000 inserts | **12.3** | 13.2 | 59.1 | 16.7 | 372 | 71.2 |
 | copy: 200,000 rows | **28.7** | 38.0 | 29.1 | 32.5 | 38.7 | 37.9 |
 
-This package is the fastest in every workload. On macOS pgx is about 5% ahead in
-rows-all, from how macOS schedules the two processes, and copy is within the server's
-noise there (below). On Linux tokio-postgres is within 2% in copy, about the noise.
+This package is the fastest in every workload. On macOS pgx was about 5% ahead in
+rows-all in one run and tokio-postgres 2–4% ahead in rows and copy in another, then not in
+a third (below): the server takes most of the time in those and which process the system runs
+first decides the last milliseconds. On Linux tokio-postgres is within 2% in copy, about the noise.
 
 <details>
 <summary><b>macOS</b></summary>
@@ -93,6 +94,12 @@ What this shows:
 - **copy:** every client waits for the server; the results stay within the server's
   own variation from run to run (the same client takes 35 to 55 ms).
 
+
+Two reruns of the same code today, on battery power with a PostgreSQL 17.12 started for them
+(suraes, C, Rust, Go, JavaScript; no Python here), 3 and 5 rounds: the first had suraes ahead
+except rows (220 against Rust's 215) and copy (41.5 against 39.9); the second had it ahead in every
+row (rows 217 against 231, copy 39.4 against 43.2) and level with C in pipeline (16.8 and 16.7).
+The order of the clients in the server-bound rows changes from run to run.
 </details>
 
 <details>

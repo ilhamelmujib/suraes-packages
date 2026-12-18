@@ -48,23 +48,24 @@ Protocol 2026-07-28:
 
 | | suraes | Rust<br><sub>rmcp</sub> | Go<br><sub>go-sdk</sub> | TypeScript | Python |
 |---|---:|---:|---:|---:|---:|
-| stdio, one call at a time | **44,994** | 31,231 | 26,945 | 34,887 | 2,324 |
-| stdio, 32 in flight | **132,191** | 37,159 | 53,113 | 67,367 | 3,302 |
-| stdio, 16 in flight, 10 KB results | **82,039** | 33,490 | 34,660 | 42,783 | 3,259 |
-| HTTP, one call at a time | **23,230** | 13,926 | 12,623 | 5,931 | 2,407 |
-| HTTP, 16 connections | **96,842** | 60,448 | 20,058 | 8,011 | 3,955 |
-| HTTP, 16 connections, 10 KB results | **38,850** | 34,655 | 13,387 | 6,542 | 3,727 |
-| start to the first answer, ms | **2** | **2** | 4 | 72 | 231 |
-| peak memory, stdio, 32 in flight, MB | 10 | **5** | 21 | 230 | 74 |
+| stdio, one call at a time | **44,806** | 31,060 | 26,646 | 34,103 | 2,378 |
+| stdio, 32 in flight | **132,818** | 37,289 | 59,655 | 73,319 | 3,432 |
+| stdio, 16 in flight, 10 KB results | **83,146** | 34,268 | 35,446 | 42,786 | 3,316 |
+| HTTP, one call at a time | **23,581** | 13,982 | 12,630 | 5,967 | 2,456 |
+| HTTP, 16 connections | **96,277** | 62,687 | 24,554 | 9,528 | 3,834 |
+| HTTP, 16 connections, 10 KB results | **38,667** | 35,271 | 15,137 | 7,573 | 3,781 |
+| start to the first answer, ms | **2.0** | 2.2 | 4.1 | 69.6 | 226.9 |
+| peak memory, stdio, 32 in flight, MB | **3.3** | 5.4 | 21.5 | 229.9 | 73.8 |
 
 With the legacy revision (2025-11-25, `initialize` first) suraes is ahead in the same six rows
-(for example 138,196 calls a second on stdio with 32 in flight against 86,000 for TypeScript,
-the next best, and 100,724 on HTTP with 16 connections against 57,056 for Go); the whole table is
-in [bench/RESULTS.md](bench/RESULTS.md).
+(for example 174,483 calls a second on stdio with 32 in flight against 112,208 for TypeScript,
+the next best, and 100,369 on HTTP with 16 connections against 61,576 for Go) and in start-up time
+(1.9 ms against 2.2 ms for Rust); its peak memory there, 5.4 MB, is a tie with Rust's 5.4 MB (a
+legacy stdio session grows by about 120 bytes a request: a request line is made by the task that
+reads the input and freed by the task that serves it, and the runtime puts a freed small block on the
+free list of the thread that freed it, so it is not reused by the reader). The whole table is in
+[bench/RESULTS.md](bench/RESULTS.md).
 
-Where suraes is not ahead: **memory**: the Rust server stays at 5 MB, this one at 6 to 10 MB (a suraes
-program starts at about 1.5 MB; the rest is the stacks of its tasks and what the runtime keeps from one
-thread to another), against 21 MB for Go; and the start-up time is a tie with Rust.
 The Go server had to be run stateless over HTTP: with the SDK's default options it refuses the
 modern revision. These are one machine's numbers for one small workload (a tool that does nothing),
 so they measure the protocol and the transport, not your tools; Linux was not measured.

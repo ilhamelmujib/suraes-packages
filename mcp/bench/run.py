@@ -83,6 +83,11 @@ def main():
             os.rmdir(a.lock)
 
 
+def bold(v, best, fmt):
+    t = fmt % v
+    return "**%s**" % t if abs(v - best) < 1e-9 else t
+
+
 def summarize(env, runs):
     rows = [json.loads(l) for l in open(os.path.join(ROOT, "results/raw.jsonl"))]
     rows = [r for r in rows if r["rep"] > 0]
@@ -104,8 +109,8 @@ def summarize(env, runs):
             out.append(f"| {sc[0]} | " + " | ".join(cells) + " |")
         cold = [med(era, SCENARIOS[0][0], s, "cold_ms") for s in servers]
         rss = [med(era, SCENARIOS[1][0], s, "max_rss_kb") for s in servers]
-        out.append("| start to first answer (ms) | " + " | ".join(f"{v:,.0f}" for v in cold) + " |")
-        out.append("| peak memory, stdio pipelined (MB) | " + " | ".join(f"{v / 1024:,.0f}" for v in rss) + " |")
+        out.append("| start to first answer (ms) | " + " | ".join(bold(v, min(cold), "%.1f") for v in cold) + " |")
+        out.append("| peak memory, stdio pipelined (MB) | " + " | ".join(bold(v / 1024, min(rss) / 1024, "%.1f") for v in rss) + " |")
         out.append("")
     open(os.path.join(ROOT, "RESULTS.md"), "w").write("\n".join(out) + "\n")
 

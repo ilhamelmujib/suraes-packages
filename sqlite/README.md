@@ -88,8 +88,14 @@ What this shows:
   database takes 1.0–1.5× as long, and the pool of Go and modernc 1.1–1.2×.
 - **better-sqlite3 wins `concurrent` because of its SQLite build, not its binding:** it compiles SQLite
   with a 16 MB page cache and no memory statistics. The same C program, and this package, against
-  *that* build take 373 and 346 ms, as Node does (339); see
-  [bench/RESULTS.md](bench/RESULTS.md). Python's 9.2 s is 8 threads sharing its interpreter lock.
+  *that* build (compiled here from its source with its defines) take 349 and 356 ms, as Node does
+  (343), runs differing by 3 to 4%; see [bench/RESULTS.md](bench/RESULTS.md). Python's 9.2 s is 8 threads
+  sharing its interpreter lock.
+- **`rusqlite-bundled` wins `scan` and `open` because of its SQLite build too (3.50.2):** on that same
+  code compiled into a library, suraes scans in 69.1 ms against rusqlite's 72.5 and structs in 103 against
+  116, and the lookups, `open` and the other rows are ties or ahead.
+- **The lookups are a tie with rusqlite:** 15 runs in turns, median (best) in ms, `point` 44.8 (41.3)
+  against 45.1 (41.6), `point-sql` 45.9 (42.4) against 46.6 (42.7), standard deviation 3 to 4 ms.
 
 <details>
 <summary><b>With the system's SQLite (macOS 3.51.0)</b></summary>
