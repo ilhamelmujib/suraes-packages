@@ -20,8 +20,7 @@ bound to one family of algorithms, and every check of the claims (`exp`, `nbf`, 
 suraes add jwt                  # or jwt@0.1.0
 ```
 
-With suraes 0.3, which cannot add by name yet:
-`suraes add jwt --git https://github.com/ilhamelmujib/suraes-packages.git --tag jwt-v0.1.0 --dir jwt`.
+It needs suraes 0.4: signing is `std.crypto.ec.sign` and `std.crypto.rsa.signPkcs1`/`signPss`.
 
 ## Quick start
 
@@ -54,8 +53,8 @@ program is wrong (a key that is too short, a key set that cannot be fetched).
 ## Benchmarks
 
 Operations per second, in one process per run, on the same test keys (Apple M5, macOS,
-best of 5 runs; higher is better). `suraes` is the development compiler (the one the next
-release ships) and `suraes 0.3.0` the released one. [bench/](bench/) has the programs and
+best of 3 runs; higher is better). `suraes` is the development compiler (the one the next
+release ships). [bench/](bench/) has the programs and
 how to run them, [bench/RESULTS.md](bench/RESULTS.md) the CPU time per operation and the
 memory. The libraries are the ones a program in each language would use: `jsonwebtoken` 10
 with aws-lc-rs, golang-jwt v5 (Go's own crypto, assembly for P-256), jose 6 and
@@ -63,19 +62,31 @@ jsonwebtoken 9 on Node (OpenSSL) and PyJWT 2 with `cryptography` (OpenSSL).
 
 <!-- bench:start -->
 
-(run `bench/run.py --readme`)
+| Workload | suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
+|---|---:|---:|---:|---:|---:|---:|
+| HS256 sign | 706,759 | **1,821,394** | 913,017 | 56,405 | 104,181 | 129,629 |
+| HS256 verify | 280,074 | **915,592** | 604,580 | 63,890 | 79,700 | 62,983 |
+| decode + validate typed claims (HS256; exp, iss, aud, sub) | 270,138 | **901,575** | 603,704 | 62,972 | 80,614 | 61,953 |
+| RS256 sign (2048-bit) | 1,423 | 2,185 | 1,577 | 2,943 | 3,076 | **3,162** |
+| RS256 verify | 33,144 | **97,707** | 47,093 | 40,248 | 75,073 | 34,944 |
+| PS256 sign | 1,407 | 2,181 | 1,564 | 2,932 | 3,058 | **3,133** |
+| PS256 verify | 31,233 | **94,838** | 46,620 | 37,997 | 69,627 | 33,202 |
+| ES256 sign | 10,874 | **63,118** | 62,396 | 31,008 | 49,180 | 59,785 |
+| ES256 verify | 4,042 | **38,119** | 28,001 | 18,659 | 25,147 | 21,779 |
+| JWKS parse (3 RSA + 3 EC keys, ready to verify with) | 7,392 | **312,175** | 199,601 | 20,458 | 21,189 | 26,107 |
+
+Start: process start to the first token signed and checked (ms, lower is better): jose (Node) 30.0, jsonwebtoken (Node) 20.0, PyJWT (Python) 50.0
 
 <!-- bench:end -->
 
-**Where suraes does not win, and why.** The big-number code is suraes, not assembly:
-RSA and ECDSA are slower than libraries that call OpenSSL, aws-lc or Go's hand-written P-256.
-RSA verification is about 2 to 6 times slower and signing about 2 to 5 times; ECDSA, which
-`std.crypto.ec` does with a constant-time ladder and no precomputed tables, is 50 to
-100 times slower. `bench/RESULTS.md` and [Where the time goes](#where-the-time-goes) say what
-would change that. The HMAC rows are limited by `std.crypto.hmac` (a few microseconds a call
-for a small message), and the JWKS row builds, for each key, what it needs to verify with
-(Montgomery contexts, the curve) and checks that the point is on the curve; the other libraries
-do that on first use or not at all.
+**Where suraes does not win, and why.** The HMAC rows are behind Rust and Go and ahead of Node
+and Python; RS256/PS256 verification is level with Python and behind Go and Rust. RSA signing is 1.1 to 2.2 times slower than the others, and
+ECDSA 3 to 9 times: the big-number and curve code is `std.crypto`'s (Montgomery products in
+machine code, a fixed-base table for the base point), but the other libraries have
+hand-written assembly for whole operations (aws-lc, Go's P-256, OpenSSL). The JWKS row builds,
+for each key, what it needs to verify with and checks that each point is on the curve; the
+other libraries do that on first use or not at all. [Where the time goes](#where-the-time-goes)
+says what would change that.
 
 ## Algorithms
 
@@ -203,43 +214,32 @@ fun refresh(req: web.Request, ctx: Ctx) -> web.Response {
 - **Strict parsing**: base64url without padding; a header or payload that repeats a key
   (`{"alg":"none","alg":"HS256"}`, also through `\u` escapes) is refused, because two
   parsers read it two ways; limits on the size of the token and the header, and on nesting.
-- **Constant-time**: the HMAC comparison is `crypto.equal`. The RSA exponentiation (CRT, 4-bit
-  windows, the table read in full on every step, the products and selections made with bit
-  masks, not branches) does the same work whatever the key; the inputs are blinded
-  (`m r^e`, then `r^-1`), with a fresh `r` for each prime, and the signature is checked with
-  the public key before it is returned, so a fault cannot leak a prime. ECDSA signing uses
-  RFC 6979 nonces (HMAC-DRBG over the key and the hash: no random number generator to fail) and
-  `std.crypto.ec`'s Montgomery ladder (the same steps for every scalar, complete formulas).
-- **What is not guaranteed.** The big-number code is plain suraes compiled to machine code,
-  not assembly written for constant time, and it has not been audited against
-  micro-architectural side channels (cache lines, speculative execution, power). The compiler
-  may turn a comparison into a branch, so the code uses bit operations for carries, and the
-  disassembly of the product was checked once; a new compiler version may change that.
-  Secrets stay in memory after use (there is no zeroing). Key generation tests candidates
-  with variable-time arithmetic. Where this matters (a server signing for strangers on a
-  machine that strangers share), prefer HS256 with a secret (HMAC uses `std.crypto`'s hardware
-  SHA-2) or sign elsewhere, and use this package to **verify**, which touches only public data.
+- **Constant-time**: the HMAC comparison is `crypto.equal`. Signing is `std.crypto`'s: RSA
+  with the Chinese remainder theorem, constant-time exponentiation (`powSecret`) and blinded
+  inputs, the signature checked with the public key before it is returned (a fault cannot
+  leak a prime); ECDSA with RFC 6979 nonces (HMAC-DRBG over the key and the hash: no random
+  number generator to fail) and a scalar multiplication that takes the same steps for every
+  scalar.
+- **What is not guaranteed.** `std.crypto` has not been audited against micro-architectural
+  side channels (cache lines, speculative execution, power). Secrets stay in memory after use
+  (there is no zeroing). Key generation tests candidates with variable-time arithmetic. Where
+  this matters (a server signing for strangers on a machine that strangers share), prefer
+  HS256 with a secret (HMAC uses `std.crypto`'s hardware SHA-2) or sign elsewhere, and use this
+  package to **verify**, which touches only public data.
 - Test keys in this repository (`tests/`, `bench/keys`) are for tests only.
 
 ## Where the time goes
 
-Profiled with `sample` and Time Profiler: more than 95% of an RSA signature is the Montgomery
-product (`mulTo`, 0.7 µs for 1024 bits). The package has its own Montgomery context (std's
-builds it with bit-by-bit doublings, 0.7 ms for a 2048-bit modulus; this one in 40 µs, and a
-key keeps it), CRT, blinding with a binary-Euclid inverse, and windowed exponentiation. What
-would speed things up, in `std`, not here:
+Signing and verifying are `std.crypto`'s. Against this package on its own big-number code and
+the `std.crypto` before 0.4: RS256 signing is 2.9 times faster, ES256 signing 17 times, ES256
+verification 12 times and RS256 verification 1.4 times. What would speed things up further, in `std`, not here:
 
-- `std.crypto.ec`: a fixed-base table for `k * G` (sign, and half of verify), a windowed or
-  wNAF `k * P`, and `Pt` arithmetic that does not allocate a list per field operation; the
-  ladder allocates about 60 lists per step. Expected: 10 to 30 times for ES256/ES384.
-- `std.crypto.bn.mul`: it allocates two lists per product and uses the same carry
-  formulas as here; a `mulInto(inout t, …)` and squaring that skips the symmetric half would
-  save a third of RSA time.
-- `std.crypto.hmac`: 1.5 µs for a short message where the compression function takes 0.1 µs:
-  a keyed state that is made once per key (`crypto.hmacKey(key)`) would make HS256 2 to 3
-  times faster.
-- Compiler: `if a.lt_u(b) { 1 } else { 0 }` becomes a branch in some places; an intrinsic
-  for add-with-carry (`adc`) would remove the carry formulas (5 operations each).
+- `std.crypto.ec`: a windowed or wNAF `k * P` for verification (half of it is a multiple of
+  the public key, not of the base point), and field arithmetic specialised to P-256's prime.
+- `std.crypto.rsa`: keeping the Montgomery context of a key between calls; verification
+  makes it again each time.
+- HS256: `crypto.hmacKey`/`hmacWith` (a keyed state made once per key) is in std now and not
+  used here yet.
 
 ## Tests
 

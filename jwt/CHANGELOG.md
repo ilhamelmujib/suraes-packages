@@ -15,3 +15,5 @@ First release: JSON Web Tokens (RFC 7519) with JWS (RFC 7515) and JWK/JWKS (RFC 
   `maxAge`, `typ`/`cty`, `crit`, size limits, strict base64url, repeated JSON keys refused;
   typed errors.
 - `JwksClient`: keys fetched from a URL, cached, refreshed on an unknown `kid` (rate limited).
+- Signing and verifying with RSA and ECDSA are `std.crypto`'s (`rsa.signPkcs1`, `signPss`,
+  `verifyPkcs1`, `verifyPss`, `ec.sign`, `ec.verify`), so the package needs suraes 0.4.

@@ -16,7 +16,6 @@ KEYS = os.path.join(HERE, "keys")
 PY = os.environ.get("BENCH_PYTHON") or sys.executable
 CLIENTS = {
     "suraes": [os.path.join(HERE, "suraes", "build", "jwtbench")],
-    "suraes 0.3.0": [os.path.join(HERE, "suraes", "build-0.3.0", "jwtbench")],
     "jsonwebtoken (Rust)": [os.path.join(HERE, "rust", "target", "release", "jwtbench")],
     "golang-jwt v5 (Go)": [os.path.join(HERE, "go", "gobench")],
     "jose (Node)": ["node", os.path.join(HERE, "node", "main.js"), "jose"],
