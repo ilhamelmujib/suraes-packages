@@ -289,11 +289,14 @@ let names: [Name] = db.queryAs("select name from item")?
 
 The file is put in WAL mode; the readers map it into memory (`mmapSize`, 256 MiB by default,
 0 to turn it off), which makes many small reads from several tasks more than twice as fast as
-reading with system calls; one connection writes (a task at a time, the others wait for
-it without holding a thread) and `readers` connections only read, at the same time as the
-writer. `read { db -> … }` and `write { db -> … }` give a closure the connection;
-`transaction { … }` is an immediate transaction on the writer. A connection comes back as
-it was taken: a transaction left open is rolled back and reported.
+reading with system calls (a mapped file has one risk, as SQLite's documentation says: a disk
+error, or another program cutting the file short while it is read, stops the program with
+`SIGBUS` instead of returning an error; use `mmapSize=0` where that can happen); one
+connection writes (a task at a time, the others wait for it without holding a thread) and
+`readers` connections only read, at the same time as the writer. `read { db -> … }` and
+`write { db -> … }` give a closure the connection; `transaction { … }` is an immediate
+transaction on the writer. A connection comes back as it was taken: a transaction left open
+is rolled back and reported.
 
 The waiting for a **lock of the database** (`busyTimeout`) holds its thread: SQLite waits
 in C, where suraes cannot switch tasks. With WAL a reader never waits for the writer, and
@@ -351,6 +354,12 @@ another, set `SURAES_SQLITE_LIB=/path/to/libsqlite3.dylib`, or pass
 `sqlite.open(…, library="/path/…")`, to try a newer build (Homebrew's `sqlite`) or
 one with extensions compiled in. `db.version()`, `db.libraryPath()` and
 `sqlite.libraryVersion()` say which one is in use.
+
+Rows are read where SQLite keeps their values, not through a C call for each column. That
+layout is not part of SQLite's interface, so when a library is loaded a test query checks
+every field against the functions; a library that does not match (another version, another
+build, a UTF-16 database) is read through the functions. `SURAES_SQLITE_RAW=0` reads every
+library through the functions.
 
 | System | `libsqlite3` | threading mode |
 |---|---|---|

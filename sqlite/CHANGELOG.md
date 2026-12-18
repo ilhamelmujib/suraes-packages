@@ -6,6 +6,8 @@
   checking at load time that the library's `sqlite3_value` has the layout the package knows
   (any other library is read through its functions, as before), one `sqlite3_column_value` a row
   instead of a call or two for each column. `intAt`, `doubleAt`, `textAt` and `queryAs` use it.
+  `SURAES_SQLITE_RAW=0` turns it off. Tested against the values SQLite gives for them in SQL,
+  in compound selects (each arm keeps its row elsewhere) and in a UTF-16 database.
 - `Row.getInt`, `getDouble`, `getText` and `getTextLength`: the value itself (0, 0.0, "" for a
   column of another type), with the first error kept: `queryEach` returns it when the closure is done
   with the row, `Statement.step` and `reset` for the row of a statement, `Row.error()` tells it.
