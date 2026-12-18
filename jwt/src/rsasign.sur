@@ -1,0 +1,462 @@
+//! RSA signatures (RFC 8017): the private operation with the Chinese remainder theorem
+//! and blinding, PKCS #1 v1.5 and PSS encodings, and key generation. Verification is
+//! std's (`std.crypto.rsa`).
+//!
+//! The secret exponents are used in fixed-size windows over `std.crypto.bn`'s
+//! branch-free Montgomery products, with every table entry read on every step, and the
+//! input is blinded with a fresh random value for each prime. A signature is checked
+//! with the public key before it is returned, so a fault never leaks a factor of n.
+//! What is not constant-time: key generation tests candidates with variable-time
+//! arithmetic, and `bn` is plain suraes code, not audited against micro-architectural
+//! leaks.
+
+import std.crypto
+import std.crypto.{Digest, hashOf, hashLen}
+import std.crypto.bn.{addTo, subTo, fromBytes, toBytes, isZero, lessThan}
+import mont
+import mont.{Ctx}
+import std.crypto.rsa.{RsaKey}
+import bigx.{limbs, trim, fit, bitLength, bitAt, mulFull, addSmall, divSmall, modSmall, sub, cmp, modWide, randomBelow, invOdd}
+
+/// An RSA private key; every number is big-endian bytes without leading zeros.
+public struct RsaPrivate {
+    public n: [UInt8]
+    public e: [UInt8]
+    public d: [UInt8]
+    public p: [UInt8]
+    public q: [UInt8]
+    /// d mod (p - 1)
+    public dp: [UInt8]
+    /// d mod (q - 1)
+    public dq: [UInt8]
+    /// q^-1 mod p
+    public qi: [UInt8]
+
+    /// The public half.
+    public fun publicKey() -> RsaKey = RsaKey(n=self.n, e=self.e)
+}
+
+/// The bytes of a number without leading zero bytes (one zero byte for zero).
+public fun stripBytes(b: [UInt8]) -> [UInt8] {
+    var i = 0
+    while i < b.count - 1 && b[i] == 0 {
+        i += 1
+    }
+    b[i:]
+}
+
+fun bytesOf(a: [Int]) -> [UInt8] {
+    let t = trim(a)
+    stripBytes(toBytes(t, 8 * t.count))
+}
+
+/// The number of bits of the modulus.
+public fun modulusBits(k: RsaKey) -> Int = bitLength(limbs(stripBytes(k.n)))
+
+// ---- encodings ----
+
+/// The DER prefix of a DigestInfo for hash `h`.
+fun digestInfo(h: Digest) -> [UInt8] = when h {
+    .sha256 -> [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+    .sha384 -> [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]
+    .sha512 -> [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]
+}
+
+/// EMSA-PKCS1-v1_5: 00 01 FF…FF 00 DigestInfo digest, `emLen` bytes.
+public fun encodePkcs1(h: Digest, digest: [UInt8], emLen: Int) -> [UInt8]? {
+    let t = digestInfo(h)
+    let tail = t.count + digest.count
+    if emLen < tail + 11 {
+        return nil
+    }
+    var em: [UInt8] = [0, 1]
+    for _ in 0..<(emLen - 3 - tail) {
+        em.append(0xff)
+    }
+    em.append(0)
+    em.addAll(t)
+    em.addAll(digest)
+    some(em)
+}
+
+/// MGF1 (RFC 8017 B.2.1).
+public fun mgf1(h: Digest, seed: [UInt8], length: Int) -> [UInt8] {
+    var out: [UInt8] = []
+    var counter = 0
+    while out.count < length {
+        var block = seed
+        block.append(UInt8((counter >> 24) & 255))
+        block.append(UInt8((counter >> 16) & 255))
+        block.append(UInt8((counter >> 8) & 255))
+        block.append(UInt8(counter & 255))
+        out.addAll(hashOf(h, block))
+        counter += 1
+    }
+    out[0:length]
+}
+
+/// EMSA-PSS (RFC 8017 9.1.1) of `mHash` for a modulus of `modBits` bits, with `salt`.
+public fun encodePss(h: Digest, mHash: [UInt8], modBits: Int, salt: [UInt8]) -> [UInt8]? {
+    let emBits = modBits - 1
+    let emLen = (emBits + 7) / 8
+    let hLen = hashLen(h)
+    if emLen < hLen + salt.count + 2 {
+        return nil
+    }
+    var m: [UInt8] = List.filled(8, UInt8(0))
+    m.addAll(mHash)
+    m.addAll(salt)
+    let hh = hashOf(h, m)
+    let dbLen = emLen - hLen - 1
+    var db: [UInt8] = List.filled(dbLen - salt.count - 1, UInt8(0))
+    db.append(1)
+    db.addAll(salt)
+    let mask = mgf1(h, hh, dbLen)
+    var em: [UInt8] = []
+    for i in 0..<dbLen {
+        em.append(db[i] ^ mask[i])
+    }
+    // clear the bits above emBits
+    let spare = 8 * emLen - emBits
+    em[0] = em[0] & UInt8(255 >> spare)
+    em.addAll(hh)
+    em.append(0xbc)
+    some(em)
+}
+
+// ---- contexts ----
+
+/// What an RSA public key needs to verify, computed once: the Montgomery context of the
+/// modulus and the exponent.
+public struct PublicCtx {
+    public n: Ctx
+    public e: [Int]
+    /// the modulus's length in bytes
+    public len: Int
+    /// the modulus's length in bits
+    public bits: Int
+}
+
+/// The contexts of the two primes of a private key, computed once.
+public struct PrivateCtx {
+    public p: Ctx
+    public q: Ctx
+}
+
+/// The verification context of `k`, or nil if the modulus is not an odd number.
+public fun publicCtx(k: RsaKey) -> PublicCtx? {
+    let nb = stripBytes(k.n)
+    let nl = limbs(nb)
+    if (nl[0] & 1) == 0 || nb.count < 128 {
+        return nil
+    }
+    some(PublicCtx(n=mont.ctx(nl), e=limbs(stripBytes(k.e)), len=nb.count, bits=bitLength(nl)))
+}
+
+/// The contexts of the primes of `k`.
+public fun privateCtx(k: RsaPrivate) -> PrivateCtx? {
+    let pl = limbs(k.p)
+    let ql = limbs(k.q)
+    if (pl[0] & 1) == 0 || (ql[0] & 1) == 0 || pl.count != ql.count {
+        return nil
+    }
+    some(PrivateCtx(p=mont.ctx(pl), q=mont.ctx(ql)))
+}
+
+// ---- the public operation ----
+
+/// sig^e mod n as `len` bytes, or nil if `sig` is not exactly `len` bytes or not below n.
+fun publicOp(c: PublicCtx, sig: [UInt8]) -> [UInt8]? {
+    if sig.count != c.len {
+        return nil
+    }
+    let s = limbs(sig, c.n.n)
+    if cmp(s, c.n.m) >= 0 {
+        return nil
+    }
+    let r = mont.fromMont(c.n, mont.powPublic(c.n, mont.toMont(c.n, s), c.e))
+    some(toBytes(r, c.len))
+}
+
+/// Whether `sig` is a PKCS #1 v1.5 signature of `digest` (made with `h`).
+public fun verifyPkcs1(c: PublicCtx, h: Digest, digest: [UInt8], sig: [UInt8]) -> Bool {
+    let em = publicOp(c, sig) ?? return false
+    let want = encodePkcs1(h, digest, c.len) ?? return false
+    crypto.equal(em, want)
+}
+
+/// Whether `sig` is a PSS signature of `digest` (made with `h`, the salt as long as the hash).
+public fun verifyPss(c: PublicCtx, h: Digest, digest: [UInt8], sig: [UInt8]) -> Bool {
+    let em0 = publicOp(c, sig) ?? return false
+    let emBits = c.bits - 1
+    let emLen = (emBits + 7) / 8
+    // em0 has the modulus's length; drop the leading zero byte when emLen is shorter
+    if em0.count > emLen && em0[0] != 0 {
+        return false
+    }
+    let em = em0[em0.count - emLen:]
+    let hLen = hashLen(h)
+    if emLen < 2 * hLen + 2 || em[emLen - 1] != 0xbc {
+        return false
+    }
+    let dbLen = emLen - hLen - 1
+    let hh = em[dbLen:dbLen + hLen]
+    let zeroBits = 8 * emLen - emBits
+    if (Int(em[0]) >> (8 - zeroBits)) != 0 && zeroBits > 0 {
+        return false
+    }
+    let mask = mgf1(h, hh, dbLen)
+    var db = List.filled(dbLen, UInt8(0))
+    for i in 0..<dbLen {
+        db[i] = em[i] ^ mask[i]
+    }
+    db[0] = UInt8(Int(db[0]) & (255 >> zeroBits))
+    let ps = dbLen - hLen - 1
+    var bad = 0
+    for i in 0..<ps {
+        bad = bad | Int(db[i])
+    }
+    if bad != 0 || db[ps] != 1 {
+        return false
+    }
+    var mp = List.filled(8, UInt8(0))
+    mp.addAll(digest)
+    mp.addAll(db[ps + 1:])
+    crypto.equal(hashOf(h, mp), hh)
+}
+
+// ---- the private operation ----
+
+/// m^d mod n by the Chinese remainder theorem, with blinding; `nil` if the key is
+/// inconsistent or `m` is not below n.
+public fun privateOp(k: RsaPrivate, pc: PublicCtx, qc: PrivateCtx, m: [UInt8]) -> [UInt8]? {
+    let nl = pc.n.m
+    let half = qc.p.n
+    let mi = limbs(m, nl.count)
+    if cmp(mi, nl) >= 0 {
+        return nil
+    }
+    let e = pc.e
+    let cp = qc.p
+    let cq = qc.q
+    let sp = mont.fromMont(cp, crtHalf(cp, mi, fit(limbs(k.dp), half), e))
+    let sq = mont.fromMont(cq, crtHalf(cq, mi, fit(limbs(k.dq), cq.n), e))
+    // h = qi * (sp - sq) mod p;  s = sq + h * q
+    let sqp = modWide(cp, sq)
+    let diff = mont.subMod(cp, sp, sqp)
+    let hh = mont.fromMont(cp, mont.mul(cp, mont.toMont(cp, diff), mont.toMont(cp, fit(limbs(k.qi), half))))
+    let prod = mulFull(hh, cq.m)
+    var s = fit(prod, nl.count + 1)
+    let sqf = fit(sq, nl.count + 1)
+    let _ = addTo(&s, s, sqf, nl.count + 1)
+    let sn = fit(s, nl.count)
+    // check with the public key: a fault must not give out a signature
+    let back = mont.fromMont(pc.n, mont.powPublic(pc.n, mont.toMont(pc.n, sn), e))
+    if cmp(back, mi) != 0 {
+        return nil
+    }
+    some(toBytes(sn, pc.len))
+}
+
+/// m^dp mod p, with m blinded by r^e: ((m r^e)^dp) r^-1, in Montgomery form.
+fun crtHalf(c: Ctx, m: [Int], dp: [Int], e: [Int]) -> [Int] {
+    let mp = mont.toMont(c, modWide(c, m))
+    let r = randomBelow(c)
+    let rm = mont.toMont(c, r)
+    let re = mont.powPublic(c, rm, e)
+    // r^-1 by the binary Euclid algorithm: r is random and discarded, so its timing
+    // tells nothing about the key
+    let rinv = mont.toMont(c, invOdd(r, c.m))
+    let sb = mont.powCt(c, mont.mul(c, mp, re), dp)
+    mont.mul(c, sb, rinv)
+}
+
+/// A PKCS #1 v1.5 signature of `digest` (made with `h`).
+public fun signPkcs1(k: RsaPrivate, pc: PublicCtx, qc: PrivateCtx, h: Digest, digest: [UInt8]) -> [UInt8]? {
+    let em = encodePkcs1(h, digest, pc.len)?
+    privateOp(k, pc, qc, em)
+}
+
+/// A PSS signature (salt as long as the hash, as RFC 7518 says) of `digest`.
+public fun signPss(k: RsaPrivate, pc: PublicCtx, qc: PrivateCtx, h: Digest, digest: [UInt8]) -> [UInt8]? {
+    let em = encodePss(h, digest, pc.bits, crypto.randomBytes(hashLen(h)))?
+    // emLen is one byte less than the modulus when the modulus has 8k + 1 bits
+    var padded = em
+    while padded.count < pc.len {
+        padded = [0] + padded
+    }
+    privateOp(k, pc, qc, padded)
+}
+
+// ---- key generation ----
+
+const SMALL_PRIMES: [Int] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997]
+
+/// Miller-Rabin with `rounds` random bases (variable time: key generation only).
+fun probablyPrime(a: [Int], rounds: Int) -> Bool {
+    let n = a.count
+    for sp in SMALL_PRIMES {
+        if modSmall(a, sp) == 0 {
+            return false
+        }
+    }
+    let c = mont.ctx(a)
+    // a - 1 = d * 2^s
+    var one = List.filled(n, 0)
+    one[0] = 1
+    var am1 = List.filled(n, 0)
+    let _ = subTo(&am1, a, one, n)
+    var s = 0
+    while bitAt(am1, s) == 0 {
+        s += 1
+    }
+    var d = am1
+    var t = 0
+    while t < s {
+        var carryBit = 0
+        var i = n - 1
+        while i >= 0 {
+            let low = d[i] & 1
+            d[i] = d[i].shr_u(1) | (carryBit << 63)
+            carryBit = low
+            i -= 1
+        }
+        t += 1
+    }
+    let minusOne = mont.toMont(c, am1)
+    for _ in 0..<rounds {
+        let x = randomBelow(c)
+        if cmp(x, one) == 0 || cmp(x, am1) == 0 {
+            continue
+        }
+        var y = mont.powPublic(c, mont.toMont(c, x), d)
+        if cmp(y, c.one) == 0 || cmp(y, minusOne) == 0 {
+            continue
+        }
+        var witness = true
+        var r = 1
+        while r < s {
+            y = mont.mul(c, y, y)
+            if cmp(y, minusOne) == 0 {
+                witness = false
+                break
+            }
+            r += 1
+        }
+        if witness {
+            return false
+        }
+    }
+    true
+}
+
+/// A random prime of exactly `bits` bits (the top two bits set, so that a product of two
+/// has the full size) for which p - 1 has no factor `e`.
+fun randomPrime(bits: Int, e: Int) -> [Int] {
+    let n = bits / 64
+    loop {
+        var b = crypto.randomBytes(bits / 8)
+        b[0] = b[0] | 0xc0
+        b[b.count - 1] = b[b.count - 1] | 1
+        var cand = limbs(b)
+        var tries = 0
+        while tries < 4000 {
+            if modSmall(cand, e) != 1 && probablyPrime(cand, 1) {
+                if probablyPrime(cand, 7) {
+                    return cand
+                }
+            }
+            let next = addSmall(cand, 2)
+            if next[n] != 0 {
+                break
+            }
+            cand = fit(next, n)
+            tries += 1
+        }
+    }
+    []
+}
+
+/// x^-1 mod e for x coprime to e (extended Euclid on machine integers).
+fun inverseSmall(x: Int, e: Int) -> Int {
+    var r0 = e
+    var r1 = x % e
+    var t0 = 0
+    var t1 = 1
+    while r1 != 0 {
+        let q = r0 / r1
+        let r2 = r0 - q * r1
+        r0 = r1
+        r1 = r2
+        let t2 = t0 - q * t1
+        t0 = t1
+        t1 = t2
+    }
+    if t0 < 0 {
+        t0 + e
+    } else {
+        t0
+    }
+}
+
+/// e^-1 mod `m` for a small e coprime to `m`: (1 + k m) / e with k = -m^-1 mod e.
+fun inverseOfSmall(e: Int, m: [Int]) -> [Int] {
+    let k = (e - inverseSmall(modSmall(m, e), e)) % e
+    let t = addSmall(mulFull(m, [k]), 1)
+    let (q, _) = divSmall(t, e)
+    trim(q)
+}
+
+/// A new RSA key of `bits` bits (2048 or more, a multiple of 128) with e = 65537.
+public fun generate(bits: Int) -> RsaPrivate? {
+    if bits < 2048 || bits % 128 != 0 {
+        return nil
+    }
+    let e = 65537
+    loop {
+        let a = randomPrime(bits / 2, e)
+        let b = randomPrime(bits / 2, e)
+        // p > q (CRT uses q^-1 mod p); the primes must be far apart
+        var p = a
+        var q = b
+        if cmp(a, b) < 0 {
+            p = b
+            q = a
+        }
+        if bitLength(sub(p, q)) < bits / 2 - 100 {
+            continue
+        }
+        let n = trim(mulFull(p, q))
+        var one = List.filled(p.count, 0)
+        one[0] = 1
+        let p1 = trim(sub(p, one))
+        let q1 = trim(sub(q, one))
+        let phi = trim(mulFull(p1, q1))
+        let d = inverseOfSmall(e, phi)
+        let dp = inverseOfSmall(e, p1)
+        let dq = inverseOfSmall(e, q1)
+        let cp = mont.ctx(p)
+        let qi = invOdd(modWide(cp, q), p)
+        return some(RsaPrivate(n=bytesOf(n), e=[1, 0, 1], d=bytesOf(d), p=bytesOf(p), q=bytesOf(q), dp=bytesOf(dp), dq=bytesOf(dq), qi=bytesOf(qi)))
+    }
+    nil
+}
+
+/// Checks the numbers of a private key against each other (public arithmetic): p * q =
+/// n, the primes are odd and about half the size of the modulus.
+public fun consistent(k: RsaPrivate) -> Bool {
+    let n = limbs(stripBytes(k.n))
+    let p = limbs(stripBytes(k.p))
+    let q = limbs(stripBytes(k.q))
+    if (p[0] & 1) == 0 || (q[0] & 1) == 0 || (n[0] & 1) == 0 {
+        return false
+    }
+    if cmp(trim(mulFull(p, q)), n) != 0 {
+        return false
+    }
+    // both primes within a few bits of half the modulus size, so the fold in `modWide` is short
+    let half = bitLength(n) / 2
+    let pb = bitLength(p)
+    let qb = bitLength(q)
+    pb >= half - 8 && qb >= half - 8 && pb <= half + 8 && qb <= half + 8
+}

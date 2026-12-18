@@ -1,0 +1,39 @@
+# Changelog
+
+## 0.1.0
+
+The first release: an MQTT client in pure suraes, on `std.net` and `std.tls`, with no C
+library.
+
+- **Protocols**: MQTT 3.1.1 and 5.0, over TCP, TLS (`mqtts://`, system or custom roots,
+  `tlsInsecure`) and WebSocket (`ws://`, `wss://`, subprotocol `mqtt`). `connect` takes a URL
+  with a login and a list of brokers to try in turn.
+- **Connecting**: clean session / clean start, session expiry, keep-alive with `PINGREQ` and
+  dead-connection detection, user name and password, a last will (with the properties of 5.0),
+  the `CONNACK` of both versions (return and reason codes, reason strings, the broker's limits
+  as `ServerInfo`), broker-assigned client ids, maximum packet size, receive maximum, and the
+  `AUTH` exchange of enhanced authentication (with a handler; tested against the codec only).
+- **Publishing**: QoS 0, 1 and 2 with the full `PUBACK`, `PUBREC`/`PUBREL`/`PUBCOMP`
+  flows, retained messages, packet-id management, an in-flight window that blocks a
+  publisher for room, duplicate flag on resend, `publishWait` and tokens to wait for an
+  acknowledgement, `flush`. Publishes are gathered in a buffer that a task of its own
+  writes in large pieces.
+- **Subscribing**: wildcards (`+`, `#`), shared subscriptions (`$share/…`), the options of
+  5.0 (no local, retain as published, retain handling), subscription identifiers (every
+  subscription of a 5.0 client is numbered, so that overlapping filters get one copy
+  each), `Sub.next(timeout)`, `tryNext`, `nextBatch`, `forEach`, `subscribeFn` (a callback on
+  its own task), `unsubscribe`, slow-consumer limits (`pendingMsgs`, `pendingBytes`; dropped
+  messages are counted), and `messages()` for what no subscription took (a kept session).
+- **MQTT 5.0 properties**: all of them, as `packet.Props`: topic aliases (`autoAlias`, or by
+  hand), message expiry, content type, payload format, response topic and correlation data
+  (`request` and `respond`), user properties, reason strings, server keep-alive and
+  references, session expiry, authentication method and data.
+- **Reconnecting**: with backoff; the session is resumed (unacknowledged QoS 1 and 2
+  messages sent again with the duplicate flag, `PUBREL` again), the subscriptions are made
+  again when the broker has no session, and publishes made while there is no connection
+  wait in an offline buffer (`offlineBuffer`, `offlineMessages`). A refused login is not retried.
+- **`abort`**, **`disconnect(code)`**, **`reconnect`**, **`close`**.
+- **Faster than rumqttc, paho.mqtt.golang, eclipse/paho.golang, mqtt.js and paho-mqtt** on the
+  workloads of `bench/` that it was measured on; see the README.
+- **Not supported**: client certificates in TLS (`std.tls` has none yet), WebSocket
+  compression, and MQTT-SN or MQTT over QUIC.

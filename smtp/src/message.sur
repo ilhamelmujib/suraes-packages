@@ -1,0 +1,963 @@
+//! Mail messages: addresses, attachments, and the encoding of a [Message] into the bytes
+//! of an RFC 5322 message with MIME (RFC 2045–2049) parts.
+//!
+//! ```
+//! var m = Message()
+//! m.setFrom("Ani <ani@example.com>")
+//! m.addTo("budi@example.org")
+//! m.subject = "Hello"
+//! m.text = "Hi Budi"
+//! m.html = "<p>Hi <b>Budi</b></p>"
+//! m.attach("report.pdf", pdfBytes)
+//! let wire = m.encode()?
+//! ```
+//!
+//! Anything that could break a header apart (a line break in a subject, a header name or
+//! an address) is refused with `err(.invalid(…))` when the message is encoded, so a
+//! value that came from outside can be put in a field as it is.
+
+import std.crypto
+import std.date
+import std.fs
+import std.net
+import std.time
+import error.{SmtpError}
+import encode.{base64Into, qpInto, encodedWords, parameter, headerInto, isPlain, isAscii, QP_CLASS}
+
+/// The longest line a message may have, without the CRLF (RFC 5321 §4.5.3.1.6).
+const MAX_LINE = 998
+
+/// An address `local@domain` with an optional display name.
+public struct Address {
+    /// The mailbox, `local@domain`.
+    public email: String
+    /// The name shown with it (`Ani Putri`), or `""`.
+    public name: String = ""
+
+    /// The address as it is written in a header: `email`, or `Name <email>` with the name
+    /// quoted when it has special characters and written as an encoded word when it is
+    /// not ASCII.
+    public fun format() -> String {
+        if self.name == "" {
+            return self.email
+        }
+        net.text(formatName(self.name.bytes()) + " <{self.email}>".bytes()) ?? self.email
+    }
+}
+
+/// An attachment of a [Message].
+public struct Attachment {
+    /// The file name shown to the reader.
+    public filename: String
+    /// The media type (`image/png`).
+    public contentType: String
+    /// The content.
+    public data: [UInt8]
+    /// The `Content-ID` (without `<>`) that an HTML body refers to as `cid:…`, for an
+    /// image shown inside the page; `""` for an ordinary attachment.
+    public contentId: String = ""
+}
+
+/// An email message to build: set the fields, or use the methods, and send it with
+/// `Client.send` or turn it into bytes with [Message.encode].
+///
+/// Addresses are text: `ani@example.com`, `Ani <ani@example.com>`, or a list of them
+/// separated by commas. They are read when the message is encoded.
+public struct Message {
+    /// The author (`From`): one address, or several (RFC 5322 then needs `sender`).
+    public from: String = ""
+    /// The mailbox the message is sent from (`Sender`, and the `MAIL FROM` of the
+    /// session); `""`: the first address of `from`.
+    public sender: String = ""
+    /// The `To` addresses.
+    public to: [String] = []
+    /// The `Cc` addresses.
+    public cc: [String] = []
+    /// The `Bcc` addresses: receive the message, and are not written in it.
+    public bcc: [String] = []
+    /// The `Reply-To` addresses.
+    public replyTo: [String] = []
+    /// The subject; written as encoded words when it is not ASCII.
+    public subject: String = ""
+    /// The plain text body.
+    public text: String = ""
+    /// The HTML body. With `text` too, the message is `multipart/alternative`.
+    public html: String = ""
+    /// The attachments, and the images of the HTML body (those with a `contentId`).
+    public attachments: [Attachment] = []
+    /// More headers, written as they are given after the standard ones: a header with
+    /// the name of a standard one (`Date`, `Message-ID`) replaces it.
+    public headers: [(String, String)] = []
+    /// When the message was written, seconds since 1970; 0: when it is encoded.
+    public date: Double = 0.0
+    /// The `Message-ID` without `<>`; `""`: one is made, `random@domain-of-from`.
+    public messageId: String = ""
+    /// How text bodies are written when they are not plain 7-bit ASCII: `"auto"` (quoted
+    /// printable, or base64 when most of the text is not ASCII), `"qp"`, `"base64"`.
+    public bodyEncoding: String = "auto"
+
+    /// Sets the author.
+    public mutating fun setFrom(address: String) {
+        self.from = address
+    }
+
+    /// Adds `To` addresses (one, or a list separated by commas).
+    public mutating fun addTo(addresses: String) {
+        self.to.append(addresses)
+    }
+
+    /// Adds `Cc` addresses.
+    public mutating fun addCc(addresses: String) {
+        self.cc.append(addresses)
+    }
+
+    /// Adds `Bcc` addresses.
+    public mutating fun addBcc(addresses: String) {
+        self.bcc.append(addresses)
+    }
+
+    /// Adds `Reply-To` addresses.
+    public mutating fun addReplyTo(addresses: String) {
+        self.replyTo.append(addresses)
+    }
+
+    /// Adds a header.
+    public mutating fun addHeader(name: String, value: String) {
+        self.headers.append((name, value))
+    }
+
+    /// Attaches `data` as a file named `filename`; `contentType` empty: guessed from the
+    /// name's extension.
+    public mutating fun attach(filename: String, data: [UInt8], contentType: String = "") {
+        let ct = if contentType == "" { contentTypeOf(filename) } else { contentType }
+        self.attachments.append(Attachment(filename=filename, contentType=ct, data=data))
+    }
+
+    /// Attaches a file read from `path`, named as the file is.
+    public mutating fun attachFile(path: String, contentType: String = "") -> Result[(), SmtpError] {
+        let data = when fs.readBytes(path) {
+            ok(d) -> d
+            err(e) -> return err(SmtpError.invalid("cannot read {path}: {e.message()}"))
+        }
+        let name = path.split("/").last() ?? path
+        self.attach(name, data, contentType=contentType)
+        ok(())
+    }
+
+    /// Adds an image (or another file) that the HTML body shows with `<img
+    /// src="cid:contentId">`.
+    public mutating fun attachInline(contentId: String, filename: String, data: [UInt8], contentType: String = "") {
+        let ct = if contentType == "" { contentTypeOf(filename) } else { contentType }
+        self.attachments.append(Attachment(filename=filename, contentType=ct, data=data, contentId=contentId))
+    }
+
+    /// The bytes of the message, ready for `DATA`, and its envelope; see [Message.encodeWith].
+    public fun encode() -> Result[Encoded, SmtpError] = self.encodeWith(false, false)
+
+    /// Encodes the message.
+    ///
+    /// @param allow8bit a text body that is not ASCII may be sent as it is
+    ///   (`Content-Transfer-Encoding: 8bit`, when the server offers `8BITMIME`).
+    /// @param allowUtf8 addresses may have non-ASCII characters (`SMTPUTF8`).
+    /// @return the message, or `err(.invalid(…))` when it is not valid.
+    public fun encodeWith(allow8bit: Bool, allowUtf8: Bool) -> Result[Encoded, SmtpError] {
+        var e = Encoder()
+        e.encode(self, allow8bit=allow8bit, allowUtf8=allowUtf8)
+    }
+}
+
+/// Encodes messages one after the other, keeping what a call can reuse: random bytes for
+/// the `Message-ID`s and boundaries are taken from the system once for many messages. A
+/// [Client] has one; make your own to turn many messages into bytes without sending them.
+///
+/// ```
+/// var enc = Encoder()
+/// for m in messages {
+///     let wire = enc.encode(m)?
+/// }
+/// ```
+public struct Encoder {
+    pool: [UInt8] = []
+    pos: Int = 0
+    /// the second of the last `Date` header and the header's value
+    dateSecond: Int = -1
+    dateValue: [UInt8] = []
+
+    /// The `Date` header value for the moment `t`: made once for each second.
+    mutating fun dateBytes(t: Double) -> [UInt8] {
+        let sec = Int(t.floor())
+        if sec != self.dateSecond {
+            self.dateSecond = sec
+            self.dateValue = dateHeader(Double(sec)).bytes()
+        }
+        self.dateValue
+    }
+
+    /// The next `n` random bytes as hex text (2 characters each).
+    mutating fun random(n: Int) -> String {
+        if self.pos + n > self.pool.count {
+            self.pool = crypto.randomBytes(4096)
+            self.pos = 0
+        }
+        let h = crypto.hex(self.pool[self.pos:(self.pos + n)])
+        self.pos += n
+        h
+    }
+
+    /// Encodes `msg`: see [Message.encodeWith].
+    public mutating fun encode(msg: Message, allow8bit: Bool = false, allowUtf8: Bool = false) -> Result[Encoded, SmtpError] {
+        encodeMessage(msg, &self, allow8bit, allowUtf8)
+    }
+}
+
+fun encodeMessage(m: Message, inout enc: Encoder, allow8bit: Bool, allowUtf8: Bool) -> Result[Encoded, SmtpError] {
+    let from = parseList(m.from, "From", allowUtf8)?
+    if from.isEmpty {
+        return err(SmtpError.invalid("the message has no From address"))
+    }
+    var senderAddr = from[0]
+    if m.sender != "" {
+        let s = parseList(m.sender, "Sender", allowUtf8)?
+        if s.count != 1 {
+            return err(SmtpError.invalid("Sender must be one address"))
+        }
+        senderAddr = s[0]
+    } else if from.count > 1 {
+        return err(SmtpError.invalid("more than one From address needs a Sender"))
+    }
+    var to: [Address] = []
+    for t in m.to {
+        to += parseList(t, "To", allowUtf8)?
+    }
+    var cc: [Address] = []
+    for t in m.cc {
+        cc += parseList(t, "Cc", allowUtf8)?
+    }
+    var bcc: [Address] = []
+    for t in m.bcc {
+        bcc += parseList(t, "Bcc", allowUtf8)?
+    }
+    var replyTo: [Address] = []
+    for t in m.replyTo {
+        replyTo += parseList(t, "Reply-To", allowUtf8)?
+    }
+    var recipients: [String] = []
+    var seen: Set[String] = Set([])
+    for a in to + cc + bcc {
+        if !seen.contains(a.email) {
+            seen.insert(a.email)
+            recipients.append(a.email)
+        }
+    }
+    if recipients.isEmpty {
+        return err(SmtpError.invalid("the message has no recipient"))
+    }
+    var utf8 = false
+    for a in from + [senderAddr] + to + cc + bcc {
+        if !isAscii(a.email.bytes()) {
+            utf8 = true
+        }
+    }
+    checkText(m.subject, "Subject")?
+    for (name, value) in m.headers {
+        checkHeaderName(name)?
+        checkText(value, name)?
+    }
+    for a in m.attachments {
+        checkText(a.filename, "attachment name")?
+        checkText(a.contentType, "attachment type")?
+        checkText(a.contentId, "Content-ID")?
+        if a.contentType.bytes().contains(32) {
+            return err(SmtpError.invalid("attachment type `{a.contentType}` has a space"))
+        }
+    }
+    checkText(m.messageId, "Message-ID")?
+
+    var out: [UInt8] = []
+    var size = 1536 + 2 * (m.text.byteCount() + m.html.byteCount())
+    for a in m.attachments {
+        size += a.data.count / 3 * 4 + a.data.count / 57 * 2 + 400
+    }
+    out.reserveCapacity(size)
+
+    // the standard headers, unless the caller gave their own
+    var given: Set[String] = Set([])
+    for h in m.headers {
+        given.insert(h.0.lowercased())
+    }
+    let domain = senderAddr.email.splitOnce("@").map { p -> p.1 } ?? "localhost"
+    if !given.contains("date") {
+        headerInto(&out, "Date", enc.dateBytes(if m.date > 0.0 { m.date } else { time.now() }))
+    }
+    headerInto(&out, "From", listHeader(from))
+    if m.sender != "" {
+        headerInto(&out, "Sender", listHeader([senderAddr]))
+    }
+    if !replyTo.isEmpty {
+        headerInto(&out, "Reply-To", listHeader(replyTo))
+    }
+    if !to.isEmpty {
+        headerInto(&out, "To", listHeader(to))
+    }
+    if !cc.isEmpty {
+        headerInto(&out, "Cc", listHeader(cc))
+    }
+    if !given.contains("subject") && m.subject != "" {
+        headerInto(&out, "Subject", textHeader(m.subject))
+    }
+    if !given.contains("message-id") {
+        let id = if m.messageId != "" {
+            m.messageId
+        } else {
+            "{enc.random(12)}@{domain}"
+        }
+        headerInto(&out, "Message-ID", "<{id}>".bytes())
+    }
+    headerInto(&out, "MIME-Version", "1.0".bytes())
+    for (name, value) in m.headers {
+        headerInto(&out, name, textHeader(value))
+    }
+
+    // the body
+    var inlines: [Attachment] = []
+    var files: [Attachment] = []
+    for a in m.attachments {
+        if a.contentId != "" {
+            inlines.append(a)
+        } else {
+            files.append(a)
+        }
+    }
+    let hasText = m.text != "" || (m.html == "" && inlines.isEmpty && files.isEmpty)
+    let hasHtml = m.html != ""
+    var flags = 0
+    let mixed = !files.isEmpty
+    let mixedBoundary = if mixed { "sur_{enc.random(12)}" } else { "" }
+    if mixed {
+        headerInto(&out, "Content-Type", "multipart/mixed; boundary={mixedBoundary}".bytes())
+        out.append(13)
+        out.append(10)
+        delimiter(&out, mixedBoundary, false)
+    }
+    if hasText && hasHtml {
+        let b = "sur_{enc.random(12)}"
+        headerInto(&out, "Content-Type", "multipart/alternative; boundary={b}".bytes())
+        out.append(13)
+        out.append(10)
+        delimiter(&out, b, false)
+        flags |= textPart(&out, "text/plain", m.text, m.bodyEncoding, allow8bit)
+        delimiter(&out, b, false)
+        flags |= htmlTree(&out, m.html, inlines, m.bodyEncoding, allow8bit, "sur_{enc.random(12)}")
+        delimiter(&out, b, true)
+    } else if hasHtml {
+        flags |= htmlTree(&out, m.html, inlines, m.bodyEncoding, allow8bit, "sur_{enc.random(12)}")
+    } else {
+        flags |= textPart(&out, "text/plain", m.text, m.bodyEncoding, allow8bit)
+    }
+    if mixed {
+        for a in files {
+            delimiter(&out, mixedBoundary, false)
+            attachmentPart(&out, a, false)
+        }
+        delimiter(&out, mixedBoundary, true)
+    }
+    // the message ends with a line break
+    if out.count < 2 || out[out.count - 1] != 10 || out[out.count - 2] != 13 {
+        out.append(13)
+        out.append(10)
+    }
+    // a custom header called `.x` would start a line with a dot
+    for (name, _) in m.headers {
+        if name.startsWith(".") {
+            flags |= 2
+        }
+    }
+    ok(Encoded(from=senderAddr.email, recipients=recipients, data=out, utf8=utf8, eightBit=flags & 1 != 0,
+        dots=flags & 2 != 0, wellFormed=true))
+}
+
+/// A message as it goes over the wire: the envelope and the bytes of `DATA`.
+public struct Encoded {
+    /// The `MAIL FROM` mailbox.
+    public from: String
+    /// The `RCPT TO` mailboxes (To, Cc and Bcc, each once).
+    public recipients: [String]
+    /// The message with CRLF line ends, without the terminating `.`.
+    public data: [UInt8]
+    /// A line of the message may start with a dot: the wire needs it doubled (`false`: the
+    /// message was checked, and there is none). [Client.sendEncoded] stuffs the dots when
+    /// this is true, which is the default.
+    public dots: Bool = true
+    /// The message was made by [Message.encode]: CRLF line ends and no stray CR or LF. A
+    /// message made by hand has `false`, and [Client.sendEncoded] checks it (a bare LF
+    /// followed by `.` and a line break would end the message early and let the rest be
+    /// taken as commands).
+    public wellFormed: Bool = false
+    /// The message needs `SMTPUTF8` (a non-ASCII address).
+    public utf8: Bool
+    /// The message has 8-bit text bodies: it needs `8BITMIME`.
+    public eightBit: Bool
+}
+
+/// The media type for a file name, from its extension; `application/octet-stream` when
+/// it is not one of the common ones.
+public fun contentTypeOf(filename: String) -> String {
+    var dot = -1
+    let fb = filename.bytes()
+    for i in 0..<fb.count {
+        if fb[i] == 46 {
+            dot = i
+        }
+    }
+    if dot < 0 {
+        return "application/octet-stream"
+    }
+    let ext = filename[(dot + 1):].lowercased()
+    when ext {
+        "txt" -> "text/plain"
+        "html" -> "text/html"
+        "htm" -> "text/html"
+        "css" -> "text/css"
+        "csv" -> "text/csv"
+        "md" -> "text/markdown"
+        "ics" -> "text/calendar"
+        "json" -> "application/json"
+        "xml" -> "application/xml"
+        "pdf" -> "application/pdf"
+        "zip" -> "application/zip"
+        "gz" -> "application/gzip"
+        "tar" -> "application/x-tar"
+        "png" -> "image/png"
+        "jpg" -> "image/jpeg"
+        "jpeg" -> "image/jpeg"
+        "gif" -> "image/gif"
+        "webp" -> "image/webp"
+        "svg" -> "image/svg+xml"
+        "ico" -> "image/vnd.microsoft.icon"
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "mp4" -> "video/mp4"
+        "doc" -> "application/msword"
+        "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xls" -> "application/vnd.ms-excel"
+        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        else -> "application/octet-stream"
+    }
+}
+
+// ---------- checks ----------
+
+/// No line break or NUL in a value: the header injection check.
+fun checkText(s: String, what: String) -> Result[(), SmtpError] {
+    for c in s.bytes() {
+        if c == 13 || c == 10 || c == 0 {
+            return err(SmtpError.invalid("{what} has a line break or a NUL character in it"))
+        }
+    }
+    ok(())
+}
+
+fun checkHeaderName(name: String) -> Result[(), SmtpError] {
+    if name == "" {
+        return err(SmtpError.invalid("a header has no name"))
+    }
+    for c in name.bytes() {
+        if c <= 32 || c >= 127 || c == 58 {
+            return err(SmtpError.invalid("`{name}` is not a header name"))
+        }
+    }
+    ok(())
+}
+
+/// Whether `c` may be in the unquoted words of an RFC 5322 phrase (`atext` and space).
+fun phraseChar(c: UInt8) -> Bool {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 32 {
+        return true
+    }
+    // ! # $ % & ' * + - / = ? ^ _ ` { | } ~
+    c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 47 ||
+        c == 61 || c == 63 || c == 94 || c == 95 || c == 96 || c == 123 || c == 124 || c == 125 || c == 126
+}
+
+/// A display name for a header: as it is, quoted, or as encoded words.
+fun formatName(name: [UInt8]) -> [UInt8] {
+    if !isPlain(name) {
+        return encodedWords(name)
+    }
+    var simple = true
+    for c in name {
+        if !phraseChar(c) {
+            simple = false
+        }
+    }
+    if simple {
+        return name
+    }
+    var out: [UInt8] = [34]
+    for c in name {
+        if c == 34 || c == 92 {
+            out.append(92)
+        }
+        out.append(c)
+    }
+    out.append(34)
+    out
+}
+
+/// An unstructured header value (the subject): as it is when it is plain text, else as
+/// encoded words.
+fun textHeader(s: String) -> [UInt8] {
+    let b = s.bytes()
+    if isPlain(b) {
+        return b
+    }
+    encodedWords(b)
+}
+
+/// The addresses as a header value, `a@x, Name <b@y>`.
+fun listHeader(list: [Address]) -> [UInt8] {
+    var out: [UInt8] = []
+    var first = true
+    for a in list {
+        if !first {
+            out.append(44)
+            out.append(32)
+        }
+        first = false
+        if a.name == "" {
+            out.addAll(a.email.bytes())
+        } else {
+            out.addAll(formatName(a.name.bytes()))
+            out.addAll(" <{a.email}>".bytes())
+        }
+    }
+    out
+}
+
+/// Whether `email` is a mailbox that is safe to put in a header and in `RCPT TO`:
+/// `local@domain`, with no spaces, controls, quotes, angle brackets, commas or colons.
+public fun validEmail(email: String, allowUtf8: Bool = false) -> Bool {
+    let b = email.bytes()
+    if b.count < 3 || b.count > 254 {
+        return false
+    }
+    var at = -1
+    var i = 0
+    while i < b.count {
+        let c = b[i]
+        if c <= 32 || c == 127 || c == 60 || c == 62 || c == 44 || c == 59 || c == 58 || c == 34 || c == 92 || c == 40 ||
+            c == 41 {
+            return false
+        }
+        if c > 127 && !allowUtf8 {
+            return false
+        }
+        if c == 64 {
+            if at >= 0 {
+                return false
+            }
+            at = i
+        }
+        if c == 91 || c == 93 {
+            // `[` and `]` only around an address literal in the domain
+            if at < 0 {
+                return false
+            }
+        }
+        i += 1
+    }
+    if at < 1 || at > 64 || at == b.count - 1 {
+        return false
+    }
+    // no dot at the start or end of the local part, and no `..`
+    if b[0] == 46 || b[at - 1] == 46 {
+        return false
+    }
+    for j in 1..<b.count {
+        if b[j] == 46 && b[j - 1] == 46 {
+            return false
+        }
+    }
+    b[at + 1] != 46 && b[b.count - 1] != 46
+}
+
+/// Reads an address: `a@b`, `<a@b>` or `Name <a@b>`, the name optionally in quotes.
+/// `nil` when it is not one.
+public fun parseAddress(input: String, allowUtf8: Bool = false) -> Address? {
+    let b = input.bytes()
+    for c in b {
+        if c == 13 || c == 10 || c == 0 {
+            return nil
+        }
+    }
+    let t = input.trim()
+    if t == "" {
+        return nil
+    }
+    // the last `<` outside quotes
+    var inQuote = false
+    var open = -1
+    var i = 0
+    let tb = t.bytes()
+    while i < tb.count {
+        let c = tb[i]
+        if c == 92 && inQuote {
+            i += 2
+            continue
+        }
+        if c == 34 {
+            inQuote = !inQuote
+        } else if c == 60 && !inQuote {
+            open = i
+        }
+        i += 1
+    }
+    if open < 0 {
+        if !validEmail(t, allowUtf8=allowUtf8) {
+            return nil
+        }
+        return some(Address(email=t))
+    }
+    if tb[tb.count - 1] != 62 {
+        return nil
+    }
+    let email = net.text(tb[(open + 1):(tb.count - 1)]) ?? ""
+    if !validEmail(email, allowUtf8=allowUtf8) {
+        return nil
+    }
+    var name = (net.text(tb[0:open]) ?? "").trim()
+    if name.count >= 2 && name.startsWith("\"") && name.endsWith("\"") {
+        var un: [UInt8] = []
+        let nb = name.bytes()
+        var k = 1
+        while k < nb.count - 1 {
+            if nb[k] == 92 && k + 2 < nb.count {
+                k += 1
+            }
+            un.append(nb[k])
+            k += 1
+        }
+        name = net.text(un) ?? ""
+    }
+    some(Address(email=email, name=name))
+}
+
+/// Reads a list of addresses separated by commas (a comma inside quotes or `<>` does not
+/// separate): `nil` when one of them is not an address; an empty list for `""`.
+public fun parseAddresses(input: String, allowUtf8: Bool = false) -> [Address]? {
+    var out: [Address] = []
+    let b = input.bytes()
+    var inQuote = false
+    var depth = 0
+    var start = 0
+    var i = 0
+    while i <= b.count {
+        var cut = false
+        if i == b.count {
+            cut = true
+        } else {
+            let c = b[i]
+            if c == 92 && inQuote {
+                i += 2
+                continue
+            }
+            if c == 34 {
+                inQuote = !inQuote
+            } else if c == 60 && !inQuote {
+                depth += 1
+            } else if c == 62 && !inQuote {
+                depth -= 1
+            } else if c == 44 && !inQuote && depth <= 0 {
+                cut = true
+            }
+        }
+        if cut {
+            let piece = (net.text(b[start:i]) ?? "").trim()
+            if piece != "" {
+                let a = parseAddress(piece, allowUtf8=allowUtf8) else { return nil }
+                out.append(a)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    some(out)
+}
+
+fun parseList(text: String, what: String, allowUtf8: Bool) -> Result[[Address], SmtpError] {
+    let list = parseAddresses(text, allowUtf8=allowUtf8) else {
+        return err(SmtpError.invalid("{what}: `{text}` is not an address"))
+    }
+    ok(list)
+}
+
+// ---------- date ----------
+
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The RFC 5322 date of a moment, in UTC: `Thu, 01 Jan 1970 00:00:00 +0000`.
+public fun dateHeader(t: Double) -> String {
+    let d = date.utc(t)
+    "{DAYS[d.weekday - 1]}, {d.dayOfMonth:02} {MONTHS[d.month - 1]} {d.year:04} {d.hour:02}:{d.minute:02}:{d.second:02} +0000"
+}
+
+// ---------- parts ----------
+
+/// `--boundary` (or `--boundary--` at the end) on a line of its own, after the line
+/// break that ends the part before it.
+fun delimiter(inout out: [UInt8], b: String, last: Bool) {
+    if out.count >= 2 && !(out[out.count - 1] == 10 && out[out.count - 2] == 13) {
+        out.append(13)
+        out.append(10)
+    } else if out.count >= 2 && !last {
+        // a part that ends with a line break of its own keeps it: the delimiter adds one
+    }
+    out.append(13)
+    out.append(10)
+    out.append(45)
+    out.append(45)
+    out.addAll(b.bytes())
+    if last {
+        out.append(45)
+        out.append(45)
+    }
+    out.append(13)
+    out.append(10)
+}
+
+/// The part that is the HTML body with the images it shows (`multipart/related`).
+fun htmlTree(inout out: [UInt8], html: String, inlines: [Attachment], mode: String, allow8bit: Bool, b: String) -> Int {
+    if inlines.isEmpty {
+        return textPart(&out, "text/html", html, mode, allow8bit)
+    }
+    headerInto(&out, "Content-Type", "multipart/related; boundary={b}".bytes())
+    out.append(13)
+    out.append(10)
+    delimiter(&out, b, false)
+    let flags = textPart(&out, "text/html", html, mode, allow8bit)
+    for a in inlines {
+        delimiter(&out, b, false)
+        attachmentPart(&out, a, true)
+    }
+    delimiter(&out, b, true)
+    flags
+}
+
+/// A text part: its headers, a blank line and the body, without a final line break
+/// (the delimiter that follows has it). Returns 1 when the body was written as 8bit, and
+/// 2 when a line of it starts with a dot (which the wire needs doubled).
+fun textPart(inout out: [UInt8], mediaType: String, text: String, mode: String, allow8bit: Bool) -> Int {
+    let mark = out.count
+    let eight = textPartBody(&out, mediaType, text, mode, allow8bit)
+    var flags = if eight { 1 } else { 0 }
+    var i = mark
+    let n = out.count
+    while i + 2 < n {
+        if out[i] == 10 && out[i + 1] == 46 {
+            flags |= 2
+            break
+        }
+        i += 1
+    }
+    flags
+}
+
+fun textPartBody(inout out: [UInt8], mediaType: String, text: String, mode: String, allow8bit: Bool) -> Bool {
+    let data = text.bytes()
+    headerInto(&out, "Content-Type", "{mediaType}; charset=UTF-8".bytes())
+    // one pass: is it ASCII, how long is the longest line, how much needs escaping
+    var ascii = true
+    var line = 0
+    var longest = 0
+    var needs = 0
+    var equals = 0
+    var bare = false
+    var nul = false
+    var i = 0
+    let n = data.count
+    let cls = QP_CLASS
+    while i < n {
+        let c = data[i]
+        let k = cls[Int(c)]
+        if k == 0 || k == 2 {
+            line += 1
+        } else if k == 3 {
+            if c == 13 && i + 1 < n && data[i + 1] == 10 {
+                i += 1
+            } else {
+                bare = true
+            }
+            if line > longest {
+                longest = line
+            }
+            line = 0
+        } else if c == 61 {
+            // an `=` is fine in 7-bit text, and is written `=3D` in quoted-printable
+            line += 1
+            equals += 1
+        } else {
+            line += 1
+            needs += 1
+            if c > 127 {
+                ascii = false
+            } else if c == 0 {
+                nul = true
+            }
+        }
+        i += 1
+    }
+    if line > longest {
+        longest = line
+    }
+    if mode == "auto" && longest <= MAX_LINE {
+        let noNul = !nul
+        if noNul && ascii && needs == 0 {
+            headerInto(&out, "Content-Transfer-Encoding", "7bit".bytes())
+            out.append(13)
+            out.append(10)
+            crlfInto(&out, data, bare)
+            return false
+        }
+        if noNul && allow8bit && needs > 0 && onlyUtf8Controls(data) {
+            headerInto(&out, "Content-Transfer-Encoding", "8bit".bytes())
+            out.append(13)
+            out.append(10)
+            crlfInto(&out, data, bare)
+            return true
+        }
+    }
+    let useBase64 = mode == "base64" || (mode == "auto" && (needs + equals) * 3 > n)
+    if useBase64 {
+        headerInto(&out, "Content-Transfer-Encoding", "base64".bytes())
+        out.append(13)
+        out.append(10)
+        // the line breaks of the text are data: they are normalized first
+        if bare {
+            var norm: [UInt8] = []
+            crlfInto(&norm, data, true)
+            base64Into(&out, norm, 0, norm.count, 76)
+        } else {
+            base64Into(&out, data, 0, n, 76)
+        }
+        dropFinalBreak(&out)
+    } else {
+        headerInto(&out, "Content-Transfer-Encoding", "quoted-printable".bytes())
+        out.append(13)
+        out.append(10)
+        qpInto(&out, data)
+    }
+    false
+}
+
+/// Whether the text has no control characters but tab and line breaks.
+fun onlyUtf8Controls(data: [UInt8]) -> Bool {
+    for c in data {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends `data` with every line break written as CRLF.
+fun crlfInto(inout out: [UInt8], data: [UInt8], bare: Bool) {
+    if !bare {
+        out.addAll(data)
+        return
+    }
+    let n = data.count
+    var i = 0
+    while i < n {
+        let c = data[i]
+        if c == 13 {
+            if i + 1 < n && data[i + 1] == 10 {
+                i += 1
+            }
+            out.append(13)
+            out.append(10)
+        } else if c == 10 {
+            out.append(13)
+            out.append(10)
+        } else {
+            out.append(c)
+        }
+        i += 1
+    }
+}
+
+fun dropFinalBreak(inout out: [UInt8]) {
+    if out.count >= 2 && out[out.count - 1] == 10 && out[out.count - 2] == 13 {
+        out.removeLast()
+        out.removeLast()
+    }
+}
+
+/// An attachment: its headers, a blank line and the base64 body.
+fun attachmentPart(inout out: [UInt8], a: Attachment, inline: Bool) {
+    let name = parameter("name", a.filename.bytes())
+    headerInto(&out, "Content-Type", a.contentType.bytes() + "; ".bytes() + name)
+    headerInto(&out, "Content-Transfer-Encoding", "base64".bytes())
+    let file = parameter("filename", a.filename.bytes())
+    let disposition = if inline { "inline" } else { "attachment" }
+    headerInto(&out, "Content-Disposition", disposition.bytes() + "; ".bytes() + file)
+    if a.contentId != "" {
+        headerInto(&out, "Content-ID", "<{a.contentId}>".bytes())
+    }
+    out.append(13)
+    out.append(10)
+    base64Into(&out, a.data, 0, a.data.count, 76)
+    dropFinalBreak(&out)
+}
+
+/// Whether `data` has a CR or LF that is not part of a CRLF.
+public fun hasBareBreak(data: [UInt8]) -> Bool {
+    let n = data.count
+    var i = 0
+    while i < n {
+        let c = data[i]
+        if c == 13 {
+            if i + 1 >= n || data[i + 1] != 10 {
+                return true
+            }
+            i += 1
+        } else if c == 10 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Doubles every `.` at the start of a line (RFC 5321 §4.5.2) and makes sure the data
+/// ends with CRLF; the result is what goes between `DATA` and the final `.`.
+public fun dotStuff(data: [UInt8]) -> [UInt8] {
+    var dots = 0
+    let n = data.count
+    var i = 0
+    if n > 0 && data[0] == 46 {
+        dots += 1
+    }
+    while i + 2 < n {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 46 {
+            dots += 1
+        }
+        i += 1
+    }
+    if dots == 0 {
+        return data
+    }
+    var out: [UInt8] = []
+    out.reserveCapacity(n + dots)
+    var j = 0
+    while j < n {
+        let c = data[j]
+        if c == 46 && (j == 0 || (j >= 2 && data[j - 1] == 10 && data[j - 2] == 13)) {
+            out.append(46)
+        }
+        out.append(c)
+        j += 1
+    }
+    out
+}

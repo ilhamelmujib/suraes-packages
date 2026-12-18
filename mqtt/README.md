@@ -1,0 +1,156 @@
+<h3 align="center">mqtt — an MQTT client in pure suraes</h3>
+
+<p align="center">
+  MQTT 3.1.1 and 5.0 over TCP, TLS and WebSocket: QoS 0, 1 and 2, retained messages, last will,
+  shared subscriptions, request and response, reconnecting with session resumption.<br>
+  On <code>std.net</code> and <code>std.tls</code>: no C library, no OpenSSL.
+</p>
+
+## Install
+
+```sh
+suraes add mqtt               # or mqtt@0.1.0
+```
+
+With suraes 0.3, which cannot add by name yet:
+`suraes add mqtt --git https://github.com/ilhamelmujib/suraes-packages.git --tag mqtt-v0.1.0 --dir mqtt`.
+
+## Quick start
+
+```suraes
+import pkg.mqtt
+
+fun main() -> Result[(), Error] {
+    let c = mqtt.connect("mqtt://127.0.0.1:1883", clientId="demo")?
+
+    // publish and subscribe; `+` is one level, `#` is the rest
+    let sub = c.subscribe("greet/+", qos=1)?
+    c.publish("greet/world", "hello", qos=1)?
+    print((sub.next(2.0)?).text())            // hello
+
+    // a message of QoS 1 or 2 can be waited for
+    c.publishWait("greet/again", "acknowledged", qos=2)?
+
+    c.close()                                 // says goodbye to the broker
+    ok(())
+}
+```
+
+More in [examples/](examples/): [pubsub.sur](examples/pubsub.sur), [qos.sur](examples/qos.sur),
+[request.sur](examples/request.sur), [session.sur](examples/session.sur),
+[websocket.sur](examples/websocket.sur).
+
+## Benchmarks
+
+<!-- bench:start -->
+<!-- bench:end -->
+
+## What it does
+
+| | |
+|---|---|
+| `mqtt.connect(url, …)` | `mqtt://`, `mqtts://`, `ws://`, `wss://`; `user:password@`; a list of brokers separated by commas |
+| `c.publish(topic, text, qos=, retain=, props=)`, `publishBytes` | gathered and written in large pieces; QoS 1 and 2 wait in the table of in-flight messages |
+| `c.publishWait(…)`, `publishToken(…)` → `Token.wait(timeout)` | wait for `PUBACK` or `PUBCOMP`; a token lets many messages be in flight |
+| `c.subscribe(filter, qos=, noLocal=, retainAsPublished=, retainHandling=, …)` | wildcards, `$share/group/filter`, the options of 5.0, slow-consumer limits |
+| `sub.next(timeout)`, `tryNext()`, `nextBatch(max, timeout)`, `forEach(timeout, f)`, `unsubscribe()` | `err(.timeout)`, `err(.closed)` |
+| `c.subscribeFn(filter, handler, …)` | the handler runs on a task of its own, in order |
+| `c.request(topic, text, timeout=)`, `c.respond(msg, text)` | MQTT 5.0 response topic and correlation data; one subscription for all answers |
+| `c.flush()`, `close()`, `disconnect(code)`, `abort()`, `reconnect()` | `flush` is a `PINGREQ` round trip plus every acknowledgement |
+| `c.messages()` | what no subscription took: the messages of a session the broker kept |
+| `c.isConnected()`, `stats()`, `serverInfo()`, `clientId()`, `lastError()` | |
+
+A [`Client`](src/lib.sur) is one connection, safe to use from many tasks. One task reads what the
+broker sends and hands it to the subscriptions; another writes what publishers have gathered.
+
+### Connecting
+
+```suraes
+let c = mqtt.connect("mqtts://alice:secret@broker.example.com", tlsRoots="ca.pem", clientId="billing",
+    keepAlive=30, will=Will(topic="status/billing", payload="offline".bytes(), qos=1, retain=true))?
+let c = mqtt.connect("wss://broker.example.com/mqtt")?                 // a WebSocket over TLS
+let c = mqtt.connect("10.0.0.5:1883,10.0.0.6:1883", version=4)?        // MQTT 3.1.1, two brokers
+```
+
+`version=5` (MQTT 5.0) is the default; `version=4` is 3.1.1. `timeout` bounds the connection and
+its handshake. `cleanStart=false` asks the broker to resume the client's session (with 5.0 it
+also needs `sessionExpiry`); `serverInfo().sessionPresent` says whether it did. `keepAlive`
+seconds of silence make the client ping; a broker that does not answer in `pingTimeout` is
+taken for dead and the client reconnects.
+
+### QoS and the window
+
+A message of QoS 1 or 2 stays in a table until the broker has acknowledged it (`PUBACK`, or
+`PUBREC`, `PUBREL` and `PUBCOMP`), and is sent again, with the duplicate flag, after a reconnect.
+At most `inflight` (1,000) are in flight, and never more than the broker's receive maximum;
+`publish` waits for room (at most `publishTimeout` seconds, then `err(.timeout)`).
+`publishWait` waits for the acknowledgement of one message, `publishToken` returns a token to
+wait on later, and `flush` waits for all of them.
+
+### Subscriptions
+
+```suraes
+let jobs = c.subscribe("$share/workers/jobs/#", qos=1)?    // one worker of the group gets each job
+while true {
+    let job = jobs.next(5.0).ok() else { break }            // ends on a timeout or a close
+    handle(job)
+}
+```
+
+A subscription holds at most `pendingMsgs` (65,536) messages and `pendingBytes` (64 MiB) that
+nobody has taken; past them, new messages are dropped and counted (`sub.dropped()`), and
+`c.lastError()` says so. A `Msg` has `topic`, `payload`, `text()`, `qos`, `retain`, `dup`,
+`packetId`, and `props` (MQTT 5.0: `responseTopic()`, `correlationData()`, `userProperty(name)`).
+
+With MQTT 5.0 every subscription is numbered, so a message that matches two of the client's
+filters comes once to each. With 3.1.1 the broker may send a copy per matching subscription, and
+the client cannot tell them apart: it gives each copy to every subscription that matches.
+
+### MQTT 5.0
+
+The properties are fields of `packet.Props` (`import pkg.mqtt.packet.{Props, Will}`): message expiry,
+content type, payload format, response topic, correlation data, user properties, topic alias,
+reason strings, session expiry, authentication. `autoAlias=true` makes the client use topic aliases
+for the topics it publishes to, as many as the broker allows.
+
+```suraes
+var p = Props()
+p.contentType = "application/json"
+p.messageExpiry = 60
+p.userProperties = [("trace-id", "abc123")]
+c.publish("orders/new", body, qos=1, props=p)?
+let answer = c.request("orders/status", "17", timeout=2.0)?     // response topic and correlation data
+```
+
+### Reconnecting
+
+With `reconnect=true` (the default) a lost connection is retried over the broker list, waiting
+`reconnectMin` seconds (0.1) and twice as long each time up to `reconnectMax` (30). The messages of
+QoS 1 and 2 that were not acknowledged go again; the subscriptions are made again when the
+broker has no session for the client; publishes made meanwhile wait in the offline buffer (up to
+`offlineBuffer` bytes of QoS 0 and `offlineMessages` of QoS 1 and 2). A login that the broker
+refuses is not retried.
+
+### Not supported
+
+- Client certificates in TLS: `std.tls` has none yet.
+- WebSocket compression (`permessage-deflate`), MQTT-SN, MQTT over QUIC.
+- Enhanced authentication (`AUTH`) is implemented and tested against the codec, not against a
+  broker with an authentication method.
+
+## Tests
+
+```sh
+suraes test        # the tests that need no broker always run
+sh tests/broker/start.sh /tmp/mqtt-broker     # starts Mosquitto with every listener the tests use
+MQTT_ADDR=127.0.0.1:18830 MQTT_CA=/tmp/mqtt-broker/ca.pem suraes test
+```
+
+`tests/unit_test.sur` checks the bytes of every packet of both versions, properties, topics and
+addresses. `live_test.sur`, `live_v5_test.sur` and `live_net_test.sur` (TLS, WebSocket, logins,
+and a proxy that cuts and freezes connections to test reconnecting) run against a broker and
+pass without doing anything when none answers; [tests/broker/](tests/broker/) says how to start one.
+
+## License
+
+Apache 2.0.

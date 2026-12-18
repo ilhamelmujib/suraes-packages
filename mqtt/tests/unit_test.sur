@@ -1,0 +1,713 @@
+// The parts that need no broker: the bytes of every packet, properties, topics, addresses.
+import std.crypto
+import std.net
+import packet.{Packet, Props, Will, SubReq, encode, decode, putVarint, readVarint, varintSize, propsBody, parseProps, topicMatches, matchTopic, validTopic, validFilter, matchFilter, reasonText}
+import packet
+import url
+import url.{parseServer, unescape}
+import ws
+import b64
+import lib.{Msg}
+
+fun hex(b: [UInt8]) -> String = crypto.hex(b)
+
+fun enc(p: Packet, v: Int) -> String = hex(encode(p, v))
+
+/// Decodes `h` (hex) as a packet of MQTT `v`; the packet, after checking that all of it was used.
+fun dec(h: String, v: Int) -> Packet {
+    let b = crypto.fromHex(h) ?? []
+    var p = Packet(kind=0)
+    let n = decode(b, 0, v, &p)
+    assertEq(n, b.count)
+    p
+}
+
+/// Encodes `p`, checks the bytes, decodes them again, and checks that encoding that gives the same bytes.
+fun roundTrip(p: Packet, v: Int, expect: String) {
+    assertEq(enc(p, v), expect)
+    let q = dec(expect, v)
+    assertEq(q.kind, p.kind)
+    assertEq(enc(q, v), expect)
+}
+
+// ---------- integers ----------
+
+@test
+fun varints() {
+    let cases: [(Int, String)] = [(0, "00"), (1, "01"), (127, "7f"), (128, "8001"), (16383, "ff7f"), (16384, "808001"),
+        (2097151, "ffff7f"), (2097152, "80808001"), (268435455, "ffffff7f")]
+    for (n, h) in cases {
+        var b: [UInt8] = []
+        putVarint(&b, n)
+        assertEq(hex(b), h)
+        assertEq(varintSize(n), b.count)
+        let (v, e) = readVarint(b, 0, b.count)
+        assertEq(v, n)
+        assertEq(e, b.count)
+    }
+}
+
+@test
+fun varintErrors() {
+    // more than four bytes
+    let (v, _) = readVarint([0x80, 0x80, 0x80, 0x80, 0x01], 0, 5)
+    assertEq(v, -1)
+    // cut short
+    let (w, _) = readVarint([0x80, 0x80], 0, 2)
+    assertEq(w, -2)
+    let (z, _) = readVarint([], 0, 0)
+    assertEq(z, -2)
+}
+
+// ---------- packets of 3.1.1 ----------
+
+@test
+fun connect311() {
+    var p = Packet(kind=packet.CONNECT)
+    p.level = 4
+    p.clientId = "c"
+    p.keepAlive = 60
+    roundTrip(p, 4, "100d00044d5154540402003c000163")
+}
+
+@test
+fun connect311WithAll() {
+    var q = Packet(kind=packet.CONNECT)
+    q.level = 4
+    q.clientId = "id"
+    q.keepAlive = 30
+    q.cleanStart = true
+    q.username = some("u")
+    q.password = some("p".bytes())
+    q.will = some(Will(topic="w/t", payload="bye".bytes(), qos=1, retain=true))
+    // flags: user 80, password 40, will retain 20, will qos 1 08, will 04, clean 02 = ee
+    let expect = "101e00044d51545404ee001e000269640003772f740003627965000175000170"
+    roundTrip(q, 4, expect)
+    let d = dec(expect, 4)
+    assertEq(d.level, 4)
+    assertEq(d.clientId, "id")
+    assertEq(d.keepAlive, 30)
+    assert(d.cleanStart)
+    assertEq(d.username, some("u"))
+    assertEq(d.password, some("p".bytes()))
+    let w = d.will ?? Will(topic="")
+    assertEq(w.topic, "w/t")
+    assertEq(w.payload, "bye".bytes())
+    assertEq(w.qos, 1)
+    assert(w.retain)
+}
+
+@test
+fun connack311() {
+    var p = Packet(kind=packet.CONNACK)
+    p.sessionPresent = true
+    roundTrip(p, 4, "20020100")
+    var q = Packet(kind=packet.CONNACK)
+    q.code = 5
+    roundTrip(q, 4, "20020005")
+    let d = dec("20020100", 4)
+    assert(d.sessionPresent)
+    assertEq(d.code, 0)
+}
+
+@test
+fun publish311() {
+    var p = Packet(kind=packet.PUBLISH)
+    p.topic = "a/b"
+    p.payload = "hi".bytes()
+    roundTrip(p, 4, "30070003612f626869")
+    // QoS 1, duplicate, retained, packet id 10
+    var q = Packet(kind=packet.PUBLISH)
+    q.topic = "a/b"
+    q.payload = "hi".bytes()
+    q.qos = 1
+    q.dup = true
+    q.retain = true
+    q.packetId = 10
+    roundTrip(q, 4, "3b090003612f62000a6869")
+    let d = dec("3b090003612f62000a6869", 4)
+    assertEq(d.topic, "a/b")
+    assertEq(d.payload, "hi".bytes())
+    assertEq(d.qos, 1)
+    assert(d.dup)
+    assert(d.retain)
+    assertEq(d.packetId, 10)
+    // QoS 2 and an empty payload
+    var r = Packet(kind=packet.PUBLISH)
+    r.topic = "t"
+    r.qos = 2
+    r.packetId = 65535
+    roundTrip(r, 4, "3405000174ffff")
+}
+
+@test
+fun acknowledgements311() {
+    for (kind, first) in [(packet.PUBACK, "40"), (packet.PUBREC, "50"), (packet.PUBREL, "62"), (packet.PUBCOMP, "70")] {
+        var p = Packet(kind=kind)
+        p.packetId = 10
+        roundTrip(p, 4, "{first}02000a")
+        assertEq(dec("{first}02000a", 4).packetId, 10)
+    }
+}
+
+@test
+fun subscribe311() {
+    var p = Packet(kind=packet.SUBSCRIBE)
+    p.packetId = 1
+    p.subs = [SubReq(filter="a/#", qos=1), SubReq(filter="b", qos=0)]
+    let expect = "820c00010003612f230100016200"
+    roundTrip(p, 4, expect)
+    let d = dec(expect, 4)
+    assertEq(d.packetId, 1)
+    assertEq(d.subs.count, 2)
+    assertEq(d.subs[0].filter, "a/#")
+    assertEq(d.subs[0].qos, 1)
+    assertEq(d.subs[1].filter, "b")
+    assertEq(d.subs[1].qos, 0)
+}
+
+@test
+fun suback311() {
+    var p = Packet(kind=packet.SUBACK)
+    p.packetId = 1
+    p.codes = [1, 128]
+    roundTrip(p, 4, "900400010180")
+    assertEq(dec("900400010180", 4).codes, [1, 128])
+}
+
+@test
+fun unsubscribe311() {
+    var p = Packet(kind=packet.UNSUBSCRIBE)
+    p.packetId = 2
+    p.filters = ["a/b"]
+    roundTrip(p, 4, "a20700020003612f62")
+    var q = Packet(kind=packet.UNSUBACK)
+    q.packetId = 2
+    roundTrip(q, 4, "b0020002")
+}
+
+@test
+fun smallPackets() {
+    for v in [4, 5] {
+        roundTrip(Packet(kind=packet.PINGREQ), v, "c000")
+        roundTrip(Packet(kind=packet.PINGRESP), v, "d000")
+        roundTrip(Packet(kind=packet.DISCONNECT), v, "e000")
+    }
+}
+
+// ---------- packets of 5.0 ----------
+
+@test
+fun connect5() {
+    var p = Packet(kind=packet.CONNECT)
+    p.clientId = "c"
+    p.keepAlive = 60
+    p.props.sessionExpiry = 10
+    roundTrip(p, 5, "101300044d5154540502003c05110000000a000163")
+    var q = Packet(kind=packet.CONNECT)
+    q.clientId = "c"
+    q.keepAlive = 60
+    q.will = some(Will(topic="w", payload="x".bytes(), props=Props(willDelay=5)))
+    // flags: will 04 and clean start 02; the will's properties are 05 18 00000005
+    let expect = "101a00044d5154540506003c00000163051800000005000177000178"
+    roundTrip(q, 5, expect)
+    let w = dec(expect, 5).will ?? Will(topic="")
+    assertEq(w.topic, "w")
+    assertEq(w.payload, "x".bytes())
+    assertEq(w.props.willDelay, 5)
+}
+
+@test
+fun connect5Properties() {
+    var p = Packet(kind=packet.CONNECT)
+    p.clientId = "c"
+    p.keepAlive = 0
+    p.props.receiveMax = 20
+    p.props.maxPacketSize = 65536
+    p.props.topicAliasMax = 5
+    p.props.userProperties = [("k", "v")]
+    p.props.authMethod = "m"
+    p.props.authData = some([1, 2])
+    // method 15 00016d, data 16 00020102, receive max 21 0014, alias max 22 0005, user 26 00016b 000176, max packet 27 00010000
+    let expect = "102900044d51545405020000" + "1b" + "15 00016d 16 00020102 21 0014 22 0005 26 00016b 000176 27 00010000".replace(" ", "") + "000163"
+    assertEq(enc(p, 5), expect)
+    let d = dec(expect, 5)
+    assertEq(d.props.receiveMax, 20)
+    assertEq(d.props.maxPacketSize, 65536)
+    assertEq(d.props.topicAliasMax, 5)
+    assertEq(d.props.userProperties.count, 1)
+    assertEq(d.props.authMethod, "m")
+    assertEq(d.props.authData, some([1, 2]))
+}
+
+@test
+fun connack5() {
+    var p = Packet(kind=packet.CONNACK)
+    roundTrip(p, 5, "2003000000")
+    p.props.receiveMax = 20
+    roundTrip(p, 5, "2006000003210014")
+    var q = Packet(kind=packet.CONNACK)
+    q.sessionPresent = true
+    q.code = 135
+    q.props.reasonString = "no"
+    roundTrip(q, 5, "2008018705" + "1f00026e6f")
+    let d = dec("20080187051f00026e6f", 5)
+    assert(d.sessionPresent)
+    assertEq(d.code, 135)
+    assertEq(d.props.reasonString, "no")
+}
+
+@test
+fun publish5() {
+    var p = Packet(kind=packet.PUBLISH)
+    p.topic = "a/b"
+    p.payload = "hi".bytes()
+    roundTrip(p, 5, "30080003612f62006869")
+    p.props.contentType = "t"
+    roundTrip(p, 5, "300c0003612f62040300017468" + "69")
+    var q = Packet(kind=packet.PUBLISH)
+    q.topic = ""
+    q.qos = 1
+    q.packetId = 7
+    q.props.topicAlias = 3
+    q.props.messageExpiry = 60
+    q.props.responseTopic = "r"
+    q.props.correlationData = some([9])
+    q.props.subscriptionIds = [1, 300]
+    q.props.payloadFormat = 1
+    q.payload = [255]
+    // payload format 01 01, expiry 02 0000003c, response topic 08 000172, correlation 09 000109,
+    // subscription ids 0b 01 and 0b ac02, alias 23 0003
+    let props = "0101" + "020000003c" + "08000172" + "09000109" + "0b01" + "0bac02" + "230003"
+    let expect = "321d00000007" + "17" + props + "ff"
+    assertEq(enc(q, 5), expect)
+    let d = dec(expect, 5)
+    assertEq(d.topic, "")
+    assertEq(d.props.topicAlias, 3)
+    assertEq(d.props.messageExpiry, 60)
+    assertEq(d.props.responseTopic, "r")
+    assertEq(d.props.correlationData, some([9]))
+    assertEq(d.props.subscriptionIds, [1, 300])
+    assertEq(d.props.payloadFormat, 1)
+    assertEq(d.payload, [255])
+}
+
+@test
+fun acknowledgements5() {
+    for (kind, first) in [(packet.PUBACK, "40"), (packet.PUBREC, "50"), (packet.PUBREL, "62"), (packet.PUBCOMP, "70")] {
+        var p = Packet(kind=kind)
+        p.packetId = 10
+        // success with nothing to say: the short form
+        roundTrip(p, 5, "{first}02000a")
+        p.code = 16
+        roundTrip(p, 5, "{first}03000a10")
+        p.props.reasonString = "x"
+        roundTrip(p, 5, "{first}08000a10041f000178")
+        let d = dec("{first}08000a10041f000178", 5)
+        assertEq(d.packetId, 10)
+        assertEq(d.code, 16)
+        assertEq(d.props.reasonString, "x")
+    }
+}
+
+@test
+fun subscribe5() {
+    var p = Packet(kind=packet.SUBSCRIBE)
+    p.packetId = 1
+    p.subs = [SubReq(filter="a/#", qos=2, noLocal=true, retainAsPublished=true, retainHandling=1)]
+    // options: QoS 2, no local 04, retain as published 08, retain handling 1 (10) = 1e
+    roundTrip(p, 5, "8209000100" + "0003612f23" + "1e")
+    p.props.subscriptionIds = [5]
+    let expect = "820b00010" + "20b05" + "0003612f23" + "1e"
+    roundTrip(p, 5, expect)
+    let d = dec(expect, 5)
+    assertEq(d.props.subscriptionIds, [5])
+    assertEq(d.subs[0].qos, 2)
+    assert(d.subs[0].noLocal)
+    assert(d.subs[0].retainAsPublished)
+    assertEq(d.subs[0].retainHandling, 1)
+}
+
+@test
+fun suback5() {
+    var p = Packet(kind=packet.SUBACK)
+    p.packetId = 1
+    p.codes = [0, 2, 143]
+    roundTrip(p, 5, "900600010000028f")
+    var q = Packet(kind=packet.UNSUBACK)
+    q.packetId = 2
+    q.codes = [0, 17]
+    roundTrip(q, 5, "b0050002000011")
+}
+
+@test
+fun unsubscribe5() {
+    var p = Packet(kind=packet.UNSUBSCRIBE)
+    p.packetId = 2
+    p.filters = ["a/b", "c"]
+    roundTrip(p, 5, "a20b0002000003612f62000163")
+}
+
+@test
+fun disconnect5() {
+    var p = Packet(kind=packet.DISCONNECT)
+    p.code = 4
+    roundTrip(p, 5, "e00104")
+    p.code = 139
+    p.props.reasonString = "x"
+    roundTrip(p, 5, "e0068b041f000178")
+    p.props.sessionExpiry = 0
+    roundTrip(p, 5, "e00b8b0911000000001f000178")
+    let d = dec("e00b8b0911000000001f000178", 5)
+    assertEq(d.code, 139)
+    assertEq(d.props.sessionExpiry, 0)
+    assertEq(d.props.reasonString, "x")
+}
+
+@test
+fun auth5() {
+    var p = Packet(kind=packet.AUTH)
+    p.code = 0x18
+    roundTrip(p, 5, "f00118")
+    p.props.authMethod = "m"
+    p.props.authData = some([1])
+    roundTrip(p, 5, "f00a180815" + "00016d16000101")
+    let d = dec("f00a18081500016d16000101", 5)
+    assertEq(d.code, 24)
+    assertEq(d.props.authMethod, "m")
+    assertEq(d.props.authData, some([1]))
+}
+
+@test
+fun everyProperty() {
+    var p = Props()
+    p.payloadFormat = 1
+    p.messageExpiry = 3600
+    p.contentType = "application/json"
+    p.responseTopic = "resp/1"
+    p.correlationData = some([1, 2, 3])
+    p.subscriptionIds = [7]
+    p.sessionExpiry = 4294967295
+    p.assignedClientId = "auto-1"
+    p.serverKeepAlive = 30
+    p.authMethod = "SCRAM"
+    p.authData = some([4, 5])
+    p.requestProblemInfo = 0
+    p.willDelay = 9
+    p.requestResponseInfo = 1
+    p.responseInfo = "info"
+    p.serverReference = "other:1883"
+    p.reasonString = "because"
+    p.receiveMax = 100
+    p.topicAliasMax = 10
+    p.topicAlias = 2
+    p.maxQos = 1
+    p.retainAvailable = 0
+    p.userProperties = [("a", "1"), ("a", "2"), ("b", "")]
+    p.maxPacketSize = 1048576
+    p.wildcardSubAvail = 0
+    p.subIdsAvail = 1
+    p.sharedSubAvail = 0
+    let body = propsBody(p)
+    var q = Props()
+    assert(parseProps(body, 0, body.count, &q))
+    assertEq(q.payloadFormat, 1)
+    assertEq(q.messageExpiry, 3600)
+    assertEq(q.contentType, "application/json")
+    assertEq(q.responseTopic, "resp/1")
+    assertEq(q.correlationData, some([1, 2, 3]))
+    assertEq(q.subscriptionIds, [7])
+    assertEq(q.sessionExpiry, 4294967295)
+    assertEq(q.assignedClientId, "auto-1")
+    assertEq(q.serverKeepAlive, 30)
+    assertEq(q.authMethod, "SCRAM")
+    assertEq(q.authData, some([4, 5]))
+    assertEq(q.requestProblemInfo, 0)
+    assertEq(q.willDelay, 9)
+    assertEq(q.requestResponseInfo, 1)
+    assertEq(q.responseInfo, "info")
+    assertEq(q.serverReference, "other:1883")
+    assertEq(q.reasonString, "because")
+    assertEq(q.receiveMax, 100)
+    assertEq(q.topicAliasMax, 10)
+    assertEq(q.topicAlias, 2)
+    assertEq(q.maxQos, 1)
+    assertEq(q.retainAvailable, 0)
+    assertEq(q.userProperties.count, 3)
+    assertEq(q.userProperty("a"), some("1"))
+    assertEq(q.userProperty("b"), some(""))
+    assertEq(q.userProperty("c"), nil)
+    assertEq(q.maxPacketSize, 1048576)
+    assertEq(q.wildcardSubAvail, 0)
+    assertEq(q.subIdsAvail, 1)
+    assertEq(q.sharedSubAvail, 0)
+    // the same bytes again
+    assertEq(hex(propsBody(q)), hex(body))
+    // nothing set, nothing sent
+    assertEq(propsBody(Props()).count, 0)
+}
+
+@test
+fun brokenProperties() {
+    var q = Props()
+    // an unknown property
+    assert(!parseProps([0x7f, 0], 0, 2, &q))
+    // a string that runs past the end
+    assert(!parseProps([0x03, 0, 5, 0x61], 0, 4, &q))
+    // a number cut short
+    assert(!parseProps([0x02, 0, 0], 0, 3, &q))
+    // a string that is not UTF-8
+    assert(!parseProps([0x03, 0, 1, 0xff], 0, 4, &q))
+}
+
+// ---------- decoding what is wrong ----------
+
+@test
+fun incompleteAndBroken() {
+    let whole = crypto.fromHex("3b090003612f62000a6869") ?? []
+    // every shorter cut needs more bytes
+    var n = 0
+    while n < whole.count {
+        var p = Packet(kind=0)
+        assertEq(decode(whole[:n], 0, 4, &p), 0)
+        n += 1
+    }
+    // two packets in a row, from an offset
+    var two = whole
+    two.addAll([0xd0, 0x00])
+    var p = Packet(kind=0)
+    let first = decode(two, 0, 4, &p)
+    assertEq(first, whole.count)
+    var q = Packet(kind=0)
+    assertEq(decode(two, first, 4, &q), whole.count + 2)
+    assertEq(q.kind, packet.PINGRESP)
+    // QoS 3
+    var b = Packet(kind=0)
+    assertEq(decode([0x36, 0x03, 0, 1, 0x61], 0, 4, &b), -1)
+    // a remaining length of five bytes
+    assertEq(decode([0x30, 0x80, 0x80, 0x80, 0x80, 0x01], 0, 4, &b), -1)
+    // a topic that is not UTF-8
+    assertEq(decode([0x30, 0x03, 0, 1, 0xff], 0, 4, &b), -1)
+    // another protocol name
+    assertEq(decode(crypto.fromHex("100d00044d5154540402003c000163".replace("4d515454", "41424344")) ?? [], 0, 4, &b), -1)
+    // a ping with a body
+    assertEq(decode([0xd0, 1, 0], 0, 4, &b), -1)
+    assert(b.error != "")
+    // properties that do not fit
+    assertEq(decode([0x30, 0x04, 0, 1, 0x61, 9], 0, 5, &b), -1)
+}
+
+// ---------- topics ----------
+
+@test
+fun topicRules() {
+    assert(validTopic("a/b"))
+    assert(validTopic("$SYS/x"))
+    assert(validTopic("/"))
+    assert(!validTopic(""))
+    assert(!validTopic("a/+"))
+    assert(!validTopic("a/#"))
+    assert(validFilter("a/+/c"))
+    assert(validFilter("#"))
+    assert(validFilter("+"))
+    assert(validFilter("a/#"))
+    assert(validFilter("+/+"))
+    assert(validFilter("$share/g/a/+"))
+    assert(!validFilter(""))
+    assert(!validFilter("a#"))
+    assert(!validFilter("a/#/b"))
+    assert(!validFilter("a+/b"))
+    assert(!validFilter("a/b+"))
+    assert(!validFilter("$share/g"))
+    assert(!validFilter("$share//a"))
+    assert(!validFilter("$share/g+/a"))
+    assertEq(matchFilter("$share/g/a/+"), "a/+")
+    assertEq(matchFilter("a/b"), "a/b")
+}
+
+@test
+fun topicMatching() {
+    let table: [(String, String, Bool)] = [
+        ("a/b", "a/b", true), ("a/b", "a/c", false), ("a/b", "a", false), ("a", "a/b", false),
+        ("a/+", "a/b", true), ("a/+", "a/", true), ("a/+", "a", false), ("a/+", "a/b/c", false),
+        ("+/b", "a/b", true), ("+/b", "/b", true), ("+", "a", true), ("+", "a/b", false), ("+/+", "/", true),
+        ("#", "a", true), ("#", "a/b/c", true), ("#", "/", true),
+        ("a/#", "a", true), ("a/#", "a/b", true), ("a/#", "a/b/c", true), ("a/#", "b", false), ("a/#", "ab", false),
+        ("a/+/c", "a/b/c", true), ("a/+/c", "a/b/d", false), ("a/+/c", "a/b", false),
+        ("a//b", "a//b", true), ("a//b", "a/b", false), ("a/+/b", "a//b", true),
+        ("/a", "/a", true), ("/a", "a", false), ("a/", "a/", true), ("a/", "a", false), ("a/+", "a/", true),
+        ("$SYS/#", "$SYS/x", true), ("#", "$SYS/x", false), ("+/x", "$SYS/x", false), ("+", "$SYS", false),
+        ("$SYS/+", "$SYS/x", true), ("a/b/c/d/e", "a/b/c/d/e", true), ("a/b/c/d/e", "a/b/c/d/f", false),
+        ("sport/tennis/+", "sport/tennis/player1", true), ("sport/tennis/+", "sport/tennis/player1/ranking", false),
+        ("sport/+/player1", "sport/tennis/player1", true), ("sport/#", "sport", true),
+        ("héllo/+", "héllo/wörld", true), ("héllo/+", "hello/x", false)]
+    for (f, t, want) in table {
+        assertEq(topicMatches(f, t), want)
+        // the version a subscription uses, without making strings, agrees
+        let exact = !(f.contains("+") || f.contains("#"))
+        assertEq(matchTopic(f.bytes(), t.bytes(), exact), want)
+    }
+}
+
+// ---------- reason codes ----------
+
+@test
+fun reasonTexts() {
+    assertEq(reasonText(0), "success")
+    assertEq(reasonText(135), "not authorized")
+    assertEq(reasonText(143), "topic filter invalid")
+    assertEq(reasonText(7), "reason code 7")
+    assertEq(packet.connackText(5), "not authorized")
+}
+
+// ---------- addresses ----------
+
+@test
+fun addresses() {
+    let (a, u, p) = got("broker.example.com")
+    assertEq(a.host, "broker.example.com")
+    assertEq(a.port, 1883)
+    assertEq(a.scheme, 0)
+    assertEq(u, "")
+    assertEq(p, "")
+}
+
+@test
+fun addressForms() {
+    let (a, u, p) = got("mqtts://al%40ice:s%3Acret@10.0.0.5:8884")
+    assertEq(a.scheme, 1)
+    assertEq(a.host, "10.0.0.5")
+    assertEq(a.port, 8884)
+    assertEq(u, "al@ice")
+    assertEq(p, "s:cret")
+    let (b, _, _) = got("ssl://h")
+    assertEq(b.port, 8883)
+    assertEq(b.scheme, 1)
+    let (c, _, _) = got("ws://h/path/x")
+    assertEq(c.scheme, 2)
+    assertEq(c.port, 80)
+    assertEq(c.path, "/path/x")
+    let (d, _, _) = got("wss://h:9001")
+    assertEq(d.scheme, 3)
+    assertEq(d.port, 9001)
+    assertEq(d.path, "/mqtt")
+    let (e, _, _) = got("tcp://[::1]:1884")
+    assertEq(e.host, "::1")
+    assertEq(e.port, 1884)
+    let (f, uu, _) = got("token@h:1")
+    assertEq(f.host, "h")
+    assertEq(uu, "token")
+    assertEq(unescape("a%2Fb%zz"), "a/b%zz")
+}
+
+@test
+fun addressErrors() {
+    assert(fails("http://h"))
+    assert(fails("h:notaport"))
+    assert(fails("mqtt://"))
+    assert(fails("h:70000"))
+}
+
+fun got(s: String) -> (url.Server, String, String) =
+    parseServer(s).ok() ?? ((url.Server(scheme=-1, host="", port=0, path=""), "", ""))
+
+fun fails(s: String) -> Bool = when parseServer(s) {
+    ok(_) -> false
+    err(_) -> true
+}
+
+// ---------- WebSocket ----------
+
+@test
+fun webSocketHandshake() {
+    // the example of RFC 6455
+    assertEq(ws.acceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    let req = text(ws.request("h:1", "/mqtt", "KEY"))
+    assert(req.startsWith("GET /mqtt HTTP/1.1\r\n"))
+    assert(req.contains("Sec-WebSocket-Protocol: mqtt\r\n"))
+    assert(req.contains("Sec-WebSocket-Key: KEY\r\n"))
+    assert(req.endsWith("\r\n\r\n"))
+    let ok = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n"
+    assertEq(ws.checkResponse(ok, "dGhlIHNhbXBsZSBub25jZQ=="), "")
+    assert(ws.checkResponse(ok, "other") != "")
+    assert(ws.checkResponse("HTTP/1.1 200 OK\r\n\r\n", "k") != "")
+    assertEq(ws.headEnd("HTTP/1.1 101 x\r\n\r\nrest".bytes()), 18)
+    assertEq(ws.headEnd("HTTP/1.1 101 x\r\n".bytes()), -1)
+}
+
+fun text(b: [UInt8]) -> String = net.text(b) ?? ""
+
+@test
+fun webSocketFrames() {
+    // a masked frame out: unmask it by hand
+    var out: [UInt8] = []
+    ws.putFrame(&out, 2, [1, 2, 3, 4, 5], 0, 5)
+    assertEq(out.count, 2 + 4 + 5)
+    assertEq(out[0], 0x82)
+    assertEq(out[1], 0x85)
+    var i = 0
+    while i < 5 {
+        assertEq(out[6 + i] ^ out[2 + (i & 3)], UInt8(i + 1))
+        i += 1
+    }
+    // a longer one: 16-bit length
+    var big: [UInt8] = []
+    let payload = List.filled(300, UInt8(7))
+    ws.putFrame(&big, 2, payload, 0, 300)
+    assertEq(big[1], 0xfe)
+    assertEq(big[2], 1)
+    assertEq(big[3], 44)
+    assertEq(big.count, 4 + 4 + 300)
+}
+
+@test
+fun webSocketReceive() {
+    let rx = ws.Rx()
+    var out: [UInt8] = []
+    // a data frame, a ping, and half of another data frame
+    rx.raw = [0x82, 0x03, 1, 2, 3, 0x89, 0x01, 9, 0x82, 0x04, 5, 6]
+    assertEq(rx.extract(&out), 3)
+    assertEq(out, [1, 2, 3])
+    // the pong answer is a masked frame of type 10 with the ping's data
+    assertEq(Int(rx.reply[0]), 0x8a)
+    assertEq(Int(rx.reply[1]), 0x81)
+    assert(!rx.closed)
+    // the rest of the frame comes
+    rx.raw.addAll([7, 8])
+    assertEq(rx.extract(&out), 4)
+    assertEq(out, [1, 2, 3, 5, 6, 7, 8])
+    // a 16-bit length
+    var f: [UInt8] = [0x82, 126, 1, 44]
+    f.addAll(List.filled(300, UInt8(1)))
+    rx.raw.addAll(f)
+    assertEq(rx.extract(&out), 300)
+    // close
+    rx.raw.addAll([0x88, 0x02, 0x03, 0xe8])
+    assertEq(rx.extract(&out), 0)
+    assert(rx.closed)
+}
+
+// ---------- messages ----------
+
+@test
+fun messageAccessors() {
+    let m = Msg(topic="t", payload="héllo".bytes())
+    assertEq(m.text(), "héllo")
+    assertEq(Msg(topic="t", payload=[255, 254]).text(), "")
+    assertEq(m.responseTopic(), "")
+    var p = Props()
+    p.responseTopic = "r/1"
+    p.correlationData = some([1])
+    p.userProperties = [("k", "v")]
+    let n = Msg(topic="t", props=some(p))
+    assertEq(n.responseTopic(), "r/1")
+    assertEq(n.correlationData(), [1])
+    assertEq(n.userProperty("k"), some("v"))
+    assertEq(n.userProperty("z"), nil)
+}
+
+@test
+fun base64() {
+    assertEq(b64.encode("hello".bytes()), "aGVsbG8=")
+    assertEq(b64.encode([]), "")
+}

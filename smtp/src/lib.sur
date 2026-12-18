@@ -1,0 +1,1385 @@
+//! An SMTP client for sending mail: a message builder (text, HTML, attachments, inline
+//! images, encoded headers), `STARTTLS` and implicit TLS, `AUTH` (`PLAIN`, `LOGIN`,
+//! `CRAM-MD5`, `XOAUTH2`), pipelining and chunking when the server offers them, one
+//! connection reused for many messages, and a pool for sending from many tasks. It
+//! speaks RFC 5321 over `std.net` and `std.tls`, in suraes, with no C library.
+//!
+//! ```
+//! import pkg.smtp
+//! import pkg.smtp.message.{Message}
+//!
+//! fun main() -> Result[(), Error] {
+//!     let mail = smtp.connect("smtp.example.com:587", username="ani", password="secret")?
+//!     var m = Message()
+//!     m.setFrom("Ani <ani@example.com>")
+//!     m.addTo("budi@example.org")
+//!     m.subject = "Hello"
+//!     m.text = "Hi Budi"
+//!     let receipt = mail.send(m)?
+//!     print(receipt.reply)                  // 2.0.0 Ok: queued as 4F1
+//!     mail.quit()
+//!     ok(())
+//! }
+//! ```
+//!
+//! A [Client] is one connection and sends one message at a time; share a [Pool] between
+//! tasks. Every wait has a timeout.
+//!
+//! Not supported: `DSN`, `BINARYMIME`, `REQUIRETLS`, the `GSSAPI` and `NTLM` logins, and
+//! non-ASCII domain names in addresses on a server without `SMTPUTF8` (there is no
+//! punycode).
+
+import std.crypto
+import std.fs
+import std.net
+import std.task
+import std.task.{Mutex, Channel, Atomic}
+import std.time
+import std.tls
+import std.x509
+import error.{SmtpError}
+import message.{Message, Encoded, Encoder, dotStuff, validEmail, hasBareBreak}
+import encode.{base64, unbase64}
+import md5.{hmacMd5}
+
+/// How the connection is protected.
+public enum Security {
+    /// By the port: 465 is TLS from the start, 587 is `STARTTLS` and required, any other
+    /// port uses `STARTTLS` when the server offers it.
+    auto
+    /// No encryption. The login (if any) goes in clear text, so a password is refused
+    /// unless the server is on this computer or `allowInsecureAuth` is set.
+    plain
+    /// Upgrade with `STARTTLS`, and fail when the server does not offer it.
+    starttls
+    /// Upgrade with `STARTTLS` when the server offers it, else go on in clear text.
+    /// A man in the middle can remove the offer: use `.starttls` where it matters.
+    opportunistic
+    /// TLS from the first byte (SMTPS, usually port 465).
+    tls
+}
+
+/// What the server said it can do, in its reply to `EHLO` (RFC 5321 §4.1.1.1).
+public struct Extensions {
+    /// The server's name from the first line of the reply (`mail.example.com`).
+    public domain: String = ""
+    /// The greeting text after the domain on the first line.
+    public greeting: String = ""
+    /// The largest message the server says it takes, in bytes (`SIZE`); 0: it does not
+    /// say.
+    public size: Int = 0
+    /// The server announced `SIZE`.
+    public sizeOffered: Bool = false
+    /// `8BITMIME`: 8-bit text bodies are accepted.
+    public eightBitMime: Bool = false
+    /// `SMTPUTF8`: non-ASCII addresses and headers are accepted.
+    public smtpUtf8: Bool = false
+    /// `PIPELINING`: commands may be sent without waiting for each reply.
+    public pipelining: Bool = false
+    /// `STARTTLS` is offered.
+    public startTls: Bool = false
+    /// `CHUNKING`: the message may be sent with `BDAT`.
+    public chunking: Bool = false
+    /// `ENHANCEDSTATUSCODES`.
+    public enhancedStatus: Bool = false
+    /// The login methods of `AUTH`, in upper case (`PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`).
+    public auth: [String] = []
+    /// Every line of the reply after the first, as the server wrote it.
+    public lines: [String] = []
+}
+
+/// A reply of the server: its code, enhanced status and text.
+public struct Reply {
+    /// The three-digit code.
+    public code: Int
+    /// The enhanced status code (`2.0.0`), or `""`.
+    public status: String
+    /// The text of the last line, without the code and status.
+    public text: String
+    /// The text of every line.
+    public lines: [String]
+}
+
+/// A recipient the server refused.
+public struct Rejection {
+    /// The address given to `RCPT TO`.
+    public address: String
+    /// The reply code (`550`).
+    public code: Int
+    /// The enhanced status (`5.1.1`), or `""`.
+    public status: String
+    /// The server's words.
+    public text: String
+}
+
+/// What the server answered for a message it took.
+public struct Receipt {
+    /// The server's reply to the end of the message, `250 …`: the status and the text
+    /// (`2.0.0 Ok: queued as 4F1`), where most servers give the queue id.
+    public reply: String
+    /// The reply code, `250`.
+    public code: Int
+    /// The recipients the server took.
+    public accepted: [String]
+    /// The recipients it refused (only when `partial` was true: else the send fails).
+    public rejected: [Rejection]
+    /// The bytes of the message sent.
+    public bytes: Int
+}
+
+/// How to reach and log in to a server: [connect]'s parameters, or a URL's.
+struct Settings {
+    addr: String
+    security: Security
+    helo: String
+    username: String
+    password: String
+    oauthToken: String
+    authMethod: String
+    allowInsecureAuth: Bool
+    timeout: Double
+    dataTimeout: Double
+    tlsRoots: String
+    tlsInsecure: Bool
+    pipelining: Bool
+    chunking: Bool
+    eightBit: Bool
+}
+
+fun splitLast(s: String, sep: String) -> (String, String)? {
+    let parts = s.split(sep)
+    if parts.count < 2 {
+        return nil
+    }
+    let last = parts[parts.count - 1]
+    some((s[:s.byteCount() - last.byteCount() - sep.byteCount()], last))
+}
+
+fun hexDigit(b: UInt8) -> Int {
+    if b >= 48 && b <= 57 {
+        return Int(b) - 48
+    }
+    if b >= 97 && b <= 102 {
+        return Int(b) - 87
+    }
+    if b >= 65 && b <= 70 {
+        return Int(b) - 55
+    }
+    -1
+}
+
+/// `s` with its `%xx` escapes decoded; `nil` when one is broken or the result is not
+/// UTF-8.
+fun unescape(s: String) -> String? {
+    let bs = s.bytes()
+    var out: [UInt8] = []
+    var i = 0
+    while i < bs.count {
+        if bs[i] == 37 {
+            if i + 2 >= bs.count {
+                return nil
+            }
+            let hi = hexDigit(bs[i + 1])
+            let lo = hexDigit(bs[i + 2])
+            if hi < 0 || lo < 0 {
+                return nil
+            }
+            out.append(UInt8(hi * 16 + lo))
+            i += 3
+        } else {
+            out.append(bs[i])
+            i += 1
+        }
+    }
+    net.text(out)
+}
+
+/// The host part of `host:port` (`[::1]:25` → `::1`): the name the certificate must be
+/// for.
+fun hostOf(addr: String) -> String {
+    if addr.startsWith("[") {
+        if let some(i) = addr.find("]") {
+            return addr[1:i]
+        }
+    }
+    when splitLast(addr, ":") {
+        some((h, _)) -> h
+        nil -> addr
+    }
+}
+
+fun portOf(addr: String) -> Int {
+    when splitLast(addr, ":") {
+        some((_, p)) -> p.parseInt().ok() ?? 0
+        nil -> 0
+    }
+}
+
+/// Whether the server is on this computer (a password in clear text stays inside it).
+fun isLoopback(addr: String) -> Bool {
+    let h = hostOf(addr)
+    h == "localhost" || h == "::1" || h == "127.0.0.1" || h.startsWith("127.") || addr.startsWith("/")
+}
+
+/// Connects to the server at `addr`, says `EHLO`, upgrades to TLS as `security` says and
+/// logs in when a `username` (or an `oauthToken`) is given.
+///
+/// @param addr `host:port`; a port is needed (`465`, `587`, `25`).
+/// @param username the account name; empty: no login.
+/// @param password the password of the login.
+/// @param oauthToken an OAuth 2 access token, for `XOAUTH2` (Gmail, Outlook): used with
+///   `username` instead of `password`.
+/// @param security how the connection is protected, see [Security].
+/// @param helo the name this client gives in `EHLO`: the computer's fully qualified name
+///   or an address literal (`[192.0.2.1]`).
+/// @param authMethod `"auto"` (the best the server offers), or `"plain"`, `"login"`,
+///   `"cram-md5"`, `"xoauth2"`.
+/// @param allowInsecureAuth send a `PLAIN` or `LOGIN` password over a connection that is
+///   not encrypted (a server on another computer): refused otherwise.
+/// @param timeout the most seconds to wait for the connection and for each reply.
+/// @param dataTimeout the most seconds to wait while a message is sent and for the
+///   server's answer to it (servers may check the message first).
+/// @param tlsRoots a PEM file of the certificates to trust; empty: the system's.
+/// @param tlsInsecure do not check the server's certificate (a test server with a
+///   certificate of its own making). The connection is encrypted, but anyone in the
+///   middle can read it.
+/// @param pipelining send the commands of a message without waiting for each reply, when
+///   the server offers `PIPELINING`.
+/// @param chunking send the message with `BDAT` instead of `DATA` when the server offers
+///   `CHUNKING`.
+/// @param eightBit send text that is not ASCII as it is (`8BITMIME`) instead of
+///   quoted-printable, when the server offers it.
+/// @return the client, or `err(.connect(…))`, `err(.tls(…))`, `err(.auth(…))`.
+public fun connect(addr: String, username: String = "", password: String = "", security: Security = Security.auto,
+    helo: String = "localhost", oauthToken: String = "", authMethod: String = "auto", allowInsecureAuth: Bool = false,
+    timeout: Double = 30.0, dataTimeout: Double = 120.0, tlsRoots: String = "", tlsInsecure: Bool = false,
+    pipelining: Bool = true, chunking: Bool = true, eightBit: Bool = false) -> Result[Client, SmtpError] =
+        open(Settings(addr=addr, security=security, helo=helo, username=username, password=password,
+            oauthToken=oauthToken, authMethod=authMethod, allowInsecureAuth=allowInsecureAuth, timeout=timeout,
+            dataTimeout=dataTimeout, tlsRoots=tlsRoots, tlsInsecure=tlsInsecure, pipelining=pipelining,
+            chunking=chunking, eightBit=eightBit))
+
+/// Connects with a URL:
+///
+/// - `smtp://[user[:password]@]host[:port]`: the port is 587 unless given; the security is
+///   `auto`;
+/// - `smtps://…`: TLS from the start (port 465).
+///
+/// `%xx` escapes are decoded. In the query: `starttls=required|optional|none`, `helo=name`,
+/// `auth=plain|login|cram-md5|xoauth2`, `token=…` (for `XOAUTH2`), `tls_roots=file.pem`,
+/// `skip_verify=true`, `insecure_auth=true`.
+///
+/// ```
+/// let mail = smtp.connectUrl(env.var("SMTP_URL") ?? "smtp://127.0.0.1:1025")?
+/// ```
+public fun connectUrl(url: String, timeout: Double = 30.0) -> Result[Client, SmtpError] =
+    open(parseUrl(url, timeout)?)
+
+fun parseUrl(url: String, timeout: Double) -> Result[Settings, SmtpError] {
+    var rest = ""
+    var security = Security.auto
+    var defaultPort = "587"
+    if url.startsWith("smtp://") {
+        rest = url[7:]
+    } else if url.startsWith("smtps://") {
+        rest = url[8:]
+        security = Security.tls
+        defaultPort = "465"
+    } else {
+        return err(SmtpError.connect("not an smtp:// or smtps:// URL"))
+    }
+    var s = Settings(addr="", security=security, helo="localhost", username="", password="", oauthToken="",
+        authMethod="auto", allowInsecureAuth=false, timeout=timeout, dataTimeout=120.0, tlsRoots="",
+        tlsInsecure=false, pipelining=true, chunking=true, eightBit=false)
+    if let some((before, query)) = rest.splitOnce("?") {
+        rest = before
+        for pair in query.split("&") {
+            if pair == "" {
+                continue
+            }
+            let (k, v) = pair.splitOnce("=") ?? (pair, "")
+            let value = unescape(v) else {
+                return err(SmtpError.connect("a broken escape in the URL's {k}"))
+            }
+            when k {
+                "starttls" -> {
+                    if value == "required" {
+                        s.security = Security.starttls
+                    } else if value == "optional" {
+                        s.security = Security.opportunistic
+                    } else if value == "none" {
+                        s.security = Security.plain
+                    } else {
+                        return err(SmtpError.connect("starttls= must be required, optional or none"))
+                    }
+                }
+                "helo" -> { s.helo = value }
+                "auth" -> { s.authMethod = value }
+                "token" -> { s.oauthToken = value }
+                "tls_roots" -> { s.tlsRoots = value }
+                "skip_verify" -> { s.tlsInsecure = value == "true" }
+                "insecure_auth" -> { s.allowInsecureAuth = value == "true" }
+                else -> return err(SmtpError.connect("unknown URL option `{k}`"))
+            }
+        }
+    }
+    var hostPart = rest
+    if let some(slash) = rest.find("/") {
+        hostPart = rest[:slash]
+    }
+    if let some((userinfo, host)) = splitLast(hostPart, "@") {
+        hostPart = host
+        let (u, p) = userinfo.splitOnce(":") ?? (userinfo, "")
+        s.username = unescape(u) ?? u
+        s.password = unescape(p) ?? p
+    }
+    if hostPart == "" {
+        return err(SmtpError.connect("the URL has no host"))
+    }
+    let hasPort = if hostPart.startsWith("[") { hostPart.contains("]:") } else { hostPart.contains(":") }
+    s.addr = if hasPort { hostPart } else { "{hostPart}:{defaultPort}" }
+    ok(s)
+}
+
+/// Reads the roots a TLS connection trusts.
+fun loadRoots(file: String) -> Result[[x509.Cert], SmtpError] {
+    let text = when fs.readText(file) {
+        ok(t) -> t
+        err(e) -> return err(SmtpError.tls("tls roots {file}: {e.message()}"))
+    }
+    let roots = x509.parsePem(text)
+    if roots.isEmpty {
+        return err(SmtpError.tls("tls roots {file}: no certificates in it"))
+    }
+    ok(roots)
+}
+
+/// Whether a code is the success `2yz`.
+fun positive(code: Int) -> Bool = code >= 200 && code < 300
+
+/// Opens a connection with `s`: the greeting, `EHLO`, TLS, the login.
+fun open(s: Settings) -> Result[Client, SmtpError] {
+    for c in s.helo.bytes() {
+        if c <= 32 || c >= 127 {
+            return err(SmtpError.connect("helo `{s.helo}` is not a host name"))
+        }
+    }
+    let conn = when net.connect(s.addr, timeout=s.timeout) {
+        ok(c) -> c
+        err(e) -> return err(SmtpError.connect("{s.addr}: {e.message()}"))
+    }
+    conn.setTimeout(s.timeout)
+    var security = s.security
+    let port = portOf(s.addr)
+    if security == Security.auto {
+        security = if port == 465 {
+            Security.tls
+        } else if port == 587 {
+            Security.starttls
+        } else {
+            Security.opportunistic
+        }
+    }
+    let c = Client(conn=conn, settings=s)
+    if security == Security.tls {
+        if let err(e) = c.startTls() {
+            c.close()
+            return err(e)
+        }
+    }
+    let hello = c.readReply(false)
+    let greeting = when hello {
+        ok(r) -> r
+        err(e) -> {
+            c.close()
+            return err(SmtpError.connect("{s.addr}: {e.message()}"))
+        }
+    }
+    if greeting.code != 220 {
+        c.close()
+        return err(SmtpError.connect("{s.addr}: the server said {greeting.code} {greeting.text}"))
+    }
+    if let err(e) = c.ehlo() {
+        c.close()
+        return err(e)
+    }
+    if security == Security.starttls || security == Security.opportunistic {
+        if c.ext.startTls {
+            if let err(e) = c.upgrade() {
+                c.close()
+                return err(e)
+            }
+        } else if security == Security.starttls {
+            c.close()
+            return err(SmtpError.tls("the server does not offer STARTTLS"))
+        }
+    }
+    if let err(e) = c.login() {
+        c.close()
+        return err(e)
+    }
+    ok(c)
+}
+
+/// One connection to a server. It sends one message at a time (`send`), and is reused
+/// for as many as you like; a [Pool] shares connections between tasks. Made by [connect]
+/// or [connectUrl].
+///
+/// After an error that leaves the connection in an unknown state (a timeout, a broken
+/// connection, a reply that is not SMTP) the client is closed and every call returns
+/// `err(.io(…))`. A refused recipient or message leaves it usable: it sends `RSET` first
+/// when the server still holds the transaction. The connection is closed when the
+/// client is dropped, without `QUIT`: call [Client.quit] to leave politely.
+public class Client: Drop {
+    conn: net.Conn
+    /// the TLS session over `conn`, when the connection is encrypted
+    sec: tls.TlsConn? = nil
+    settings: Settings
+    ext: Extensions = Extensions()
+    buf: [UInt8] = []
+    pos: Int = 0
+    broken: String = ""
+    readSize: Int = 16384
+    /// how long a read looks for the reply before it sleeps (seconds), adjusted to how
+    /// long replies take ([fill])
+    spin: Double = 0.0001
+    /// a command went out and its reply has not been looked for yet
+    awaiting: Bool = false
+    /// turns messages into bytes, and keeps the random bytes for their ids
+    enc: Encoder = Encoder()
+
+    fun drop() {
+        self.ioClose()
+    }
+
+    // Reads and writes go through TLS when the connection is encrypted.
+
+    fun ioWrite(bytes: [UInt8], from: Int = 0, to: Int = -1) -> Result[(), Error] = when self.sec {
+        some(t) -> t.write(bytes, from=from, to=to)
+        nil -> self.conn.write(bytes, from=from, to=to)
+    }
+
+    fun ioReadInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.readInto(&buf, max=max)
+        nil -> self.conn.readInto(&buf, max=max)
+    }
+
+    fun ioTryReadInto(inout buf: [UInt8], max: Int) -> Result[Int?, Error] = when self.sec {
+        some(t) -> t.tryReadInto(&buf, max=max)
+        nil -> self.conn.tryReadInto(&buf, max=max)
+    }
+
+    fun ioWait(read: Bool, write: Bool, seconds: Double = -1.0) -> Result[(Bool, Bool), Error] = when self.sec {
+        some(t) -> t.wait(read=read, write=write, seconds=seconds)
+        nil -> self.conn.wait(read=read, write=write, seconds=seconds)
+    }
+
+    fun ioClose() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> self.conn.close()
+        }
+    }
+
+    /// Whether the connection looks usable: nothing came that was not asked for (the
+    /// server closing an idle session with `421`, for one).
+    fun alive() -> Bool {
+        if self.broken != "" || self.pos < self.buf.count {
+            return false
+        }
+        when self.ioWait(read=true, write=false, seconds=0.0) {
+            ok((r, _)) -> !r
+            err(_) -> false
+        }
+    }
+
+    // ---------- the connection ----------
+
+    /// A failed read or write leaves half a reply on the wire: the client stops there.
+    fun fail(why: String) -> SmtpError {
+        self.broken = "{why} (the connection was closed)"
+        self.ioClose()
+        SmtpError.io(why)
+    }
+
+    fun protocolError(why: String) -> SmtpError {
+        self.broken = "the connection is unusable after a protocol error"
+        self.ioClose()
+        SmtpError.protocol(why)
+    }
+
+    fun check() -> Result[(), SmtpError] {
+        if self.broken != "" {
+            return err(SmtpError.io(self.broken))
+        }
+        ok(())
+    }
+
+    /// Writes bytes; a failure closes the client.
+    fun write(bytes: [UInt8], from: Int = 0, to: Int = -1) -> Result[(), SmtpError] {
+        if let err(e) = self.ioWrite(bytes, from=from, to=to) {
+            return err(self.fail(e.message()))
+        }
+        self.awaiting = true
+        ok(())
+    }
+
+    /// Starts TLS on the connection (after the `220` of `STARTTLS`, or at the start).
+    fun startTls() -> Result[(), SmtpError] {
+        let s = self.settings
+        var roots: [x509.Cert] = []
+        if s.tlsRoots != "" && !s.tlsInsecure {
+            roots = loadRoots(s.tlsRoots)?
+        }
+        let unix = s.addr.startsWith("/")
+        let cfg = tls.Config(serverName=if unix { "" } else { hostOf(s.addr) }, verifyChain=!s.tlsInsecure,
+            verifyName=!s.tlsInsecure && !unix, roots=roots)
+        when tls.client(self.conn, cfg) {
+            ok(t) -> { self.sec = some(t) }
+            err(e) -> return err(SmtpError.tls(e.message()))
+        }
+        ok(())
+    }
+
+    /// `STARTTLS`, the handshake, and `EHLO` again.
+    fun upgrade() -> Result[(), SmtpError] {
+        let r = self.command("STARTTLS")?
+        if r.code != 220 {
+            return err(SmtpError.tls("STARTTLS was refused: {r.code} {r.text}"))
+        }
+        // bytes that came after the 220 would have been sent before the encryption
+        // started: a sign of an attack
+        if self.pos < self.buf.count {
+            return err(self.protocolError("data came with the reply to STARTTLS"))
+        }
+        self.startTls()?
+        self.ext = Extensions()
+        self.ehlo()?
+        ok(())
+    }
+
+    /// Reads more bytes onto the end of the buffer.
+    fun fill() -> Result[(), SmtpError] {
+        // a reply that comes within microseconds is taken without the thread sleeping
+        // and waking up again, which takes longer than the reply
+        let looked = self.awaiting && self.spin > 0.0
+        self.awaiting = false
+        if self.pos > 0 && self.pos * 2 >= self.buf.count {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+        if looked {
+            let until = time.now() + self.spin
+            loop {
+                when self.ioTryReadInto(&self.buf, self.readSize) {
+                    ok(some(0)) -> return err(self.fail("the server closed the connection"))
+                    ok(some(_)) -> return ok(())
+                    ok(nil) -> {}
+                    err(e) -> return err(self.fail(e.message()))
+                }
+                if time.now() >= until {
+                    break
+                }
+            }
+        }
+        let slept = time.now()
+        let n = when self.ioReadInto(&self.buf, self.readSize) {
+            ok(n) -> n
+            err(e) -> return err(self.fail(e.message()))
+        }
+        if n == 0 {
+            return err(self.fail("the server closed the connection"))
+        }
+        if looked {
+            let waited = time.now() - slept
+            self.spin = if waited < 0.0003 { (waited * 2.0 + self.spin).min(0.0002) } else { self.spin * 0.5 }
+        }
+        ok(())
+    }
+
+    /// Reads one reply (RFC 5321 §4.2): lines `250-text` and a last line `250 text`.
+    /// With `keep`, the text of every line is kept (`EHLO`); else only the last one.
+    fun readReply(keep: Bool) -> Result[Reply, SmtpError] {
+        var lines: [String] = []
+        var code = 0
+        var status = ""
+        var words = ""
+        var scan = self.pos
+        loop {
+            // a line ends at LF
+            var e = scan
+            let count = self.buf.count
+            while e < count && self.buf[e] != 10 {
+                e += 1
+            }
+            if e >= count {
+                if count - self.pos > 65536 {
+                    return err(self.protocolError("a reply line longer than 64 KB"))
+                }
+                let rel = e - self.pos
+                self.fill()?
+                scan = self.pos + rel
+                continue
+            }
+            let start = self.pos
+            var end = e
+            if end > start && self.buf[end - 1] == 13 {
+                end -= 1
+            }
+            if end - start < 3 {
+                return err(self.protocolError("a reply line that is not `code text`"))
+            }
+            let d0 = Int(self.buf[start]) - 48
+            let d1 = Int(self.buf[start + 1]) - 48
+            let d2 = Int(self.buf[start + 2]) - 48
+            if d0 < 2 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 {
+                return err(self.protocolError("a reply line that does not start with a code"))
+            }
+            let c = d0 * 100 + d1 * 10 + d2
+            if code != 0 && c != code {
+                return err(self.protocolError("a reply with different codes: {code} and {c}"))
+            }
+            code = c
+            var last = true
+            var textFrom = start + 3
+            if end > start + 3 {
+                let sep = self.buf[start + 3]
+                if sep == 45 {
+                    last = false
+                } else if sep != 32 {
+                    return err(self.protocolError("a reply line with `{sep}` after the code"))
+                }
+                textFrom = start + 4
+            }
+            if textFrom > end {
+                textFrom = end
+            }
+            if last || keep {
+                // the enhanced status code `d.d.d` at the start of the text
+                var t0 = textFrom
+                var st = ""
+                if end - textFrom >= 5 && (d0 == 2 || d0 == 4 || d0 == 5) && Int(self.buf[textFrom]) - 48 == d0 &&
+                    self.buf[textFrom + 1] == 46 {
+                    var q = textFrom + 2
+                    while q < end && self.buf[q] >= 48 && self.buf[q] <= 57 {
+                        q += 1
+                    }
+                    if q > textFrom + 2 && q < end && self.buf[q] == 46 {
+                        q += 1
+                        let r = q
+                        while q < end && self.buf[q] >= 48 && self.buf[q] <= 57 {
+                            q += 1
+                        }
+                        if q > r && (q == end || self.buf[q] == 32) {
+                            st = net.text(self.buf, from=textFrom, to=q) ?? ""
+                            t0 = if q < end { q + 1 } else { q }
+                        }
+                    }
+                }
+                var bad = false
+                let line = net.textOr(self.buf, t0, end, &bad)
+                if bad {
+                    return err(self.protocolError("a reply that is not UTF-8"))
+                }
+                if keep {
+                    lines.append(line)
+                }
+                if last {
+                    status = st
+                    words = line
+                }
+            }
+            self.pos = e + 1
+            scan = self.pos
+            if last {
+                break
+            }
+        }
+        ok(Reply(code=code, status=status, text=words, lines=lines))
+    }
+
+    /// Sends a command line and reads its reply.
+    fun command(line: String) -> Result[Reply, SmtpError] {
+        self.check()?
+        var b = line.bytes()
+        b.append(13)
+        b.append(10)
+        self.write(b)?
+        self.readReply(false)
+    }
+
+    /// `EHLO`, falling back to `HELO` for a server that does not know it.
+    fun ehlo() -> Result[(), SmtpError] {
+        self.check()?
+        self.write("EHLO {self.settings.helo}\r\n".bytes())?
+        let r = self.readReply(true)?
+        if r.code == 250 {
+            self.ext = parseExtensions(r)
+            return ok(())
+        }
+        if r.code == 421 {
+            return err(SmtpError.reply("EHLO", r.code, r.status, r.text))
+        }
+        let h = self.command("HELO {self.settings.helo}")?
+        if h.code != 250 {
+            return err(SmtpError.reply("HELO", h.code, h.status, h.text))
+        }
+        self.ext = Extensions(domain=h.lines.first() ?? h.text)
+        ok(())
+    }
+
+    /// Reads the `334` challenge of a login step.
+    fun challenge(r: Reply) -> Result[String, SmtpError] {
+        if r.code != 334 {
+            return err(SmtpError.auth(r.code, r.status, r.text))
+        }
+        ok(r.text)
+    }
+
+    /// Logs in with the settings' credentials, when it has any.
+    fun login() -> Result[(), SmtpError] {
+        let s = self.settings
+        if s.username == "" && s.oauthToken == "" {
+            return ok(())
+        }
+        let offered = self.ext.auth
+        if offered.isEmpty {
+            return err(SmtpError.unsupported("the server does not offer AUTH"))
+        }
+        let secure = self.sec != nil || isLoopback(s.addr) || s.allowInsecureAuth
+        var method = s.authMethod.uppercased()
+        if method == "AUTO" {
+            if s.oauthToken != "" {
+                method = "XOAUTH2"
+            } else if secure {
+                method = if offered.contains("PLAIN") {
+                    "PLAIN"
+                } else if offered.contains("LOGIN") {
+                    "LOGIN"
+                } else {
+                    "CRAM-MD5"
+                }
+            } else {
+                method = "CRAM-MD5"
+            }
+        }
+        if method == "PLAIN" || method == "LOGIN" {
+            if !secure {
+                return err(SmtpError.unsupported("a password for {method} would go in clear text: use TLS, or set allowInsecureAuth"))
+            }
+        }
+        if !offered.contains(method) {
+            return err(SmtpError.unsupported("the server does not offer AUTH {method} (it offers {offered.join(" ")})"))
+        }
+        for field in [s.username, s.password, s.oauthToken] {
+            for c in field.bytes() {
+                if c == 0 {
+                    return err(SmtpError.invalid("the login has a NUL character in it"))
+                }
+            }
+        }
+        if method == "PLAIN" {
+            let ir = base64("\u{0}{s.username}\u{0}{s.password}".bytes())
+            let r = self.command("AUTH PLAIN {ir}")?
+            return self.authDone(r)
+        }
+        if method == "LOGIN" {
+            let r = self.command("AUTH LOGIN")?
+            self.challenge(r)?
+            let r2 = self.command(base64(s.username.bytes()))?
+            self.challenge(r2)?
+            let r3 = self.command(base64(s.password.bytes()))?
+            return self.authDone(r3)
+        }
+        if method == "CRAM-MD5" {
+            let r = self.command("AUTH CRAM-MD5")?
+            let ch = self.challenge(r)?
+            let raw = unbase64(ch.bytes()) else {
+                return err(self.protocolError("the CRAM-MD5 challenge is not base64"))
+            }
+            let digest = crypto.hex(hmacMd5(s.password.bytes(), raw))
+            let r2 = self.command(base64("{s.username} {digest}".bytes()))?
+            return self.authDone(r2)
+        }
+        if method == "XOAUTH2" {
+            let token = base64("user={s.username}\u{1}auth=Bearer {s.oauthToken}\u{1}\u{1}".bytes())
+            let r = self.command("AUTH XOAUTH2 {token}")?
+            if r.code == 334 {
+                // the server explains the failure in JSON and waits for an empty line
+                let reason = net.text(unbase64(r.text.bytes()) ?? []) ?? r.text
+                let r2 = self.command("")?
+                return err(SmtpError.auth(r2.code, r2.status, reason))
+            }
+            return self.authDone(r)
+        }
+        err(SmtpError.unsupported("unknown login method {method}"))
+    }
+
+    fun authDone(r: Reply) -> Result[(), SmtpError] {
+        if r.code == 235 {
+            return ok(())
+        }
+        err(SmtpError.auth(r.code, r.status, r.text))
+    }
+
+    // ---------- sending ----------
+
+    /// What the server announced in its reply to `EHLO` (after the upgrade to TLS).
+    public fun extensions() -> Extensions = self.ext
+
+    /// Whether the connection is encrypted.
+    public fun isSecure() -> Bool = self.sec != nil
+
+    /// Whether the client can still be used: it has not been closed by an error or
+    /// [Client.close].
+    public fun isOpen() -> Bool = self.broken == ""
+
+    /// Builds the message and sends it to its recipients (`To`, `Cc` and `Bcc`).
+    ///
+    /// @param partial `false` (the default): if the server refuses a recipient, nothing
+    ///   is sent and `err(.recipient(…))` says which. `true`: the message goes to the
+    ///   recipients the server took, and the others are in the [Receipt].
+    /// @return what the server said; `err(.invalid(…))` for a message that is not valid
+    ///   or larger than the server's `SIZE`, `err(.unsupported(…))` for a non-ASCII
+    ///   address on a server without `SMTPUTF8`, `err(.reply(…))` when the server refuses
+    ///   the sender or the message, `err(.io(…))` when the connection fails or times out.
+    public fun send(msg: Message, partial: Bool = false) -> Result[Receipt, SmtpError] {
+        self.check()?
+        let e = self.enc.encode(msg, allow8bit=self.settings.eightBit && self.ext.eightBitMime, allowUtf8=self.ext.smtpUtf8)?
+        self.sendEncoded(e, partial=partial)
+    }
+
+    /// Sends a message that is already encoded: [Message.encode]'s result, or one made
+    /// by hand (`Encoded(from=…, recipients=…, data=…, utf8=false, eightBit=false)`, the
+    /// data with CRLF line ends, not dot-stuffed; a bare CR or LF is refused). An empty `from` sends the null sender
+    /// `<>`.
+    public fun sendEncoded(e: Encoded, partial: Bool = false) -> Result[Receipt, SmtpError] {
+        self.check()?
+        if e.recipients.isEmpty {
+            return err(SmtpError.invalid("the message has no recipient"))
+        }
+        if e.from != "" && !validEmail(e.from, allowUtf8=true) {
+            return err(SmtpError.invalid("`{e.from}` is not a sender address"))
+        }
+        for r in e.recipients {
+            if !validEmail(r, allowUtf8=true) {
+                return err(SmtpError.invalid("`{r}` is not an address"))
+            }
+        }
+        if !e.wellFormed && hasBareBreak(e.data) {
+            return err(SmtpError.invalid("the message has a CR or LF that is not part of a CRLF"))
+        }
+        if e.utf8 && !self.ext.smtpUtf8 {
+            return err(SmtpError.unsupported("SMTPUTF8 (a non-ASCII address)"))
+        }
+        if e.eightBit && !self.ext.eightBitMime {
+            return err(SmtpError.unsupported("8BITMIME"))
+        }
+        let size = e.data.count
+        if self.ext.size > 0 && size > self.ext.size {
+            return err(SmtpError.invalid("the message is {size} bytes and the server takes {self.ext.size}"))
+        }
+        let data = e.data
+        let chunked = self.settings.chunking && self.ext.chunking
+        let pipelined = self.settings.pipelining && self.ext.pipelining
+        let n = e.recipients.count
+        // everything in one flight, as long as a refused recipient cannot leave the message
+        // to the others: with one recipient, or when the others may go without it
+        let oneFlight = pipelined && (n == 1 || partial)
+        let tight = size < 65536
+
+        var mail = "MAIL FROM:<{e.from}>"
+        if self.ext.sizeOffered {
+            mail += " SIZE={size}"
+        }
+        if e.eightBit {
+            mail += " BODY=8BITMIME"
+        }
+        if e.utf8 {
+            mail += " SMTPUTF8"
+        }
+        // the commands go out in one write
+        var cmds: [UInt8] = []
+        cmds.reserveCapacity(96 + n * 48 + (if oneFlight && chunked && tight { size } else { 0 }))
+        cmds.addAll(mail.bytes())
+        cmds.append(13)
+        cmds.append(10)
+        if pipelined {
+            for r in e.recipients {
+                cmds.addAll("RCPT TO:<{r}>\r\n".bytes())
+            }
+            if oneFlight && chunked {
+                cmds.addAll("BDAT {size} LAST\r\n".bytes())
+                if tight {
+                    cmds.addAll(data)
+                }
+            } else if oneFlight {
+                cmds.addAll("DATA\r\n".bytes())
+            }
+        }
+        self.write(cmds)?
+        if oneFlight && chunked && !tight {
+            self.write(data)?
+        }
+        var rcptReplies: [Reply] = []
+        let m = self.readReply(false)?
+        if pipelined {
+            for _ in 0..<n {
+                rcptReplies.append(self.readReply(false)?)
+            }
+        } else if positive(m.code) {
+            for r in e.recipients {
+                self.write("RCPT TO:<{r}>\r\n".bytes())?
+                rcptReplies.append(self.readReply(false)?)
+            }
+        }
+        var last = Reply(code=0, status="", text="", lines=[])
+        if oneFlight {
+            // the answer to DATA, or to the whole message sent with BDAT
+            self.setTimeout(self.settings.dataTimeout)
+            let r = self.readReply(false)
+            self.setTimeout(self.settings.timeout)
+            last = r?
+        }
+        var accepted: [String] = []
+        var rejected: [Rejection] = []
+        for i in 0..<rcptReplies.count {
+            let r = rcptReplies[i]
+            if r.code == 250 || r.code == 251 {
+                accepted.append(e.recipients[i])
+            } else {
+                rejected.append(Rejection(address=e.recipients[i], code=r.code, status=r.status, text=r.text))
+            }
+        }
+        if !positive(m.code) {
+            if oneFlight && !chunked && last.code == 354 {
+                return err(self.protocolError("the server took DATA after refusing MAIL"))
+            }
+            return err(SmtpError.reply("MAIL FROM", m.code, m.status, m.text))
+        }
+        if accepted.isEmpty || (!partial && !rejected.isEmpty) {
+            if oneFlight && ((!chunked && last.code == 354) || (chunked && positive(last.code))) {
+                return err(self.protocolError("the server took the message with a recipient refused"))
+            }
+            let bad = rejected.first() ?? Rejection(address="", code=0, status="", text="")
+            let _ = self.reset()
+            self.check()?
+            return err(SmtpError.recipient(bad.address, bad.code, bad.status, bad.text))
+        }
+        // the message
+        var finalReply = last
+        if chunked {
+            if !oneFlight {
+                if tight {
+                    var chunk = "BDAT {size} LAST\r\n".bytes()
+                    chunk += data
+                    self.write(chunk)?
+                } else {
+                    self.write("BDAT {size} LAST\r\n".bytes())?
+                    self.write(data)?
+                }
+                self.setTimeout(self.settings.dataTimeout)
+                let r = self.readReply(false)
+                self.setTimeout(self.settings.timeout)
+                finalReply = r?
+            }
+        } else {
+            var d = last
+            if !oneFlight {
+                d = self.command("DATA")?
+            }
+            if d.code != 354 {
+                let _ = self.reset()
+                return err(SmtpError.reply("DATA", d.code, d.status, d.text))
+            }
+            self.setTimeout(self.settings.dataTimeout)
+            if let err(x) = self.writeData(data, e.dots) {
+                self.setTimeout(self.settings.timeout)
+                return err(x)
+            }
+            let r = self.readReply(false)
+            self.setTimeout(self.settings.timeout)
+            finalReply = r?
+        }
+        if !positive(finalReply.code) {
+            return err(SmtpError.reply("message", finalReply.code, finalReply.status, finalReply.text))
+        }
+        let words = if finalReply.status == "" { finalReply.text } else { "{finalReply.status} {finalReply.text}" }
+        ok(Receipt(reply=words, code=finalReply.code, accepted=accepted, rejected=rejected, bytes=size))
+    }
+
+    fun setTimeout(seconds: Double) {
+        self.conn.setTimeout(seconds)
+    }
+
+    /// Writes the message after `DATA`: dot-stuffed, and the end marker.
+    fun writeData(data: [UInt8], dots: Bool) -> Result[(), SmtpError] {
+        let body = if dots { dotStuff(data) } else { data }
+        let endsWithBreak = body.count >= 2 && body[body.count - 1] == 10 && body[body.count - 2] == 13
+        let tail = if endsWithBreak { ".\r\n" } else { "\r\n.\r\n" }
+        if body.count < 65536 {
+            var all = body
+            all.addAll(tail.bytes())
+            return self.write(all)
+        }
+        self.write(body)?
+        self.write(tail.bytes())
+    }
+
+    /// Sends `RSET`: the server forgets the transaction it holds.
+    ///
+    /// @return `err(.io(…))` when the connection fails.
+    public fun reset() -> Result[(), SmtpError] {
+        let r = self.command("RSET")?
+        if r.code != 250 {
+            return err(SmtpError.reply("RSET", r.code, r.status, r.text))
+        }
+        ok(())
+    }
+
+    /// Sends `NOOP`: checks that the connection and the server are alive.
+    public fun noop() -> Result[(), SmtpError] {
+        let r = self.command("NOOP")?
+        if r.code != 250 {
+            return err(SmtpError.reply("NOOP", r.code, r.status, r.text))
+        }
+        ok(())
+    }
+
+    /// Sends any command (`VRFY ani`, `HELP`) and returns the reply, whatever its code.
+    /// The line may not have a line break in it.
+    public fun raw(line: String) -> Result[Reply, SmtpError] {
+        for c in line.bytes() {
+            if c == 13 || c == 10 || c == 0 {
+                return err(SmtpError.invalid("a command with a line break in it"))
+            }
+        }
+        self.command(line)
+    }
+
+    /// Says `QUIT` and closes the connection. Closing a closed client does nothing.
+    public fun quit() {
+        if self.broken == "" {
+            self.setTimeout(2.0)
+            let _ = self.command("QUIT")
+        }
+        self.close()
+    }
+
+    /// Closes the connection without saying `QUIT`.
+    public fun close() {
+        if self.broken == "" {
+            self.broken = "the client is closed"
+            self.ioClose()
+        }
+    }
+}
+
+/// The extensions in the reply to `EHLO`.
+fun parseExtensions(r: Reply) -> Extensions {
+    var x = Extensions()
+    var first = true
+    for line in r.lines {
+        if first {
+            first = false
+            let (d, g) = line.splitOnce(" ") ?? (line, "")
+            x.domain = d
+            x.greeting = g
+            continue
+        }
+        x.lines.append(line)
+        let (kw, args) = line.splitOnce(" ") ?? (line, "")
+        let k = kw.uppercased()
+        when k {
+            "SIZE" -> {
+                x.sizeOffered = true
+                x.size = args.trim().parseInt().ok() ?? 0
+            }
+            "8BITMIME" -> { x.eightBitMime = true }
+            "SMTPUTF8" -> { x.smtpUtf8 = true }
+            "PIPELINING" -> { x.pipelining = true }
+            "STARTTLS" -> { x.startTls = true }
+            "CHUNKING" -> { x.chunking = true }
+            "ENHANCEDSTATUSCODES" -> { x.enhancedStatus = true }
+            "AUTH" -> {
+                for m in args.split(" ") {
+                    if m != "" {
+                        x.auth.append(m.uppercased())
+                    }
+                }
+            }
+            // `AUTH=PLAIN LOGIN`, the old form of some servers
+            "AUTH=PLAIN" -> { x.auth.append("PLAIN") }
+            "AUTH=LOGIN" -> { x.auth.append("LOGIN") }
+            else -> {}
+        }
+    }
+    x
+}
+
+// ---------- the pool ----------
+
+/// Connections to one server, for sending from many tasks: see [pool].
+///
+/// @param addr `host:port`; see [connect] for the other parameters.
+/// @param size the most connections open at once.
+/// @param maxLifetime the most seconds a connection is used before it is replaced; 0:
+///   no limit.
+/// @param waitTimeout the most seconds a [Pool.with] waits for a connection when all are
+///   in use; 0: without limit.
+public fun pool(addr: String, username: String = "", password: String = "", security: Security = Security.auto,
+    helo: String = "localhost", oauthToken: String = "", authMethod: String = "auto", allowInsecureAuth: Bool = false,
+    timeout: Double = 30.0, dataTimeout: Double = 120.0, tlsRoots: String = "", tlsInsecure: Bool = false,
+    pipelining: Bool = true, chunking: Bool = true, eightBit: Bool = false, size: Int = 8, maxLifetime: Double = 600.0,
+    waitTimeout: Double = 0.0) -> Result[Pool, SmtpError] =
+        makePool(Settings(addr=addr, security=security, helo=helo, username=username, password=password,
+            oauthToken=oauthToken, authMethod=authMethod, allowInsecureAuth=allowInsecureAuth, timeout=timeout,
+            dataTimeout=dataTimeout, tlsRoots=tlsRoots, tlsInsecure=tlsInsecure, pipelining=pipelining,
+            chunking=chunking, eightBit=eightBit), size, maxLifetime, waitTimeout)
+
+/// [pool] with a URL of [connectUrl]'s form.
+public fun poolUrl(url: String, size: Int = 8, timeout: Double = 30.0, maxLifetime: Double = 600.0,
+    waitTimeout: Double = 0.0) -> Result[Pool, SmtpError] =
+        makePool(parseUrl(url, timeout)?, size, maxLifetime, waitTimeout)
+
+fun makePool(s: Settings, size: Int, maxLifetime: Double, waitTimeout: Double) -> Result[Pool, SmtpError] {
+    if size < 1 {
+        panic("smtp.pool: size {size}: a pool needs at least one connection")
+    }
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for _ in 0..<size {
+        slots.append(Mutex(Slot()))
+        busy.append(Atomic(false))
+    }
+    let p = Pool(settings=s, size=size, maxLifetime=maxLifetime, waitTimeout=waitTimeout, slots=slots, busy=busy,
+        wake=Channel[Int]())
+    // one connection now, to check the settings
+    p.with { _ -> ok(()) }?
+    ok(p)
+}
+
+/// A connection of a [Pool], when it was opened, and when it was last given back.
+class Slot {
+    client: Client? = nil
+    opened: Double = 0.0
+    used: Double = 0.0
+}
+
+/// What a [Pool] holds at one moment ([Pool.stats]).
+public struct PoolStats {
+    /// The most connections (the pool's `size`).
+    public size: Int
+    /// The connections open now, in use or not.
+    public open: Int
+    /// The connections in a [Pool.with] now.
+    public inUse: Int
+    /// The connections opened since the pool was made: more than `open` when some were
+    /// replaced (closed by the server, broken, or past `maxLifetime`).
+    public opened: Int
+    /// How many times a [Pool.with] waited because every connection was in use.
+    public waited: Int
+}
+
+/// Connections to one server, shared by the tasks of a program: each [Pool.with] takes a
+/// connection that is not in use (opening one when there are fewer than `size`), runs its
+/// closure with it, and gives it back. Made by [pool] or [poolUrl].
+///
+/// ```
+/// let mailer = smtp.poolUrl("smtp://mail.example.com:587", size=4)?
+/// scope {
+///     for m in messages {
+///         spawn {
+///             let _ = mailer.send(m)
+///         }
+///     }
+/// }
+/// ```
+///
+/// A connection that broke, that the server closed while it was not in use, or that is
+/// older than `maxLifetime` is replaced by a new one. The pool closes its connections
+/// when it is no longer used, or at [Pool.close]. A connection that failed in the middle
+/// of a message is closed, not reused.
+public class Pool {
+    let settings: Settings
+    let size: Int
+    let maxLifetime: Double
+    let waitTimeout: Double
+    let slots: [Mutex[Slot]]
+    /// Whether each slot is taken by a [Pool.with]: taken and given back with an atomic
+    /// instruction, so that callers do not wait for each other's lock.
+    let busy: [Atomic[Bool]]
+    /// The callers that wait for a slot and have not been sent a wake-up yet.
+    let waiting: Atomic[Int] = Atomic(0)
+    /// Wake-ups for the callers that wait: one is sent for each count taken from
+    /// [waiting], so none is lost and none is left over.
+    let wake: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nOpen: Atomic[Int] = Atomic(0)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nWaited: Atomic[Int] = Atomic(0)
+
+    /// Takes a slot not in use, the first one free, so that a quiet program keeps using
+    /// few connections; -1 when all are in use.
+    fun claim() -> Int {
+        for i in 0..<self.size {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    /// Gives slot `i` back: to a caller that waits for one, which gets it through
+    /// [wake], else to the free slots.
+    fun giveBack(i: Int) {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                break
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                self.wake.send(i)
+                return
+            }
+        }
+        let _ = self.busy[i].compareSwap(true, false)
+    }
+
+    /// Takes back this caller's count in [waiting]; when a giver took it already and
+    /// sent a slot, passes that slot on.
+    fun stopWaiting() {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                self.giveBack(self.wake.receive() ?? 0)
+                return
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                return
+            }
+        }
+    }
+
+    /// Takes a slot, waiting while all are in use (up to `waitTimeout`).
+    fun acquire() -> Result[Int, SmtpError] {
+        let first = self.claim()
+        if first >= 0 {
+            return ok(first)
+        }
+        let _ = self.nWaited.add(1)
+        let until = time.now() + self.waitTimeout
+        // counted before looking again: a slot given back after the look comes to us
+        let _ = self.waiting.add(1)
+        let i = self.claim()
+        if i >= 0 || self.closed.load() {
+            self.stopWaiting()
+            return if i >= 0 { ok(i) } else { err(SmtpError.pool("the pool is closed")) }
+        }
+        var got = -1
+        if self.waitTimeout <= 0.0 {
+            got = self.wake.receive() ?? -1
+        } else {
+            // a channel has no timeout: look again after a nap that grows to 1 ms
+            var nap = 0.00005
+            while got < 0 {
+                select {
+                    j = self.wake.receive() -> { got = j ?? -1 }
+                    else -> {
+                        if time.now() >= until {
+                            self.stopWaiting()
+                            return err(SmtpError.pool("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+                        }
+                        time.sleep(nap)
+                        nap = (nap * 2.0).min(0.001)
+                    }
+                }
+            }
+        }
+        if self.closed.load() {
+            self.giveBack(got)
+            return err(SmtpError.pool("the pool is closed"))
+        }
+        ok(got)
+    }
+
+    /// Closes a slot's connection.
+    fun discard(s: Slot) {
+        if let some(c) = s.client {
+            c.close()
+            s.client = nil
+            let _ = self.nOpen.add(-1)
+        }
+    }
+
+    /// Runs `body` with a connection of the pool, and gives the connection back when it
+    /// returns (also when it panics). Waits while every connection is in use.
+    ///
+    /// @return what `body` returned; `err(.connect(…))` when a new connection was needed
+    ///   and could not be opened; `err(.pool(…))` when the pool is closed or no
+    ///   connection was free within `waitTimeout`.
+    public fun with[R](body: (Client) -> Result[R, SmtpError]) -> Result[R, SmtpError] {
+        if self.closed.load() {
+            return err(SmtpError.pool("the pool is closed"))
+        }
+        let i = self.acquire()?
+        defer {
+            self.giveBack(i)
+        }
+        self.slots[i].with { inout s ->
+            let now = time.now()
+            if let some(c) = s.client {
+                let old = self.maxLifetime > 0.0 && now - s.opened > self.maxLifetime
+                // looking costs a call to the system: only after a second unused
+                if old || c.broken != "" || now - s.used > 1.0 && !c.alive() {
+                    self.discard(s)
+                }
+            }
+            if s.client == nil {
+                let c = open(self.settings)?
+                // a pool serves several tasks: a read that spins before it sleeps
+                // ([Client.fill]) takes the processor from them and from the server
+                c.spin = 0.0
+                s.client = some(c)
+                s.opened = now
+                let _ = self.nOpen.add(1)
+                let _ = self.nOpened.add(1)
+            }
+            let c = s.client ?? panic("pool: no connection")
+            let r = body(c)
+            if c.broken != "" || self.closed.load() {
+                self.discard(s)
+            } else {
+                s.used = time.now()
+            }
+            r
+        }
+    }
+
+    /// [Client.send] on a connection of the pool.
+    public fun send(msg: Message, partial: Bool = false) -> Result[Receipt, SmtpError] =
+        self.with { c -> c.send(msg, partial=partial) }
+
+    /// [Client.sendEncoded] on a connection of the pool.
+    public fun sendEncoded(e: Encoded, partial: Bool = false) -> Result[Receipt, SmtpError] =
+        self.with { c -> c.sendEncoded(e, partial=partial) }
+
+    /// How many connections are open, in use, and were opened, and how often a caller
+    /// waited.
+    public fun stats() -> PoolStats =
+        PoolStats(size=self.size, open=self.nOpen.load(), inUse=self.busy.filter { b -> b.load() }.count,
+            opened=self.nOpened.load(), waited=self.nWaited.load())
+
+    /// Closes the connections not in use now, and each one in use when it is given
+    /// back. A [Pool.with] after this returns `err(.pool(…))`. Closing a closed pool does
+    /// nothing.
+    public fun close() {
+        self.closed.store(true)
+        for i in 0..<self.size {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s -> self.discard(s) }
+                self.giveBack(i)
+            }
+        }
+    }
+}

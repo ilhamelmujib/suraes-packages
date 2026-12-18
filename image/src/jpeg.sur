@@ -1,0 +1,1272 @@
+//! JPEG: baseline, extended sequential and progressive (Huffman coded, 8 bits), gray,
+//! YCbCr, RGB, CMYK and YCCK (Adobe), any sampling factors, restart intervals, the
+//! orientation of EXIF and the ICC profile. The pixels equal what libjpeg(-turbo) gives
+//! with its default settings (the "islow" transform and "fancy" upsampling).
+//!
+//! Not read: arithmetic coding, lossless and hierarchical JPEG, 12-bit samples.
+
+import buf
+import idct
+import raw.{Raw, ImageError, malformed, unsupported, checkSize, be16}
+
+const ZIGZAG = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+/// Whether `b` starts with the marker that begins a JPEG file.
+public fun isJpeg(b: [UInt8]) -> Bool = b.count >= 3 && b[0] == 255 && b[1] == 216 && b[2] == 255
+
+// ---------- Huffman tables ----------
+
+// A table is a list of numbers: 0..511 look up the next 9 bits as (length << 8 | symbol)
+// (0: a longer code), 512 + l the largest code of length l (-1: none), 536 + l the
+// number to add to a code of length l to get its index in the symbols, 560.. the symbols.
+const LUT_BITS = 9
+const T_MAXCODE = 512
+const T_OFFSET = 536
+const T_SYMS = 560
+
+/// Builds a table from the number of codes of each length (`counts[1]` to `counts[16]`)
+/// and the symbols in the order of their codes.
+fun buildTable(counts: [Int], syms: [Int]) -> Result[[Int], ImageError] {
+    var t = List.filled(T_SYMS + 256, 0)
+    var code = 0
+    var k = 0
+    for l in 1..=16 {
+        let c = counts[l]
+        t[T_OFFSET + l] = k - code
+        code += c
+        if code > (1 << l) {
+            return err(malformed("jpeg: a Huffman table has more codes than fit"))
+        }
+        t[T_MAXCODE + l] = if c > 0 { code - 1 } else { -1 }
+        if l <= LUT_BITS && c > 0 {
+            var cd = code - c
+            for _ in 0..<c {
+                let first = cd << (LUT_BITS - l)
+                for j in 0..<(1 << (LUT_BITS - l)) {
+                    t[first + j] = (l << 8) | syms[k + cd - (code - c)]
+                }
+                cd += 1
+            }
+        }
+        k += c
+        code = code << 1
+    }
+    t[T_MAXCODE + 17] = 0x7fffffff
+    for i in 0..<syms.count {
+        t[T_SYMS + i] = syms[i]
+    }
+    ok(t)
+}
+
+// ---------- the bits of a scan ----------
+
+/// The reader of the bits of one scan: the bytes (without stuffing), the bits taken from
+/// them and not used yet (the next bit is the highest of `buf`'s `cnt`).
+struct Bits {
+    buf: Int = 0
+    cnt: Int = 0
+    pos: Int = 0
+    /// the end of the current segment, in bytes
+    end: Int = 0
+    base: Int = 0
+    /// the last position at which four bytes can be read
+    limit: Int = 0
+    err: Int = 0
+    /// the index of the last coefficient of the last block that was not 0
+    last: Int = 0
+}
+
+/// Four bytes at `a` as a number, the first one the highest.
+unsafe fun beWord(a: Int) -> Int {
+    let v = buf.ld32(a)
+    ((v & 255) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | (v >> 24)
+}
+
+/// The scan's bits used so far: more than the segment holds means the data was too short.
+fun overrun(st: Bits) -> Bool = st.pos * 8 - st.cnt > st.end * 8
+
+/// Reads `n` bits (0 to 16) in the slow code of progressive scans.
+unsafe fun getBits(inout st: Bits, n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    if st.cnt < n {
+        if st.pos > st.limit {
+            st.err = 1
+            return 0
+        }
+        st.buf = ((st.buf & ((1 << st.cnt) - 1)) << 32) | beWord(st.base + st.pos)
+        st.pos += 4
+        st.cnt += 32
+    }
+    st.cnt -= n
+    (st.buf >> st.cnt) & ((1 << n) - 1)
+}
+
+/// The next symbol of the table at `t` (-1 when there is no such code).
+unsafe fun getSymbol(inout st: Bits, t: Int) -> Int {
+    if st.cnt < 16 {
+        if st.pos > st.limit {
+            st.err = 1
+            return -1
+        }
+        st.buf = ((st.buf & ((1 << st.cnt) - 1)) << 32) | beWord(st.base + st.pos)
+        st.pos += 4
+        st.cnt += 32
+    }
+    let look = (st.buf >> (st.cnt - LUT_BITS)) & 511
+    let e = buf.ldw(t, look)
+    if e != 0 {
+        st.cnt -= e >> 8
+        return e & 255
+    }
+    let v16 = (st.buf >> (st.cnt - 16)) & 0xffff
+    for l in 10..=16 {
+        let code = v16 >> (16 - l)
+        if code <= buf.ldw(t, T_MAXCODE + l) {
+            st.cnt -= l
+            return buf.ldw(t, T_SYMS + buf.ldw(t, T_OFFSET + l) + code)
+        }
+    }
+    -1
+}
+
+/// A value of `s` bits as JPEG sends it (a positive number as it is, a negative one as
+/// its complement).
+fun signExtend(v: Int, s: Int) -> Int = if v < (1 << (s - 1)) { v - (1 << s) + 1 } else { v }
+
+/// Decodes one block of a sequential scan: the DC difference and the AC coefficients,
+/// multiplied by the quantization table `q` (in zigzag order) and put in natural order at
+/// `blk`, which is all zeros on entry (the caller clears what was written). Returns the new
+/// DC predictor. `st.err` is set for bad
+/// data.
+unsafe fun decodeBlock(inout st: Bits, dc: Int, ac: Int, q: Int, zz: Int, blk: Int, pred: Int) -> Int {
+    var bb = st.buf
+    var bc = st.cnt
+    var pos = st.pos
+    let base = st.base
+    if bc < 32 {
+        if pos > st.limit {
+            st.err = 1
+            return pred
+        }
+        bb = (bb & buf.sub(1 << bc, 1)) << 32 | beWord(buf.add(base, pos))
+        pos = buf.add(pos, 4)
+        bc = buf.add(bc, 32)
+    }
+    // DC
+    var e = buf.ldw(dc, bb >> buf.sub(bc, LUT_BITS) & 511)
+    var s = 0
+    if e != 0 {
+        bc = buf.sub(bc, e >> 8)
+        s = e & 255
+    } else {
+        var found = false
+        let v16 = bb >> buf.sub(bc, 16) & 65535
+        for l in 10..=16 {
+            let code = v16 >> buf.sub(16, l)
+            if !found && code <= buf.ldw(dc, T_MAXCODE + l) {
+                bc = buf.sub(bc, l)
+                s = buf.ldw(dc, buf.add(buf.add(T_SYMS, buf.ldw(dc, buf.add(T_OFFSET, l))), code))
+                found = true
+            }
+        }
+        if !found {
+            st.err = 1
+            return pred
+        }
+    }
+    var p = pred
+    if s != 0 {
+        if s > 16 {
+            st.err = 1
+            return pred
+        }
+        if bc < s {
+            if pos > st.limit {
+                st.err = 1
+                return pred
+            }
+            bb = (bb & buf.sub(1 << bc, 1)) << 32 | beWord(buf.add(base, pos))
+            pos = buf.add(pos, 4)
+            bc = buf.add(bc, 32)
+        }
+        bc = buf.sub(bc, s)
+        let dv = bb >> bc & buf.sub(1 << s, 1)
+        p += if dv < (1 << (s - 1)) { dv - (1 << s) + 1 } else { dv }
+    }
+    buf.stw(blk, 0, buf.mul(p, buf.ldw(q, 0)))
+    // AC
+    var k = 1
+    var last = 0
+    while k < 64 {
+        if bc < 32 {
+            if pos > st.limit {
+                st.err = 1
+                return p
+            }
+            bb = (bb & buf.sub(1 << bc, 1)) << 32 | beWord(buf.add(base, pos))
+            pos = buf.add(pos, 4)
+            bc = buf.add(bc, 32)
+        }
+        e = buf.ldw(ac, bb >> buf.sub(bc, LUT_BITS) & 511)
+        var sym = 0
+        if e != 0 {
+            bc = buf.sub(bc, e >> 8)
+            sym = e & 255
+        } else {
+            var found = false
+            let v16 = bb >> buf.sub(bc, 16) & 65535
+            for l in 10..=16 {
+                let code = v16 >> buf.sub(16, l)
+                if !found && code <= buf.ldw(ac, T_MAXCODE + l) {
+                    bc = buf.sub(bc, l)
+                    sym = buf.ldw(ac, buf.add(buf.add(T_SYMS, buf.ldw(ac, buf.add(T_OFFSET, l))), code))
+                    found = true
+                }
+            }
+            if !found {
+                st.err = 1
+                return p
+            }
+        }
+        let r = sym >> 4
+        s = sym & 15
+        if s == 0 {
+            if r == 15 {
+                k = buf.add(k, 16)
+                continue
+            }
+            break
+        }
+        k = buf.add(k, r)
+        if k > 63 {
+            st.err = 1
+            return p
+        }
+        bc = buf.sub(bc, s)
+        let raw = bb >> bc & buf.sub(1 << s, 1)
+        let v = if raw < (1 << (s - 1)) { raw - (1 << s) + 1 } else { raw }
+        buf.stw(blk, buf.ldw(zz, k), buf.mul(v, buf.ldw(q, k)))
+        last = k
+        k = buf.add(k, 1)
+    }
+    st.buf = bb
+    st.cnt = bc
+    st.pos = pos
+    st.last = last
+    p
+}
+
+// ---------- the file ----------
+
+/// A component of the image.
+struct Comp {
+    id: Int
+    h: Int
+    v: Int
+    tq: Int
+    /// the blocks across and down that are stored (a whole number of MCUs)
+    bw: Int
+    bh: Int
+    /// the size of the component in samples
+    dw: Int
+    dh: Int
+    stride: Int
+    plane: [UInt8]
+    /// the coefficients of a progressive file, two bytes each
+    coefs: [UInt8]
+    dcTab: Int = 0
+    acTab: Int = 0
+}
+
+/// What the markers before the image told.
+struct Meta {
+    adobe: Int = -1
+    jfif: Bool = false
+    orientation: Int = 1
+    icc: [UInt8] = []
+    iccParts: Int = 0
+}
+
+/// The orientation of an EXIF block (the bytes after "Exif\0\0"), 1 if none.
+fun exifOrientation(b: [UInt8], from: Int, to: Int) -> Int {
+    if to - from < 14 {
+        return 1
+    }
+    let little = b[from] == 73 && b[from + 1] == 73
+    if !little && !(b[from] == 77 && b[from + 1] == 77) {
+        return 1
+    }
+    let ifd = func32(b, from + 4, little)
+    if ifd < 8 || from + ifd + 2 > to {
+        return 1
+    }
+    let n = func16(b, from + ifd, little)
+    for i in 0..<n {
+        let e = from + ifd + 2 + 12 * i
+        if e + 12 > to {
+            break
+        }
+        if func16(b, e, little) == 0x0112 {
+            let v = func16(b, e + 8, little)
+            return if v >= 1 && v <= 8 { v } else { 1 }
+        }
+    }
+    1
+}
+
+fun func16(b: [UInt8], at: Int, little: Bool) -> Int = if little { Int(b[at]) | (Int(b[at + 1]) << 8) } else { (Int(b[at]) << 8) | Int(b[at + 1]) }
+
+fun func32(b: [UInt8], at: Int, little: Bool) -> Int = if little { func16(b, at, true) | (func16(b, at + 2, true) << 16) } else { (func16(b, at, false) << 16) | func16(b, at + 2, false) }
+
+/// What `sniff` finds in the first bytes of a JPEG: the size, the number of components.
+public struct Header {
+    /// Pixels across.
+    public width: Int
+    /// Pixels down.
+    public height: Int
+    /// Components in the file: 1 (gray), 3 (color) or 4 (CMYK).
+    public components: Int
+    /// Whether the file is progressive.
+    public progressive: Bool
+}
+
+/// The size and kind of the JPEG in `b`, read from its markers without decoding anything.
+public fun header(b: [UInt8]) -> Result[Header, ImageError] {
+    if !isJpeg(b) {
+        return err(malformed("jpeg: not a JPEG file (it does not start with FF D8 FF)"))
+    }
+    var at = 2
+    let n = b.count
+    while at + 4 <= n {
+        if b[at] != 255 {
+            return err(malformed("jpeg: a marker was expected at byte {at}"))
+        }
+        let m = Int(b[at + 1])
+        if m == 255 {
+            at += 1
+            continue
+        }
+        if m == 0xd8 || (m >= 0xd0 && m <= 0xd7) || m == 1 {
+            at += 2
+            continue
+        }
+        let len = be16(b, at + 2)
+        if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+            if len < 8 || at + 2 + len > n {
+                return err(malformed("jpeg: the frame header is cut short"))
+            }
+            let h = be16(b, at + 5)
+            let w = be16(b, at + 7)
+            let c = Int(b[at + 9])
+            if w == 0 || h == 0 || c == 0 {
+                return err(malformed("jpeg: the size {w} × {h} with {c} components is not valid"))
+            }
+            return ok(Header(width=w, height=h, components=c, progressive=(m == 0xc2 || m == 0xc6 || m == 0xca || m == 0xce)))
+        }
+        if m == 0xda || m == 0xd9 {
+            break
+        }
+        at += 2 + len
+    }
+    err(malformed("jpeg: no frame header found"))
+}
+
+// ---------- progressive scans ----------
+
+unsafe fun ld16s(a: Int) -> Int {
+    let v = Int(buf.ld8(a)) | (Int(buf.ld8(a + 1)) << 8)
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+unsafe fun st16(a: Int, v: Int) {
+    buf.st8(a, v & 255)
+    buf.st8(a + 1, (v >> 8) & 255)
+}
+
+/// The first scan of the DC coefficients of a block.
+unsafe fun dcFirst(inout st: Bits, dc: Int, cf: Int, pred: Int, al: Int) -> Int {
+    let s = getSymbol(&st, dc)
+    if s < 0 || s > 16 {
+        st.err = 1
+        return pred
+    }
+    var p = pred
+    if s != 0 {
+        p += signExtend(getBits(&st, s), s)
+    }
+    st16(cf, p << al)
+    p
+}
+
+/// A later scan of the DC coefficients: one more bit of each.
+unsafe fun dcRefine(inout st: Bits, cf: Int, al: Int) {
+    if getBits(&st, 1) != 0 {
+        st16(cf, ld16s(cf) | (1 << al))
+    }
+}
+
+/// The first scan of the AC coefficients `ss` to `se`; returns the run of blocks that are
+/// empty from here.
+unsafe fun acFirst(inout st: Bits, ac: Int, zz: Int, cf: Int, ss: Int, se: Int, al: Int, eobrun: Int) -> Int {
+    if eobrun > 0 {
+        return eobrun - 1
+    }
+    var k = ss
+    while k <= se {
+        let sym = getSymbol(&st, ac)
+        if sym < 0 {
+            st.err = 1
+            return 0
+        }
+        let r = sym >> 4
+        let s = sym & 15
+        if s != 0 {
+            k += r
+            if k > 63 {
+                st.err = 1
+                return 0
+            }
+            let v = signExtend(getBits(&st, s), s)
+            st16(cf + 2 * buf.ldw(zz, k), v * (1 << al))
+        } else {
+            if r == 15 {
+                k += 15
+            } else {
+                var run = 1 << r
+                if r > 0 {
+                    run += getBits(&st, r)
+                }
+                return run - 1
+            }
+        }
+        k += 1
+    }
+    0
+}
+
+/// A later scan of the AC coefficients: one more bit of the ones known, and new ones of
+/// value ±1.
+unsafe fun acRefine(inout st: Bits, ac: Int, zz: Int, cf: Int, ss: Int, se: Int, al: Int, eobrun: Int) -> Int {
+    let p1 = 1 << al
+    let m1 = -(1 << al)
+    var k = ss
+    var run = eobrun
+    if run == 0 {
+        while k <= se {
+            let sym = getSymbol(&st, ac)
+            if sym < 0 {
+                st.err = 1
+                return 0
+            }
+            var r = sym >> 4
+            let s = sym & 15
+            var newv = 0
+            if s != 0 {
+                if s != 1 {
+                    st.err = 1
+                    return 0
+                }
+                newv = if getBits(&st, 1) != 0 { p1 } else { m1 }
+            } else if r != 15 {
+                run = 1 << r
+                if r > 0 {
+                    run += getBits(&st, r)
+                }
+                break
+            }
+            while k <= se {
+                let at = cf + 2 * buf.ldw(zz, k)
+                let c = ld16s(at)
+                if c != 0 {
+                    if getBits(&st, 1) != 0 && (c & p1) == 0 {
+                        st16(at, if c >= 0 { c + p1 } else { c + m1 })
+                    }
+                } else {
+                    r -= 1
+                    if r < 0 {
+                        break
+                    }
+                }
+                k += 1
+            }
+            if newv != 0 && k <= se {
+                st16(cf + 2 * buf.ldw(zz, k), newv)
+            }
+            k += 1
+        }
+    }
+    if run > 0 {
+        while k <= se {
+            let at = cf + 2 * buf.ldw(zz, k)
+            let c = ld16s(at)
+            if c != 0 {
+                if getBits(&st, 1) != 0 && (c & p1) == 0 {
+                    st16(at, if c >= 0 { c + p1 } else { c + m1 })
+                }
+            }
+            k += 1
+        }
+        run -= 1
+    }
+    run
+}
+
+// ---------- scan data ----------
+
+/// The data of a scan with the stuffing taken out (a 0 after each 255), cut where
+/// restart markers were: `starts[i]` and `ends[i]` are the first byte and the end of
+/// segment `i`; each is followed by zeros so that the readers can look a few bytes ahead.
+struct ScanData {
+    clean: [UInt8]
+    starts: [Int]
+    ends: [Int]
+    /// where the data ended in the file (at the next marker that is not a restart)
+    next: Int
+}
+
+fun unstuff(b: [UInt8], from: Int) -> ScanData {
+    let src = buf.solid(b)
+    let sa = unsafe { buf.bytesAt(src) }
+    let n = src.count
+    var i = from
+    var rsts = 0
+    unsafe {
+        while i < n {
+            if buf.ld8(sa + i) == 255 {
+                if i + 1 >= n {
+                    break
+                }
+                let m = buf.ld8(sa + i + 1)
+                if m == 0 {
+                    i += 2
+                    continue
+                }
+                if m == 255 {
+                    i += 1
+                    continue
+                }
+                if m >= 0xd0 && m <= 0xd7 {
+                    rsts += 1
+                    i += 2
+                    continue
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    let end = i
+    var clean = List.filled(end - from + 32 * (rsts + 1), UInt8(0))
+    let ca = unsafe { buf.bytesAt(clean) }
+    var starts: [Int] = [0]
+    var ends: [Int] = []
+    var op = 0
+    i = from
+    unsafe {
+        while i < end {
+            let c = buf.ld8(sa + i)
+            if c == 255 {
+                let m = buf.ld8(sa + i + 1)
+                if m == 0 {
+                    buf.st8(ca + op, 255)
+                    op += 1
+                    i += 2
+                } else if m == 255 {
+                    i += 1
+                } else {
+                    // a restart marker: this segment ends, the next starts after some zeros
+                    ends.append(op)
+                    op += 16
+                    starts.append(op)
+                    i += 2
+                }
+            } else {
+                buf.st8(ca + op, c)
+                op += 1
+                i += 1
+            }
+        }
+    }
+    ends.append(op)
+    ScanData(clean=clean, starts=starts, ends=ends, next=end)
+}
+
+// ---------- the decoder ----------
+
+/// The state of the decoding of one file.
+class Decoder {
+    let b: [UInt8]
+    let maxPixels: Int
+    width: Int = 0
+    height: Int = 0
+    progressive: Bool = false
+    comps: [Comp] = []
+    hmax: Int = 1
+    vmax: Int = 1
+    mcusX: Int = 0
+    mcusY: Int = 0
+    quant: [[Int]] = [[], [], [], []]
+    dcTabs: [[Int]] = [[], [], [], []]
+    acTabs: [[Int]] = [[], [], [], []]
+    restart: Int = 0
+    meta: Meta = Meta()
+    scans: Int = 0
+    zz: [Int] = []
+
+    /// Reads the frame header at `at` (the length and what follows).
+    fun frame(at: Int, kind: Int) -> Result[(), ImageError] {
+        let len = be16(b, at)
+        if len < 8 || at + len > b.count {
+            return err(malformed("jpeg: the frame header is cut short"))
+        }
+        if !comps.isEmpty {
+            return err(malformed("jpeg: two frame headers"))
+        }
+        let precision = Int(b[at + 2])
+        if precision != 8 {
+            return err(unsupported("jpeg: {precision}-bit samples"))
+        }
+        height = be16(b, at + 3)
+        width = be16(b, at + 5)
+        let n = Int(b[at + 7])
+        if width == 0 {
+            return err(unsupported("jpeg: a height of 0 (set later by a DNL marker)"))
+        }
+        if height == 0 || n == 0 || n > 4 || len != 8 + 3 * n {
+            return err(malformed("jpeg: the frame header says {width} × {height} with {n} components"))
+        }
+        checkSize(width, height, maxPixels, "jpeg")?
+        // the least a file can take for its pixels (a flat gray block is some 4 bits): a tiny
+        // file that claims millions of pixels is refused before the memory for them is asked
+        if width * height > b.count * 2048 + 65536 {
+            return err(malformed("jpeg: the file is too short for {width} × {height} pixels"))
+        }
+        progressive = kind == 2
+        for i in 0..<n {
+            let id = Int(b[at + 8 + 3 * i])
+            let hv = Int(b[at + 9 + 3 * i])
+            let h = hv >> 4
+            let v = hv & 15
+            let tq = Int(b[at + 10 + 3 * i])
+            if h < 1 || h > 4 || v < 1 || v > 4 || tq > 3 {
+                return err(malformed("jpeg: component {i} has the sampling {h}×{v} and table {tq}"))
+            }
+            for c in comps {
+                if c.id == id {
+                    return err(malformed("jpeg: two components with the identifier {id}"))
+                }
+            }
+            hmax = hmax.max(h)
+            vmax = vmax.max(v)
+            comps.append(Comp(id=id, h=h, v=v, tq=tq, bw=0, bh=0, dw=0, dh=0, stride=0, plane=[], coefs=[]))
+        }
+        mcusX = (width + 8 * hmax - 1) / (8 * hmax)
+        mcusY = (height + 8 * vmax - 1) / (8 * vmax)
+        var total = 0
+        for i in 0..<n {
+            let c = comps[i]
+            if hmax % c.h != 0 || vmax % c.v != 0 {
+                return err(unsupported("jpeg: sampling factors that are not whole ratios"))
+            }
+            comps[i].bw = mcusX * c.h
+            comps[i].bh = mcusY * c.v
+            comps[i].dw = (width * c.h + hmax - 1) / hmax
+            comps[i].dh = (height * c.v + vmax - 1) / vmax
+            comps[i].stride = comps[i].bw * 8
+            total += comps[i].bw * comps[i].bh * 64 * (if progressive { 3 } else { 1 })
+        }
+        if total > 4 * maxPixels * 3 {
+            return err(ImageError.tooLarge("jpeg: the blocks of a {width} × {height} image need {total} bytes"))
+        }
+        for i in 0..<n {
+            comps[i].plane = List.filled(comps[i].stride * comps[i].bh * 8, UInt8(0))
+            if progressive {
+                comps[i].coefs = List.filled(comps[i].bw * comps[i].bh * 128, UInt8(0))
+            }
+        }
+        ok(())
+    }
+
+    fun tables(at: Int, isQuant: Bool) -> Result[(), ImageError] {
+        let len = be16(b, at)
+        if len < 2 || at + len > b.count {
+            return err(malformed("jpeg: a table is cut short"))
+        }
+        var p = at + 2
+        let end = at + len
+        while p < end {
+            let pq = Int(b[p])
+            let id = pq & 15
+            if isQuant {
+                let wide = (pq >> 4) == 1
+                if id > 3 || (pq >> 4) > 1 || p + 1 + (if wide { 128 } else { 64 }) > end {
+                    return err(malformed("jpeg: a quantization table is not valid"))
+                }
+                var t = List.filled(64, 0)
+                for i in 0..<64 {
+                    t[i] = if wide { be16(b, p + 1 + 2 * i) } else { Int(b[p + 1 + i]) }
+                }
+                quant[id] = t
+                p += 1 + (if wide { 128 } else { 64 })
+            } else {
+                let cls = pq >> 4
+                if id > 3 || cls > 1 || p + 17 > end {
+                    return err(malformed("jpeg: a Huffman table is not valid"))
+                }
+                var counts = List.filled(17, 0)
+                var total = 0
+                for l in 1..=16 {
+                    counts[l] = Int(b[p + l])
+                    total += counts[l]
+                }
+                if total > 256 || p + 17 + total > end {
+                    return err(malformed("jpeg: a Huffman table has {total} symbols"))
+                }
+                var syms: [Int] = []
+                for i in 0..<total {
+                    syms.append(Int(b[p + 17 + i]))
+                }
+                let t = buildTable(counts, syms)?
+                if cls == 0 {
+                    dcTabs[id] = t
+                } else {
+                    acTabs[id] = t
+                }
+                p += 17 + total
+            }
+        }
+        ok(())
+    }
+
+    fun app(at: Int, marker: Int) {
+        let len = be16(b, at)
+        if len < 2 || at + len > b.count {
+            return
+        }
+        let end = at + len
+        if marker == 0xe0 && len >= 7 && b[at + 2] == 74 && b[at + 3] == 70 && b[at + 4] == 73 && b[at + 5] == 70 {
+            meta.jfif = true
+        } else if marker == 0xe1 && len >= 10 && b[at + 2] == 69 && b[at + 3] == 120 && b[at + 4] == 105 && b[at + 5] == 102 && b[at + 6] == 0 && b[at + 7] == 0 {
+            meta.orientation = exifOrientation(b, at + 8, end)
+        } else if marker == 0xe2 && len >= 16 && b[at + 2] == 73 && b[at + 3] == 67 && b[at + 4] == 67 && b[at + 5] == 95 {
+            // ICC_PROFILE\0 seq count, the parts in order (a part out of order is dropped)
+            let seq = Int(b[at + 14])
+            if seq == meta.iccParts + 1 {
+                meta.icc.addAll(b[at + 16:end])
+                meta.iccParts = seq
+            }
+        } else if marker == 0xee && len >= 14 && b[at + 2] == 65 && b[at + 3] == 100 && b[at + 4] == 111 && b[at + 5] == 98 && b[at + 6] == 101 {
+            meta.adobe = Int(b[at + 13])
+        }
+    }
+
+    /// Reads the scan whose header is at `at`; returns where the next marker is.
+    fun scan(at: Int) -> Result[Int, ImageError] {
+        if comps.isEmpty {
+            return err(malformed("jpeg: image data before the frame header"))
+        }
+        let len = be16(b, at)
+        if len < 6 || at + len > b.count {
+            return err(malformed("jpeg: the scan header is cut short"))
+        }
+        let ns = Int(b[at + 2])
+        if ns < 1 || ns > 4 || len != 6 + 2 * ns {
+            return err(malformed("jpeg: the scan has {ns} components"))
+        }
+        var idx: [Int] = []
+        for i in 0..<ns {
+            let id = Int(b[at + 3 + 2 * i])
+            let tabs = Int(b[at + 4 + 2 * i])
+            var found = -1
+            for k in 0..<comps.count {
+                if comps[k].id == id {
+                    found = k
+                }
+            }
+            var dup = false
+            for q in idx {
+                if q == found {
+                    dup = true
+                }
+            }
+            if found < 0 || dup {
+                return err(malformed("jpeg: the scan names the component {id}, which the frame does not have"))
+            }
+            if (tabs >> 4) > 3 || (tabs & 15) > 3 {
+                return err(malformed("jpeg: the scan uses a Huffman table that does not exist"))
+            }
+            comps[found].dcTab = tabs >> 4
+            comps[found].acTab = tabs & 15
+            idx.append(found)
+        }
+        let ss = Int(b[at + 3 + 2 * ns])
+        let se = Int(b[at + 4 + 2 * ns])
+        let ah = Int(b[at + 5 + 2 * ns]) >> 4
+        let al = Int(b[at + 5 + 2 * ns]) & 15
+        if progressive {
+            if ss > se || se > 63 || (ss == 0 && se != 0) || (ss > 0 && ns != 1) || ah > 13 || al > 13 || (ah != 0 && ah != al + 1) {
+                return err(malformed("jpeg: the scan has the spectral selection {ss} to {se} and the approximation {ah}, {al}"))
+            }
+        } else if ss != 0 || se != 63 {
+            // (a sequential file ignores them)
+        }
+        let data = unstuff(b, at + len)
+        scans += 1
+        let result = decodeScan(idx, data, ss, se, ah, al)
+        if let err(e) = result {
+            return err(e)
+        }
+        ok(data.next)
+    }
+
+    fun decodeScan(idx: [Int], data: ScanData, ss: Int, se: Int, ah: Int, al: Int) -> Result[(), ImageError] {
+        let ns = idx.count
+        // the tables the scan needs, as lists of numbers whose addresses are used
+        var qs: [[Int]] = []
+        var dcs: [[Int]] = []
+        var acs: [[Int]] = []
+        for k in idx {
+            let c = comps[k]
+            if quant[c.tq].isEmpty {
+                return err(malformed("jpeg: the quantization table {c.tq} is missing"))
+            }
+            let needDc = !progressive || (ss == 0 && ah == 0)
+            let needAc = !progressive || ss > 0
+            if needDc && dcTabs[c.dcTab].isEmpty {
+                return err(malformed("jpeg: the Huffman table DC {c.dcTab} is missing"))
+            }
+            if needAc && acTabs[c.acTab].isEmpty {
+                return err(malformed("jpeg: the Huffman table AC {c.acTab} is missing"))
+            }
+            qs.append(quant[c.tq])
+            dcs.append(if needDc { dcTabs[c.dcTab] } else { [0] })
+            acs.append(if needAc { acTabs[c.acTab] } else { [0] })
+        }
+        let clean = buf.solid(data.clean)
+        var st = Bits()
+        st.base = unsafe { buf.bytesAt(clean) }
+        st.limit = clean.count - 4
+        let zza = unsafe { buf.wordsAt(zz) }
+        let blk = List.filled(64, 0)
+        let ws = List.filled(64, 0)
+        let blkA = unsafe { buf.wordsAt(blk) }
+        let wsA = unsafe { buf.wordsAt(ws) }
+        var qa: [Int] = []
+        var da: [Int] = []
+        var aa: [Int] = []
+        for i in 0..<ns {
+            qa.append(unsafe { buf.wordsAt(qs[i]) })
+            da.append(unsafe { buf.wordsAt(dcs[i]) })
+            aa.append(unsafe { buf.wordsAt(acs[i]) })
+        }
+        var planeAt: [Int] = []
+        var coefAt: [Int] = []
+        for k in idx {
+            planeAt.append(unsafe { buf.bytesAt(comps[k].plane) })
+            coefAt.append(unsafe { buf.bytesAt(comps[k].coefs) })
+        }
+        var preds = List.filled(ns, 0)
+        var segment = 0
+        st.pos = data.starts[0]
+        st.end = data.ends[0]
+        var eobrun = 0
+        // the MCUs of the scan
+        var cols = mcusX
+        var rows = mcusY
+        if ns == 1 {
+            let c = comps[idx[0]]
+            cols = (c.dw + 7) / 8
+            rows = (c.dh + 7) / 8
+        }
+        var count = 0
+        for my in 0..<rows {
+            for mx in 0..<cols {
+                if restart > 0 && count > 0 && count % restart == 0 {
+                    segment += 1
+                    if segment >= data.starts.count {
+                        return err(malformed("jpeg: the data ends before the last restart interval"))
+                    }
+                    st.pos = data.starts[segment]
+                    st.end = data.ends[segment]
+                    st.buf = 0
+                    st.cnt = 0
+                    for i in 0..<ns {
+                        preds[i] = 0
+                    }
+                    eobrun = 0
+                }
+                count += 1
+                for i in 0..<ns {
+                    let k = idx[i]
+                    let hh = if ns == 1 { 1 } else { comps[k].h }
+                    let vv = if ns == 1 { 1 } else { comps[k].v }
+                    for vy in 0..<vv {
+                        for vx in 0..<hh {
+                            let bx = mx * hh + vx
+                            let by = my * vv + vy
+                            if !progressive {
+                                let outp = planeAt[i] + by * 8 * comps[k].stride + bx * 8
+                                unsafe {
+                                    st.last = 0
+                                    preds[i] = decodeBlock(&st, da[i], aa[i], qa[i], zza, blkA, preds[i])
+                                    if st.err == 0 {
+                                        idct.idct(blkA, wsA, outp, comps[k].stride, st.last == 0)
+                                    }
+                                    // back to zeros, up to the last coefficient that was written
+                                    for z in 0..=st.last {
+                                        buf.stw(blkA, buf.ldw(zza, z), 0)
+                                    }
+                                }
+                            } else {
+                                let cf = coefAt[i] + (by * comps[k].bw + bx) * 128
+                                unsafe {
+                                    if ss == 0 {
+                                        if ah == 0 {
+                                            preds[i] = dcFirst(&st, da[i], cf, preds[i], al)
+                                        } else {
+                                            dcRefine(&st, cf, al)
+                                        }
+                                    } else if ah == 0 {
+                                        eobrun = acFirst(&st, aa[i], zza, cf, ss, se, al, eobrun)
+                                    } else {
+                                        eobrun = acRefine(&st, aa[i], zza, cf, ss, se, al, eobrun)
+                                    }
+                                }
+                            }
+                            if st.err != 0 {
+                                return err(malformed("jpeg: a bad code in the image data"))
+                            }
+                        }
+                    }
+                }
+                if overrun(st) {
+                    return err(malformed("jpeg: the image data ends early"))
+                }
+            }
+        }
+        ok(())
+    }
+
+    /// After the last scan of a progressive file: the coefficients into samples.
+    fun finish() -> Result[(), ImageError] {
+        if !progressive {
+            return ok(())
+        }
+        let blk = List.filled(64, 0)
+        let ws = List.filled(64, 0)
+        let blkA = unsafe { buf.wordsAt(blk) }
+        let wsA = unsafe { buf.wordsAt(ws) }
+        let zza = unsafe { buf.wordsAt(zz) }
+        for k in 0..<comps.count {
+            let c = comps[k]
+            if quant[c.tq].isEmpty {
+                return err(malformed("jpeg: the quantization table {c.tq} is missing"))
+            }
+            let qa = unsafe { buf.wordsAt(quant[c.tq]) }
+            let cf0 = unsafe { buf.bytesAt(c.coefs) }
+            let pl = unsafe { buf.bytesAt(c.plane) }
+            unsafe {
+                for by in 0..<c.bh {
+                    for bx in 0..<c.bw {
+                        let cf = cf0 + (by * c.bw + bx) * 128
+                        var ac = true
+                        for i in 0..<64 {
+                            // the coefficients are stored in natural order, the table is in zigzag order
+                            let nat = buf.ldw(zza, i)
+                            let v = ld16s(cf + 2 * nat)
+                            buf.stw(blkA, nat, v * buf.ldw(qa, i))
+                            if i > 0 && v != 0 {
+                                ac = false
+                            }
+                        }
+                        idct.idct(blkA, wsA, pl + by * 8 * c.stride + bx * 8, c.stride, ac)
+                    }
+                }
+            }
+        }
+        ok(())
+    }
+}
+
+// ---------- output ----------
+
+/// The tables of the color conversion of libjpeg (16 bits of fraction): for Cr the
+/// red part and the green part, for Cb the blue and the green, then 768 clamps.
+fun colorTables() -> [Int] {
+    var t = List.filled(1024, 0)
+    for i in 0..<256 {
+        let x = i - 128
+        t[i] = (91881 * x + 32768) >> 16
+        t[256 + i] = (116130 * x + 32768) >> 16
+        t[512 + i] = -46802 * x
+        t[768 + i] = -22554 * x + 32768
+    }
+    t
+}
+
+/// A row of a component widened to `w` samples at `o`: `hs`, `vs` are how many times it is
+/// wider and taller than stored; `r` the row of the component, `above` and `below` the
+/// rows for the interpolation, `odd` whether this is the lower of the two output rows.
+unsafe fun widenRow(p: Int, stride: Int, dw: Int, hs: Int, vs: Int, r: Int, above: Int, below: Int, odd: Bool, o: Int, w: Int) {
+    let row = buf.add(p, buf.mul(r, stride))
+    if hs == 1 && vs == 1 {
+        buf.copy(o, row, w)
+        return
+    }
+    if hs == 2 && vs == 2 && dw > 2 {
+        let other = p + (if odd { below } else { above }) * stride
+        var this = buf.add(buf.mul(Int(buf.ld8(row)), 3), buf.ld8(other))
+        var next = buf.add(buf.mul(buf.ld8(buf.add(row, 1)), 3), buf.ld8(buf.add(other, 1)))
+        buf.st8(o, buf.add(buf.mul(this, 4), 8) >> 4)
+        buf.st8(buf.add(o, 1), buf.add(buf.add(buf.mul(this, 3), next), 7) >> 4)
+        var last = this
+        this = next
+        var x = 1
+        while x < dw - 1 {
+            next = buf.add(buf.mul(buf.ld8(buf.add(buf.add(row, x), 1)), 3), buf.ld8(buf.add(buf.add(other, x), 1)))
+            buf.st8(buf.add(o, buf.mul(2, x)), buf.add(buf.add(buf.mul(this, 3), last), 8) >> 4)
+            buf.st8(buf.add(buf.add(o, buf.mul(2, x)), 1), buf.add(buf.add(buf.mul(this, 3), next), 7) >> 4)
+            last = this
+            this = next
+            x = buf.add(x, 1)
+        }
+        buf.st8(buf.add(o, buf.mul(2, x)), buf.add(buf.add(buf.mul(this, 3), last), 8) >> 4)
+        buf.st8(buf.add(buf.add(o, buf.mul(2, x)), 1), buf.add(buf.mul(this, 4), 7) >> 4)
+        return
+    }
+    if hs == 2 && vs == 1 && dw > 2 {
+        buf.st8(o, buf.ld8(row))
+        buf.st8(buf.add(o, 1), buf.add(buf.add(buf.mul(buf.ld8(row), 3), buf.ld8(buf.add(row, 1))), 2) >> 2)
+        var x = 1
+        while x < dw - 1 {
+            let v = buf.mul(buf.ld8(buf.add(row, x)), 3)
+            buf.st8(buf.add(o, buf.mul(2, x)), buf.add(buf.add(v, buf.ld8(buf.sub(buf.add(row, x), 1))), 1) >> 2)
+            buf.st8(buf.add(buf.add(o, buf.mul(2, x)), 1), buf.add(buf.add(v, buf.ld8(buf.add(buf.add(row, x), 1))), 2) >> 2)
+            x = buf.add(x, 1)
+        }
+        buf.st8(buf.add(o, buf.mul(2, x)), buf.add(buf.add(buf.mul(buf.ld8(buf.add(row, x)), 3), buf.ld8(buf.sub(buf.add(row, x), 1))), 1) >> 2)
+        buf.st8(buf.add(buf.add(o, buf.mul(2, x)), 1), buf.ld8(buf.add(row, x)))
+        return
+    }
+    if hs == 1 && vs == 2 {
+        let other = p + (if odd { below } else { above }) * stride
+        let bias = if odd { 2 } else { 1 }
+        for x in 0..<w {
+            buf.st8(buf.add(o, x), buf.add(buf.add(buf.mul(buf.ld8(buf.add(row, x)), 3), buf.ld8(buf.add(other, x))), bias) >> 2)
+        }
+        return
+    }
+    // whole multiples, copied
+    for x in 0..<w {
+        buf.st8(buf.add(o, x), buf.ld8(buf.add(row, x / hs)))
+    }
+}
+
+/// How the components make colors.
+enum Model {
+    gray
+    ycc
+    rgb
+    cmyk
+    ycck
+}
+
+/// Turns `w` pixels of Y, Cb and Cr rows (at `yp`, `bp`, `rp`) into RGB at `o`: the tables
+/// of the color conversion are at `ta`, the clamp at `cta` (small, so that the numbers
+/// stay in registers).
+unsafe fun yccRow(yp: Int, bp: Int, rp: Int, o: Int, w: Int, ta: Int, cta: Int) {
+    var q = o
+    var x = 0
+    while x < w {
+        let yy = buf.ld8(buf.add(yp, x))
+        let cb = buf.ld8(buf.add(bp, x))
+        let cr = buf.ld8(buf.add(rp, x))
+        buf.st8(q, buf.ld8(buf.add(buf.add(cta, yy), buf.ldw(ta, cr))))
+        buf.st8(buf.add(q, 1), buf.ld8(buf.add(buf.add(cta, yy), buf.add(buf.ldw(ta, buf.add(768, cb)), buf.ldw(ta, buf.add(512, cr))) >> 16)))
+        buf.st8(buf.add(q, 2), buf.ld8(buf.add(buf.add(cta, yy), buf.ldw(ta, buf.add(256, cb)))))
+        q = buf.add(q, 3)
+        x = buf.add(x, 1)
+    }
+}
+
+/// Turns the decoded planes into pixels.
+fun render(d: Decoder) -> Result[Raw, ImageError] {
+    let n = d.comps.count
+    var model = Model.gray
+    if n == 3 {
+        let isRgb = d.meta.adobe == 0 || (d.meta.adobe < 0 && !d.meta.jfif && d.comps[0].id == 82 && d.comps[1].id == 71 && d.comps[2].id == 66)
+        model = if isRgb { Model.rgb } else { Model.ycc }
+    } else if n == 4 {
+        model = if d.meta.adobe == 2 { Model.ycck } else { Model.cmyk }
+    } else if n == 2 {
+        return err(unsupported("jpeg: two components"))
+    }
+    let w = d.width
+    let h = d.height
+    let channels = if n == 1 { 1 } else { 3 }
+    var out = List.filled(buf.mul(buf.mul(w, h), channels), UInt8(0))
+    let oa = unsafe { buf.bytesAt(out) }
+    let tabs = colorTables()
+    let ta = unsafe { buf.wordsAt(tabs) }
+    // a row of each component widened, and a row of the converted
+    var rowsList: [[UInt8]] = []
+    var ra: [Int] = []
+    for _ in 0..<n {
+        let r = List.filled(buf.add(w, 32), UInt8(0))
+        ra.append(unsafe { buf.bytesAt(r) })
+        rowsList.append(r)
+    }
+    var pa: [Int] = []
+    for c in d.comps {
+        pa.append(unsafe { buf.bytesAt(c.plane) })
+    }
+    let adobe = d.meta.adobe >= 0
+    // the value kept in 0 to 255, for any number from -256 to 511
+    var clampList = List.filled(768, UInt8(0))
+    for v in 0..<768 {
+        clampList[v] = UInt8((v - 256).max(0).min(255))
+    }
+    let cta = unsafe { buf.bytesAt(clampList) } + 256
+    var strides: [Int] = []
+    var direct: [Bool] = []
+    for c in d.comps {
+        strides.append(c.stride)
+        direct.append(d.hmax == c.h && d.vmax == c.v)
+    }
+    var rp = List.filled(4, 0)
+    for y in 0..<h {
+        unsafe {
+            for k in 0..<n {
+                if direct[k] {
+                    // a component as large as the image is read where it is
+                    rp[k] = pa[k] + y * strides[k]
+                } else {
+                    let c = d.comps[k]
+                    let hs = d.hmax / c.h
+                    let vs = d.vmax / c.v
+                    let r = y / vs
+                    let above = if r > 0 { r - 1 } else { 0 }
+                    let below = if r < c.dh - 1 { r + 1 } else { r }
+                    widenRow(pa[k], c.stride, c.dw, hs, vs, r, above, below, (y % vs) == 1, ra[k], w)
+                    rp[k] = ra[k]
+                }
+            }
+            let o = buf.add(oa, buf.mul(buf.mul(y, w), channels))
+            if model == Model.gray {
+                buf.copy(o, rp[0], w)
+            } else if model == Model.rgb {
+                for x in 0..<w {
+                    buf.st8(buf.add(o, buf.mul(3, x)), buf.ld8(buf.add(rp[0], x)))
+                    buf.st8(buf.add(buf.add(o, buf.mul(3, x)), 1), buf.ld8(buf.add(rp[1], x)))
+                    buf.st8(buf.add(buf.add(o, buf.mul(3, x)), 2), buf.ld8(buf.add(rp[2], x)))
+                }
+            } else if model == Model.ycc {
+                yccRow(rp[0], rp[1], rp[2], o, w, ta, cta)
+            } else {
+                // four components: CMYK as it is, or YCCK (Y Cb Cr as the inverse of C M Y);
+                // Adobe stores the inks inverted, so the red is simply c × k
+                for x in 0..<w {
+                    var c0 = buf.ld8(buf.add(rp[0], x))
+                    var c1 = buf.ld8(buf.add(rp[1], x))
+                    var c2 = buf.ld8(buf.add(rp[2], x))
+                    let k = buf.ld8(buf.add(rp[3], x))
+                    if model == Model.ycck {
+                        let cb = c1
+                        let cr = c2
+                        let yy = c0
+                        c0 = buf.sub(255, buf.ld8(buf.add(buf.add(cta, yy), buf.ldw(ta, cr))))
+                        c1 = buf.sub(255, buf.ld8(buf.add(buf.add(cta, yy), buf.add(buf.ldw(ta, buf.add(768, cb)), buf.ldw(ta, buf.add(512, cr))) >> 16)))
+                        c2 = buf.sub(255, buf.ld8(buf.add(buf.add(cta, yy), buf.ldw(ta, buf.add(256, cb)))))
+                    }
+                    if adobe {
+                        buf.st8(buf.add(o, buf.mul(3, x)), buf.add(buf.mul(c0, k), 127) / 255)
+                        buf.st8(buf.add(buf.add(o, buf.mul(3, x)), 1), buf.add(buf.mul(c1, k), 127) / 255)
+                        buf.st8(buf.add(buf.add(o, buf.mul(3, x)), 2), buf.add(buf.mul(c2, k), 127) / 255)
+                    } else {
+                        buf.st8(buf.add(o, buf.mul(3, x)), buf.add(buf.mul(buf.sub(255, c0), buf.sub(255, k)), 127) / 255)
+                        buf.st8(buf.add(buf.add(o, buf.mul(3, x)), 1), buf.add(buf.mul(buf.sub(255, c1), buf.sub(255, k)), 127) / 255)
+                        buf.st8(buf.add(buf.add(o, buf.mul(3, x)), 2), buf.add(buf.mul(buf.sub(255, c2), buf.sub(255, k)), 127) / 255)
+                    }
+                }
+            }
+        }
+    }
+    ok(Raw(width=w, height=h, channels=channels, depth=8, data=out, icc=d.meta.icc, orientation=d.meta.orientation))
+}
+
+/// Reads a JPEG file.
+///
+/// @param b the bytes of the file.
+/// @param maxPixels the most pixels to accept, checked before memory is allocated.
+/// @return gray (1 channel) or color (3 channels), 8 bits; CMYK and YCCK become RGB. The
+///     EXIF orientation is in `orientation` and is not applied here.
+public fun decode(b: [UInt8], maxPixels: Int = 100000000) -> Result[Raw, ImageError] {
+    if !isJpeg(b) {
+        return err(malformed("jpeg: not a JPEG file (it does not start with FF D8 FF)"))
+    }
+    let d = Decoder(b=b, maxPixels=maxPixels)
+    var z: [Int] = []
+    for v in ZIGZAG {
+        z.append(v)
+    }
+    d.zz = z
+    var at = 2
+    let n = b.count
+    var ended = false
+    while at + 2 <= n && !ended {
+        if b[at] != 255 {
+            return err(malformed("jpeg: a marker was expected at byte {at}"))
+        }
+        let m = Int(b[at + 1])
+        if m == 255 {
+            at += 1
+            continue
+        }
+        if m == 0xd8 || m == 1 || (m >= 0xd0 && m <= 0xd7) {
+            at += 2
+            continue
+        }
+        if m == 0xd9 {
+            ended = true
+            break
+        }
+        if at + 4 > n {
+            return err(malformed("jpeg: the file ends inside a marker"))
+        }
+        let len = be16(b, at + 2)
+        if len < 2 || at + 2 + len > n {
+            return err(malformed("jpeg: a segment runs past the end of the file"))
+        }
+        if m == 0xc0 || m == 0xc1 || m == 0xc2 {
+            d.frame(at + 2, if m == 0xc2 { 2 } else { 1 })?
+        } else if m == 0xc3 || m == 0xc5 || m == 0xc6 || m == 0xc7 || m == 0xc9 || m == 0xca || m == 0xcb || m == 0xcd || m == 0xce || m == 0xcf {
+            let what = if m >= 0xc9 { "arithmetic coding" } else if m == 0xc3 { "lossless" } else { "hierarchical" }
+            return err(unsupported("jpeg: {what} (the frame type {m - 0xc0})"))
+        } else if m == 0xc4 {
+            d.tables(at + 2, false)?
+        } else if m == 0xdb {
+            d.tables(at + 2, true)?
+        } else if m == 0xdd {
+            if len != 4 {
+                return err(malformed("jpeg: the restart interval segment has the length {len}"))
+            }
+            d.restart = be16(b, at + 4)
+        } else if m == 0xda {
+            at = d.scan(at + 2)?
+            continue
+        } else if m >= 0xe0 && m <= 0xef {
+            d.app(at + 2, m)
+        }
+        at += 2 + len
+    }
+    if d.comps.isEmpty {
+        return err(malformed("jpeg: there is no frame header"))
+    }
+    if d.scans == 0 {
+        return err(malformed("jpeg: there is no image data"))
+    }
+    d.finish()?
+    render(d)
+}

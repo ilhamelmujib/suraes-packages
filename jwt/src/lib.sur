@@ -1,0 +1,1574 @@
+//! JSON Web Tokens (RFC 7519) with JSON Web Signature (RFC 7515) and JSON Web Keys
+//! (RFC 7517, 7518, 7638), in pure suraes on `std.crypto`: HS256/384/512, RS*/PS*
+//! (RSA, with signing, CRT and blinding) and ES256/ES384 (ECDSA, RFC 6979 nonces).
+//!
+//! ```
+//! import pkg.jwt
+//!
+//! @derive(Json)
+//! struct Claims {
+//!     sub: String
+//!     exp: Int
+//!     admin: Bool = false
+//! }
+//!
+//! fun main() -> Result[(), Error] {
+//!     let key = jwt.Key.hmac(crypto.randomBytes(32))
+//!     let token = jwt.sign(Claims(sub="ani", exp=jwt.now() + 3600), key, jwt.Alg.hs256)?
+//!     let v = jwt.Verifier(algs=[jwt.Alg.hs256], keys=[key])
+//!     let t = v.verify[Claims](token)?
+//!     print(t.claims.sub)
+//!     ok(())
+//! }
+//! ```
+//!
+//! A [Verifier] lists the algorithms it accepts (the header's `alg` is never trusted on
+//! its own), the keys, and what the claims must satisfy. Not supported: JWE, `EdDSA`,
+//! P-521 and `ES512`, unencoded payloads (`b64: false`), and keys or certificates named in
+//! the token (`jwk`, `jku`, `x5u`, `x5c` are ignored, never followed).
+
+import std.crypto
+import std.crypto.{hashOf, Digest}
+import std.crypto.rsa.{RsaKey}
+import std.json
+import std.http
+import std.net
+import std.task.{Mutex}
+import std.time
+import std.x509
+import b64
+import der
+import jsonscan
+import rsasign
+import rsasign.{RsaPrivate, PublicCtx, PrivateCtx, stripBytes}
+import ecdsa
+
+/// A JWS algorithm.
+public enum Alg {
+    /// HMAC with SHA-256.
+    hs256
+    /// HMAC with SHA-384.
+    hs384
+    /// HMAC with SHA-512.
+    hs512
+    /// RSASSA-PKCS1-v1_5 with SHA-256.
+    rs256
+    /// RSASSA-PKCS1-v1_5 with SHA-384.
+    rs384
+    /// RSASSA-PKCS1-v1_5 with SHA-512.
+    rs512
+    /// RSASSA-PSS (MGF1, salt as long as the hash) with SHA-256.
+    ps256
+    /// RSASSA-PSS with SHA-384.
+    ps384
+    /// RSASSA-PSS with SHA-512.
+    ps512
+    /// ECDSA on P-256 with SHA-256.
+    es256
+    /// ECDSA on P-384 with SHA-384.
+    es384
+    /// No signature (`alg: none`): accepted only when a verifier lists it.
+    none
+
+    /// The name in the header: `HS256`, `RS256`, `none`, …
+    fun name() -> String = when self {
+        .hs256 -> "HS256"
+        .hs384 -> "HS384"
+        .hs512 -> "HS512"
+        .rs256 -> "RS256"
+        .rs384 -> "RS384"
+        .rs512 -> "RS512"
+        .ps256 -> "PS256"
+        .ps384 -> "PS384"
+        .ps512 -> "PS512"
+        .es256 -> "ES256"
+        .es384 -> "ES384"
+        .none -> "none"
+    }
+
+    /// The algorithm named `s` (exactly, case-sensitive as RFC 7518 says), or nil.
+    static fun parse(s: String) -> Alg? = when s {
+        "HS256" -> some(Alg.hs256)
+        "HS384" -> some(Alg.hs384)
+        "HS512" -> some(Alg.hs512)
+        "RS256" -> some(Alg.rs256)
+        "RS384" -> some(Alg.rs384)
+        "RS512" -> some(Alg.rs512)
+        "PS256" -> some(Alg.ps256)
+        "PS384" -> some(Alg.ps384)
+        "PS512" -> some(Alg.ps512)
+        "ES256" -> some(Alg.es256)
+        "ES384" -> some(Alg.es384)
+        "none" -> some(Alg.none)
+        else -> nil
+    }
+
+    /// The position of the algorithm in the order of the table above.
+    fun index() -> Int = when self {
+        .hs256 -> 0
+        .hs384 -> 1
+        .hs512 -> 2
+        .rs256 -> 3
+        .rs384 -> 4
+        .rs512 -> 5
+        .ps256 -> 6
+        .ps384 -> 7
+        .ps512 -> 8
+        .es256 -> 9
+        .es384 -> 10
+        .none -> 11
+    }
+
+    /// The hash of the algorithm (SHA-256 for `none`, which does not hash).
+    fun digest() -> Digest = when self {
+        .hs256 -> Digest.sha256
+        .rs256 -> Digest.sha256
+        .ps256 -> Digest.sha256
+        .es256 -> Digest.sha256
+        .hs384 -> Digest.sha384
+        .rs384 -> Digest.sha384
+        .ps384 -> Digest.sha384
+        .es384 -> Digest.sha384
+        .hs512 -> Digest.sha512
+        .rs512 -> Digest.sha512
+        .ps512 -> Digest.sha512
+        .none -> Digest.sha256
+    }
+
+    /// The smallest HMAC secret RFC 7518 §3.2 allows: as long as the hash output.
+    fun minSecret() -> Int = when self {
+        .hs256 -> 32
+        .hs384 -> 48
+        .hs512 -> 64
+        else -> 0
+    }
+
+    /// Whether it is one of the HMAC algorithms.
+    fun isHmac() -> Bool = when self {
+        .hs256 -> true
+        .hs384 -> true
+        .hs512 -> true
+        else -> false
+    }
+
+    /// Whether it is an RSA algorithm (PKCS #1 v1.5 or PSS).
+    fun isRsa() -> Bool = when self {
+        .rs256 -> true
+        .rs384 -> true
+        .rs512 -> true
+        .ps256 -> true
+        .ps384 -> true
+        .ps512 -> true
+        else -> false
+    }
+
+    /// Whether it is one of the PSS algorithms.
+    fun isPss() -> Bool = when self {
+        .ps256 -> true
+        .ps384 -> true
+        .ps512 -> true
+        else -> false
+    }
+
+    /// Whether it is an ECDSA algorithm.
+    fun isEc() -> Bool = when self {
+        .es256 -> true
+        .es384 -> true
+        else -> false
+    }
+
+    /// The curve of an ES algorithm (`P-256`), else "".
+    fun curve() -> String = when self {
+        .es256 -> "P-256"
+        .es384 -> "P-384"
+        else -> ""
+    }
+}
+
+/// Why a token could not be made, read or accepted.
+///
+/// [JwtError.isInvalidToken] is true for the errors a client causes (a bad or expired
+/// token: answer 401); `invalidKey`, `unsupported` and `claims` are the program's own
+/// mistakes or limits.
+public enum JwtError: Error {
+    /// The token is not three base64url parts, or a part is not what it must be (not
+    /// UTF-8, not a JSON object, a repeated key, a field of the wrong type).
+    malformed(String)
+    /// The token or a part is longer than the limit.
+    tooLarge(String)
+    /// The header names an algorithm this package does not implement.
+    unsupportedAlgorithm(String)
+    /// The header's algorithm is not one the verifier accepts, or the key cannot be used
+    /// with it (an RSA key with HS256, a P-384 key with ES256).
+    wrongAlgorithm(String)
+    /// The signature does not match.
+    badSignature
+    /// No key of the set matches the token's `kid` (or the algorithm).
+    keyNotFound(String)
+    /// A key is unusable: too short, not for this algorithm, not a valid key.
+    invalidKey(String)
+    /// A `crit` header the verifier does not understand, or a malformed `crit`.
+    criticalHeader(String)
+    /// `exp` is in the past; the value is when it expired (seconds since 1970).
+    expired(Int)
+    /// `nbf` (or `iat`) is in the future; the value is `nbf`.
+    notYetValid(Int)
+    /// `iat` is older than the verifier's `maxAge`.
+    tooOld(Int)
+    /// `iss` is missing or not accepted.
+    badIssuer(String)
+    /// `aud` is missing or does not contain an accepted audience.
+    badAudience(String)
+    /// `sub` is not the expected one.
+    badSubject(String)
+    /// The `typ` or `cty` header is not the expected one.
+    badType(String)
+    /// A claim the verifier requires is missing.
+    missingClaim(String)
+    /// A registered claim has the wrong type (an `exp` that is not a number).
+    badClaim(String)
+    /// The claims could not be turned into JSON, or the payload is not the expected shape.
+    claims(String)
+    /// The feature is not supported (an `OKP` key, P-521, a JWE).
+    unsupported(String)
+    /// A key set could not be fetched.
+    fetch(String)
+
+    /// A problem with the token itself (as opposed to the key or the program): the
+    /// answer to a request is `401`.
+    fun isInvalidToken() -> Bool = when self {
+        .invalidKey(_) -> false
+        .unsupported(_) -> false
+        .claims(_) -> false
+        .fetch(_) -> false
+        else -> true
+    }
+
+    /// The name of the case (`expired`, `badSignature`, …), stable, for logs and metrics.
+    fun kind() -> String = when self {
+        .malformed(_) -> "malformed"
+        .tooLarge(_) -> "tooLarge"
+        .unsupportedAlgorithm(_) -> "unsupportedAlgorithm"
+        .wrongAlgorithm(_) -> "wrongAlgorithm"
+        .badSignature -> "badSignature"
+        .keyNotFound(_) -> "keyNotFound"
+        .invalidKey(_) -> "invalidKey"
+        .criticalHeader(_) -> "criticalHeader"
+        .expired(_) -> "expired"
+        .notYetValid(_) -> "notYetValid"
+        .tooOld(_) -> "tooOld"
+        .badIssuer(_) -> "badIssuer"
+        .badAudience(_) -> "badAudience"
+        .badSubject(_) -> "badSubject"
+        .badType(_) -> "badType"
+        .missingClaim(_) -> "missingClaim"
+        .badClaim(_) -> "badClaim"
+        .claims(_) -> "claims"
+        .unsupported(_) -> "unsupported"
+        .fetch(_) -> "fetch"
+    }
+
+    /// The message of the error, starting with `jwt:`.
+    fun message() -> String = when self {
+        .malformed(m) -> "jwt: malformed token: {m}"
+        .tooLarge(m) -> "jwt: too large: {m}"
+        .unsupportedAlgorithm(a) -> "jwt: unsupported algorithm `{a}`"
+        .wrongAlgorithm(m) -> "jwt: wrong algorithm: {m}"
+        .badSignature -> "jwt: the signature is not valid"
+        .keyNotFound(m) -> "jwt: no key: {m}"
+        .invalidKey(m) -> "jwt: invalid key: {m}"
+        .criticalHeader(m) -> "jwt: critical header: {m}"
+        .expired(t) -> "jwt: the token expired at {t}"
+        .notYetValid(t) -> "jwt: the token is not valid before {t}"
+        .tooOld(t) -> "jwt: the token was issued too long ago (iat {t})"
+        .badIssuer(m) -> "jwt: issuer not accepted: {m}"
+        .badAudience(m) -> "jwt: audience not accepted: {m}"
+        .badSubject(m) -> "jwt: subject not accepted: {m}"
+        .badType(m) -> "jwt: type not accepted: {m}"
+        .missingClaim(c) -> "jwt: the claim `{c}` is missing"
+        .badClaim(m) -> "jwt: bad claim: {m}"
+        .claims(m) -> "jwt: claims: {m}"
+        .unsupported(m) -> "jwt: not supported: {m}"
+        .fetch(m) -> "jwt: cannot fetch keys: {m}"
+    }
+}
+
+/// The family of a key.
+public enum KeyType {
+    /// a symmetric secret (JWK `oct`)
+    oct
+    /// an RSA key, for RS* and PS*
+    rsa
+    /// an elliptic curve key (P-256 or P-384), for ES*
+    ec
+}
+
+/// A key for signing or verifying.
+public struct Key {
+    /// the family of the key
+    public kty: KeyType
+    /// the key id (`kid`), or ""
+    public kid: String = ""
+    /// the algorithm the key is bound to (JWK `alg`), or "": a bound key is used with that
+    /// algorithm only
+    public alg: String = ""
+    /// JWK `use` (`sig`), or ""
+    public use: String = ""
+    /// the secret of an `oct` key
+    public secret: [UInt8] = []
+    /// the RSA public key
+    public rsaPublic: RsaKey = RsaKey(n=[], e=[])
+    /// the RSA private key, when the key has it
+    public rsaPrivate: RsaPrivate? = nil
+    /// the Montgomery contexts of an RSA key, made when the key is read (nil for other keys)
+    rsaPublicCtx: PublicCtx? = nil
+    rsaPrivateCtx: PrivateCtx? = nil
+    /// the curve of an EC key, made when the key is read
+    group: ecdsa.Group? = nil
+    /// `P-256` or `P-384` for an EC key
+    public crv: String = ""
+    /// the EC public point, 04 || x || y
+    public point: [UInt8] = []
+    /// the EC private scalar (big-endian, as long as a coordinate), or empty
+    public d: [UInt8] = []
+
+    /// An HMAC key. The secret is used as it is: it must be random bytes at least as long as
+    /// the hash (32 for HS256, 48 for HS384, 64 for HS512, checked when it is used).
+    static fun hmac(secret: [UInt8], kid: String = "") -> Key = Key(kty=KeyType.oct, kid=kid, secret=secret)
+
+    /// An HMAC key from text, refused if the text is a PEM block or a JWK (the secret of
+    /// someone who confused a public key with a shared secret).
+    static fun hmacText(secret: String, kid: String = "") -> Result[Key, JwtError] {
+        if secret.contains("-----BEGIN") || secret.contains("\"kty\"") || secret.contains("ssh-rsa") {
+            return err(JwtError.invalidKey("the secret looks like a public key or a JWK, not a shared secret"))
+        }
+        ok(Key.hmac(secret.bytes(), kid=kid))
+    }
+
+    /// Whether the key can sign (it has a secret or a private key).
+    fun isPrivate() -> Bool = when self.kty {
+        .oct -> true
+        .rsa -> self.rsaPrivate != nil
+        .ec -> !self.d.isEmpty
+    }
+
+    /// The public half of an RSA or EC key; an HMAC key has none and is returned as it is.
+    fun publicKey() -> Key {
+        var k = self
+        k.rsaPrivate = nil
+        k.rsaPrivateCtx = nil
+        k.d = []
+        k
+    }
+
+    /// The key with `kid` set.
+    fun withKid(kid: String) -> Key {
+        var k = self
+        k.kid = kid
+        k
+    }
+
+    /// The key bound to algorithm `a` (as a JWK with `alg` is).
+    fun boundTo(a: Alg) -> Key {
+        var k = self
+        k.alg = a.name()
+        k
+    }
+
+    /// The size: bits of an RSA modulus or an EC curve, bits of an HMAC secret.
+    fun bits() -> Int = when self.kty {
+        .oct -> 8 * self.secret.count
+        .rsa -> rsasign.modulusBits(self.rsaPublic)
+        .ec -> if self.crv == "P-256" { 256 } else { 384 }
+    }
+
+    /// Whether the key may be used with `a` (by family and curve), without looking at the
+    /// bound `alg` or the secret's length.
+    fun fits(a: Alg) -> Bool = when self.kty {
+        .oct -> a.isHmac()
+        .rsa -> a.isRsa()
+        .ec -> a.isEc() && a.curve() == self.crv
+    }
+
+    /// Checks that the key can be used with `a` to sign (or to verify): family, bound
+    /// algorithm, `use`, the length of an HMAC secret, a private key for signing.
+    fun check(a: Alg, signing: Bool) -> Result[(), JwtError] {
+        if !self.fits(a) {
+            return err(JwtError.wrongAlgorithm("a {self.describe()} key cannot be used with {a.name()}"))
+        }
+        if self.alg != "" && self.alg != a.name() {
+            return err(JwtError.wrongAlgorithm("the key is bound to {self.alg}, not {a.name()}"))
+        }
+        if self.use != "" && self.use != "sig" {
+            return err(JwtError.invalidKey("the key is for `{self.use}`, not for signatures"))
+        }
+        if self.kty == KeyType.oct && self.secret.count < a.minSecret() {
+            return err(JwtError.invalidKey("{a.name()} needs a secret of at least {a.minSecret()} bytes, this one has {self.secret.count}"))
+        }
+        if signing && !self.isPrivate() {
+            return err(JwtError.invalidKey("a private key is needed to sign"))
+        }
+        ok(())
+    }
+
+    /// `oct`, `RSA` or `EC P-256`, for messages.
+    fun describe() -> String = when self.kty {
+        .oct -> "HMAC"
+        .rsa -> "RSA"
+        .ec -> "EC {self.crv}"
+    }
+
+    // ---- JWK ----
+
+    /// The key as a JWK (RFC 7517), with the private members when `includePrivate`.
+    fun toJwk(includePrivate: Bool = false) -> Result[String, JwtError] {
+        var m: [String] = []
+        when self.kty {
+            .oct -> {
+                if !includePrivate {
+                    return err(JwtError.invalidKey("an HMAC secret is not exported without includePrivate=true"))
+                }
+                m.append("\"kty\":\"oct\"")
+                m.append("\"k\":\"{b64.encode(self.secret)}\"")
+            }
+            .rsa -> {
+                m.append("\"kty\":\"RSA\"")
+                m.append("\"n\":\"{b64.encode(stripBytes(self.rsaPublic.n))}\"")
+                m.append("\"e\":\"{b64.encode(stripBytes(self.rsaPublic.e))}\"")
+                if includePrivate {
+                    let p = self.rsaPrivate ?? return err(JwtError.invalidKey("the key has no private part"))
+                    m.append("\"d\":\"{b64.encode(p.d)}\"")
+                    m.append("\"p\":\"{b64.encode(p.p)}\"")
+                    m.append("\"q\":\"{b64.encode(p.q)}\"")
+                    m.append("\"dp\":\"{b64.encode(p.dp)}\"")
+                    m.append("\"dq\":\"{b64.encode(p.dq)}\"")
+                    m.append("\"qi\":\"{b64.encode(p.qi)}\"")
+                }
+            }
+            .ec -> {
+                let size = self.point.count / 2
+                m.append("\"kty\":\"EC\"")
+                m.append("\"crv\":\"{self.crv}\"")
+                m.append("\"x\":\"{b64.encode(self.point[1:1 + size])}\"")
+                m.append("\"y\":\"{b64.encode(self.point[1 + size:])}\"")
+                if includePrivate {
+                    if self.d.isEmpty {
+                        return err(JwtError.invalidKey("the key has no private part"))
+                    }
+                    m.append("\"d\":\"{b64.encode(self.d)}\"")
+                }
+            }
+        }
+        if self.use != "" {
+            m.append("\"use\":{json.encode(self.use)}")
+        }
+        if self.alg != "" {
+            m.append("\"alg\":{json.encode(self.alg)}")
+        }
+        if self.kid != "" {
+            m.append("\"kid\":{json.encode(self.kid)}")
+        }
+        ok("{{" + m.join(",") + "}}")
+    }
+
+    /// The JWK thumbprint (RFC 7638) with SHA-256, base64url: a stable id of the key's
+    /// public part (of the secret itself, for an `oct` key).
+    fun thumbprint() -> String {
+        let text = when self.kty {
+            .oct -> "{{\"k\":\"{b64.encode(self.secret)}\",\"kty\":\"oct\"}}"
+            .rsa -> "{{\"e\":\"{b64.encode(stripBytes(self.rsaPublic.e))}\",\"kty\":\"RSA\",\"n\":\"{b64.encode(stripBytes(self.rsaPublic.n))}\"}}"
+            .ec -> {
+                let size = self.point.count / 2
+                "{{\"crv\":\"{self.crv}\",\"kty\":\"EC\",\"x\":\"{b64.encode(self.point[1:1 + size])}\",\"y\":\"{b64.encode(self.point[1 + size:])}\"}}"
+            }
+        }
+        b64.encode(crypto.sha256(text.bytes()))
+    }
+
+    /// The key from the text of a JWK. RSA keys need at least 2048 bits (`minRsaBits`).
+    static fun fromJwk(text: String, minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        if !jsonscan.noDuplicateKeys(text) {
+            return err(JwtError.malformed("the JWK repeats a member"))
+        }
+        let v = json.decode[json.Value](text).ok() ?? return err(JwtError.malformed("the JWK is not JSON"))
+        Key.fromJwkValue(v, minRsaBits=minRsaBits)
+    }
+
+    /// The key from a parsed JWK.
+    static fun fromJwkValue(v: json.Value, minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        if v.asMap() == nil {
+            return err(JwtError.malformed("a JWK is a JSON object"))
+        }
+        let kty = (v.get("kty") ?? json.Value.null).asStr() ?? return err(JwtError.malformed("the JWK has no `kty`"))
+        let kid = optString(v, "kid") ?? return err(JwtError.malformed("`kid` is not a string"))
+        let algName = optString(v, "alg") ?? return err(JwtError.malformed("`alg` is not a string"))
+        let use = optString(v, "use") ?? return err(JwtError.malformed("`use` is not a string"))
+        var key: Key = Key(kty=KeyType.oct)
+        if kty == "oct" {
+            let k = member(v, "k") ?? return err(JwtError.malformed("the oct key has no valid `k`"))
+            key = Key.hmac(k)
+        } else if kty == "RSA" {
+            let n = member(v, "n") ?? return err(JwtError.malformed("the RSA key has no valid `n`"))
+            let e = member(v, "e") ?? return err(JwtError.malformed("the RSA key has no valid `e`"))
+            let pk = RsaKey(n=stripBytes(n), e=stripBytes(e))
+            checkRsaPublic(pk, minRsaBits)?
+            var priv: RsaPrivate? = nil
+            if v.get("d") != nil {
+                let d = member(v, "d") ?? return err(JwtError.malformed("`d` is not base64url"))
+                let p = member(v, "p") ?? return err(JwtError.invalidKey("an RSA private key needs p, q, dp, dq and qi"))
+                let q = member(v, "q") ?? return err(JwtError.invalidKey("an RSA private key needs p, q, dp, dq and qi"))
+                let dp = member(v, "dp") ?? return err(JwtError.invalidKey("an RSA private key needs p, q, dp, dq and qi"))
+                let dq = member(v, "dq") ?? return err(JwtError.invalidKey("an RSA private key needs p, q, dp, dq and qi"))
+                let qi = member(v, "qi") ?? return err(JwtError.invalidKey("an RSA private key needs p, q, dp, dq and qi"))
+                if v.get("oth") != nil {
+                    return err(JwtError.unsupported("multi-prime RSA keys"))
+                }
+                let rp = RsaPrivate(n=pk.n, e=pk.e, d=stripBytes(d), p=stripBytes(p), q=stripBytes(q), dp=stripBytes(dp), dq=stripBytes(dq), qi=stripBytes(qi))
+                checkRsaPrivate(rp)?
+                priv = some(rp)
+            }
+            key = newRsa(pk, priv)?
+        } else if kty == "EC" {
+            let crv = (v.get("crv") ?? json.Value.null).asStr() ?? return err(JwtError.malformed("the EC key has no `crv`"))
+            let g = ecdsa.group(crv) ?? return err(JwtError.unsupported("the curve `{crv}` (P-256 and P-384 only)"))
+            let x = member(v, "x") ?? return err(JwtError.malformed("the EC key has no valid `x`"))
+            let y = member(v, "y") ?? return err(JwtError.malformed("the EC key has no valid `y`"))
+            if x.count != g.size || y.count != g.size {
+                return err(JwtError.invalidKey("`x` and `y` must be {g.size} bytes for {crv}"))
+            }
+            let point = [UInt8(4)] + x + y
+            if !ecdsa.onCurve(g, point) {
+                return err(JwtError.invalidKey("the point is not on {crv}"))
+            }
+            var d: [UInt8] = []
+            if v.get("d") != nil {
+                d = member(v, "d") ?? return err(JwtError.malformed("`d` is not base64url"))
+                if d.count != g.size || !ecdsa.validScalar(g, d) {
+                    return err(JwtError.invalidKey("`d` must be {g.size} bytes, at least 1 and below the order of {crv}"))
+                }
+                if ecdsa.publicPoint(g, d) != point {
+                    return err(JwtError.invalidKey("`d` does not belong to `x` and `y`"))
+                }
+            }
+            key = Key(kty=KeyType.ec, crv=crv, point=point, d=d, group=some(g))
+        } else if kty == "OKP" {
+            return err(JwtError.unsupported("OKP keys (Ed25519 needs std.crypto support first)"))
+        } else {
+            return err(JwtError.unsupported("the key type `{kty}`"))
+        }
+        if use != "" && use != "sig" && use != "enc" {
+            return err(JwtError.invalidKey("unknown `use`: {use}"))
+        }
+        key.kid = kid
+        key.use = use
+        if algName != "" {
+            // an alg this package does not know is kept as it is: the key can then match nothing
+            key.alg = algName
+        }
+        ok(key)
+    }
+
+    // ---- PEM and DER ----
+
+    /// The first key of PEM text: a `PUBLIC KEY` (SPKI), `RSA PUBLIC KEY`, `RSA PRIVATE KEY`
+    /// (PKCS #1), `EC PRIVATE KEY` (SEC 1), `PRIVATE KEY` (PKCS #8) or `CERTIFICATE` (its
+    /// public key). Encrypted keys are not supported.
+    static fun fromPem(text: String, minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        let blocks = der.pemBlocks(text) ?? return err(JwtError.malformed("the PEM text is not valid"))
+        for b in blocks {
+            if b.label == "PUBLIC KEY" {
+                return Key.fromSpki(b.der, minRsaBits=minRsaBits)
+            }
+            if b.label == "RSA PUBLIC KEY" {
+                return Key.fromPkcs1Public(b.der, minRsaBits=minRsaBits)
+            }
+            if b.label == "RSA PRIVATE KEY" {
+                return Key.fromPkcs1Private(b.der, minRsaBits=minRsaBits)
+            }
+            if b.label == "EC PRIVATE KEY" {
+                return Key.fromSec1(b.der, "")
+            }
+            if b.label == "PRIVATE KEY" {
+                return Key.fromPkcs8(b.der, minRsaBits=minRsaBits)
+            }
+            if b.label == "CERTIFICATE" {
+                return Key.fromCertificate(b.der, minRsaBits=minRsaBits)
+            }
+            if b.label == "ENCRYPTED PRIVATE KEY" || b.label == "ENCRYPTED" {
+                return err(JwtError.unsupported("encrypted private keys"))
+            }
+        }
+        err(JwtError.malformed("no key in the PEM text"))
+    }
+
+    /// The public key of a DER certificate.
+    static fun fromCertificate(cert: [UInt8], minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        let c = x509.parseCert(cert) ?? return err(JwtError.malformed("not a certificate"))
+        if c.keyType == "rsa" {
+            let pk = x509.rsaKey(c)
+            checkRsaPublic(pk, minRsaBits)?
+            return ok(newRsa(RsaKey(n=stripBytes(pk.n), e=stripBytes(pk.e)), nil)?)
+        }
+        if c.keyType == "p256" || c.keyType == "p384" {
+            let crv = if c.keyType == "p256" { "P-256" } else { "P-384" }
+            let g = ecdsa.group(crv) ?? return err(JwtError.unsupported(crv))
+            let pt = x509.ecPoint(c)
+            if !ecdsa.onCurve(g, pt) {
+                return err(JwtError.invalidKey("the point is not on {crv}"))
+            }
+            return ok(Key(kty=KeyType.ec, crv=crv, point=pt, group=some(g)))
+        }
+        err(JwtError.unsupported("the certificate's key type"))
+    }
+
+    /// A SubjectPublicKeyInfo (RFC 5280).
+    static fun fromSpki(b: [UInt8], minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        let bad = JwtError.malformed("not a SubjectPublicKeyInfo")
+        let top = der.element(b, 0, b.count, 0x30) ?? return err(bad)
+        if top.end != b.count {
+            return err(bad)
+        }
+        let kids = der.parts(b, top) ?? return err(bad)
+        if kids.count != 2 {
+            return err(bad)
+        }
+        let algId = der.parts(b, kids[0]) ?? return err(bad)
+        if kids[0].tag != 0x30 || algId.isEmpty || kids[1].tag != 0x03 || kids[1].end - kids[1].start < 1 || b[kids[1].start] != 0 {
+            return err(bad)
+        }
+        let oid = der.oidHex(b, algId[0]) ?? return err(bad)
+        let inner = b[kids[1].start + 1:kids[1].end]
+        if oid == der.OID_RSA {
+            return Key.fromPkcs1Public(inner, minRsaBits=minRsaBits)
+        }
+        if oid == der.OID_EC {
+            if algId.count != 2 {
+                return err(bad)
+            }
+            let curveHex = der.oidHex(b, algId[1]) ?? return err(bad)
+            let crv = der.curveOfOid(curveHex)
+            if crv == "P-521" {
+                return err(JwtError.unsupported("P-521"))
+            }
+            let g = ecdsa.group(crv) ?? return err(JwtError.unsupported("the curve {curveHex}"))
+            if inner.count != 1 + 2 * g.size || inner[0] != 4 {
+                return err(JwtError.unsupported("EC points other than uncompressed ones"))
+            }
+            if !ecdsa.onCurve(g, inner) {
+                return err(JwtError.invalidKey("the point is not on {crv}"))
+            }
+            return ok(Key(kty=KeyType.ec, crv=crv, point=inner, group=some(g)))
+        }
+        if oid == der.OID_ED25519 {
+            return err(JwtError.unsupported("Ed25519 keys (EdDSA is planned)"))
+        }
+        err(JwtError.unsupported("the key algorithm {oid}"))
+    }
+
+    /// An RSAPublicKey (PKCS #1).
+    static fun fromPkcs1Public(b: [UInt8], minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        let bad = JwtError.malformed("not an RSAPublicKey")
+        let top = der.element(b, 0, b.count, 0x30) ?? return err(bad)
+        let kids = der.parts(b, top) ?? return err(bad)
+        if top.end != b.count || kids.count != 2 {
+            return err(bad)
+        }
+        let n = der.intValue(b, kids[0]) ?? return err(bad)
+        let e = der.intValue(b, kids[1]) ?? return err(bad)
+        let pk = RsaKey(n=n, e=e)
+        checkRsaPublic(pk, minRsaBits)?
+        ok(newRsa(pk, nil)?)
+    }
+
+    /// An RSAPrivateKey (PKCS #1).
+    static fun fromPkcs1Private(b: [UInt8], minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        let bad = JwtError.malformed("not an RSAPrivateKey")
+        let top = der.element(b, 0, b.count, 0x30) ?? return err(bad)
+        let kids = der.parts(b, top) ?? return err(bad)
+        if top.end != b.count || kids.count != 9 {
+            return err(bad)
+        }
+        var nums: [[UInt8]] = []
+        for i in 1..<9 {
+            nums.append(der.intValue(b, kids[i]) ?? return err(bad))
+        }
+        if b[kids[0].start] != 0 || kids[0].end - kids[0].start != 1 {
+            return err(bad)
+        }
+        let rp = RsaPrivate(n=nums[0], e=nums[1], d=nums[2], p=nums[3], q=nums[4], dp=nums[5], dq=nums[6], qi=nums[7])
+        checkRsaPublic(rp.publicKey(), minRsaBits)?
+        checkRsaPrivate(rp)?
+        ok(newRsa(rp.publicKey(), some(rp))?)
+    }
+
+    /// An ECPrivateKey (SEC 1, RFC 5915); `curveHint` is the curve OID in hex when the
+    /// structure does not name it (inside a PKCS #8).
+    static fun fromSec1(b: [UInt8], curveHint: String) -> Result[Key, JwtError] {
+        let bad = JwtError.malformed("not an ECPrivateKey")
+        let top = der.element(b, 0, b.count, 0x30) ?? return err(bad)
+        let kids = der.parts(b, top) ?? return err(bad)
+        if top.end != b.count || kids.count < 2 || kids[0].tag != 0x02 || kids[1].tag != 0x04 {
+            return err(bad)
+        }
+        if kids[0].end - kids[0].start != 1 || b[kids[0].start] != 1 {
+            return err(bad)
+        }
+        var curveHex = curveHint
+        var point: [UInt8] = []
+        for i in 2..<kids.count {
+            if kids[i].tag == 0xa0 {
+                let inner = der.element(b, kids[i].start, kids[i].end, 0x06) ?? return err(bad)
+                curveHex = der.oidHex(b, inner) ?? return err(bad)
+            } else if kids[i].tag == 0xa1 {
+                let inner = der.element(b, kids[i].start, kids[i].end, 0x03) ?? return err(bad)
+                if b[inner.start] != 0 {
+                    return err(bad)
+                }
+                point = b[inner.start + 1:inner.end]
+            }
+        }
+        let crv = der.curveOfOid(curveHex)
+        if crv == "P-521" {
+            return err(JwtError.unsupported("P-521"))
+        }
+        let g = ecdsa.group(crv) ?? return err(JwtError.unsupported("the curve `{curveHex}`"))
+        var d = der.content(b, kids[1])
+        if d.count > g.size || d.isEmpty {
+            return err(JwtError.invalidKey("the private scalar has the wrong size"))
+        }
+        while d.count < g.size {
+            d = [0] + d
+        }
+        if !ecdsa.validScalar(g, d) {
+            return err(JwtError.invalidKey("the private scalar is not below the order of the curve"))
+        }
+        let derived = ecdsa.publicPoint(g, d)
+        if derived.isEmpty {
+            return err(JwtError.invalidKey("the private scalar is not valid"))
+        }
+        if !point.isEmpty && point != derived {
+            return err(JwtError.invalidKey("the public point does not belong to the private scalar"))
+        }
+        ok(Key(kty=KeyType.ec, crv=crv, point=derived, d=d, group=some(g)))
+    }
+
+    /// A PrivateKeyInfo (PKCS #8, RFC 5208).
+    static fun fromPkcs8(b: [UInt8], minRsaBits: Int = 2048) -> Result[Key, JwtError] {
+        let bad = JwtError.malformed("not a PrivateKeyInfo")
+        let top = der.element(b, 0, b.count, 0x30) ?? return err(bad)
+        let kids = der.parts(b, top) ?? return err(bad)
+        if top.end != b.count || kids.count < 3 || kids[0].tag != 0x02 || kids[1].tag != 0x30 || kids[2].tag != 0x04 {
+            return err(bad)
+        }
+        let algId = der.parts(b, kids[1]) ?? return err(bad)
+        if algId.isEmpty {
+            return err(bad)
+        }
+        let oid = der.oidHex(b, algId[0]) ?? return err(bad)
+        let inner = der.content(b, kids[2])
+        if oid == der.OID_RSA {
+            return Key.fromPkcs1Private(inner, minRsaBits=minRsaBits)
+        }
+        if oid == der.OID_EC {
+            var hint = ""
+            if algId.count > 1 {
+                hint = der.oidHex(b, algId[1]) ?? ""
+            }
+            return Key.fromSec1(inner, hint)
+        }
+        if oid == der.OID_ED25519 {
+            return err(JwtError.unsupported("Ed25519 keys (EdDSA is planned)"))
+        }
+        err(JwtError.unsupported("the key algorithm {oid}"))
+    }
+
+    /// The key as PEM: a private key as PKCS #8 (`PRIVATE KEY`), a public key as SPKI
+    /// (`PUBLIC KEY`; `includePrivate=false` gives the public key of a private one).
+    fun toPem(includePrivate: Bool = false) -> Result[String, JwtError] {
+        if self.kty == KeyType.oct {
+            return err(JwtError.invalidKey("an HMAC secret has no PEM form"))
+        }
+        if self.kty == KeyType.rsa {
+            let algId = der.sequence([der.oid(der.OID_RSA), [UInt8(5), UInt8(0)]])
+            if includePrivate {
+                let p = self.rsaPrivate ?? return err(JwtError.invalidKey("the key has no private part"))
+                let body = der.sequence([der.smallInt(0), der.integer(p.n), der.integer(p.e), der.integer(p.d), der.integer(p.p), der.integer(p.q), der.integer(p.dp), der.integer(p.dq), der.integer(p.qi)])
+                return ok(der.pem("PRIVATE KEY", der.sequence([der.smallInt(0), algId, der.octets(body)])))
+            }
+            let body = der.sequence([der.integer(self.rsaPublic.n), der.integer(self.rsaPublic.e)])
+            return ok(der.pem("PUBLIC KEY", der.sequence([algId, der.bitString(body)])))
+        }
+        let algId = der.sequence([der.oid(der.OID_EC), der.oid(der.curveOid(self.crv))])
+        if includePrivate {
+            if self.d.isEmpty {
+                return err(JwtError.invalidKey("the key has no private part"))
+            }
+            let body = der.sequence([der.smallInt(1), der.octets(self.d), der.tlv(0xa1, der.bitString(self.point))])
+            return ok(der.pem("PRIVATE KEY", der.sequence([der.smallInt(0), algId, der.octets(body)])))
+        }
+        ok(der.pem("PUBLIC KEY", der.sequence([algId, der.bitString(self.point)])))
+    }
+}
+
+/// The string member `name` of JWK `v`: "" when absent, nil when it is not a string.
+fun optString(v: json.Value, name: String) -> String? {
+    let m = v.get(name) ?? return some("")
+    m.asStr()
+}
+
+/// The base64url member `name` as bytes, nil if absent or not strict base64url.
+fun member(v: json.Value, name: String) -> [UInt8]? {
+    let s = v.get(name)?.asStr()?
+    b64.decode(s)
+}
+
+/// An RSA key with its contexts.
+fun newRsa(pk: RsaKey, priv: RsaPrivate?) -> Result[Key, JwtError] {
+    let pc = rsasign.publicCtx(pk) ?? return err(JwtError.invalidKey("the RSA modulus is not valid"))
+    var qc: PrivateCtx? = nil
+    if let p = priv {
+        qc = some(rsasign.privateCtx(p) ?? return err(JwtError.invalidKey("the RSA primes are not valid")))
+    }
+    ok(Key(kty=KeyType.rsa, rsaPublic=pk, rsaPrivate=priv, rsaPublicCtx=some(pc), rsaPrivateCtx=qc))
+}
+
+fun checkRsaPublic(k: RsaKey, minBits: Int) -> Result[(), JwtError] {
+    let n = stripBytes(k.n)
+    if (n[n.count - 1] & 1) == 0 {
+        return err(JwtError.invalidKey("the RSA modulus is even"))
+    }
+    if rsasign.modulusBits(k) < minBits {
+        return err(JwtError.invalidKey("the RSA key has {rsasign.modulusBits(k)} bits: at least {minBits} are needed"))
+    }
+    if rsasign.modulusBits(k) > 16384 {
+        return err(JwtError.invalidKey("the RSA key is larger than 16384 bits"))
+    }
+    let e = stripBytes(k.e)
+    if e.count > 4 || (e.count == 1 && e[0] < 3) || (e[e.count - 1] & 1) == 0 {
+        return err(JwtError.invalidKey("the RSA public exponent is not valid"))
+    }
+    ok(())
+}
+
+fun checkRsaPrivate(k: RsaPrivate) -> Result[(), JwtError] {
+    if !rsasign.consistent(k) {
+        return err(JwtError.invalidKey("the RSA private key is inconsistent (p * q is not n, or the primes are not half the size of n)"))
+    }
+    ok(())
+}
+
+/// A new RSA key of `bits` bits (2048 or more, a multiple of 128), e = 65537. Takes a
+/// while: about a second for 2048 bits.
+public fun generateRsa(bits: Int = 2048, kid: String = "") -> Result[Key, JwtError] {
+    let p = rsasign.generate(bits) ?? return err(JwtError.invalidKey("RSA keys need a multiple of 128 bits, at least 2048"))
+    var k = newRsa(p.publicKey(), some(p))?
+    k.kid = kid
+    ok(k)
+}
+
+/// A new EC key on `crv` (`P-256` or `P-384`).
+public fun generateEc(crv: String = "P-256", kid: String = "") -> Result[Key, JwtError] {
+    let g = ecdsa.group(crv) ?? return err(JwtError.unsupported("the curve `{crv}` (P-256 and P-384 only)"))
+    let d = ecdsa.newPrivate(g)
+    ok(Key(kty=KeyType.ec, kid=kid, crv=crv, point=ecdsa.publicPoint(g, d), d=d, group=some(g)))
+}
+
+/// A new random HMAC key for `a` (as long as the hash output, which RFC 7518 asks for).
+public fun generateHmac(a: Alg = Alg.hs256, kid: String = "") -> Key {
+    let n = if a.minSecret() == 0 { 32 } else { a.minSecret() }
+    Key(kty=KeyType.oct, kid=kid, secret=crypto.randomBytes(n))
+}
+
+/// A JSON Web Key Set (RFC 7517 §5): keys to look up by `kid`.
+public struct KeySet {
+    /// the keys that could be read
+    public keys: [Key]
+    /// why each key of the document that was left out was left out (an unsupported `kty`
+    /// or curve, a key too short): RFC 7517 §5 says to ignore such keys
+    public skipped: [String]
+
+    /// The set of a JWKS document (`{"keys": [...]}`).
+    static fun parse(text: String, minRsaBits: Int = 2048) -> Result[KeySet, JwtError] {
+        if text.bytes().count > 1048576 {
+            return err(JwtError.tooLarge("a key set of more than 1 MiB"))
+        }
+        if !jsonscan.noDuplicateKeys(text) {
+            return err(JwtError.malformed("the JWKS is not JSON or repeats a member"))
+        }
+        let v = json.decode[json.Value](text).ok() ?? return err(JwtError.malformed("the JWKS is not JSON"))
+        let list = v.get("keys")?.asList() ?? return err(JwtError.malformed("the JWKS has no `keys` list"))
+        var keys: [Key] = []
+        var skipped: [String] = []
+        for item in list {
+            when Key.fromJwkValue(item, minRsaBits=minRsaBits) {
+                ok(k) -> keys.append(k)
+                err(e) -> {
+                    skipped.append(e.message())
+                }
+            }
+        }
+        ok(KeySet(keys=keys, skipped=skipped))
+    }
+
+    /// The key with this `kid`, or nil.
+    fun find(kid: String) -> Key? {
+        for k in self.keys {
+            if k.kid == kid {
+                return some(k)
+            }
+        }
+        nil
+    }
+
+    /// The set as a JWKS document: public keys only, unless `includePrivate`.
+    fun toJwks(includePrivate: Bool = false) -> Result[String, JwtError] {
+        var items: [String] = []
+        for k in self.keys {
+            if k.kty == KeyType.oct && !includePrivate {
+                continue
+            }
+            items.append(k.toJwk(includePrivate=includePrivate)?)
+        }
+        ok("{{\"keys\":[" + items.join(",") + "]}}")
+    }
+}
+
+/// The signature of `input` by `key` with algorithm `a`: the raw bytes (for ES*, R || S).
+public fun signBytes(key: Key, a: Alg, input: [UInt8]) -> Result[[UInt8], JwtError] {
+    key.check(a, true)?
+    if a.isHmac() {
+        return ok(crypto.hmac(a.digest(), key.secret, input))
+    }
+    if a.isRsa() {
+        let priv = key.rsaPrivate ?? return err(JwtError.invalidKey("a private key is needed to sign"))
+        let pc = key.rsaPublicCtx ?? return err(JwtError.invalidKey("the RSA key has no context"))
+        let qc = key.rsaPrivateCtx ?? return err(JwtError.invalidKey("the RSA key has no context"))
+        let digest = hashOf(a.digest(), input)
+        let sig = if a.isPss() { rsasign.signPss(priv, pc, qc, a.digest(), digest) } else { rsasign.signPkcs1(priv, pc, qc, a.digest(), digest) }
+        return sig.orErr(JwtError.invalidKey("the RSA key cannot sign (inconsistent private key)"))
+    }
+    if a.isEc() {
+        let g = key.group ?? return err(JwtError.unsupported("the curve {key.crv}"))
+        let sig = ecdsa.sign(g, key.d, hashOf(a.digest(), input))
+        return sig.orErr(JwtError.invalidKey("the EC private key is not valid"))
+    }
+    // none
+    ok([])
+}
+
+/// Checks that `sig` is the signature of `input` by `key` with `a`: `ok(())`, or
+/// `err(.badSignature)`; an unusable key is `err(.invalidKey)` or `err(.wrongAlgorithm)`.
+public fun verifyBytes(key: Key, a: Alg, input: [UInt8], sig: [UInt8]) -> Result[(), JwtError] {
+    key.check(a, false)?
+    var good = false
+    if a.isHmac() {
+        good = crypto.equal(crypto.hmac(a.digest(), key.secret, input), sig)
+    } else if a.isRsa() {
+        let pc = key.rsaPublicCtx ?? return err(JwtError.invalidKey("the RSA key has no context"))
+        let digest = hashOf(a.digest(), input)
+        good = if a.isPss() { rsasign.verifyPss(pc, a.digest(), digest, sig) } else { rsasign.verifyPkcs1(pc, a.digest(), digest, sig) }
+    } else if a.isEc() {
+        let g = key.group ?? return err(JwtError.unsupported("the curve {key.crv}"))
+        good = ecdsa.verify(g, key.point, hashOf(a.digest(), input), sig)
+    }
+    if !good {
+        return err(JwtError.badSignature)
+    }
+    ok(())
+}
+
+/// The current time, seconds since 1970.
+public fun now() -> Int = Int(time.now())
+
+/// The JOSE header of a token.
+public struct Header {
+    /// `alg`
+    public alg: String
+    /// `kid`, or ""
+    public kid: String
+    /// `typ`, or ""
+    public typ: String
+    /// `cty`, or ""
+    public cty: String
+    /// the names in `crit`
+    public crit: [String]
+    /// the header's JSON text
+    public raw: String
+
+    /// The header member `name` (any JSON value), or nil.
+    fun get(name: String) -> json.Value? {
+        let v = json.decode[json.Value](self.raw).ok()?
+        v.get(name)
+    }
+}
+
+/// A token that passed every check, with its header and its claims as `T`.
+public struct Token[T] {
+    /// the JOSE header
+    public header: Header
+    /// the claims, read into `T`
+    public claims: T
+}
+
+/// The members of the payload that every check reads, as strings and as bytes: `exp`, `nbf`,
+/// `iat`, `iss`, `sub`, `aud`.
+const CLAIM_WANT: [String] = ["exp", "nbf", "iat", "iss", "sub", "aud"]
+const CLAIM_NAMES: [[UInt8]] = [[101, 120, 112], [110, 98, 102], [105, 97, 116], [105, 115, 115], [115, 117, 98], [97, 117, 100]]
+
+/// The members of the header that are read: `alg`, `kid`, `typ`, `cty`, `crit`.
+const HEADER_NAMES: [[UInt8]] = [[97, 108, 103], [107, 105, 100], [116, 121, 112], [99, 116, 121], [99, 114, 105, 116]]
+
+/// `{{"alg":"…","typ":"JWT"}}` encoded, for each algorithm in the order of `Alg.index`.
+const JWT_HEADERS: [String] = ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJSUzM4NCIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9", "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCJ9"]
+
+/// Registered header names that `crit` must not list (RFC 7515 §4.1.11).
+const REGISTERED_HEADERS: [String] = ["alg", "jku", "jwk", "kid", "x5u", "x5c", "x5t", "x5t#S256", "typ", "cty", "crit", "enc", "zip"]
+
+/// What a [Verifier] needs to accept a token.
+public struct Verifier {
+    /// the algorithms accepted; the token's `alg` must be one of them. `Alg.none` here (and
+    /// only here) accepts unsigned tokens.
+    public algs: [Alg]
+    /// the keys: a token is checked with the one whose `kid` it names, or, without a `kid`,
+    /// with each key that fits the algorithm
+    public keys: [Key]
+    /// seconds of clock difference tolerated for `exp`, `nbf` and `iat`
+    public leeway: Int = 0
+    /// the time to use, seconds since 1970; 0: the clock
+    public at: Int = 0
+    /// a clock, used when `at` is 0 and it is set
+    public clock: (() -> Int)? = nil
+    /// accepted issuers; empty: `iss` is not checked
+    public issuers: [String] = []
+    /// accepted audiences: the token's `aud` (a string or a list) must contain one of them.
+    /// Empty: a token that has an `aud` is refused, unless `ignoreAudience`
+    public audiences: [String] = []
+    /// accept a token that has an `aud` although no audience is named (default: refuse)
+    public ignoreAudience: Bool = false
+    /// the expected `sub`, or "" for any
+    public subject: String = ""
+    /// claims that must be present; `exp` by default, so a token that never expires is
+    /// refused (`required=[]` accepts it)
+    public required: [String] = ["exp"]
+    /// when set, `nbf` is checked if present (default); false skips it
+    public checkNotBefore: Bool = true
+    /// check that `iat` is not in the future
+    public checkIssuedAt: Bool = false
+    /// the longest age in seconds since `iat` (0: no limit); the token must have an `iat`
+    public maxAge: Int = 0
+    /// the expected `typ` (compared without case, a `application/` prefix ignored), or ""
+    public typ: String = ""
+    /// the expected `cty`, or ""
+    public cty: String = ""
+    /// the `crit` header names the program understands
+    public understood: [String] = []
+    /// the longest token accepted, in bytes
+    public maxTokenSize: Int = 16384
+    /// the longest header, in bytes (after decoding)
+    public maxHeaderSize: Int = 4096
+
+    /// The time the checks use.
+    fun time() -> Int {
+        if self.at != 0 {
+            return self.at
+        }
+        if let c = self.clock {
+            return c()
+        }
+        now()
+    }
+
+    /// Checks `token` with the verifier's keys and returns its claims as `T` (any type with
+    /// `@derive(Json)`, or `[String: json.Value]`).
+    fun verify[T: Json](token: String) -> Result[Token[T], JwtError] = self.verifyWith[T](token, self.keys)
+
+    /// The same with `keys` instead of the verifier's own (a set fetched meanwhile).
+    fun verifyWith[T: Json](token: String, keys: [Key]) -> Result[Token[T], JwtError] {
+        let p = self.check(token, keys)?
+        let claims = json.decode[T](p.payload).ok() ?? return err(JwtError.claims("the claims do not have the expected shape"))
+        ok(Token(header=p.header, claims=claims))
+    }
+
+    /// Everything but the typed claims: the JWS (see `verifyJws`), then the payload as a
+    /// JSON object and the registered claims.
+    @allow(slow)
+    fun check(token: String, keys: [Key]) -> Result[Parsed, JwtError] {
+        let j = self.checkJws(token, keys)?
+        let payload = net.text(j.payload) ?? return err(JwtError.malformed("the payload is not UTF-8"))
+        // the registered claims, then the ones the verifier requires
+        var want = CLAIM_WANT
+        var names = CLAIM_NAMES
+        for r in self.required {
+            if !want.contains(r) {
+                want.append(r)
+                names.append(r.bytes())
+            }
+        }
+        let top = jsonscan.scanNames(j.payload, 0, j.payload.count, names)
+        if !top.ok {
+            return err(JwtError.malformed("the payload is not a JSON object, repeats a key, or is nested too deeply"))
+        }
+        self.checkClaims(j.header, j.payload, top.ranges, want)?
+        ok(Parsed(header=j.header, payload=payload))
+    }
+
+    /// Checks the signature of a JWS in compact form whose payload is any bytes (RFC 7515):
+    /// size, structure, header, algorithm, `crit`, key and signature; the payload is
+    /// returned, not parsed.
+    fun verifyJws(token: String) -> Result[Jws, JwtError] = self.checkJws(token, self.keys)
+
+    fun checkJws(token: String, keys: [Key]) -> Result[Jws, JwtError] {
+        let b = token.bytes()
+        if b.count > self.maxTokenSize {
+            return err(JwtError.tooLarge("the token has {b.count} bytes, the limit is {self.maxTokenSize}"))
+        }
+        // header . payload . signature
+        var d0 = -1
+        var d1 = -1
+        var dots = 0
+        for i in 0..<b.count {
+            if b[i] == 46 {
+                if dots == 0 {
+                    d0 = i
+                } else if dots == 1 {
+                    d1 = i
+                }
+                dots += 1
+                if dots > 4 {
+                    break
+                }
+            }
+        }
+        if dots == 4 {
+            return err(JwtError.unsupported("JWE tokens (five parts)"))
+        }
+        if dots != 2 {
+            return err(JwtError.malformed("a JWS has three parts separated by dots"))
+        }
+        if d0 == 0 {
+            return err(JwtError.malformed("the header is empty"))
+        }
+        if d0 > self.maxHeaderSize * 4 / 3 + 4 {
+            return err(JwtError.tooLarge("the header is longer than {self.maxHeaderSize} bytes"))
+        }
+        let headerBytes = b64.decodeRange(b, 0, d0) ?? return err(JwtError.malformed("the header is not base64url"))
+        let payloadBytes = b64.decodeRange(b, d0 + 1, d1) ?? return err(JwtError.malformed("the payload is not base64url"))
+        let sig = b64.decodeRange(b, d1 + 1, b.count) ?? return err(JwtError.malformed("the signature is not base64url"))
+        let header = parseHeader(headerBytes, self.maxHeaderSize)?
+
+        // the algorithm: the header's, if the verifier accepts it
+        let a = Alg.parse(header.alg) ?? return err(JwtError.unsupportedAlgorithm(header.alg))
+        var accepted = false
+        for x in self.algs {
+            if x == a {
+                accepted = true
+            }
+        }
+        if !accepted {
+            return err(JwtError.wrongAlgorithm("{header.alg} is not one of the accepted algorithms"))
+        }
+        if !header.crit.isEmpty {
+            self.checkCrit(header)?
+        }
+        if a == Alg.none {
+            if !sig.isEmpty {
+                return err(JwtError.malformed("an unsigned token has an empty signature"))
+            }
+        } else {
+            self.checkSignature(a, header, keys, b[0:d1], sig)?
+        }
+        ok(Jws(header=header, payload=payloadBytes))
+    }
+
+    fun checkCrit(h: Header) -> Result[(), JwtError] {
+        for name in h.crit {
+            if REGISTERED_HEADERS.contains(name) {
+                return err(JwtError.criticalHeader("`crit` lists the registered header `{name}`"))
+            }
+            if h.get(name) == nil {
+                return err(JwtError.criticalHeader("`crit` lists `{name}`, which the header does not have"))
+            }
+            if !self.understood.contains(name) {
+                return err(JwtError.criticalHeader("the header `{name}` is critical and not understood"))
+            }
+        }
+        ok(())
+    }
+
+    fun checkSignature(a: Alg, h: Header, keys: [Key], input: [UInt8], sig: [UInt8]) -> Result[(), JwtError] {
+        var candidates: [Key] = []
+        for k in keys {
+            if h.kid != "" && k.kid != h.kid {
+                continue
+            }
+            if !k.fits(a) {
+                continue
+            }
+            candidates.append(k)
+        }
+        if candidates.isEmpty {
+            if h.kid != "" {
+                return err(JwtError.keyNotFound("no {a.name()} key with kid `{h.kid}`"))
+            }
+            return err(JwtError.keyNotFound("no key for {a.name()}"))
+        }
+        var last = JwtError.badSignature
+        for k in candidates {
+            when verifyBytes(k, a, input, sig) {
+                ok(_) -> return ok(())
+                err(e) -> {
+                    last = e
+                }
+            }
+        }
+        err(last)
+    }
+
+    /// The registered claims, from where the scan found them in `b`; `want[i]` is the name whose
+    /// value is `r[2i]..<r[2i + 1]`.
+    fun checkClaims(h: Header, b: [UInt8], r: [Int], want: [String]) -> Result[(), JwtError] {
+        let t = self.time()
+        let lw = self.leeway
+        for name in self.required {
+            let i = want.indexOf(name) ?? 0
+            if r[2 * i] < 0 || jsonscan.isNull(b, r[2 * i], r[2 * i + 1]) {
+                return err(JwtError.missingClaim(name))
+            }
+        }
+        if r[0] >= 0 {
+            let x = jsonscan.numberAt(b, r[0], r[1]) ?? return err(JwtError.badClaim("`exp` is not a number"))
+            if Double(t - lw) >= x {
+                return err(JwtError.expired(Int(x)))
+            }
+        }
+        if self.checkNotBefore && r[2] >= 0 {
+            let x = jsonscan.numberAt(b, r[2], r[3]) ?? return err(JwtError.badClaim("`nbf` is not a number"))
+            if Double(t + lw) < x {
+                return err(JwtError.notYetValid(Int(x)))
+            }
+        }
+        var iat = 0.0
+        if r[4] >= 0 {
+            iat = jsonscan.numberAt(b, r[4], r[5]) ?? return err(JwtError.badClaim("`iat` is not a number"))
+            if self.checkIssuedAt && Double(t + lw) < iat {
+                return err(JwtError.notYetValid(Int(iat)))
+            }
+        }
+        if self.maxAge > 0 {
+            if r[4] < 0 {
+                return err(JwtError.missingClaim("iat"))
+            }
+            if Double(t - lw - self.maxAge) > iat {
+                return err(JwtError.tooOld(Int(iat)))
+            }
+        }
+        if !self.issuers.isEmpty {
+            if r[6] < 0 {
+                return err(JwtError.badIssuer("the token has no `iss`"))
+            }
+            let iss = jsonscan.stringAt(b, r[6], r[7]) ?? return err(JwtError.badIssuer("`iss` is not a string"))
+            if !self.issuers.contains(iss) {
+                return err(JwtError.badIssuer(iss))
+            }
+        }
+        if r[10] >= 0 {
+            if !self.ignoreAudience {
+                var names: [String] = []
+                if b[r[10]] == 34 {
+                    names.append(jsonscan.stringAt(b, r[10], r[11]) ?? return err(JwtError.badClaim("`aud` is not a valid string")))
+                } else if b[r[10]] == 91 {
+                    let text = net.text(b, r[10], r[11]) ?? ""
+                    names = stringList(text) ?? return err(JwtError.badClaim("`aud` has an element that is not a string"))
+                } else {
+                    return err(JwtError.badClaim("`aud` is not a string or a list of strings"))
+                }
+                var found = false
+                for n in names {
+                    if self.audiences.contains(n) {
+                        found = true
+                    }
+                }
+                if !found {
+                    return err(JwtError.badAudience(names.join(",")))
+                }
+            }
+        } else if !self.audiences.isEmpty && !self.ignoreAudience {
+            return err(JwtError.badAudience("the token has no `aud`"))
+        }
+        if self.subject != "" {
+            if r[8] < 0 {
+                return err(JwtError.badSubject("the token has no `sub`"))
+            }
+            let s = jsonscan.stringAt(b, r[8], r[9]) ?? return err(JwtError.badSubject("`sub` is not a string"))
+            if s != self.subject {
+                return err(JwtError.badSubject(s))
+            }
+        }
+        if self.typ != "" && normalType(h.typ) != normalType(self.typ) {
+            return err(JwtError.badType("typ `{h.typ}`, expected `{self.typ}`"))
+        }
+        if self.cty != "" && normalType(h.cty) != normalType(self.cty) {
+            return err(JwtError.badType("cty `{h.cty}`, expected `{self.cty}`"))
+        }
+        ok(())
+    }
+}
+
+/// A JWS whose signature was checked: the header and the payload bytes.
+public struct Jws {
+    /// the JOSE header
+    public header: Header
+    /// the payload bytes
+    public payload: [UInt8]
+}
+
+/// What `check` found: the header and the payload text.
+public struct Parsed {
+    /// the JOSE header
+    public header: Header
+    /// the payload text
+    public payload: String
+}
+
+/// A media type as RFC 7515 §4.1.9 compares it: lower case, `application/` left out.
+fun normalType(s: String) -> String {
+    let l = s.lowercased()
+    if l.startsWith("application/") {
+        return l[12:]
+    }
+    l
+}
+
+/// The strings of a JSON array of strings, nil if it is anything else.
+fun stringList(text: String) -> [String]? = json.decode[[String]](text).ok()
+
+/// Reads the header JSON.
+fun parseHeader(bytes: [UInt8], limit: Int) -> Result[Header, JwtError] {
+    if bytes.count > limit {
+        return err(JwtError.tooLarge("the header has {bytes.count} bytes, the limit is {limit}"))
+    }
+    let headerText = net.text(bytes) ?? return err(JwtError.malformed("the header is not UTF-8"))
+    let top = jsonscan.scanNames(bytes, 0, bytes.count, HEADER_NAMES)
+    if !top.ok {
+        return err(JwtError.malformed("the header is not a JSON object, repeats a key, or is nested too deeply"))
+    }
+    let r = top.ranges
+    if r[0] < 0 {
+        return err(JwtError.malformed("the header has no `alg`"))
+    }
+    let algName = jsonscan.stringAt(bytes, r[0], r[1]) ?? return err(JwtError.malformed("`alg` is not a string"))
+    var kid = ""
+    var typ = ""
+    var cty = ""
+    if r[2] >= 0 {
+        kid = jsonscan.stringAt(bytes, r[2], r[3]) ?? return err(JwtError.malformed("`kid` is not a string"))
+    }
+    if r[4] >= 0 {
+        typ = jsonscan.stringAt(bytes, r[4], r[5]) ?? return err(JwtError.malformed("`typ` is not a string"))
+    }
+    if r[6] >= 0 {
+        cty = jsonscan.stringAt(bytes, r[6], r[7]) ?? return err(JwtError.malformed("`cty` is not a string"))
+    }
+    var crit: [String] = []
+    if r[8] >= 0 {
+        let critText = net.text(bytes, r[8], r[9]) ?? ""
+        let list = stringList(critText) ?? return err(JwtError.criticalHeader("`crit` is not a list of strings"))
+        if list.isEmpty {
+            return err(JwtError.criticalHeader("`crit` is empty"))
+        }
+        crit = list
+    }
+    ok(Header(alg=algName, kid=kid, typ=typ, cty=cty, crit=crit, raw=headerText))
+}
+
+// ---- fetching a key set ----
+
+/// What a [JwksClient] remembers.
+struct JwksState {
+    keys: [Key] = []
+    /// when the keys were fetched (seconds since 1970), 0 for never
+    fetched: Double = 0.0
+    /// when a fetch was last tried, 0 for never
+    tried: Double = 0.0
+}
+
+/// Keys fetched from a JWKS URL (`https://issuer/.well-known/jwks.json`) and kept: a copy
+/// younger than `ttl` is used without asking again; a token whose `kid` is not in the copy
+/// makes one new request, but not more than one per `minRefresh` seconds, so tokens with
+/// invented `kid`s cannot make the program hammer the issuer. When a new request fails
+/// the old copy is used (and the error is only seen when there is none). Share one client
+/// between tasks.
+public class JwksClient {
+    let url: String
+    let ttl: Double
+    let minRefresh: Double
+    let timeout: Double
+    let minRsaBits: Int
+    let state: Mutex[JwksState] = Mutex(JwksState())
+
+    /// Fetches the document and replaces the copy.
+    fun refresh() -> Result[(), JwtError] {
+        let t = time.now()
+        self.state.with { inout s -> s.tried = t }
+        // (the result goes in a variable: calling `.ok()` on the call itself leaks the error)
+        let got = http.get(self.url, headers=["accept": "application/json"], timeout=self.timeout)
+        var reached: http.Response? = nil
+        var why = ""
+        when got {
+            ok(resp) -> {
+                reached = some(resp)
+            }
+            err(e) -> {
+                why = e.message()
+            }
+        }
+        let r = reached ?? return err(JwtError.fetch("{self.url} could not be reached: {why}"))
+        if !r.isSuccess() {
+            return err(JwtError.fetch("{self.url} answered {r.status}"))
+        }
+        if r.body.count > 1048576 {
+            return err(JwtError.fetch("{self.url} sent more than 1 MiB"))
+        }
+        let text = net.text(r.body) ?? return err(JwtError.fetch("{self.url} did not send UTF-8"))
+        let set = KeySet.parse(text, minRsaBits=self.minRsaBits)?
+        // (the list is changed in place: assigning a new one to a field inside `with` leaks
+        // the old one in suraes 0.3)
+        self.state.with { inout s ->
+            s.keys.clear()
+            s.keys.addAll(set.keys)
+            s.fetched = t
+        }
+        ok(())
+    }
+
+    /// The keys, fetched when there is no copy or it is older than `ttl`.
+    fun keys() -> Result[[Key], JwtError] {
+        let t = time.now()
+        let have = self.state.with { s -> (s.keys, s.fetched) }
+        if have.1 > 0.0 && t - have.1 < self.ttl {
+            return ok(have.0)
+        }
+        when self.refresh() {
+            ok(_) -> {}
+            err(e) -> {
+                if have.1 > 0.0 {
+                    return ok(have.0)
+                }
+                return err(e)
+            }
+        }
+        ok(self.state.with { s -> s.keys })
+    }
+
+    /// The keys for a token whose header says `kid`: the copy, or after one new request (if
+    /// `minRefresh` has passed) the new copy.
+    fun keysFor(kid: String) -> Result[[Key], JwtError] {
+        var ks = self.keys()?
+        if kid == "" {
+            return ok(ks)
+        }
+        for k in ks {
+            if k.kid == kid {
+                return ok(ks)
+            }
+        }
+        let t = time.now()
+        let tried = self.state.with { s -> s.tried }
+        if t - tried >= self.minRefresh {
+            when self.refresh() {
+                ok(_) -> {
+                    ks = self.state.with { s -> s.keys }
+                }
+                err(_) -> {}
+            }
+        }
+        ok(ks)
+    }
+
+    /// Checks `token` with `verifier` (its algorithms and claim checks) and the keys of the
+    /// set: the verifier's own `keys` are not used.
+    fun verify[T: Json](verifier: Verifier, token: String) -> Result[Token[T], JwtError] {
+        let p = peek(token)?
+        let ks = self.keysFor(p.header.kid)?
+        verifier.verifyWith[T](token, ks)
+    }
+}
+
+/// A client for the key set at `url`.
+public fun jwksClient(url: String, ttl: Double = 300.0, minRefresh: Double = 10.0, timeout: Double = 10.0, minRsaBits: Int = 2048) -> JwksClient = JwksClient(url=url, ttl=ttl, minRefresh=minRefresh, timeout=timeout, minRsaBits=minRsaBits)
+
+// ---- signing ----
+
+/// A token with `claims` (a struct with `@derive(Json)`, or `[String: json.Value]`) signed by `key`
+/// with `a`. The header has `alg`, `typ` (`JWT`; "" leaves it out), `cty` and `kid` (the
+/// key's, unless `kid` is given) and the members of `headers`.
+public fun sign[T: Json](claims: T, key: Key, a: Alg, kid: String = "", typ: String = "JWT", cty: String = "", headers: [String: json.Value] = [:]) -> Result[String, JwtError] {
+    let payload = json.encode(claims)
+    if !payload.startsWith("{{") {
+        return err(JwtError.claims("the claims must be a JSON object (a struct or a map)"))
+    }
+    if a == Alg.none {
+        return err(JwtError.unsupported("signing with alg none: write the token yourself if you must"))
+    }
+    var headerPart = ""
+    let k = if kid != "" { kid } else { key.kid }
+    if typ == "JWT" && cty == "" && k == "" && headers.isEmpty {
+        // the usual header, already encoded
+        headerPart = JWT_HEADERS[a.index()]
+    } else {
+        var h: [String] = ["\"alg\":\"{a.name()}\""]
+        if typ != "" {
+            h.append("\"typ\":{json.encode(typ)}")
+        }
+        if cty != "" {
+            h.append("\"cty\":{json.encode(cty)}")
+        }
+        if k != "" {
+            h.append("\"kid\":{json.encode(k)}")
+        }
+        var names: [String] = []
+        for (name, _) in headers {
+            names.append(name)
+        }
+        names.sort()
+        for name in names {
+            if name == "alg" || name == "typ" || name == "cty" || name == "kid" {
+                return err(JwtError.claims("the header `{name}` is set by sign's own arguments"))
+            }
+            h.append("{json.encode(name)}:{json.encode(headers[name])}")
+        }
+        let header = "{{" + h.join(",") + "}}"
+        headerPart = b64.encode(header.bytes())
+    }
+    let input = headerPart + "." + b64.encode(payload.bytes())
+    let sig = signBytes(key, a, input.bytes())?
+    ok(input + "." + b64.encode(sig))
+}
+
+/// The same as `sign` for a token whose header and payload text you wrote yourself.
+public fun signRaw(header: String, payload: String, key: Key, a: Alg) -> Result[String, JwtError] {
+    let input = b64.encode(header.bytes()) + "." + b64.encode(payload.bytes())
+    let sig = signBytes(key, a, input.bytes())?
+    ok(input + "." + b64.encode(sig))
+}
+
+/// Checks `token` with `key` and the accepted algorithms `algs`, and the default claim
+/// checks (`exp` required); for more, make a [Verifier].
+public fun verify[T: Json](token: String, key: Key, algs: [Alg]) -> Result[Token[T], JwtError] {
+    let v = Verifier(algs=algs, keys=[key])
+    v.verify[T](token)
+}
+
+/// The header and the payload text of a token WITHOUT checking anything: to read the
+/// `kid` or the issuer before choosing a key. Never trust what it returns.
+public fun peek(token: String) -> Result[Parsed, JwtError] {
+    let parts = token.split(".")
+    if parts.count != 3 {
+        return err(JwtError.malformed("a JWS has three parts separated by dots"))
+    }
+    let h = b64.decode(parts[0]) ?? return err(JwtError.malformed("the header is not base64url"))
+    let p = b64.decode(parts[1]) ?? return err(JwtError.malformed("the payload is not base64url"))
+    let header = parseHeader(h, 4096)?
+    let payload = net.text(p) ?? return err(JwtError.malformed("the payload is not UTF-8"))
+    ok(Parsed(header=header, payload=payload))
+}

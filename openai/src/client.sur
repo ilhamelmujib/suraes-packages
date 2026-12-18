@@ -1,0 +1,467 @@
+// The client: settings, requests with retries, and the calls of the API.
+import std.env
+import std.fs
+import std.json
+import std.net
+import std.random
+import std.time
+import std.x509
+import errors.{OpenAIError, ApiError, RateLimit}
+import http.{Transport, Settings, Url, Response, parseUrl}
+import retry.{retryable, backoffDelay, rateLimitOf, rateLimitOfResponse}
+import sse.{SseParser}
+import stream.{Canceller, EventStream, ChatStream, ChatAccumulator, streamError, textOf}
+import tools.{ToolSet, ToolRun, runLoop}
+import embed.{parseEmbeddings}
+import fastjson.{Cur, cursor, cursorFor, fastChunk, fastCompletion}
+import types.{ChatRequest, ChatCompletion, CompletionRequest, Completion, EmbeddingRequest, EmbeddingResponse, ChatChunk, ResponseFormat, Model, ModelList, Moderation, ResponsesRequest, ModelResponse, ResponseCall, Message}
+import wirejson.{chatBody, completionBody, embeddingBody, moderationBody, responsesBody, quoted}
+
+/// The settings of a client.
+public struct Config {
+    /// The API's address up to the version: `https://api.openai.com/v1`,
+    /// `http://127.0.0.1:8080/v1` (`suraes serve`), `http://localhost:11434/v1` (Ollama).
+    public baseUrl: String = "https://api.openai.com/v1"
+    /// The key; sent as `Authorization: Bearer …` (empty: none, for local servers).
+    public apiKey: String = ""
+    /// Sends the key as the `api-key` header instead (Azure OpenAI).
+    public azureStyle: Bool = false
+    /// The `OpenAI-Organization` header (empty: none).
+    public organization: String = ""
+    /// The `OpenAI-Project` header (empty: none).
+    public project: String = ""
+    /// More headers for every request.
+    public headers: [String: String] = [:]
+    /// Query parameters for every request (Azure: `api-version`).
+    public query: [String: String] = [:]
+    /// Seconds to wait for the connection.
+    public connectTimeout: Double = 10.0
+    /// Seconds to wait for each read: the longest quiet time of an answer.
+    public readTimeout: Double = 600.0
+    /// Seconds for a whole request, retries included (0: no limit).
+    public totalTimeout: Double = 0.0
+    /// How many times to try again after a connection error, a 408, 409, 429 or 5xx.
+    public maxRetries: Int = 2
+    /// The first wait between tries, in seconds (doubled each time).
+    public retryInitialDelay: Double = 0.5
+    /// The longest wait between tries.
+    public retryMaxDelay: Double = 8.0
+    /// A file of PEM certificates to trust instead of the system's (empty: the system's).
+    public caFile: String = ""
+    /// Skips the check of the server's certificate. Only for a server of your own.
+    public insecure: Bool = false
+    /// The `User-Agent`.
+    public userAgent: String = "suraes-openai/0.1.0"
+    /// How many idle connections to keep for the server.
+    public maxIdleConnections: Int = 64
+}
+
+/// The settings that the environment gives: `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+/// `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`.
+public fun configFromEnv() -> Config {
+    var c = Config()
+    if let some(k) = env.var("OPENAI_API_KEY") {
+        c.apiKey = k
+    }
+    if let some(u) = env.var("OPENAI_BASE_URL") {
+        if !u.isEmpty {
+            c.baseUrl = u
+        }
+    }
+    if let some(o) = env.var("OPENAI_ORG_ID") {
+        c.organization = o
+    }
+    if let some(p) = env.var("OPENAI_PROJECT_ID") {
+        c.project = p
+    }
+    c
+}
+
+/// What an exchange gave: the head, the body (not for a stream) or the response (for one).
+struct Exec {
+    status: Int
+    body: [UInt8]
+    /// The answer: its head (for a stream, also what is left to read).
+    response: Response
+    attempts: Int
+}
+
+fun noFast[T](c: Cur) -> T? = nil
+
+/// A structured answer: the value decoded from the model's text, and the completion
+/// it came from.
+public struct Parsed[T] {
+    /// The value.
+    public value: T
+    /// The completion.
+    public completion: ChatCompletion
+}
+
+/// A client of an OpenAI-compatible API. Tasks may share it: each request takes a
+/// connection of the pool for itself.
+public class Client {
+    /// The settings.
+    public let config: Config
+    /// The connections.
+    public let transport: Transport
+    let base: Url
+    let basePath: String
+    let fixed: [String: String]
+    let queryText: String
+    let template: Cur
+
+    /// A page of a request: sends `method path` with `body`, trying again as the
+    /// settings say. With `stream`, the answer's body is left to read on the response.
+    fun execute(method: String, path: String, body: [UInt8], stream: Bool) -> Result[Exec, OpenAIError] {
+        let url = Url(secure=base.secure, host=base.host, port=base.port, target=basePath + path + queryText)
+        let startedAt = time.now()
+        let deadline = if config.totalTimeout > 0.0 { startedAt + config.totalTimeout } else { 0.0 }
+        var attempt = 0
+        loop {
+            let r = once(method, url, body, stream, startedAt)
+            when r {
+                ok(x) -> {
+                    var out = x
+                    out.attempts = attempt
+                    return ok(out)
+                }
+                err(e) -> {
+                    if attempt >= config.maxRetries || !retryable(e) {
+                        return err(e)
+                    }
+                    var rate = RateLimit()
+                    if let some(a) = e.apiError() {
+                        rate = a.rateLimit
+                    }
+                    var rng = random.Rng()
+                    let wait = backoffDelay(attempt, config.retryInitialDelay, config.retryMaxDelay, rng.next(), rate)
+                    if deadline > 0.0 && time.now() + wait >= deadline {
+                        return err(e)
+                    }
+                    time.sleep(wait)
+                    attempt += 1
+                }
+            }
+        }
+    }
+
+    fun once(method: String, url: Url, body: [UInt8], stream: Bool, startedAt: Double) -> Result[Exec, OpenAIError] {
+        var h = fixed
+        if method == "POST" {
+            h["Content-Type"] = "application/json"
+        }
+        h["Accept"] = if stream { "text/event-stream" } else { "application/json" }
+        let resp = transport.send(method, url, h, body, startedAt)?
+        if resp.isSuccess() {
+            if stream {
+                return ok(Exec(status=resp.status, body=[], response=resp, attempts=0))
+            }
+            let b = resp.readAll()?
+            return ok(Exec(status=resp.status, body=b, response=resp, attempts=0))
+        }
+        var b: [UInt8] = []
+        if let ok(x) = resp.readAll() {
+            b = x
+        } else {
+            resp.abandon()
+        }
+        err(OpenAIError.api(apiErrorOf(resp.status, resp.headers(), b)))
+    }
+
+    /// Sends a request and gives the body of the answer as text, with the headers.
+    fun exchange(method: String, path: String, body: String) -> Result[(String, Response), OpenAIError] {
+        let x = execute(method, path, body.bytes(), false)?
+        when net.text(x.body) {
+            some(s) -> ok((s, x.response))
+            none -> err(OpenAIError.decode("the answer is not UTF-8 text"))
+        }
+    }
+
+    /// Sends a request and gives the body of the answer, with the headers.
+    fun exchangeBytes(method: String, path: String, body: String) -> Result[([UInt8], Response), OpenAIError] {
+        let x = execute(method, path, body.bytes(), false)?
+        ok((x.body, x.response))
+    }
+
+    /// Sends `body` (JSON text) to `path` (after the base URL) and gives the answer's
+    /// JSON text. For endpoints this package does not wrap.
+    public fun post(path: String, body: String) -> Result[String, OpenAIError] {
+        let (text, _) = exchange("POST", path, body)?
+        ok(text)
+    }
+
+    /// Gets `path` (after the base URL) and gives the answer's JSON text.
+    public fun get(path: String) -> Result[String, OpenAIError] {
+        let (text, _) = exchange("GET", path, "")?
+        ok(text)
+    }
+
+    /// Closes the idle connections.
+    public fun close() {
+        transport.close()
+    }
+
+    // ------------------------------------------------------------ chat
+
+    /// A chat completion.
+    public fun chat(req: ChatRequest) -> Result[ChatCompletion, OpenAIError] {
+        let (body, reply) = exchangeBytes("POST", "/chat/completions", chatBody(req, false))?
+        var done = ChatCompletion()
+        if let some(f) = fastCompletion(cursorFor(template, body)) {
+            done = f
+        } else {
+            let text = when net.text(body) {
+                some(t) -> t
+                none -> return err(OpenAIError.decode("the answer is not UTF-8 text"))
+            }
+            done = when json.decode[ChatCompletion](text) {
+                ok(c) -> c
+                err(e) -> return err(OpenAIError.decode(e.message()))
+            }
+        }
+        done.requestId = reply.header("x-request-id") ?? ""
+        done.rateLimit = rateLimitOfResponse(reply)
+        ok(done)
+    }
+
+    /// A chat completion as a stream: the chunks arrive as the model writes them.
+    ///
+    /// ```
+    /// let s = c.chatStream(req)?
+    /// while let some(chunk) = s.next()? {
+    ///     for ch in chunk.choices { print(ch.delta.content ?? "") }
+    /// }
+    /// ```
+    public fun chatStream(req: ChatRequest) -> Result[ChatStream, OpenAIError] {
+        let x = execute("POST", "/chat/completions", chatBody(req, true).bytes(), true)?
+        let resp = x.response
+        ok(ChatStream(events=EventStream[ChatChunk](resp=resp, stopper=Canceller(wire=resp.connection()), fast={ c -> fastChunk(c) }, requestId=resp.header("x-request-id") ?? "", rateLimit=rateLimitOfResponse(resp))))
+    }
+
+    /// A chat completion whose answer is JSON that fits `T` (a `@derive(Json)` type): the
+    /// request asks for `json_schema` output with the schema of `T`, and the text of the
+    /// answer is decoded into a `T`. `strict` asks the server to follow the schema exactly
+    /// (OpenAI then wants every field required: no defaults, no optionals).
+    public fun chatJson[T: Json](req: ChatRequest, name: String = "response", strict: Bool = false) -> Result[Parsed[T], OpenAIError] {
+        var r = req
+        r.responseFormat = some(ResponseFormat.jsonSchema(name, json.schema[T](), strict))
+        let done = chat(r)?
+        let text = done.text()
+        if text.isEmpty {
+            let refusal = if done.choices.isEmpty { "" } else { done.choices[0].message.refusal ?? "" }
+            return err(OpenAIError.decode("the answer has no text{if refusal.isEmpty { "" } else { " (refusal: {refusal})" }}"))
+        }
+        when json.decode[T](text) {
+            ok(v) -> ok(Parsed(value=v, completion=done))
+            err(e) -> err(OpenAIError.decode("the answer does not fit the schema: {e.message()}"))
+        }
+    }
+
+    /// Runs the tool-calling loop: asks the model, runs the tools it calls, sends the
+    /// results back, and repeats until it answers with text, or `maxSteps` questions
+    /// were asked.
+    public fun chatWithTools(req: ChatRequest, tools: ToolSet, maxSteps: Int = 10) -> Result[ToolRun, OpenAIError] {
+        runLoop(req, tools, maxSteps, { r -> self.chat(r) })
+    }
+
+    /// The text of the model's answer to one user message: a short way to ask.
+    public fun ask(model: String, prompt: String, system: String = "") -> Result[String, OpenAIError] {
+        var msgs: [Message] = []
+        if !system.isEmpty {
+            msgs.append(Message(role="system", content=system))
+        }
+        msgs.append(Message(role="user", content=prompt))
+        let done = chat(ChatRequest(model=model, messages=msgs))?
+        ok(done.text())
+    }
+
+    // ------------------------------------------------------------ completions
+
+    /// A legacy text completion (`/completions`), for servers that only have this one.
+    public fun complete(req: CompletionRequest) -> Result[Completion, OpenAIError] {
+        let (text, reply) = exchange("POST", "/completions", completionBody(req, false))?
+        var done = when json.decode[Completion](text) {
+            ok(c) -> c
+            err(e) -> return err(OpenAIError.decode(e.message()))
+        }
+        done.requestId = reply.header("x-request-id") ?? ""
+        ok(done)
+    }
+
+    /// A legacy completion as a stream of chunks (each a [Completion] with the new text).
+    public fun completeStream(req: CompletionRequest) -> Result[EventStream[Completion], OpenAIError] {
+        let x = execute("POST", "/completions", completionBody(req, true).bytes(), true)?
+        let resp = x.response
+        ok(EventStream[Completion](resp=resp, stopper=Canceller(wire=resp.connection()), fast={ c: Cur -> noFast[Completion](c) }, requestId=resp.header("x-request-id") ?? "", rateLimit=rateLimitOfResponse(resp)))
+    }
+
+    // ------------------------------------------------------------ embeddings
+
+    /// Embeddings of a batch of texts. The vectors are lists of `Float` whichever
+    /// `encodingFormat` is asked for.
+    public fun embed(req: EmbeddingRequest) -> Result[EmbeddingResponse, OpenAIError] {
+        let (body, reply) = exchangeBytes("POST", "/embeddings", embeddingBody(req))?
+        var out = parseEmbeddings(body, req.encodingFormat == "base64")?
+        out.requestId = reply.header("x-request-id") ?? ""
+        ok(out)
+    }
+
+    // ------------------------------------------------------------ models, moderations
+
+    /// The models the server offers.
+    public fun models() -> Result[[Model], OpenAIError] {
+        let (text, _) = exchange("GET", "/models", "")?
+        when json.decode[ModelList](text) {
+            ok(l) -> ok(l.data)
+            err(e) -> err(OpenAIError.decode(e.message()))
+        }
+    }
+
+    /// One model.
+    public fun model(id: String) -> Result[Model, OpenAIError] {
+        let (text, _) = exchange("GET", "/models/{id.replace(" ", "%20")}", "")?
+        when json.decode[Model](text) {
+            ok(m) -> ok(m)
+            err(e) -> err(OpenAIError.decode(e.message()))
+        }
+    }
+
+    /// Checks texts against the usage policies (`model` empty: the server's default).
+    public fun moderate(input: [String], model: String = "") -> Result[Moderation, OpenAIError] {
+        let (text, _) = exchange("POST", "/moderations", moderationBody(model, input))?
+        when json.decode[Moderation](text) {
+            ok(m) -> ok(m)
+            err(e) -> err(OpenAIError.decode(e.message()))
+        }
+    }
+
+    // ------------------------------------------------------------ responses
+
+    /// A request to the Responses API (`/responses`): text in, text and function calls out.
+    public fun respond(req: ResponsesRequest) -> Result[ModelResponse, OpenAIError] {
+        let (text, _) = exchange("POST", "/responses", responsesBody(req))?
+        let v = when json.decode[json.Value](text) {
+            ok(v) -> v
+            err(e) -> return err(OpenAIError.decode(e.message()))
+        }
+        ok(modelResponseOf(v))
+    }
+}
+
+/// The reduced form of a Responses answer.
+public fun modelResponseOf(v: json.Value) -> ModelResponse {
+    var text = ""
+    var calls: [ResponseCall] = []
+    if let some(items) = v.get("output")?.asList() {
+        for it in items {
+            let kind = textOf(it.get("type"))
+            if kind == "message" {
+                if let some(parts) = it.get("content")?.asList() {
+                    for p in parts {
+                        if textOf(p.get("type")) == "output_text" {
+                            text += textOf(p.get("text"))
+                        }
+                    }
+                }
+            } else if kind == "function_call" {
+                calls.append(ResponseCall(callId=textOf(it.get("call_id")), name=textOf(it.get("name")), arguments=textOf(it.get("arguments"))))
+            }
+        }
+    }
+    var inTok = 0
+    var outTok = 0
+    if let some(u) = v.get("usage") {
+        inTok = u.get("input_tokens")?.asInt() ?? 0
+        outTok = u.get("output_tokens")?.asInt() ?? 0
+    }
+    ModelResponse(id=textOf(v.get("id")), model=textOf(v.get("model")), status=textOf(v.get("status")), text=text, calls=calls, inputTokens=inTok, outputTokens=outTok, raw=v)
+}
+
+/// The error an API answer with a failing status stands for: the fields of its
+/// `{"error": {…}}` body, or the body as the message when it is something else.
+public fun apiErrorOf(status: Int, headers: [String: String], body: [UInt8]) -> ApiError {
+    let text = net.text(body) ?? ""
+    var e = ApiError(status=status, kind="", code="", param="", message="", requestId=headers.get("x-request-id") ?? "", rateLimit=rateLimitOf(headers))
+    if let ok(v) = json.decode[json.Value](text) {
+        if let some(err) = v.get("error") {
+            if let some(s) = err.asStr() {
+                e.message = s
+            } else {
+                e.kind = textOf(err.get("type"))
+                e.code = textOf(err.get("code"))
+                e.param = textOf(err.get("param"))
+                e.message = textOf(err.get("message"))
+            }
+        } else if let some(m) = v.get("message") {
+            e.message = textOf(m)
+        } else if let some(d) = v.get("detail") {
+            e.message = textOf(d)
+        }
+    }
+    if e.message.isEmpty {
+        let t = text.trim()
+        e.message = if t.isEmpty { "HTTP {status}" } else if t.count > 500 { t[:500] } else { t }
+    }
+    e
+}
+
+fun hasLineBreak(s: String) -> Bool = s.contains("\r") || s.contains("\n")
+
+/// A client with these settings. Fails when the base URL is not an `http://` or
+/// `https://` address, or the `caFile` cannot be read.
+public fun newClient(config: Config) -> Result[Client, OpenAIError] {
+    var url = config.baseUrl
+    while url.endsWith("/") {
+        url = url[:url.count - 1]
+    }
+    let base = when parseUrl(url) {
+        some(b) -> b
+        none -> return err(OpenAIError.invalid("not an http(s) URL: {config.baseUrl}"))
+    }
+    var roots: [x509.Cert] = []
+    if !config.caFile.isEmpty {
+        let pem = when fs.readText(config.caFile) {
+            ok(t) -> t
+            err(e) -> return err(OpenAIError.invalid("cannot read {config.caFile}: {e.message()}"))
+        }
+        roots = x509.parsePem(pem)
+        if roots.isEmpty {
+            return err(OpenAIError.invalid("{config.caFile} holds no certificate"))
+        }
+    }
+    let settings = Settings(connectTimeout=config.connectTimeout, readTimeout=config.readTimeout, totalTimeout=config.totalTimeout, roots=roots, insecure=config.insecure, userAgent=config.userAgent, maxIdle=config.maxIdleConnections)
+    var fixed: [String: String] = [:]
+    for (k, v) in config.headers {
+        if k.isEmpty || hasLineBreak(k) || hasLineBreak(v) || k.contains(":") {
+            return err(OpenAIError.invalid("a header with a line break or a colon in its name: {k}"))
+        }
+        fixed[k] = v
+    }
+    if hasLineBreak(config.apiKey) || hasLineBreak(config.organization) || hasLineBreak(config.project) {
+        return err(OpenAIError.invalid("the key, the organization and the project cannot have line breaks"))
+    }
+    if !config.apiKey.isEmpty {
+        if config.azureStyle {
+            fixed["api-key"] = config.apiKey
+        } else {
+            fixed["Authorization"] = "Bearer {config.apiKey}"
+        }
+    }
+    if !config.organization.isEmpty {
+        fixed["OpenAI-Organization"] = config.organization
+    }
+    if !config.project.isEmpty {
+        fixed["OpenAI-Project"] = config.project
+    }
+    var q = ""
+    for k in config.query.keys().sorted() {
+        q += if q.isEmpty { "?" } else { "&" }
+        q += "{k}={config.query[k]}"
+    }
+    // the path of the base URL, without the trailing slash
+    var basePath = base.target
+    if basePath == "/" {
+        basePath = ""
+    }
+    ok(Client(config=config, transport=Transport(settings=settings), base=base, basePath=basePath, fixed=fixed, queryText=q, template=cursor([], 0, 0)))
+}

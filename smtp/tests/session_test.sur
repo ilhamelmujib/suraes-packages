@@ -1,0 +1,894 @@
+// The client against a small SMTP server that runs in a task of the test (the mock below):
+// what it sends, how it reads the replies, the login methods, pipelining, refused
+// recipients, timeouts. No other server is needed.
+import std.crypto
+import std.net
+import std.task
+import std.task.{Mutex, Atomic}
+import std.time
+import lib as smtp
+import error.{SmtpError}
+import message.{Message, Encoded}
+import encode.{base64, unbase64}
+import md5.{hmacMd5}
+
+/// How the mock server behaves.
+struct Opts {
+    /// The lines of the reply to EHLO after the first (`SIZE 1000`, `AUTH PLAIN`).
+    ext: [String] = ["PIPELINING", "8BITMIME", "SIZE 100000", "ENHANCEDSTATUSCODES"]
+    /// The reply to EHLO (`250` for a server that has it, `502` for one that does not).
+    ehloCode: Int = 250
+    /// The greeting.
+    greeting: String = "220 mock ESMTP"
+    /// `user:password` that logins accept; empty: any.
+    login: String = "ani:secret"
+    /// The OAuth token that XOAUTH2 accepts.
+    token: String = "tok123"
+    /// Recipients whose address contains this are refused with `550 5.1.1`.
+    refuse: String = "bad"
+    /// The sender whose address contains this is refused with `550 5.1.8`.
+    refuseSender: String = "spam"
+    /// Stop answering after the greeting (a server that hangs).
+    silent: Bool = false
+    /// How many sessions to serve before the server ends (0: until closed).
+    sessions: Int = 1
+    /// The reply to the end of a message.
+    done: String = "250 2.0.0 Ok: queued as MOCK1"
+}
+
+/// What the server saw.
+struct Log {
+    cmds: [String] = []
+    messages: [[UInt8]] = []
+    /// The number of command lines in each chunk the client sent.
+    chunks: [Int] = []
+    sessions: Int = 0
+}
+
+fun line(conn: net.Conn, inout buf: [UInt8], inout pos: Int, inout chunk: Int) -> String? {
+    loop {
+        var i = pos
+        while i < buf.count && buf[i] != 10 {
+            i += 1
+        }
+        if i < buf.count {
+            let text = net.text(buf, from=pos, to=i - 1) ?? ""
+            pos = i + 1
+            return some(text)
+        }
+        if pos > 0 {
+            buf = buf[pos:]
+            pos = 0
+        }
+        let n = conn.readInto(&buf, max=65536).ok() ?? 0
+        if n == 0 {
+            return nil
+        }
+        chunk = 0
+        for k in 0..<buf.count {
+            if buf[k] == 10 {
+                chunk += 1
+            }
+        }
+    }
+    nil
+}
+
+fun reply(conn: net.Conn, text: String) {
+    let _ = conn.writeText(text + "\r\n")
+}
+
+/// Serves `o.sessions` sessions on the listener.
+fun serve(l: net.Listener, o: Opts, log: Mutex[Log]) {
+    var served = 0
+    while o.sessions == 0 || served < o.sessions {
+        let conn = l.accept().ok() else { return }
+        served += 1
+        log.with { inout g -> g.sessions += 1 }
+        session(conn, o, log)
+        conn.close()
+    }
+}
+
+fun note(log: Mutex[Log], s: String) {
+    log.with { inout g -> g.cmds.append(s) }
+}
+
+fun session(conn: net.Conn, o: Opts, log: Mutex[Log]) {
+    conn.setTimeout(5.0)
+    reply(conn, o.greeting)
+    if o.silent {
+        loop {
+            let b = conn.read().ok() ?? []
+            if b.isEmpty {
+                return
+            }
+        }
+    }
+    var buf: [UInt8] = []
+    var pos = 0
+    var chunk = 0
+    var from = ""
+    var rcpts = 0
+    loop {
+        let before = chunk
+        let cmd = line(conn, &buf, &pos, &chunk) else { return }
+        if chunk != before || chunk > 0 {
+            log.with { inout g -> g.chunks.append(chunk) }
+            chunk = 0
+        }
+        note(log, cmd)
+        let up = cmd.uppercased()
+        if up.startsWith("EHLO") {
+            if o.ehloCode != 250 {
+                reply(conn, "{o.ehloCode} not implemented")
+                continue
+            }
+            var t = "250-mock.example greets you\r\n"
+            for i in 0..<o.ext.count {
+                t += "250{if i == o.ext.count - 1 { " " } else { "-" }}{o.ext[i]}\r\n"
+            }
+            if o.ext.isEmpty {
+                t = "250 mock.example greets you\r\n"
+            }
+            let _ = conn.writeText(t)
+        } else if up.startsWith("HELO") {
+            reply(conn, "250 mock.example")
+        } else if up.startsWith("MAIL FROM:") {
+            if o.refuseSender != "" && cmd.contains(o.refuseSender) {
+                reply(conn, "550 5.1.8 sender refused")
+            } else {
+                from = cmd
+                rcpts = 0
+                reply(conn, "250 2.1.0 Ok")
+            }
+        } else if up.startsWith("RCPT TO:") {
+            if from == "" {
+                reply(conn, "503 5.5.1 need MAIL first")
+            } else if o.refuse != "" && cmd.contains(o.refuse) {
+                reply(conn, "550 5.1.1 no such user")
+            } else {
+                rcpts += 1
+                reply(conn, "250 2.1.5 Ok")
+            }
+        } else if up == "DATA" {
+            if from == "" || rcpts == 0 {
+                reply(conn, "554 5.5.1 no valid recipients")
+                continue
+            }
+            reply(conn, "354 go ahead")
+            var body: [UInt8] = []
+            var dummy = 0
+            loop {
+                let l = line(conn, &buf, &pos, &dummy) else { return }
+                if l == "." {
+                    break
+                }
+                var t = l
+                if t.startsWith("..") {
+                    t = t[1:]
+                }
+                body += (t + "\r\n").bytes()
+            }
+            log.with { inout g -> g.messages.append(body) }
+            from = ""
+            reply(conn, o.done)
+        } else if up.startsWith("BDAT ") {
+            let parts = up.split(" ")
+            let n = parts[1].parseInt().ok() ?? 0
+            while buf.count - pos < n {
+                if pos > 0 {
+                    buf = buf[pos:]
+                    pos = 0
+                }
+                let got = conn.readInto(&buf, max=65536).ok() ?? 0
+                if got == 0 {
+                    return
+                }
+            }
+            let body = buf[pos:(pos + n)]
+            pos += n
+            if from == "" || rcpts == 0 {
+                reply(conn, "503 5.5.1 no valid recipients")
+                continue
+            }
+            log.with { inout g -> g.messages.append(body) }
+            from = ""
+            reply(conn, o.done)
+        } else if up == "RSET" {
+            rcpts = 0
+            from = ""
+            reply(conn, "250 2.0.0 reset")
+        } else if up == "NOOP" {
+            reply(conn, "250 2.0.0 ok")
+        } else if up == "QUIT" {
+            reply(conn, "221 2.0.0 bye")
+            return
+        } else if up.startsWith("AUTH ") {
+            auth(conn, o, cmd, &buf, &pos, &chunk)
+        } else if up == "STARTTLS" {
+            reply(conn, "454 4.7.0 TLS not available")
+        } else {
+            reply(conn, "502 5.5.1 unknown command")
+        }
+    }
+}
+
+fun accepts(o: Opts, user: String, pass: String) -> Bool = o.login == "" || o.login == "{user}:{pass}"
+
+fun auth(conn: net.Conn, o: Opts, cmd: String, inout buf: [UInt8], inout pos: Int, inout chunk: Int) {
+    let parts = cmd.split(" ")
+    let method = parts[1].uppercased()
+    if method == "PLAIN" {
+        let raw = unbase64((if parts.count > 2 { parts[2] } else { "" }).bytes())
+        let text = net.text(raw ?? []) ?? ""
+        let f = text.split("\u{0}")
+        if f.count == 3 && accepts(o, f[1], f[2]) {
+            reply(conn, "235 2.7.0 welcome")
+        } else {
+            reply(conn, "535 5.7.8 bad credentials")
+        }
+    } else if method == "LOGIN" {
+        reply(conn, "334 VXNlcm5hbWU6")
+        let u = line(conn, &buf, &pos, &chunk) ?? ""
+        reply(conn, "334 UGFzc3dvcmQ6")
+        let p = line(conn, &buf, &pos, &chunk) ?? ""
+        let user = net.text(unbase64(u.bytes()) ?? []) ?? ""
+        let pass = net.text(unbase64(p.bytes()) ?? []) ?? ""
+        if accepts(o, user, pass) {
+            reply(conn, "235 2.7.0 welcome")
+        } else {
+            reply(conn, "535 5.7.8 bad credentials")
+        }
+    } else if method == "CRAM-MD5" {
+        let challenge = "<1896.697170952@postoffice.example>"
+        reply(conn, "334 {base64(challenge.bytes())}")
+        let r = line(conn, &buf, &pos, &chunk) ?? ""
+        let text = net.text(unbase64(r.bytes()) ?? []) ?? ""
+        let sp = text.splitOnce(" ") ?? ("", "")
+        let pass = (o.login.splitOnce(":") ?? ("", "")).1
+        let want = crypto.hex(hmacMd5(pass.bytes(), challenge.bytes()))
+        if sp.1 == want {
+            reply(conn, "235 2.7.0 welcome")
+        } else {
+            reply(conn, "535 5.7.8 bad credentials")
+        }
+    } else if method == "XOAUTH2" {
+        let raw = net.text(unbase64((if parts.count > 2 { parts[2] } else { "" }).bytes()) ?? []) ?? ""
+        if raw.contains("auth=Bearer {o.token}\u{1}\u{1}") {
+            reply(conn, "235 2.7.0 welcome")
+        } else {
+            let json = "{{\"status\":\"401\"}}"
+            reply(conn, "334 {base64(json.bytes())}")
+            let _ = line(conn, &buf, &pos, &chunk)
+            reply(conn, "535 5.7.8 bad token")
+        }
+    } else {
+        reply(conn, "504 5.5.4 unknown method")
+    }
+}
+
+fun base(addr: String, o: Opts) -> Opts {
+    o
+}
+
+fun message() -> Message {
+    var m = Message()
+    m.setFrom("Ani <ani@example.com>")
+    m.addTo("budi@example.org")
+    m.subject = "Hello"
+    m.text = "Hi Budi\n"
+    m
+}
+
+@test
+fun connectsAndSends() -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    let o = Opts()
+    scope {
+        spawn serve(l, o, log)
+        let c = smtp.connect(l.address, security=smtp.Security.plain, timeout=3.0)?
+        let ext = c.extensions()
+        assert(ext.pipelining)
+        assert(ext.eightBitMime)
+        assert(ext.enhancedStatus)
+        assertEq(ext.size, 100000)
+        assertEq(ext.domain, "mock.example")
+        let r = c.send(message())?
+        assertEq(r.code, 250)
+        assertEq(r.reply, "2.0.0 Ok: queued as MOCK1")
+        assertEq(r.accepted, ["budi@example.org"])
+        c.quit()
+    }
+    let g = log.with { inout g -> g }
+    assertEq(g.messages.count, 1)
+    let text = net.text(g.messages[0]) ?? ""
+    assert(text.contains("Subject: Hello\r\n"))
+    assert(text.endsWith("Hi Budi\r\n"))
+    // MAIL, RCPT and DATA went out together: one chunk with three lines
+    assert(g.chunks.contains(3))
+    assert(g.cmds.contains("MAIL FROM:<ani@example.com> SIZE={g.messages[0].count}"))
+    l.close()
+    ok(())
+}
+
+/// Runs `body` against a mock server made with `o`.
+fun withServer(o: Opts, body: (String, Mutex[Log]) -> Result[(), Error]) -> Result[Log, Error] {
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    scope {
+        spawn serve(l, o, log)
+        body(l.address, log)?
+    }
+    l.close()
+    ok(log.with { inout g -> g })
+}
+
+@test
+fun withoutPipeliningTheCommandsGoOneByOne() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["8BITMIME"]
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        assert(!c.extensions().pipelining)
+        assert(!c.extensions().sizeOffered)
+        c.send(message())?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.cmds[1], "MAIL FROM:<ani@example.com>")
+    assert(!g.chunks.contains(3))
+    assertEq(g.messages.count, 1)
+    ok(())
+}
+
+@test
+fun fallsBackToHelo() -> Result[(), Error] {
+    var o = Opts()
+    o.ehloCode = 502
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, helo="client.example", timeout=3.0)?
+        c.send(message())?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.cmds[0], "EHLO client.example")
+    assertEq(g.cmds[1], "HELO client.example")
+    ok(())
+}
+
+@test
+fun oneConnectionManyMessages() -> Result[(), Error] {
+    let g = withServer(Opts(), { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        for i in 0..<25 {
+            var m = message()
+            m.subject = "message {i}"
+            let r = c.send(m)?
+            assertEq(r.code, 250)
+        }
+        c.noop()?
+        c.reset()?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 25)
+    assertEq(g.sessions, 1)
+    ok(())
+}
+
+@test
+fun theLoginMethods() -> Result[(), Error] {
+    for method in ["plain", "login", "cram-md5"] {
+        var o = Opts()
+        o.ext = ["PIPELINING", "AUTH PLAIN LOGIN CRAM-MD5"]
+        let g = withServer(o, { addr, _ ->
+            let c = smtp.connect(addr, username="ani", password="secret", authMethod=method, timeout=3.0,
+                security=smtp.Security.plain)?
+            c.send(message())?
+            c.quit()
+            ok(())
+        })?
+        assertEq(g.messages.count, 1)
+        let up = method.uppercased()
+        assert(g.cmds.any { c -> c.startsWith("AUTH {up}") })
+    }
+    ok(())
+}
+
+@test
+fun xoauth2() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["AUTH XOAUTH2 PLAIN"]
+    let _ = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, username="ani", oauthToken="tok123", security=smtp.Security.plain, timeout=3.0)?
+        c.send(message())?
+        c.quit()
+        ok(())
+    })?
+    // a bad token: the server explains in JSON and ends with 535
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    scope {
+        spawn serve(l, o, log)
+        let r = smtp.connect(l.address, username="ani", oauthToken="wrong", security=smtp.Security.plain, timeout=3.0)
+        when r {
+            ok(_) -> panic("the login should fail")
+            err(e) -> {
+                assertEq(e.code(), 535)
+                assertEq(e.enhanced(), "5.7.8")
+                assert(e.message().contains("401"))
+            }
+        }
+    }
+    l.close()
+    ok(())
+}
+
+@test
+fun badPasswordIsAnAuthError() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["AUTH PLAIN LOGIN"]
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    scope {
+        spawn serve(l, o, log)
+        let r = smtp.connect(l.address, username="ani", password="nope", security=smtp.Security.plain, timeout=3.0)
+        when r {
+            ok(_) -> panic("the login should fail")
+            err(e) -> {
+                assertEq(e.code(), 535)
+                assert(e.isPermanent())
+                assert(!e.isTransient())
+                assert(e.message().contains("login failed"))
+            }
+        }
+    }
+    l.close()
+    ok(())
+}
+
+@test
+fun noLoginMethodOffered() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["PIPELINING"]
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    scope {
+        spawn serve(l, o, log)
+        let r = smtp.connect(l.address, username="ani", password="x", security=smtp.Security.plain, timeout=3.0)
+        assert(r.isErr())
+        when r {
+            err(SmtpError.unsupported(_)) -> {}
+            else -> panic("expected unsupported")
+        }
+    }
+    l.close()
+    ok(())
+}
+
+@test
+fun refusedRecipients() -> Result[(), Error] {
+    let o = Opts()
+    // the default: nothing is sent, the error says which recipient
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.addTo("bad@example.org, other@example.org")
+        let r = c.send(m)
+        when r {
+            ok(_) -> panic("the send should fail")
+            err(e) -> {
+                assertEq(e.code(), 550)
+                assertEq(e.enhanced(), "5.1.1")
+                when e {
+                    SmtpError.recipient(a, _, _, _) -> assertEq(a, "bad@example.org")
+                    else -> panic("expected recipient")
+                }
+            }
+        }
+        // the connection is still good
+        assert(c.isOpen())
+        c.send(message())?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 1)
+    // partial: the others get it
+    let g2 = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.addTo("bad@example.org, other@example.org")
+        let r = c.send(m, partial=true)?
+        assertEq(r.accepted, ["budi@example.org", "other@example.org"])
+        assertEq(r.rejected.count, 1)
+        assertEq(r.rejected[0].address, "bad@example.org")
+        assertEq(r.rejected[0].code, 550)
+        c.quit()
+        ok(())
+    })?
+    assertEq(g2.messages.count, 1)
+    ok(())
+}
+
+@test
+fun allRecipientsRefused() -> Result[(), Error] {
+    // one recipient, pipelined: the server answers DATA with 554 and the client goes on
+    let g = withServer(Opts(), { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = Message()
+        m.setFrom("ani@example.com")
+        m.addTo("bad@example.org")
+        m.text = "x"
+        assert(c.send(m).isErr())
+        assert(c.isOpen())
+        c.send(message())?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 1)
+    ok(())
+}
+
+@test
+fun refusedSender() -> Result[(), Error] {
+    let _ = withServer(Opts(), { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.setFrom("spam@example.com")
+        let r = c.send(m)
+        when r {
+            ok(_) -> panic("should fail")
+            err(e) -> {
+                assertEq(e.code(), 550)
+                assertEq(e.enhanced(), "5.1.8")
+                assert(e.message().contains("MAIL FROM"))
+            }
+        }
+        assert(c.isOpen())
+        c.quit()
+        ok(())
+    })?
+    ok(())
+}
+
+@test
+fun theSizeLimit() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["PIPELINING", "SIZE 1000"]
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        var big = ""
+        for _ in 0..<2000 {
+            big += "x"
+        }
+        m.text = big
+        when c.send(m) {
+            ok(_) -> panic("too large")
+            err(e) -> {
+                when e {
+                    SmtpError.invalid(_) -> {}
+                    else -> panic("expected invalid")
+                }
+            }
+        }
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 0)
+    ok(())
+}
+
+@test
+fun dotStuffingOnTheWire() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["8BITMIME"]
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.text = ".starts with a dot\n.\n..two dots\nend.\n"
+        c.send(m)?
+        c.quit()
+        ok(())
+    })?
+    let body = net.text(g.messages[0]) ?? ""
+    assert(body.endsWith("\r\n\r\n.starts with a dot\r\n.\r\n..two dots\r\nend.\r\n"))
+    ok(())
+}
+
+@test
+fun chunking() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["PIPELINING", "CHUNKING", "SIZE 10000000"]
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        assert(c.extensions().chunking)
+        var m = message()
+        m.text = ".dots are not stuffed in a chunk\n"
+        c.send(m)?
+        // a large one: the data goes after the commands
+        var big: [UInt8] = []
+        for i in 0..<200000 {
+            big.append(UInt8(i % 251))
+        }
+        m.attach("big.bin", big)
+        let r = c.send(m)?
+        assertEq(r.code, 250)
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 2)
+    assert(g.cmds.any { c -> c.startsWith("BDAT ") && c.endsWith(" LAST") })
+    assert(!g.cmds.contains("DATA"))
+    assert((net.text(g.messages[0]) ?? "").endsWith("\r\n\r\n.dots are not stuffed in a chunk\r\n"))
+    ok(())
+}
+
+@test
+fun chunkingWithoutOneFlight() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["PIPELINING", "CHUNKING"]
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.addTo("two@example.org")
+        c.send(m)?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 1)
+    ok(())
+}
+
+@test
+fun a421GreetingIsAConnectError() -> Result[(), Error] {
+    var o = Opts()
+    o.greeting = "421 4.3.2 shutting down"
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    scope {
+        spawn serve(l, o, log)
+        let r = smtp.connect(l.address, security=smtp.Security.plain, timeout=3.0)
+        when r {
+            ok(_) -> panic("should fail")
+            err(e) -> {
+                when e {
+                    SmtpError.connect(m) -> assert(m.contains("421"))
+                    else -> panic("expected connect")
+                }
+            }
+        }
+    }
+    l.close()
+    ok(())
+}
+
+@test
+fun aServerThatDoesNotAnswerTimesOut() -> Result[(), Error] {
+    var o = Opts()
+    o.silent = true
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    scope {
+        spawn serve(l, o, log)
+        let t0 = time.now()
+        let r = smtp.connect(l.address, security=smtp.Security.plain, timeout=0.3)
+        let dt = time.now() - t0
+        assert(r.isErr())
+        assert(dt < 2.0)
+        when r {
+            err(e) -> assert(e.message().contains("timed out"))
+            ok(_) -> panic("should fail")
+        }
+    }
+    l.close()
+    ok(())
+}
+
+@test
+fun aBrokenClientStaysClosed() -> Result[(), Error] {
+    // the server ends the session after the first message
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    let o = Opts()
+    scope {
+        spawn serve(l, o, log)
+        let c = smtp.connect(l.address, security=smtp.Security.plain, timeout=2.0)?
+        c.quit()
+        assert(!c.isOpen())
+        when c.send(message()) {
+            ok(_) -> panic("closed")
+            err(e) -> assert(e.message().contains("smtp:"))
+        }
+    }
+    l.close()
+    ok(())
+}
+
+@test
+fun startTlsIsRequired() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["PIPELINING"]
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    scope {
+        spawn serve(l, o, log)
+        let r = smtp.connect(l.address, security=smtp.Security.starttls, timeout=3.0)
+        when r {
+            ok(_) -> panic("should fail")
+            err(e) -> {
+                when e {
+                    SmtpError.tls(m) -> assert(m.contains("STARTTLS"))
+                    else -> panic("expected tls")
+                }
+            }
+        }
+    }
+    l.close()
+    // opportunistic goes on without it
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.opportunistic, timeout=3.0)?
+        assert(!c.isSecure())
+        c.send(message())?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 1)
+    ok(())
+}
+
+@test
+fun theUrl() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["PIPELINING", "AUTH PLAIN"]
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connectUrl("smtp://ani:secret@{addr}?starttls=none&helo=me.example", timeout=3.0)?
+        c.send(message())?
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.cmds[0], "EHLO me.example")
+    assert(g.cmds.any { c -> c.startsWith("AUTH PLAIN") })
+    assert(smtp.connectUrl("http://x").isErr())
+    assert(smtp.connectUrl("smtp://x:25?bogus=1").isErr())
+    ok(())
+}
+
+@test
+fun theErrorsTellTheirCodes() {
+    let e = SmtpError.reply("MAIL FROM", 451, "4.3.0", "try later")
+    assertEq(e.code(), 451)
+    assertEq(e.enhanced(), "4.3.0")
+    assert(e.isTransient())
+    assert(!e.isPermanent())
+    assertEq(e.message(), "smtp: MAIL FROM: 451 4.3.0 try later")
+    assertEq(SmtpError.io("x").code(), 0)
+    assertEq(SmtpError.auth(535, "", "no").message(), "smtp: login failed: 535 no")
+}
+
+@test
+fun theSmtpUtf8Flag() -> Result[(), Error] {
+    var o = Opts()
+    o.ext = ["PIPELINING", "SMTPUTF8", "8BITMIME"]
+    let g = withServer(o, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.addTo("\u{e9}l\u{e8}ve@example.org")
+        c.send(m)?
+        c.quit()
+        ok(())
+    })?
+    assert(g.cmds.any { c -> c.startsWith("MAIL FROM:") && c.endsWith(" SMTPUTF8") })
+    // without the extension the message is refused before anything is sent
+    var o2 = Opts()
+    o2.ext = ["PIPELINING"]
+    let g2 = withServer(o2, { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.addTo("\u{e9}l\u{e8}ve@example.org")
+        assert(c.send(m).isErr())
+        c.quit()
+        ok(())
+    })?
+    assertEq(g2.messages.count, 0)
+    ok(())
+}
+
+/// A task for each session, until `done` is set and one more connection comes (closing a
+/// listener does not wake a task that waits in `accept`).
+fun acceptLoop(l: net.Listener, o: Opts, log: Mutex[Log], done: Atomic[Bool]) {
+    scope {
+        loop {
+            let conn = l.accept().ok() else { break }
+            if done.load() {
+                conn.close()
+                break
+            }
+            spawn session(conn, o, log)
+        }
+    }
+}
+
+@test
+fun poolSendsFromManyTasks() -> Result[(), Error] {
+    var o = Opts()
+    o.sessions = 0
+    let l = net.listen("127.0.0.1:0")?
+    let log = Mutex(Log())
+    let done = Atomic(false)
+    scope {
+        spawn acceptLoop(l, o, log, done)
+        let p = smtp.pool(l.address, security=smtp.Security.plain, size=3, timeout=3.0)?
+        scope {
+            for i in 0..<30 {
+                spawn {
+                    var m = message()
+                    m.subject = "m{i}"
+                    let _ = p.send(m)
+                }
+            }
+        }
+        let st = p.stats()
+        assert(st.open <= 3)
+        assert(st.opened >= 1)
+        p.close()
+        assert(p.send(message()).isErr())
+        done.store(true)
+        if let ok(w) = net.connect(l.address, timeout=1.0) {
+            w.close()
+        }
+    }
+    l.close()
+    let g = log.with { inout g -> g }
+    assertEq(g.messages.count, 30)
+    ok(())
+}
+
+@test
+fun aMessageMadeByHandIsChecked() -> Result[(), Error] {
+    let g = withServer(Opts(), { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        // a bare LF could carry a `.` line that ends the message early
+        let bad = Encoded(from="ani@example.com", recipients=["budi@example.org"], data="x\n.\r\nQUIT\r\n".bytes(),
+            utf8=false, eightBit=false)
+        assert(c.sendEncoded(bad).isErr())
+        // CRLF everywhere is fine, and the dots are doubled
+        let good = Encoded(from="ani@example.com", recipients=["budi@example.org"], data="x\r\n.y\r\n".bytes(),
+            utf8=false, eightBit=false)
+        let r = c.sendEncoded(good)?
+        assertEq(r.code, 250)
+        // the null sender
+        let bounce = Encoded(from="", recipients=["budi@example.org"], data="x\r\n".bytes(), utf8=false, eightBit=false)
+        c.sendEncoded(bounce)?
+        // any command
+        let v = c.raw("NOOP")?
+        assertEq(v.code, 250)
+        assert(c.raw("NOOP\r\nQUIT").isErr())
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 2)
+    assertEq(net.text(g.messages[0]) ?? "", "x\r\n.y\r\n")
+    assert(g.cmds.any { c -> c.startsWith("MAIL FROM:<>") })
+    ok(())
+}
+
+@test
+fun severalRecipientsInTwoFlights() -> Result[(), Error] {
+    let g = withServer(Opts(), { addr, _ ->
+        let c = smtp.connect(addr, security=smtp.Security.plain, timeout=3.0)?
+        var m = message()
+        m.addTo("two@example.org, three@example.org")
+        m.addCc("four@example.org")
+        let r = c.send(m)?
+        assertEq(r.accepted.count, 4)
+        c.quit()
+        ok(())
+    })?
+    assertEq(g.messages.count, 1)
+    // MAIL and the RCPTs went in one chunk, then DATA alone
+    assert(g.chunks.contains(5))
+    ok(())
+}

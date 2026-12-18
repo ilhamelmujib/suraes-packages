@@ -1,0 +1,836 @@
+//! PNG: every color type and bit depth (1 to 16), palettes and `tRNS`, Adam7 interlacing,
+//! checksums, `gAMA` and `iCCP` (kept as `gamma` and `icc`); the first image of an
+//! animated PNG (the default image, as a viewer without animation shows it). Encodes
+//! 8- and 16-bit gray, gray + alpha, RGB and RGBA with the filter chosen for each row.
+
+import std.compress
+import buf
+import raw.{Raw, ImageError, malformed, unsupported, checkSize, be32}
+
+const IHDR = 0x49484452
+const PLTE = 0x504c5445
+const IDAT = 0x49444154
+const IEND = 0x49454e44
+const TRNS = 0x74524e53
+const GAMA = 0x67414d41
+const ICCP = 0x69434350
+const ACTL = 0x6163544c
+const SRGB = 0x73524742
+
+const SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10]
+
+/// The first pixel, the step, of each of the seven passes of Adam7: x0, y0, dx, dy.
+const PASS_X0 = [0, 4, 0, 2, 0, 1, 0]
+const PASS_Y0 = [0, 0, 4, 0, 2, 0, 1]
+const PASS_DX = [8, 8, 4, 4, 2, 2, 1]
+const PASS_DY = [8, 8, 8, 4, 4, 2, 2]
+
+/// Whether `b` starts with the signature of a PNG file.
+public fun isPng(b: [UInt8]) -> Bool {
+    if b.count < 8 {
+        return false
+    }
+    for i in 0..<8 {
+        if Int(b[i]) != SIGNATURE[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// What the header of a PNG says.
+public struct Header {
+    /// Pixels across.
+    public width: Int
+    /// Pixels down.
+    public height: Int
+    /// Bits of each sample in the file: 1, 2, 4, 8 or 16.
+    public depth: Int
+    /// 0 gray, 2 RGB, 3 palette, 4 gray and alpha, 6 RGBA.
+    public colorType: Int
+    /// Whether the file is interlaced (Adam7).
+    public interlaced: Bool
+}
+
+/// The samples of a pixel for a color type.
+fun samplesOf(colorType: Int) -> Int = when colorType {
+    0 -> 1
+    2 -> 3
+    3 -> 1
+    4 -> 2
+    else -> 4
+}
+
+/// The header of the PNG in `b`, checked, without reading the pixels.
+public fun header(b: [UInt8]) -> Result[Header, ImageError] {
+    if !isPng(b) {
+        return err(malformed("png: not a PNG file (the signature is wrong)"))
+    }
+    if b.count < 33 || be32(b, 8) != 13 || be32(b, 12) != IHDR {
+        return err(malformed("png: the first chunk is not IHDR"))
+    }
+    let w = be32(b, 16)
+    let h = be32(b, 20)
+    let depth = Int(b[24])
+    let ct = Int(b[25])
+    if w == 0 || h == 0 || w > 0x7fffffff || h > 0x7fffffff {
+        return err(malformed("png: the size {w} × {h} is not valid"))
+    }
+    let okDepth = when ct {
+        0 -> depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+        2 -> depth == 8 || depth == 16
+        3 -> depth == 1 || depth == 2 || depth == 4 || depth == 8
+        4 -> depth == 8 || depth == 16
+        6 -> depth == 8 || depth == 16
+        else -> false
+    }
+    if ct != 0 && ct != 2 && ct != 3 && ct != 4 && ct != 6 {
+        return err(malformed("png: the color type {ct} does not exist"))
+    }
+    if !okDepth {
+        return err(malformed("png: {depth} bits per sample is not allowed for color type {ct}"))
+    }
+    if b[26] != 0 {
+        return err(malformed("png: the compression method {b[26]} does not exist"))
+    }
+    if b[27] != 0 {
+        return err(malformed("png: the filter method {b[27]} does not exist"))
+    }
+    if b[28] > 1 {
+        return err(malformed("png: the interlace method {b[28]} does not exist"))
+    }
+    ok(Header(width=w, height=h, depth=depth, colorType=ct, interlaced=b[28] == 1))
+}
+
+// ---------- filters ----------
+
+/// The Paeth predictor of the left, up and up-left bytes, without a branch: the choice of the
+/// nearest of the three to `a + b - c` is made with masks.
+fun paeth(a: Int, b: Int, c: Int) -> Int {
+    let pa = b - c
+    let pb = a - c
+    let pc = pa + pb
+    let apa = (pa ^ (pa >> 63)) - (pa >> 63)
+    let apb = (pb ^ (pb >> 63)) - (pb >> 63)
+    let apc = (pc ^ (pc >> 63)) - (pc >> 63)
+    // the nearer of a and b (a when equal)
+    let m1 = (apb - apa) >> 63
+    let near = a ^ ((a ^ b) & m1)
+    let nearD = apa ^ ((apa ^ apb) & m1)
+    // c only when strictly nearer than that
+    let m2 = (apc - nearD) >> 63
+    near ^ ((near ^ c) & m2)
+}
+
+/// Undoes filter `ft` on the `n` bytes at `s`, writing them at `d`; `p` is the row above
+/// as it was restored (or a row of zeros), `bpp` the bytes of a pixel (at least 1).
+unsafe fun unfilterRow(ft: Int, s: Int, d: Int, p: Int, n: Int, bpp: Int) {
+    if ft == 0 {
+        buf.copy(d, s, n)
+    } else if ft == 1 {
+        var i = 0
+        if bpp == 3 && n >= 3 {
+            var a0 = buf.ld8(s)
+            var a1 = buf.ld8(buf.add(s, 1))
+            var a2 = buf.ld8(buf.add(s, 2))
+            buf.st8(d, a0)
+            buf.st8(buf.add(d, 1), a1)
+            buf.st8(buf.add(d, 2), a2)
+            i = 3
+            while i + 3 <= n {
+                a0 = buf.add(a0, buf.ld8(buf.add(s, i))) & 255
+                a1 = buf.add(a1, buf.ld8(buf.add(buf.add(s, i), 1))) & 255
+                a2 = buf.add(a2, buf.ld8(buf.add(buf.add(s, i), 2))) & 255
+                buf.st8(buf.add(d, i), a0)
+                buf.st8(buf.add(buf.add(d, i), 1), a1)
+                buf.st8(buf.add(buf.add(d, i), 2), a2)
+                i = buf.add(i, 3)
+            }
+            return
+        }
+        while i < bpp && i < n {
+            buf.st8(buf.add(d, i), buf.ld8(buf.add(s, i)))
+            i = buf.add(i, 1)
+        }
+        while i < n {
+            buf.st8(buf.add(d, i), buf.add(buf.ld8(buf.add(s, i)), buf.ld8(buf.sub(buf.add(d, i), bpp))))
+            i = buf.add(i, 1)
+        }
+    } else if ft == 2 {
+        var i = 0
+        while i + 4 <= n {
+            // four bytes added at once, each without a carry into its neighbour
+            let a = buf.ld32(buf.add(s, i))
+            let b = buf.ld32(buf.add(p, i))
+            buf.st32(buf.add(d, i), buf.add(a & 2139062143, b & 2139062143) ^ (a ^ b) & 2155905152)
+            i = buf.add(i, 4)
+        }
+        while i < n {
+            buf.st8(buf.add(d, i), buf.add(buf.ld8(buf.add(s, i)), buf.ld8(buf.add(p, i))))
+            i = buf.add(i, 1)
+        }
+    } else if ft == 3 {
+        var i = 0
+        while i < bpp && i < n {
+            buf.st8(buf.add(d, i), buf.add(buf.ld8(buf.add(s, i)), buf.ld8(buf.add(p, i)) >> 1))
+            i = buf.add(i, 1)
+        }
+        while i < n {
+            buf.st8(buf.add(d, i), buf.add(buf.ld8(buf.add(s, i)), buf.add(buf.ld8(buf.sub(buf.add(d, i), bpp)), buf.ld8(buf.add(p, i))) >> 1))
+            i = buf.add(i, 1)
+        }
+    } else {
+        var i = 0
+        while i < bpp && i < n {
+            buf.st8(buf.add(d, i), buf.add(buf.ld8(buf.add(s, i)), buf.ld8(buf.add(p, i))))
+            i = buf.add(i, 1)
+        }
+        if bpp == 3 {
+            var a0 = buf.ld8(d)
+            var a1 = buf.ld8(buf.add(d, 1))
+            var a2 = buf.ld8(buf.add(d, 2))
+            var c0 = buf.ld8(p)
+            var c1 = buf.ld8(buf.add(p, 1))
+            var c2 = buf.ld8(buf.add(p, 2))
+            while i + 3 <= n {
+                let b0 = buf.ld8(buf.add(p, i))
+                let b1 = buf.ld8(buf.add(buf.add(p, i), 1))
+                let b2 = buf.ld8(buf.add(buf.add(p, i), 2))
+                let pa0 = buf.sub(b0, c0)
+                let pb0 = buf.sub(a0, c0)
+                let pc0 = buf.add(pa0, pb0)
+                let apa0 = buf.sub(pa0 ^ pa0 >> 63, pa0 >> 63)
+                let apb0 = buf.sub(pb0 ^ pb0 >> 63, pb0 >> 63)
+                let apc0 = buf.sub(pc0 ^ pc0 >> 63, pc0 >> 63)
+                let m10 = buf.sub(apb0, apa0) >> 63
+                let near0 = a0 ^ (a0 ^ b0) & m10
+                let m20 = buf.sub(apc0, apa0 ^ (apa0 ^ apb0) & m10) >> 63
+                a0 = buf.add(buf.ld8(buf.add(buf.add(s, i), 0)), near0 ^ (near0 ^ c0) & m20) & 255
+                let pa1 = buf.sub(b1, c1)
+                let pb1 = buf.sub(a1, c1)
+                let pc1 = buf.add(pa1, pb1)
+                let apa1 = buf.sub(pa1 ^ pa1 >> 63, pa1 >> 63)
+                let apb1 = buf.sub(pb1 ^ pb1 >> 63, pb1 >> 63)
+                let apc1 = buf.sub(pc1 ^ pc1 >> 63, pc1 >> 63)
+                let m11 = buf.sub(apb1, apa1) >> 63
+                let near1 = a1 ^ (a1 ^ b1) & m11
+                let m21 = buf.sub(apc1, apa1 ^ (apa1 ^ apb1) & m11) >> 63
+                a1 = buf.add(buf.ld8(buf.add(buf.add(s, i), 1)), near1 ^ (near1 ^ c1) & m21) & 255
+                let pa2 = buf.sub(b2, c2)
+                let pb2 = buf.sub(a2, c2)
+                let pc2 = buf.add(pa2, pb2)
+                let apa2 = buf.sub(pa2 ^ pa2 >> 63, pa2 >> 63)
+                let apb2 = buf.sub(pb2 ^ pb2 >> 63, pb2 >> 63)
+                let apc2 = buf.sub(pc2 ^ pc2 >> 63, pc2 >> 63)
+                let m12 = buf.sub(apb2, apa2) >> 63
+                let near2 = a2 ^ (a2 ^ b2) & m12
+                let m22 = buf.sub(apc2, apa2 ^ (apa2 ^ apb2) & m12) >> 63
+                a2 = buf.add(buf.ld8(buf.add(buf.add(s, i), 2)), near2 ^ (near2 ^ c2) & m22) & 255
+                buf.st8(buf.add(d, i), a0)
+                buf.st8(buf.add(buf.add(d, i), 1), a1)
+                buf.st8(buf.add(buf.add(d, i), 2), a2)
+                c0 = b0
+                c1 = b1
+                c2 = b2
+                i = buf.add(i, 3)
+            }
+            return
+        }
+        if bpp == 4 {
+            var a0 = buf.ld8(d)
+            var a1 = buf.ld8(buf.add(d, 1))
+            var a2 = buf.ld8(buf.add(d, 2))
+            var a3 = buf.ld8(buf.add(d, 3))
+            var c0 = buf.ld8(p)
+            var c1 = buf.ld8(buf.add(p, 1))
+            var c2 = buf.ld8(buf.add(p, 2))
+            var c3 = buf.ld8(buf.add(p, 3))
+            while i + 4 <= n {
+                let b0 = buf.ld8(buf.add(p, i))
+                let b1 = buf.ld8(buf.add(buf.add(p, i), 1))
+                let b2 = buf.ld8(buf.add(buf.add(p, i), 2))
+                let b3 = buf.ld8(buf.add(buf.add(p, i), 3))
+                let pa0 = buf.sub(b0, c0)
+                let pb0 = buf.sub(a0, c0)
+                let pc0 = buf.add(pa0, pb0)
+                let apa0 = buf.sub(pa0 ^ pa0 >> 63, pa0 >> 63)
+                let apb0 = buf.sub(pb0 ^ pb0 >> 63, pb0 >> 63)
+                let apc0 = buf.sub(pc0 ^ pc0 >> 63, pc0 >> 63)
+                let m10 = buf.sub(apb0, apa0) >> 63
+                let near0 = a0 ^ (a0 ^ b0) & m10
+                let m20 = buf.sub(apc0, apa0 ^ (apa0 ^ apb0) & m10) >> 63
+                a0 = buf.add(buf.ld8(buf.add(buf.add(s, i), 0)), near0 ^ (near0 ^ c0) & m20) & 255
+                let pa1 = buf.sub(b1, c1)
+                let pb1 = buf.sub(a1, c1)
+                let pc1 = buf.add(pa1, pb1)
+                let apa1 = buf.sub(pa1 ^ pa1 >> 63, pa1 >> 63)
+                let apb1 = buf.sub(pb1 ^ pb1 >> 63, pb1 >> 63)
+                let apc1 = buf.sub(pc1 ^ pc1 >> 63, pc1 >> 63)
+                let m11 = buf.sub(apb1, apa1) >> 63
+                let near1 = a1 ^ (a1 ^ b1) & m11
+                let m21 = buf.sub(apc1, apa1 ^ (apa1 ^ apb1) & m11) >> 63
+                a1 = buf.add(buf.ld8(buf.add(buf.add(s, i), 1)), near1 ^ (near1 ^ c1) & m21) & 255
+                let pa2 = buf.sub(b2, c2)
+                let pb2 = buf.sub(a2, c2)
+                let pc2 = buf.add(pa2, pb2)
+                let apa2 = buf.sub(pa2 ^ pa2 >> 63, pa2 >> 63)
+                let apb2 = buf.sub(pb2 ^ pb2 >> 63, pb2 >> 63)
+                let apc2 = buf.sub(pc2 ^ pc2 >> 63, pc2 >> 63)
+                let m12 = buf.sub(apb2, apa2) >> 63
+                let near2 = a2 ^ (a2 ^ b2) & m12
+                let m22 = buf.sub(apc2, apa2 ^ (apa2 ^ apb2) & m12) >> 63
+                a2 = buf.add(buf.ld8(buf.add(buf.add(s, i), 2)), near2 ^ (near2 ^ c2) & m22) & 255
+                let pa3 = buf.sub(b3, c3)
+                let pb3 = buf.sub(a3, c3)
+                let pc3 = buf.add(pa3, pb3)
+                let apa3 = buf.sub(pa3 ^ pa3 >> 63, pa3 >> 63)
+                let apb3 = buf.sub(pb3 ^ pb3 >> 63, pb3 >> 63)
+                let apc3 = buf.sub(pc3 ^ pc3 >> 63, pc3 >> 63)
+                let m13 = buf.sub(apb3, apa3) >> 63
+                let near3 = a3 ^ (a3 ^ b3) & m13
+                let m23 = buf.sub(apc3, apa3 ^ (apa3 ^ apb3) & m13) >> 63
+                a3 = buf.add(buf.ld8(buf.add(buf.add(s, i), 3)), near3 ^ (near3 ^ c3) & m23) & 255
+                buf.st8(buf.add(d, i), a0)
+                buf.st8(buf.add(buf.add(d, i), 1), a1)
+                buf.st8(buf.add(buf.add(d, i), 2), a2)
+                buf.st8(buf.add(buf.add(d, i), 3), a3)
+                c0 = b0
+                c1 = b1
+                c2 = b2
+                c3 = b3
+                i = buf.add(i, 4)
+            }
+            return
+        }
+        while i < n {
+            buf.st8(buf.add(d, i), buf.add(buf.ld8(buf.add(s, i)), paeth(buf.ld8(buf.sub(buf.add(d, i), bpp)), buf.ld8(buf.add(p, i)), buf.ld8(buf.sub(buf.add(p, i), bpp)))))
+            i = buf.add(i, 1)
+        }
+    }
+}
+
+/// Restores `rows` rows of `rowBytes` bytes, each with its filter byte in front, from `src`
+/// (at offset `off`) into `dst` (filter bytes dropped).
+fun unfilterPass(src: [UInt8], off: Int, rowBytes: Int, rows: Int, bpp: Int, inout dst: [UInt8]) -> Result[(), ImageError] {
+    if off + rows * (rowBytes + 1) > src.count || dst.count < rows * rowBytes {
+        return err(malformed("png: the image data is shorter than the header says"))
+    }
+    let zero = List.filled(rowBytes + 8, UInt8(0))
+    let sa = unsafe { buf.bytesAt(src) }
+    let da = unsafe { buf.bytesAt(dst) }
+    let za = unsafe { buf.bytesAt(zero) }
+    if sa == 0 || da == 0 || za == 0 {
+        return err(malformed("png: internal error: not a byte list"))
+    }
+    var prev = za
+    for r in 0..<rows {
+        let s = sa + off + r * (rowBytes + 1)
+        let d = da + r * rowBytes
+        let ft = unsafe { buf.ld8(s) }
+        if ft > 4 {
+            return err(malformed("png: row {r} has the filter type {ft}, which does not exist"))
+        }
+        unsafe { unfilterRow(ft, s + 1, d, prev, rowBytes, bpp) }
+        prev = d
+    }
+    ok(())
+}
+
+/// The bytes the filtered rows of the image take: for each pass its rows with a filter
+/// byte each.
+fun filteredSize(w: Int, h: Int, bitsPerPixel: Int, interlaced: Bool) -> Int {
+    if !interlaced {
+        return h * (1 + (w * bitsPerPixel + 7) / 8)
+    }
+    var total = 0
+    for p in 0..<7 {
+        let pw = if w > PASS_X0[p] { (w - PASS_X0[p] + PASS_DX[p] - 1) / PASS_DX[p] } else { 0 }
+        let ph = if h > PASS_Y0[p] { (h - PASS_Y0[p] + PASS_DY[p] - 1) / PASS_DY[p] } else { 0 }
+        if pw > 0 && ph > 0 {
+            total += ph * (1 + (pw * bitsPerPixel + 7) / 8)
+        }
+    }
+    total
+}
+
+/// Everything the conversion of a pass needs to know about the image.
+struct Format {
+    colorType: Int
+    depth: Int
+    palette: [UInt8]
+    trns: [UInt8]
+    /// the samples and bytes a pixel has in the result
+    outChannels: Int
+    outBytes: Int
+}
+
+/// Writes the pixels of a pass (`u`: `ph` rows of `rowBytes` bytes with `pw` pixels) into
+/// `out`, a pixel of the pass at (x0 + x × dx, y0 + y × dy) of the image `outW` wide.
+fun scatter(u: [UInt8], pw: Int, ph: Int, rowBytes: Int, f: Format, inout out: [UInt8], outW: Int, x0: Int, y0: Int, dx: Int, dy: Int) {
+    let ct = f.colorType
+    let depth = f.depth
+    let px = f.outBytes
+    let sixteen = depth == 16
+    // the key of tRNS for gray and RGB: samples that are fully transparent
+    var key0 = -1
+    var key1 = -1
+    var key2 = -1
+    if ct == 0 && f.trns.count >= 2 {
+        key0 = (Int(f.trns[0]) << 8) | Int(f.trns[1])
+    } else if ct == 2 && f.trns.count >= 6 {
+        key0 = (Int(f.trns[0]) << 8) | Int(f.trns[1])
+        key1 = (Int(f.trns[2]) << 8) | Int(f.trns[3])
+        key2 = (Int(f.trns[4]) << 8) | Int(f.trns[5])
+    }
+    let maxv = (1 << depth) - 1
+    let scale = if depth < 8 { 255 / maxv } else { 1 }
+    let alphaOut = f.outChannels == 2 || f.outChannels == 4
+    for y in 0..<ph {
+        let row = y * rowBytes
+        var o = ((y0 + y * dy) * outW + x0) * px
+        let step = dx * px
+        for x in 0..<pw {
+            if ct == 3 {
+                let v = if depth == 8 { Int(u[row + x]) } else { (Int(u[row + ((x * depth) >> 3)]) >> (8 - depth - ((x * depth) & 7))) & maxv }
+                if v * 3 + 2 < f.palette.count {
+                    out[o] = f.palette[v * 3]
+                    out[o + 1] = f.palette[v * 3 + 1]
+                    out[o + 2] = f.palette[v * 3 + 2]
+                }
+                if alphaOut {
+                    out[o + 3] = if v < f.trns.count { f.trns[v] } else { UInt8(255) }
+                }
+            } else if ct == 0 && depth < 8 {
+                let v = (Int(u[row + ((x * depth) >> 3)]) >> (8 - depth - ((x * depth) & 7))) & maxv
+                out[o] = UInt8(v * scale)
+                if alphaOut {
+                    out[o + 1] = if v == key0 { UInt8(0) } else { UInt8(255) }
+                }
+            } else {
+                // 8 or 16 bits: the samples as they are, and for a key the alpha it gives
+                let sb = if sixteen { 2 } else { 1 }
+                let n = if ct == 0 { 1 } else if ct == 2 { 3 } else if ct == 4 { 2 } else { 4 }
+                let at = row + x * n * sb
+                for k in 0..<(n * sb) {
+                    out[o + k] = u[at + k]
+                }
+                if alphaOut && (ct == 0 || ct == 2) {
+                    var hit = false
+                    if sixteen {
+                        hit = ((Int(u[at]) << 8) | Int(u[at + 1])) == key0
+                        if hit && ct == 2 {
+                            hit = ((Int(u[at + 2]) << 8) | Int(u[at + 3])) == key1 && ((Int(u[at + 4]) << 8) | Int(u[at + 5])) == key2
+                        }
+                    } else {
+                        hit = Int(u[at]) == key0
+                        if hit && ct == 2 {
+                            hit = Int(u[at + 1]) == key1 && Int(u[at + 2]) == key2
+                        }
+                    }
+                    let a = if hit { UInt8(0) } else { UInt8(255) }
+                    out[o + n * sb] = a
+                    if sixteen {
+                        out[o + n * sb + 1] = a
+                    }
+                }
+            }
+            o += step
+        }
+    }
+}
+
+/// Reads a PNG file.
+///
+/// @param b the bytes of the file.
+/// @param maxPixels the most pixels (`width × height`) to accept, checked before any
+///     memory is allocated for them.
+/// @param checkCrc whether to check the checksum of each chunk (an image with a wrong one is
+///     an error unless this is `false`).
+/// @return the image with 1 (gray), 2 (gray + alpha), 3 (RGB) or 4 (RGBA) channels of 8 or 16
+///     bits; a palette is expanded, gray of fewer than 8 bits is stretched to 8 bits.
+public fun decode(b: [UInt8], maxPixels: Int = 100000000, checkCrc: Bool = true) -> Result[Raw, ImageError] {
+    let hd = header(b)?
+    checkSize(hd.width, hd.height, maxPixels, "png")?
+    let ct = hd.colorType
+    let depth = hd.depth
+    var palette: [UInt8] = []
+    var trns: [UInt8] = []
+    var z: [UInt8] = []
+    var gamma = 0.0
+    var icc: [UInt8] = []
+    var frames = 1
+    var sawIdat = false
+    var idatDone = false
+    var sawEnd = false
+    var at = 8
+    let n = b.count
+    var first = true
+    while at + 12 <= n && !sawEnd {
+        let len = be32(b, at)
+        let kind = be32(b, at + 4)
+        if len > n - at - 12 {
+            return err(malformed("png: a chunk runs past the end of the file"))
+        }
+        let body = at + 8
+        let part = b[body:body + len]
+        if checkCrc {
+            let got = compress.crc32(part, crc=compress.crc32(b[at + 4:at + 8]))
+            if got != be32(b, body + len) {
+                return err(malformed("png: the chunk {chunkName(kind)} has a wrong checksum"))
+            }
+        }
+        if first {
+            if kind != IHDR {
+                return err(malformed("png: the first chunk is not IHDR"))
+            }
+            first = false
+            at = body + len + 4
+            continue
+        }
+        if kind == IDAT {
+            if idatDone {
+                return err(malformed("png: the IDAT chunks are not one after the other"))
+            }
+            sawIdat = true
+            z.addAll(part)
+        } else {
+            if sawIdat {
+                idatDone = true
+            }
+            if kind == IHDR {
+                return err(malformed("png: two IHDR chunks"))
+            } else if kind == PLTE {
+                if sawIdat || palette.count > 0 {
+                    return err(malformed("png: the palette comes after the image data, or twice"))
+                }
+                if ct == 0 || ct == 4 {
+                    return err(malformed("png: a palette in a gray image"))
+                }
+                if len == 0 || len % 3 != 0 || len > 768 || (ct == 3 && len / 3 > (1 << depth)) {
+                    return err(malformed("png: the palette has {len} bytes"))
+                }
+                palette = part
+            } else if kind == TRNS {
+                if sawIdat {
+                    return err(malformed("png: tRNS after the image data"))
+                }
+                if ct == 3 || ct == 0 || ct == 2 {
+                    trns = part
+                }
+            } else if kind == GAMA {
+                if len == 4 {
+                    gamma = Double(be32(b, body)) / 100000.0
+                }
+            } else if kind == SRGB {
+                if gamma == 0.0 {
+                    gamma = 0.45455
+                }
+            } else if kind == ICCP {
+                var p = 0
+                while p < len && p < 80 && part[p] != 0 {
+                    p += 1
+                }
+                if p + 2 <= len && part[p + 1] == 0 {
+                    if let ok(prof) = compress.zlibDecompress(part[p + 2:], maxSize=33554432) {
+                        icc = prof
+                    }
+                }
+            } else if kind == ACTL {
+                if len == 8 {
+                    frames = be32(b, body)
+                }
+            } else if kind == IEND {
+                sawEnd = true
+            } else if (kind >> 29) & 1 == 0 {
+                return err(unsupported("png: the critical chunk {chunkName(kind)} is not known"))
+            }
+        }
+        at = body + len + 4
+    }
+    if first {
+        return err(malformed("png: the file has no chunks"))
+    }
+    if !sawIdat {
+        return err(malformed("png: there is no image data"))
+    }
+    if ct == 3 && palette.isEmpty {
+        return err(malformed("png: the color type needs a palette, and there is none"))
+    }
+    let samples = samplesOf(ct)
+    let bitsPerPixel = samples * depth
+    let bpp = (bitsPerPixel + 7) / 8
+    let expected = filteredSize(hd.width, hd.height, bitsPerPixel, hd.interlaced)
+    // DEFLATE cannot make more than 1032 bytes from one: a short file with a big header is refused
+    if expected > z.count * 1032 + 1024 {
+        return err(malformed("png: the image data is too short for the size in the header"))
+    }
+    let inflated = when compress.zlibDecompress(z, maxSize=expected) {
+        .ok(v) -> v
+        .err(e) -> return err(malformed("png: the image data is damaged ({e.message()})"))
+    }
+    // (the compressed data is not needed any more: its memory goes before the pixels' is asked for)
+    z = []
+    if inflated.count != expected {
+        return err(malformed("png: the image data is shorter than the header says ({inflated.count} of {expected} bytes)"))
+    }
+    let src = buf.solid(inflated)
+    let w = hd.width
+    let h = hd.height
+    var outChannels = samples
+    if ct == 3 {
+        outChannels = if trns.isEmpty { 3 } else { 4 }
+    } else if ct == 0 && trns.count >= 2 {
+        outChannels = 2
+    } else if ct == 2 && trns.count >= 6 {
+        outChannels = 4
+    }
+    let outDepth = if depth == 16 { 16 } else { 8 }
+    let outBytes = outChannels * (outDepth / 8)
+    let rowBytes = (w * bitsPerPixel + 7) / 8
+    var out = List.filled(w * h * outBytes, UInt8(0))
+    let direct = !hd.interlaced && depth >= 8 && ct != 3 && outChannels == samples
+    if direct {
+        unfilterPass(src, 0, rowBytes, h, bpp, &out)?
+    } else {
+        let f = Format(colorType=ct, depth=depth, palette=palette, trns=trns, outChannels=outChannels, outBytes=outBytes)
+        if !hd.interlaced {
+            var u = List.filled(h * rowBytes, UInt8(0))
+            unfilterPass(src, 0, rowBytes, h, bpp, &u)?
+            scatter(u, w, h, rowBytes, f, &out, w, 0, 0, 1, 1)
+        } else {
+            var off = 0
+            for p in 0..<7 {
+                let pw = if w > PASS_X0[p] { (w - PASS_X0[p] + PASS_DX[p] - 1) / PASS_DX[p] } else { 0 }
+                let ph = if h > PASS_Y0[p] { (h - PASS_Y0[p] + PASS_DY[p] - 1) / PASS_DY[p] } else { 0 }
+                if pw == 0 || ph == 0 {
+                    continue
+                }
+                let rb = (pw * bitsPerPixel + 7) / 8
+                var u = List.filled(ph * rb, UInt8(0))
+                unfilterPass(src, off, rb, ph, bpp, &u)?
+                scatter(u, pw, ph, rb, f, &out, w, PASS_X0[p], PASS_Y0[p], PASS_DX[p], PASS_DY[p])
+                off += ph * (rb + 1)
+            }
+        }
+    }
+    ok(Raw(width=w, height=h, channels=outChannels, depth=outDepth, data=out, icc=icc, gamma=gamma, frames=frames))
+}
+
+/// The four letters of a chunk type.
+fun chunkName(kind: Int) -> String {
+    var s = ""
+    for k in [24, 16, 8, 0] {
+        let c = (kind >> k) & 255
+        s += if c >= 32 && c < 127 { String(Char(c)) } else { "?" }
+    }
+    s
+}
+
+// ---------- encoding ----------
+
+/// The sum of the filtered bytes of one row, each as the distance from 0 (a byte of 255 is
+/// -1): the smaller, the better the filter will compress. `ab` holds the distance of each
+/// byte value (256 words).
+unsafe fun filterCost(ft: Int, s: Int, p: Int, n: Int, bpp: Int, ab: Int) -> Int {
+    var sum = 0
+    if ft == 0 {
+        for i in 0..<n {
+            sum += buf.ldw(ab, buf.ld8(s + i))
+        }
+    } else if ft == 1 {
+        var i = 0
+        while i < bpp && i < n {
+            sum += buf.ldw(ab, buf.ld8(s + i))
+            i += 1
+        }
+        while i < n {
+            sum += buf.ldw(ab, (buf.ld8(s + i) - buf.ld8(s + i - bpp)) & 255)
+            i += 1
+        }
+    } else if ft == 2 {
+        for i in 0..<n {
+            sum += buf.ldw(ab, (buf.ld8(s + i) - buf.ld8(p + i)) & 255)
+        }
+    } else if ft == 3 {
+        var i = 0
+        while i < bpp && i < n {
+            sum += buf.ldw(ab, (buf.ld8(s + i) - (buf.ld8(p + i) >> 1)) & 255)
+            i += 1
+        }
+        while i < n {
+            sum += buf.ldw(ab, (buf.ld8(s + i) - ((buf.ld8(s + i - bpp) + buf.ld8(p + i)) >> 1)) & 255)
+            i += 1
+        }
+    } else {
+        var i = 0
+        while i < bpp && i < n {
+            sum += buf.ldw(ab, (buf.ld8(s + i) - buf.ld8(p + i)) & 255)
+            i += 1
+        }
+        while i < n {
+            let a = buf.ld8(s + i - bpp)
+            let b = buf.ld8(p + i)
+            let c = buf.ld8(p + i - bpp)
+            let pa = b - c
+            let pb = a - c
+            let pc = pa + pb
+            let apa = (pa ^ (pa >> 63)) - (pa >> 63)
+            let apb = (pb ^ (pb >> 63)) - (pb >> 63)
+            let apc = (pc ^ (pc >> 63)) - (pc >> 63)
+            let m1 = (apb - apa) >> 63
+            let near = a ^ ((a ^ b) & m1)
+            let m2 = (apc - (apa ^ ((apa ^ apb) & m1))) >> 63
+            let pred = near ^ ((near ^ c) & m2)
+            sum += buf.ldw(ab, (buf.ld8(s + i) - pred) & 255)
+            i += 1
+        }
+    }
+    sum
+}
+
+/// Filters the `n` bytes at `s` (the row above is at `p`) with filter `ft` into `d`.
+unsafe fun filterRow(ft: Int, s: Int, p: Int, d: Int, n: Int, bpp: Int) {
+    if ft == 0 {
+        buf.copy(d, s, n)
+        return
+    }
+    var i = 0
+    if ft == 2 {
+        while i < n {
+            buf.st8(d + i, buf.ld8(s + i) - buf.ld8(p + i))
+            i += 1
+        }
+        return
+    }
+    while i < n {
+        let x = buf.ld8(s + i)
+        let left = if i >= bpp { buf.ld8(s + i - bpp) } else { 0 }
+        let up = buf.ld8(p + i)
+        var pred = 0
+        if ft == 1 {
+            pred = left
+        } else if ft == 3 {
+            pred = (left + up) >> 1
+        } else {
+            let c = if i >= bpp { buf.ld8(p + i - bpp) } else { 0 }
+            let pa = up - c
+            let pb = left - c
+            let pc = pa + pb
+            let apa = if pa < 0 { -pa } else { pa }
+            let apb = if pb < 0 { -pb } else { pb }
+            let apc = if pc < 0 { -pc } else { pc }
+            pred = if apa <= apb && apa <= apc { left } else if apb <= apc { up } else { c }
+        }
+        buf.st8(d + i, x - pred)
+        i += 1
+    }
+}
+
+fun putChunk(inout out: [UInt8], kind: String, body: [UInt8]) {
+    let n = body.count
+    out.append(UInt8((n >> 24) & 255))
+    out.append(UInt8((n >> 16) & 255))
+    out.append(UInt8((n >> 8) & 255))
+    out.append(UInt8(n & 255))
+    let name = kind.bytes()
+    out.addAll(name)
+    out.addAll(body)
+    let crc = compress.crc32(body, crc=compress.crc32(name))
+    out.append(UInt8((crc >> 24) & 255))
+    out.append(UInt8((crc >> 16) & 255))
+    out.append(UInt8((crc >> 8) & 255))
+    out.append(UInt8(crc & 255))
+}
+
+fun be32bytes(v: Int) -> [UInt8] = [UInt8((v >> 24) & 255), UInt8((v >> 16) & 255), UInt8((v >> 8) & 255), UInt8(v & 255)]
+
+/// Writes a PNG file.
+///
+/// @param level 0 to 9: 0 stores the rows unfiltered and uncompressed, 1 and 2 try two
+///     filters per row (Sub and Up) and compress fast, 3 to 9 choose the best of the five
+///     filters for each row and compress harder (6 is the usual; the output is as small as
+///     zlib's at the same level).
+/// @param gamma written as `gAMA` when not 0.
+/// @param icc written as `iCCP` when not empty.
+public fun encode(width: Int, height: Int, channels: Int, depth: Int, data: [UInt8], level: Int = 6, gamma: Double = 0.0, icc: [UInt8] = []) -> Result[[UInt8], ImageError] {
+    if channels < 1 || channels > 4 || (depth != 8 && depth != 16) || width <= 0 || height <= 0 {
+        return err(ImageError.argument("png: cannot write {width} × {height} with {channels} channels of {depth} bits"))
+    }
+    let bytesPerPixel = channels * (depth / 8)
+    let rowBytes = width * bytesPerPixel
+    if data.count != rowBytes * height {
+        return err(ImageError.argument("png: the data has {data.count} bytes, {width} × {height} × {bytesPerPixel} are needed"))
+    }
+    if level < 0 || level > 9 {
+        return err(ImageError.argument("png: the level is 0 to 9, not {level}"))
+    }
+    let src = buf.solid(data)
+    var filtered = List.filled(height * (rowBytes + 1), UInt8(0))
+    let sa = unsafe { buf.bytesAt(src) }
+    let fa = unsafe { buf.bytesAt(filtered) }
+    let zero = List.filled(rowBytes + 8, UInt8(0))
+    let za = unsafe { buf.bytesAt(zero) }
+    if sa == 0 || fa == 0 || za == 0 {
+        return err(malformed("png: internal error: not a byte list"))
+    }
+    let candidates = if level == 0 { [0] } else if level <= 2 { [1, 2] } else if level <= 5 { [1, 2, 4] } else { [0, 1, 2, 3, 4] }
+    var distance = List.filled(256, 0)
+    for v in 0..<256 {
+        distance[v] = if v >= 128 { 256 - v } else { v }
+    }
+    let ab = unsafe { buf.wordsAt(distance) }
+    var prev = za
+    for y in 0..<height {
+        let s = sa + y * rowBytes
+        var best = candidates[0]
+        if candidates.count > 1 {
+            var bestCost = Int.MAX
+            for ft in candidates {
+                let c = unsafe { filterCost(ft, s, prev, rowBytes, bytesPerPixel, ab) }
+                if c < bestCost {
+                    bestCost = c
+                    best = ft
+                }
+            }
+        }
+        let d = fa + y * (rowBytes + 1)
+        unsafe {
+            buf.st8(d, best)
+            filterRow(best, s, prev, d + 1, rowBytes, bytesPerPixel)
+        }
+        prev = s
+    }
+    let packed = compress.zlibCompress(filtered, level=level, filtered=true)
+    let colorType = when channels {
+        1 -> 0
+        2 -> 4
+        3 -> 2
+        else -> 6
+    }
+    var out: [UInt8] = []
+    for v in SIGNATURE {
+        out.append(UInt8(v))
+    }
+    var hd = be32bytes(width)
+    hd.addAll(be32bytes(height))
+    hd.addAll([UInt8(depth), UInt8(colorType), UInt8(0), UInt8(0), UInt8(0)])
+    putChunk(&out, "IHDR", hd)
+    if gamma > 0.0 {
+        putChunk(&out, "gAMA", be32bytes(Int(gamma * 100000.0 + 0.5)))
+    }
+    if !icc.isEmpty {
+        var body = "icc".bytes()
+        body.addAll([UInt8(0), UInt8(0)])
+        body.addAll(compress.zlibCompress(icc, level=6))
+        putChunk(&out, "iCCP", body)
+    }
+    let chunk = 1 << 20
+    var at = 0
+    while at < packed.count {
+        let n = (packed.count - at).min(chunk)
+        putChunk(&out, "IDAT", packed[at:at + n])
+        at += n
+    }
+    putChunk(&out, "IEND", [])
+    ok(out)
+}

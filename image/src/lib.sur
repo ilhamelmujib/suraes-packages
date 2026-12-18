@@ -1,0 +1,595 @@
+//! Images: read and write PNG, JPEG, BMP, GIF (the first frame) and PPM/PGM/PAM, change
+//! them (channels, size, orientation, crop) and turn them into tensors for models. Written
+//! in suraes, with no C library.
+//!
+//! ```
+//! import pkg.image
+//!
+//! fun main() -> Result[(), Error] {
+//!     let photo = image.read("photo.jpg")?                 // decoded, turned upright
+//!     let small = photo.thumbnail(256, 256)?                // fits in 256 × 256, Lanczos filter
+//!     image.write("small.png", small)?                      // by the extension
+//!     let x = small.toTensor()                              // Float[3, h, w], values 0…1
+//!     print(x.shape)
+//!     ok(())
+//! }
+//! ```
+//!
+//! An [Image] holds `channels` samples of `depth` bits for every pixel: 1 (gray), 2 (gray
+//! and alpha), 3 (RGB) or 4 (RGBA) channels, 8 or 16 bits (two bytes, most significant
+//! first), row by row from the top left. Decoders take `maxPixels` so that a small file
+//! cannot ask for gigabytes, and return an [ImageError] for every file that is not
+//! valid; they never stop the program.
+//!
+//! Reading: PNG (every color type and bit depth, Adam7, palettes, `tRNS`, the first frame of
+//! an animated PNG), JPEG (baseline and progressive, any sampling, restart markers, gray,
+//! YCbCr, RGB, CMYK/YCCK, the same pixels as libjpeg-turbo), GIF (first frame), BMP, PNM.
+//! Writing: PNG, JPEG (baseline), BMP, PNM. Not read: WebP (its size can be read with
+//! [sniff]), arithmetic-coded or 12-bit JPEG, run-length BMP, TIFF, animated frames after
+//! the first.
+
+import std.ai.*
+import std.fs
+import raw
+import buf
+import png
+import jpeg
+import jpegenc
+import bmp
+import gif
+import pnm
+import ops
+import resize
+import raw.{Raw, ImageError as RawError}
+
+/// What can go wrong reading or writing an image: `malformed` for bytes that are not a valid
+/// file, `unsupported` for a valid file of a kind that is not read, `tooLarge` for more
+/// pixels than allowed, `argument` for a request that cannot be done, `io` for a file that
+/// cannot be read or written.
+public typealias ImageError = RawError
+
+/// The file formats.
+public enum Format {
+    /// Portable Network Graphics.
+    png
+    /// JPEG (JFIF or EXIF).
+    jpeg
+    /// GIF, the first frame.
+    gif
+    /// Windows bitmap.
+    bmp
+    /// PBM, PGM, PPM and PAM.
+    pnm
+    /// Only recognized, not decoded.
+    webp
+}
+
+/// The filters of [Image.resized].
+public enum Filter {
+    /// The nearest pixel: fast, blocky.
+    nearest
+    /// A triangle: smooth, slightly soft.
+    bilinear
+    /// Catmull-Rom cubic: sharp, little ringing.
+    catmullRom
+    /// Lanczos with 3 lobes: the sharpest, a little ringing. The default.
+    lanczos3
+}
+
+/// How the chroma of a JPEG is stored.
+public enum Subsampling {
+    /// A color for each pixel: the sharpest, the largest file.
+    s444
+    /// A color for each pair of pixels across.
+    s422
+    /// A color for each 2 × 2 pixels: what cameras and the web use.
+    s420
+}
+
+/// The order of the dimensions of a tensor made from an image.
+public enum Layout {
+    /// Channels, height, width: what vision models of PyTorch expect.
+    chw
+    /// Height, width, channels: what TensorFlow and image libraries use.
+    hwc
+}
+
+/// What the start of a file tells.
+public struct Info {
+    /// The kind of file.
+    public format: Format
+    /// Pixels across.
+    public width: Int
+    /// Pixels down.
+    public height: Int
+    /// Channels the decoded image has (a palette with transparency has one more than said).
+    public channels: Int
+    /// Bits of each sample the decoded image has.
+    public depth: Int
+}
+
+/// Which format the first bytes of `b` belong to, if any.
+public fun detect(b: [UInt8]) -> Format? {
+    if png.isPng(b) {
+        return some(Format.png)
+    }
+    if jpeg.isJpeg(b) {
+        return some(Format.jpeg)
+    }
+    if gif.isGif(b) {
+        return some(Format.gif)
+    }
+    if bmp.isBmp(b) {
+        return some(Format.bmp)
+    }
+    if pnm.kind(b) > 0 {
+        return some(Format.pnm)
+    }
+    if b.count >= 16 && b[0] == 82 && b[1] == 73 && b[2] == 70 && b[3] == 70 && b[8] == 87 && b[9] == 69 && b[10] == 66 && b[11] == 80 {
+        return some(Format.webp)
+    }
+    nil
+}
+
+fun webpSize(b: [UInt8]) -> Result[(Int, Int), ImageError] {
+    let bad = raw.malformed("webp: the header is cut short")
+    if b.count < 30 {
+        return err(bad)
+    }
+    let kind = (Int(b[12]) << 24) | (Int(b[13]) << 16) | (Int(b[14]) << 8) | Int(b[15])
+    if kind == 0x56503820 {
+        // "VP8 ": lossy, the size after the start code 9d 01 2a
+        if b[23] != 0x9d || b[24] != 0x01 || b[25] != 0x2a {
+            return err(raw.malformed("webp: no start code"))
+        }
+        return ok((raw.le16(b, 26) & 0x3fff, raw.le16(b, 28) & 0x3fff))
+    }
+    if kind == 0x5650384c {
+        // "VP8L": lossless, 14 + 14 bits after the signature byte 2f
+        if b[20] != 0x2f {
+            return err(raw.malformed("webp: no signature"))
+        }
+        let v = raw.le32(b, 21)
+        return ok(((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1))
+    }
+    if kind == 0x56503858 {
+        // "VP8X": the canvas, 24 bits each less one
+        let w = Int(b[24]) | (Int(b[25]) << 8) | (Int(b[26]) << 16)
+        let h = Int(b[27]) | (Int(b[28]) << 8) | (Int(b[29]) << 16)
+        return ok((w + 1, h + 1))
+    }
+    err(raw.malformed("webp: the first chunk is not VP8, VP8L or VP8X"))
+}
+
+/// The format and size of the image in `b`, read from its header without decoding any pixels.
+public fun sniff(b: [UInt8]) -> Result[Info, ImageError] {
+    let some(f) = detect(b) else {
+        return err(raw.malformed("the bytes are not a PNG, JPEG, GIF, BMP, PNM or WebP image"))
+    }
+    if f == Format.png {
+        let h = png.header(b)?
+        let ch = when h.colorType {
+            0 -> 1
+            2 -> 3
+            3 -> 3
+            4 -> 2
+            else -> 4
+        }
+        return ok(Info(format=f, width=h.width, height=h.height, channels=ch, depth=if h.depth == 16 { 16 } else { 8 }))
+    }
+    if f == Format.jpeg {
+        let h = jpeg.header(b)?
+        return ok(Info(format=f, width=h.width, height=h.height, channels=if h.components == 1 { 1 } else { 3 }, depth=8))
+    }
+    if f == Format.gif {
+        let (w, h) = gif.size(b)?
+        return ok(Info(format=f, width=w, height=h, channels=3, depth=8))
+    }
+    if f == Format.bmp {
+        let h = bmp.header(b)?
+        return ok(Info(format=f, width=h.width, height=h.height, channels=h.channels, depth=8))
+    }
+    if f == Format.pnm {
+        let h = pnm.header(b)?
+        return ok(Info(format=f, width=h.width, height=h.height, channels=h.channels, depth=h.depth))
+    }
+    let (w, h) = webpSize(b)?
+    ok(Info(format=Format.webp, width=w, height=h, channels=3, depth=8))
+}
+
+/// An image: `width` × `height` pixels of `channels` samples of `depth` bits.
+public struct Image {
+    /// Pixels across.
+    public width: Int
+    /// Pixels down.
+    public height: Int
+    /// 1 (gray), 2 (gray and alpha), 3 (RGB) or 4 (RGBA).
+    public channels: Int
+    /// 8 or 16.
+    public depth: Int
+    /// The samples, row by row, pixel by pixel; 16-bit samples as two bytes, most
+    /// significant first.
+    public data: [UInt8]
+    /// The ICC profile of the file, empty when there was none.
+    public icc: [UInt8] = []
+    /// The gamma the file declared (0.45455 for sRGB), 0 when it declared none.
+    public gamma: Double = 0.0
+    /// How many images the file had (an animated PNG or GIF: the frames; the first is read).
+    public frames: Int = 1
+
+    /// An image of zeros (black, transparent when it has alpha).
+    public static fun blank(width: Int, height: Int, channels: Int = 3, depth: Int = 8) -> Result[Image, ImageError] {
+        let n = checked(width, height, channels, depth)?
+        ok(Image(width=width, height=height, channels=channels, depth=depth, data=List.filled(n, UInt8(0))))
+    }
+
+    /// An image from samples already in a list; the list must have exactly the size.
+    public static fun make(width: Int, height: Int, channels: Int, depth: Int, data: [UInt8]) -> Result[Image, ImageError] {
+        let n = checked(width, height, channels, depth)?
+        if data.count != n {
+            return err(raw.badArgument("{width} × {height} × {channels} samples of {depth} bits need {n} bytes, not {data.count}"))
+        }
+        ok(Image(width=width, height=height, channels=channels, depth=depth, data=data))
+    }
+
+    /// The number of bytes of a pixel.
+    public var bytesPerPixel: Int { channels * (depth / 8) }
+
+    /// The samples of the pixel at (`x`, `y`), one number each (0 to 255, or to 65535).
+    public fun pixel(x: Int, y: Int) -> [Int] {
+        assert(x >= 0 && x < width && y >= 0 && y < height)
+        let bps = depth / 8
+        var out: [Int] = []
+        let at = (y * width + x) * channels * bps
+        for c in 0..<channels {
+            let p = at + c * bps
+            out.append(if bps == 1 { Int(data[p]) } else { (Int(data[p]) << 8) | Int(data[p + 1]) })
+        }
+        out
+    }
+
+    /// Sets the samples of the pixel at (`x`, `y`); values are kept within the range of
+    /// the depth.
+    public mutating fun setPixel(x: Int, y: Int, samples: [Int]) {
+        assert(x >= 0 && x < width && y >= 0 && y < height && samples.count == channels)
+        let bps = depth / 8
+        let top = if bps == 1 { 255 } else { 65535 }
+        let at = (y * width + x) * channels * bps
+        for c in 0..<channels {
+            let v = samples[c].max(0).min(top)
+            if bps == 1 {
+                data[at + c] = UInt8(v)
+            } else {
+                data[at + 2 * c] = UInt8(v >> 8)
+                data[at + 2 * c + 1] = UInt8(v & 255)
+            }
+        }
+    }
+
+    /// The same pixels with `channels` channels (and `depth` bits when given): gray is
+    /// repeated for color, color becomes gray by its luma, a missing alpha is opaque, and
+    /// an alpha that is not wanted is dropped (not blended).
+    public fun converted(channels: Int, depth: Int = 0) -> Result[Image, ImageError] {
+        let d = if depth == 0 { self.depth } else { depth }
+        if channels < 1 || channels > 4 || (d != 8 && d != 16) {
+            return err(raw.badArgument("cannot convert to {channels} channels of {d} bits"))
+        }
+        let ch = ops.channels(data, self.width * self.height, self.channels, channels, self.depth)
+        let out = ops.depthTo(ch, self.depth, d)
+        ok(Image(width=self.width, height=self.height, channels=channels, depth=d, data=out, icc=icc, gamma=gamma, frames=frames))
+    }
+
+    /// Gray (1 channel) from the luma of the color.
+    public fun toGray() -> Image = convertedOrSelf(1, depth)
+
+    /// RGB (3 channels), without alpha.
+    public fun toRgb() -> Image = convertedOrSelf(3, depth)
+
+    /// RGBA (4 channels), opaque unless it had alpha.
+    public fun toRgba() -> Image = convertedOrSelf(4, depth)
+
+    /// The same image with 8-bit samples.
+    public fun to8Bit() -> Image = convertedOrSelf(channels, 8)
+
+    /// The same image with 16-bit samples.
+    public fun to16Bit() -> Image = convertedOrSelf(channels, 16)
+
+    fun convertedOrSelf(to: Int, d: Int) -> Image {
+        if let ok(i) = converted(channels=to, depth=d) {
+            return i
+        }
+        self
+    }
+
+    /// The part of the image from (`x`, `y`) that is `width` × `height`; an error if it is not
+    /// all inside.
+    public fun cropped(x: Int, y: Int, width: Int, height: Int) -> Result[Image, ImageError] {
+        if x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > self.width || y + height > self.height {
+            return err(raw.badArgument("the area {width} × {height} at ({x}, {y}) is not inside the {self.width} × {self.height} image"))
+        }
+        let out = ops.crop(data, self.width, bytesPerPixel, x, y, width, height)
+        ok(Image(width=width, height=height, channels=channels, depth=depth, data=out, icc=icc, gamma=gamma, frames=frames))
+    }
+
+    /// Moved by an EXIF orientation (1 to 8); see [orient].
+    public fun oriented(exif: Int) -> Image {
+        if exif <= 1 || exif > 8 {
+            return self
+        }
+        let out = ops.orient(data, width, height, bytesPerPixel, exif)
+        let swap = exif >= 5
+        return Image(width=if swap { height } else { width }, height=if swap { width } else { height }, channels=channels, depth=depth, data=out, icc=icc, gamma=gamma, frames=frames)
+    }
+
+    /// Mirrored left to right.
+    public fun flippedHorizontally() -> Image = oriented(2)
+
+    /// Mirrored top to bottom.
+    public fun flippedVertically() -> Image = oriented(4)
+
+    /// Turned 90° clockwise.
+    public fun rotated90() -> Image = oriented(6)
+
+    /// Turned 180°.
+    public fun rotated180() -> Image = oriented(3)
+
+    /// Turned 270° clockwise (90° counterclockwise).
+    public fun rotated270() -> Image = oriented(8)
+
+    /// Rows and columns swapped (mirrored along the diagonal).
+    public fun transposed() -> Image = oriented(5)
+
+    /// Scaled to `width` × `height` pixels with `filter`. When the image shrinks, the
+    /// filter covers all the pixels that make one new pixel, so fine detail does not turn
+    /// into noise.
+    public fun resized(width: Int, height: Int, filter: Filter = Filter.lanczos3) -> Result[Image, ImageError] {
+        if width <= 0 || height <= 0 || width > 0x7fffffff || height > 0x7fffffff {
+            return err(raw.badArgument("cannot resize to {width} × {height}"))
+        }
+        let _ = checked(width, height, channels, depth)?
+        let kind = when filter {
+            .nearest -> 0
+            .bilinear -> 1
+            .catmullRom -> 2
+            .lanczos3 -> 3
+        }
+        let out = resize.resize(data, self.width, self.height, channels, depth, width, height, kind)
+        ok(Image(width=width, height=height, channels=channels, depth=depth, data=out, icc=icc, gamma=gamma, frames=frames))
+    }
+
+    /// Scaled to fit in `maxWidth` × `maxHeight`, keeping the proportions (never larger than
+    /// the image itself).
+    public fun thumbnail(maxWidth: Int, maxHeight: Int, filter: Filter = Filter.lanczos3) -> Result[Image, ImageError] {
+        if maxWidth <= 0 || maxHeight <= 0 {
+            return err(raw.badArgument("cannot fit an image in {maxWidth} × {maxHeight}"))
+        }
+        if width <= maxWidth && height <= maxHeight {
+            return ok(self)
+        }
+        var w = maxWidth
+        var h = (height * maxWidth + width / 2) / width
+        if h > maxHeight {
+            h = maxHeight
+            w = (width * maxHeight + height / 2) / height
+        }
+        return resized(width=w.max(1), height=h.max(1), filter=filter)
+    }
+
+    /// A tensor of the pixels as `Float`s: `value × scale`, then `(that - mean) / std` for
+    /// each channel. Without arguments the samples are scaled to 0…1 (`scale` of 0 means
+    /// 1/255, or 1/65535 for 16 bits).
+    ///
+    /// @param layout `Layout.chw` gives `Float[channels, height, width]`, `Layout.hwc`
+    ///     gives `Float[height, width, channels]`.
+    /// @param mean one number, or one for each channel; 0 when empty.
+    /// @param std the same; 1 when empty.
+    public fun toTensor(layout: Layout = Layout.chw, mean: [Float] = [], std: [Float] = [], scale: Float = 0.0) -> Float[?, ?, ?] {
+        let top: Float = if depth == 8 { 255.0 } else { 65535.0 }
+        let k: Float = if scale == 0.0 { 1.0 / top } else { scale }
+        var mul: [Float] = []
+        var add: [Float] = []
+        for c in 0..<channels {
+            let m: Float = if mean.isEmpty { 0.0 } else if mean.count == 1 { mean[0] } else { mean[c] }
+            let s: Float = if std.isEmpty { 1.0 } else if std.count == 1 { std[0] } else { std[c] }
+            mul.append(k / s)
+            add.append(-m / s)
+        }
+        let bps = depth / 8
+        let n = width * height
+        var xs = List.filled(n * channels, Float(0))
+        let src = buf.solid(data)
+        let sa = unsafe { buf.bytesAt(src) }
+        if layout == Layout.chw {
+            for c in 0..<channels {
+                let m = mul[c]
+                let a = add[c]
+                var p = sa + c * bps
+                let step = channels * bps
+                let base = c * n
+                if bps == 1 {
+                    for i in 0..<n {
+                        xs[base + i] = Float(unsafe { buf.ld8(p) }) * m + a
+                        p += step
+                    }
+                } else {
+                    for i in 0..<n {
+                        xs[base + i] = Float(unsafe { (buf.ld8(p) << 8) | buf.ld8(p + 1) }) * m + a
+                        p += step
+                    }
+                }
+            }
+            return tensor(xs).reshape(channels, height, width)
+        }
+        var p = sa
+        var o = 0
+        for _ in 0..<n {
+            for c in 0..<channels {
+                let v = if bps == 1 { unsafe { buf.ld8(p) } } else { unsafe { (buf.ld8(p) << 8) | buf.ld8(p + 1) } }
+                xs[o] = Float(v) * mul[c] + add[c]
+                p += bps
+                o += 1
+            }
+        }
+        return tensor(xs).reshape(height, width, channels)
+    }
+
+    /// An image from a tensor made by `toTensor` (the same `layout`, `mean`, `std` and
+    /// `scale`; the samples are `(x × std + mean) / scale`, rounded and kept in range).
+    /// `Float[c, h, w]` or `Float[h, w, c]` with 1 to 4 channels.
+    public static fun fromTensor(t: Float[?, ?, ?], layout: Layout = Layout.chw, mean: [Float] = [], std: [Float] = [], scale: Float = 0.0, depth: Int = 8) -> Result[Image, ImageError] {
+        if depth != 8 && depth != 16 {
+            return err(raw.badArgument("the depth is 8 or 16, not {depth}"))
+        }
+        let shape = t.shape
+        let c = if layout == Layout.chw { shape[0] } else { shape[2] }
+        let h = if layout == Layout.chw { shape[1] } else { shape[0] }
+        let w = if layout == Layout.chw { shape[2] } else { shape[1] }
+        if c < 1 || c > 4 || h < 1 || w < 1 {
+            return err(raw.badArgument("a tensor of shape {shape} is not an image of 1 to 4 channels"))
+        }
+        let top = if depth == 8 { 255 } else { 65535 }
+        let k: Double = if scale == 0.0 { 1.0 / Double(top) } else { Double(scale) }
+        let flat = t.reshape(c * h * w).toList()
+        let bps = depth / 8
+        var out = List.filled(c * h * w * bps, UInt8(0))
+        for ch in 0..<c {
+            let m: Double = if mean.isEmpty { 0.0 } else if mean.count == 1 { Double(mean[0]) } else { Double(mean[ch]) }
+            let s: Double = if std.isEmpty { 1.0 } else if std.count == 1 { Double(std[0]) } else { Double(std[ch]) }
+            for i in 0..<(h * w) {
+                let x = if layout == Layout.chw { flat[ch * h * w + i] } else { flat[i * c + ch] }
+                let z = (x * s + m) / k
+                var v = 0
+                if z >= Double(top) {
+                    v = top
+                } else if z > 0.0 {
+                    v = Int(z + 0.5)
+                }
+                let p = (i * c + ch) * bps
+                if bps == 1 {
+                    out[p] = UInt8(v)
+                } else {
+                    out[p] = UInt8(v >> 8)
+                    out[p + 1] = UInt8(v & 255)
+                }
+            }
+        }
+        ok(Image(width=w, height=h, channels=c, depth=depth, data=out))
+    }
+
+    /// The image as a file of `format`. `quality` (1 to 100) is for JPEG, `level` (0 to 9) for
+    /// PNG. A JPEG gets 8-bit gray or RGB (alpha is dropped, 16 bits are reduced).
+    public fun encoded(format: Format, quality: Int = 90, level: Int = 6, subsampling: Subsampling = Subsampling.s420) -> Result[[UInt8], ImageError] {
+        if format == Format.png {
+            return png.encode(width, height, channels, depth, data, level=level, gamma=gamma, icc=icc)
+        }
+        if format == Format.jpeg {
+            let g = if channels <= 2 { 1 } else { 3 }
+            let img = (converted(channels=g, depth=8))?
+            let sub = when subsampling {
+                .s444 -> 0
+                .s422 -> 1
+                .s420 -> 2
+            }
+            return jpegenc.encode(width, height, g, img.data, quality, sub)
+        }
+        if format == Format.bmp {
+            return bmp.encode(width, height, channels, depth8().data)
+        }
+        if format == Format.pnm {
+            return pnm.encode(width, height, channels, depth, data)
+        }
+        err(raw.unsupported("writing {format} is not supported"))
+    }
+
+    fun depth8() -> Image = to8Bit()
+
+    /// The image as a PNG file (see `encoded`).
+    public fun toPng(level: Int = 6) -> Result[[UInt8], ImageError] = encoded(Format.png, level=level)
+
+    /// The image as a JPEG file (see `encoded`).
+    public fun toJpeg(quality: Int = 90, subsampling: Subsampling = Subsampling.s420) -> Result[[UInt8], ImageError] = encoded(Format.jpeg, quality=quality, subsampling=subsampling)
+}
+
+fun checked(width: Int, height: Int, channels: Int, depth: Int) -> Result[Int, ImageError] {
+    if channels < 1 || channels > 4 || (depth != 8 && depth != 16) {
+        return err(raw.badArgument("{channels} channels of {depth} bits is not an image format (1 to 4 channels of 8 or 16 bits)"))
+    }
+    if width <= 0 || height <= 0 || width > 0x7fffffff || height > 0x7fffffff || width * height > 1000000000 {
+        return err(raw.badArgument("{width} × {height} is not a valid size"))
+    }
+    ok(width * height * channels * (depth / 8))
+}
+
+fun fromRaw(r: Raw) -> Image = Image(width=r.width, height=r.height, channels=r.channels, depth=r.depth, data=r.data, icc=r.icc, gamma=r.gamma, frames=r.frames)
+
+/// Reads an image of any of the formats that are read.
+///
+/// @param maxPixels the most pixels (`width × height`) to accept; a larger image is
+///     `tooLarge`, before memory is spent on it.
+/// @param orient turn a JPEG upright by its EXIF orientation (the default), or leave the
+///     pixels as stored.
+public fun decode(b: [UInt8], maxPixels: Int = 100000000, orient: Bool = true) -> Result[Image, ImageError] {
+    let some(f) = detect(b) else {
+        return err(raw.malformed("the bytes are not a PNG, JPEG, GIF, BMP, PNM or WebP image"))
+    }
+    var r: Raw? = nil
+    if f == Format.png {
+        r = some(png.decode(b, maxPixels=maxPixels)?)
+    } else if f == Format.jpeg {
+        r = some(jpeg.decode(b, maxPixels=maxPixels)?)
+    } else if f == Format.gif {
+        r = some(gif.decode(b, maxPixels=maxPixels)?)
+    } else if f == Format.bmp {
+        r = some(bmp.decode(b, maxPixels=maxPixels)?)
+    } else if f == Format.pnm {
+        r = some(pnm.decode(b, maxPixels=maxPixels)?)
+    }
+    let some(rw) = r else {
+        return err(raw.unsupported("WebP images are not decoded (sniff reads their size)"))
+    }
+    var img = fromRaw(rw)
+    if orient && rw.orientation > 1 {
+        img = img.oriented(rw.orientation)
+    }
+    ok(img)
+}
+
+/// Reads an image file.
+public fun read(path: String, maxPixels: Int = 100000000, orient: Bool = true) -> Result[Image, ImageError] {
+    let bytes = when fs.readBytes(path) {
+        .ok(v) -> v
+        .err(e) -> return err(raw.ioError("cannot read {path}: {e.message()}"))
+    }
+    decode(bytes, maxPixels=maxPixels, orient=orient)
+}
+
+/// The format a file name's extension says (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.ppm`, `.pgm`,
+/// `.pam`, `.pnm`), if it says one that can be written.
+public fun formatOf(path: String) -> Format? {
+    let p = path.lowercased()
+    if p.endsWith(".png") {
+        return some(Format.png)
+    }
+    if p.endsWith(".jpg") || p.endsWith(".jpeg") {
+        return some(Format.jpeg)
+    }
+    if p.endsWith(".bmp") {
+        return some(Format.bmp)
+    }
+    if p.endsWith(".ppm") || p.endsWith(".pgm") || p.endsWith(".pam") || p.endsWith(".pnm") {
+        return some(Format.pnm)
+    }
+    nil
+}
+
+/// Writes `img` to `path` in the format its extension says (see [formatOf]).
+public fun write(path: String, img: Image, quality: Int = 90, level: Int = 6) -> Result[(), ImageError] {
+    let some(f) = formatOf(path) else {
+        return err(raw.badArgument("{path}: the extension is not .png, .jpg, .bmp or .ppm"))
+    }
+    let bytes = img.encoded(f, quality=quality, level=level)?
+    if let err(e) = fs.writeBytes(path, bytes) {
+        return err(raw.ioError("cannot write {path}: {e.message()}"))
+    }
+    ok(())
+}

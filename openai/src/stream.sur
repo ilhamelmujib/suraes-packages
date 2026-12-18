@@ -1,0 +1,377 @@
+// Streams of chunks: the events of a `stream: true` request decoded one by one, and an
+// accumulator that puts the pieces back together into the message (the text, and the tool
+// calls whose arguments come in fragments).
+import std.json
+import std.net
+import std.task
+import errors.{OpenAIError, ApiError, RateLimit}
+import http.{Response, Wire}
+import sse.{SseParser, SseEvent}
+import fastjson.{Cur, cursor}
+import types.{ChatChunk, ChatCompletion, Choice, ChatMessage, ToolCall, FunctionCall, Usage, ChunkChoice, Completion, TextChoice}
+
+/// The error that an event of a stream carries (`{"error": {...}}`), or `nil` when the
+/// data is not an error.
+public fun streamError(data: String, status: Int = 200) -> ApiError? {
+    if !data.startsWith("{{\"error\"") && !data.contains("\"error\":") {
+        return nil
+    }
+    let v = json.decode[json.Value](data).ok() else { return nil }
+    let e = v.get("error") else { return nil }
+    if let some(s) = e.asStr() {
+        return some(ApiError(status=status, kind="", code="", param="", message=s, requestId=""))
+    }
+    some(ApiError(status=status, kind=textOf(e.get("type")), code=textOf(e.get("code")), param=textOf(e.get("param")), message=textOf(e.get("message")), requestId=""))
+}
+
+/// A JSON value as text: a string as it is, a number as digits, anything else empty.
+public fun textOf(v: json.Value?) -> String {
+    let x = v else { return "" }
+    if let some(s) = x.asStr() {
+        return s
+    }
+    if let some(i) = x.asInt() {
+        return "{i}"
+    }
+    ""
+}
+
+/// A tool call being put together from fragments.
+class PartialCall {
+    id: String = ""
+    name: String = ""
+    /// The fragments of the arguments, joined when the call is built (adding to one
+    /// string would copy it each time).
+    args: [String] = []
+}
+
+/// An answer being put together from chunks.
+class PartialChoice {
+    index: Int
+    role: String = ""
+    /// The pieces of the text, joined when asked for.
+    text: [String] = []
+    hasText: Bool = false
+    refusal: [String] = []
+    reasoning: [String] = []
+    finish: String = ""
+    hasFinish: Bool = false
+    calls: [Int: PartialCall] = [:]
+}
+
+/// Puts the chunks of a stream back together: the text of each answer, its tool calls
+/// (their ids and names, and the fragments of their arguments joined in order), its
+/// finish reason, and the usage.
+public class ChatAccumulator {
+    id: String = ""
+    model: String = ""
+    created: Int = 0
+    usage: Usage? = nil
+    choices: [Int: PartialChoice] = [:]
+    /// How many chunks were added.
+    public chunks: Int = 0
+
+    /// Adds a chunk.
+    public fun add(chunk: ChatChunk) {
+        chunks += 1
+        if !chunk.id.isEmpty {
+            id = chunk.id
+        }
+        if !chunk.model.isEmpty {
+            model = chunk.model
+        }
+        if chunk.created != 0 {
+            created = chunk.created
+        }
+        if let some(u) = chunk.usage {
+            usage = some(u)
+        }
+        for c in chunk.choices {
+            let p = pick(c.index)
+            if let some(r) = c.delta.role {
+                p.role = r
+            }
+            if let some(t) = c.delta.content {
+                p.text.append(t)
+                p.hasText = true
+            }
+            if let some(t) = c.delta.refusal {
+                p.refusal.append(t)
+            }
+            if let some(t) = c.delta.reasoning_content {
+                p.reasoning.append(t)
+            }
+            if let some(f) = c.finish_reason {
+                p.finish = f
+                p.hasFinish = true
+            }
+            if let some(calls) = c.delta.tool_calls {
+                for d in calls {
+                    var call = p.calls.get(d.index) ?? PartialCall()
+                    if let some(i) = d.id {
+                        if !i.isEmpty {
+                            call.id = i
+                        }
+                    }
+                    if let some(f) = d.function {
+                        if let some(n) = f.name {
+                            call.name += n
+                        }
+                        if let some(a) = f.arguments {
+                            call.args.append(a)
+                        }
+                    }
+                    p.calls[d.index] = call
+                }
+            }
+        }
+    }
+
+    fun pick(index: Int) -> PartialChoice {
+        if let some(p) = choices.get(index) {
+            return p
+        }
+        let p = PartialChoice(index=index)
+        choices[index] = p
+        p
+    }
+
+    /// The text of the answer `index` so far.
+    public fun text(index: Int = 0) -> String {
+        if let some(p) = choices.get(index) {
+            return p.text.join("")
+        }
+        ""
+    }
+
+    /// The completion as far as the chunks go.
+    public fun build() -> ChatCompletion {
+        var out: [Choice] = []
+        for i in choices.keys().sorted() {
+            let p = choices.get(i) ?? PartialChoice(index=i)
+            var calls: [ToolCall] = []
+            for k in p.calls.keys().sorted() {
+                let c = p.calls.get(k) ?? PartialCall()
+                calls.append(ToolCall(id=c.id, function=FunctionCall(name=c.name, arguments=c.args.join(""))))
+            }
+            let msg = ChatMessage(role=if p.role.isEmpty { "assistant" } else { p.role }, content=if p.hasText { some(p.text.join("")) } else { nil }, refusal=if p.refusal.isEmpty { nil } else { some(p.refusal.join("")) }, reasoning_content=if p.reasoning.isEmpty { nil } else { some(p.reasoning.join("")) }, tool_calls=if calls.isEmpty { nil } else { some(calls) })
+            out.append(Choice(index=i, message=msg, finish_reason=if p.hasFinish { some(p.finish) } else { nil }))
+        }
+        ChatCompletion(id=id, model=model, created=created, choices=out, usage=usage)
+    }
+}
+
+/// A handle that stops a stream from another task: unlike the stream, which only the
+/// task that reads it may use, a `Canceller` can be shared.
+public class Canceller {
+    let stopped: Atomic[Bool] = Atomic(false)
+    let wire: Wire
+
+    /// Stops the stream: the task that waits for its next event wakes up with
+    /// `cancelled` (at the latest when the read timeout ends).
+    public fun cancel() {
+        stopped.store(true)
+        wire.shutdown()
+    }
+
+    /// Whether [Canceller.cancel] was called.
+    public fun isCancelled() -> Bool = stopped.load()
+}
+
+/// The events of a streamed answer, decoded as values of `T` (`ChatChunk` for chat
+/// completions, `Completion` for the legacy endpoint). Read it with [EventStream.next]
+/// until it gives `nil`; it ends at the server's `data: [DONE]` (or at the end of the
+/// body, for servers that send no such line).
+public class EventStream[T: Json] {
+    let resp: Response
+    let parser: SseParser = SseParser()
+    /// The `x-request-id` of the answer.
+    public let requestId: String
+    /// The rate limit headers of the answer.
+    public let rateLimit: RateLimit
+    done: Bool = false
+    sawDone: Bool = false
+    let stopper: Canceller
+    /// Reads an event's bytes in place when it can; `nil` for what it does not know.
+    let fast: (Cur) -> T?
+    let template: Cur = cursor([], 0, 0)
+    /// How many events were decoded.
+    public count: Int = 0
+
+    /// The next value, or `nil` at the end of the stream. Comments, keep-alive lines
+    /// and events without data are skipped.
+    public fun next() -> Result[T?, OpenAIError] {
+        loop {
+            if stopper.isCancelled() {
+                done = true
+                return err(OpenAIError.cancelled)
+            }
+            if done {
+                return ok(nil)
+            }
+            if let some(ev) = parser.pull(true) {
+                if parser.lastRange {
+                    if let some(v) = handleRange()? {
+                        return ok(some(v))
+                    }
+                    continue
+                }
+                if let some(v) = handle(ev)? {
+                    return ok(some(v))
+                }
+                continue
+            }
+            let more = when parser.fill(resp) {
+                ok(m) -> m
+                err(e) -> {
+                    done = true
+                    if stopper.isCancelled() {
+                        return err(OpenAIError.cancelled)
+                    }
+                    return err(e)
+                }
+            }
+            if !more {
+                if let some(ev) = parser.finish() {
+                    if let some(v) = handle(ev)? {
+                        done = true
+                        return ok(some(v))
+                    }
+                }
+                done = true
+                if !resp.finished() {
+                    resp.abandon()
+                }
+                return ok(nil)
+            }
+        }
+    }
+
+    /// An event whose data is the bytes `lastFrom..<lastTo` of the parser.
+    fun handleRange() -> Result[T?, OpenAIError] {
+        let from = parser.lastFrom
+        let to = parser.lastTo
+        let b = parser.bytes()
+        if to - from == 6 && b[from] == 91 && b[from + 1] == 68 && b[from + 2] == 79 && b[from + 3] == 78 && b[from + 4] == 69 && b[from + 5] == 93 {
+            sawDone = true
+            done = true
+            resp.drain(0.1)
+            return ok(nil)
+        }
+        if to == from {
+            return ok(nil)
+        }
+        // an error object is not a chunk: the slow way gives it its type
+        if !(to - from > 8 && b[from] == 123 && b[from + 1] == 34 && b[from + 2] == 101 && b[from + 3] == 114 && b[from + 4] == 114) {
+            var c = template
+            c.b = b
+            c.i = from
+            c.end = to
+            if let some(v) = fast(c) {
+                count += 1
+                return ok(some(v))
+            }
+        }
+        handle(SseEvent(event="", data=net.text(b, from=from, to=to) ?? "", id=""))
+    }
+
+    fun handle(ev: SseEvent) -> Result[T?, OpenAIError] {
+        if ev.data == "[DONE]" {
+            sawDone = true
+            done = true
+            resp.drain(0.1)
+            return ok(nil)
+        }
+        if ev.data.isEmpty {
+            return ok(nil)
+        }
+        if ev.event == "error" || ev.data.startsWith("{{\"error\"") {
+            if let some(e) = streamError(ev.data) {
+                done = true
+                resp.abandon()
+                return err(OpenAIError.api(ApiError(status=e.status, kind=e.kind, code=e.code, param=e.param, message=e.message, requestId=requestId)))
+            }
+        }
+        count += 1
+        when json.decode[T](ev.data) {
+            ok(v) -> ok(some(v))
+            err(e) -> {
+                done = true
+                resp.abandon()
+                err(OpenAIError.decode("a chunk of the stream: {e.message()}"))
+            }
+        }
+    }
+
+    /// Whether the stream ended with `data: [DONE]`.
+    public fun completed() -> Bool = sawDone
+
+    /// Stops the stream and closes its connection (from the task that reads it).
+    public fun cancel() {
+        stopper.cancel()
+    }
+
+    /// The handle that stops this stream from another task.
+    public fun canceller() -> Canceller = stopper
+
+    /// Closes the connection, without waiting for the end of the stream.
+    public fun close() {
+        done = true
+        resp.abandon()
+    }
+}
+
+/// A chat completion in a stream: the chunks, and the message they add up to.
+public class ChatStream {
+    let events: EventStream[ChatChunk]
+    /// The pieces put together so far.
+    public let acc: ChatAccumulator = ChatAccumulator()
+
+    /// The next chunk, or `nil` at the end.
+    public fun next() -> Result[ChatChunk?, OpenAIError] {
+        let c = events.next()?
+        if let some(chunk) = c {
+            acc.add(chunk)
+        }
+        ok(c)
+    }
+
+    /// The `x-request-id` of the answer.
+    public fun requestId() -> String = events.requestId
+
+    /// The rate limit headers of the answer.
+    public fun rateLimit() -> RateLimit = events.rateLimit
+
+    /// Whether the server ended the stream with `[DONE]`.
+    public fun completed() -> Bool = events.completed()
+
+    /// Stops the stream (from the task that reads it; another task uses [ChatStream.canceller]).
+    public fun cancel() {
+        events.cancel()
+    }
+
+    /// The handle that stops this stream from another task.
+    public fun canceller() -> Canceller = events.canceller()
+
+    /// Closes the connection.
+    public fun close() {
+        events.close()
+    }
+
+    /// Reads the rest of the stream and gives the completion it adds up to.
+    public fun collect() -> Result[ChatCompletion, OpenAIError] {
+        loop {
+            let c = next()?
+            if c == nil {
+                break
+            }
+        }
+        var done = acc.build()
+        done.requestId = events.requestId
+        done.rateLimit = events.rateLimit
+        ok(done)
+    }
+
+    /// The completion as far as the chunks go.
+    public fun completion() -> ChatCompletion = acc.build()
+}

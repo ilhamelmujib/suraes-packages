@@ -1,0 +1,585 @@
+// A small OpenAI-compatible server on the loopback, for the tests of this package and of
+// programs that use it: chat completions (one answer, or a stream of chunks, with tool
+// calls), legacy completions, embeddings (floats or base64), models, moderations and
+// responses; failures that are scripted (a status, a number of times, with `Retry-After`),
+// slow streams, and a log of what was asked. It answers from the requests alone: the
+// text of an answer is "echo: " and the last user message, a message about the weather
+// makes it call the first tool, and a `tool` message makes it say what the tool said.
+import std.json
+import std.net
+import std.task
+import std.time
+import b64
+import wirejson.{quoted}
+
+/// A request the mock saw.
+public struct Seen {
+    /// The method.
+    public method: String
+    /// The target, with its query.
+    public path: String
+    /// The headers (names in lowercase).
+    public headers: [String: String]
+    /// The body.
+    public body: String
+}
+
+/// A failure to give instead of the answer.
+struct Fail {
+    prefix: String
+    status: Int
+    retryAfter: String
+    left: Int
+    body: String
+}
+
+/// The mock server.
+public class Mock {
+    /// The port it listens on.
+    public let port: Int
+    /// When not empty, requests must carry this key (`Authorization: Bearer …` or `api-key`).
+    public let apiKey: String
+    let listener: net.Listener
+    let stopping: Atomic[Bool] = Atomic(false)
+    let log: Mutex[[Seen]] = Mutex([])
+    let fails: Mutex[[Fail]] = Mutex([])
+    /// How many connections were accepted.
+    public let accepted: Atomic[Int] = Atomic(0)
+    /// Milliseconds to wait before answering a request that is not a stream.
+    public let delayMs: Atomic[Int] = Atomic(0)
+    /// Milliseconds between the chunks of a stream.
+    public let tokenMs: Atomic[Int] = Atomic(0)
+    /// A stream stops after this many chunks and goes quiet for `stallMs` (-1: never).
+    public let stallAfter: Atomic[Int] = Atomic(-1)
+    /// How long a stalled stream stays quiet.
+    public let stallMs: Atomic[Int] = Atomic(3000)
+    /// Cuts the connection in the middle of a non-stream answer, this many times.
+    public let cutBodies: Atomic[Int] = Atomic(0)
+    /// Closes the connection after this many answers on it (0: keep it open).
+    public let closeAfter: Atomic[Int] = Atomic(0)
+    /// The text of an answer to a request for structured output.
+    public let jsonReply: Mutex[String] = Mutex("{{\"city\":\"Paris\",\"temp\":21}}")
+    /// How the stream's events are written: 0, each event in one write; 1, each cut in
+    /// two writes (the second after 2 ms); 2, each in pieces of 5 bytes.
+    public let splitWrites: Atomic[Int] = Atomic(0)
+
+    /// The base URL to give a client: `http://127.0.0.1:<port>/v1`.
+    public fun base() -> String = "http://127.0.0.1:{port}/v1"
+
+    /// The requests seen so far.
+    public fun requests() -> [Seen] = log.get()
+
+    /// How many requests were for a path that starts with `prefix` (`POST /v1/chat`).
+    public fun count(prefix: String) -> Int {
+        var n = 0
+        for r in log.get() {
+            if "{r.method} {r.path}".startsWith(prefix) {
+                n += 1
+            }
+        }
+        n
+    }
+
+    /// The last request.
+    public fun last() -> Seen? = log.get().last()
+
+    /// Forgets the requests seen.
+    public fun reset() {
+        log.with { inout l -> l.clear() }
+        fails.with { inout f -> f.clear() }
+    }
+
+    /// The next `times` requests whose path starts with `prefix` (such as
+    /// `/v1/chat/completions`) get the error `status`; `retryAfter` (not empty) is sent as
+    /// the `Retry-After` header.
+    public fun fail(prefix: String, status: Int, times: Int = 1, retryAfter: String = "") {
+        fails.with { inout f -> f.append(Fail(prefix=prefix, status=status, retryAfter=retryAfter, left=times, body="")) }
+    }
+
+    /// Stops accepting. (A connection to itself wakes the task that waits in `accept`.)
+    public fun stop() {
+        stopping.store(true)
+        let c = net.connect("127.0.0.1:{port}", timeout=2.0)
+        if let ok(x) = c {
+            x.close()
+        }
+    }
+
+    /// Accepts connections until `stop()` is called.
+    public fun run() {
+        scope {
+            loop {
+                let c = when listener.accept() {
+                    ok(c) -> c
+                    err(_) -> break
+                }
+                if stopping.load() {
+                    c.close()
+                    break
+                }
+                let _ = accepted.add(1)
+                spawn serve(c)
+            }
+        }
+        listener.close()
+    }
+
+    fun takeFail(path: String) -> Fail? {
+        var found: Fail? = nil
+        fails.with { inout f ->
+            var i = 0
+            while i < f.count {
+                if path.startsWith(f[i].prefix) && f[i].left > 0 {
+                    f[i].left -= 1
+                    found = some(f[i])
+                    break
+                }
+                i += 1
+            }
+        }
+        found
+    }
+
+    fun serve(c: net.Conn) {
+        c.setTimeout(20.0)
+        var buf: [UInt8] = []
+        var answered = 0
+        loop {
+            var end = -1
+            while end < 0 {
+                var i = 3
+                while i < buf.count {
+                    if buf[i] == 10 && buf[i - 1] == 13 && buf[i - 2] == 10 && buf[i - 3] == 13 {
+                        end = i + 1
+                        break
+                    }
+                    i += 1
+                }
+                if end < 0 {
+                    let n = c.readInto(&buf).unwrapOr(0)
+                    if n == 0 {
+                        c.close()
+                        return
+                    }
+                }
+            }
+            let headText = net.text(buf, from=0, to=end) ?? ""
+            buf = buf[end:]
+            let lines = headText.split("\r\n")
+            let first = lines[0].splitWhitespace()
+            if first.count < 2 {
+                c.close()
+                return
+            }
+            var headers: [String: String] = [:]
+            for k in 1..<lines.count {
+                if let some(p) = lines[k].find(":") {
+                    headers[lines[k][:p].lowercased()] = lines[k][p + 1:].trim()
+                }
+            }
+            let want = (headers.get("content-length") ?? "0").parseInt().ok() ?? 0
+            while buf.count < want {
+                let n = c.readInto(&buf).unwrapOr(0)
+                if n == 0 {
+                    c.close()
+                    return
+                }
+            }
+            let body = net.text(buf, from=0, to=want) ?? ""
+            buf = buf[want:]
+            let seen = Seen(method=first[0], path=first[1], headers=headers, body=body)
+            log.with { inout l -> l.append(seen) }
+            let keep = route(c, seen)
+            answered += 1
+            let limit = closeAfter.load()
+            if !keep || (limit > 0 && answered >= limit) {
+                c.close()
+                return
+            }
+        }
+    }
+
+    fun reply(c: net.Conn, status: Int, body: String, extra: [String: String] = [:]) -> Bool {
+        var head = "HTTP/1.1 {status} {reason(status)}\r\nContent-Type: application/json\r\nContent-Length: {body.byteCount()}\r\nx-request-id: req_mock{status}\r\nx-ratelimit-limit-requests: 100\r\nx-ratelimit-remaining-requests: 99\r\nx-ratelimit-reset-requests: 1s\r\nx-ratelimit-limit-tokens: 100000\r\nx-ratelimit-remaining-tokens: 99000\r\nx-ratelimit-reset-tokens: 6m0s\r\n"
+        for (k, v) in extra {
+            head += "{k}: {v}\r\n"
+        }
+        head += "\r\n"
+        if cutBodies.load() > 0 && status == 200 {
+            let _ = cutBodies.add(-1)
+            let _ = c.writeText(head + body[:body.count / 2])
+            return false
+        }
+        c.writeText(head + body).isOk()
+    }
+
+    fun errorBody(status: Int, kind: String, code: String, message: String) -> String {
+        "{{\"error\":{{\"message\":{quoted(message)},\"type\":{quoted(kind)},\"param\":null,\"code\":{quoted(code)}}}}}"
+    }
+
+    fun route(c: net.Conn, r: Seen) -> Bool {
+        var path = r.path
+        if let some(q) = path.find("?") {
+            path = path[:q]
+        }
+        if let some(f) = takeFail(path) {
+            var extra: [String: String] = [:]
+            if !f.retryAfter.isEmpty {
+                extra["Retry-After"] = f.retryAfter
+            }
+            let kind = if f.status == 429 { "rate_limit_exceeded" } else if f.status >= 500 { "server_error" } else { "invalid_request_error" }
+            return reply(c, f.status, errorBody(f.status, kind, kind, "scripted failure {f.status}"), extra)
+        }
+        if !apiKey.isEmpty {
+            let bearer = r.headers.get("authorization") ?? ""
+            let azure = r.headers.get("api-key") ?? ""
+            if bearer != "Bearer {apiKey}" && azure != apiKey {
+                return reply(c, 401, errorBody(401, "invalid_request_error", "invalid_api_key", "Incorrect API key provided"))
+            }
+        }
+        let wait = delayMs.load()
+        if wait > 0 {
+            time.sleep(Double(wait) / 1000.0)
+        }
+        let v = json.decode[json.Value](if r.body.isEmpty { "{{}}" } else { r.body }).ok() ?? json.Value.null
+        if path == "/v1/chat/completions" && r.method == "POST" {
+            return chat(c, v)
+        }
+        if path == "/v1/completions" && r.method == "POST" {
+            return legacy(c, v)
+        }
+        if path == "/v1/embeddings" && r.method == "POST" {
+            return embeddings(c, v)
+        }
+        if path == "/v1/models" && r.method == "GET" {
+            return reply(c, 200, "{{\"object\":\"list\",\"data\":[{modelJson("gpt-mock")},{modelJson("embed-mock")}]}}")
+        }
+        if path.startsWith("/v1/models/") && r.method == "GET" {
+            let id = path[11:]
+            if id == "gpt-mock" || id == "embed-mock" || id == "acme/llama" {
+                return reply(c, 200, modelJson(id))
+            }
+            return reply(c, 404, errorBody(404, "invalid_request_error", "model_not_found", "The model '{id}' does not exist"))
+        }
+        if path == "/v1/moderations" && r.method == "POST" {
+            return moderations(c, v)
+        }
+        if path == "/v1/responses" && r.method == "POST" {
+            return responses(c, v)
+        }
+        return reply(c, 404, errorBody(404, "invalid_request_error", "not_found", "no route {r.method} {path}"))
+    }
+
+    fun modelJson(id: String) -> String = "{{\"id\":{quoted(id)},\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"mock\"}}"
+
+    fun moderations(c: net.Conn, v: json.Value) -> Bool {
+        var results: [String] = []
+        let inputs = inputsOf(v.get("input"))
+        for t in inputs {
+            let bad = t.contains("bad")
+            results.append("{{\"flagged\":{bad},\"categories\":{{\"violence\":{bad},\"hate\":false}},\"category_scores\":{{\"violence\":{if bad { "0.9" } else { "0.01" }},\"hate\":0.001}}}}")
+        }
+        reply(c, 200, "{{\"id\":\"modr-mock\",\"model\":\"omni-moderation-mock\",\"results\":[{results.join(",")}]}}")
+    }
+
+    fun embeddings(c: net.Conn, v: json.Value) -> Bool {
+        let inputs = inputsOf(v.get("input"))
+        let dims = v.get("dimensions")?.asInt() ?? 8
+        let base64 = (v.get("encoding_format")?.asStr() ?? "float") == "base64"
+        var items: [String] = []
+        var i = 0
+        for t in inputs {
+            let vec = vector(t, dims)
+            if base64 {
+                items.append("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":\"{b64.encodeFloats(vec)}\"}}")
+            } else {
+                var nums: [String] = []
+                for x in vec {
+                    nums.append("{x}")
+                }
+                items.append("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":[{nums.join(",")}]}}")
+            }
+            i += 1
+        }
+        reply(c, 200, "{{\"object\":\"list\",\"data\":[{items.join(",")}],\"model\":\"embed-mock\",\"usage\":{{\"prompt_tokens\":{inputs.count * 3},\"total_tokens\":{inputs.count * 3}}}}}")
+    }
+
+    fun responses(c: net.Conn, v: json.Value) -> Bool {
+        let input = v.get("input")?.asStr() ?? ""
+        let hasTools = (v.get("tools")?.asList() ?? []).count > 0
+        var output = ""
+        if hasTools && input.contains("weather") {
+            let name = (v.get("tools")?.asList() ?? [])[0].get("name")?.asStr() ?? "tool"
+            output = "{{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":{quoted(name)},\"arguments\":\"{{\\\"city\\\":\\\"Paris\\\"}}\"}}"
+        } else {
+            output = "{{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{quoted("echo: " + input)}}}]}}"
+        }
+        reply(c, 200, "{{\"id\":\"resp_mock\",\"object\":\"response\",\"status\":\"completed\",\"model\":{quoted(v.get("model")?.asStr() ?? "")},\"output\":[{output}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":7,\"total_tokens\":12}}}}")
+    }
+
+    /// What the mock answers to a chat request: the text, and the tool calls (name,
+    /// arguments) it makes instead.
+    fun plan(v: json.Value) -> (String, [(String, String)]) {
+        let msgs = v.get("messages")?.asList() ?? []
+        if msgs.isEmpty {
+            return ("", [])
+        }
+        let lastMsg = msgs[msgs.count - 1]
+        let role = lastMsg.get("role")?.asStr() ?? ""
+        let text = contentText(lastMsg.get("content"))
+        if role == "tool" {
+            return ("tool said: " + text, [])
+        }
+        let tools = v.get("tools")?.asList() ?? []
+        if !tools.isEmpty && text.contains("weather") {
+            let n = tools[0].get("function")?.get("name")?.asStr() ?? "tool"
+            var calls: [(String, String)] = [(n, "{{\"city\":\"Paris\"}}")]
+            if text.contains("both") {
+                calls.append((n, "{{\"city\":\"Rome\"}}"))
+            }
+            return ("", calls)
+        }
+        if v.get("response_format")?.get("type")?.asStr() == some("json_schema") {
+            return (jsonReply.get(), [])
+        }
+        if v.get("response_format")?.get("type")?.asStr() == some("json_object") {
+            return ("{{\"ok\":true}}", [])
+        }
+        ("echo: " + text, [])
+    }
+
+    fun chat(c: net.Conn, v: json.Value) -> Bool {
+        let (said, calls) = plan(v)
+        let n = v.get("n")?.asInt() ?? 1
+        let model = quoted(v.get("model")?.asStr() ?? "mock")
+        let promptTokens = 10
+        let doneTokens = said.splitWhitespace().count + calls.count * 5
+        let usage = "{{\"prompt_tokens\":{promptTokens},\"completion_tokens\":{doneTokens},\"total_tokens\":{promptTokens + doneTokens}}}"
+        if !(v.get("stream")?.asBool() ?? false) {
+            var choices: [String] = []
+            for i in 0..<n {
+                var msg = "{{\"role\":\"assistant\",\"content\":"
+                if calls.isEmpty {
+                    msg += quoted(said)
+                } else {
+                    msg += "null,\"tool_calls\":["
+                    var cs: [String] = []
+                    var k = 0
+                    for (name, args) in calls {
+                        cs.append("{{\"id\":\"call_{k}\",\"type\":\"function\",\"function\":{{\"name\":{quoted(name)},\"arguments\":{quoted(args)}}}}}")
+                        k += 1
+                    }
+                    msg += cs.join(",") + "]"
+                }
+                msg += "}}"
+                choices.append("{{\"index\":{i},\"message\":{msg},\"finish_reason\":\"{if calls.isEmpty { "stop" } else { "tool_calls" }}\",\"logprobs\":null}}")
+            }
+            return reply(c, 200, "{{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"created\":1700000000,\"model\":{model},\"choices\":[{choices.join(",")}],\"usage\":{usage},\"system_fingerprint\":\"fp_mock\"}}")
+        }
+        // a stream
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nx-request-id: req_mockstream\r\nx-ratelimit-remaining-requests: 98\r\n\r\n"
+        if c.writeText(head).isErr() {
+            return false
+        }
+        let id = "\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":{model}"
+        var events: [String] = []
+        events.append(": keep-alive\n\n")
+        for i in 0..<n {
+            events.append("data: {{{id},\"choices\":[{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":{if calls.isEmpty { "\"\"" } else { "null" }}}},\"finish_reason\":null}}]}}\n\n")
+        }
+        if calls.isEmpty {
+            let words = said.split(" ")
+            for i in 0..<n {
+                var k = 0
+                for w in words {
+                    let piece = if k == 0 { w } else { " " + w }
+                    events.append("data: {{{id},\"choices\":[{{\"index\":{i},\"delta\":{{\"content\":{quoted(piece)}}},\"finish_reason\":null}}]}}\n\n")
+                    k += 1
+                }
+            }
+        } else {
+            var k = 0
+            for (name, args) in calls {
+                events.append("data: {{{id},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{k},\"id\":\"call_{k}\",\"type\":\"function\",\"function\":{{\"name\":{quoted(name)},\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}\n\n")
+                var from = 0
+                let a = args.bytes()
+                while from < a.count {
+                    let to = (from + 4).min(a.count)
+                    let frag = net.text(a, from=from, to=to) ?? ""
+                    events.append("data: {{{id},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{k},\"function\":{{\"arguments\":{quoted(frag)}}}}}]}},\"finish_reason\":null}}]}}\n\n")
+                    from = to
+                }
+                k += 1
+            }
+        }
+        for i in 0..<n {
+            events.append("data: {{{id},\"choices\":[{{\"index\":{i},\"delta\":{{}},\"finish_reason\":\"{if calls.isEmpty { "stop" } else { "tool_calls" }}\"}}]}}\n\n")
+        }
+        if let some(o) = v.get("stream_options") {
+            if o.get("include_usage")?.asBool() == some(true) {
+                events.append("data: {{{id},\"choices\":[],\"usage\":{usage}}}\n\n")
+            }
+        }
+        events.append("data: [DONE]\n\n")
+        return writeEvents(c, events)
+    }
+
+    fun legacy(c: net.Conn, v: json.Value) -> Bool {
+        let prompt = v.get("prompt")?.asStr() ?? ""
+        let text = "echo: " + prompt
+        let model = quoted(v.get("model")?.asStr() ?? "mock")
+        let usage = "{{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}"
+        if !(v.get("stream")?.asBool() ?? false) {
+            return reply(c, 200, "{{\"id\":\"cmpl-mock\",\"object\":\"text_completion\",\"created\":1700000000,\"model\":{model},\"choices\":[{{\"index\":0,\"text\":{quoted(text)},\"finish_reason\":\"stop\",\"logprobs\":null}}],\"usage\":{usage}}}")
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        if c.writeText(head).isErr() {
+            return false
+        }
+        var events: [String] = []
+        var k = 0
+        for w in text.split(" ") {
+            let piece = if k == 0 { w } else { " " + w }
+            events.append("data: {{\"id\":\"cmpl-mock\",\"object\":\"text_completion\",\"created\":1700000000,\"model\":{model},\"choices\":[{{\"index\":0,\"text\":{quoted(piece)},\"finish_reason\":null}}]}}\n\n")
+            k += 1
+        }
+        events.append("data: {{\"id\":\"cmpl-mock\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}}]}}\n\n")
+        events.append("data: [DONE]\n\n")
+        return writeEvents(c, events)
+    }
+
+    fun writeEvents(c: net.Conn, events: [String]) -> Bool {
+        var sent = 0
+        for e in events {
+            let stall = stallAfter.load()
+            if stall >= 0 && sent >= stall {
+                // quiet, until the client leaves or the time is up
+                let until = time.now() + Double(stallMs.load()) / 1000.0
+                while time.now() < until {
+                    time.sleep(0.02)
+                }
+                return false
+            }
+            let pause = tokenMs.load()
+            if pause > 0 && sent > 0 {
+                time.sleep(Double(pause) / 1000.0)
+            }
+            if splitWrites.load() == 1 && e.count > 6 {
+                let half = e.count / 2
+                if c.writeText(chunked(e[:half])).isErr() {
+                    return false
+                }
+                time.sleep(0.002)
+                if c.writeText(chunked(e[half:])).isErr() {
+                    return false
+                }
+            } else if splitWrites.load() == 2 {
+                // the whole frame, a few bytes at a time
+                let bytes = chunked(e).bytes()
+                var at = 0
+                while at < bytes.count {
+                    let to = (at + 5).min(bytes.count)
+                    if c.write(bytes, from=at, to=to).isErr() {
+                        return false
+                    }
+                    at = to
+                }
+            } else if c.writeText(chunked(e)).isErr() {
+                return false
+            }
+            sent += 1
+        }
+        c.writeText("0\r\n\r\n").isOk()
+    }
+
+    fun chunked(s: String) -> String = "{hexOf(s.byteCount())}\r\n{s}\r\n"
+}
+
+fun hexOf(n: Int) -> String {
+    if n == 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef".bytes()
+    var out: [UInt8] = []
+    var v = n
+    while v > 0 {
+        out.append(digits[v % 16])
+        v = v / 16
+    }
+    net.text(out.reversed()) ?? "0"
+}
+
+fun reason(status: Int) -> String = when status {
+    200 -> "OK"
+    400 -> "Bad Request"
+    401 -> "Unauthorized"
+    403 -> "Forbidden"
+    404 -> "Not Found"
+    408 -> "Request Timeout"
+    409 -> "Conflict"
+    429 -> "Too Many Requests"
+    500 -> "Internal Server Error"
+    502 -> "Bad Gateway"
+    503 -> "Service Unavailable"
+    else -> "Status"
+}
+
+fun inputsOf(v: json.Value?) -> [String] {
+    let x = v else { return [] }
+    if let some(s) = x.asStr() {
+        return [s]
+    }
+    var out: [String] = []
+    for item in x.asList() ?? [] {
+        out.append(item.asStr() ?? "")
+    }
+    out
+}
+
+/// The text of a message's content: a string, or the `text` parts of an array (an image
+/// part adds `[image]`).
+fun contentText(v: json.Value?) -> String {
+    let x = v else { return "" }
+    if let some(s) = x.asStr() {
+        return s
+    }
+    var out = ""
+    for p in x.asList() ?? [] {
+        if p.get("type")?.asStr() == some("text") {
+            out += p.get("text")?.asStr() ?? ""
+        } else {
+            out += "[image]"
+        }
+    }
+    out
+}
+
+/// The vector the mock gives for `text`: `dims` numbers between -0.5 and 0.5 that depend
+/// only on the text and the position.
+public fun vector(text: String, dims: Int) -> [Float] {
+    var h = 7
+    for b in text.bytes() {
+        h = (h * 31 + Int(b)) & 0xffffff
+    }
+    var out: [Float] = []
+    for j in 0..<dims {
+        let x = (h + j * 7919) % 1000
+        out.append(Float(x) / 1000.0 - 0.5)
+    }
+    out
+}
+
+/// Runs `body` with a mock server (and `apiKey` required, when not empty); the server
+/// stops when `body` returns, so close every client the body made before that.
+public fun withMock(apiKey: String, body: (Mock) -> Result[(), Error]) -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    let port = (l.address.split(":").last() ?? "0").parseInt().ok() ?? 0
+    let m = Mock(port=port, apiKey=apiKey, listener=l)
+    var out: Result[(), Error] = ok(())
+    scope {
+        spawn m.run()
+        out = body(m)
+        m.stop()
+    }
+    out
+}

@@ -1,0 +1,3243 @@
+//! An MQTT client: MQTT 3.1.1 and 5.0 over TCP, TLS and WebSocket (`std.net`, `std.tls`), in
+//! suraes, with no C library. Publish and subscribe at QoS 0, 1 and 2, retained messages, last
+//! will, shared subscriptions, the properties of MQTT 5.0, request and response, reconnecting
+//! with session resumption, and an offline buffer.
+//!
+//! ```
+//! import pkg.mqtt
+//!
+//! fun main() -> Result[(), Error] {
+//!     let c = mqtt.connect("127.0.0.1:1883", clientId="demo")?
+//!     let sub = c.subscribe("greet/+", qos=1)?
+//!     c.publish("greet/world", "hello", qos=1)?
+//!     let m = sub.next(2.0)?
+//!     print(m.text())                      // hello
+//!     c.close()
+//!     ok(())
+//! }
+//! ```
+//!
+//! A [Client] is safe to share between tasks. One task of its own reads what the broker sends
+//! and hands each message to its subscription (in batches); the packets you publish are gathered
+//! in a buffer that another task writes in large pieces, so many small messages cost few system
+//! calls. Messages of QoS 1 and 2 wait in a table of in-flight messages until the broker has
+//! acknowledged them, and are sent again after a reconnect. [Client.flush] waits for all of it.
+//!
+//! The properties of MQTT 5.0 are the fields of [packet.Props] (`import pkg.mqtt.packet`).
+//!
+//! Not supported: client certificates in TLS (`std.tls` has none yet); the `AUTH` exchange of
+//! enhanced authentication is there but was only tested against the codec, since the brokers
+//! tried have no method to test it with.
+
+import std.crypto
+import std.env
+import std.fs
+import std.net
+import std.collections.{Deque}
+import std.task
+import std.task.{Mutex, Channel, Atomic}
+import std.time
+import std.tls
+import std.x509
+import b64
+import ws
+import packet
+import url.{Server, parseServer}
+import packet.{Props, Will, Packet, SubReq, putVarint, varintSize, readVarint, parseProps, propsBody, put16, get16, validTopic, validFilter, matchFilter, reasonText, connackText, encode, decode}
+
+const CONNECTING = 0
+const CONNECTED = 1
+const RECONNECTING = 2
+const CLOSED = 3
+
+const CTL_MSG = 0
+const CTL_TIMEOUT = 1
+const CTL_CLOSED = 2
+const CTL_PONG = 3
+const CTL_LOST = 4
+const CTL_OK = 5
+const CTL_ROOM = 6
+
+/// Bytes gathered before a publisher writes them out itself.
+const FLUSH_AT = 262144
+const READ_SIZE = 262144
+/// How much the first reads of a connection take at most (it grows while reads fill it).
+const READ_START = 16384
+/// The longest the reader waits for bytes before it looks at the clock and the state.
+const IDLE_WAIT = 0.25
+/// How many times a waiter looks at its channel before it sleeps to wait for it.
+const SPIN_POLLS = 200
+
+// the phases of an in-flight packet
+const PH_FREE = 0
+const PH_QUEUED = 1
+const PH_SENT = 2
+const PH_REL = 3
+
+// what an in-flight packet is
+const K_PUB = 1
+const K_SUB = 2
+const K_UNSUB = 3
+
+/// What can go wrong talking to an MQTT broker.
+public enum MqttError: Error {
+    /// The broker could not be reached, or the handshake failed.
+    connect(String)
+    /// The broker refused the connection: the return or reason code, and its text.
+    refused(Int, String)
+    /// The connection failed while a call was on its way.
+    io(String)
+    /// The broker sent bytes that are not MQTT, or broke a rule of the protocol.
+    protocol(String)
+    /// Nothing came in time.
+    timeout
+    /// The client or the subscription is closed.
+    closed(String)
+    /// The broker answered an acknowledged call with a failure: the reason code and its text.
+    rejected(Int, String)
+    /// A subscription's limit of pending messages was passed, and the message dropped.
+    slowConsumer(String)
+    /// The offline buffer, or the table of in-flight messages, is full.
+    bufferFull(String)
+    /// The message is bigger than the broker takes.
+    tooLarge(Int, Int)
+    /// A topic, filter or argument that is not allowed.
+    invalid(String)
+    /// A feature the broker or this client does not have.
+    unsupported(String)
+
+    /// The text of the error.
+    fun message() -> String = when self {
+        .connect(m) -> "mqtt: cannot connect: {m}"
+        .refused(c, m) -> "mqtt: the broker refused the connection: {m} (code {c})"
+        .io(m) -> "mqtt: {m}"
+        .protocol(m) -> "mqtt: protocol error: {m}"
+        .timeout -> "mqtt: timeout"
+        .closed(m) -> "mqtt: closed: {m}"
+        .rejected(c, m) -> "mqtt: rejected by the broker: {m} (code {c})"
+        .slowConsumer(m) -> "mqtt: slow consumer: {m}"
+        .bufferFull(m) -> "mqtt: buffer full: {m}"
+        .tooLarge(n, max) -> "mqtt: a packet of {n} bytes is over the broker's limit of {max}"
+        .invalid(m) -> "mqtt: {m}"
+        .unsupported(m) -> "mqtt: not supported: {m}"
+    }
+}
+
+/// A message received (or, with `ctl`, a note between the tasks of a client).
+public struct Msg {
+    /// the topic it was published to
+    public topic: String
+    /// the payload
+    public payload: [UInt8] = []
+    /// the QoS it was sent to this client with (the lower of the publisher's and the subscription's)
+    public qos: Int = 0
+    /// it is a retained message sent when the subscription was made (or, with
+    /// `retainAsPublished`, any message published with the flag)
+    public retain: Bool = false
+    /// the broker sends it again
+    public dup: Bool = false
+    /// its packet id (QoS 1 and 2)
+    public packetId: Int = 0
+    /// the properties of MQTT 5.0 that came with it; `nil` when none did
+    public props: Props? = nil
+    ctl: Int = 0
+
+    /// The payload as text (`""` when it is not UTF-8).
+    public fun text() -> String = net.text(self.payload) ?? ""
+
+    /// Where the publisher wants the answer (MQTT 5.0), or `""`.
+    public fun responseTopic() -> String {
+        let p = self.props else { return "" }
+        p.responseTopic
+    }
+
+    /// The correlation data the publisher sent (MQTT 5.0).
+    public fun correlationData() -> [UInt8] {
+        let p = self.props else { return [] }
+        p.correlationData ?? []
+    }
+
+    /// The value of the user property `name` (MQTT 5.0), or `nil`.
+    public fun userProperty(name: String) -> String? {
+        let p = self.props else { return nil }
+        p.userProperty(name)
+    }
+}
+
+/// What the broker said about itself in its `CONNACK`.
+public struct ServerInfo {
+    /// the protocol level in use: 4 (3.1.1) or 5
+    public version: Int = 5
+    /// the broker kept the session of the client
+    public sessionPresent: Bool = false
+    /// the client id in use (the broker's choice when the client sent none)
+    public clientId: String = ""
+    /// the highest QoS the broker takes
+    public maxQos: Int = 2
+    /// the broker keeps retained messages
+    public retainAvailable: Bool = true
+    /// how many QoS 1 and 2 messages the broker takes at once from this client
+    public receiveMax: Int = 65535
+    /// the largest packet the broker takes (0: no limit)
+    public maxPacketSize: Int = 0
+    /// how many topic aliases the broker takes from this client
+    public topicAliasMax: Int = 0
+    /// the broker takes subscriptions with wildcards
+    public wildcardSubs: Bool = true
+    /// the broker takes subscription identifiers
+    public subIds: Bool = true
+    /// the broker takes shared subscriptions
+    public sharedSubs: Bool = true
+    /// the keep-alive in force, in seconds (0: none)
+    public keepAlive: Int = 0
+    /// the session expiry the broker granted, in seconds (-1: as asked)
+    public sessionExpiry: Int = -1
+    /// the response information the broker sent (the base of response topics), or `""`
+    public responseInfo: String = ""
+    /// another broker the client is told to use, or `""`
+    public serverReference: String = ""
+}
+
+/// Counters of a client.
+public struct Stats {
+    /// messages received
+    public msgsIn: Int
+    /// messages published
+    public msgsOut: Int
+    /// payload bytes received
+    public bytesIn: Int
+    /// payload bytes published
+    public bytesOut: Int
+    /// how many times the connection was made again
+    public reconnects: Int
+}
+
+/// How to reach and log in to a broker.
+struct Options {
+    servers: [Server]
+    clientId: String
+    version: Int
+    cleanStart: Bool
+    keepAlive: Int
+    username: String
+    password: String
+    hasPassword: Bool
+    will: Will?
+    sessionExpiry: Int
+    receiveMax: Int
+    maxPacketSize: Int
+    topicAliasMax: Int
+    autoAlias: Bool
+    connectProps: Props
+    timeout: Double
+    tlsRoots: String
+    tlsInsecure: Bool
+    reconnect: Bool
+    maxReconnects: Int
+    reconnectMin: Double
+    reconnectMax: Double
+    inflight: Int
+    offlineBuffer: Int
+    offlineMessages: Int
+    publishTimeout: Double
+    pendingMsgs: Int
+    pendingBytes: Int
+    pingTimeout: Double
+    auth: ((String, [UInt8]) -> [UInt8])?
+}
+
+fun text(b: [UInt8]) -> String = net.text(b) ?? ""
+
+// ---------- connecting ----------
+
+/// The sending side of a connection: the socket, the TLS session over it, and the WebSocket
+/// framing over that.
+class Io {
+    conn: net.Conn? = nil
+    sec: tls.TlsConn? = nil
+    isWs: Bool = false
+    /// the bytes being written (swapped with the out buffer, so neither is copied)
+    wbuf: [UInt8] = []
+    /// the WebSocket frame being written
+    frame: [UInt8] = []
+    rx: ws.Rx = ws.Rx()
+
+    fun rawWrite(bytes: [UInt8]) -> Result[(), Error] {
+        when self.sec {
+            some(t) -> t.write(bytes)
+            nil -> when self.conn {
+                some(c) -> c.write(bytes)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    fun write(bytes: [UInt8]) -> Result[(), Error] {
+        if self.isWs {
+            self.frame.truncate(0)
+            ws.putFrame(&self.frame, 2, bytes, 0, bytes.count)
+            return self.rawWrite(self.frame)
+        }
+        self.rawWrite(bytes)
+    }
+
+    /// Waits for bytes (blocking) and adds the data they carry to `buf`; 0 when the connection ended.
+    fun readBlocking(inout buf: [UInt8]) -> Result[Int, Error] {
+        if !self.isWs {
+            return when self.sec {
+                some(t) -> t.readInto(&buf, max=READ_START)
+                nil -> when self.conn {
+                    some(c) -> c.readInto(&buf, max=READ_START)
+                    nil -> err(Error.msg("not connected"))
+                }
+            }
+        }
+        loop {
+            let got = self.rx.extract(&buf)
+            if got > 0 {
+                return ok(got)
+            }
+            if self.rx.closed {
+                return ok(0)
+            }
+            let n = when self.sec {
+                some(t) -> t.readInto(&self.rx.raw, max=READ_START)?
+                nil -> when self.conn {
+                    some(c) -> c.readInto(&self.rx.raw, max=READ_START)?
+                    nil -> return err(Error.msg("not connected"))
+                }
+            }
+            if n == 0 {
+                return ok(0)
+            }
+        }
+        ok(0)
+    }
+
+    /// Without waiting: the raw bytes that came, added to `target`; `nil` when none; 0 when the
+    /// connection ended.
+    fun tryRaw(inout target: [UInt8], max: Int) -> Result[Int?, Error] {
+        when self.sec {
+            some(t) -> t.tryReadInto(&target, max=max)
+            nil -> when self.conn {
+                some(c) -> c.tryReadInto(&target, max=max)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    fun shutdown() {
+        if let some(c) = self.conn {
+            c.shutdown()
+        }
+    }
+
+    fun close() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> {}
+        }
+        if let some(c) = self.conn {
+            c.close()
+        }
+    }
+}
+
+/// One new connection past its handshake.
+struct Dialed {
+    io: Io
+    ack: Packet
+    info: ServerInfo
+    /// bytes that came after the `CONNACK`
+    rest: [UInt8]
+}
+
+/// Opens a connection to `srv`, upgrades it to TLS and WebSocket when asked, and logs in.
+fun dial(o: Options, srv: Server, clientId: String, cleanStart: Bool) -> Result[Dialed, MqttError] {
+    let addr = if srv.host.contains(":") { "[{srv.host}]:{srv.port}" } else { "{srv.host}:{srv.port}" }
+    let conn = when net.connect(addr, timeout=o.timeout) {
+        ok(c) -> c
+        err(e) -> return err(MqttError.connect("{addr}: {e.message()}"))
+    }
+    conn.setTimeout(o.timeout)
+    let io = Io()
+    io.conn = some(conn)
+    if srv.scheme == 1 || srv.scheme == 3 {
+        var roots: [x509.Cert] = []
+        if o.tlsRoots != "" && !o.tlsInsecure {
+            let t = when fs.readText(o.tlsRoots) {
+                ok(t) -> t
+                err(e) -> {
+                    conn.close()
+                    return err(MqttError.connect("tls roots {o.tlsRoots}: {e.message()}"))
+                }
+            }
+            roots = x509.parsePem(t)
+            if roots.isEmpty {
+                conn.close()
+                return err(MqttError.connect("tls roots {o.tlsRoots}: no certificates in it"))
+            }
+        }
+        let cfg = tls.Config(serverName=srv.host, verifyChain=!o.tlsInsecure, verifyName=!o.tlsInsecure, roots=roots)
+        io.sec = when tls.client(conn, cfg) {
+            ok(t) -> some(t)
+            err(e) -> {
+                conn.close()
+                return err(MqttError.connect("TLS: {e.message()}"))
+            }
+        }
+    }
+    var buf: [UInt8] = []
+    if srv.scheme >= 2 {
+        let key = ws.newKey()
+        let hostHeader = if srv.port == 80 || srv.port == 443 { srv.host } else { "{srv.host}:{srv.port}" }
+        if let err(e) = io.rawWrite(ws.request(hostHeader, srv.path, key)) {
+            io.close()
+            return err(MqttError.connect("{addr}: {e.message()}"))
+        }
+        var head: [UInt8] = []
+        var end = -1
+        while end < 0 {
+            let n = when io.readBlocking(&head) {
+                ok(n) -> n
+                err(e) -> {
+                    io.close()
+                    return err(MqttError.connect("{addr}: {e.message()}"))
+                }
+            }
+            if n == 0 {
+                io.close()
+                return err(MqttError.connect("{addr}: the server closed the connection during the WebSocket handshake"))
+            }
+            end = ws.headEnd(head)
+            if end < 0 && head.count > 65536 {
+                io.close()
+                return err(MqttError.connect("{addr}: a WebSocket answer over 64 KiB"))
+            }
+        }
+        let why = ws.checkResponse(text(head[:end]), key)
+        if why != "" {
+            io.close()
+            return err(MqttError.connect("{addr}: {why}"))
+        }
+        io.isWs = true
+        // frames that came right after the handshake
+        io.rx.raw = head[end:]
+        let got = io.rx.extract(&buf)
+        if got < 0 {
+            io.close()
+            return err(MqttError.connect("{addr}: bad WebSocket frames"))
+        }
+    }
+    // CONNECT
+    var cp = Packet(kind=packet.CONNECT)
+    cp.level = o.version
+    cp.clientId = clientId
+    cp.cleanStart = cleanStart
+    cp.keepAlive = o.keepAlive
+    if o.username != "" {
+        cp.username = some(o.username)
+    }
+    if o.hasPassword {
+        cp.password = some(o.password.bytes())
+    }
+    cp.will = o.will
+    if o.version >= 5 {
+        var p = o.connectProps
+        if o.sessionExpiry >= 0 {
+            p.sessionExpiry = o.sessionExpiry
+        }
+        if o.receiveMax >= 0 {
+            p.receiveMax = o.receiveMax
+        }
+        if o.maxPacketSize >= 0 {
+            p.maxPacketSize = o.maxPacketSize
+        }
+        if o.topicAliasMax > 0 {
+            p.topicAliasMax = o.topicAliasMax
+        }
+        cp.props = p
+    }
+    if let err(e) = io.write(encode(cp, o.version)) {
+        io.close()
+        return err(MqttError.connect("{addr}: {e.message()}"))
+    }
+    var ack = Packet(kind=packet.CONNACK)
+    var at = 0
+    loop {
+        var p = Packet(kind=0)
+        let next = decode(buf, at, o.version, &p)
+        if next < 0 {
+            io.close()
+            return err(MqttError.connect("{addr}: {p.error}"))
+        }
+        if next > 0 {
+            at = next
+            if p.kind == packet.AUTH && o.version >= 5 {
+                // the server challenges: the handler answers
+                let method = p.props.authMethod
+                if let some(f) = o.auth {
+                    var r = Packet(kind=packet.AUTH)
+                    r.code = 0x18
+                    r.props.authMethod = method
+                    r.props.authData = some(f(method, p.props.authData ?? []))
+                    if let err(e) = io.write(encode(r, o.version)) {
+                        io.close()
+                        return err(MqttError.connect("{addr}: {e.message()}"))
+                    }
+                    continue
+                }
+                io.close()
+                return err(MqttError.connect("{addr}: the broker asks for enhanced authentication (`{method}`) and there is no auth handler"))
+            }
+            if p.kind != packet.CONNACK {
+                io.close()
+                return err(MqttError.connect("{addr}: expected a CONNACK, got packet type {p.kind}"))
+            }
+            ack = p
+            break
+        }
+        let n = when io.readBlocking(&buf) {
+            ok(n) -> n
+            err(e) -> {
+                io.close()
+                return err(MqttError.connect("{addr}: {e.message()}"))
+            }
+        }
+        if n == 0 {
+            io.close()
+            return err(MqttError.connect("{addr}: the broker closed the connection without a CONNACK"))
+        }
+    }
+    let refused = if o.version >= 5 { ack.code >= 128 } else { ack.code != 0 }
+    if refused {
+        io.close()
+        let why = if o.version >= 5 {
+            let rs = ack.props.reasonString
+            if rs != "" { "{reasonText(ack.code)}: {rs}" } else { reasonText(ack.code) }
+        } else {
+            connackText(ack.code)
+        }
+        return err(MqttError.refused(ack.code, why))
+    }
+    conn.setTimeout(0.0)
+    var info = ServerInfo()
+    info.version = o.version
+    info.sessionPresent = ack.sessionPresent
+    info.clientId = if ack.props.assignedClientId != "" { ack.props.assignedClientId } else { clientId }
+    if o.version >= 5 {
+        let p = ack.props
+        if p.maxQos >= 0 {
+            info.maxQos = p.maxQos
+        }
+        info.retainAvailable = p.retainAvailable != 0
+        if p.receiveMax > 0 {
+            info.receiveMax = p.receiveMax
+        }
+        info.maxPacketSize = if p.maxPacketSize > 0 { p.maxPacketSize } else { 0 }
+        info.topicAliasMax = if p.topicAliasMax > 0 { p.topicAliasMax } else { 0 }
+        info.wildcardSubs = p.wildcardSubAvail != 0
+        info.subIds = p.subIdsAvail != 0
+        info.sharedSubs = p.sharedSubAvail != 0
+        info.sessionExpiry = p.sessionExpiry
+        info.responseInfo = p.responseInfo
+        info.serverReference = p.serverReference
+        info.keepAlive = if p.serverKeepAlive >= 0 { p.serverKeepAlive } else { o.keepAlive }
+    } else {
+        info.keepAlive = o.keepAlive
+    }
+    // bytes after the CONNACK: data not yet taken from buf
+    ok(Dialed(io=io, ack=ack, info=info, rest=buf[at:]))
+}
+
+// ---------- tokens and in-flight packets ----------
+
+/// The answer to a call that the broker acknowledges (a publish of QoS 1 or 2): [Token.wait]
+/// returns when the broker has taken the message.
+public class Token {
+    ch: Channel[Int] = Channel()
+    /// 0 pending, 1 done, 2 rejected, 3 lost (the client closed first)
+    state: Atomic[Int] = Atomic(0)
+    code: Atomic[Int] = Atomic(0)
+    let client: weak Client?
+
+    /// Whether the broker has answered (or the client closed).
+    public fun isDone() -> Bool = self.state.load() != 0
+
+    /// Waits for the acknowledgement, at most `timeout` seconds (negative: for ever).
+    ///
+    /// @return `ok(())` when the broker took the message, `err(.rejected(…))` when it refused
+    ///   it, `err(.timeout)`, or `err(.closed(…))` when the client closed first.
+    public fun wait(timeout: Double = 30.0) -> Result[(), MqttError] {
+        if self.state.load() == 0 {
+            let c = self.client else { return err(MqttError.closed("the client is gone")) }
+            let n = c.waitNote(self.ch, timeout)
+            if n == CTL_TIMEOUT {
+                return err(MqttError.timeout)
+            }
+        }
+        let s = self.state.load()
+        if s == 1 {
+            return ok(())
+        }
+        if s == 2 {
+            let code = self.code.load()
+            return err(MqttError.rejected(code, reasonText(code)))
+        }
+        if s == 0 {
+            return err(MqttError.timeout)
+        }
+        err(MqttError.closed("the client closed before the broker answered"))
+    }
+
+    fun finish(st: Int, code: Int) {
+        self.code.store(code)
+        self.state.store(st)
+        self.ch.send(CTL_OK)
+    }
+}
+
+/// Someone waiting for the `SUBACK` or `UNSUBACK` of a packet.
+class Req {
+    ch: Channel[Int] = Channel()
+    /// the first reason code of the answer
+    code: Atomic[Int] = Atomic(128)
+}
+
+/// One packet id: a publish, subscribe or unsubscribe that waits for its acknowledgement.
+class Slot {
+    kind: Int = 0
+    phase: Int = 0
+    qos: Int = 0
+    retain: Bool = false
+    topic: String = ""
+    payload: [UInt8] = []
+    /// the user's properties of the publish, as a property block body
+    pb: [UInt8] = []
+    tok: Token? = nil
+    req: Req? = nil
+    seq: Int = 0
+}
+
+/// The first byte, remaining length, topic, packet id, properties and payload of a `PUBLISH`.
+fun putPublish(inout out: [UInt8], teb: [UInt8], pid: Int, qos: Int, retain: Bool, dup: Bool, pb: [UInt8], payload: [UInt8], v5: Bool) {
+    var rem = teb.count + payload.count
+    if qos > 0 {
+        rem += 2
+    }
+    if v5 {
+        rem += varintSize(pb.count) + pb.count
+    }
+    var first = 0x30
+    if qos > 0 {
+        first = first | (qos << 1)
+    }
+    if retain {
+        first = first | 1
+    }
+    if dup {
+        first = first | 8
+    }
+    out.append(UInt8(first))
+    putVarint(&out, rem)
+    out.addAll(teb)
+    if qos > 0 {
+        out.append(UInt8(pid >> 8))
+        out.append(UInt8(pid & 255))
+    }
+    if v5 {
+        if pb.isEmpty {
+            out.append(0)
+        } else {
+            putVarint(&out, pb.count)
+            out.addAll(pb)
+        }
+    }
+    out.addAll(payload)
+}
+
+/// `[length][topic]` as it goes into a packet.
+fun topicBytes(topic: String) -> [UInt8] {
+    let b = topic.bytes()
+    var o: [UInt8] = []
+    o.append(UInt8(b.count >> 8))
+    o.append(UInt8(b.count & 255))
+    o.addAll(b)
+    o
+}
+
+fun putAck(inout out: [UInt8], first: Int, id: Int) {
+    out.append(UInt8(first))
+    out.append(2)
+    out.append(UInt8(id >> 8))
+    out.append(UInt8(id & 255))
+}
+
+/// Everything the publishers and the reader share about the connection's output and the table of
+/// in-flight packets, behind one lock.
+class Core {
+    buf: [UInt8] = []
+    /// the writer has been woken and has not taken the buffer yet
+    kicked: Bool = false
+    msgs: Int = 0
+    bytes: Int = 0
+    connected: Bool = false
+    v5: Bool = false
+    /// the topic of the last publish, and its bytes in a packet
+    subj: String = "\u{0}"
+    teb: [UInt8] = []
+    slots: [Slot] = [Slot()]
+    free: [Int] = []
+    nextId: Int = 1
+    /// publishes using a packet id
+    pubUsed: Int = 0
+    /// publishes that were sent and wait for an acknowledgement
+    sent: Int = 0
+    /// publishes waiting to be sent (after a reconnect), in order
+    qorder: [Int] = []
+    qhead: Int = 0
+    queued: Int = 0
+    seq: Int = 0
+    /// the most publishes in flight while connected, and while not
+    window: Int = 1000
+    offlineSlots: Int = 1000
+    /// the most the broker takes in flight
+    sendLimit: Int = 65535
+    /// QoS 0 packets made while there was no connection
+    offline: [UInt8] = []
+    offlineMsgs: Int = 0
+    maxPacket: Int = 0
+    maxQos: Int = 2
+    retainAvail: Bool = true
+    aliasMax: Int = 0
+    autoAlias: Bool = false
+    aliases: [String: Int] = [:]
+    /// tokens to finish, and how, now that the lock is let go
+    finished: [Token] = []
+    finishedCodes: [Int] = []
+    /// publishers waiting for room in the window
+    roomWaiters: Int = 0
+    roomSignals: Int = 0
+
+    /// Swaps the out buffer with `w` (empty): the caller writes what was gathered, and the
+    /// publishers go on filling the other.
+    fun exchange(inout w: [UInt8]) {
+        let t = self.buf
+        self.buf = w
+        w = t
+        self.kicked = false
+    }
+
+    /// Wakes the writer unless it has been: true when the caller must send the wake-up.
+    fun needKick() -> Bool {
+        if self.kicked {
+            return false
+        }
+        self.kicked = true
+        true
+    }
+
+    fun allocId() -> Int {
+        if self.free.count > 0 {
+            return self.free.removeLast() ?? 0
+        }
+        if self.nextId <= 65535 {
+            let id = self.nextId
+            self.nextId += 1
+            if self.slots.count <= id {
+                self.slots.append(Slot())
+            }
+            return id
+        }
+        0
+    }
+
+    fun release(id: Int) {
+        let s = self.slots[id]
+        s.kind = 0
+        s.phase = PH_FREE
+        s.tok = nil
+        s.req = nil
+        s.topic = ""
+        s.payload = []
+        s.pb = []
+        self.free.append(id)
+    }
+
+    /// The `TopicAlias` property for the alias `a`, then `pb`.
+    fun withAlias(a: Int, pb: [UInt8]) -> [UInt8] {
+        var o: [UInt8] = []
+        o.append(0x23)
+        o.append(UInt8(a >> 8))
+        o.append(UInt8(a & 255))
+        o.addAll(pb)
+        o
+    }
+
+    /// Adds a publish. 0: added; 1: added, wake the writer; 2: added, write now; -1: the offline
+    /// buffer is full; -2: over the broker's packet size; -3: the window is full; -4: no QoS or
+    /// retain like that; -5: not a topic.
+    fun add(topic: String, payload: [UInt8], qos: Int, retain: Bool, pb0: [UInt8], tok: Token?, limit: Int, emptyOk: Bool) -> Int {
+        let n = payload.count
+        var teb = self.teb
+        if topic == "" && emptyOk {
+            teb = [0, 0]
+        } else if topic != self.subj {
+            if !validTopic(topic) {
+                return -5
+            }
+            self.teb = topicBytes(topic)
+            self.subj = topic
+            teb = self.teb
+        }
+        var pb = pb0
+        let conn = self.connected
+        if conn && self.autoAlias && self.aliasMax > 0 {
+            if let some(a) = self.aliases.get(topic) {
+                teb = [0, 0]
+                pb = self.withAlias(a, pb0)
+            } else if self.aliases.count < self.aliasMax {
+                let a = self.aliases.count + 1
+                self.aliases[topic] = a
+                pb = self.withAlias(a, pb0)
+            }
+        }
+        var rem = teb.count + n
+        if self.v5 {
+            rem += varintSize(pb.count) + pb.count
+        }
+        if qos > 0 {
+            rem += 2
+        }
+        if rem > 268435455 || (self.maxPacket > 0 && rem + 1 + varintSize(rem) > self.maxPacket && conn) {
+            return -2
+        }
+        if qos == 0 {
+            if conn {
+                putPublish(&self.buf, teb, 0, 0, retain, false, pb, payload, self.v5)
+                self.msgs += 1
+                self.bytes += n
+                if self.buf.count >= FLUSH_AT {
+                    return 2
+                }
+                if self.kicked {
+                    return 0
+                }
+                self.kicked = true
+                return 1
+            }
+            if self.offline.count + n > limit {
+                return -1
+            }
+            putPublish(&self.offline, self.teb, 0, 0, retain, false, pb0, payload, self.v5)
+            self.offlineMsgs += 1
+            return 0
+        }
+        if conn && (qos > self.maxQos || (retain && !self.retainAvail)) {
+            return -4
+        }
+        if self.pubUsed >= (if conn { self.window } else { self.offlineSlots }) {
+            self.roomWaiters += 1
+            return -3
+        }
+        let id = self.allocId()
+        if id == 0 {
+            self.roomWaiters += 1
+            return -3
+        }
+        let s = self.slots[id]
+        s.kind = K_PUB
+        s.qos = qos
+        s.retain = retain
+        s.topic = topic
+        s.payload = payload
+        s.pb = pb0
+        s.tok = tok
+        self.seq += 1
+        s.seq = self.seq
+        self.pubUsed += 1
+        if conn && self.queued == 0 && self.sent < self.sendLimit {
+            putPublish(&self.buf, teb, id, qos, retain, false, pb, payload, self.v5)
+            s.phase = PH_SENT
+            self.sent += 1
+            self.msgs += 1
+            self.bytes += n
+            if self.buf.count >= FLUSH_AT {
+                return 2
+            }
+            if self.kicked {
+                return 0
+            }
+            self.kicked = true
+            return 1
+        }
+        s.phase = PH_QUEUED
+        self.qorder.append(id)
+        self.queued += 1
+        0
+    }
+
+    /// Writes the publish in slot `id` to the out buffer.
+    fun sendSlot(id: Int, dup: Bool) {
+        let s = self.slots[id]
+        putPublish(&self.buf, topicBytes(s.topic), id, s.qos, s.retain, dup, s.pb, s.payload, self.v5)
+        self.msgs += 1
+        self.bytes += s.payload.count
+    }
+
+    /// Sends the publishes that waited for room, while the broker takes more.
+    fun promote() {
+        while self.queued > 0 && self.connected && self.sent < self.sendLimit {
+            let id = self.qorder[self.qhead]
+            self.qhead += 1
+            self.queued -= 1
+            let s = self.slots[id]
+            if s.kind == K_PUB && s.phase == PH_QUEUED {
+                self.sendSlot(id, false)
+                s.phase = PH_SENT
+                self.sent += 1
+            }
+        }
+        if self.queued == 0 {
+            self.qorder.truncate(0)
+            self.qhead = 0
+        }
+    }
+
+    /// A publish is done: it leaves the table.
+    fun complete(id: Int, code: Int) {
+        let s = self.slots[id]
+        if let some(t) = s.tok {
+            self.finished.append(t)
+            self.finishedCodes.append(code)
+        }
+        if s.phase >= PH_SENT {
+            self.sent -= 1
+        }
+        self.pubUsed -= 1
+        self.release(id)
+        if self.roomWaiters > 0 {
+            self.roomWaiters -= 1
+            self.roomSignals += 1
+        }
+        if self.queued > 0 {
+            self.promote()
+        }
+    }
+
+    /// Handles an acknowledgement of a publish: kind 4 `PUBACK`, 5 `PUBREC`, 7 `PUBCOMP`. True when
+    /// the out buffer got something to write.
+    fun ack(kind: Int, id: Int, code: Int) -> Bool {
+        if id <= 0 || id >= self.slots.count {
+            return false
+        }
+        let s = self.slots[id]
+        if s.kind != K_PUB || s.phase < PH_SENT {
+            return false
+        }
+        if kind == 4 {
+            if s.qos == 1 {
+                self.complete(id, code)
+            }
+        } else if kind == 5 {
+            if s.qos == 2 {
+                if code >= 128 {
+                    self.complete(id, code)
+                } else {
+                    s.phase = PH_REL
+                    putAck(&self.buf, 0x62, id)
+                    return true
+                }
+            }
+        } else if kind == 7 {
+            if s.qos == 2 && s.phase == PH_REL {
+                self.complete(id, code)
+            }
+        }
+        false
+    }
+
+    /// The connection is lost: what was gathered for it goes, and the requests that waited for an
+    /// answer fail (their notes are returned).
+    fun lost() -> [Req] {
+        self.connected = false
+        self.buf.truncate(0)
+        self.kicked = false
+        self.aliases = [:]
+        var reqs: [Req] = []
+        var id = 1
+        while id < self.slots.count {
+            let s = self.slots[id]
+            if s.kind == K_SUB || s.kind == K_UNSUB {
+                if let some(r) = s.req {
+                    reqs.append(r)
+                }
+                self.release(id)
+            }
+            id += 1
+        }
+        reqs
+    }
+
+    /// A new connection is in place: the server's limits, the publishes sent again, the
+    /// publishes of the offline buffer, and the subscriptions when the session is gone.
+    fun resume(sessionPresent: Bool, subs: [Sub], info: ServerInfo, o: Options) {
+        self.connected = true
+        self.v5 = info.version >= 5
+        self.maxPacket = info.maxPacketSize
+        self.maxQos = info.maxQos
+        self.retainAvail = info.retainAvailable
+        self.aliasMax = info.topicAliasMax
+        self.autoAlias = o.autoAlias
+        self.aliases = [:]
+        self.sendLimit = if info.receiveMax < 65535 { info.receiveMax } else { 65535 }
+        self.window = if o.inflight < self.sendLimit * 4 { o.inflight } else { self.sendLimit * 4 }
+        var keys: [Int] = []
+        var id = 1
+        while id < self.slots.count {
+            let s = self.slots[id]
+            if s.kind == K_PUB && s.phase != PH_FREE {
+                keys.append(s.seq * 65536 + id)
+            }
+            id += 1
+        }
+        keys.sort()
+        self.sent = 0
+        self.qorder.truncate(0)
+        self.qhead = 0
+        self.queued = 0
+        for k in keys {
+            let pid = k & 65535
+            let s = self.slots[pid]
+            if s.phase == PH_REL {
+                if sessionPresent {
+                    putAck(&self.buf, 0x62, pid)
+                    self.sent += 1
+                } else {
+                    if let some(t) = s.tok {
+                        self.finished.append(t)
+                        self.finishedCodes.append(0)
+                    }
+                    self.pubUsed -= 1
+                    self.release(pid)
+                }
+            } else if self.queued == 0 && self.sent < self.sendLimit {
+                self.sendSlot(pid, s.phase == PH_SENT)
+                s.phase = PH_SENT
+                self.sent += 1
+            } else {
+                s.phase = PH_QUEUED
+                self.qorder.append(pid)
+                self.queued += 1
+            }
+        }
+        if !self.offline.isEmpty {
+            self.buf.addAll(self.offline)
+            self.msgs += self.offlineMsgs
+            self.offline.truncate(0)
+            self.offlineMsgs = 0
+        }
+        if !sessionPresent {
+            for s in subs {
+                let sid = self.allocId()
+                if sid == 0 {
+                    break
+                }
+                let sl = self.slots[sid]
+                sl.kind = K_SUB
+                sl.phase = PH_SENT
+                self.buf.addAll(subPacket(sid, s, self.v5))
+            }
+        }
+    }
+
+    /// The tokens finished, their codes, and how many publishers to wake, since the last call.
+    fun takeFinished() -> ([Token], [Int], Int) {
+        if self.finished.isEmpty && self.roomSignals == 0 {
+            return ([], [], 0)
+        }
+        let t = self.finished
+        let c = self.finishedCodes
+        let r = self.roomSignals
+        self.finished = []
+        self.finishedCodes = []
+        self.roomSignals = 0
+        (t, c, r)
+    }
+}
+
+/// The `SUBSCRIBE` packet of subscription `s` with packet id `id`.
+fun subPacket(id: Int, s: Sub, v5: Bool) -> [UInt8] {
+    var p = Packet(kind=packet.SUBSCRIBE)
+    p.packetId = id
+    p.subs = [s.opt]
+    if v5 && s.subId > 0 {
+        p.props.subscriptionIds = [s.subId]
+    }
+    if v5 {
+        p.props.userProperties = s.userProps
+    }
+    encode(p, if v5 { 5 } else { 4 })
+}
+
+/// The `UNSUBSCRIBE` packet for `filter` with packet id `id`.
+fun unsubPacket(id: Int, filter: String, v5: Bool) -> [UInt8] {
+    var p = Packet(kind=packet.UNSUBSCRIBE)
+    p.packetId = id
+    p.filters = [filter]
+    encode(p, if v5 { 5 } else { 4 })
+}
+
+// ---------- subscriptions ----------
+
+/// Someone waiting on a channel, with the time it gives up.
+struct Waiter {
+    ch: Channel[Int]
+    deadline: Double
+}
+
+/// Someone waiting for a batch from a subscription.
+struct BWaiter {
+    ch: Channel[[Msg]]
+    deadline: Double
+}
+
+/// The one subscription that carries the replies of every request.
+class Mux {
+    prefix: String = ""
+    started: Bool = false
+    reqs: [String: Channel[Int]] = [:]
+    replies: [String: Msg] = [:]
+}
+
+/// A text in a lock.
+class StrBox {
+    s: String = ""
+}
+
+/// Holds the latest `CONNACK` facts.
+class InfoBox {
+    info: ServerInfo = ServerInfo()
+}
+
+/// A subscription: a source of messages for one topic filter of a [Client].
+public class Sub {
+    /// the topic filter subscribed to (with its `$share/group/` prefix, if any)
+    public let filter: String
+    let opt: SubReq
+    let subId: Int
+    let userProps: [(String, String)]
+    /// the bytes of the filter without `$share/group/`, to match topics against
+    let mf: [UInt8]
+    let exact: Bool
+    let sid: Int
+    let client: weak Client?
+    let isMux: Bool
+    let limitMsgs: Int
+    let limitBytes: Int
+    /// batches of messages from the reader, and what the taker has of the batch it took
+    ch: Channel[[Msg]] = Channel()
+    local: Mutex[Local] = Mutex(Local())
+    pending: Atomic[Int] = Atomic(0)
+    pendingBytes: Atomic[Int] = Atomic(0)
+    droppedMsgs: Atomic[Int] = Atomic(0)
+    delivered: Atomic[Int] = Atomic(0)
+    done: Atomic[Bool] = Atomic(false)
+    /// the QoS the broker granted, or -1 while not known
+    granted: Atomic[Int] = Atomic(-1)
+
+    /// Whether the topic `t` (as bytes) matches this subscription's filter.
+    fun matches(t: [UInt8]) -> Bool = packet.matchTopic(self.mf, t, self.exact)
+
+    /// The next message, waiting at most `timeout` seconds (negative: for ever).
+    ///
+    /// @return the message, `err(.timeout)`, or `err(.closed(…))` once the subscription has
+    ///   ended (unsubscribed or the client closed) and its messages are taken.
+    public fun next(timeout: Double = -1.0) -> Result[Msg, MqttError] {
+        let m = self.pull(timeout)
+        if m.ctl == CTL_MSG {
+            return ok(m)
+        }
+        if m.ctl == CTL_TIMEOUT {
+            return err(MqttError.timeout)
+        }
+        err(MqttError.closed("subscription {self.filter} is closed"))
+    }
+
+    /// The next message if one is waiting, without waiting.
+    public fun tryNext() -> Msg? {
+        let m = self.pull(0.0)
+        if m.ctl == CTL_MSG {
+            return some(m)
+        }
+        nil
+    }
+
+    /// Up to `max` messages at once: waits (at most `timeout` seconds; negative: for ever) for
+    /// the first, then takes the others that are already here. Fewer calls than [Sub.next] when the
+    /// messages come fast.
+    public fun nextBatch(max: Int = 1000, timeout: Double = -1.0) -> Result[[Msg], MqttError] {
+        var out: [Msg] = []
+        let first = self.next(timeout)?
+        out.append(first)
+        while out.count < max {
+            let m = self.pull(0.0)
+            if m.ctl != CTL_MSG {
+                break
+            }
+            out.append(m)
+        }
+        ok(out)
+    }
+
+    /// Calls `handler` with each message, in order, until the subscription ends or `timeout`
+    /// seconds pass without one (negative: for ever); returns how many messages it handled.
+    public fun forEach(timeout: Double, handler: (Msg) -> ()) -> Int {
+        var n = 0
+        loop {
+            let m = self.pull(timeout)
+            if m.ctl != CTL_MSG {
+                break
+            }
+            handler(m)
+            n += 1
+        }
+        n
+    }
+
+    /// Takes a message or a note (timeout, closed): from the batch in hand, or the next one.
+    fun pull(timeout: Double) -> Msg {
+        let have = self.local.with { inout l -> l.next() }
+        if let some(m) = have {
+            if m.ctl == CTL_CLOSED {
+                self.done.store(true)
+            }
+            return m
+        }
+        var batch: [Msg] = []
+        var found = false
+        select {
+            b = self.ch.receive() -> {
+                if let some(x) = b {
+                    batch = x
+                    found = true
+                }
+            }
+            else -> {}
+        }
+        if !found {
+            if self.done.load() {
+                return Msg(topic="", ctl=CTL_CLOSED)
+            }
+            if timeout == 0.0 {
+                return Msg(topic="", ctl=CTL_TIMEOUT)
+            }
+            // a message often comes within a few tens of microseconds: look before sleeping
+            var polls = 0
+            while polls < SPIN_POLLS && !found {
+                select {
+                    b = self.ch.receive() -> {
+                        if let some(x) = b {
+                            batch = x
+                            found = true
+                        }
+                    }
+                    else -> {}
+                }
+                polls += 1
+            }
+        }
+        if !found {
+            if let some(c) = self.client {
+                batch = c.waitBatch(self.ch, timeout)
+            } else {
+                return Msg(topic="", ctl=CTL_CLOSED)
+            }
+        }
+        var n = 0
+        var bytes = 0
+        for m in batch {
+            if m.ctl == CTL_MSG {
+                n += 1
+                bytes += m.payload.count
+            }
+        }
+        if n > 0 {
+            let _ = self.pending.add(0 - n)
+            let _ = self.pendingBytes.add(0 - bytes)
+        }
+        let first = batch[0]
+        if first.ctl == CTL_TIMEOUT {
+            return first
+        }
+        if batch.count > 1 {
+            self.local.with { inout l -> l.set(batch) }
+        }
+        if first.ctl == CTL_CLOSED {
+            self.done.store(true)
+        }
+        first
+    }
+
+    /// Ends the subscription: the broker stops sending, and `next` returns the messages
+    /// already here and then `err(.closed)`.
+    ///
+    /// @param timeout the most seconds to wait for the broker's answer.
+    public fun unsubscribe(timeout: Double = 10.0) -> Result[(), MqttError] {
+        let c = self.client else { return err(MqttError.closed("the client is gone")) }
+        c.unsub(self, timeout)
+    }
+
+    /// How many messages are waiting to be taken.
+    public fun pendingCount() -> Int = self.pending.load() + self.local.with { l -> l.left() }
+
+    /// How many bytes of messages are waiting to be taken (not counting the batch being taken).
+    public fun pendingSize() -> Int = self.pendingBytes.load()
+
+    /// How many messages were dropped for passing the limits of a slow consumer.
+    public fun dropped() -> Int = self.droppedMsgs.load()
+
+    /// How many messages the subscription has been given.
+    public fun received() -> Int = self.delivered.load()
+
+    /// Whether the subscription has ended.
+    public fun isClosed() -> Bool = self.done.load()
+
+    /// The subscription identifier sent to the broker (MQTT 5.0), or 0 when none was.
+    public fun subscriptionId() -> Int = self.subId
+
+    /// The QoS the broker granted (-1 while it is not known, for a subscription made offline).
+    public fun grantedQos() -> Int = self.granted.load()
+}
+
+/// The batch of messages a taker is going through.
+class Local {
+    items: [Msg] = []
+    pos: Int = 0
+
+    fun set(b: [Msg]) {
+        self.items = b
+        self.pos = 1
+    }
+
+    fun next() -> Msg? {
+        if self.pos >= self.items.count {
+            return nil
+        }
+        let m = self.items[self.pos]
+        self.pos += 1
+        if self.pos >= self.items.count {
+            self.items = []
+            self.pos = 0
+        }
+        some(m)
+    }
+
+    fun left() -> Int = self.items.count - self.pos
+}
+
+// ---------- the reader ----------
+
+/// Reads protocol bytes and hands what they say to the client.
+class Rd {
+    buf: [UInt8] = []
+    pos: Int = 0
+    v5: Bool = true
+    maxIn: Int = 268435455
+    rx: ws.Rx = ws.Rx()
+    subList: [Sub] = []
+    byId: [Int: Sub] = [:]
+    ids: [Int] = []
+    dfl: [Sub] = []
+    seen: Int = -1
+    /// the topic of the last message: the next one is likely the same, and shares its text and matches
+    lastSubj: [UInt8] = []
+    lastText: String = ""
+    lastMatches: [Sub] = []
+    matchVer: Int = -1
+    /// the messages for one subscription, gathered from one read, and sent together
+    cur: [Msg] = []
+    curSub: Sub? = nil
+    curBytes: Int = 0
+    inMsgs: Int = 0
+    inBytes: Int = 0
+    /// acknowledgements of ours, packed: id | kind << 16 | code << 24
+    acked: [Int] = []
+    /// the acknowledgements of messages received, to write
+    out: [UInt8] = []
+    /// the packet ids of QoS 2 messages received and not yet released
+    rx2: [Int: Bool] = [:]
+    aliasIn: [Int: String] = [:]
+    lastIn: Double = 0.0
+    pings: Int = 0
+    /// why the session must end, found while processing
+    problem: String = ""
+    unmatched: Int = 0
+
+    /// Makes room: drops what was handled.
+    fun compact() {
+        if self.pos == self.buf.count {
+            self.buf.truncate(0)
+            self.pos = 0
+        } else if self.pos >= READ_SIZE {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+    }
+
+    /// Takes the subscriptions anew.
+    fun refresh(c: Client) {
+        let v = c.subsVer.load()
+        var l: [Sub] = []
+        var byId: [Int: Sub] = [:]
+        let m = c.subs.with { s -> s }
+        for (_, s) in m {
+            l.append(s)
+            if s.subId > 0 {
+                byId[s.subId] = s
+            }
+        }
+        self.subList = l
+        self.byId = byId
+        self.dfl = c.dflt.with { d -> d }
+        self.seen = v
+        self.matchVer = -1
+    }
+
+    /// Handles every whole packet in the buffer: "" when all is well, or what is wrong.
+    fun process(c: Client) -> String {
+        let v5 = self.v5
+        loop {
+            let b = self.pos
+            let count = self.buf.count
+            if count - b < 2 {
+                break
+            }
+            let hdr = Int(self.buf[b])
+            var rem = 0
+            var i = b + 1
+            var shift = 0
+            var whole = false
+            while i < count {
+                let x = Int(self.buf[i])
+                i += 1
+                rem = rem | ((x & 127) << shift)
+                if (x & 128) == 0 {
+                    whole = true
+                    break
+                }
+                shift += 7
+                if shift > 21 {
+                    return "a remaining length of more than four bytes"
+                }
+            }
+            if !whole {
+                break
+            }
+            if rem > self.maxIn {
+                return "a packet of {rem} bytes, over the limit of {self.maxIn}"
+            }
+            let end = i + rem
+            if end > count {
+                break
+            }
+            let kind = hdr >> 4
+            if kind == 3 {
+                // PUBLISH
+                let qos = (hdr >> 1) & 3
+                var p = i
+                if p + 2 > end {
+                    return "a short PUBLISH"
+                }
+                let tl = (Int(self.buf[p]) << 8) | Int(self.buf[p + 1])
+                p += 2
+                let ts = p
+                p += tl
+                if p > end || qos == 3 {
+                    return "a broken PUBLISH"
+                }
+                var pid = 0
+                if qos > 0 {
+                    if p + 2 > end {
+                        return "a PUBLISH without a packet id"
+                    }
+                    pid = (Int(self.buf[p]) << 8) | Int(self.buf[p + 1])
+                    p += 2
+                }
+                var props: Props? = nil
+                self.ids.truncate(0)
+                if v5 {
+                    let (pl, e2) = readVarint(self.buf, p, end)
+                    if pl < 0 || e2 + pl > end {
+                        return "broken PUBLISH properties"
+                    }
+                    if pl > 0 {
+                        // usually the only property is the subscription identifier: read it, no more
+                        var q = e2
+                        let pe = e2 + pl
+                        var plain = true
+                        while q < pe {
+                            if self.buf[q] != 0x0B {
+                                plain = false
+                                break
+                            }
+                            let (v, nq) = readVarint(self.buf, q + 1, pe)
+                            if v < 0 {
+                                return "broken PUBLISH properties"
+                            }
+                            self.ids.append(v)
+                            q = nq
+                        }
+                        if !plain {
+                            var pr = Props()
+                            if !parseProps(self.buf, e2, pe, &pr) {
+                                return "broken PUBLISH properties"
+                            }
+                            self.ids = pr.subscriptionIds
+                            props = some(pr)
+                        }
+                    }
+                    p = e2 + pl
+                }
+                var topic = ""
+                if tl > 0 {
+                    topic = self.topicText(ts, tl)
+                    if let some(pr) = props {
+                        if pr.topicAlias > 0 {
+                            self.aliasIn[pr.topicAlias] = topic
+                        }
+                    }
+                } else {
+                    var ok = false
+                    if let some(pr) = props {
+                        if let some(t) = self.aliasIn.get(pr.topicAlias) {
+                            topic = t
+                            ok = true
+                        }
+                    }
+                    if !ok {
+                        return "a PUBLISH with an empty topic and no known alias"
+                    }
+                    self.setTopic(topic)
+                }
+                if self.problem != "" {
+                    return self.problem
+                }
+                if self.seen != c.subsVer.load() {
+                    self.refresh(c)
+                }
+                var dup = false
+                if qos == 2 {
+                    if self.rx2.get(pid) != nil {
+                        dup = true
+                    } else {
+                        self.rx2[pid] = true
+                    }
+                }
+                if !dup {
+                    let m = Msg(topic=topic, payload=self.buf[p:end], qos=qos, retain=(hdr & 1) != 0, dup=(hdr & 8) != 0, packetId=pid, props=props)
+                    if !self.ids.isEmpty {
+                        // MQTT 5.0: the broker says which subscriptions the message is for
+                        var hit = false
+                        for id in self.ids {
+                            if let some(s) = self.byId.get(id) {
+                                hit = true
+                                self.deliver(c, s, m)
+                            }
+                        }
+                        if !hit {
+                            self.unmatched += 1
+                            self.toDefault(c, m)
+                        }
+                    } else {
+                        if self.matchVer != self.seen {
+                            self.matchSubs()
+                        }
+                        if self.lastMatches.isEmpty {
+                            self.unmatched += 1
+                            self.toDefault(c, m)
+                        }
+                        for s in self.lastMatches {
+                            self.deliver(c, s, m)
+                        }
+                    }
+                    self.inMsgs += 1
+                    self.inBytes += end - p
+                }
+                if qos == 1 {
+                    putAck(&self.out, 0x40, pid)
+                } else if qos == 2 {
+                    putAck(&self.out, 0x50, pid)
+                }
+            } else if kind == 4 || kind == 5 || kind == 7 {
+                if rem < 2 {
+                    return "a short acknowledgement"
+                }
+                let id = (Int(self.buf[i]) << 8) | Int(self.buf[i + 1])
+                var code = 0
+                if v5 && rem > 2 {
+                    code = Int(self.buf[i + 2])
+                    if code >= 128 {
+                        // a failure: keep the reason the broker gave
+                        let why = self.reasonAt(i + 3, end)
+                        c.lastErr.with { inout b -> b.s = "the broker refused packet {id}: {reasonText(code)}{why}" }
+                    }
+                }
+                self.acked.append(id | (kind << 16) | (code << 24))
+            } else if kind == 6 {
+                // PUBREL: the message of QoS 2 is released
+                if rem < 2 {
+                    return "a short PUBREL"
+                }
+                let id = (Int(self.buf[i]) << 8) | Int(self.buf[i + 1])
+                self.rx2.remove(id)
+                putAck(&self.out, 0x70, id)
+            } else if kind == 9 || kind == 11 {
+                if rem < 2 {
+                    return "a short acknowledgement"
+                }
+                let id = (Int(self.buf[i]) << 8) | Int(self.buf[i + 1])
+                var q = i + 2
+                if v5 {
+                    let (pl, e2) = readVarint(self.buf, q, end)
+                    if pl < 0 || e2 + pl > end {
+                        return "broken properties"
+                    }
+                    q = e2 + pl
+                }
+                var codes: [Int] = []
+                if kind == 9 || v5 {
+                    while q < end {
+                        codes.append(Int(self.buf[q]))
+                        q += 1
+                    }
+                }
+                self.send(c)
+                c.gotSubAck(id, codes)
+            } else if kind == 13 {
+                self.pings += 1
+            } else if kind == 14 {
+                var code = 0
+                var reason = ""
+                if v5 && rem > 0 {
+                    code = Int(self.buf[i])
+                    if rem > 1 {
+                        var pr = Props()
+                        let (pl, e2) = readVarint(self.buf, i + 1, end)
+                        if pl > 0 && e2 + pl <= end && parseProps(self.buf, e2, e2 + pl, &pr) {
+                            reason = pr.reasonString
+                        }
+                    }
+                }
+                self.pos = end
+                self.send(c)
+                c.afterProcess(self)
+                return "the broker disconnected us: {reasonText(code)}{if reason != "" { " (" + reason + ")" } else { "" }}"
+            } else if kind == 15 {
+                var pr = Props()
+                var code = 0
+                if rem > 0 {
+                    code = Int(self.buf[i])
+                    if rem > 1 {
+                        let (pl, e2) = readVarint(self.buf, i + 1, end)
+                        if pl > 0 && e2 + pl <= end {
+                            let _ = parseProps(self.buf, e2, e2 + pl, &pr)
+                        }
+                    }
+                }
+                c.gotAuth(code, pr)
+            } else {
+                return "unexpected packet type {kind}"
+            }
+            self.pos = end
+        }
+        self.send(c)
+        c.afterProcess(self)
+        ""
+    }
+
+    /// ` (reason string)` from the properties at `p` (before `end`), or "".
+    fun reasonAt(p: Int, end: Int) -> String {
+        if p >= end {
+            return ""
+        }
+        let (pl, e2) = readVarint(self.buf, p, end)
+        if pl <= 0 || e2 + pl > end {
+            return ""
+        }
+        var pr = Props()
+        if !parseProps(self.buf, e2, e2 + pl, &pr) || pr.reasonString == "" {
+            return ""
+        }
+        " ({pr.reasonString})"
+    }
+
+    /// The text of the topic at `buf[a..<a+n]`, a new string for each message (a string shared by
+    /// the messages of a subscription would be counted up and down by two tasks at once, which
+    /// costs more than making it). The matches are kept while the topic is the same as the last one's.
+    fun topicText(a: Int, n: Int) -> String {
+        var same = n == self.lastSubj.count
+        if same {
+            var i = 0
+            while i < n {
+                if self.buf[a + i] != self.lastSubj[i] {
+                    same = false
+                    break
+                }
+                i += 1
+            }
+        }
+        var bad = false
+        let t = net.textOr(self.buf, a, a + n, &bad)
+        if bad {
+            self.problem = "a topic that is not UTF-8"
+        }
+        if !same {
+            self.lastText = t
+            self.lastSubj = self.buf[a:a + n]
+            self.matchVer = -1
+        }
+        t
+    }
+
+    /// Makes `t` the topic of the last message (when it came by alias).
+    fun setTopic(t: String) {
+        if t != self.lastText {
+            self.lastText = t
+            self.lastSubj = t.bytes()
+            self.matchVer = -1
+        }
+    }
+
+    /// The subscriptions the last topic matches.
+    fun matchSubs() {
+        var l: [Sub] = []
+        for s in self.subList {
+            if s.matches(self.lastSubj) {
+                l.append(s)
+            }
+        }
+        self.lastMatches = l
+        self.matchVer = self.seen
+    }
+
+    /// A message no subscription took goes to the client's default queue.
+    fun toDefault(c: Client, m: Msg) {
+        for s in self.dfl {
+            self.add(c, s, m)
+        }
+    }
+
+    /// Hands a message to a subscription (a request's answer goes to the one waiting).
+    fun deliver(c: Client, s: Sub, m: Msg) {
+        if s.isMux {
+            c.routeReply(m)
+        } else {
+            self.add(c, s, m)
+        }
+    }
+
+    /// Adds a message to the batch of its subscription.
+    fun add(c: Client, s: Sub, m: Msg) {
+        var have = false
+        if let some(t) = self.curSub {
+            have = true
+            if t.sid != s.sid {
+                self.send(c)
+                have = false
+            }
+        }
+        if !have {
+            self.curSub = some(s)
+        }
+        self.curBytes += m.payload.count
+        self.cur.append(m)
+    }
+
+    /// Hands the batch to its subscription.
+    fun send(c: Client) {
+        if let some(t) = self.curSub {
+            let batch = self.cur
+            self.cur = []
+            c.deliverBatch(t, batch, self.curBytes)
+            self.curBytes = 0
+            self.curSub = nil
+        }
+    }
+}
+
+// ---------- the client ----------
+
+/// A connection to an MQTT broker. Share it between tasks freely.
+public class Client {
+    let opts: Options
+    io: Mutex[Io] = Mutex(Io())
+    core: Mutex[Core] = Mutex(Core())
+    /// wakes the task that writes the out buffer
+    kick: Channel[Bool] = Channel()
+    state: Atomic[Int] = Atomic(0)
+    subs: Mutex[[Int: Sub]] = Mutex([:])
+    subsVer: Atomic[Int] = Atomic(0)
+    subSeq: Atomic[Int] = Atomic(0)
+    mux: Mutex[Mux] = Mutex(Mux())
+    waiters: Mutex[[Int: Waiter]] = Mutex([:])
+    bwaiters: Mutex[[Int: BWaiter]] = Mutex([:])
+    waitSeq: Atomic[Int] = Atomic(0)
+    reqSeq: Atomic[Int] = Atomic(0)
+    /// who waits for each `PINGRESP` still to come: a channel for a flush, a spare for a keep-alive
+    pongs: Mutex[Deque[Channel[Int]]] = Mutex(Deque())
+    pingsOut: Atomic[Int] = Atomic(0)
+    pingSent: Atomic[Int] = Atomic(0)
+    lastOut: Atomic[Int] = Atomic(0)
+    keepAlive: Atomic[Int] = Atomic(0)
+    infoBox: Mutex[InfoBox] = Mutex(InfoBox())
+    cid: Mutex[StrBox] = Mutex(StrBox())
+    lastErr: Mutex[StrBox] = Mutex(StrBox())
+    /// the publishers waiting for room in the window are woken through this
+    room: Channel[Int] = Channel()
+    timerWake: Channel[Bool] = Channel()
+    timerIdle: Atomic[Int] = Atomic(0)
+    timerOn: Atomic[Bool] = Atomic(false)
+    writerOn: Atomic[Bool] = Atomic(false)
+    msgsIn: Atomic[Int] = Atomic(0)
+    bytesIn: Atomic[Int] = Atomic(0)
+    reconnects: Atomic[Int] = Atomic(0)
+    /// the reader task has ended
+    readerDone: Atomic[Bool] = Atomic(false)
+    readerEnded: Channel[Bool] = Channel()
+    /// the client's tasks (reader, writer, timer), joined by [Client.close]
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    let respBase: String
+    /// the messages no subscription took (see [messages]); at most one in the list
+    dflt: Mutex[[Sub]] = Mutex([])
+
+    /// The queue of messages that no subscription took: those the broker sends for a session it
+    /// kept (the subscriptions of an earlier run of a client with `cleanStart=false`), or after
+    /// an unsubscribe. At most 1,000 wait in it; older ones are kept, newer are dropped.
+    public fun messages() -> Sub {
+        let have = self.dflt.with { d -> d }
+        if !have.isEmpty {
+            return have[0]
+        }
+        let s = Sub(filter="", opt=SubReq(filter=""), subId=0, userProps=[], mf=[], exact=true, sid=0, client=self, isMux=false,
+            limitMsgs=1000, limitBytes=self.opts.pendingBytes)
+        self.dflt.with { inout d ->
+            if d.isEmpty {
+                d.append(s)
+            }
+        }
+        let _ = self.subsVer.add(1)
+        self.dflt.with { d -> d[0] }
+    }
+
+    /// Whether the client is connected to a broker now.
+    public fun isConnected() -> Bool = self.state.load() == CONNECTED
+
+    /// Whether the client is waiting to reconnect.
+    public fun isReconnecting() -> Bool = self.state.load() == RECONNECTING
+
+    /// Whether [Client.close] has ended the client (or it gave up reconnecting).
+    public fun isClosed() -> Bool = self.state.load() == CLOSED
+
+    /// What the broker told about itself in its latest `CONNACK`.
+    public fun serverInfo() -> ServerInfo = self.infoBox.with { b -> b.info }
+
+    /// The client id in use (the broker's choice when none was given with MQTT 5.0).
+    public fun clientId() -> String = self.cid.with { b -> b.s }
+
+    /// The latest reason a connection was lost or a packet failed (`""`: none).
+    public fun lastError() -> String = self.lastErr.with { b -> b.s }
+
+    /// Counters of the traffic.
+    public fun stats() -> Stats = Stats(msgsIn=self.msgsIn.load(), msgsOut=self.core.with { o -> o.msgs }, bytesIn=self.bytesIn.load(),
+        bytesOut=self.core.with { o -> o.bytes }, reconnects=self.reconnects.load())
+
+    // ----- writing -----
+
+    /// Adds bytes to the out buffer and wakes the writer.
+    fun queue(b: [UInt8]) {
+        self.core.with { inout o -> o.buf.addAll(b) }
+        self.wake()
+    }
+
+    /// Wakes the writer task, starting it the first time (a client that only reads needs none).
+    fun kickWriter() {
+        if !self.writerOn.load() && self.writerOn.compareSwap(false, true) {
+            let w = task.spawnDetached { self.writerLoop() }
+            self.tasks.with { inout l -> l.append(w) }
+        }
+        self.kick.send(true)
+    }
+
+    fun wake() {
+        if self.core.with({ inout o -> o.needKick() }) {
+            self.kickWriter()
+        }
+    }
+
+    /// Writes what the out buffer holds, now; how many bytes. A lost connection is left to the reader.
+    fun flushNow() -> Int {
+        if self.state.load() != CONNECTED {
+            return 0
+        }
+        let (failed, n) = self.io.with { inout io ->
+            self.core.with { inout o -> o.exchange(&io.wbuf) }
+            var why = ""
+            let n = io.wbuf.count
+            if n > 0 {
+                if let err(e) = io.write(io.wbuf) {
+                    why = e.message()
+                    io.shutdown()
+                } else {
+                    self.lastOut.store(Int(time.now() * 1000000.0))
+                }
+                io.wbuf.truncate(0)
+            }
+            (why, n)
+        }
+        if failed != "" {
+            self.lastErr.with { inout b -> b.s = failed }
+        }
+        n
+    }
+
+    /// The task that writes the out buffer when publishers have gathered something.
+    fun writerLoop() {
+        var last = 0.0
+        var lastBytes = 0
+        loop {
+            let k = self.kick.receive()
+            if k == nil || self.state.load() == CLOSED {
+                return
+            }
+            // after a big write a publisher is likely in a loop: let it gather a little more. After
+            // a small one, write at once, so that a lone message does not wait.
+            if lastBytes >= 2048 && time.now() - last < 0.001 {
+                time.sleep(0.0001)
+            }
+            lastBytes = self.flushNow()
+            last = time.now()
+        }
+    }
+
+    /// Adds a publish to the out buffer, waiting for room in the window when it is full.
+    fun put(topic: String, data: [UInt8], qos: Int, retain: Bool, props: Props?, tok: Token?, now: Bool) -> Result[(), MqttError] {
+        if self.state.load() == CLOSED {
+            return err(MqttError.closed("the connection is closed"))
+        }
+        if qos < 0 || qos > 2 {
+            return err(MqttError.invalid("QoS {qos}: it is 0, 1 or 2"))
+        }
+        var pb: [UInt8] = []
+        var emptyOk = false
+        if let some(p) = props {
+            pb = propsBody(p)
+            emptyOk = p.topicAlias > 0 && self.opts.version >= 5
+        }
+        let limit = self.opts.offlineBuffer
+        var deadline = 0.0
+        loop {
+            let code = self.core.with { inout o -> o.add(topic, data, qos, retain, pb, tok, limit, emptyOk) }
+            if code >= 0 {
+                if now || code == 2 {
+                    self.flushNow()
+                } else if code == 1 {
+                    // after a quiet while a message is written at once, here: waking the writer
+                    // task costs more than the write. In a burst the writer gathers them.
+                    if Int(time.now() * 1000000.0) - self.lastOut.load() > 300 {
+                        self.flushNow()
+                    } else {
+                        self.kickWriter()
+                    }
+                }
+                return ok(())
+            }
+            if code == -1 {
+                return err(MqttError.bufferFull("the offline buffer is full"))
+            }
+            if code == -2 {
+                return err(MqttError.tooLarge(data.count, self.serverInfo().maxPacketSize))
+            }
+            if code == -4 {
+                return err(MqttError.unsupported("the broker does not take QoS {qos}{if retain { " with retain" } else { "" }}"))
+            }
+            if code == -5 {
+                return err(MqttError.invalid("`{topic}` is not a topic to publish to"))
+            }
+            // the window is full: write what is gathered, and wait for an acknowledgement
+            if self.state.load() == RECONNECTING {
+                return err(MqttError.bufferFull("{self.opts.offlineMessages} messages wait for a connection"))
+            }
+            if deadline == 0.0 {
+                deadline = time.now() + self.opts.publishTimeout
+            }
+            self.flushNow()
+            let left = deadline - time.now()
+            if left <= 0.0 {
+                return err(MqttError.timeout)
+            }
+            let n = self.waitNote(self.room, left)
+            if n == CTL_TIMEOUT {
+                return err(MqttError.timeout)
+            }
+            if n == CTL_CLOSED {
+                return err(MqttError.closed("the connection is closed"))
+            }
+        }
+        ok(())
+    }
+
+    // ----- publishing -----
+
+    /// Publishes `data` to `topic`. The message is gathered with others and sent in a moment;
+    /// with QoS 1 or 2 it also waits in the table of in-flight messages until the broker has
+    /// acknowledged it, and is sent again after a reconnect. Call [Client.flush] to wait until all of
+    /// them are acknowledged, or [Client.publishWait] for just this one.
+    ///
+    /// When `qos` is 1 or 2 and as many messages as the window takes are in flight, this call
+    /// waits for room (at most `publishTimeout` seconds, then `err(.timeout)`).
+    ///
+    /// @param qos 0 (at most once), 1 (at least once) or 2 (exactly once).
+    /// @param retain the broker keeps the message for later subscribers.
+    /// @param props the properties of MQTT 5.0 (message expiry, content type, response topic, …).
+    public fun publish(topic: String, data: String, qos: Int = 0, retain: Bool = false, props: Props? = nil) -> Result[(), MqttError] =
+        self.put(topic, data.bytes(), qos, retain, props, nil, false)
+
+    /// [Client.publish] with the payload as bytes.
+    public fun publishBytes(topic: String, data: [UInt8], qos: Int = 0, retain: Bool = false, props: Props? = nil) -> Result[(), MqttError] =
+        self.put(topic, data, qos, retain, props, nil, false)
+
+    /// Publishes and returns a [Token] to wait on for the broker's acknowledgement (QoS 1 and 2;
+    /// at QoS 0 the token is done at once).
+    public fun publishToken(topic: String, data: [UInt8], qos: Int = 1, retain: Bool = false, props: Props? = nil) -> Result[Token, MqttError] {
+        let tok = Token(client=self)
+        if qos == 0 {
+            self.put(topic, data, 0, retain, props, nil, false)?
+            tok.state.store(1)
+            return ok(tok)
+        }
+        self.put(topic, data, qos, retain, props, tok, false)?
+        ok(tok)
+    }
+
+    /// Publishes and waits until the broker has acknowledged the message (at QoS 0: until it is
+    /// written).
+    ///
+    /// @param timeout the most seconds to wait for the acknowledgement.
+    public fun publishWait(topic: String, data: String, qos: Int = 1, retain: Bool = false, props: Props? = nil, timeout: Double = 30.0) -> Result[(), MqttError] =
+        self.publishBytesWait(topic, data.bytes(), qos, retain, props, timeout)
+
+    /// [Client.publishWait] with the payload as bytes.
+    public fun publishBytesWait(topic: String, data: [UInt8], qos: Int = 1, retain: Bool = false, props: Props? = nil, timeout: Double = 30.0) -> Result[(), MqttError] {
+        if qos == 0 {
+            return self.put(topic, data, 0, retain, props, nil, true)
+        }
+        let tok = Token(client=self)
+        self.put(topic, data, qos, retain, props, tok, true)?
+        tok.wait(timeout)
+    }
+
+    /// Answers a message that carries a response topic (MQTT 5.0): publishes `data` to it, with
+    /// the message's correlation data.
+    public fun respond(to: Msg, data: String, qos: Int = 0, props: Props? = nil) -> Result[(), MqttError] =
+        self.respondBytes(to, data.bytes(), qos, props)
+
+    /// [Client.respond] with the payload as bytes.
+    public fun respondBytes(to: Msg, data: [UInt8], qos: Int = 0, props: Props? = nil) -> Result[(), MqttError] {
+        let rt = to.responseTopic()
+        if rt == "" {
+            return err(MqttError.invalid("the message has no response topic"))
+        }
+        var p = props ?? Props()
+        let cd = to.correlationData()
+        if !cd.isEmpty {
+            p.correlationData = some(cd)
+        }
+        self.put(rt, data, qos, false, some(p), nil, false)
+    }
+
+    // ----- subscribing -----
+
+    /// Sends a `SUBSCRIBE` or `UNSUBSCRIBE` packet built by `build` from a packet id, and
+    /// returns the request to wait on.
+    fun request2(kind: Int, sub: Sub) -> Result[Req, MqttError] {
+        let req = Req()
+        let r = self.core.with { inout o ->
+            if !o.connected {
+                return -1
+            }
+            let id = o.allocId()
+            if id == 0 {
+                return -2
+            }
+            let s = o.slots[id]
+            s.kind = kind
+            s.phase = PH_SENT
+            s.req = some(req)
+            if kind == K_SUB {
+                o.buf.addAll(subPacket(id, sub, self.opts.version >= 5))
+            } else {
+                o.buf.addAll(unsubPacket(id, sub.filter, self.opts.version >= 5))
+            }
+            id
+        }
+        if r < 0 {
+            if r == -1 {
+                return err(MqttError.io("not connected"))
+            }
+            return err(MqttError.bufferFull("no packet id is free"))
+        }
+        self.flushNow()
+        ok(req)
+    }
+
+    /// Subscribes to `filter`, which may have wildcards: `+` matches one level and `#` the rest
+    /// (`sensors/+/temp`, `logs/#`), or be shared (`$share/group/filter`). Waits for the broker's
+    /// answer.
+    ///
+    /// @param qos the highest QoS the broker may send the messages with (0, 1 or 2).
+    /// @param noLocal MQTT 5.0: do not send the messages this client published itself.
+    /// @param retainAsPublished MQTT 5.0: keep the retain flag as the publisher set it.
+    /// @param retainHandling MQTT 5.0: 0 sends the retained messages now, 1 only when the
+    ///   subscription is new, 2 never.
+    /// @param subscriptionId MQTT 5.0: number the subscription, so that the broker says which one a
+    ///   message is for (with overlapping filters it sends a copy for each); on by default.
+    /// @param userProperties MQTT 5.0: user properties sent with the subscription.
+    /// @param pendingMsgs the most messages waiting for [Sub.next]; past it, new ones are
+    ///   dropped (a slow consumer). 0: the client's default (65,536).
+    /// @param pendingBytes the same in bytes of payload.
+    /// @param timeout the most seconds to wait for the answer.
+    /// @return the subscription, `err(.rejected(…))` when the broker refuses the filter, or
+    ///   `err(.timeout)`. While there is no connection the subscription is kept and made when
+    ///   the connection is back.
+    public fun subscribe(filter: String, qos: Int = 0, noLocal: Bool = false, retainAsPublished: Bool = false, retainHandling: Int = 0,
+        subscriptionId: Bool = true, userProperties: [(String, String)] = [], pendingMsgs: Int = 0, pendingBytes: Int = 0,
+        timeout: Double = 10.0) -> Result[Sub, MqttError] =
+            self.addSub(filter, qos, noLocal, retainAsPublished, retainHandling, subscriptionId, userProperties, pendingMsgs, pendingBytes, false, timeout)
+
+    fun addSub(filter: String, qos: Int, noLocal: Bool, retainAsPublished: Bool, retainHandling: Int, subscriptionId: Bool,
+        userProperties: [(String, String)], pendingMsgs: Int, pendingBytes: Int, isMux: Bool, timeout: Double) -> Result[Sub, MqttError] {
+        if self.state.load() == CLOSED {
+            return err(MqttError.closed("the connection is closed"))
+        }
+        if !validFilter(filter) {
+            return err(MqttError.invalid("`{filter}` is not a topic filter"))
+        }
+        if qos < 0 || qos > 2 || retainHandling < 0 || retainHandling > 2 {
+            return err(MqttError.invalid("QoS {qos}, retain handling {retainHandling}: out of range"))
+        }
+        let info = self.serverInfo()
+        if self.opts.version < 5 && (noLocal || retainAsPublished || retainHandling != 0) {
+            return err(MqttError.unsupported("subscription options need MQTT 5.0 (`version=5`)"))
+        }
+        if filter.startsWith("$share/") && !info.sharedSubs {
+            return err(MqttError.unsupported("the broker has no shared subscriptions"))
+        }
+        let useId = subscriptionId && self.opts.version >= 5 && info.subIds
+        let sid = self.subSeq.add(1) + 1
+        let mf = matchFilter(filter)
+        let opt = SubReq(filter=filter, qos=qos, noLocal=noLocal, retainAsPublished=retainAsPublished, retainHandling=retainHandling)
+        let s = Sub(filter=filter, opt=opt, subId=if useId { sid } else { 0 }, userProps=userProperties, mf=mf.bytes(),
+            exact=!(mf.contains("+") || mf.contains("#")), sid=sid, client=self, isMux=isMux,
+            limitMsgs=if pendingMsgs > 0 { pendingMsgs } else { self.opts.pendingMsgs },
+            limitBytes=if pendingBytes > 0 { pendingBytes } else { self.opts.pendingBytes })
+        // registered before the packet goes: retained messages can arrive before the SUBACK
+        self.subs.with { inout m ->
+            m[sid] = s
+            let _ = self.subsVer.add(1)
+        }
+        if self.state.load() != CONNECTED {
+            return ok(s)
+        }
+        let req = when self.request2(K_SUB, s) {
+            ok(r) -> r
+            err(e) -> {
+                self.dropSub(s)
+                return err(e)
+            }
+        }
+        let n = self.waitNote(req.ch, timeout)
+        if n == CTL_TIMEOUT {
+            self.dropSub(s)
+            return err(MqttError.timeout)
+        }
+        if n != CTL_OK {
+            // lost or closed: while reconnecting the subscription is made again with the others
+            if self.state.load() == CLOSED {
+                return err(MqttError.closed("the connection closed while subscribing"))
+            }
+            return ok(s)
+        }
+        let code = req.code.load()
+        if code >= 128 {
+            self.dropSub(s)
+            return err(MqttError.rejected(code, reasonText(code)))
+        }
+        s.granted.store(code)
+        ok(s)
+    }
+
+    fun dropSub(s: Sub) {
+        self.subs.with { inout m ->
+            m.remove(s.sid)
+            let _ = self.subsVer.add(1)
+        }
+        s.done.store(true)
+        s.ch.send([Msg(topic="", ctl=CTL_CLOSED)])
+    }
+
+    /// Subscribes and calls `handler` with each message, on a task of its own, one at a time
+    /// and in order. The arguments are those of [Client.subscribe].
+    public fun subscribeFn(filter: String, take handler: (Msg) -> (), qos: Int = 0, noLocal: Bool = false, retainAsPublished: Bool = false,
+        retainHandling: Int = 0, timeout: Double = 10.0) -> Result[Sub, MqttError] {
+        let s = self.addSub(filter, qos, noLocal, retainAsPublished, retainHandling, false, [], 0, 0, false, timeout)?
+        task.spawnDetached {
+            loop {
+                let m = s.pull(-1.0)
+                if m.ctl != CTL_MSG {
+                    break
+                }
+                handler(m)
+            }
+        }
+        ok(s)
+    }
+
+    fun unsub(s: Sub, timeout: Double) -> Result[(), MqttError] {
+        if self.state.load() == CLOSED {
+            return err(MqttError.closed("the connection is closed"))
+        }
+        self.dropSub(s)
+        if self.state.load() != CONNECTED {
+            return ok(())
+        }
+        let req = self.request2(K_UNSUB, s)?
+        let n = self.waitNote(req.ch, timeout)
+        if n == CTL_TIMEOUT {
+            return err(MqttError.timeout)
+        }
+        ok(())
+    }
+
+    /// Hands a batch of messages to its subscription (the reader's call).
+    fun deliverBatch(s: Sub, batch: [Msg], bytes: Int) {
+        let n = batch.count
+        var send = batch
+        let p = s.pending.add(n) + n
+        let pb = s.pendingBytes.add(bytes) + bytes
+        if p > s.limitMsgs || pb > s.limitBytes {
+            // keep what fits
+            var keep = 0
+            var size = 0
+            let roomMsgs = s.limitMsgs - (p - n)
+            let roomBytes = s.limitBytes - (pb - bytes)
+            for m in batch {
+                if keep >= roomMsgs || size + m.payload.count > roomBytes {
+                    break
+                }
+                keep += 1
+                size += m.payload.count
+            }
+            let _ = s.pending.add(keep - n)
+            let _ = s.pendingBytes.add(size - bytes)
+            let _ = s.droppedMsgs.add(n - keep)
+            self.lastErr.with { inout b -> b.s = "slow consumer: subscription {s.filter} dropped {n - keep} messages" }
+            send = batch[:keep]
+        }
+        let have = send.count
+        let _ = s.delivered.add(have)
+        if !send.isEmpty {
+            s.ch.send(send)
+        }
+    }
+
+    // ----- waiting -----
+
+    /// Starts the task that gives up on waiters whose time has run out.
+    fun startTimer() {
+        if self.timerOn.compareSwap(false, true) {
+            let t = task.spawnDetached { self.timerRun() }
+            self.tasks.with { inout l -> l.append(t) }
+        }
+    }
+
+    /// Wakes the timer task when it sleeps without a waiter.
+    fun nudgeTimer() {
+        self.startTimer()
+        if self.timerIdle.compareSwap(1, 0) {
+            self.timerWake.send(true)
+        }
+    }
+
+    /// Waits for a note on `ch`, at most `timeout` seconds (negative: for ever); `CTL_TIMEOUT` when
+    /// it did not come.
+    fun waitNote(ch: Channel[Int], timeout: Double) -> Int {
+        // a note usually comes within a few tens of microseconds: look before sleeping
+        var polls = 0
+        while polls < SPIN_POLLS {
+            var got = -1
+            select {
+                r = ch.receive() -> {
+                    if let some(x) = r {
+                        got = x
+                    }
+                }
+                else -> {}
+            }
+            if got >= 0 {
+                return got
+            }
+            polls += 1
+        }
+        if timeout < 0.0 {
+            return ch.receive() ?? CTL_CLOSED
+        }
+        let id = self.waitSeq.add(1) + 1
+        self.waiters.with { inout m -> m[id] = Waiter(ch=ch, deadline=time.now() + timeout) }
+        self.nudgeTimer()
+        let n = ch.receive() ?? CTL_CLOSED
+        var took = false
+        if let some(_) = self.waiters.with({ inout x -> x.remove(id) }) {
+            took = true
+        }
+        if !took && n != CTL_TIMEOUT {
+            // the timer took the entry first and a timeout note is on its way
+            let _ = ch.receive()
+        }
+        n
+    }
+
+    /// Waits for a batch from a subscription's channel, at most `timeout` seconds (negative: for ever).
+    fun waitBatch(ch: Channel[[Msg]], timeout: Double) -> [Msg] {
+        if timeout < 0.0 {
+            return ch.receive() ?? [Msg(topic="", ctl=CTL_CLOSED)]
+        }
+        let id = self.waitSeq.add(1) + 1
+        self.bwaiters.with { inout m -> m[id] = BWaiter(ch=ch, deadline=time.now() + timeout) }
+        self.nudgeTimer()
+        let b = ch.receive() ?? [Msg(topic="", ctl=CTL_CLOSED)]
+        var took = false
+        if let some(_) = self.bwaiters.with({ inout x -> x.remove(id) }) {
+            took = true
+        }
+        if !took && b[0].ctl != CTL_TIMEOUT {
+            let _ = ch.receive()
+        }
+        b
+    }
+
+    /// The task that gives up on waiters whose time has run out. With none waiting it sleeps on
+    /// its channel, so an idle client costs no wake-ups.
+    fun timerRun() {
+        var quiet = 0
+        loop {
+            if self.state.load() == CLOSED {
+                return
+            }
+            let idle = self.waiters.with { m -> m.isEmpty } && self.bwaiters.with { m -> m.isEmpty }
+            if idle {
+                quiet += 1
+                // right after a wait another often follows: keep looking for a few milliseconds, so
+                // that the next one need not wake this task
+                if quiet < 20 {
+                    time.sleep(0.001)
+                    continue
+                }
+                self.timerIdle.store(1)
+                let still = self.waiters.with { m -> m.isEmpty } && self.bwaiters.with { m -> m.isEmpty }
+                if still {
+                    let k = self.timerWake.receive()
+                    if k == nil {
+                        return
+                    }
+                } else {
+                    let _ = self.timerIdle.compareSwap(1, 0)
+                }
+                quiet = 0
+                continue
+            }
+            quiet = 0
+            time.sleep(0.001)
+            let now = time.now()
+            let due = self.waiters.with { inout m ->
+                var d: [Waiter] = []
+                var ks: [Int] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        d.append(v)
+                        ks.append(k)
+                    }
+                }
+                for k in ks {
+                    m.remove(k)
+                }
+                d
+            }
+            let bdue = self.bwaiters.with { inout m ->
+                var d: [BWaiter] = []
+                var ks: [Int] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        d.append(v)
+                        ks.append(k)
+                    }
+                }
+                for k in ks {
+                    m.remove(k)
+                }
+                d
+            }
+            for w in bdue {
+                w.ch.send([Msg(topic="", ctl=CTL_TIMEOUT)])
+            }
+            for w in due {
+                w.ch.send(CTL_TIMEOUT)
+            }
+        }
+    }
+
+    // ----- what the broker sends -----
+
+    /// The reader hands over what it gathered: acknowledgements of our publishes, and the
+    /// acknowledgements to write for the messages it delivered.
+    fun afterProcess(rd: Rd) {
+        if rd.inMsgs > 0 {
+            let _ = self.msgsIn.add(rd.inMsgs)
+            let _ = self.bytesIn.add(rd.inBytes)
+            rd.inMsgs = 0
+            rd.inBytes = 0
+        }
+        if rd.pings > 0 {
+            var k = 0
+            while k < rd.pings {
+                self.gotPong()
+                k += 1
+            }
+            rd.pings = 0
+        }
+        if rd.acked.isEmpty && rd.out.isEmpty {
+            return
+        }
+        let (toks, codes, signals, wake) = self.core.with { inout o ->
+            var w = false
+            if !rd.out.isEmpty {
+                o.buf.addAll(rd.out)
+                w = true
+            }
+            for a in rd.acked {
+                if o.ack((a >> 16) & 255, a & 65535, (a >> 24) & 255) {
+                    w = true
+                }
+            }
+            let (t, c, s) = o.takeFinished()
+            if w && !o.kicked {
+                o.kicked = true
+                return (t, c, s, 1)
+            }
+            (t, c, s, 0)
+        }
+        rd.out.truncate(0)
+        rd.acked.truncate(0)
+        var i = 0
+        for t in toks {
+            let code = codes[i]
+            if code >= 128 {
+                t.finish(2, code)
+            } else {
+                t.finish(1, code)
+            }
+            i += 1
+        }
+        var k = 0
+        while k < signals {
+            self.room.send(CTL_ROOM)
+            k += 1
+        }
+        if wake == 1 {
+            self.kickWriter()
+        }
+    }
+
+    /// A `SUBACK` or `UNSUBACK` came.
+    fun gotSubAck(id: Int, codes: [Int]) {
+        let req = self.core.with { inout o ->
+            if id <= 0 || id >= o.slots.count {
+                return nil
+            }
+            let s = o.slots[id]
+            if s.kind != K_SUB && s.kind != K_UNSUB {
+                return nil
+            }
+            let r = s.req
+            o.release(id)
+            r
+        }
+        if let some(r) = req {
+            if !codes.isEmpty {
+                r.code.store(codes[0])
+            }
+            r.ch.send(CTL_OK)
+        }
+    }
+
+    fun gotPong() {
+        let n = self.pingsOut.load()
+        if n > 0 {
+            let _ = self.pingsOut.add(-1)
+            if n > 1 {
+                self.pingSent.store(Int(time.now() * 1000000.0))
+            }
+        }
+        let who = self.pongs.with { inout q -> q.popFront() }
+        if let some(ch) = who {
+            ch.send(CTL_PONG)
+        }
+    }
+
+    /// An `AUTH` packet of the broker: a challenge to answer with the auth handler.
+    fun gotAuth(code: Int, p: Props) {
+        if code == 0x18 {
+            if let some(f) = self.opts.auth {
+                var r = Packet(kind=packet.AUTH)
+                r.code = 0x18
+                r.props.authMethod = p.authMethod
+                r.props.authData = some(f(p.authMethod, p.authData ?? []))
+                self.queue(encode(r, 5))
+            }
+        }
+    }
+
+    // ----- request and response -----
+
+    /// Sends a request and waits for the answer (MQTT 5.0): the message goes out with a response
+    /// topic and correlation data, a responder publishes its answer to that topic (see
+    /// [Client.respond]), and this call returns it. One subscription carries the answers of every
+    /// request.
+    ///
+    /// @param timeout the most seconds to wait.
+    /// @return the answer, or `err(.timeout)`.
+    public fun request(topic: String, data: String, qos: Int = 1, timeout: Double = 5.0, props: Props? = nil) -> Result[Msg, MqttError] =
+        self.requestBytes(topic, data.bytes(), qos, timeout, props)
+
+    /// [Client.request] with the payload as bytes.
+    public fun requestBytes(topic: String, data: [UInt8], qos: Int = 1, timeout: Double = 5.0, props: Props? = nil) -> Result[Msg, MqttError] {
+        if self.opts.version < 5 {
+            return err(MqttError.unsupported("request and response need MQTT 5.0 (`version=5`)"))
+        }
+        let started = self.mux.with { inout m -> m.started }
+        let prefix = self.mux.with { inout m -> m.prefix }
+        if !started {
+            self.startMux(prefix)?
+        }
+        let ch: Channel[Int] = Channel()
+        let token = "{self.reqSeq.add(1) + 1}"
+        self.mux.with { inout m -> m.reqs[token] = ch }
+        var p = props ?? Props()
+        p.responseTopic = "{prefix}/{token}"
+        p.correlationData = some(token.bytes())
+        if let err(e) = self.put(topic, data, qos, false, some(p), nil, true) {
+            self.mux.with { inout m -> m.reqs.remove(token) }
+            return err(e)
+        }
+        let n = self.waitNote(ch, timeout)
+        let m = self.mux.with { inout x ->
+            x.reqs.remove(token)
+            x.replies.remove(token)
+        }
+        if n == CTL_TIMEOUT {
+            return err(MqttError.timeout)
+        }
+        if n != CTL_OK {
+            return err(MqttError.closed("the connection closed while waiting"))
+        }
+        let r = m else { return err(MqttError.closed("the answer is gone")) }
+        ok(r)
+    }
+
+    fun startMux(prefix: String) -> Result[(), MqttError] {
+        let _ = self.addSub("{prefix}/+", 1, false, false, 0, true, [], 0, 0, true, 10.0)?
+        self.mux.with { inout m ->
+            m.started = true
+        }
+        ok(())
+    }
+
+    /// A response to a request has come: hands it to the one waiting.
+    fun routeReply(m: Msg) {
+        let n = self.mux.with { inout x -> x.prefix.byteCount() }
+        if m.topic.byteCount() <= n + 1 {
+            return
+        }
+        let token = m.topic[n + 1:]
+        let ch = self.mux.with { inout x ->
+            let c = x.reqs.remove(token)
+            if let some(_) = c {
+                x.replies[token] = m
+            }
+            c
+        }
+        if let some(c) = ch {
+            c.send(CTL_OK)
+        }
+    }
+
+    // ----- flush, close -----
+
+    /// Waits until the broker has taken everything published so far: the out buffer is written, a
+    /// `PINGREQ` has been answered, and every message of QoS 1 and 2 is acknowledged.
+    ///
+    /// @param timeout the most seconds to wait.
+    public fun flush(timeout: Double = 30.0) -> Result[(), MqttError] {
+        let st = self.state.load()
+        if st == CLOSED {
+            return err(MqttError.closed("the connection is closed"))
+        }
+        if st == RECONNECTING {
+            return err(MqttError.io("the connection is lost: reconnecting"))
+        }
+        let until = time.now() + timeout
+        let ch: Channel[Int] = Channel()
+        self.pongs.with { inout q -> q.pushBack(ch) }
+        let _ = self.pingsOut.add(1)
+        self.pingSent.store(Int(time.now() * 1000000.0))
+        self.queue([0xC0, 0])
+        self.flushNow()
+        let m = self.waitNote(ch, timeout)
+        if m == CTL_TIMEOUT {
+            return err(MqttError.timeout)
+        }
+        if m != CTL_PONG {
+            return err(MqttError.io("the connection was lost before the broker answered"))
+        }
+        // the acknowledgements come before the PINGRESP, as the broker answers in order, but
+        // QoS 2 has a second round: wait for the table to empty
+        var spins = 0
+        loop {
+            let used = self.core.with { o -> o.pubUsed }
+            if used == 0 {
+                break
+            }
+            if self.state.load() == CLOSED {
+                return err(MqttError.closed("the connection closed with messages unacknowledged"))
+            }
+            if time.now() >= until {
+                return err(MqttError.timeout)
+            }
+            spins += 1
+            if spins > 20 {
+                time.sleep(0.0002)
+            }
+        }
+        ok(())
+    }
+
+    /// Writes what is gathered, says goodbye to the broker (which then discards the last will),
+    /// and closes the connection. Calls after it return `err(.closed)`; subscriptions end.
+    public fun close() {
+        self.disconnect(0)
+    }
+
+    /// [Client.close] with a reason code for the broker (MQTT 5.0): 4 asks it to publish the last will
+    /// anyway.
+    public fun disconnect(code: Int) {
+        self.finishWith(true, code)
+        // wait for the tasks to end, so that nothing of the client is left running
+        let ts = self.tasks.with { inout l ->
+            let x = l
+            l.clear()
+            x
+        }
+        for t in ts {
+            let _ = t.joinResult()
+        }
+    }
+
+    /// Ends the client at once, as a crash would: the connection is cut without a `DISCONNECT`
+    /// (so the broker publishes the last will), and what was gathered but not written is lost.
+    public fun abort() {
+        self.finishWith(false, 0)
+        let ts = self.tasks.with { inout l ->
+            let x = l
+            l.clear()
+            x
+        }
+        for t in ts {
+            let _ = t.joinResult()
+        }
+    }
+
+    /// Drops the connection and connects again, as after a network failure: unacknowledged
+    /// messages go again and the subscriptions are made again when the session is gone.
+    public fun reconnect() {
+        if self.state.load() == CONNECTED {
+            self.io.with { inout i -> i.shutdown() }
+        }
+    }
+
+    fun finish() {
+        self.finishWith(false, 0)
+    }
+
+    /// Ends the client. `nudge`: the caller is not the reader, which waits in a read: the
+    /// `DISCONNECT` makes the broker close the connection, and the reader sees the end when it wakes.
+    fun finishWith(nudge: Bool, code: Int) {
+        if self.state.load() == CLOSED {
+            return
+        }
+        self.flushNow()
+        let wasConnected = self.state.load() == CONNECTED
+        self.state.store(CLOSED)
+        if nudge && wasConnected {
+            // The goodbye, after a ping: the reader waits in a read, and whichever the broker
+            // does, answer the ping or close the connection, wakes it, and it sees that the
+            // client is closed.
+            var d = Packet(kind=packet.DISCONNECT)
+            d.code = code
+            var bytes: [UInt8] = [0xC0, 0]
+            bytes.addAll(encode(d, self.opts.version))
+            self.io.with { inout i ->
+                let _ = i.write(bytes)
+            }
+        }
+        if nudge && !self.readerDone.load() {
+            // the reader wakes for the answer to the ping, or the end of the connection (and
+            // within a quarter of a second in any case)
+            let _ = self.readerEnded.receive()
+        }
+        self.io.with { inout i ->
+            i.shutdown()
+            i.close()
+        }
+        self.kick.send(false)
+        self.timerWake.send(false)
+        self.room.close()
+        let all = self.subs.with { inout m ->
+            var l: [Sub] = []
+            for (_, s) in m {
+                l.append(s)
+            }
+            m.clear()
+            l
+        }
+        for s in all {
+            s.done.store(true)
+            s.ch.send([Msg(topic="", ctl=CTL_CLOSED)])
+        }
+        let ws = self.waiters.with { inout m ->
+            var l: [Waiter] = []
+            for (_, w) in m {
+                l.append(w)
+            }
+            m.clear()
+            l
+        }
+        for w in ws {
+            w.ch.send(CTL_CLOSED)
+        }
+        let bws = self.bwaiters.with { inout m ->
+            var l: [BWaiter] = []
+            for (_, w) in m {
+                l.append(w)
+            }
+            m.clear()
+            l
+        }
+        for w in bws {
+            w.ch.send([Msg(topic="", ctl=CTL_CLOSED)])
+        }
+        // tokens and requests that wait for the broker
+        let (toks, reqs) = self.core.with { inout o ->
+            var t: [Token] = []
+            var r: [Req] = []
+            var id = 1
+            while id < o.slots.count {
+                let s = o.slots[id]
+                if s.kind != 0 {
+                    if let some(x) = s.tok {
+                        t.append(x)
+                    }
+                    if let some(x) = s.req {
+                        r.append(x)
+                    }
+                }
+                id += 1
+            }
+            (t, r)
+        }
+        for t in toks {
+            t.finish(3, 0)
+        }
+        for r in reqs {
+            r.ch.send(CTL_CLOSED)
+        }
+        self.failPongs()
+    }
+
+    // ----- the reader, and reconnecting -----
+
+    /// Reads from the connection until it ends; what ended it.
+    fun readSession(rd: Rd) -> String {
+        let (conn, secure, isWs) = self.io.with { inout i -> (i.conn, i.sec != nil, i.isWs) }
+        let cn = conn else { return "not connected" }
+        var ka = self.keepAlive.load()
+        var tickEvery = 0.0
+        if ka > 0 {
+            tickEvery = Double(ka) / 4.0
+            if tickEvery > 1.0 {
+                tickEvery = 1.0
+            }
+        }
+        var lastTick = time.now()
+        var readMax = READ_START
+        rd.lastIn = lastTick
+        // what came right after the CONNACK
+        if isWs {
+            let _ = rd.rx.extract(&rd.buf)
+        }
+        if rd.buf.count > rd.pos {
+            let bad = rd.process(self)
+            if bad != "" {
+                return "protocol error: {bad}"
+            }
+            rd.compact()
+        }
+        loop {
+            if self.state.load() == CLOSED {
+                return "closed"
+            }
+            var got: Int? = nil
+            if secure {
+                let r = if isWs { self.io.with { inout i -> i.tryRaw(&rd.rx.raw, readMax) } } else { self.io.with { inout i -> i.tryRaw(&rd.buf, readMax) } }
+                when r {
+                    ok(g) -> {
+                        got = g
+                    }
+                    err(e) -> return e.message()
+                }
+            } else {
+                let r = if isWs { cn.tryReadInto(&rd.rx.raw, max=readMax) } else { cn.tryReadInto(&rd.buf, max=readMax) }
+                when r {
+                    ok(g) -> {
+                        got = g
+                    }
+                    err(e) -> return e.message()
+                }
+            }
+            if let some(n) = got {
+                if n == 0 {
+                    return "the broker closed the connection"
+                }
+                if n >= readMax && readMax < READ_SIZE {
+                    readMax = readMax * 2
+                }
+                if isWs {
+                    let _ = rd.rx.extract(&rd.buf)
+                    if rd.rx.error != "" {
+                        return rd.rx.error
+                    }
+                    if !rd.rx.reply.isEmpty {
+                        let rep = rd.rx.reply
+                        rd.rx.reply = []
+                        let _ = self.io.with { inout i -> i.rawWrite(rep) }
+                    }
+                    if rd.rx.closed {
+                        return "the broker closed the WebSocket"
+                    }
+                }
+            } else {
+                // nothing yet: wait for the socket (at most a moment, to look at the clock)
+                when cn.wait(read=true, seconds=IDLE_WAIT) {
+                    ok(_) -> {}
+                    err(e) -> return e.message()
+                }
+                if ka > 0 {
+                    let t = time.now()
+                    if t - lastTick >= tickEvery {
+                        lastTick = t
+                        let dead = self.keepAliveTick(t, rd.lastIn)
+                        if dead != "" {
+                            return dead
+                        }
+                    }
+                }
+                continue
+            }
+            rd.lastIn = time.now()
+            let bad = rd.process(self)
+            if bad != "" {
+                return "protocol error: {bad}"
+            }
+            rd.compact()
+            if ka > 0 && rd.lastIn - lastTick >= tickEvery {
+                lastTick = rd.lastIn
+                let dead = self.keepAliveTick(rd.lastIn, rd.lastIn)
+                if dead != "" {
+                    return dead
+                }
+            }
+        }
+        ""
+    }
+
+    /// Sends a `PINGREQ` when the connection has been quiet, and finds a dead connection: "" or
+    /// why it is dead.
+    fun keepAliveTick(t: Double, lastIn: Double) -> String {
+        let ka = Double(self.keepAlive.load())
+        let idle = t - Double(self.lastOut.load()) / 1000000.0
+        if self.pingsOut.load() > 0 {
+            let sentAt = Double(self.pingSent.load()) / 1000000.0
+            let wait = self.opts.pingTimeout
+            if t - sentAt > wait && t - lastIn > wait {
+                return "the broker did not answer the keep-alive ping in {wait} seconds"
+            }
+            return ""
+        }
+        if idle >= ka * 0.75 {
+            let _ = self.pingsOut.add(1)
+            self.pingSent.store(Int(t * 1000000.0))
+            self.pongs.with { inout q -> q.pushBack(Channel()) }
+            self.queue([0xC0, 0])
+        }
+        ""
+    }
+
+    /// Wakes every flush that waits for a `PINGRESP` that will not come.
+    fun failPongs() {
+        let ps = self.pongs.with { inout q ->
+            var l: [Channel[Int]] = []
+            while let some(c) = q.popFront() {
+                l.append(c)
+            }
+            l
+        }
+        self.pingsOut.store(0)
+        for c in ps {
+            c.send(CTL_LOST)
+        }
+    }
+
+    /// The connection was lost: stop writing to it, and let the calls waiting know.
+    fun lost(why: String) {
+        self.state.store(RECONNECTING)
+        self.lastErr.with { inout b -> b.s = why }
+        self.io.with { inout i -> i.close() }
+        let reqs = self.core.with { inout o -> o.lost() }
+        for r in reqs {
+            r.ch.send(CTL_LOST)
+        }
+        self.failPongs()
+        // publishers that wait for room go and see that the connection is gone
+        let waiting = self.core.with { inout o ->
+            let w = o.roomWaiters
+            o.roomWaiters = 0
+            w
+        }
+        var k = 0
+        while k < waiting {
+            self.room.send(CTL_ROOM)
+            k += 1
+        }
+    }
+
+    /// Puts a new connection in place of the lost one: the session's messages go again, and the
+    /// subscriptions when the broker has no session for the client.
+    fun install(d: Dialed, rd: Rd) -> Bool {
+        rd.buf = d.rest
+        rd.pos = 0
+        rd.seen = -1
+        rd.rx = d.io.rx
+        rd.v5 = d.info.version >= 5
+        rd.aliasIn = [:]
+        rd.lastSubj = []
+        rd.cur = []
+        rd.curSub = nil
+        rd.acked.truncate(0)
+        rd.out.truncate(0)
+        if !d.info.sessionPresent {
+            rd.rx2 = [:]
+        }
+        self.pingsOut.store(0)
+        self.keepAlive.store(d.info.keepAlive)
+        self.infoBox.with { inout b -> b.info = d.info }
+        self.cid.with { inout b -> b.s = d.info.clientId }
+        let all = self.subs.with { s ->
+            var l: [Sub] = []
+            for (_, x) in s {
+                l.append(x)
+            }
+            l
+        }
+        let good = self.io.with { inout cur ->
+            cur.conn = d.io.conn
+            cur.sec = d.io.sec
+            cur.isWs = d.io.isWs
+            var good = true
+            self.core.with { inout o ->
+                o.resume(d.info.sessionPresent, all, d.info, self.opts)
+                self.state.store(CONNECTED)
+                o.exchange(&cur.wbuf)
+            }
+            if !cur.wbuf.isEmpty {
+                if let err(_) = cur.write(cur.wbuf) {
+                    good = false
+                } else {
+                    self.lastOut.store(Int(time.now() * 1000000.0))
+                }
+                cur.wbuf.truncate(0)
+            }
+            good
+        }
+        if !good {
+            self.state.store(RECONNECTING)
+            self.io.with { inout i -> i.close() }
+            return false
+        }
+        self.wake()
+        true
+    }
+
+    /// Dials the brokers until one takes the client back; false when it gave up.
+    fun reconnectLoop(rd: Rd) -> Bool {
+        var attempt = 0
+        var delay = self.opts.reconnectMin
+        loop {
+            if self.state.load() == CLOSED {
+                return false
+            }
+            let servers = self.opts.servers
+            var k = 0
+            while k < servers.count {
+                if self.state.load() == CLOSED {
+                    return false
+                }
+                let srv = servers[(attempt + k) % servers.count]
+                when dial(self.opts, srv, self.clientId(), self.opts.cleanStart) {
+                    ok(d) -> {
+                        if self.install(d, rd) {
+                            let _ = self.reconnects.add(1)
+                            return true
+                        }
+                    }
+                    err(e) -> {
+                        self.lastErr.with { inout b -> b.s = e.message() }
+                        // a login that is refused will be refused again
+                        if let some(code) = refusedFor(e) {
+                            if code != 3 && code != 136 && code != 137 && code != 139 && code != 159 && code != 151 {
+                                return false
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+            attempt += 1
+            if self.opts.maxReconnects >= 0 && attempt >= self.opts.maxReconnects {
+                return false
+            }
+            // wait, in short steps so that close() is not held up
+            let until = time.now() + delay
+            while time.now() < until {
+                if self.state.load() == CLOSED {
+                    return false
+                }
+                time.sleep(0.02)
+            }
+            delay = delay * 2.0
+            if delay > self.opts.reconnectMax {
+                delay = self.opts.reconnectMax
+            }
+        }
+        false
+    }
+
+    /// The reader task: reads, and reconnects when the connection is lost.
+    fun readerMain(rest: [UInt8], raw: [UInt8], v5: Bool, maxIn: Int) {
+        let rd = Rd()
+        rd.buf = rest
+        rd.rx.raw = raw
+        rd.v5 = v5
+        rd.maxIn = maxIn
+        self.readerRun(rd)
+        self.readerDone.store(true)
+        self.readerEnded.send(true)
+    }
+
+    fun readerRun(rd: Rd) {
+        loop {
+            let why = self.readSession(rd)
+            if self.state.load() == CLOSED {
+                return
+            }
+            self.lost(why)
+            if !self.opts.reconnect || !self.reconnectLoop(rd) {
+                self.finish()
+                return
+            }
+        }
+    }
+
+    /// Asks the broker to authenticate the client again (MQTT 5.0, with the `auth` handler of
+    /// [connect] and an authentication method in `props`).
+    public fun reauthenticate(method: String, data: [UInt8] = []) -> Result[(), MqttError] {
+        if self.opts.version < 5 {
+            return err(MqttError.unsupported("re-authentication needs MQTT 5.0"))
+        }
+        var r = Packet(kind=packet.AUTH)
+        r.code = 0x19
+        r.props.authMethod = method
+        r.props.authData = some(data)
+        self.queue(encode(r, 5))
+        self.flushNow()
+        ok(())
+    }
+}
+
+fun refusedFor(e: MqttError) -> Int? = when e {
+    .refused(c, _) -> some(c)
+    else -> nil
+}
+
+// ---------- connect ----------
+
+/// Connects to the broker at `url`, logs in, and starts the tasks that read and write.
+///
+/// `url` is `[scheme://][user[:password]@]host[:port][/path]`: `mqtt://` and `tcp://` (port
+/// 1883, the default), `mqtts://` (8883, TLS), `ws://` and `wss://` (WebSocket, path `/mqtt`
+/// unless given). Several, separated by commas, make a list to try, in order, now and when
+/// reconnecting.
+///
+/// @param clientId the client's name; the broker keeps a session under it. Empty: with MQTT
+///   5.0 the broker picks one ([Client.clientId]); with 3.1.1 a random one is made.
+/// @param version 5 for MQTT 5.0 (the default) or 4 for MQTT 3.1.1.
+/// @param cleanStart true: the broker discards any session of the client and starts a new one
+///   (3.1.1: clean session). False: it resumes the session it kept, with its subscriptions and
+///   unacknowledged messages (with 5.0 the session must have an expiry: `sessionExpiry`).
+/// @param keepAlive seconds of silence after which the client pings the broker; a broker that
+///   does not answer in time is taken for dead and the client reconnects. 0: no pings.
+/// @param username the login; `password` goes with it.
+/// @param will a message the broker publishes if this client's connection dies without a goodbye.
+/// @param sessionExpiry MQTT 5.0: seconds the broker keeps the session after the connection
+///   ends (0: not at all; 4294967295: for ever; -1: the broker's default).
+/// @param receiveMax MQTT 5.0: how many QoS 1 and 2 messages the broker may have in flight to
+///   this client (-1: 65,535).
+/// @param maxPacketSize MQTT 5.0: the largest packet this client takes (-1: no limit).
+/// @param topicAliasMax MQTT 5.0: how many topic aliases the broker may use to this client.
+/// @param autoAlias MQTT 5.0: use topic aliases for the topics this client publishes to, as
+///   many as the broker allows.
+/// @param props more CONNECT properties of MQTT 5.0 (user properties, authentication method
+///   and data, …).
+/// @param auth the answer to the broker's `AUTH` challenges of enhanced authentication: called
+///   with the method and the challenge's data, returns the response's data.
+/// @param timeout the most seconds to wait for a connection (and its handshake).
+/// @param tlsRoots a PEM file of the certificates to trust; empty: the system's.
+/// @param tlsInsecure do not check the broker's certificate.
+/// @param reconnect connect again, resend what is unacknowledged and resubscribe, when the
+///   connection is lost.
+/// @param maxReconnects how many rounds over the server list to try before giving up (negative: for ever).
+/// @param reconnectMin seconds before the first retry; each next one waits twice as long, up to `reconnectMax`.
+/// @param inflight the most QoS 1 and 2 messages in flight (published and not acknowledged); a
+///   publisher waits for room beyond it.
+/// @param offlineBuffer the most bytes of QoS 0 publishes kept while there is no connection.
+/// @param offlineMessages the most QoS 1 and 2 publishes kept while there is no connection.
+/// @param publishTimeout the most seconds a publish waits for room in the window.
+/// @param pendingMsgs the default limit of messages waiting in one subscription.
+/// @param pendingBytes the same, in bytes of payload.
+/// @param pingTimeout seconds to wait for a ping's answer (0: half the keep-alive).
+/// @return the client, `err(.connect(…))`, or `err(.refused(…))`.
+public fun connect(url: String = "mqtt://127.0.0.1:1883", clientId: String = "", version: Int = 5, cleanStart: Bool = true,
+    keepAlive: Int = 60, username: String = "", password: String = "", will: Will? = nil, sessionExpiry: Int = -1,
+    receiveMax: Int = -1, maxPacketSize: Int = -1, topicAliasMax: Int = 0, autoAlias: Bool = false, props: Props? = nil,
+    auth: ((String, [UInt8]) -> [UInt8])? = nil, timeout: Double = 10.0, tlsRoots: String = "", tlsInsecure: Bool = false,
+    reconnect: Bool = true, maxReconnects: Int = -1, reconnectMin: Double = 0.1, reconnectMax: Double = 30.0,
+    inflight: Int = 1000, offlineBuffer: Int = 8388608, offlineMessages: Int = 1000, publishTimeout: Double = 30.0,
+    pendingMsgs: Int = 65536, pendingBytes: Int = 67108864, pingTimeout: Double = 0.0) -> Result[Client, MqttError] {
+    if version != 4 && version != 5 {
+        return err(MqttError.invalid("version {version}: it is 4 (MQTT 3.1.1) or 5 (MQTT 5.0)"))
+    }
+    var servers: [Server] = []
+    var user = username
+    var pass = password
+    for part in url.split(",") {
+        if part.trim() == "" {
+            continue
+        }
+        let (s, u, p) = when parseServer(part) {
+            ok(x) -> x
+            err(e) -> return err(MqttError.invalid(e))
+        }
+        servers.append(s)
+        if user == "" {
+            user = u
+        }
+        if pass == "" {
+            pass = p
+        }
+    }
+    if servers.isEmpty {
+        return err(MqttError.invalid("no broker in the URL"))
+    }
+    var cid = clientId
+    if cid == "" && version == 4 {
+        cid = "suraes-{crypto.hex(crypto.randomBytes(6))}"
+    }
+    var pt = pingTimeout
+    if pt <= 0.0 {
+        pt = Double(keepAlive) / 2.0
+        if pt < 0.5 {
+            pt = 0.5
+        }
+    }
+    open(Options(servers=servers, clientId=cid, version=version, cleanStart=cleanStart, keepAlive=keepAlive, username=user,
+        password=pass, hasPassword=pass != "", will=will, sessionExpiry=sessionExpiry, receiveMax=receiveMax,
+        maxPacketSize=maxPacketSize, topicAliasMax=topicAliasMax, autoAlias=autoAlias, connectProps=props ?? Props(),
+        timeout=timeout, tlsRoots=tlsRoots, tlsInsecure=tlsInsecure, reconnect=reconnect, maxReconnects=maxReconnects,
+        reconnectMin=reconnectMin, reconnectMax=reconnectMax, inflight=inflight, offlineBuffer=offlineBuffer,
+        offlineMessages=offlineMessages, publishTimeout=publishTimeout, pendingMsgs=pendingMsgs,
+        pendingBytes=pendingBytes, pingTimeout=pt, auth=auth))
+}
+
+/// Tries each broker of the list, and starts the client's tasks on the first that answers.
+fun open(o: Options) -> Result[Client, MqttError] {
+    var failure = MqttError.connect("no broker")
+    var dialed: Dialed? = nil
+    for srv in o.servers {
+        when dial(o, srv, o.clientId, o.cleanStart) {
+            ok(d) -> {
+                dialed = some(d)
+                break
+            }
+            err(e) -> {
+                failure = e
+            }
+        }
+    }
+    let d = dialed else { return err(failure) }
+    let base = "suraes/resp/{crypto.hex(crypto.randomBytes(8))}"
+    let c = Client(opts=o, respBase=base)
+    c.mux.with { inout m -> m.prefix = base }
+    c.io.with { inout i ->
+        i.conn = d.io.conn
+        i.sec = d.io.sec
+        i.isWs = d.io.isWs
+    }
+    c.core.with { inout k ->
+        k.offlineSlots = o.offlineMessages
+        k.resume(d.info.sessionPresent, [], d.info, o)
+    }
+    c.infoBox.with { inout b -> b.info = d.info }
+    c.cid.with { inout b -> b.s = d.info.clientId }
+    c.keepAlive.store(d.info.keepAlive)
+    c.lastOut.store(Int(time.now() * 1000000.0))
+    c.state.store(CONNECTED)
+    if !o.cleanStart {
+        // a session the broker kept may send messages at once: they need somewhere to go
+        let _ = c.messages()
+    }
+    let rest = d.rest
+    let raw = d.io.rx.raw
+    let v5 = o.version >= 5
+    let maxIn = if o.maxPacketSize > 0 { o.maxPacketSize } else { 268435455 }
+    let reader = task.spawnDetached { c.readerMain(rest, raw, v5, maxIn) }
+    c.tasks.with { inout l -> l.append(reader) }
+    ok(c)
+}
