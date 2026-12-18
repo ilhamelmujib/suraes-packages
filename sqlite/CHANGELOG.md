@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Reading a row of a statement is faster: the values are read where SQLite keeps them, after
+  checking at load time that the library's `sqlite3_value` has the layout the package knows
+  (any other library is read through its functions, as before), one `sqlite3_column_value` a row
+  instead of a call or two for each column. `intAt`, `doubleAt`, `textAt` and `queryAs` use it.
+- `Row.getInt`, `getDouble`, `getText` and `getTextLength`: the value itself (0, 0.0, "" for a
+  column of another type), with the first error kept: `queryEach` returns it when the closure is done
+  with the row, `Statement.step` and `reset` for the row of a statement, `Row.error()` tells it.
+  `Row.textLengthAt(k)`: the length of a text in bytes, with no `String` made.
+- `queryAs` finds the columns of the first eight fields of a struct once and reads the rows without
+  a closure call each.
+- A `Statement`'s row follows a schema change that gives the statement other columns.
+- `pool(…, mmapSize=)`: the readers map up to 256 MiB of the file (`PRAGMA mmap_size`); 0 turns it off.
+
 ## 0.1.0
 
 The first release.

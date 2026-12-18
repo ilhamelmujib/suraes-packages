@@ -45,6 +45,13 @@ static void *reader(void *arg) {
     sqlite3_open_v2(t->path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, 0);
     sqlite3_busy_timeout(db, 5000);
     sqlite3_exec(db, "pragma query_only = on", 0, 0, 0);
+    // SQLITE_BENCH_MMAP=<bytes>: map the file, as the pool of the suraes package does by default
+    const char *mm = getenv("SQLITE_BENCH_MMAP");
+    if (mm) {
+        char sql[64];
+        snprintf(sql, sizeof sql, "pragma mmap_size = %s", mm);
+        sqlite3_exec(db, sql, 0, 0, 0);
+    }
     sqlite3_stmt *st;
     sqlite3_prepare_v2(db, "select n, x, s from t where id = ?", -1, &st, 0);
     long sum = 0;

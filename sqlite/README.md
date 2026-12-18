@@ -35,12 +35,12 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-dark.svg?v=4">
-  <img alt="pkg.sqlite against the fastest other client in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-dark.svg?v=5">
+  <img alt="pkg.sqlite against the fastest other client in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-light.svg?v=5" width="100%">
 </picture>
 </p>
 
-The same eight workloads in every client, each in its library's usual way: the raw C API
+The same ten workloads in every client, each in its library's usual way: the raw C API
 (the floor), Rust (rusqlite 0.37), Go (mattn/go-sqlite3 1.14 and modernc.org/sqlite 1.64),
 JavaScript (better-sqlite3 12.11 on Node.js 24), and Python 3.15's `sqlite3`. macOS 26 on an
 Apple M5, in memory except where a file is needed (open, concurrent). Every client that can
@@ -51,16 +51,16 @@ better; the checksums of every workload agree between clients.
 
 | Workload | suraes | C<br><sub>raw API</sub> | Rust<br><sub>rusqlite</sub> | Go<br><sub>mattn</sub> | JavaScript<br><sub>better-sqlite3</sub> | Python<br><sub>sqlite3</sub> | Go<br><sub>modernc</sub> |
 |---|---|---|---|---|---|---|---|
-| point: 100,000 lookups by key, prepared | 45.3 | **40.0** | 43.8 | 104 | 66.6 | — | 130 |
-| point-sql: the same, SQL on each call | 47.2 | — | **43.9** | — | — | 105 | — |
-| insert: 100,000 rows, one transaction, prepared | 20.3 | **18.3** | 20.2 | 55.5 | 38.1 | — | 64.0 |
-| insert-sql: the same, SQL on each call | **23.4** | — | 25.7 | — | — | 51.9 | — |
-| batch: 100,000 rows, bulk helper | **25.0** | — | — | — | — | 37.4 | — |
-| scan: 1,000,000 rows, every column | 79.4 | **41.2** | 80.1 | 260 | 355 | 314 | 171 |
-| structs: 1,000,000 rows into structs | 114 | **59.6** | 130 | 263 | 421 | 618 | 173 |
-| aggregate: group by over 1,000,000 rows | 193 | 186 | 186 | **177** | 189 | 194 | 337 |
-| open: 2,000 opens, one read each | 66.4 | **65.4** | 65.9 | 97.2 | 73.1 | 74.1 | 93.3 |
-| concurrent: 8 readers × 25,000 lookups | 546 | 543 | 550 | 596 | **355** | 9242 | 652 |
+| point: 100,000 lookups by key, prepared | 45.7 | **40.3** | 48.2 | 110 | 69.1 | — | 130 |
+| point-sql: the same, SQL on each call | **48.6** | — | 48.8 | — | — | 109 | — |
+| insert: 100,000 rows, one transaction, prepared | 21.1 | **20.0** | 22.4 | 59.9 | 39.7 | — | 64.0 |
+| insert-sql: the same, SQL on each call | **25.0** | — | 27.9 | — | — | 56.5 | — |
+| batch: 100,000 rows, bulk helper | **25.5** | — | — | — | — | 41.6 | — |
+| scan: 1,000,000 rows, every column | 49.2 | **45.2** | 87.3 | 294 | 376 | 341 | 171 |
+| structs: 1,000,000 rows into structs | 78.6 | **64.6** | 141 | 289 | 419 | 673 | 173 |
+| aggregate: group by over 1,000,000 rows | 156 | **153** | 156 | 159 | 155 | 156 | 337 |
+| open: 2,000 opens, one read each | 68.5 | 67.4 | 69.9 | 94.5 | 75.0 | 76.6 | 93.3 |
+| concurrent: 8 readers × 25,000 lookups | **250** | 551 | 555 | 664 | 355 | 9900 | 652 |
 
 **prepared** is a statement prepared once and driven by hand (suraes: `db.prepare(sql)`, a
 `Statement`); **SQL on each call** passes the SQL every time and lets the connection's cache find
@@ -70,32 +70,30 @@ batch row compares with Python's `executemany`, the only other bulk helper here.
 
 What this shows:
 
-- **SQLite is most of the time.** `aggregate` is SQLite alone: 177–194 ms in every
-  client (modernc, which translated SQLite to Go, takes 337). A point lookup costs
-  about 400 ns in SQLite itself (the C API: 40 ms for 100,000).
-- **Level with rusqlite, ahead on rows into structs.** Against rusqlite: rows into structs 12%
-  ahead, inserts by SQL 9% ahead, prepared inserts, scans, opening and the pool within 1%, lookups
-  3% (prepared) and 7% (by SQL) behind. Two runs of one program on this machine differ by about as
-  much: a quieter run had `queryRow` at 42.5 ms against rusqlite's 44.0. Against the raw C API a
-  prepared lookup costs 1.13× and an insert 1.11×.
-- **The SQL-on-each-call methods cost little more than a prepared statement:** `queryRow` 1.04×,
-  `execute` 1.15×. A row of up to four columns is kept in the row itself, with no list of
-  values.
-- **Reading strings costs an allocation**, as in Rust, and the C loop does not make one: scans and
-  structs take 1.9× the C floor in suraes, and 0.99× and 0.88× rusqlite.
-- **Go, JavaScript and Python** take 1.5–5.4× as long as suraes on lookups, inserts, scans and
-  structs (cgo and the interpreters cost more per call than SQLite does per row); opening a
-  database takes 1.0–1.5× as long, and the pool of Go and modernc 1.1–1.2×.
-- **better-sqlite3 wins `concurrent` because of its SQLite build, not its binding:** it compiles SQLite
-  with a 16 MB page cache and no memory statistics. The same C program, and this package, against
-  *that* build (compiled here from its source with its defines) take 349 and 356 ms, as Node does
-  (343), runs differing by 3 to 4%; see [bench/RESULTS.md](bench/RESULTS.md). Python's 9.2 s is 8 threads
-  sharing its interpreter lock.
-- **`rusqlite-bundled` wins `scan` and `open` because of its SQLite build too (3.50.2):** on that same
-  code compiled into a library, suraes scans in 69.1 ms against rusqlite's 72.5 and structs in 103 against
-  116, and the lookups, `open` and the other rows are ties or ahead.
-- **The lookups are a tie with rusqlite:** 15 runs in turns, median (best) in ms, `point` 44.8 (41.3)
-  against 45.1 (41.6), `point-sql` 45.9 (42.4) against 46.6 (42.7), standard deviation 3 to 4 ms.
+- **First, or level, against every client but the raw C API**, in every workload but `open`, where
+  rusqlite's bundled SQLite 3.50.2 (63.6 ms) opens files faster than 3.55 does for every client (C: 67.4;
+  on that same build suraes and rusqlite tie, 69.0 and 69.0). Rows into structs are 1.8× as fast as
+  rusqlite, scans 1.8×, inserts by SQL 1.1×, prepared inserts and lookups 1.05–1.07×; `point-sql` and
+  `aggregate` are ties (SQLite alone in `aggregate`: 153–160 ms in every client but modernc's 337).
+- **The raw C API is faster in the loops that call it per value:** a prepared lookup takes 1.13× as long
+  in suraes, an insert 1.05×, a scan 1.09×, structs 1.2×, `open` 1.02×. Each call into C goes through a
+  guard that the language puts around it, an accessor hands its `Result` back in memory, the row is
+  reference-counted for the closure, and a `String` is an allocation where C reads bytes in place
+  (`structs`); more than half of a scan is `sqlite3VdbeExec`, which is the same code in both. The values of
+  a row are read where SQLite keeps them (one call a row, after a check at load time that the library's
+  layout is the known one), which took `scan` from 79 to 49 ms and structs from 114 to 79.
+- **`concurrent` is ahead of every client, C included, because the pool maps the file for its readers**
+  (`mmapSize`, 256 MiB, a default you can turn off): the same C program with the same `mmap_size` pragma takes the same
+  time (260 ms against 255), and this package with `mmapSize=0` takes the same time as C without it (596 and 598).
+  better-sqlite3's 355 ms is its SQLite build (a 16 MB page cache); on that build the same pool reads in
+  211 ms against its 369 (see [bench/RESULTS.md](bench/RESULTS.md)).
+- **Go, JavaScript and Python** take 1.5–9× as long as suraes on lookups, inserts, scans and structs
+  (cgo and the interpreters cost more per call than SQLite does per row); opening a database takes
+  1.1–1.4× as long, and the pool of Go 2.7×.
+- **Two runs of one program differ by 5 to 10% on this shared machine**, more than some of the gaps above
+  (the table is the median of 7 runs taken in turns, load average 3 to 5; the order of the rows did not change
+  between runs). The instructions a program retires do not move with the load: scan 1,239 M against C's 1,082 M,
+  structs 1,962 M against 1,566 M, prepared lookups 459 M against 422 M, inserts 518 M against 459 M.
 
 <details>
 <summary><b>With the system's SQLite (macOS 3.51.0)</b></summary>
@@ -105,18 +103,18 @@ The same suraes program and the C one against `/usr/lib/libsqlite3.dylib`, which
 
 | Workload | suraes | C |
 |---|---|---|
-| point, prepared | 45.9 | **42.2** |
-| point-sql | **46.2** | — |
-| insert, prepared | 24.6 | **23.6** |
-| insert-sql | **26.5** | — |
-| batch | **28.0** | — |
-| scan | 69.6 | **40.1** |
-| structs | 104 | **59.2** |
-| aggregate | 190 | **185** |
-| open | 74.6 | **72.5** |
-| concurrent | **596** | 598 |
+| point, prepared | 47.2 | **45.6** |
+| point-sql | **51.7** | — |
+| insert, prepared | 26.4 | **25.9** |
+| insert-sql | **29.5** | — |
+| batch | **31.2** | — |
+| scan | 51.5 | **44.0** |
+| structs | 80.5 | **63.8** |
+| aggregate | **168** | 171 |
+| open | 82.5 | **79.7** |
+| concurrent | **217** | 648 |
 
-A prepared lookup costs 1.09× the C one here and an insert 1.04×: Apple's build runs a profiling
+A prepared lookup costs 1.03× the C one here and an insert 1.02×: Apple's build runs a profiling
 hook on each step, which is the same for every client and hides some of the difference.
 
 </details>
@@ -176,6 +174,11 @@ has a to-do list (`todo.sur`), a bulk load (`bulk.sur`), tasks sharing a pool
   `@derive(Record)` structs, each field from the column of its name), `exec` (a script).
 - **Parameters:** by position (`?`, `?1`) and by name (`:id`, `@id`, `$id`); `Int`, `Double`,
   `String`, `[UInt8]` blobs, `Bool`, and `NULL`.
+- **Rows:** read by name or position, each in the type you ask for (`intAt`, `doubleAt`,
+  `textAt`, `blobAt`, `boolAt`, …: a column of another type is an error, not a silent
+  conversion). For loops that read many values, `getInt`, `getDouble`, `getText` and
+  `getTextLength` return the value itself and keep the first error for the end of the row,
+  and `textLengthAt` gives a text's length in bytes without making a `String`.
 - **Statements:** each is prepared once per connection and kept (up to `statementCache`,
   128 by default, the least recently used leaves first); `db.prepare(sql)` gives a
   `Statement` you bind, step and read yourself.
@@ -284,7 +287,9 @@ scope {
 let names: [Name] = db.queryAs("select name from item")?
 ```
 
-The file is put in WAL mode; one connection writes (a task at a time, the others wait for
+The file is put in WAL mode; the readers map it into memory (`mmapSize`, 256 MiB by default,
+0 to turn it off), which makes many small reads from several tasks more than twice as fast as
+reading with system calls; one connection writes (a task at a time, the others wait for
 it without holding a thread) and `readers` connections only read, at the same time as the
 writer. `read { db -> … }` and `write { db -> … }` give a closure the connection;
 `transaction { … }` is an immediate transaction on the writer. A connection comes back as
