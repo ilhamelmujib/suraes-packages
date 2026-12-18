@@ -27,7 +27,17 @@ for pkg in "$@"; do
         [ -f "$dir/$f" ] || { echo "$pkg: $f is missing"; failed=1; }
     done
     grep -q "^name = \"$pkg\"" "$dir/suraes.toml" || { echo "$pkg: [package] name is not \"$pkg\""; failed=1; }
-    grep -q "^suraes = " "$dir/suraes.toml" || { echo "$pkg: suraes.toml does not say which suraes it needs (suraes = \">=X.Y\")"; failed=1; }
+    # the suraes versions it was checked with: `>=0.4, <0.5`; only `>=0.3` may leave out
+    # the bound, since suraes 0.3 cannot read one
+    if ! grep -q '^suraes = ">=[0-9.]*, <[0-9.]*"$' "$dir/suraes.toml" &&
+        ! grep -q '^suraes = ">=0\.3"$' "$dir/suraes.toml"; then
+        echo "$pkg: suraes.toml must say which suraes versions it was checked with (suraes = \">=0.4, <0.5\")"
+        failed=1
+    fi
+    if grep -q '^suraes = ">=0\.3[.0-9]*, ' "$dir/suraes.toml"; then
+        echo "$pkg: suraes 0.3 cannot read \`<\` in suraes = \"…\": write \">=0.3\", or \">=0.4, <0.5\""
+        failed=1
+    fi
     grep -q "suraes add $pkg " "$dir/README.md" || { echo "$pkg: README.md has no \`suraes add $pkg …\` line"; failed=1; }
     (cd "$dir" && "$SURAES" fmt --check) || failed=1
     (cd "$dir" && "$SURAES" test) || failed=1
