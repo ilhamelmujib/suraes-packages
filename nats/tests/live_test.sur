@@ -1,0 +1,637 @@
+// Against a running server: NATS_URL=nats://127.0.0.1:4222 suraes test (that is the
+// default). Without a server every test here passes without doing anything. JetStream
+// tests use NATS_JS_URL (default nats://127.0.0.1:14223, a server started with `-js`) and
+// skip the same way. Subjects start with `suraesTest.` plus a random token.
+import std.crypto
+import std.env
+import std.net
+import std.task.{Channel, Atomic}
+import std.time
+import std.task
+import lib.{Client, NatsError, Msg, KvEntry, connect, connectUrl}
+
+fun url() -> String = env.var("NATS_URL") ?? "nats://127.0.0.1:14222"
+
+fun jsUrl() -> String = env.var("NATS_JS_URL") ?? "nats://127.0.0.1:14223"
+
+/// A client for the test server, or `nil` when there is none to test against.
+fun server() -> Client? = connectUrl(url(), timeout=1.0, name="suraes-test").ok()
+
+fun jsServer() -> Client? {
+    let c = connectUrl(jsUrl(), timeout=1.0, name="suraes-test-js").ok() else { return nil }
+    if !c.serverInfo().jetStream {
+        c.close()
+        return nil
+    }
+    some(c)
+}
+
+fun absent(e: KvEntry?) -> Bool = when e {
+    some(_) -> false
+    nil -> true
+}
+
+fun uniq() -> String = "suraesTest.{crypto.hex(crypto.randomBytes(6))}"
+
+@test
+fun publishAndReceive() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let sub = nc.subscribe(s)?
+    nc.publish(s, "hello")?
+    nc.publishBytes(s, [0, 1, 2, 255])?
+    let a = sub.next(2.0)?
+    assertEq(a.text(), "hello")
+    assertEq(a.subject, s)
+    assertEq(a.reply, "")
+    let b = sub.next(2.0)?
+    assertEq(b.data, [0, 1, 2, 255])
+    assertEq(sub.pendingCount(), 0)
+    nc.close()
+    ok(())
+}
+
+@test
+fun wildcards() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let star = nc.subscribe("{s}.*.c")?
+    let all = nc.subscribe("{s}.>")?
+    nc.publish("{s}.b.c", "1")?
+    nc.publish("{s}.b.d", "2")?
+    nc.publish("{s}.b.x.y", "3")?
+    nc.flush()?
+    assertEq((star.next(2.0)?).text(), "1")
+    assertEq(star.next(0.2).isErr(), true)
+    assertEq((all.next(2.0)?).text(), "1")
+    assertEq((all.next(2.0)?).text(), "2")
+    assertEq((all.next(2.0)?).text(), "3")
+    nc.close()
+    ok(())
+}
+
+@test
+fun queueGroups() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let a = nc.subscribe(s, queue="workers")?
+    let b = nc.subscribe(s, queue="workers")?
+    for i in 0..<100 {
+        nc.publish(s, "{i}")?
+    }
+    nc.flush()?
+    var total = 0
+    while let some(_) = a.tryNext() {
+        total += 1
+    }
+    while let some(_) = b.tryNext() {
+        total += 1
+    }
+    assertEq(total, 100)
+    nc.close()
+    ok(())
+}
+
+@test
+fun requestAndReply() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let svc = nc.subscribeFn(s, { m -> let _ = nc.respond(m, "echo:{m.text()}") })?
+    for i in 0..<20 {
+        let r = nc.request(s, "{i}", timeout=2.0)?
+        assertEq(r.text(), "echo:{i}")
+    }
+    let _ = svc.unsubscribe()
+    nc.close()
+    ok(())
+}
+
+@test
+fun requestTimeoutAndNoResponders() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    when nc.request(s, "x", timeout=1.0) {
+        ok(_) -> assert(false, "nobody answers")
+        err(e) -> assert(e.message().contains("no responders"), e.message())
+    }
+    // a subscriber that never answers: a timeout
+    let quiet = nc.subscribe(s)?
+    let t0 = time.now()
+    when nc.request(s, "x", timeout=0.3) {
+        ok(_) -> assert(false, "nobody answers")
+        err(e) -> assert(e.message().contains("timeout"), e.message())
+    }
+    let took = time.now() - t0
+    assert(took >= 0.25 && took < 1.0, "took {took}")
+    let _ = quiet.unsubscribe()
+    nc.close()
+    ok(())
+}
+
+@test
+fun headersTravel() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let sub = nc.subscribe(s)?
+    nc.publish(s, "body", reply="r.1", headers=["Trace": "abc", "X": "1"])?
+    let m = sub.next(2.0)?
+    assertEq(m.text(), "body")
+    assertEq(m.reply, "r.1")
+    assertEq(m.headers()["Trace"], "abc")
+    assertEq(m.headers()["X"], "1")
+    nc.close()
+    ok(())
+}
+
+@test
+fun unsubscribeAndMax() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let limited = nc.subscribe(s, maxMsgs=3)?
+    let plain = nc.subscribe(s)?
+    for i in 0..<10 {
+        nc.publish(s, "{i}")?
+    }
+    nc.flush()?
+    assertEq((limited.next(1.0)?).text(), "0")
+    assertEq((limited.next(1.0)?).text(), "1")
+    assertEq((limited.next(1.0)?).text(), "2")
+    assert(limited.next(1.0).isErr())
+    assert(limited.isClosed())
+    plain.unsubscribe()?
+    nc.publish(s, "late")?
+    nc.flush()?
+    // the ten that came before are still there; then it ends
+    for i in 0..<10 {
+        assertEq((plain.next(1.0)?).text(), "{i}")
+    }
+    assert(plain.next(0.1).isErr())
+    assert(plain.isClosed())
+    let after = nc.subscribe(s)?
+    after.unsubscribe(max=2)?
+    nc.publish(s, "a")?
+    nc.publish(s, "b")?
+    nc.publish(s, "c")?
+    nc.flush()?
+    assertEq((after.next(1.0)?).text(), "a")
+    assertEq((after.next(1.0)?).text(), "b")
+    assert(after.next(0.2).isErr())
+    nc.close()
+    ok(())
+}
+
+@test
+fun callbackSubscription() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let got: Channel[String] = Channel()
+    let sub = nc.subscribeFn(s, { m -> got.send(m.text()) })?
+    for i in 0..<5 {
+        nc.publish(s, "m{i}")?
+    }
+    for i in 0..<5 {
+        assertEq(got.receive(), some("m{i}"))
+    }
+    let _ = sub.unsubscribe()
+    nc.close()
+    ok(())
+}
+
+@test
+fun slowConsumerDrops() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let sub = nc.subscribe(s, pendingMsgs=5)?
+    for i in 0..<20 {
+        nc.publish(s, "{i}")?
+    }
+    nc.flush()?
+    time.sleep(0.2)
+    assertEq(sub.pendingCount(), 5)
+    assertEq(sub.dropped(), 15)
+    assertEq((sub.next(1.0)?).text(), "0")
+    nc.close()
+    ok(())
+}
+
+@test
+fun flushRoundTrip() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let sub = nc.subscribe(s)?
+    for _ in 0..<1000 {
+        nc.publish(s, "x")?
+    }
+    nc.flush()?
+    var n = 0
+    while let some(_) = sub.tryNext() {
+        n += 1
+    }
+    // flush came after the publishes at the server, and the server's replies come in order
+    time.sleep(0.05)
+    while let some(_) = sub.tryNext() {
+        n += 1
+    }
+    assertEq(n, 1000)
+    let st = nc.stats()
+    assert(st.msgsOut >= 1000)
+    nc.close()
+    ok(())
+}
+
+@test
+fun bigMessage() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let sub = nc.subscribe(s)?
+    var big: [UInt8] = []
+    for i in 0..<500000 {
+        big.append(UInt8(i % 251))
+    }
+    nc.publishBytes(s, big)?
+    let m = sub.next(5.0)?
+    assertEq(m.data.count, 500000)
+    assertEq(m.data, big)
+    let tooBig = List.filled(nc.serverInfo().maxPayload + 1, UInt8(0))
+    assert(nc.publishBytes(s, tooBig).isErr())
+    nc.close()
+    ok(())
+}
+
+@test
+fun drainDeliversWhatCame() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    let s = uniq()
+    let sub = nc.subscribe(s)?
+    for i in 0..<50 {
+        nc.publish(s, "{i}")?
+    }
+    nc.drain(5.0)?
+    assert(nc.isClosed())
+    var n = 0
+    while let some(_) = sub.tryNext() {
+        n += 1
+    }
+    assertEq(n, 50)
+    assert(nc.publish(s, "x").isErr())
+    ok(())
+}
+
+@test
+fun closedClientRefuses() -> Result[(), Error] {
+    let nc = server() else { return ok(()) }
+    nc.close()
+    assert(nc.publish("a", "b").isErr())
+    assert(nc.subscribe("a").isErr())
+    assert(nc.flush().isErr())
+    nc.close()
+    ok(())
+}
+
+@test
+fun noEchoSkipsOwnMessages() -> Result[(), Error] {
+    let a = connectUrl(url(), timeout=1.0, noEcho=true).ok() else { return ok(()) }
+    let b = server() else { return ok(()) }
+    let s = uniq()
+    let sa = a.subscribe(s)?
+    let sb = b.subscribe(s)?
+    a.flush()?
+    b.flush()?
+    a.publish(s, "mine")?
+    a.flush()?
+    b.flush()?
+    assertEq((sb.next(1.0)?).text(), "mine")
+    assert(sa.next(0.2).isErr())
+    a.close()
+    b.close()
+    ok(())
+}
+
+@test
+fun badAddressIsAnError() {
+    let r = connectUrl("nats://127.0.0.1:1", timeout=0.5, reconnect=false)
+    assert(r.isErr())
+    assert(connectUrl("http://x").isErr())
+}
+
+@test
+fun jetStreamPublishAndFetch() -> Result[(), Error] {
+    let nc = jsServer() else { return ok(()) }
+    let js = nc.jetStream()
+    let name = "T{crypto.hex(crypto.randomBytes(4))}"
+    let subj = "{name}.events"
+    let info = js.addStream(name, [subj], storage="memory")?
+    assertEq(info.name, name)
+    assertEq(info.messages, 0)
+    for i in 0..<5 {
+        let ack = js.publish(subj, "event {i}")?
+        assertEq(ack.stream, name)
+        assertEq(ack.seq, i + 1)
+    }
+    assertEq((js.streamInfo(name)?).messages, 5)
+    let again = js.publish(subj, "dup", msgId="one")?
+    let dup = js.publish(subj, "dup", msgId="one")?
+    assert(dup.duplicate)
+    assertEq(dup.seq, again.seq)
+    let ci = js.addConsumer(name, "worker", filter=subj)?
+    assertEq(ci.name, "worker")
+    let msgs = js.fetch(name, "worker", batch=3, wait=2.0)?
+    assertEq(msgs.count, 3)
+    assertEq(msgs[0].text(), "event 0")
+    for m in msgs {
+        js.ack(m)?
+    }
+    js.ackSync(js.fetch(name, "worker", batch=1)?[0])?
+    let rest = js.fetch(name, "worker", batch=10, wait=1.0)?
+    assertEq(rest.count, 2)
+    for m in rest {
+        js.ack(m)?
+    }
+    nc.flush()?
+    let empty = js.fetch(name, "worker", batch=1, wait=0.3)?
+    assertEq(empty.count, 0)
+    js.deleteConsumer(name, "worker")?
+    js.deleteStream(name)?
+    assert(js.streamInfo(name).isErr())
+    nc.close()
+    ok(())
+}
+
+@test
+fun jetStreamNak() -> Result[(), Error] {
+    let nc = jsServer() else { return ok(()) }
+    let js = nc.jetStream()
+    let name = "N{crypto.hex(crypto.randomBytes(4))}"
+    let subj = "{name}.x"
+    let _ = js.addStream(name, [subj], storage="memory")?
+    let _ = js.publish(subj, "one")?
+    let _ = js.addConsumer(name, "c", filter=subj, ackWait=5.0)?
+    let first = js.fetch(name, "c", batch=1)?
+    assertEq(first.count, 1)
+    js.nak(first[0])?
+    let second = js.fetch(name, "c", batch=1)?
+    assertEq(second.count, 1)
+    assertEq(second[0].text(), "one")
+    js.term(second[0])?
+    js.deleteStream(name)?
+    nc.close()
+    ok(())
+}
+
+@test
+fun jetStreamNotThere() -> Result[(), Error] {
+    let nc = jsServer() else { return ok(()) }
+    let js = nc.jetStream()
+    when js.publish("nobody.listens.here.{crypto.hex(crypto.randomBytes(4))}", "x") {
+        ok(_) -> assert(false, "no stream takes it")
+        err(e) -> assert(e.message().contains("jetstream"), e.message())
+    }
+    nc.close()
+    ok(())
+}
+
+@test
+fun keyValue() -> Result[(), Error] {
+    let nc = jsServer() else { return ok(()) }
+    let js = nc.jetStream()
+    let name = "kv{crypto.hex(crypto.randomBytes(4))}"
+    let kv = js.createKeyValue(name, history=3, storage="memory")?
+    assert(absent(kv.get("a")?))
+    let r1 = kv.put("a", "one")?
+    let r2 = kv.put("a", "two")?
+    assert(r2 > r1)
+    let e = kv.get("a")? else { return err(Error.msg("a has a value")) }
+    assertEq(e.text(), "two")
+    assertEq(e.revision, r2)
+    let _ = kv.put("b", "bee")?
+    assertEq(kv.keys()?, ["a", "b"])
+    // create fails when the key has a value; update needs the latest revision
+    assert(kv.create("a", "x").isErr())
+    assert(kv.update("a", "three", r1).isErr())
+    let r3 = kv.update("a", "three", r2)?
+    assert(r3 > r2)
+    kv.delete("a")?
+    assert(absent(kv.get("a")?))
+    assertEq(kv.keys()?, ["b"])
+    let r4 = kv.create("a", "again")?
+    assert(r4 > r3)
+    let again = kv.get("a")? else { return err(Error.msg("a has a value again")) }
+    assertEq(again.text(), "again")
+    kv.purge("a")?
+    assert(absent(kv.get("a")?))
+    js.deleteKeyValue(name)?
+    nc.close()
+    ok(())
+}
+
+/// A TCP proxy to the test server, whose connections can be cut: what a network failure
+/// looks like to a client.
+class Proxy {
+    let listener: net.Listener
+    let target: String
+    conns: Mutex[[net.Conn]] = Mutex([])
+    stopped: Atomic[Bool] = Atomic(false)
+
+    fun serve() {
+        loop {
+            let c = when self.listener.accept() {
+                ok(c) -> c
+                err(_) -> return
+            }
+            if self.stopped.load() {
+                c.close()
+                return
+            }
+            let up = when net.connect(self.target, timeout=2.0) {
+                ok(u) -> u
+                err(_) -> {
+                    c.close()
+                    continue
+                }
+            }
+            self.conns.with { inout l ->
+                l.append(c)
+                l.append(up)
+            }
+            task.spawnDetached { pipe(c, up) }
+            task.spawnDetached { pipe(up, c) }
+        }
+    }
+
+    /// Cuts every connection through the proxy; new ones are still accepted.
+    fun cut() {
+        let all = self.conns.with { inout l ->
+            let a = l
+            l.clear()
+            a
+        }
+        for c in all {
+            c.shutdown()
+        }
+    }
+
+    fun stop() {
+        self.stopped.store(true)
+        self.cut()
+        // wake the accept with a connection to ourselves: before 0.4 closing a listener
+        // does not wake a task that waits in its accept
+        let _ = net.connect(self.listener.address, timeout=0.5)
+        self.listener.close()
+    }
+}
+
+fun pipe(from: net.Conn, to: net.Conn) {
+    loop {
+        let b = when from.read() {
+            ok(b) -> b
+            err(_) -> break
+        }
+        if b.isEmpty {
+            break
+        }
+        if let err(_) = to.write(b) {
+            break
+        }
+    }
+    to.shutdown()
+}
+
+fun proxyTo(target: String) -> Proxy? {
+    let l = net.listen("127.0.0.1:0").ok() else { return nil }
+    let p = Proxy(listener=l, target=target)
+    task.spawnDetached { p.serve() }
+    some(p)
+}
+
+@test
+fun reconnectResubscribes() -> Result[(), Error] {
+    let direct = server() else { return ok(()) }
+    let target = (env.var("NATS_URL") ?? "nats://127.0.0.1:14222").replace("nats://", "")
+    let proxy = proxyTo(target) else { return ok(()) }
+    let nc = connect(proxy.listener.address, timeout=2.0, reconnectWait=0.1, name="behind-proxy")?
+    let s = uniq()
+    let s2 = "{s}.buffered"
+    let sub = nc.subscribe(s)?
+    let sub2 = direct.subscribe(s2)?
+    nc.flush()?
+    nc.publish(s, "before")?
+    assertEq((sub.next(2.0)?).text(), "before")
+
+    proxy.cut()
+    // publishes made while there is no connection wait in a buffer
+    var tries = 0
+    while nc.isConnected() && tries < 100 {
+        time.sleep(0.02)
+        tries += 1
+    }
+    nc.publish(s2, "queued")?
+    tries = 0
+    while !nc.isConnected() && tries < 200 {
+        time.sleep(0.02)
+        tries += 1
+    }
+    assert(nc.isConnected(), "the client reconnected")
+    assertEq(nc.stats().reconnects, 1)
+    assertEq((sub2.next(3.0)?).text(), "queued")
+    // the subscription came back by itself
+    direct.publish(s, "after")?
+    direct.flush()?
+    assertEq((sub.next(3.0)?).text(), "after")
+    nc.flush()?
+    nc.close()
+    proxy.stop()
+    direct.close()
+    ok(())
+}
+
+@test
+fun giveUpWhenAskedNotToReconnect() -> Result[(), Error] {
+    let target = (env.var("NATS_URL") ?? "nats://127.0.0.1:14222").replace("nats://", "")
+    let proxy = proxyTo(target) else { return ok(()) }
+    let nc = connect(proxy.listener.address, timeout=2.0, reconnect=false)?
+    nc.flush()?
+    proxy.cut()
+    var tries = 0
+    while !nc.isClosed() && tries < 100 {
+        time.sleep(0.02)
+        tries += 1
+    }
+    assert(nc.isClosed())
+    assert(nc.publish("x", "y").isErr())
+    proxy.stop()
+    ok(())
+}
+
+// Logins and TLS need servers set up for them; each test reads its address from the
+// environment and passes without doing anything when it is not set:
+//   NATS_TOKEN_URL  a server started with `--auth s3cr3t-token`
+//   NATS_USER_URL   a server started with `--user alice --pass 's3cret/pw'`
+//   NATS_TLS_URL    a server started with `--tls --tlscert cert.pem --tlskey key.pem`
+//   NATS_TLS_CERT   that certificate (a PEM file), which signs itself
+
+fun roundTrip(nc: Client) -> Result[(), Error] {
+    let s = uniq()
+    let sub = nc.subscribe(s)?
+    nc.publish(s, "ping")?
+    assertEq((sub.next(2.0)?).text(), "ping")
+    nc.close()
+    ok(())
+}
+
+@test
+fun tokenLogin() -> Result[(), Error] {
+    let u = env.var("NATS_TOKEN_URL") ?? ""
+    if u == "" {
+        return ok(())
+    }
+    let host = u.replace("nats://", "")
+    assert(connect(host, timeout=1.0, reconnect=false).isErr(), "no token: refused")
+    assert(connect(host, token="wrong", timeout=1.0, reconnect=false).isErr(), "wrong token: refused")
+    roundTrip(connect(host, token="s3cr3t-token", timeout=1.0)?)?
+    roundTrip(connectUrl("nats://s3cr3t-token@{host}", timeout=1.0)?)?
+    ok(())
+}
+
+@test
+fun userLogin() -> Result[(), Error] {
+    let u = env.var("NATS_USER_URL") ?? ""
+    if u == "" {
+        return ok(())
+    }
+    let host = u.replace("nats://", "")
+    assert(connect(host, user="alice", password="nope", timeout=1.0, reconnect=false).isErr())
+    roundTrip(connect(host, user="alice", password="s3cret/pw", timeout=1.0)?)?
+    // `/` in the password is written %2F in a URL
+    roundTrip(connectUrl("nats://alice:s3cret%2Fpw@{host}", timeout=1.0)?)?
+    ok(())
+}
+
+@test
+fun tlsConnection() -> Result[(), Error] {
+    let u = env.var("NATS_TLS_URL") ?? ""
+    if u == "" {
+        return ok(())
+    }
+    let host = u.replace("nats://", "").replace("tls://", "")
+    // a certificate nobody vouches for is refused
+    assert(connect(host, secure=true, timeout=2.0, reconnect=false).isErr(), "an unknown certificate is refused")
+    roundTrip(connect(host, secure=true, tlsInsecure=true, timeout=2.0)?)?
+    let cert = env.var("NATS_TLS_CERT") ?? ""
+    if cert != "" {
+        roundTrip(connect(host, secure=true, tlsRoots=cert, timeout=2.0)?)?
+        roundTrip(connectUrl("tls://{host}", tlsRoots=cert, timeout=2.0)?)?
+    }
+    // the server wants TLS even when the client did not ask
+    roundTrip(connect(host, tlsInsecure=true, timeout=2.0)?)?
+    ok(())
+}
+
+@test
+fun credsAreNotSupported() {
+    let r = connect("127.0.0.1:1", credsFile="user.creds")
+    assert(r.isErr())
+    when r {
+        ok(_) -> assert(false)
+        err(e) -> assert(e.message().contains("not supported"), e.message())
+    }
+}

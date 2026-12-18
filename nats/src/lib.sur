@@ -1,0 +1,2444 @@
+//! A NATS client: publish and subscribe with wildcards and queue groups, request and
+//! reply, headers, automatic reconnection, flush and drain, and the basics of JetStream
+//! (streams, consumers, acks, and a key-value store). It speaks the NATS client protocol
+//! over TCP or TLS (`std.net`, `std.tls`), in suraes, with no C library.
+//!
+//! ```
+//! import pkg.nats
+//!
+//! fun main() -> Result[(), Error] {
+//!     let nc = nats.connect("127.0.0.1:4222")?
+//!     let sub = nc.subscribe("greet.*")?
+//!     nc.publish("greet.world", "hello")?
+//!     let m = sub.next(2.0)?
+//!     print(m.text())                      // hello
+//!     nc.close()
+//!     ok(())
+//! }
+//! ```
+//!
+//! A [Client] is safe to share between tasks. One task of its own reads the server's
+//! messages and hands each to its subscription; publishes are gathered in a buffer that
+//! another task writes out in large pieces, so many small messages cost few system
+//! calls. `flush` waits until the server has taken everything published before it.
+//!
+//! Not supported: NKEY and JWT (`.creds`) logins, because `std.crypto` has no ed25519;
+//! a server that needs them can still be reached with a user and password or a token.
+
+import std.crypto
+import std.fs
+import std.json
+import std.net
+import std.collections.{Deque}
+import std.task
+import std.task.{Mutex, Channel, Atomic}
+import std.time
+import std.tls
+import std.x509
+import b64
+import wire.{digitsOf, putInt, splitLast, hexDigit, unescape, hostOf, putStr, putPub, validSubject, parseHeaders}
+
+const CONNECTED = 1
+const RECONNECTING = 2
+const DRAINING = 3
+const CLOSED = 4
+
+const CTL_MSG = 0
+const CTL_TIMEOUT = 1
+const CTL_CLOSED = 2
+const CTL_PONG = 3
+const CTL_LOST = 4
+
+/// Bytes gathered before a publisher writes them out itself.
+const FLUSH_AT = 262144
+const READ_SIZE = 262144
+/// How many times a request looks at its reply before it sleeps to wait for it.
+const SPIN_POLLS = 200
+
+/// What can go wrong talking to NATS.
+public enum NatsError: Error {
+    /// The server could not be reached, or did not accept the login.
+    connect(String)
+    /// The connection failed while a call was on its way.
+    io(String)
+    /// The server answered with `-ERR`.
+    server(String)
+    /// The server sent bytes that are not NATS protocol.
+    protocol(String)
+    /// Nothing came in time.
+    timeout
+    /// The client or the subscription is closed (or draining).
+    closed(String)
+    /// A request reached no subscriber (the server answered `503`).
+    noResponders
+    /// A subscription's limit of pending messages was passed, and the message dropped.
+    slowConsumer(String)
+    /// A JetStream call failed: HTTP-like code, JetStream error code, text.
+    jetStream(Int, Int, String)
+    /// A feature this client does not have.
+    unsupported(String)
+
+    fun message() -> String = when self {
+        .connect(m) -> "nats: cannot connect: {m}"
+        .io(m) -> "nats: {m}"
+        .server(m) -> "nats: server error: {m}"
+        .protocol(m) -> "nats: protocol error: {m}"
+        .timeout -> "nats: timeout"
+        .closed(m) -> "nats: closed: {m}"
+        .noResponders -> "nats: no responders available for the request"
+        .slowConsumer(m) -> "nats: slow consumer: {m}"
+        .jetStream(c, e, m) -> "nats: jetstream: {m} (code {c}, err_code {e})"
+        .unsupported(m) -> "nats: not supported: {m}"
+    }
+}
+
+/// A message received (or, with `ctl`, a note between the tasks of a client).
+public struct Msg {
+    /// the subject it was published to
+    public subject: String
+    /// where to answer, or `""`
+    public reply: String = ""
+    /// the payload
+    public data: [UInt8] = []
+    hdrs: [String: String]? = nil
+    /// the status of a message with a header line `NATS/1.0 503` (0: none)
+    public status: Int = 0
+    /// the id of the subscription it came on
+    public sid: Int = 0
+    ctl: Int = 0
+
+    /// The payload as text (`""` when it is not UTF-8).
+    public fun text() -> String = net.text(self.data) ?? ""
+
+    /// The headers (a name given twice keeps the last value; empty when there are none).
+    public fun headers() -> [String: String] = self.hdrs ?? [:]
+
+    /// The value of the header `name`, or `nil`.
+    public fun header(name: String) -> String? {
+        let h = self.hdrs else { return nil }
+        h.get(name)
+    }
+}
+
+/// What the server said about itself in `INFO`.
+public struct ServerInfo {
+    public serverId: String = ""
+    public version: String = ""
+    public maxPayload: Int = 1048576
+    public headers: Bool = false
+    public jetStream: Bool = false
+    public tlsRequired: Bool = false
+    public authRequired: Bool = false
+    public connectUrls: [String] = []
+    public clientId: Int = 0
+    public clientIp: String = ""
+    public cluster: String = ""
+}
+
+/// Counters of a client.
+public struct Stats {
+    public msgsIn: Int
+    public msgsOut: Int
+    public bytesIn: Int
+    public bytesOut: Int
+    public reconnects: Int
+}
+
+/// How to reach and log in to a server.
+struct Options {
+    servers: [String]
+    user: String
+    password: String
+    token: String
+    name: String
+    timeout: Double
+    secure: Bool
+    tlsRoots: String
+    tlsInsecure: Bool
+    reconnect: Bool
+    maxReconnects: Int
+    reconnectWait: Double
+    reconnectBuffer: Int
+    pingInterval: Double
+    maxPingsOut: Int
+    noEcho: Bool
+    pendingMsgs: Int
+    pendingBytes: Int
+    credsFile: String
+}
+
+// ---------- connecting ----------
+
+/// The sending side of a connection: the socket and the TLS session over it.
+class Io {
+    conn: net.Conn? = nil
+    sec: tls.TlsConn? = nil
+    /// the bytes being written (swapped with the out buffer, so neither is copied)
+    wbuf: [UInt8] = []
+
+    fun write(bytes: [UInt8]) -> Result[(), Error] {
+        when self.sec {
+            some(t) -> t.write(bytes)
+            nil -> when self.conn {
+                some(c) -> c.write(bytes)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    fun readInto(inout buf: [UInt8]) -> Result[Int, Error] {
+        when self.sec {
+            some(t) -> t.readInto(&buf, max=READ_SIZE)
+            nil -> when self.conn {
+                some(c) -> c.readInto(&buf, max=READ_SIZE)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    /// Without waiting (TLS): how many bytes came; `nil` when none.
+    fun tryRead(inout buf: [UInt8]) -> Result[Int?, Error] {
+        when self.sec {
+            some(t) -> t.tryReadInto(&buf, max=READ_SIZE)
+            nil -> ok(nil)
+        }
+    }
+
+    fun shutdown() {
+        if let some(c) = self.conn {
+            c.shutdown()
+        }
+    }
+
+    fun close() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> {}
+        }
+        if let some(c) = self.conn {
+            c.close()
+        }
+    }
+}
+
+/// One new connection past its handshake.
+struct Dialed {
+    io: Io
+    info: ServerInfo
+    /// bytes that came after the handshake's `PONG`
+    rest: [UInt8]
+}
+
+/// Takes the next line (without its line end) from `buf`, reading when there is none.
+fun readLine(io: Io, inout buf: [UInt8]) -> Result[String, NatsError] {
+    loop {
+        var i = 0
+        while i < buf.count && buf[i] != 10 {
+            i += 1
+        }
+        if i < buf.count {
+            var e = i
+            if e > 0 && buf[e - 1] == 13 {
+                e -= 1
+            }
+            var bad = false
+            let line = net.textOr(buf, 0, e, &bad)
+            buf = buf[i + 1:]
+            return ok(line)
+        }
+        if buf.count > 65536 {
+            return err(NatsError.protocol("a line longer than 64 KiB in the handshake"))
+        }
+        let n = when io.readInto(&buf) {
+            ok(n) -> n
+            err(e) -> return err(NatsError.io(e.message()))
+        }
+        if n == 0 {
+            return err(NatsError.io("the server closed the connection"))
+        }
+    }
+    err(NatsError.io("unreachable"))
+}
+
+fun parseInfo(line: String) -> ServerInfo {
+    var info = ServerInfo()
+    let v = json.decode[json.Value](line).ok() else { return info }
+    info.serverId = v.get("server_id")?.asStr() ?? ""
+    info.version = v.get("version")?.asStr() ?? ""
+    info.maxPayload = v.get("max_payload")?.asInt() ?? 1048576
+    info.headers = v.get("headers")?.asBool() ?? false
+    info.jetStream = v.get("jetstream")?.asBool() ?? false
+    info.tlsRequired = v.get("tls_required")?.asBool() ?? false
+    info.authRequired = v.get("auth_required")?.asBool() ?? false
+    info.clientId = v.get("client_id")?.asInt() ?? 0
+    info.clientIp = v.get("client_ip")?.asStr() ?? ""
+    info.cluster = v.get("cluster")?.asStr() ?? ""
+    for u in (v.get("connect_urls")?.asList() ?? []) {
+        if let some(s) = u.asStr() {
+            info.connectUrls.append(s)
+        }
+    }
+    info
+}
+
+/// Opens a connection to `addr`, upgrades it to TLS when asked, and logs in.
+fun dial(o: Options, addr: String) -> Result[Dialed, NatsError] {
+    let conn = when net.connect(addr, timeout=o.timeout) {
+        ok(c) -> c
+        err(e) -> return err(NatsError.connect("{addr}: {e.message()}"))
+    }
+    conn.setTimeout(o.timeout)
+    let io = Io()
+    io.conn = some(conn)
+    var buf: [UInt8] = []
+    let first = when readLine(io, &buf) {
+        ok(l) -> l
+        err(e) -> {
+            conn.close()
+            return err(NatsError.connect("{addr}: {e.message()}"))
+        }
+    }
+    if !first.startsWith("INFO ") {
+        conn.close()
+        return err(NatsError.connect("{addr}: not a NATS server (it said `{first}`)"))
+    }
+    let info = parseInfo(first[5:])
+    if o.secure || info.tlsRequired {
+        var roots: [x509.Cert] = []
+        if o.tlsRoots != "" && !o.tlsInsecure {
+            let text = when fs.readText(o.tlsRoots) {
+                ok(t) -> t
+                err(e) -> {
+                    conn.close()
+                    return err(NatsError.connect("tls roots {o.tlsRoots}: {e.message()}"))
+                }
+            }
+            roots = x509.parsePem(text)
+            if roots.isEmpty {
+                conn.close()
+                return err(NatsError.connect("tls roots {o.tlsRoots}: no certificates in it"))
+            }
+        }
+        let cfg = tls.Config(serverName=hostOf(addr), verifyChain=!o.tlsInsecure, verifyName=!o.tlsInsecure, roots=roots)
+        io.sec = when tls.client(conn, cfg) {
+            ok(t) -> some(t)
+            err(e) -> {
+                conn.close()
+                return err(NatsError.connect("TLS: {e.message()}"))
+            }
+        }
+    }
+    var c: [String: json.Value] = [:]
+    c["verbose"] = json.Value.bool(false)
+    c["pedantic"] = json.Value.bool(false)
+    c["tls_required"] = json.Value.bool(io.sec != nil)
+    c["lang"] = json.Value.str("suraes")
+    c["version"] = json.Value.str("0.1.0")
+    c["protocol"] = json.Value.num(1.0)
+    c["headers"] = json.Value.bool(info.headers)
+    c["no_responders"] = json.Value.bool(info.headers)
+    c["echo"] = json.Value.bool(!o.noEcho)
+    if o.name != "" {
+        c["name"] = json.Value.str(o.name)
+    }
+    if o.user != "" {
+        c["user"] = json.Value.str(o.user)
+        c["pass"] = json.Value.str(o.password)
+    }
+    if o.token != "" {
+        c["auth_token"] = json.Value.str(o.token)
+    }
+    var hello: [UInt8] = []
+    putStr(&hello, "CONNECT ")
+    putStr(&hello, json.encode(json.Value.obj(c)))
+    putStr(&hello, "\r\nPING\r\n")
+    if let err(e) = io.write(hello) {
+        io.close()
+        return err(NatsError.connect("{addr}: {e.message()}"))
+    }
+    loop {
+        let line = when readLine(io, &buf) {
+            ok(l) -> l
+            err(e) -> {
+                io.close()
+                return err(NatsError.connect("{addr}: {e.message()}"))
+            }
+        }
+        if line == "PONG" {
+            break
+        }
+        if line.startsWith("-ERR") {
+            io.close()
+            return err(NatsError.connect("{addr}: {line[5:].trim()}"))
+        }
+        // +OK, or an INFO sent again: nothing to do
+    }
+    conn.setTimeout(0.0)
+    ok(Dialed(io=io, info=info, rest=buf))
+}
+
+// ---------- subscriptions ----------
+
+/// Someone waiting on a channel, with the time it gives up.
+struct Waiter {
+    ch: Channel[Msg]
+    deadline: Double
+    /// the request waiting in the mux, or `""`
+    token: String
+}
+
+/// Someone waiting for a batch from a subscription.
+struct BWaiter {
+    ch: Channel[[Msg]]
+    deadline: Double
+}
+
+/// The one subscription that carries the replies of every request.
+class Mux {
+    prefix: String = ""
+    sid: Int = 0
+    reqs: [String: Channel[Msg]] = [:]
+}
+
+/// A text in a lock.
+class StrBox {
+    s: String = ""
+}
+
+/// Holds the latest `INFO`.
+class InfoBox {
+    info: ServerInfo = ServerInfo()
+}
+
+/// The out buffer: protocol bytes not yet written.
+class Out {
+    buf: [UInt8] = []
+    spare: [UInt8] = []
+    /// the writer has been woken and has not taken the buffer yet
+    kicked: Bool = false
+    msgs: Int = 0
+    bytes: Int = 0
+    maxPayload: Int = 1048576
+    /// the subject and reply of the last publish, and its `PUB subject [reply] ` bytes
+    subj: String = ""
+    rep: String = ""
+    prefix: [UInt8] = []
+
+    /// Swaps the out buffer with `w` (empty): the caller writes what was gathered, and the
+    /// publishers go on filling the other. The writer will need waking again for what comes next.
+    fun exchange(inout w: [UInt8]) {
+        let t = self.buf
+        self.buf = w
+        w = t
+        self.kicked = false
+    }
+
+    /// Wakes the writer unless it has been: true when the caller must send the wake-up.
+    fun needKick() -> Bool {
+        if self.kicked {
+            return false
+        }
+        self.kicked = true
+        true
+    }
+
+    /// Adds a publish without headers. 0: added; 1: added, wake the writer; 2: added, write
+    /// now; -1: the reconnect buffer is full; -2: over the server's payload limit; -3: not a
+    /// subject.
+    fun add(subject: String, reply: String, data: [UInt8], reconnecting: Bool, limit: Int) -> Int {
+        let n = data.count
+        if n > self.maxPayload {
+            return -2
+        }
+        if reconnecting && self.buf.count + n > limit {
+            return -1
+        }
+        if subject != self.subj || reply != self.rep {
+            if !validSubject(subject) {
+                return -3
+            }
+            var p: [UInt8] = []
+            putStr(&p, "PUB ")
+            putStr(&p, subject)
+            p.append(32)
+            if reply != "" {
+                putStr(&p, reply)
+                p.append(32)
+            }
+            self.prefix = p
+            self.subj = subject
+            self.rep = reply
+        }
+        self.buf.addAll(self.prefix)
+        putInt(&self.buf, n)
+        self.buf.append(13)
+        self.buf.append(10)
+        self.buf.addAll(data)
+        self.buf.append(13)
+        self.buf.append(10)
+        self.msgs += 1
+        self.bytes += n
+        if self.buf.count >= FLUSH_AT {
+            return 2
+        }
+        if self.kicked {
+            return 0
+        }
+        self.kicked = true
+        1
+    }
+}
+
+/// A subscription: a source of messages for one subject (with wildcards) of a [Client].
+public class Sub {
+    /// the subject (or pattern) subscribed to
+    public let subject: String
+    /// the queue group, or `""`
+    public let queue: String
+    let sid: Int
+    let client: weak Client?
+    let isMux: Bool
+    let limitMsgs: Int
+    let limitBytes: Int
+    /// batches of messages from the reader, and what the taker has of the batch it took
+    ch: Channel[[Msg]] = Channel()
+    local: Mutex[Local] = Mutex(Local())
+    pending: Atomic[Int] = Atomic(0)
+    pendingBytes: Atomic[Int] = Atomic(0)
+    droppedMsgs: Atomic[Int] = Atomic(0)
+    delivered: Atomic[Int] = Atomic(0)
+    /// the number of messages after which the subscription ends (0: no limit)
+    maxMsgs: Atomic[Int] = Atomic(0)
+    done: Atomic[Bool] = Atomic(false)
+
+    /// The next message, waiting at most `timeout` seconds (negative: for ever).
+    ///
+    /// @return the message, `err(.timeout)`, or `err(.closed(…))` once the subscription has
+    ///   ended (unsubscribed, auto-unsubscribed after its last message, or drained) and
+    ///   its messages are taken.
+    public fun next(timeout: Double = -1.0) -> Result[Msg, NatsError] {
+        let m = self.pull(timeout)
+        if m.ctl == CTL_MSG {
+            return ok(m)
+        }
+        if m.ctl == CTL_TIMEOUT {
+            return err(NatsError.timeout)
+        }
+        err(NatsError.closed("subscription {self.subject} is closed"))
+    }
+
+    /// The next message if one is waiting, without waiting.
+    public fun tryNext() -> Msg? {
+        let m = self.pull(0.0)
+        if m.ctl == CTL_MSG {
+            return some(m)
+        }
+        nil
+    }
+
+    /// Takes a message or a note (timeout, closed): from the batch in hand, or the next one.
+    fun pull(timeout: Double) -> Msg {
+        let have = self.local.with { inout l -> l.next() }
+        if let some(m) = have {
+            if m.ctl == CTL_CLOSED {
+                self.done.store(true)
+            }
+            return m
+        }
+        var batch: [Msg] = []
+        var found = false
+        select {
+            b = self.ch.receive() -> {
+                if let some(x) = b {
+                    batch = x
+                    found = true
+                }
+            }
+            else -> {}
+        }
+        if !found {
+            if self.done.load() {
+                return Msg(subject="", ctl=CTL_CLOSED)
+            }
+            if timeout == 0.0 {
+                return Msg(subject="", ctl=CTL_TIMEOUT)
+            }
+            if let some(c) = self.client {
+                batch = c.waitBatch(self.ch, timeout)
+            } else {
+                return Msg(subject="", ctl=CTL_CLOSED)
+            }
+        }
+        var n = 0
+        var bytes = 0
+        for m in batch {
+            if m.ctl == CTL_MSG {
+                n += 1
+                bytes += m.data.count
+            }
+        }
+        if n > 0 {
+            let _ = self.pending.add(0 - n)
+            let _ = self.pendingBytes.add(0 - bytes)
+        }
+        let first = batch[0]
+        if first.ctl == CTL_TIMEOUT {
+            return first
+        }
+        if batch.count > 1 {
+            self.local.with { inout l -> l.set(batch) }
+        }
+        if first.ctl == CTL_CLOSED {
+            self.done.store(true)
+        }
+        first
+    }
+
+    /// Ends the subscription: the server stops sending, and `next` returns the messages
+    /// already here and then `err(.closed)`.
+    ///
+    /// @param max when positive, the subscription ends after that many messages in all
+    ///   (counting the ones already delivered); 0 ends it now.
+    public fun unsubscribe(max: Int = 0) -> Result[(), NatsError] {
+        let c = self.client else { return err(NatsError.closed("the client is gone")) }
+        c.unsub(self, max)
+    }
+
+    /// How many messages are waiting to be taken.
+    public fun pendingCount() -> Int = self.pending.load() + self.local.with { l -> l.left() }
+
+    /// How many bytes of messages are waiting to be taken (not counting the batch being taken).
+    public fun pendingSize() -> Int = self.pendingBytes.load()
+
+    /// How many messages were dropped for passing the limits of a slow consumer.
+    public fun dropped() -> Int = self.droppedMsgs.load()
+
+    /// How many messages the subscription has been given.
+    public fun received() -> Int = self.delivered.load()
+
+    /// Whether the subscription has ended.
+    public fun isClosed() -> Bool = self.done.load()
+}
+
+/// The batch of messages a taker is going through.
+class Local {
+    items: [Msg] = []
+    pos: Int = 0
+
+    fun set(b: [Msg]) {
+        self.items = b
+        self.pos = 1
+    }
+
+    fun next() -> Msg? {
+        if self.pos >= self.items.count {
+            return nil
+        }
+        let m = self.items[self.pos]
+        self.pos += 1
+        if self.pos >= self.items.count {
+            self.items = []
+            self.pos = 0
+        }
+        some(m)
+    }
+
+    fun left() -> Int = self.items.count - self.pos
+}
+
+/// Reads protocol bytes and hands what they say to the client.
+class Rd {
+    buf: [UInt8] = []
+    pos: Int = 0
+    cache: [Int: Sub] = [:]
+    seen: Int = -1
+    ts: [Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+    te: [Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+    inMsgs: Int = 0
+    inBytes: Int = 0
+    /// the messages for one subscription, gathered from one read, and sent together
+    cur: [Msg] = []
+    curSub: Sub? = nil
+    curBytes: Int = 0
+    /// the subject of the last message: the next one is likely the same, and shares its text
+    lastSubj: [UInt8] = []
+    lastText: String = ""
+
+    /// The text of word `w`; the same text as the last time when the bytes are the same.
+    fun subjectText(w: Int) -> String {
+        let a = self.ts[w]
+        let e = self.te[w]
+        let n = e - a
+        if n == self.lastSubj.count {
+            var same = true
+            var i = 0
+            while i < n {
+                if self.buf[a + i] != self.lastSubj[i] {
+                    same = false
+                    break
+                }
+                i += 1
+            }
+            if same {
+                return self.lastText
+            }
+        }
+        var bad = false
+        self.lastText = net.textOr(self.buf, a, e, &bad)
+        self.lastSubj = self.buf[a:e]
+        self.lastText
+    }
+
+    /// Splits the control line `buf[s..<e]` into words; how many.
+    fun tokenize(s: Int, e: Int) -> Int {
+        var n = 0
+        var i = s
+        while i < e {
+            while i < e && (self.buf[i] == 32 || self.buf[i] == 9) {
+                i += 1
+            }
+            if i >= e {
+                break
+            }
+            let st = i
+            while i < e && self.buf[i] != 32 && self.buf[i] != 9 {
+                i += 1
+            }
+            if n < 8 {
+                self.ts[n] = st
+                self.te[n] = i
+                n += 1
+            }
+        }
+        n
+    }
+
+    /// The number in word `w`, or -1.
+    fun num(w: Int) -> Int {
+        var v = 0
+        var i = self.ts[w]
+        let e = self.te[w]
+        if i >= e {
+            return -1
+        }
+        while i < e {
+            let d = Int(self.buf[i]) - 48
+            if d < 0 || d > 9 {
+                return -1
+            }
+            v = v * 10 + d
+            i += 1
+        }
+        v
+    }
+
+    /// Makes room: drops what was handled.
+    fun compact() {
+        if self.pos == self.buf.count {
+            self.buf.truncate(0)
+            self.pos = 0
+        } else if self.pos >= READ_SIZE {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+    }
+
+    /// Handles every whole operation in the buffer: "" when all is well, or what is wrong.
+    fun process(c: Client) -> String {
+        loop {
+            let b = self.pos
+            let count = self.buf.count
+            if count - b < 3 {
+                break
+            }
+            var nl = b
+            while nl < count && self.buf[nl] != 10 {
+                nl += 1
+            }
+            if nl >= count {
+                if count - b > 65536 {
+                    return "a control line longer than 64 KiB"
+                }
+                break
+            }
+            var le = nl
+            if le > b && self.buf[le - 1] == 13 {
+                le -= 1
+            }
+            let op = self.buf[b]
+            if op == 77 || op == 72 {
+                // MSG subject sid [reply] size / HMSG subject sid [reply] hsize size
+                let hdr = op == 72
+                let n = self.tokenize(b, le)
+                let base = if hdr { 5 } else { 4 }
+                if n != base && n != base + 1 {
+                    return "a broken MSG line"
+                }
+                let hasReply = n == base + 1
+                let total = self.num(n - 1)
+                var hlen = 0
+                if hdr {
+                    hlen = self.num(n - 2)
+                }
+                if total < 0 || hlen < 0 || hlen > total {
+                    return "a broken MSG size"
+                }
+                let end = nl + 1 + total + 2
+                if end > count {
+                    break
+                }
+                let sid = self.num(2)
+                if sid < 0 {
+                    return "a broken MSG subscription id"
+                }
+                if self.seen != c.subsVer.load() {
+                    self.refresh(c)
+                }
+                if let some(s) = self.cache.get(sid) {
+                    var bad = false
+                    var m = Msg(subject=net.textOr(self.buf, self.ts[1], self.te[1], &bad), sid=sid)
+                    if hasReply {
+                        m.reply = net.textOr(self.buf, self.ts[3], self.te[3], &bad)
+                    }
+                    let ds = nl + 1 + hlen
+                    if hdr {
+                        var st = 0
+                        m.hdrs = some(parseHeaders(self.buf, nl + 1, ds, &st))
+                        m.status = st
+                    }
+                    m.data = self.buf[ds:nl + 1 + total]
+                    if s.isMux {
+                        c.routeReply(m)
+                    } else {
+                        self.add(c, s, m)
+                    }
+                    self.inMsgs += 1
+                    self.inBytes += total - hlen
+                }
+                self.pos = end
+            } else if op == 80 {
+                if self.buf[b + 1] == 73 {
+                    c.queue("PONG\r\n")
+                } else {
+                    c.gotPong()
+                }
+                self.pos = nl + 1
+            } else if op == 43 {
+                self.pos = nl + 1
+            } else if op == 45 {
+                var bad = false
+                c.serverError(net.textOr(self.buf, b + 4, le, &bad).trim())
+                self.pos = nl + 1
+            } else if op == 73 {
+                var bad = false
+                c.gotInfo(net.textOr(self.buf, b + 5, le, &bad))
+                self.pos = nl + 1
+            } else {
+                var bad = false
+                return "unknown operation `{net.textOr(self.buf, b, le, &bad)}`"
+            }
+        }
+        self.send(c)
+        if self.inMsgs > 0 {
+            let _ = c.msgsIn.add(self.inMsgs)
+            let _ = c.bytesIn.add(self.inBytes)
+            self.inMsgs = 0
+            self.inBytes = 0
+        }
+        ""
+    }
+
+    /// Adds a message to the batch of its subscription.
+    fun add(c: Client, s: Sub, m: Msg) {
+        var have = false
+        if let some(t) = self.curSub {
+            have = true
+            if t.sid != s.sid {
+                self.send(c)
+                have = false
+            }
+        }
+        if !have {
+            self.curSub = some(s)
+        }
+        self.curBytes += m.data.count
+        self.cur.append(m)
+    }
+
+    /// Hands the batch to its subscription.
+    fun send(c: Client) {
+        if let some(t) = self.curSub {
+            let batch = self.cur
+            self.cur = []
+            c.deliverBatch(t, batch, self.curBytes)
+            self.curBytes = 0
+            self.curSub = nil
+        }
+    }
+
+    /// Takes the subscriptions anew.
+    fun refresh(c: Client) {
+        let v = c.subsVer.load()
+        self.cache = c.subs.with { s -> s }
+        self.seen = v
+    }
+}
+
+// ---------- the client ----------
+
+/// A connection to a NATS server (or a cluster). Share it between tasks freely.
+public class Client {
+    let opts: Options
+    io: Mutex[Io] = Mutex(Io())
+    out: Mutex[Out] = Mutex(Out())
+    /// wakes the task that writes the out buffer
+    kick: Channel[Bool] = Channel()
+    state: Atomic[Int] = Atomic(0)
+    subs: Mutex[[Int: Sub]] = Mutex([:])
+    subsVer: Atomic[Int] = Atomic(0)
+    sidSeq: Atomic[Int] = Atomic(0)
+    mux: Mutex[Mux] = Mutex(Mux())
+    waiters: Mutex[[Int: Waiter]] = Mutex([:])
+    bwaiters: Mutex[[Int: BWaiter]] = Mutex([:])
+    waitSeq: Atomic[Int] = Atomic(0)
+    reqSeq: Atomic[Int] = Atomic(0)
+    /// who waits for each `PONG` still to come: a channel for a flush, none for a keepalive
+    pongs: Mutex[Deque[Channel[Msg]]] = Mutex(Deque())
+    pingsOut: Atomic[Int] = Atomic(0)
+    infoBox: Mutex[InfoBox] = Mutex(InfoBox())
+    maxPayload: Atomic[Int] = Atomic(1048576)
+    servers: Mutex[[String]] = Mutex([])
+    lastErr: Mutex[StrBox] = Mutex(StrBox())
+    msgsIn: Atomic[Int] = Atomic(0)
+    bytesIn: Atomic[Int] = Atomic(0)
+    reconnects: Atomic[Int] = Atomic(0)
+    /// the reader task has ended
+    readerDone: Atomic[Bool] = Atomic(false)
+    /// the client's tasks (reader, writer, timer), joined by [close]
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    let inboxBase: String
+
+    /// Whether the client is connected to a server now.
+    public fun isConnected() -> Bool = self.state.load() == CONNECTED
+
+    /// Whether the client is waiting to reconnect.
+    public fun isReconnecting() -> Bool = self.state.load() == RECONNECTING
+
+    /// Whether [close] (or [drain]) has ended the client.
+    public fun isClosed() -> Bool = self.state.load() == CLOSED
+
+    /// What the server told about itself in its latest `INFO`.
+    public fun serverInfo() -> ServerInfo = self.infoBox.with { b -> b.info }
+
+    /// The latest error the server sent, or the reason a connection was lost (`""`: none).
+    public fun lastError() -> String = self.lastErr.with { b -> b.s }
+
+    /// Counters of the traffic.
+    public fun stats() -> Stats = Stats(msgsIn=self.msgsIn.load(), msgsOut=self.out.with { o -> o.msgs }, bytesIn=self.bytesIn.load(),
+        bytesOut=self.out.with { o -> o.bytes }, reconnects=self.reconnects.load())
+
+    /// A new subject nobody else uses, to receive replies on (`_INBOX.…`).
+    public fun newInbox() -> String = "{self.inboxBase}.{crypto.hex(crypto.randomBytes(8))}"
+
+    // ----- writing -----
+
+    /// Adds a line to the out buffer and wakes the writer.
+    fun queue(line: String) {
+        self.out.with { inout o -> putStr(&o.buf, line) }
+        self.wake()
+    }
+
+    fun wake() {
+        if self.out.with({ inout o -> o.needKick() }) {
+            self.kick.send(true)
+        }
+    }
+
+    /// Writes what the out buffer holds, now. A lost connection is left to the reader.
+    fun flushNow() {
+        let st = self.state.load()
+        if st != CONNECTED && st != DRAINING {
+            return
+        }
+        let failed = self.io.with { inout io ->
+            self.out.with { inout o -> o.exchange(&io.wbuf) }
+            var why = ""
+            if !io.wbuf.isEmpty {
+                if let err(e) = io.write(io.wbuf) {
+                    why = e.message()
+                    // keep the bytes for the next connection
+                    self.out.with { inout o ->
+                        var all = io.wbuf
+                        all.addAll(o.buf)
+                        o.buf = all
+                    }
+                    io.wbuf = []
+                    io.shutdown()
+                } else {
+                    io.wbuf.truncate(0)
+                }
+            }
+            why
+        }
+        if failed != "" {
+            self.lastErr.with { inout b -> b.s = failed }
+        }
+    }
+
+    /// The task that writes the out buffer when publishers have gathered something.
+    fun writerLoop() {
+        self.writerRun()
+    }
+
+    fun writerRun() {
+        var last = 0.0
+        loop {
+            let k = self.kick.receive()
+            if k == nil || self.state.load() == CLOSED {
+                return
+            }
+            // right after a write, let the publishers gather a little more
+            if time.now() - last < 0.001 {
+                time.sleep(0.0001)
+            }
+            self.flushNow()
+            last = time.now()
+        }
+    }
+
+    /// Adds a publish to the out buffer.
+    fun put(subject: String, reply: String, hdrs: [String: String]?, data: [UInt8], now: Bool) -> Result[(), NatsError] {
+        let st = self.state.load()
+        if st == CLOSED || st == DRAINING {
+            return err(NatsError.closed(if st == CLOSED { "the connection is closed" } else { "the connection is draining" }))
+        }
+        var code = 0
+        var hasHeaders = false
+        if let some(h) = hdrs {
+            hasHeaders = !h.isEmpty
+        }
+        if !hasHeaders {
+            let limit = self.opts.reconnectBuffer
+            code = self.out.with { inout o -> o.add(subject, reply, data, st == RECONNECTING, limit) }
+        } else {
+            let headers = hdrs ?? [:]
+            if !validSubject(subject) {
+                return err(NatsError.protocol("`{subject}` is not a subject to publish to"))
+            }
+            if !self.serverInfo().headers {
+                return err(NatsError.unsupported("this server does not take headers"))
+            }
+            let limit = self.opts.reconnectBuffer
+            code = self.out.with { inout o ->
+                if data.count > o.maxPayload {
+                    -2
+                } else if st == RECONNECTING && o.buf.count + data.count > limit {
+                    -1
+                } else {
+                    putPub(&o.buf, subject, reply, headers, data)
+                    o.msgs += 1
+                    o.bytes += data.count
+                    if o.needKick() { 1 } else { 0 }
+                }
+            }
+        }
+        if code < 0 {
+            if code == -1 {
+                return err(NatsError.io("the reconnect buffer is full"))
+            }
+            if code == -2 {
+                return err(NatsError.protocol("the payload of {data.count} bytes is over the server's limit of {self.maxPayload.load()}"))
+            }
+            return err(NatsError.protocol("`{subject}` is not a subject to publish to"))
+        }
+        if now || code == 2 {
+            self.flushNow()
+        } else if code == 1 {
+            self.kick.send(true)
+        }
+        ok(())
+    }
+
+    // ----- publishing -----
+
+    /// Publishes `data` to `subject`. The message is gathered with others and sent in a
+    /// moment; call [flush] to wait until the server has it.
+    ///
+    /// @param reply where subscribers should answer (a [newInbox], for example).
+    /// @param headers sent with the message (a server of NATS 2.2 or later).
+    public fun publish(subject: String, data: String, reply: String = "", headers: [String: String]? = nil) -> Result[(), NatsError] {
+        self.put(subject, reply, headers, data.bytes(), false)
+    }
+
+    /// [publish] with the payload as bytes.
+    public fun publishBytes(subject: String, data: [UInt8], reply: String = "", headers: [String: String]? = nil) -> Result[(), NatsError] {
+        self.put(subject, reply, headers, data, false)
+    }
+
+    /// Publishes a [Msg]'s data to its reply subject, as an answer to it.
+    public fun respond(to: Msg, data: String, headers: [String: String]? = nil) -> Result[(), NatsError] {
+        if to.reply == "" {
+            return err(NatsError.protocol("the message has no reply subject"))
+        }
+        self.put(to.reply, "", headers, data.bytes(), false)
+    }
+
+    /// [respond] with bytes.
+    public fun respondBytes(to: Msg, data: [UInt8], headers: [String: String]? = nil) -> Result[(), NatsError] {
+        if to.reply == "" {
+            return err(NatsError.protocol("the message has no reply subject"))
+        }
+        self.put(to.reply, "", headers, data, false)
+    }
+
+    // ----- subscribing -----
+
+    fun addSub(subject: String, queue: String, maxMsgs: Int, pendingMsgs: Int, pendingBytes: Int, isMux: Bool) -> Result[Sub, NatsError] {
+        let st = self.state.load()
+        if st == CLOSED || st == DRAINING {
+            return err(NatsError.closed("the connection is not open"))
+        }
+        if subject == "" {
+            return err(NatsError.protocol("an empty subject"))
+        }
+        for c in subject.bytes() {
+            if c <= 32 {
+                return err(NatsError.protocol("`{subject}` is not a subject"))
+            }
+        }
+        let sid = self.sidSeq.add(1) + 1
+        let s = Sub(subject=subject, queue=queue, sid=sid, client=self, isMux=isMux,
+            limitMsgs=if pendingMsgs > 0 { pendingMsgs } else { self.opts.pendingMsgs },
+            limitBytes=if pendingBytes > 0 { pendingBytes } else { self.opts.pendingBytes })
+        s.maxMsgs.store(maxMsgs)
+        self.subs.with { inout m ->
+            m[sid] = s
+            let _ = self.subsVer.add(1)
+            if self.state.load() == CONNECTED {
+                self.out.with { inout o -> putSub(&o.buf, s) }
+            }
+        }
+        self.wake()
+        ok(s)
+    }
+
+    /// Subscribes to `subject`, which may have wildcards: `*` matches one token and `>`
+    /// the rest (`orders.*.paid`, `logs.>`).
+    ///
+    /// @param queue a queue group: of the subscribers in one group, one gets each message.
+    /// @param maxMsgs when positive, the subscription ends by itself after that many messages.
+    /// @param pendingMsgs the most messages waiting for [Sub.next]; past it, new ones are
+    ///   dropped (a slow consumer). 0: the client's default (65,536).
+    /// @param pendingBytes the same in bytes of payload (default 64 MiB).
+    public fun subscribe(subject: String, queue: String = "", maxMsgs: Int = 0, pendingMsgs: Int = 0,
+        pendingBytes: Int = 0) -> Result[Sub, NatsError] =
+            self.addSub(subject, queue, maxMsgs, pendingMsgs, pendingBytes, false)
+
+    /// Subscribes and calls `handler` with each message, on a task of its own, one at a
+    /// time and in order.
+    public fun subscribeFn(subject: String, take handler: (Msg) -> (), queue: String = "", maxMsgs: Int = 0) -> Result[Sub, NatsError] {
+        let s = self.addSub(subject, queue, maxMsgs, 0, 0, false)?
+        task.spawnDetached {
+            loop {
+                let m = s.pull(-1.0)
+                if m.ctl != CTL_MSG {
+                    break
+                }
+                handler(m)
+            }
+        }
+        ok(s)
+    }
+
+    fun unsub(s: Sub, max: Int) -> Result[(), NatsError] {
+        if self.state.load() == CLOSED {
+            return err(NatsError.closed("the connection is closed"))
+        }
+        if max > 0 && max > s.delivered.load() {
+            s.maxMsgs.store(max)
+            self.subs.with { inout m ->
+                if self.state.load() == CONNECTED {
+                    self.out.with { inout o ->
+                        putStr(&o.buf, "UNSUB {s.sid} {max}\r\n")
+                    }
+                }
+            }
+            self.wake()
+            return ok(())
+        }
+        self.subs.with { inout m ->
+            m.remove(s.sid)
+            let _ = self.subsVer.add(1)
+            if self.state.load() == CONNECTED {
+                self.out.with { inout o ->
+                    putStr(&o.buf, "UNSUB {s.sid}\r\n")
+                }
+            }
+        }
+        s.done.store(true)
+        s.ch.send([Msg(subject="", ctl=CTL_CLOSED)])
+        self.wake()
+        ok(())
+    }
+
+    /// Hands a batch of messages to its subscription (the reader's call).
+    fun deliverBatch(s: Sub, batch: [Msg], bytes: Int) {
+        let n = batch.count
+        var send = batch
+        let p = s.pending.add(n) + n
+        let pb = s.pendingBytes.add(bytes) + bytes
+        if p > s.limitMsgs || pb > s.limitBytes {
+            // keep what fits
+            var keep = 0
+            var size = 0
+            let roomMsgs = s.limitMsgs - (p - n)
+            let roomBytes = s.limitBytes - (pb - bytes)
+            for m in batch {
+                if keep >= roomMsgs || size + m.data.count > roomBytes {
+                    break
+                }
+                keep += 1
+                size += m.data.count
+            }
+            let _ = s.pending.add(keep - n)
+            let _ = s.pendingBytes.add(size - bytes)
+            let _ = s.droppedMsgs.add(n - keep)
+            self.lastErr.with { inout b -> b.s = "slow consumer: subscription {s.subject} dropped {n - keep} messages" }
+            send = batch[:keep]
+        }
+        let max = s.maxMsgs.load()
+        let have = send.count
+        let d = s.delivered.add(have) + have
+        if max > 0 && d >= max {
+            let extra = d - max
+            if extra > 0 {
+                // more than the limit came before the server heard of it: drop the rest
+                let over = send.count - extra
+                var gone = 0
+                var k = over
+                while k < send.count {
+                    gone += send[k].data.count
+                    k += 1
+                }
+                let _ = s.pending.add(0 - extra)
+                let _ = s.pendingBytes.add(0 - gone)
+                send = send[:over]
+            }
+            self.subs.with { inout x ->
+                x.remove(s.sid)
+                let _ = self.subsVer.add(1)
+            }
+            send.append(Msg(subject="", ctl=CTL_CLOSED))
+        }
+        if !send.isEmpty {
+            s.ch.send(send)
+        }
+    }
+
+    // ----- waiting -----
+
+    /// Waits for a batch from a subscription's channel, at most `timeout` seconds (negative: for ever).
+    fun waitBatch(ch: Channel[[Msg]], timeout: Double) -> [Msg] {
+        if timeout < 0.0 {
+            return ch.receive() ?? [Msg(subject="", ctl=CTL_CLOSED)]
+        }
+        let id = self.waitSeq.add(1) + 1
+        let w = BWaiter(ch=ch, deadline=time.now() + timeout)
+        self.bwaiters.with { inout m -> m[id] = w }
+        let b = ch.receive() ?? [Msg(subject="", ctl=CTL_CLOSED)]
+        var took = false
+        if let some(_) = self.bwaiters.with({ inout x -> x.remove(id) }) {
+            took = true
+        }
+        if !took && b[0].ctl != CTL_TIMEOUT {
+            // the timer took the entry first and a note for it is on its way
+            let _ = ch.receive()
+        }
+        b
+    }
+
+    /// Waits for a message on `ch`, at most `timeout` seconds (negative: for ever);
+    /// a note with `ctl` timeout or closed when it did not come.
+    fun waitMsg(ch: Channel[Msg], timeout: Double, token: String) -> Msg {
+        if timeout < 0.0 {
+            return ch.receive() ?? Msg(subject="", ctl=CTL_CLOSED)
+        }
+        let id = self.waitSeq.add(1) + 1
+        let w = Waiter(ch=ch, deadline=time.now() + timeout, token=token)
+        self.waiters.with { inout m -> m[id] = w }
+        let m = ch.receive() ?? Msg(subject="", ctl=CTL_CLOSED)
+        var took = false
+        if let some(_) = self.waiters.with({ inout x -> x.remove(id) }) {
+            took = true
+        }
+        if !took && m.ctl != CTL_TIMEOUT {
+            // the timer took the entry first and a note for it is on its way
+            let _ = ch.receive()
+        }
+        m
+    }
+
+    /// The task that gives up on waiters whose time has run out, and pings an idle server.
+    fun timerLoop() {
+        self.timerRun()
+    }
+
+    fun timerRun() {
+        var lastPing = time.now()
+        var ticks = 0
+        loop {
+            // short sleeps, so that a closed client's task ends at once; the work every fifth
+            time.sleep(0.002)
+            let st = self.state.load()
+            if st == CLOSED {
+                return
+            }
+            ticks += 1
+            if ticks < 5 {
+                continue
+            }
+            ticks = 0
+            let now = time.now()
+            let due = self.waiters.with { inout m ->
+                var d: [(Int, Waiter)] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        d.append((k, v))
+                    }
+                }
+                for (k, _) in d {
+                    m.remove(k)
+                }
+                d
+            }
+            let bdue = self.bwaiters.with { inout m ->
+                var d: [(Int, BWaiter)] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        d.append((k, v))
+                    }
+                }
+                for (k, _) in d {
+                    m.remove(k)
+                }
+                d
+            }
+            for (_, w) in bdue {
+                w.ch.send([Msg(subject="", ctl=CTL_TIMEOUT)])
+            }
+            for (_, w) in due {
+                if w.token != "" {
+                    self.mux.with { inout x -> x.reqs.remove(w.token) }
+                }
+                w.ch.send(Msg(subject="", ctl=CTL_TIMEOUT))
+            }
+            if st == CONNECTED && now - lastPing >= self.opts.pingInterval {
+                lastPing = now
+                if self.pingsOut.load() >= self.opts.maxPingsOut {
+                    self.lastErr.with { inout b -> b.s = "stale connection: the server did not answer pings" }
+                    self.io.with { inout i -> i.shutdown() }
+                } else {
+                    let _ = self.pingsOut.add(1)
+                    self.pongs.with { inout q ->
+                        q.pushBack(Channel())
+                        self.out.with { inout o -> putStr(&o.buf, "PING\r\n") }
+                    }
+                    self.wake()
+                }
+            }
+        }
+    }
+
+    // ----- what the server sends -----
+
+    fun gotPong() {
+        self.pingsOut.store(0)
+        let who = self.pongs.with { inout q -> q.popFront() }
+        if let some(ch) = who {
+            ch.send(Msg(subject="", ctl=CTL_PONG))
+        }
+    }
+
+    fun serverError(text: String) {
+        self.lastErr.with { inout b -> b.s = text }
+    }
+
+    fun gotInfo(text: String) {
+        self.gotInfo2(parseInfo(text))
+    }
+
+    @allow(slow)
+    fun gotInfo2(info: ServerInfo) {
+        self.maxPayload.store(info.maxPayload)
+        self.out.with { inout o -> o.maxPayload = info.maxPayload }
+        self.infoBox.with { inout b -> b.info = info }
+        self.servers.with { inout l ->
+            for u in info.connectUrls {
+                if !l.contains(u) {
+                    l.append(u)
+                }
+            }
+        }
+    }
+
+    // ----- request and reply -----
+
+    /// Sends a request and waits for the first reply: one subscription for the replies of
+    /// every request (`_INBOX.….*`), so a request costs a publish and no `SUB`.
+    ///
+    /// @param timeout the most seconds to wait.
+    /// @return the reply, `err(.timeout)`, or `err(.noResponders)` when no one listens on
+    ///   `subject` (a server of NATS 2.2 or later).
+    public fun request(subject: String, data: String, timeout: Double = 2.0, headers: [String: String]? = nil) -> Result[Msg, NatsError] =
+        self.requestBytes(subject, data.bytes(), timeout, headers)
+
+    /// [request] with the payload as bytes.
+    public fun requestBytes(subject: String, data: [UInt8], timeout: Double = 2.0, headers: [String: String]? = nil) -> Result[Msg, NatsError] {
+        if !validSubject(subject) {
+            return err(NatsError.protocol("`{subject}` is not a subject to publish to"))
+        }
+        let ch: Channel[Msg] = Channel()
+        let token = "{self.reqSeq.add(1) + 1}"
+        let prefix = self.mux.with { inout m -> m.prefix }
+        let started = self.mux.with { inout m ->
+            m.reqs[token] = ch
+            m.sid != 0
+        }
+        if !started {
+            self.startMux()?
+        }
+        let reply = "{prefix}.{token}"
+        if let err(e) = self.put(subject, reply, headers, data, true) {
+            self.mux.with { inout m -> m.reqs.remove(token) }
+            return err(e)
+        }
+        // a reply usually comes within a few tens of microseconds: look for it before sleeping
+        var m = Msg(subject="", ctl=CTL_TIMEOUT)
+        var spun = false
+        var polls = 0
+        while polls < SPIN_POLLS && !spun {
+            select {
+                r = ch.receive() -> {
+                    if let some(x) = r {
+                        m = x
+                        spun = true
+                    }
+                }
+                else -> {}
+            }
+            polls += 1
+        }
+        if !spun {
+            m = self.waitMsg(ch, timeout, token)
+        }
+        if m.ctl == CTL_TIMEOUT {
+            return err(NatsError.timeout)
+        }
+        if m.ctl != CTL_MSG {
+            return err(NatsError.closed("the connection closed while waiting"))
+        }
+        if m.status == 503 {
+            return err(NatsError.noResponders)
+        }
+        ok(m)
+    }
+
+    /// Subscribes to the replies of the requests, once.
+    fun startMux() -> Result[(), NatsError] {
+        let have = self.mux.with { inout m -> m.sid }
+        if have != 0 {
+            return ok(())
+        }
+        let prefix = self.mux.with { inout m -> m.prefix }
+        let s = self.addSub("{prefix}.*", "", 0, 0, 0, true)?
+        self.mux.with { inout m ->
+            if m.sid == 0 {
+                m.sid = s.sid
+            }
+        }
+        ok(())
+    }
+
+    /// A reply to a request has come: hands it to the one waiting.
+    fun routeReply(m: Msg) {
+        let prefix = self.mux.with { inout x -> x.prefix }
+        let n = prefix.byteCount()
+        if m.subject.byteCount() <= n + 1 {
+            return
+        }
+        let token = m.subject[n + 1:]
+        let ch = self.mux.with { inout x -> x.reqs.remove(token) }
+        if let some(c) = ch {
+            c.send(m)
+        }
+    }
+
+    // ----- flush, drain, close -----
+
+    /// Waits until the server has taken everything published so far (a `PING` and its `PONG`).
+    ///
+    /// @param timeout the most seconds to wait.
+    public fun flush(timeout: Double = 10.0) -> Result[(), NatsError] {
+        let st = self.state.load()
+        if st == CLOSED {
+            return err(NatsError.closed("the connection is closed"))
+        }
+        if st == RECONNECTING {
+            return err(NatsError.io("the connection is lost: reconnecting"))
+        }
+        let ch: Channel[Msg] = Channel()
+        self.pongs.with { inout q ->
+            q.pushBack(ch)
+            self.out.with { inout o -> putStr(&o.buf, "PING\r\n") }
+        }
+        self.flushNow()
+        let m = self.waitMsg(ch, timeout, "")
+        if m.ctl == CTL_TIMEOUT {
+            return err(NatsError.timeout)
+        }
+        if m.ctl != CTL_PONG {
+            return err(NatsError.io("the connection was lost before the server answered"))
+        }
+        ok(())
+    }
+
+    /// Ends the subscriptions (the server stops sending), waits for the messages already
+    /// on their way to be taken, flushes what was published, and closes.
+    ///
+    /// @param timeout the most seconds to wait in all.
+    public fun drain(timeout: Double = 30.0) -> Result[(), NatsError] {
+        if self.state.load() == CLOSED {
+            return ok(())
+        }
+        let until = time.now() + timeout
+        let all = self.subs.with { inout m ->
+            var l: [Sub] = []
+            for (_, s) in m {
+                l.append(s)
+            }
+            l
+        }
+        self.state.store(DRAINING)
+        self.out.with { inout o ->
+            for s in all {
+                putStr(&o.buf, "UNSUB {s.sid}\r\n")
+            }
+        }
+        var failure: NatsError? = nil
+        let ch: Channel[Msg] = Channel()
+        self.pongs.with { inout q ->
+            q.pushBack(ch)
+            self.out.with { inout o -> putStr(&o.buf, "PING\r\n") }
+        }
+        self.flushNow()
+        let m = self.waitMsg(ch, timeout, "")
+        if m.ctl != CTL_PONG {
+            failure = some(NatsError.timeout)
+        }
+        // the messages that came before the PONG are in the subscriptions: wait for the takers
+        while time.now() < until {
+            var busy = false
+            for s in all {
+                if s.pendingCount() > 0 && !s.done.load() {
+                    busy = true
+                }
+            }
+            if !busy {
+                break
+            }
+            time.sleep(0.005)
+        }
+        for s in all {
+            s.done.store(true)
+            s.ch.send([Msg(subject="", ctl=CTL_CLOSED)])
+        }
+        self.close()
+        if let some(e) = failure {
+            return err(e)
+        }
+        ok(())
+    }
+
+    /// Writes what is gathered, and closes the connection. Calls after it return
+    /// `err(.closed)`; subscriptions end.
+    public fun close() {
+        self.finishWith(true)
+        // wait for the tasks to end, so that nothing of the client is left running
+        let ts = self.tasks.with { inout l ->
+            let x = l
+            l.clear()
+            x
+        }
+        for t in ts {
+            let _ = t.joinResult()
+        }
+    }
+
+    fun finish() {
+        self.finishWith(false)
+    }
+
+    /// Ends the client. `nudge`: the caller is not the reader, which waits in a read: a `PING`
+    /// makes the server answer, and the reader sees the end when it wakes.
+    fun finishWith(nudge: Bool) {
+        if self.state.load() == CLOSED {
+            return
+        }
+        self.flushNow()
+        if nudge && (self.state.load() == CONNECTED || self.state.load() == DRAINING) {
+            self.io.with { inout i ->
+                let _ = i.write("PING\r\n".bytes())
+            }
+        }
+        self.state.store(CLOSED)
+        if nudge {
+            var waited = 0
+            while !self.readerDone.load() && waited < 100 {
+                time.sleep(0.001)
+                waited += 1
+            }
+        }
+        self.io.with { inout i ->
+            i.shutdown()
+            i.close()
+        }
+        self.kick.send(false)
+        let all = self.subs.with { inout m ->
+            var l: [Sub] = []
+            for (_, s) in m {
+                l.append(s)
+            }
+            m.clear()
+            l
+        }
+        for s in all {
+            s.done.store(true)
+            s.ch.send([Msg(subject="", ctl=CTL_CLOSED)])
+        }
+        let ws = self.waiters.with { inout m ->
+            var l: [Waiter] = []
+            for (_, w) in m {
+                l.append(w)
+            }
+            m.clear()
+            l
+        }
+        for w in ws {
+            w.ch.send(Msg(subject="", ctl=CTL_CLOSED))
+        }
+        let bws = self.bwaiters.with { inout m ->
+            var l: [BWaiter] = []
+            for (_, w) in m {
+                l.append(w)
+            }
+            m.clear()
+            l
+        }
+        for w in bws {
+            w.ch.send([Msg(subject="", ctl=CTL_CLOSED)])
+        }
+        self.failPongs()
+    }
+    /// The JetStream API of this connection.
+    ///
+    /// @param domain a JetStream domain (a leaf node's), or empty.
+    /// @param timeout the most seconds each API call waits.
+    public fun jetStream(domain: String = "", timeout: Double = 5.0) -> JetStream =
+        JetStream(client=self, prefix=if domain == "" { "$JS.API." } else { "$JS.{domain}.API." }, timeout=timeout)
+
+    // ----- the reader, and reconnecting -----
+
+    /// Reads from the connection until it ends; what ended it.
+    fun readSession(rd: Rd) -> String {
+        let (conn, secure) = self.io.with { inout i -> (i.conn, i.sec != nil) }
+        let cn = conn else { return "not connected" }
+        loop {
+            if self.state.load() == CLOSED {
+                return "closed"
+            }
+            if secure {
+                let tried = self.io.with { inout i -> i.tryRead(&rd.buf) }
+                when tried {
+                    ok(got) -> {
+                        if let some(n) = got {
+                            if n == 0 {
+                                return "the server closed the connection"
+                            }
+                        } else {
+                            when cn.wait(read=true, seconds=-1.0) {
+                                ok(_) -> {}
+                                err(e) -> return e.message()
+                            }
+                            continue
+                        }
+                    }
+                    err(e) -> return e.message()
+                }
+            } else {
+                when cn.readInto(&rd.buf, max=READ_SIZE) {
+                    ok(n) -> {
+                        if n == 0 {
+                            return "the server closed the connection"
+                        }
+                    }
+                    err(e) -> return e.message()
+                }
+            }
+            let bad = rd.process(self)
+            if bad != "" {
+                return "protocol error: {bad}"
+            }
+            rd.compact()
+        }
+        ""
+    }
+
+    /// Wakes every flush that waits for a `PONG` that will not come.
+    fun failPongs() {
+        let ps = self.pongs.with { inout q ->
+            var l: [Channel[Msg]] = []
+            while let some(c) = q.popFront() {
+                l.append(c)
+            }
+            l
+        }
+        for c in ps {
+            c.send(Msg(subject="", ctl=CTL_LOST))
+        }
+    }
+
+    /// The connection was lost: stop writing to it, and let the flushes waiting know.
+    fun lost(why: String) {
+        self.state.store(RECONNECTING)
+        self.lastErr.with { inout b -> b.s = why }
+        self.io.with { inout i -> i.close() }
+        self.failPongs()
+    }
+
+    /// Puts a new connection in place of the lost one and resubscribes.
+    fun install(d: Dialed, rd: Rd) -> Bool {
+        rd.buf = d.rest
+        rd.pos = 0
+        rd.seen = -1
+        self.pingsOut.store(0)
+        self.maxPayload.store(d.info.maxPayload)
+        self.out.with { inout o -> o.maxPayload = d.info.maxPayload }
+        self.infoBox.with { inout b -> b.info = d.info }
+        let ok = self.io.with { inout cur ->
+            cur.conn = d.io.conn
+            cur.sec = d.io.sec
+            var lines: [UInt8] = []
+            self.subs.with { inout m ->
+                for (_, s) in m {
+                    putSub(&lines, s)
+                }
+                self.state.store(CONNECTED)
+            }
+            var good = true
+            if !lines.isEmpty {
+                if let err(_) = cur.write(lines) {
+                    good = false
+                }
+            }
+            if good {
+                self.out.with { inout o -> o.exchange(&cur.wbuf) }
+                if !cur.wbuf.isEmpty {
+                    if let err(_) = cur.write(cur.wbuf) {
+                        good = false
+                    }
+                    cur.wbuf.truncate(0)
+                }
+            }
+            good
+        }
+        if !ok {
+            self.state.store(RECONNECTING)
+            self.io.with { inout i -> i.close() }
+            return false
+        }
+        self.wake()
+        true
+    }
+
+    /// Dials the servers until one takes the client back; false when it gave up.
+    @allow(slow)
+    fun reconnectLoop(rd: Rd) -> Bool {
+        var attempt = 0
+        loop {
+            if self.state.load() == CLOSED {
+                return false
+            }
+            var list = self.opts.servers
+            let more = self.servers.with { inout l -> l }
+            for u in more {
+                if !list.contains(u) {
+                    list.append(u)
+                }
+            }
+            for addr in list {
+                if self.state.load() == CLOSED {
+                    return false
+                }
+                when dial(self.opts, addr) {
+                    ok(d) -> {
+                        if self.install(d, rd) {
+                            let _ = self.reconnects.add(1)
+                            return true
+                        }
+                    }
+                    err(e) -> {
+                        self.lastErr.with { inout b -> b.s = e.message() }
+                    }
+                }
+            }
+            attempt += 1
+            if self.opts.maxReconnects >= 0 && attempt >= self.opts.maxReconnects {
+                return false
+            }
+            time.sleep(self.opts.reconnectWait)
+        }
+        false
+    }
+
+    /// The reader task: reads, and reconnects when the connection is lost.
+    fun readerMain(rest: [UInt8]) {
+        self.readerRun(rest)
+        self.readerDone.store(true)
+    }
+
+    fun readerRun(rest: [UInt8]) {
+        let rd = Rd()
+        rd.buf = rest
+        loop {
+            let why = self.readSession(rd)
+            if self.state.load() == CLOSED {
+                return
+            }
+            if self.state.load() == DRAINING {
+                self.finish()
+                return
+            }
+            self.lost(why)
+            if !self.opts.reconnect || !self.reconnectLoop(rd) {
+                self.finish()
+                return
+            }
+        }
+    }
+}
+
+/// Appends the `SUB` line of `s` (and its `UNSUB` when it has a limit).
+fun putSub(inout out: [UInt8], s: Sub) {
+    putStr(&out, "SUB ")
+    putStr(&out, s.subject)
+    out.append(32)
+    if s.queue != "" {
+        putStr(&out, s.queue)
+        out.append(32)
+    }
+    putInt(&out, s.sid)
+    putStr(&out, "\r\n")
+    let max = s.maxMsgs.load()
+    if max > 0 {
+        let left = max - s.delivered.load()
+        if left > 0 {
+            putStr(&out, "UNSUB {s.sid} {left}\r\n")
+        }
+    }
+}
+
+// ---------- connect ----------
+
+/// Connects to the server at `addr` (`host:port`; several, separated by commas, make a
+/// list to try, in order, now and when reconnecting), logs in, and starts the tasks that
+/// read and write.
+///
+/// @param user the user name of a login with a password (`user`/`pass`); empty: none.
+/// @param token the token of a login with a token; empty: none.
+/// @param name a name for this client, shown by the server.
+/// @param timeout the most seconds to wait for a connection (and its handshake).
+/// @param secure talk TLS (a server with a `tls {}` block upgrades a plain connection by
+///   itself, and the client follows).
+/// @param tlsRoots a PEM file of the certificates to trust; empty: the system's.
+/// @param tlsInsecure do not check the server's certificate.
+/// @param reconnect connect again, and resubscribe, when the connection is lost.
+/// @param maxReconnects how many rounds over the server list to try before giving up
+///   (negative: for ever).
+/// @param reconnectWait seconds between rounds.
+/// @param reconnectBuffer the most bytes of publishes kept while there is no connection.
+/// @param pingInterval seconds between the pings that find a dead connection; after
+///   `maxPingsOut` without an answer the connection is dropped and reconnected.
+/// @param noEcho do not receive the messages this client published itself.
+/// @param pendingMsgs the default limit of messages waiting in one subscription.
+/// @param pendingBytes the same, in bytes of payload.
+/// @param credsFile a `.creds` file: not supported (needs ed25519); an error when set.
+/// @return the client, or `err(.connect(…))`.
+public fun connect(addr: String = "127.0.0.1:4222", user: String = "", password: String = "", token: String = "",
+    name: String = "", timeout: Double = 5.0, secure: Bool = false, tlsRoots: String = "", tlsInsecure: Bool = false,
+    reconnect: Bool = true, maxReconnects: Int = 60, reconnectWait: Double = 0.25, reconnectBuffer: Int = 8388608,
+    pingInterval: Double = 120.0, maxPingsOut: Int = 2, noEcho: Bool = false, pendingMsgs: Int = 65536,
+    pendingBytes: Int = 67108864, credsFile: String = "") -> Result[Client, NatsError] {
+    var servers: [String] = []
+    for a in addr.split(",") {
+        let t = a.trim()
+        if t != "" {
+            servers.append(t)
+        }
+    }
+    if servers.isEmpty {
+        servers.append("127.0.0.1:4222")
+    }
+    open(Options(servers=servers, user=user, password=password, token=token, name=name, timeout=timeout, secure=secure,
+        tlsRoots=tlsRoots, tlsInsecure=tlsInsecure, reconnect=reconnect, maxReconnects=maxReconnects,
+        reconnectWait=reconnectWait, reconnectBuffer=reconnectBuffer, pingInterval=pingInterval,
+        maxPingsOut=maxPingsOut, noEcho=noEcho, pendingMsgs=pendingMsgs, pendingBytes=pendingBytes,
+        credsFile=credsFile))
+}
+
+/// Connects with a URL, the form of a `NATS_URL`:
+///
+/// - `nats://[user:password@|token@]host[:port]`: TCP (port 4222 by default);
+/// - `tls://…`: the same over TLS;
+/// - several, separated by commas.
+///
+/// `%xx` escapes in the login are decoded. The other parameters are [connect]'s.
+///
+/// ```
+/// let nc = nats.connectUrl(env.var("NATS_URL") ?? "nats://127.0.0.1:4222")?
+/// ```
+public fun connectUrl(url: String, name: String = "", timeout: Double = 5.0, tlsRoots: String = "", tlsInsecure: Bool = false,
+    reconnect: Bool = true, maxReconnects: Int = 60, noEcho: Bool = false, user: String = "", password: String = "",
+    token: String = "") -> Result[Client, NatsError] {
+    var servers: [String] = []
+    var secure = false
+    var u = user
+    var pw = password
+    var tk = token
+    for part in url.split(",") {
+        var rest = part.trim()
+        if rest == "" {
+            continue
+        }
+        if rest.startsWith("nats://") {
+            rest = rest[7:]
+        } else if rest.startsWith("tls://") {
+            rest = rest[6:]
+            secure = true
+        } else if rest.contains("://") {
+            return err(NatsError.connect("`{part}` is not a nats:// or tls:// URL"))
+        }
+        if let some((login, after)) = splitLast(rest, "@") {
+            rest = after
+            if let some((a, b)) = login.splitOnce(":") {
+                let du = unescape(a) ?? a
+                let dp = unescape(b) ?? b
+                if u == "" {
+                    u = du
+                }
+                if pw == "" {
+                    pw = dp
+                }
+            } else if tk == "" {
+                tk = unescape(login) ?? login
+            }
+        }
+        if let some(i) = rest.find("/") {
+            rest = rest[:i]
+        }
+        let hasPort = when splitLast(rest, ":") {
+            some((_, port)) -> port.parseInt().ok() != nil && !rest.endsWith("]")
+            nil -> false
+        }
+        servers.append(if hasPort { rest } else { "{rest}:4222" })
+    }
+    if servers.isEmpty {
+        return err(NatsError.connect("no server in the URL"))
+    }
+    open(Options(servers=servers, user=u, password=pw, token=tk, name=name, timeout=timeout, secure=secure,
+        tlsRoots=tlsRoots, tlsInsecure=tlsInsecure, reconnect=reconnect, maxReconnects=maxReconnects,
+        reconnectWait=0.25, reconnectBuffer=8388608, pingInterval=120.0, maxPingsOut=2, noEcho=noEcho,
+        pendingMsgs=65536, pendingBytes=67108864, credsFile=""))
+}
+
+/// Tries each server of the list, and starts the client's tasks on the first that answers.
+fun open(o: Options) -> Result[Client, NatsError] {
+    if o.credsFile != "" {
+        return err(NatsError.unsupported("a .creds file (NKEY/JWT logins need ed25519, which std.crypto does not have yet): use a user and password or a token"))
+    }
+    var failure = NatsError.connect("no server")
+    var dialed: Dialed? = nil
+    for addr in o.servers {
+        when dial(o, addr) {
+            ok(d) -> {
+                dialed = some(d)
+                break
+            }
+            err(e) -> {
+                failure = e
+            }
+        }
+    }
+    let d = dialed else { return err(failure) }
+    let base = "_INBOX.{crypto.hex(crypto.randomBytes(11))}"
+    let c = Client(opts=o, inboxBase=base)
+    c.mux.with { inout m -> m.prefix = "{base}.m" }
+    c.io.with { inout i ->
+        i.conn = d.io.conn
+        i.sec = d.io.sec
+    }
+    c.gotInfo2(d.info)
+    c.state.store(CONNECTED)
+    let rest = d.rest
+    let reader = task.spawnDetached { c.readerMain(rest) }
+    let writer = task.spawnDetached { c.writerLoop() }
+    let timer = task.spawnDetached { c.timerLoop() }
+    c.tasks.with { inout l ->
+        l.append(reader)
+        l.append(writer)
+        l.append(timer)
+    }
+    ok(c)
+}
+
+// ---------- JetStream ----------
+
+/// A JSON object from `(name, value)` pairs.
+fun jobj(pairs: [(String, json.Value)]) -> json.Value {
+    var m: [String: json.Value] = [:]
+    for (k, v) in pairs {
+        m[k] = v
+    }
+    json.Value.obj(m)
+}
+
+fun jint(n: Int) -> json.Value = json.Value.num(Double(n))
+
+fun jstr(s: String) -> json.Value = json.Value.str(s)
+
+/// What a stream is, and what it holds.
+public struct StreamInfo {
+    public name: String = ""
+    public subjects: [String] = []
+    public messages: Int = 0
+    public bytes: Int = 0
+    public firstSeq: Int = 0
+    public lastSeq: Int = 0
+    public consumers: Int = 0
+    public storage: String = ""
+}
+
+/// What a consumer is, and where it stands.
+public struct ConsumerInfo {
+    public stream: String = ""
+    public name: String = ""
+    /// messages of the stream it has not been given
+    public pending: Int = 0
+    /// messages given and not yet acknowledged
+    public ackPending: Int = 0
+    /// how many times a message was given again
+    public redelivered: Int = 0
+}
+
+/// The server's answer to a publish to a stream.
+public struct PubAck {
+    public stream: String
+    /// the sequence number of the message in the stream
+    public seq: Int
+    /// the message was a repeat of one with the same `Nats-Msg-Id` and was not stored again
+    public duplicate: Bool
+}
+
+/// An entry of a key-value bucket.
+public struct KvEntry {
+    public bucket: String
+    public key: String
+    public value: [UInt8]
+    /// the sequence number of the write in the bucket's stream: a version of the key
+    public revision: Int
+
+    /// The value as text (`""` when it is not UTF-8).
+    public fun text() -> String = net.text(self.value) ?? ""
+}
+
+/// The JetStream API of a [Client]: streams, consumers, acknowledged publishes, and key-value
+/// buckets. From [Client.jetStream].
+public class JetStream {
+    let client: Client
+    let prefix: String
+    let timeout: Double
+
+    /// A call of the JetStream API: the JSON answer, or the error it carries.
+    fun api(subject: String, body: json.Value) -> Result[json.Value, NatsError] {
+        let payload = if (body.asMap() ?? [:]).isEmpty { "" } else { json.encode(body) }
+        let r = when self.client.request("{self.prefix}{subject}", payload, self.timeout) {
+            ok(m) -> m
+            err(e) -> {
+                if let .noResponders = e {
+                    return err(NatsError.jetStream(503, 0, "JetStream is not enabled on this server or account"))
+                }
+                return err(e)
+            }
+        }
+        let v = when json.decode[json.Value](r.text()) {
+            ok(v) -> v
+            err(e) -> return err(NatsError.protocol("JetStream answered with bad JSON: {e.message()}"))
+        }
+        if let some(e) = v.get("error") {
+            return err(NatsError.jetStream(e.get("code")?.asInt() ?? 0, e.get("err_code")?.asInt() ?? 0,
+                e.get("description")?.asStr() ?? "error"))
+        }
+        ok(v)
+    }
+
+    /// Publishes to a stream and waits for the server to store the message.
+    ///
+    /// @param msgId a `Nats-Msg-Id`: the server stores a repeat of it only once (within its
+    ///   duplicate window).
+    /// @return where the message went, or `err(.jetStream(…))` (for example 503 when no
+    ///   stream takes `subject`).
+    public fun publish(subject: String, data: String, headers: [String: String]? = nil, msgId: String = "") -> Result[PubAck, NatsError] =
+        self.publishBytes(subject, data.bytes(), headers, msgId)
+
+    /// [publish] with the payload as bytes.
+    public fun publishBytes(subject: String, data: [UInt8], headers: [String: String]? = nil, msgId: String = "") -> Result[PubAck, NatsError] {
+        var h = headers ?? [:]
+        if msgId != "" {
+            h["Nats-Msg-Id"] = msgId
+        }
+        let r = when self.client.requestBytes(subject, data, self.timeout, some(h)) {
+            ok(m) -> m
+            err(e) -> {
+                if let .noResponders = e {
+                    return err(NatsError.jetStream(503, 0, "no stream takes the subject {subject}"))
+                }
+                return err(e)
+            }
+        }
+        let v = when json.decode[json.Value](r.text()) {
+            ok(v) -> v
+            err(e) -> return err(NatsError.protocol("bad PubAck: {e.message()}"))
+        }
+        if let some(e) = v.get("error") {
+            return err(NatsError.jetStream(e.get("code")?.asInt() ?? 0, e.get("err_code")?.asInt() ?? 0,
+                e.get("description")?.asStr() ?? "error"))
+        }
+        ok(PubAck(stream=v.get("stream")?.asStr() ?? "", seq=v.get("seq")?.asInt() ?? 0,
+            duplicate=v.get("duplicate")?.asBool() ?? false))
+    }
+
+    fun streamOf(v: json.Value) -> StreamInfo {
+        var s = StreamInfo()
+        let cfg = v.get("config") ?? jobj([])
+        s.name = cfg.get("name")?.asStr() ?? ""
+        for x in (cfg.get("subjects")?.asList() ?? []) {
+            s.subjects.append(x.asStr() ?? "")
+        }
+        s.storage = cfg.get("storage")?.asStr() ?? ""
+        let st = v.get("state") ?? jobj([])
+        s.messages = st.get("messages")?.asInt() ?? 0
+        s.bytes = st.get("bytes")?.asInt() ?? 0
+        s.firstSeq = st.get("first_seq")?.asInt() ?? 0
+        s.lastSeq = st.get("last_seq")?.asInt() ?? 0
+        s.consumers = st.get("consumer_count")?.asInt() ?? 0
+        s
+    }
+
+    /// Creates a stream (or, when it exists with the same configuration, returns it).
+    ///
+    /// @param subjects the subjects the stream stores.
+    /// @param storage `file` or `memory`.
+    /// @param retention `limits`, `interest` or `workqueue`.
+    /// @param maxMsgs the most messages kept (negative: no limit); `maxBytes` the same in bytes;
+    ///   `maxAge` the longest seconds a message is kept (0: for ever).
+    /// @param replicas copies in a cluster.
+    public fun addStream(name: String, subjects: [String], storage: String = "file", retention: String = "limits",
+        maxMsgs: Int = -1, maxBytes: Int = -1, maxAge: Double = 0.0, replicas: Int = 1,
+        maxMsgsPerSubject: Int = -1) -> Result[StreamInfo, NatsError] {
+        var subj: [json.Value] = []
+        for s in subjects {
+            subj.append(jstr(s))
+        }
+        let cfg = jobj([("name", jstr(name)), ("subjects", json.Value.arr(subj)), ("storage", jstr(storage)),
+            ("retention", jstr(retention)), ("max_msgs", jint(maxMsgs)), ("max_bytes", jint(maxBytes)),
+            ("max_age", jint(Int(maxAge * 1000000000.0))), ("num_replicas", jint(replicas)),
+            ("max_msgs_per_subject", jint(maxMsgsPerSubject))])
+        let v = self.api("STREAM.CREATE.{name}", cfg)?
+        ok(self.streamOf(v))
+    }
+
+    /// What the stream holds now.
+    public fun streamInfo(name: String) -> Result[StreamInfo, NatsError] {
+        let v = self.api("STREAM.INFO.{name}", jobj([]))?
+        ok(self.streamOf(v))
+    }
+
+    /// Deletes a stream and its messages.
+    public fun deleteStream(name: String) -> Result[(), NatsError] {
+        let _ = self.api("STREAM.DELETE.{name}", jobj([]))?
+        ok(())
+    }
+
+    /// Removes the messages of a stream (all of them, or those of `subject`).
+    public fun purgeStream(name: String, subject: String = "") -> Result[Int, NatsError] {
+        let v = if subject == "" {
+            self.api("STREAM.PURGE.{name}", jobj([]))?
+        } else {
+            self.api("STREAM.PURGE.{name}", jobj([("filter", jstr(subject))]))?
+        }
+        ok(v.get("purged")?.asInt() ?? 0)
+    }
+
+    fun consumerOf(v: json.Value) -> ConsumerInfo {
+        ConsumerInfo(stream=v.get("stream_name")?.asStr() ?? "", name=v.get("name")?.asStr() ?? "",
+            pending=v.get("num_pending")?.asInt() ?? 0, ackPending=v.get("num_ack_pending")?.asInt() ?? 0,
+            redelivered=v.get("num_redelivered")?.asInt() ?? 0)
+    }
+
+    /// Creates a durable consumer of a stream, for [fetch].
+    ///
+    /// @param filter only the messages of this subject (empty: all).
+    /// @param ackPolicy `explicit` (each message is acknowledged), `all` or `none`.
+    /// @param deliver `all`, `last`, `new`.
+    /// @param ackWait seconds before an unacknowledged message is given again.
+    /// @param maxDeliver how many times a message is given at most (negative: no limit).
+    public fun addConsumer(stream: String, name: String, filter: String = "", ackPolicy: String = "explicit",
+        deliver: String = "all", ackWait: Double = 30.0, maxDeliver: Int = -1) -> Result[ConsumerInfo, NatsError] {
+        var cfg: [(String, json.Value)] = [("durable_name", jstr(name)), ("name", jstr(name)), ("ack_policy", jstr(ackPolicy)),
+            ("deliver_policy", jstr(deliver)), ("ack_wait", jint(Int(ackWait * 1000000000.0))), ("max_deliver", jint(maxDeliver)),
+            ("replay_policy", jstr("instant"))]
+        if filter != "" {
+            cfg.append(("filter_subject", jstr(filter)))
+        }
+        let body = jobj([("stream_name", jstr(stream)), ("config", jobj(cfg))])
+        let v = self.api("CONSUMER.CREATE.{stream}.{name}", body)?
+        ok(self.consumerOf(v))
+    }
+
+    /// What a consumer has delivered and what waits.
+    public fun consumerInfo(stream: String, name: String) -> Result[ConsumerInfo, NatsError] {
+        let v = self.api("CONSUMER.INFO.{stream}.{name}", jobj([]))?
+        ok(self.consumerOf(v))
+    }
+
+    /// Deletes a consumer.
+    public fun deleteConsumer(stream: String, name: String) -> Result[(), NatsError] {
+        let _ = self.api("CONSUMER.DELETE.{stream}.{name}", jobj([]))?
+        ok(())
+    }
+
+    /// Pulls up to `batch` messages from a consumer, waiting at most `wait` seconds for the
+    /// first. Each message's `reply` is its acknowledgement subject: call [ack], [nak] or
+    /// [term] for it.
+    ///
+    /// @return the messages (fewer than `batch`, even none, when the stream has no more).
+    public fun fetch(stream: String, consumer: String, batch: Int = 1, wait: Double = 2.0) -> Result[[Msg], NatsError] {
+        let inbox = self.client.newInbox()
+        let sub = self.client.subscribe(inbox)?
+        let subject = "{self.prefix}CONSUMER.MSG.NEXT.{stream}.{consumer}"
+        var got: [Msg] = []
+        // first what is there now; when nothing, wait for something
+        var noWait = true
+        var rounds = 0
+        while got.isEmpty && rounds < 2 {
+            let body = jobj([("batch", jint(batch)), ("expires", jint(Int(wait * 1000000000.0))), ("no_wait", json.Value.bool(noWait))])
+            if let err(e) = self.client.publish(subject, json.encode(body), inbox) {
+                let _ = sub.unsubscribe()
+                return err(e)
+            }
+            loop {
+                let m = when sub.next(wait + 2.0) {
+                    ok(m) -> m
+                    err(e) -> {
+                        let _ = sub.unsubscribe()
+                        if got.isEmpty {
+                            return err(e)
+                        }
+                        return ok(got)
+                    }
+                }
+                if m.status == 100 {
+                    continue
+                }
+                if m.status == 404 || m.status == 408 || m.status == 409 {
+                    break
+                }
+                if m.status == 503 {
+                    let _ = sub.unsubscribe()
+                    return err(NatsError.jetStream(503, 0, "no such consumer: {stream}/{consumer}"))
+                }
+                got.append(m)
+                if got.count >= batch {
+                    break
+                }
+            }
+            noWait = false
+            rounds += 1
+        }
+        let _ = sub.unsubscribe()
+        ok(got)
+    }
+
+    /// Acknowledges a message of [fetch]: it will not be given again.
+    public fun ack(m: Msg) -> Result[(), NatsError] = self.client.respond(m, "+ACK")
+
+    /// [ack], and waits for the server to take the acknowledgement.
+    public fun ackSync(m: Msg) -> Result[(), NatsError] {
+        if m.reply == "" {
+            return err(NatsError.protocol("the message has no acknowledgement subject"))
+        }
+        let _ = self.client.request(m.reply, "+ACK", self.timeout)?
+        ok(())
+    }
+
+    /// Refuses a message: the server gives it again.
+    public fun nak(m: Msg) -> Result[(), NatsError] = self.client.respond(m, "-NAK")
+
+    /// Ends a message for good: it is not given again, and counts as failed.
+    public fun term(m: Msg) -> Result[(), NatsError] = self.client.respond(m, "+TERM")
+
+    /// Tells the server the message is still being worked on (it waits longer for the ack).
+    public fun inProgress(m: Msg) -> Result[(), NatsError] = self.client.respond(m, "+WPI")
+
+    // ----- key-value -----
+
+    /// Creates a key-value bucket (or opens it when it exists).
+    ///
+    /// @param history how many values of a key are kept (1 to 64).
+    /// @param ttl seconds a value lives (0: for ever).
+    public fun createKeyValue(bucket: String, history: Int = 1, ttl: Double = 0.0, storage: String = "file") -> Result[KeyValue, NatsError] {
+        let cfg = jobj([("name", jstr("KV_{bucket}")), ("subjects", json.Value.arr([jstr("$KV.{bucket}.>")])),
+            ("storage", jstr(storage)), ("retention", jstr("limits")), ("max_msgs_per_subject", jint(history)),
+            ("max_age", jint(Int(ttl * 1000000000.0))), ("discard", jstr("new")), ("allow_rollup_hdrs", json.Value.bool(true)),
+            ("deny_delete", json.Value.bool(true)), ("allow_direct", json.Value.bool(true)), ("num_replicas", jint(1))])
+        let _ = self.api("STREAM.CREATE.KV_{bucket}", cfg)?
+        ok(KeyValue(js=self, bucket=bucket))
+    }
+
+    /// Opens a bucket that exists.
+    public fun keyValue(bucket: String) -> Result[KeyValue, NatsError] {
+        let _ = self.api("STREAM.INFO.KV_{bucket}", jobj([]))?
+        ok(KeyValue(js=self, bucket=bucket))
+    }
+
+    /// Deletes a bucket and everything in it.
+    public fun deleteKeyValue(bucket: String) -> Result[(), NatsError] = self.deleteStream("KV_{bucket}")
+}
+
+/// A key-value bucket on a JetStream stream. From [JetStream.createKeyValue].
+public class KeyValue {
+    let js: JetStream
+    public let bucket: String
+
+    fun subject(key: String) -> String = "$KV.{self.bucket}.{key}"
+
+    /// Sets the value of `key`.
+    ///
+    /// @return the revision (the sequence number of the write).
+    public fun put(key: String, value: String) -> Result[Int, NatsError] = self.putBytes(key, value.bytes())
+
+    /// [put] with bytes.
+    public fun putBytes(key: String, value: [UInt8]) -> Result[Int, NatsError] {
+        if key == "" {
+            return err(NatsError.protocol("an empty key"))
+        }
+        let a = self.js.publishBytes(self.subject(key), value)?
+        ok(a.seq)
+    }
+
+    /// Sets the value only when the key has none (a deleted key counts as none).
+    ///
+    /// @return the revision, or `err(.jetStream(400, 10071, …))` when the key has a value.
+    public fun create(key: String, value: String) -> Result[Int, NatsError] {
+        let first = self.update(key, value, 0)
+        if let ok(r) = first {
+            return ok(r)
+        }
+        // a deleted key has a revision of its marker: write after it
+        let live = self.get(key)?
+        if let some(_) = live {
+            return first
+        }
+        if let some(r) = self.lastRevision(key)? {
+            return self.update(key, value, r)
+        }
+        first
+    }
+
+    /// Sets the value only when the key's latest revision is `revision` (0: the key was never written).
+    ///
+    /// @return the new revision, or `err(.jetStream(400, 10071, …))` when another write came first.
+    public fun update(key: String, value: String, revision: Int) -> Result[Int, NatsError] {
+        let a = self.js.publish(self.subject(key), value, ["Nats-Expected-Last-Subject-Sequence": "{revision}"])?
+        ok(a.seq)
+    }
+
+    /// The revision of the latest write to `key` (including a delete), or `nil`.
+    fun lastRevision(key: String) -> Result[Int?, NatsError] {
+        let v = when self.js.api("STREAM.MSG.GET.KV_{self.bucket}", jobj([("last_by_subj", jstr(self.subject(key)))])) {
+            ok(v) -> v
+            err(e) -> {
+                if let .jetStream(_, code, _) = e {
+                    if code == 10037 {
+                        return ok(nil)
+                    }
+                }
+                return err(e)
+            }
+        }
+        ok(v.get("message")?.get("seq")?.asInt())
+    }
+
+    /// The value of `key`, or `nil` when it has none (never set, or deleted).
+    public fun get(key: String) -> Result[KvEntry?, NatsError] {
+        let v = when self.js.api("STREAM.MSG.GET.KV_{self.bucket}", jobj([("last_by_subj", jstr(self.subject(key)))])) {
+            ok(v) -> v
+            err(e) -> {
+                if let .jetStream(_, code, _) = e {
+                    if code == 10037 {
+                        return ok(nil)
+                    }
+                }
+                return err(e)
+            }
+        }
+        let m = v.get("message") else { return ok(nil) }
+        if let some(h) = m.get("hdrs")?.asStr() {
+            let hb = b64.decode(h) ?? []
+            let ht = net.text(hb) ?? ""
+            if ht.contains("KV-Operation: DEL") || ht.contains("KV-Operation: PURGE") {
+                return ok(nil)
+            }
+        }
+        let data = b64.decode(m.get("data")?.asStr() ?? "") ?? []
+        ok(some(KvEntry(bucket=self.bucket, key=key, value=data, revision=m.get("seq")?.asInt() ?? 0)))
+    }
+
+    /// Deletes `key`: later reads find no value (the history keeps a marker).
+    public fun delete(key: String) -> Result[(), NatsError] {
+        let _ = self.js.publish(self.subject(key), "", ["KV-Operation": "DEL"])?
+        ok(())
+    }
+
+    /// Removes `key` and its history.
+    public fun purge(key: String) -> Result[(), NatsError] {
+        let _ = self.js.publish(self.subject(key), "", ["KV-Operation": "PURGE", "Nats-Rollup": "sub"])?
+        ok(())
+    }
+
+    /// The keys that have a value, sorted.
+    public fun keys() -> Result[[String], NatsError] {
+        let v = self.js.api("STREAM.INFO.KV_{self.bucket}", jobj([("subjects_filter", jstr("$KV.{self.bucket}.>"))]))?
+        var out: [String] = []
+        let prefix = "$KV.{self.bucket}."
+        if let some(m) = v.get("state")?.get("subjects")?.asMap() {
+            for (subj, _) in m {
+                let key = subj[prefix.byteCount():]
+                if let some(_) = self.get(key)? {
+                    out.append(key)
+                }
+            }
+        }
+        out.sort()
+        ok(out)
+    }
+}
