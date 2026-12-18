@@ -19,3 +19,6 @@ First release: JSON Web Tokens (RFC 7519) with JWS (RFC 7515) and JWK/JWKS (RFC 
   `verifyPkcs1`, `verifyPss`, `ec.sign`, `ec.verify`), so the package needs suraes 0.4.
 - An HMAC key keeps its states for SHA-256, SHA-384 and SHA-512 (`crypto.hmacKey`), made
   when the key is made: HS256 signing 1.76 → 1.42 µs.
+- An RSA key keeps std's verifier (`rsa.verifier`, its Montgomery context) instead of a
+  context of its own: RS256 verify 40 → 29 µs, PS256 32 → 21 µs, a JWKS parsed in 77 µs
+  instead of 134.
