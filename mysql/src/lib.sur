@@ -1,0 +1,3535 @@
+//! A MySQL client: prepared statements with parameters, rows read by column name or
+//! decoded into your own types, transactions with savepoints, migrations, pipelines,
+//! `LOAD DATA` for bulk loads, a query log, and TLS. It speaks the wire protocol (the
+//! binary protocol of prepared statements) over `std.net`, in suraes, with no C
+//! library. MariaDB, MySQL 5.7, 8.0, 8.4 and 9 are the servers it is made for.
+//!
+//! ```
+//! import pkg.mysql
+//!
+//! @derive(Record)
+//! struct Todo {
+//!     id: Int
+//!     title: String
+//!     done: Bool
+//! }
+//!
+//! fun main() -> Result[(), Error] {
+//!     let db = mysql.connect(user="app", password="secret", database="app")?
+//!     db.migrate("migrations")?                        // 001_todo.up.sql, …
+//!     db.execute("insert into todo (title) values (?)", [mysql.Value.text("write the docs")])?
+//!     let todos: [Todo] = db.queryAs("select id, title, done from todo order by id")?
+//!     for t in todos {
+//!         print("{t.id} {t.title} {t.done}")
+//!     }
+//!     ok(())
+//! }
+//! ```
+//!
+//! Each statement is prepared once per connection and then only bound and run, so a
+//! statement that runs again costs one round trip and no parsing or planning.
+//!
+//! Every call waits at most `timeout` seconds (from [connect]) for the server. A client
+//! is one connection, used by one task at a time; tasks that share connections use a
+//! [Pool] ([pool], [poolUrl]).
+
+import std.crypto
+import std.env
+import std.fs
+import std.json
+import std.math
+import std.net
+import std.record
+import std.task
+import std.time
+import std.tls
+import std.x509
+import wire
+import wire.{Writer, int16At, int32At, int64At, lenAt, cstringAt}
+import auth
+import rsa
+import migrate
+import setup
+import setup.{Settings, normalMode, isSocket, hostOf, parseHello, Hello}
+import codec.{digit, doubleText, floatBits, shortDecimal, temporalText, unsignedText}
+
+/// What can go wrong talking to MySQL.
+public enum MysqlError: Error {
+    /// The server could not be reached, or did not accept the connection.
+    connect(String)
+    /// The login failed: a wrong user or password, or a method the client lacks.
+    auth(String)
+    /// The connection failed or timed out while a statement was on its way.
+    io(String)
+    /// The server refused the statement: its error number (like `1062`, a duplicate
+    /// key), its SQLSTATE (`23000`) and its message.
+    server(Int, String, String)
+    /// The server sent bytes that are not the protocol; the client cannot be used any
+    /// more.
+    protocol(String)
+    /// A value has another type than the one asked for, or a column does not exist.
+    decode(String)
+    /// [Client.queryRow] found no row.
+    noRows
+    /// A migration cannot be read, applied, or rolled back.
+    migration(String)
+    /// A [Pool] is closed, gave no connection within its `waitTimeout`, or was given
+    /// back a connection with a transaction still open.
+    pool(String)
+
+    fun message() -> String = when self {
+        .connect(m) -> "mysql: cannot connect: {m}"
+        .auth(m) -> "mysql: login failed: {m}"
+        .io(m) -> "mysql: {m}"
+        .server(code, state, m) -> "mysql: {m} ({code}, {state})"
+        .protocol(m) -> "mysql: protocol error: {m}"
+        .decode(m) -> "mysql: {m}"
+        .noRows -> "mysql: the query returned no rows"
+        .migration(m) -> "mysql: migration: {m}"
+        .pool(m) -> "mysql: pool: {m}"
+    }
+
+    /// The error number of a server error (`1062` is a duplicate key, `1146` a table
+    /// that does not exist, …), or 0.
+    public fun code() -> Int = when self {
+        .server(c, _, _) -> c
+        else -> 0
+    }
+
+    /// The SQLSTATE of a server error (`23000`, …), or "".
+    public fun sqlState() -> String = when self {
+        .server(_, s, _) -> s
+        else -> ""
+    }
+}
+
+/// A parameter of a statement: the first `?` takes the first of the list, the second
+/// the second, ….
+public enum Value {
+    /// SQL `NULL`.
+    null
+    /// A boolean: `1` or `0`.
+    bool(Bool)
+    /// A `bigint`; the server converts it to the column's integer type.
+    int(Int)
+    /// A `double`.
+    double(Double)
+    /// Text, which the server reads as the type the statement needs there (a `date`, a
+    /// `decimal`, `json`, …).
+    text(String)
+    /// A `blob`.
+    bytes([UInt8])
+}
+
+/// A statement that ran, for the query log ([Client.onQuery]).
+public struct QueryEvent {
+    sql: String
+    /// The number of parameters.
+    params: Int
+    /// How long it took, from sending it to its last reply.
+    seconds: Double
+    /// The rows it returned or changed.
+    rows: Int
+    /// The error, or "" when it succeeded.
+    error: String = ""
+
+    public fun toString() -> String {
+        let ms = (self.seconds * 1000000.0).round() / 1000.0
+        let tail = if self.error == "" { "{self.rows} rows" } else { "error: {self.error}" }
+        "[{ms} ms] {self.sql} ({tail})"
+    }
+}
+
+/// The state of one migration, from [Client.migrationStatus].
+public struct MigrationState {
+    version: Int
+    name: String
+    applied: Bool
+    /// When it was applied (the server's time, as text), or "".
+    appliedAt: String = ""
+}
+
+/// Statements to send in one round trip, from [Client.pipeline]: add them in order.
+public struct Pipeline {
+    sqls: [String] = []
+    params: [[Value]] = []
+
+    /// Adds a statement with its parameters.
+    public mutating fun add(sql: String, params: [Value] = []) {
+        self.sqls.append(sql)
+        self.params.append(params)
+    }
+
+    /// How many statements it has.
+    public fun count() -> Int = self.sqls.count
+}
+
+/// `name` quoted as an SQL identifier (`` `my table` ``).
+public fun quoteIdent(name: String) -> String = "`{name.replace("`", "``")}`"
+
+/// `s` quoted as an SQL string literal (`'it\'s'`), for the server's default mode (not
+/// `NO_BACKSLASH_ESCAPES`); values of a statement go in parameters, not here.
+public fun quoteLiteral(s: String) -> String {
+    var out: [UInt8] = [39]
+    for b in s.bytes() {
+        if b == 0 {
+            out.addAll("\\0".bytes())
+        } else if b == 10 {
+            out.addAll("\\n".bytes())
+        } else if b == 13 {
+            out.addAll("\\r".bytes())
+        } else if b == 26 {
+            out.addAll("\\Z".bytes())
+        } else if b == 39 {
+            out.addAll("\\'".bytes())
+        } else if b == 34 {
+            out.addAll("\\\"".bytes())
+        } else if b == 92 {
+            out.addAll("\\\\".bytes())
+        } else {
+            out.append(b)
+        }
+    }
+    out.append(39)
+    net.text(out) ?? ""
+}
+
+// ---------- columns ----------
+
+// how a column's values are read (its kind), and how they are cut out of a binary row
+// (its mode)
+const K_INT = 1
+const K_UBIG = 2
+const K_DOUBLE = 3
+const K_TEXT = 4
+const K_BYTES = 5
+const K_DECIMAL = 6
+const K_TEMPORAL = 7
+
+const M_LEN = 0
+const M_LEN_TEXT = 1
+const M_I8 = 2
+const M_U8 = 3
+const M_I16 = 4
+const M_U16 = 5
+const M_I32 = 6
+const M_U32 = 7
+const M_I64 = 8
+const M_F32 = 9
+const M_F64 = 10
+
+const UNSIGNED_FLAG = 32
+const BINARY_CHARSET = 63
+
+/// The smallest Int (it has no positive counterpart).
+const SMALLEST = Int.MIN
+
+/// The kind and mode of a column of protocol type `ty`, with `flags` and `charset`.
+fun kindOf(ty: Int, flags: Int, charset: Int) -> (Int, Int) {
+    let unsigned = (flags & UNSIGNED_FLAG) != 0
+    if ty == wire.TYPE_LONGLONG {
+        return if unsigned { (K_UBIG, M_I64) } else { (K_INT, M_I64) }
+    }
+    if ty == wire.TYPE_LONG || ty == wire.TYPE_INT24 {
+        return (K_INT, if unsigned { M_U32 } else { M_I32 })
+    }
+    if ty == wire.TYPE_SHORT || ty == wire.TYPE_YEAR {
+        return (K_INT, if unsigned { M_U16 } else { M_I16 })
+    }
+    if ty == wire.TYPE_TINY {
+        return (K_INT, if unsigned { M_U8 } else { M_I8 })
+    }
+    if ty == wire.TYPE_DOUBLE {
+        return (K_DOUBLE, M_F64)
+    }
+    if ty == wire.TYPE_FLOAT {
+        return (K_DOUBLE, M_F32)
+    }
+    if ty == wire.TYPE_DECIMAL || ty == wire.TYPE_NEWDECIMAL {
+        return (K_DECIMAL, M_LEN)
+    }
+    if ty == wire.TYPE_DATE || ty == wire.TYPE_DATETIME || ty == wire.TYPE_TIMESTAMP || ty == wire.TYPE_TIME ||
+        ty == wire.TYPE_NEWDATE {
+        return (K_TEMPORAL, M_LEN)
+    }
+    if ty == wire.TYPE_JSON {
+        return (K_TEXT, M_LEN_TEXT)
+    }
+    if ty == wire.TYPE_VARCHAR || ty == wire.TYPE_VAR_STRING || ty == wire.TYPE_STRING || ty == wire.TYPE_ENUM ||
+        ty == wire.TYPE_SET || (ty >= wire.TYPE_TINY_BLOB && ty <= wire.TYPE_BLOB) {
+        return if charset == BINARY_CHARSET { (K_BYTES, M_LEN) } else { (K_TEXT, M_LEN_TEXT) }
+    }
+    (K_BYTES, M_LEN)
+}
+
+/// What is known of the columns of a result: names, types, and how their values are
+/// read. A statement keeps one, so its results do not work it out each time.
+class Layout {
+    columns: [String] = []
+    /// The protocol type of each column (`wire.TYPE_LONG`, …).
+    types: [Int] = []
+    flags: [Int] = []
+    /// The declared length of each column (1 for a `tinyint(1)`, the boolean).
+    lens: [Int] = []
+    kinds: [Int] = []
+    modes: [Int] = []
+    /// Per column: its place among the text columns, whose values are made into strs
+    /// as their rows come ([Table.strs]); -1 for the others.
+    textOrd: [Int] = []
+    ntext: Int = 0
+    /// The bytes of each column's definition, to tell a result described the same.
+    defs: [[UInt8]] = []
+    /// The cells of the last result: room is made for the next at once.
+    cellsSeen: Int = 0
+    /// Per column: the name last looked up that found it. A loop asks with the same str
+    /// each row (a literal), and a str compared with itself is equal at once.
+    asked: [String] = []
+}
+
+/// The layout of the columns whose definition packets are `defs`, or nil when one is
+/// not a definition.
+fun layoutOf(defs: [[UInt8]]) -> Layout? {
+    let lay = Layout(defs=defs)
+    var j = 0
+    for d in defs {
+        // catalog, schema, table, original table, name, original name
+        var at = 0
+        var name = ""
+        for k in 0..<6 {
+            let (n, next) = lenAt(d, at) else {
+                return nil
+            }
+            if k == 4 {
+                name = net.text(d, from=next, to=next + n) ?? ""
+            }
+            at = next + n
+        }
+        // 0x0c, charset (2), length (4), type (1), flags (2), decimals (1), 2 filler
+        if at + 13 > d.count {
+            return nil
+        }
+        let charset = int16At(d, at + 1)
+        let length = int32At(d, at + 3)
+        let ty = Int(d[at + 7])
+        let flags = int16At(d, at + 8)
+        let (kind, mode) = kindOf(ty, flags, charset)
+        lay.columns.append(name)
+        lay.types.append(ty)
+        lay.flags.append(flags)
+        lay.lens.append(length)
+        lay.kinds.append(kind)
+        lay.modes.append(mode)
+        if kind == K_TEXT {
+            lay.textOrd.append(j)
+            j += 1
+        } else {
+            lay.textOrd.append(-1)
+        }
+    }
+    lay.ntext = j
+    some(lay)
+}
+
+/// A statement kept prepared on the server.
+class Stmt {
+    sql: String
+    id: Int
+    nparams: Int
+    lay: Layout
+    /// The types its last execution sent, as a number ([signature]): the same types
+    /// are not sent again.
+    sig: Int = -1
+    /// When it was last used (a counter), to drop the one used longest ago.
+    used: Int = 0
+}
+
+/// The cells, strs and counts of a result while its rows arrive.
+struct Pending {
+    lay: Layout
+    cells: [Int] = []
+    /// [Table.strs] and [Table.badText] (set from the start where the strs are not
+    /// made: rows given to a closure as they come, which reads them at once).
+    strs: [String] = []
+    badText: Bool = false
+    count: Int = 0
+    /// A row did not match the columns.
+    mismatch: Bool = false
+}
+
+/// The bytes of a statement's result as they arrived, shared by its rows: each value
+/// is read from them when it is asked for.
+class Table {
+    lay: Layout
+    /// The number of columns, and what [lay] has of them that is read for each value.
+    n: Int
+    kinds: [Int]
+    ords: [Int]
+    ntext: Int
+    data: [UInt8] = []
+    /// Per row and column: where the value starts and ends in `data` (-1, -1: `NULL`);
+    /// for a number, where it starts and its value, read as it came.
+    cells: [Int] = []
+    /// The values of the text columns, made as their rows came: row `i`'s value of
+    /// text column `j` ([Layout.textOrd]) is `strs[i * ntext + j]`.
+    strs: [String] = []
+    /// A text value was not UTF-8: [strs] is not used.
+    badText: Bool = false
+    /// The column a lookup by name tries first: the one after the column found last.
+    hint: Int = 0
+    /// Per field of the struct read with `@derive(Record)`: its column (-1: not looked
+    /// up yet), so each name is looked up once per result.
+    fieldCols: [Int] = []
+}
+
+/// A table of rows read from `data` in layout `lay`.
+fun table(lay: Layout, data: [UInt8], cells: [Int], strs: [String], badText: Bool) -> Table =
+    Table(lay=lay, n=lay.columns.count, kinds=lay.kinds, ords=lay.textOrd, ntext=lay.ntext, data=data, cells=cells,
+        strs=strs, badText=badText)
+
+/// The result of a statement: its columns, its rows, and the rows it changed.
+public struct Rows {
+    /// The names of the columns, in order.
+    columns: [String] = []
+    /// The protocol types of the columns (3 is `int`, 8 `bigint`, 253 `varchar`, …).
+    types: [Int] = []
+    /// How many rows came.
+    count: Int = 0
+    /// The rows inserted, updated or deleted by a statement that has no result rows.
+    affected: Int = 0
+    /// The `AUTO_INCREMENT` value the statement generated, or 0.
+    insertId: Int = 0
+    /// How many warnings the server noted (`SHOW WARNINGS` lists them).
+    warnings: Int = 0
+    table: Table? = nil
+
+    /// Row `i` (0 for the first); it panics when there is no such row, like a list.
+    public fun row(i: Int) -> Row {
+        let t = self.table else {
+            panic("row {i} of 0")
+        }
+        if i < 0 || i >= self.count {
+            panic("row {i} of {self.count}")
+        }
+        Row(t=t, i=i)
+    }
+
+    /// The rows as a list (made here: [row] reads one without it).
+    public fun rows() -> [Row] {
+        var out: [Row] = []
+        if let some(t) = self.table {
+            for i in 0..<self.count {
+                out.append(Row(t=t, i=i))
+            }
+        }
+        out
+    }
+
+    /// The position of `column` (0 for the first), to read values with [Row.intAt] and
+    /// the other accessors by position, which skip looking the name up.
+    public fun column(name: String) -> Result[Int, MysqlError] {
+        for k in 0..<self.columns.count {
+            if self.columns[k] == name {
+                return ok(k)
+            }
+        }
+        err(MysqlError.decode("no column `{name}`"))
+    }
+
+    /// The first row, or `nil` when there is none.
+    public fun first() -> Row? = if self.count == 0 { nil } else { some(self.row(0)) }
+
+    /// The rows as values of a struct with `@derive(Record)`: each field from the column
+    /// of its name. Write the type where the values go: `let todos: [Todo] =
+    /// rows.records()?`. [Client.queryAs] reads them while the rows arrive.
+    ///
+    /// @return the values, or `err(.decode(…))` when a column is missing or has another
+    ///   type.
+    public fun records[T: record.Record]() -> Result[[T], MysqlError] {
+        var out: [T] = []
+        out.reserveCapacity(self.count)
+        if let some(t) = self.table {
+            for i in 0..<self.count {
+                when T.fromRecord(Row(t=t, i=i)) {
+                    ok(v) -> out.append(v)
+                    err(e) -> return err(MysqlError.decode(e.message()))
+                }
+            }
+        }
+        ok(out)
+    }
+
+    /// The rows as values of `T` (a struct with `@derive(Json)`, a map, …): each row is
+    /// read as a JSON object whose keys are the column names. Numbers, `tinyint(1)`
+    /// booleans, and `json` columns keep their type, `NULL` is `null`, and every other
+    /// column is a string. Write the type where the values go: `let todos: [Todo] =
+    /// rows.decode()?`.
+    ///
+    /// @return the values, or `err(.decode(…))` when a row does not fit `T`.
+    public fun decode[T: Json]() -> Result[[T], MysqlError] {
+        var names: [String] = []
+        for c in self.columns {
+            names.append(json.encode(c))
+        }
+        var text = "["
+        for r in 0..<self.count {
+            let row = self.row(r)
+            if r > 0 {
+                text += ","
+            }
+            text += "{{"
+            for i in 0..<names.count {
+                if i > 0 {
+                    text += ","
+                }
+                let t = row.t.lay
+                text += "{names[i]}:{jsonOf(t.types[i], t.kinds[i], t.lens[i], row.valueAt(i)?)}"
+            }
+            text += "}}"
+        }
+        text += "]"
+        when json.decode[List[T]](text) {
+            ok(v) -> ok(v)
+            err(e) -> err(MysqlError.decode(e.message()))
+        }
+    }
+}
+
+fun isJsonNumber(s: String) -> Bool {
+    if s.isEmpty {
+        return false
+    }
+    for c in s.chars() {
+        if !(c.isAsciiDigit() || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+            return false
+        }
+    }
+    !s.startsWith(".") && !s.startsWith("-.") && !s.endsWith(".")
+}
+
+/// The JSON text of a column's value of protocol type `ty`, kind `kind`, length `len`.
+fun jsonOf(ty: Int, kind: Int, len: Int, value: String?) -> String {
+    let s = value else {
+        return "null"
+    }
+    if ty == wire.TYPE_TINY && len == 1 {
+        return if s == "0" { "false" } else { "true" }
+    }
+    if kind == K_INT || kind == K_UBIG {
+        return s
+    }
+    if kind == K_DOUBLE || kind == K_DECIMAL {
+        return if isJsonNumber(s) { s } else { "null" }
+    }
+    if ty == wire.TYPE_JSON {
+        return s
+    }
+    json.encode(s)
+}
+
+/// One row of a statement's result. Its values are read by column name or position.
+public struct Row {
+    t: Table
+    i: Int
+
+    /// The position of `column`.
+    fun index(column: String) -> Result[Int, MysqlError] {
+        let n = self.t.lay.columns.count
+        let h = self.t.hint
+        if h < self.t.lay.asked.count && self.t.lay.asked[h] == column {
+            self.t.hint = if h + 1 == n { 0 } else { h + 1 }
+            return ok(h)
+        }
+        for k in 0..<n {
+            if self.t.lay.columns[k] == column {
+                self.t.hint = if k + 1 == n { 0 } else { k + 1 }
+                while self.t.lay.asked.count < n {
+                    self.t.lay.asked.append("")
+                }
+                self.t.lay.asked[k] = column
+                return ok(k)
+            }
+        }
+        err(MysqlError.decode("no column `{column}`"))
+    }
+
+    fun nullError(k: Int) -> MysqlError = MysqlError.decode("column `{self.t.lay.columns[k]}` is NULL")
+
+    fun typeError(k: Int, what: String) -> MysqlError =
+        MysqlError.decode("column `{self.t.lay.columns[k]}` is not {what}")
+
+    /// The text of the column `k` of this row, whatever its type (`NULL` is nil).
+    fun textOf(k: Int) -> Result[String?, MysqlError] {
+        let n = self.t.lay.columns.count
+        if k < 0 || k >= n {
+            return err(MysqlError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
+        if s < 0 {
+            return ok(nil)
+        }
+        let lay = self.t.lay
+        let kind = lay.kinds[k]
+        if kind == K_TEXT {
+            if !self.t.badText {
+                return ok(some(self.t.strs[self.i * lay.ntext + lay.textOrd[k]]))
+            }
+        } else if kind == K_INT {
+            return ok(some(e.toString()))
+        } else if kind == K_UBIG {
+            return ok(some(unsignedText(e)))
+        } else if kind == K_DOUBLE {
+            return ok(some(doubleText(Double.fromBits(e))))
+        } else if kind == K_TEMPORAL {
+            return ok(some(temporalText(lay.types[k], self.t.data, s, e)))
+        } else if kind == K_BYTES {
+            // not text: a hexadecimal form is what a client shows
+            return ok(some("0x{crypto.hex(self.t.data[s:e])}"))
+        }
+        let v = net.text(self.t.data, from=s, to=e) else {
+            return err(self.typeError(k, "UTF-8 text"))
+        }
+        ok(some(v))
+    }
+
+    // ---------- by position (0 is the first column), the fastest ----------
+
+    /// The value of the column at position `k` as text (as the server writes it), or
+    /// `nil` for `NULL`.
+    public fun valueAt(k: Int) -> Result[String?, MysqlError] = self.textOf(k)
+
+    /// Whether the value at position `k` is `NULL`.
+    public fun isNullAt(k: Int) -> Result[Bool, MysqlError] {
+        let t = self.t
+        if k < 0 || k >= t.n {
+            return err(MysqlError.decode("no column {k}"))
+        }
+        ok(t.cells[(self.i * t.n + k) * 2] < 0)
+    }
+
+    /// [Row.text] by position.
+    public fun textAt(k: Int) -> Result[String, MysqlError] {
+        if k >= 0 && k < self.t.n {
+            let at = (self.i * self.t.n + k) * 2
+            let s = self.t.cells[at]
+            if s >= 0 && self.t.kinds[k] == K_TEXT {
+                if !self.t.badText {
+                    return ok(self.t.strs[self.i * self.t.ntext + self.t.ords[k]])
+                }
+                var bad = false
+                let v = net.textOr(self.t.data, s, self.t.cells[at + 1], &bad)
+                if bad {
+                    return err(self.typeError(k, "UTF-8 text"))
+                }
+                return ok(v)
+            }
+        }
+        let v = self.textOf(k)?
+        when v {
+            some(x) -> ok(x)
+            nil -> err(self.nullError(k))
+        }
+    }
+
+    /// [Row.int] by position.
+    public fun intAt(k: Int) -> Result[Int, MysqlError] {
+        if k < 0 || k >= self.t.n {
+            return err(MysqlError.decode("no column {k}"))
+        }
+        let at = (self.i * self.t.n + k) * 2
+        let s = self.t.cells[at]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        if self.t.kinds[k] == K_INT {
+            return ok(self.t.cells[at + 1])
+        }
+        self.intSlow(k, s, self.t.cells[at + 1])
+    }
+
+    /// [intAt] for what is not an integer column: a big unsigned number, or text.
+    fun intSlow(k: Int, s: Int, e: Int) -> Result[Int, MysqlError] {
+        let kind = self.t.kinds[k]
+        if kind == K_UBIG {
+            if e < 0 {
+                return err(self.typeError(k, "an integer that fits in 63 bits"))
+            }
+            return ok(e)
+        }
+        if kind != K_DECIMAL && kind != K_TEXT {
+            return err(self.typeError(k, "an integer"))
+        }
+        // text: read in place, no string is made
+        if kind == K_TEXT && !self.t.badText {
+            return when self.t.strs[self.i * self.t.ntext + self.t.ords[k]].parseInt() {
+                ok(v) -> ok(v)
+                err(_) -> err(self.typeError(k, "an integer"))
+            }
+        }
+        var i = s
+        let negative = i < e && self.t.data[i] == 45
+        if negative {
+            i += 1
+        }
+        if i == e || e - i > 19 {
+            return err(self.typeError(k, "an integer"))
+        }
+        // gathered below zero, where Int reaches one further (`Int.MIN`)
+        var x = 0
+        while i < e {
+            let c = digit(self.t.data[i])
+            if c < 0 || c > 9 || x < (SMALLEST + c) / 10 {
+                return err(self.typeError(k, "an integer"))
+            }
+            x = x * 10 - c
+            i += 1
+        }
+        if negative {
+            return ok(x)
+        }
+        if x == SMALLEST {
+            return err(self.typeError(k, "an integer"))
+        }
+        ok(-x)
+    }
+
+    /// [Row.double] by position.
+    public fun doubleAt(k: Int) -> Result[Double, MysqlError] {
+        if k < 0 || k >= self.t.n {
+            return err(MysqlError.decode("no column {k}"))
+        }
+        let at = (self.i * self.t.n + k) * 2
+        let s = self.t.cells[at]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        let kind = self.t.kinds[k]
+        let e = self.t.cells[at + 1]
+        if kind == K_DOUBLE {
+            return ok(Double.fromBits(e))
+        }
+        if kind == K_INT {
+            return ok(Double(e))
+        }
+        if kind == K_UBIG {
+            return ok(if e >= 0 { Double(e) } else { Double(e) + 18446744073709551616.0 })
+        }
+        if kind != K_DECIMAL && kind != K_TEXT {
+            return err(self.typeError(k, "a number"))
+        }
+        let v = self.textAt(k)?
+        when v.parseDouble() {
+            ok(d) -> ok(d)
+            err(_) -> err(self.typeError(k, "a number: {v}"))
+        }
+    }
+
+    /// [Row.bool] by position.
+    public fun boolAt(k: Int) -> Result[Bool, MysqlError] {
+        if k < 0 || k >= self.t.n {
+            return err(MysqlError.decode("no column {k}"))
+        }
+        let at = (self.i * self.t.n + k) * 2
+        if self.t.cells[at] < 0 {
+            return err(self.nullError(k))
+        }
+        let kind = self.t.kinds[k]
+        if kind == K_INT || kind == K_UBIG {
+            return ok(self.t.cells[at + 1] != 0)
+        }
+        err(self.typeError(k, "a boolean"))
+    }
+
+    /// [Row.bytes] by position.
+    public fun bytesAt(k: Int) -> Result[[UInt8], MysqlError] {
+        let t = self.t
+        if k < 0 || k >= t.n {
+            return err(MysqlError.decode("no column {k}"))
+        }
+        let at = (self.i * t.n + k) * 2
+        let s = t.cells[at]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        let kind = t.kinds[k]
+        if kind == K_BYTES || kind == K_TEXT || kind == K_DECIMAL {
+            return ok(t.data[s:t.cells[at + 1]])
+        }
+        err(self.typeError(k, "a blob"))
+    }
+
+    /// Copies the bytes of the column at position `k` (text, a blob, or a decimal, as the
+    /// server sent them) into `out`, which is emptied first: no new string or list per
+    /// row, for a loop over many rows that reuses one buffer (as a C client binds one).
+    /// `net.text(out)` makes a string of it when one is needed.
+    ///
+    /// ```
+    /// class Seen {
+    ///     name: [UInt8] = []
+    /// }
+    /// let seen = Seen()
+    /// let _ = db.queryEach("select id, name from item") { r ->
+    ///     let n = r.copyBytesAt(1, &seen.name)?
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// @return the number of bytes, or `err(.decode(…))` for `NULL` or another type.
+    public fun copyBytesAt(k: Int, inout out: [UInt8]) -> Result[Int, MysqlError] {
+        if k < 0 || k >= self.t.n {
+            return err(MysqlError.decode("no column {k}"))
+        }
+        let at = (self.i * self.t.n + k) * 2
+        let s = self.t.cells[at]
+        if s < 0 {
+            return err(self.nullError(k))
+        }
+        let kind = self.t.kinds[k]
+        if kind != K_TEXT && kind != K_BYTES && kind != K_DECIMAL {
+            return err(self.typeError(k, "text or a blob"))
+        }
+        let e = self.t.cells[at + 1]
+        out.truncate(0)
+        out.addAll(self.t.data[s:e])
+        ok(e - s)
+    }
+
+    // ---------- by column name ----------
+
+    /// The values of the row as text, `nil` for `NULL`, in column order.
+    public fun values() -> Result[[String?], MysqlError] {
+        var out: [String?] = []
+        for k in 0..<self.t.lay.columns.count {
+            out.append(self.valueAt(k)?)
+        }
+        ok(out)
+    }
+
+    /// Whether the value in `column` is `NULL`.
+    public fun isNull(column: String) -> Result[Bool, MysqlError] = self.isNullAt(self.index(column)?)
+
+    /// The value in `column` as text (as the server writes it), or `nil` for `NULL`.
+    public fun get(column: String) -> Result[String?, MysqlError] = self.valueAt(self.index(column)?)
+
+    /// The value in `column` as text; `NULL` is an error (read those with [Row.get]).
+    public fun text(column: String) -> Result[String, MysqlError] = self.textAt(self.index(column)?)
+
+    /// [Row.copyBytesAt] by column name.
+    public fun copyBytes(column: String, inout out: [UInt8]) -> Result[Int, MysqlError] =
+        self.copyBytesAt(self.index(column)?, &out)
+
+    /// The value in `column` as an `Int` (any integer type).
+    public fun int(column: String) -> Result[Int, MysqlError] = self.intAt(self.index(column)?)
+
+    /// The value in `column` as a `Double` (`float`, `double`, `decimal`, or an
+    /// integer).
+    public fun double(column: String) -> Result[Double, MysqlError] = self.doubleAt(self.index(column)?)
+
+    /// The value in `column` as a `Bool`: an integer column (`tinyint(1)`, the boolean)
+    /// that is not 0.
+    public fun bool(column: String) -> Result[Bool, MysqlError] = self.boolAt(self.index(column)?)
+
+    /// The value in `column` (a `blob`, `binary`, or text) as bytes.
+    public fun bytes(column: String) -> Result[[UInt8], MysqlError] = self.bytesAt(self.index(column)?)
+
+    /// The column of field `at` of a struct read with `@derive(Record)`, named `name`:
+    /// looked up by name once per result.
+    fun fieldCol(at: Int, name: String) -> Result[Int, MysqlError] {
+        if at < self.t.fieldCols.count {
+            let k = self.t.fieldCols[at]
+            if k >= 0 {
+                return ok(k)
+            }
+        }
+        let k = self.index(name)?
+        while self.t.fieldCols.count <= at {
+            self.t.fieldCols.append(-1)
+        }
+        self.t.fieldCols[at] = k
+        ok(k)
+    }
+}
+
+/// A row read into a struct with `@derive(Record)` ([Client.queryAs], [Rows.records]):
+/// each field from the column of its name, in the field's type.
+extension Row: record.RecordReader {
+    fun fieldInt(at: Int, name: String) -> Result[Int, Error] = ok(self.intAt(self.fieldCol(at, name)?)?)
+
+    fun fieldDouble(at: Int, name: String) -> Result[Double, Error] = ok(self.doubleAt(self.fieldCol(at, name)?)?)
+
+    fun fieldBool(at: Int, name: String) -> Result[Bool, Error] = ok(self.boolAt(self.fieldCol(at, name)?)?)
+
+    fun fieldText(at: Int, name: String) -> Result[String, Error] = ok(self.textAt(self.fieldCol(at, name)?)?)
+
+    fun fieldIsNull(at: Int, name: String) -> Result[Bool, Error] = ok(self.isNullAt(self.fieldCol(at, name)?)?)
+}
+
+/// The values a query reads into a list ([Client.queryAs]).
+class Gathered[T] {
+    items: [T] = []
+}
+
+// ---------- connecting ----------
+
+/// Connects to the server at `addr` and logs in.
+///
+/// @param addr `host:port`, or a unix socket: the path of the socket file
+///   (`/var/run/mysqld/mysqld.sock`). TLS is not used over a unix socket.
+/// @param user the database user.
+/// @param password the password; the server chooses the login method
+///   (`caching_sha2_password`, `mysql_native_password`, or `sha256_password`). A full
+///   `caching_sha2_password` login sends the password over TLS or a unix socket as it
+///   is, and otherwise encrypted with the server's RSA key.
+/// @param database the database to use; empty: none.
+/// @param timeout the most seconds to wait for the connection and the login.
+/// @param readTimeout the most seconds to wait for each reply afterwards; 0 (the
+///   default) waits without limit, so that a long query can finish. To stop slow
+///   queries, prefer the server's `max_execution_time` (in `options`).
+/// @param options session variables, set after the login: `["sql_mode": "TRADITIONAL",
+///   "time_zone": "+00:00", "max_execution_time": "5000"]`.
+/// @param statementCache the most statements kept prepared; the one used longest ago
+///   makes room for a new one. 0: prepare each statement again when it runs.
+/// @param sslmode whether the connection is encrypted (TLS 1.2 or 1.3): `disabled` (never),
+///   `preferred` (the default: when the server can), `required` (always, without
+///   checking the server's certificate unless `sslrootcert` is given), `verify_ca`
+///   (always, the certificate signed by a trusted root), `verify_identity` (also for
+///   the host's name). The spellings `disable`, `prefer`, `require`, and `verify-ca`,
+///   `verify-full` do too.
+/// @param sslrootcert the trusted roots: a PEM file, or `system` (the system's); empty:
+///   the system's.
+/// @return the client, or `err(.connect(…))` / `err(.auth(…))`.
+public fun connect(addr: String = "127.0.0.1:3306", user: String = "root", password: String = "",
+    database: String = "", timeout: Double = 10.0, options: [String: String] = [:],
+    statementCache: Int = 256, readTimeout: Double = 0.0, sslmode: String = "preferred",
+    sslrootcert: String = "") -> Result[Client, MysqlError] {
+    let mode = normalMode(sslmode)
+    if mode == "" {
+        return err(MysqlError.connect("ssl-mode `{sslmode}`: not disabled, preferred, required, verify_ca or verify_identity"))
+    }
+    dial(Settings(addr=addr, user=user, password=password, database=database, timeout=timeout, options=options,
+        statementCache=statementCache, readTimeout=readTimeout, sslmode=mode, sslrootcert=sslrootcert))
+}
+
+fun open(s: Settings) -> Result[Client, MysqlError] = dial(s)
+
+/// The trusted roots for `sslrootcert`.
+fun loadRoots(sslrootcert: String) -> Result[[x509.Cert], MysqlError] {
+    let file = if sslrootcert == "" { "system" } else { sslrootcert }
+    if file == "system" {
+        let roots = x509.systemRoots()
+        if roots.isEmpty {
+            return err(MysqlError.connect("no system root certificates were found"))
+        }
+        return ok(roots)
+    }
+    let text = when fs.readText(file) {
+        ok(t) -> t
+        err(e) -> return err(MysqlError.connect("ssl-ca {file}: {e.message()}"))
+    }
+    let roots = x509.parsePem(text)
+    if roots.isEmpty {
+        return err(MysqlError.connect("ssl-ca {file}: no certificates in it"))
+    }
+    ok(roots)
+}
+
+/// The settings of a URL of [connectUrl]'s form.
+fun parseUrl(url: String, timeout: Double, statementCache: Int, readTimeout: Double) -> Result[Settings, MysqlError] =
+    when setup.parseUrl(url, timeout, statementCache, readTimeout) {
+    ok(s) -> ok(s)
+    err(why) -> err(MysqlError.connect(why))
+}
+
+/// Connects with a URL like `mysql://user:password@host:3306/database`, the form of a
+/// `DATABASE_URL`. `%xx` escapes are decoded; `ssl-mode` (or `sslmode`) and `ssl-ca`
+/// (or `sslrootcert`) in the query are [connect]'s parameters, `socket=` is a unix
+/// socket's path (the host may be it too, as `%2Frun%2Fmysqld%2Fmysqld.sock`), and the
+/// other query parameters (`?time_zone=%2B00:00`) become session variables.
+///
+/// @return the client, or `err(.connect(…))` when the URL is not of that form.
+public fun connectUrl(url: String, timeout: Double = 10.0, statementCache: Int = 256,
+    readTimeout: Double = 0.0) -> Result[Client, MysqlError] =
+        open(parseUrl(url, timeout, statementCache, readTimeout)?)
+
+/// An error packet as a [MysqlError].
+fun serverError(body: [UInt8], from: Int, to: Int) -> MysqlError {
+    let (code, state, message) = setup.errorParts(body, from, to)
+    if code == 0 {
+        return MysqlError.protocol(message)
+    }
+    MysqlError.server(code, state, message)
+}
+
+/// The answer to a challenge of `plugin`: for `mysql_native_password` and
+/// `caching_sha2_password` a scramble of the password.
+fun scrambleFor(plugin: String, password: String, nonce: [UInt8]) -> Result[[UInt8], MysqlError] {
+    if plugin == "caching_sha2_password" {
+        return ok(auth.sha2Scramble(password, nonce))
+    }
+    if plugin == "mysql_native_password" {
+        return ok(auth.nativeScramble(password, nonce))
+    }
+    err(MysqlError.auth("the server asks for the login method `{plugin}`, which this client does not have"))
+}
+
+/// The capabilities this client asks for (the server's reply narrows them).
+const WANTED = wire.CLIENT_LONG_PASSWORD | wire.CLIENT_FOUND_ROWS | wire.CLIENT_LOCAL_FILES | wire.CLIENT_PROTOCOL_41 |
+    wire.CLIENT_TRANSACTIONS | wire.CLIENT_SECURE_CONNECTION | wire.CLIENT_MULTI_STATEMENTS |
+    wire.CLIENT_MULTI_RESULTS | wire.CLIENT_PS_MULTI_RESULTS | wire.CLIENT_PLUGIN_AUTH |
+    wire.CLIENT_PLUGIN_AUTH_LENENC | wire.CLIENT_DEPRECATE_EOF
+
+/// One connection with `s` (its ssl-mode already canonical).
+fun dial(s: Settings) -> Result[Client, MysqlError] {
+    let conn = when net.connect(s.addr, timeout=s.timeout) {
+        ok(c) -> c
+        err(e) -> return err(MysqlError.connect(e.message()))
+    }
+    conn.setTimeout(s.timeout)
+    let c = Client(conn=conn, settings=s, timeout=s.readTimeout, cacheSize=s.statementCache)
+    if let err(e) = c.login() {
+        c.close()
+        return err(e)
+    }
+    if s.readTimeout != s.timeout {
+        c.ioTimeout(s.readTimeout)
+    }
+    ok(c)
+}
+
+/// Cancels the statement a client is running, from another task: from
+/// [Client.cancelToken].
+public struct CancelToken {
+    settings: Settings
+    threadId: Int
+
+    /// Asks the server to stop the client's running statement (`KILL QUERY`, on a
+    /// connection of its own), which then fails with error `1317`. It does nothing when
+    /// no statement is running.
+    public fun cancel() -> Result[(), MysqlError] {
+        let c = open(self.settings)?
+        let r = c.batch("KILL QUERY {self.threadId}")
+        c.close()
+        r
+    }
+}
+
+// ---------- the client ----------
+
+/// One connection to a MySQL server, from [connect]. It closes itself when its last
+/// reference goes away.
+public class Client: Drop {
+    conn: net.Conn
+    /// The TLS session over `conn`, when the connection is encrypted.
+    sec: tls.TlsConn? = nil
+    settings: Settings
+    /// The most seconds each reply may amount (0: no limit).
+    timeout: Double
+    cacheSize: Int
+    buf: [UInt8] = []
+    pos: Int = 0
+    broken: String = ""
+    /// The server's version text, like `8.0.40`.
+    version: String = ""
+    threadId: Int = 0
+    /// The capabilities agreed with the server.
+    caps: Int = 0
+    /// The server's status flags after the last statement ([wire.STATUS_IN_TRANS], …).
+    status: Int = 0
+    /// Whether results end with an OK packet (else with an EOF one).
+    depEof: Bool = true
+    /// Whether a password may be sent as it is: the connection is encrypted or local.
+    secure: Bool = false
+    /// The sequence id of the last packet read.
+    seq: Int = 0
+    stmts: [String: Stmt] = [:]
+    /// The statement found last in [stmts], and its SQL: a statement run again and
+    /// again is not looked up each time.
+    lastSql: String = ""
+    lastSt: Stmt? = nil
+    clock: Int = 0
+    w: Writer = Writer()
+    readSize: Int = 16384
+    /// The rows given to the closure of [Client.queryEach] so far (for its log line).
+    given: Int = 0
+    /// How long a read looks for a reply without waiting before it sleeps, in seconds
+    /// ([fill]): it follows how long replies amount to come.
+    spin: Double = 0.0001
+    /// A request went out and no reply has come yet: only then does a read look for the
+    /// reply before sleeping.
+    awaiting: Bool = false
+    /// For [pipelined]: the bytes of `w.out` sent already, and whether any were.
+    streamOff: Int = 0
+    streamed: Bool = false
+    /// The statements of a pipeline, in order, and the results read so far.
+    sts: [Stmt] = []
+    results: [Rows] = []
+    /// The first error of a pipeline's statements.
+    failure: MysqlError? = nil
+    /// The places of the column definitions of the result being read.
+    spans: [Int] = []
+    savepoints: Int = 0
+    logger: ((QueryEvent) -> ())? = nil
+    /// `LOAD DATA LOCAL` is answered only while [loadData] runs.
+    loading: Bool = false
+    /// Empty lists shared by the results that have nothing in them.
+    noNames: [String] = []
+    noInts: [Int] = []
+    noBytes: [UInt8] = []
+    noLay: Layout = Layout()
+
+    fun drop() {
+        self.close()
+    }
+
+    // ---------- the connection ----------
+
+    // Reads and writes go through TLS when the connection is encrypted.
+
+    fun ioWrite(bytes: [UInt8]) -> Result[(), Error] = when self.sec {
+        some(t) -> t.write(bytes)
+        nil -> self.conn.write(bytes)
+    }
+
+    fun ioReadInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.readInto(&buf, max=max)
+        nil -> self.conn.readInto(&buf, max=max)
+    }
+
+    fun ioTryReadInto(inout buf: [UInt8], max: Int = 65536) -> Result[Int?, Error] = when self.sec {
+        some(t) -> t.tryReadInto(&buf, max=max)
+        nil -> self.conn.tryReadInto(&buf, max=max)
+    }
+
+    fun ioTrySend(bytes: [UInt8], from: Int) -> Result[Int, Error] = when self.sec {
+        some(t) -> t.trySend(bytes, from=from)
+        nil -> self.conn.trySend(bytes, from=from)
+    }
+
+    fun ioWait(read: Bool, write: Bool) -> Result[(Bool, Bool), Error] = when self.sec {
+        some(t) -> t.wait(read=read, write=write)
+        nil -> self.conn.wait(read=read, write=write)
+    }
+
+    fun ioTimeout(seconds: Double) {
+        self.conn.setTimeout(seconds)
+    }
+
+    /// Closes the connection, telling the server first when it is encrypted.
+    fun ioClose() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> self.conn.close()
+        }
+    }
+
+    /// Whether the connection is encrypted (TLS).
+    public fun encrypted() -> Bool = self.sec != nil
+
+    fun send(out: [UInt8]) -> Result[(), MysqlError] {
+        if self.broken != "" {
+            return err(MysqlError.io(self.broken))
+        }
+        if let err(e) = self.ioWrite(out) {
+            return err(self.fail(e.message()))
+        }
+        self.awaiting = true
+        ok(())
+    }
+
+    /// A failed read or write leaves half a packet on the wire: the client stops there.
+    fun fail(why: String) -> MysqlError {
+        self.broken = "{why} (the connection was closed)"
+        self.conn.close()
+        MysqlError.io(why)
+    }
+
+    fun protocolError(why: String) -> MysqlError {
+        self.broken = "the connection is unusable after a protocol error"
+        self.conn.close()
+        MysqlError.protocol(why)
+    }
+
+    /// Drops the bytes read already from the buffer.
+    fun compact() {
+        if self.pos > 0 {
+            // in place, so the buffer keeps its capacity
+            let rest = self.buf.count - self.pos
+            if rest <= self.pos {
+                var i = 0
+                while i < rest {
+                    self.buf[i] = self.buf[self.pos + i]
+                    i += 1
+                }
+                self.buf.truncate(rest)
+            } else {
+                self.buf = self.buf[self.pos:]
+            }
+            self.pos = 0
+        }
+    }
+
+    /// Reads more bytes onto the end of the buffer; `ok(false)` when the read timed out
+    /// and `quiet` is set.
+    fun fill(quiet: Bool) -> Result[Bool, MysqlError] {
+        // a reply that comes within microseconds is taken without the thread going to
+        // sleep and waking up again, which takes longer than the reply; a server that
+        // keeps the client waiting soon makes the looking short
+        let looked = self.awaiting && self.spin > 0.0
+        self.awaiting = false
+        if looked {
+            let until = time.now() + self.spin
+            loop {
+                when self.ioTryReadInto(&self.buf, max=self.readSize) {
+                    ok(some(0)) -> return err(self.fail("the server closed the connection"))
+                    ok(some(_)) -> return ok(true)
+                    ok(nil) -> {}
+                    err(e) -> return err(self.fail(e.message()))
+                }
+                if time.now() >= until {
+                    break
+                }
+            }
+        }
+        // received straight onto the end of the buffer; reads grow while results are big
+        let slept = time.now()
+        let n = when self.ioReadInto(&self.buf, max=self.readSize) {
+            ok(n) -> n
+            err(e) -> {
+                let m = e.message()
+                if quiet && m.contains("timed out") {
+                    return ok(false)
+                }
+                return err(self.fail(m))
+            }
+        }
+        if n == 0 {
+            return err(self.fail("the server closed the connection"))
+        }
+        // a reply that came soon after the looking stopped: look longer next time (up
+        // to 200 µs); one that took long: shorter
+        if looked {
+            let waited = time.now() - slept
+            self.spin = if waited < 0.0003 { (waited * 2.0 + self.spin).min(0.0002) } else { self.spin * 0.5 }
+        }
+        ok(true)
+    }
+
+    /// Waits for a whole packet at the read position and moves past it.
+    ///
+    /// @param keep whether the bytes read already stay in the buffer (the values of a
+    ///   result are read from it later).
+    /// @return where its body starts and ends in the buffer.
+    fun frame(keep: Bool) -> Result[(Int, Int), MysqlError] {
+        if self.broken != "" {
+            return err(MysqlError.io(self.broken))
+        }
+        while true {
+            let at = self.pos
+            let avail = self.buf.count - at
+            if avail >= 4 {
+                let n = Int(self.buf[at]) | (Int(self.buf[at + 1]) << 8) | (Int(self.buf[at + 2]) << 16)
+                if avail >= 4 + n {
+                    self.seq = Int(self.buf[at + 3])
+                    if n < wire.MAX_PACKET {
+                        self.pos = at + 4 + n
+                        return ok((at + 4, at + 4 + n))
+                    }
+                    return self.joined(at)
+                }
+            }
+            if !keep {
+                self.compact()
+            }
+            let _ = self.fill(false)?
+        }
+        err(MysqlError.io("unreachable"))
+    }
+
+    /// A packet of 16 MB - 1 starts at `at`: the packets that continue it are joined to
+    /// it in the buffer (their headers are cut out).
+    fun joined(at: Int) -> Result[(Int, Int), MysqlError] {
+        var dst = at + 4 + wire.MAX_PACKET
+        var src = dst
+        loop {
+            while self.buf.count - src < 4 {
+                let _ = self.fill(false)?
+            }
+            let n = Int(self.buf[src]) | (Int(self.buf[src + 1]) << 8) | (Int(self.buf[src + 2]) << 16)
+            while self.buf.count - src < 4 + n {
+                let _ = self.fill(false)?
+            }
+            self.seq = Int(self.buf[src + 3])
+            var i = 0
+            while i < n {
+                self.buf[dst + i] = self.buf[src + 4 + i]
+                i += 1
+            }
+            dst += n
+            src += 4 + n
+            if n < wire.MAX_PACKET {
+                break
+            }
+        }
+        let tail = self.buf.count - src
+        var j = 0
+        while j < tail {
+            self.buf[dst + j] = self.buf[src + j]
+            j += 1
+        }
+        self.buf.truncate(dst + tail)
+        self.pos = dst
+        ok((at + 4, dst))
+    }
+
+    /// Whether a whole packet waits at the read position.
+    fun whole() -> Bool {
+        let avail = self.buf.count - self.pos
+        if avail < 4 {
+            return false
+        }
+        let at = self.pos
+        avail >= 4 + (Int(self.buf[at]) | (Int(self.buf[at + 1]) << 8) | (Int(self.buf[at + 2]) << 16))
+    }
+
+    /// The status flags of the OK packet in `buf[s..<e]` (its header byte is at `s`):
+    /// kept in [status]; the rows it changed, its `AUTO_INCREMENT` id, and its
+    /// warnings.
+    fun okAt(s: Int, e: Int) -> (Int, Int, Int) {
+        let (affected, a) = lenAt(self.buf, s + 1) ?? (0, e)
+        let (insertId, b) = lenAt(self.buf, a) ?? (0, e)
+        if b + 4 <= e {
+            self.status = int16At(self.buf, b)
+            return (affected, insertId, int16At(self.buf, b + 2))
+        }
+        (affected, insertId, 0)
+    }
+
+    /// The status flags of the EOF packet in `buf[s..<e]` that ends a result in a server
+    /// without `CLIENT_DEPRECATE_EOF`, or of its OK packet.
+    fun endAt(s: Int, e: Int) -> (Int, Int, Int) {
+        if self.depEof {
+            return self.okAt(s, e)
+        }
+        if e - s >= 5 {
+            self.status = int16At(self.buf, s + 3)
+            return (0, 0, int16At(self.buf, s + 1))
+        }
+        (0, 0, 0)
+    }
+
+    // ---------- the login ----------
+
+    /// The answer to the challenge of `plugin`, for the first reply or for a switch.
+    fun answer(plugin: String, password: String, nonce: [UInt8]) -> Result[[UInt8], MysqlError] {
+        if plugin == "mysql_clear_password" || plugin == "sha256_password" {
+            if self.secure {
+                var out = password.bytes()
+                out.append(0)
+                return ok(out)
+            }
+            if plugin == "mysql_clear_password" {
+                return err(MysqlError.auth("mysql_clear_password sends the password as it is: use TLS or a unix socket"))
+            }
+            // asks for the server's key: [Client.login] answers when it arrives
+            return ok(if password.isEmpty { [0] } else { [1] })
+        }
+        scrambleFor(plugin, password, nonce)
+    }
+
+    /// Sends `body` as the next packet of the login.
+    fun loginPacket(body: [UInt8]) -> Result[(), MysqlError] {
+        var w = Writer()
+        w.open(self.seq + 1)
+        w.bytes(body)
+        w.finish()
+        self.send(w.out)
+    }
+
+    /// Reads the greeting, answers it (over TLS when it is asked for and offered), and
+    /// goes through the login until the server accepts it.
+    fun login() -> Result[(), MysqlError] {
+        let s = self.settings
+        let (gs, ge) = self.frame(false)?
+        if self.buf[gs] == 255 {
+            let (code, _, text) = setup.errorParts(self.buf, gs, ge)
+            return err(MysqlError.connect("{text} ({code})"))
+        }
+        let hello = when parseHello(self.buf[gs:ge]) {
+            ok(h) -> h
+            err(why) -> return err(MysqlError.protocol(why))
+        }
+        self.compact()
+        self.version = hello.version
+        self.threadId = hello.threadId
+        var caps = WANTED & hello.caps
+        if caps & wire.CLIENT_PROTOCOL_41 == 0 {
+            return err(MysqlError.connect("the server is too old (it needs the 4.1 protocol)"))
+        }
+        if s.database != "" && hello.caps & wire.CLIENT_CONNECT_WITH_DB != 0 {
+            caps |= wire.CLIENT_CONNECT_WITH_DB
+        }
+        self.depEof = caps & wire.CLIENT_DEPRECATE_EOF != 0
+        let socket = isSocket(s.addr)
+        let mode = if socket { "disabled" } else { s.sslmode }
+        let charset = if !hello.version.contains("MariaDB") && (hello.version.split(".")[0].parseInt().ok() ?? 0) >= 8 {
+            255
+        } else {
+            45
+        }
+        var header = Writer()
+        header.le32(0)
+        header.le32(1073741824)
+        header.byte(charset)
+        for _ in 0..<23 {
+            header.byte(0)
+        }
+        if mode != "disabled" {
+            if hello.caps & wire.CLIENT_SSL != 0 {
+                caps |= wire.CLIENT_SSL
+                // the capabilities and the rest of the 32 bytes, then TLS
+                var w = Writer()
+                w.open(1)
+                var pre = header.out
+                let c4 = [UInt8(caps & 255), UInt8((caps >> 8) & 255), UInt8((caps >> 16) & 255), UInt8((caps >> 24) & 255)]
+                for i in 0..<4 {
+                    pre[i] = c4[i]
+                }
+                w.bytes(pre)
+                w.finish()
+                self.send(w.out)?
+                self.seq = 1
+                let check = mode == "verify_ca" || mode == "verify_identity" || mode == "required" && s.sslrootcert != ""
+                var roots: [x509.Cert] = []
+                if check {
+                    roots = loadRoots(s.sslrootcert)?
+                }
+                let cfg = tls.Config(serverName=hostOf(s.addr), verifyChain=check, verifyName=mode == "verify_identity",
+                    roots=roots)
+                self.sec = when tls.client(self.conn, cfg) {
+                    ok(t) -> some(t)
+                    err(e) -> return err(MysqlError.connect(e.message()))
+                }
+            } else if mode != "preferred" {
+                return err(MysqlError.connect("the server does not support TLS (ssl-mode {mode})"))
+            }
+        }
+        self.caps = caps
+        self.secure = self.sec != nil || socket
+        var plugin = hello.plugin
+        if plugin == "" {
+            plugin = "mysql_native_password"
+        }
+        var nonce = hello.nonce
+        let first = self.answer(plugin, s.password, nonce)?
+        var w = Writer()
+        w.open(self.seq + 1)
+        w.le32(caps)
+        w.bytes(header.out[4:])
+        w.cstring(s.user)
+        w.lenBytes(first)
+        if caps & wire.CLIENT_CONNECT_WITH_DB != 0 {
+            w.cstring(s.database)
+        }
+        w.cstring(plugin)
+        w.finish()
+        self.send(w.out)?
+        loop {
+            let (ps, pe) = self.frame(false)?
+            if ps == pe {
+                return err(self.protocolError("an empty packet during the login"))
+            }
+            let kind = self.buf[ps]
+            if kind == 0 {
+                let _ = self.okAt(ps, pe)
+                break
+            }
+            if kind == 255 {
+                let (code, _, text) = setup.errorParts(self.buf, ps, pe)
+                if code == 1045 || code == 1044 || code == 1698 || code == 1251 || code == 1227 {
+                    return err(MysqlError.auth("{text} ({code})"))
+                }
+                return err(MysqlError.connect("{text} ({code})"))
+            }
+            if kind == 254 {
+                // the server asks for another login method, with a new challenge
+                let (name, after) = cstringAt(self.buf[:pe], ps + 1) ?? ("", pe)
+                var data = self.buf[after:pe]
+                if data.count > 0 && data[data.count - 1] == 0 {
+                    data = data[:data.count - 1]
+                }
+                plugin = name
+                nonce = data
+                self.compact()
+                let a = self.answer(plugin, s.password, nonce)?
+                self.loginPacket(a)?
+                continue
+            }
+            if kind == 1 {
+                let more = self.buf[ps + 1:pe]
+                if more.count == 1 && more[0] == 3 {
+                    // the fast path: the server knows this password; its OK follows
+                    self.compact()
+                    continue
+                }
+                if more.count == 1 && more[0] == 4 {
+                    // the full login
+                    self.compact()
+                    if self.secure {
+                        var clear = s.password.bytes()
+                        clear.append(0)
+                        self.loginPacket(clear)?
+                    } else {
+                        self.loginPacket([2])?
+                    }
+                    continue
+                }
+                if let some(pem) = net.text(more) {
+                    // the server's public key: the password goes encrypted with it
+                    self.compact()
+                    let key = rsa.publicKey(pem) else {
+                        return err(MysqlError.auth("the server's RSA key cannot be read"))
+                    }
+                    let sealed = rsa.encrypt(key, auth.sha2Payload(s.password, nonce)) else {
+                        return err(MysqlError.auth("the password is too long to encrypt with the server's key"))
+                    }
+                    self.loginPacket(sealed)?
+                    continue
+                }
+                return err(self.protocolError("an unexpected packet during the login"))
+            }
+            return err(self.protocolError("an unexpected packet during the login"))
+        }
+        self.compact()
+        if !s.options.isEmpty {
+            var names: [String] = []
+            for (k, v) in s.options {
+                for c in k.chars() {
+                    if !(c.isAsciiAlphanumeric() || c == '_' || c == '.' || c == '@') {
+                        return err(MysqlError.connect("`{k}` is not a session variable's name"))
+                    }
+                }
+                let quoted = if v.parseDouble().ok() != nil || v.lowercased() == "on" || v.lowercased() == "off" || v.lowercased() == "default" { v } else { quoteLiteral(v) }
+                names.append("@@session.{k} = {quoted}")
+            }
+            self.batch("SET {names.join(", ")}")?
+        }
+        ok(())
+    }
+
+    // ---------- statements ----------
+
+    /// Prepares `sql` on the server (one round trip).
+    fun prepare(sql: String) -> Result[Stmt, MysqlError] {
+        self.w.out.truncate(0)
+        self.w.open(0)
+        self.w.byte(wire.COM_STMT_PREPARE)
+        self.w.bytes(sql.bytes())
+        self.w.finish()
+        self.send(self.w.out)?
+        self.w.out.truncate(0)
+        let (s, e) = self.frame(false)?
+        if self.buf[s] == 255 {
+            let failure = serverError(self.buf, s, e)
+            self.compact()
+            return err(failure)
+        }
+        if self.buf[s] != 0 || e - s < 9 {
+            return err(self.protocolError("an unexpected answer to a prepare"))
+        }
+        let id = int32At(self.buf, s + 1)
+        let ncols = int16At(self.buf, s + 5)
+        let nparams = int16At(self.buf, s + 7)
+        self.compact()
+        for _ in 0..<nparams {
+            let _ = self.frame(false)?
+        }
+        if nparams > 0 && !self.depEof {
+            let _ = self.frame(false)?
+        }
+        var defs: [[UInt8]] = []
+        for _ in 0..<ncols {
+            let (ds, de) = self.frame(false)?
+            defs.append(self.buf[ds:de])
+        }
+        if ncols > 0 && !self.depEof {
+            let _ = self.frame(false)?
+        }
+        self.compact()
+        let lay = layoutOf(defs) else {
+            return err(self.protocolError("a column definition that cannot be read"))
+        }
+        ok(Stmt(sql=sql, id=id, nparams=nparams, lay=lay))
+    }
+
+    /// Tells the server to forget statement `id` (it answers nothing).
+    fun closeStmt(id: Int) {
+        var w = Writer()
+        w.open(0)
+        w.byte(wire.COM_STMT_CLOSE)
+        w.le32(id)
+        w.finish()
+        let _ = self.ioWrite(w.out)
+    }
+
+    /// The statement for `sql`: the one kept prepared, or a new one (and the one used
+    /// longest ago is forgotten when `statementCache` are kept).
+    fun stmtFor(sql: String) -> Result[Stmt, MysqlError] {
+        self.clock += 1
+        if sql == self.lastSql {
+            if let some(st) = self.lastSt {
+                st.used = self.clock
+                return ok(st)
+            }
+        }
+        if let some(st) = self.stmts.get(sql) {
+            st.used = self.clock
+            self.lastSql = sql
+            self.lastSt = some(st)
+            return ok(st)
+        }
+        let st = self.prepare(sql)?
+        st.used = self.clock
+        if self.cacheSize > 0 {
+            if self.stmts.count >= self.cacheSize {
+                var oldest = ""
+                var at = self.clock + 1
+                for (k, v) in self.stmts {
+                    if v.used < at {
+                        at = v.used
+                        oldest = k
+                    }
+                }
+                if let some(old) = self.stmts.get(oldest) {
+                    self.closeStmt(old.id)
+                }
+                self.stmts.remove(oldest)
+                self.lastSql = ""
+                self.lastSt = nil
+            }
+            self.stmts[sql] = st
+        }
+        ok(st)
+    }
+
+    /// Forgets `st`: it is prepared again when it is next used.
+    fun forget(st: Stmt) {
+        self.stmts.remove(st.sql)
+        self.lastSql = ""
+        self.lastSt = nil
+        self.closeStmt(st.id)
+    }
+
+    /// Writes the request that runs `st` with `params` onto the end of `self.w`.
+    fun encodeExec(st: Stmt, params: [Value]) {
+        let n = params.count
+        self.w.open(0)
+        self.w.byte(wire.COM_STMT_EXECUTE)
+        self.w.le32(st.id)
+        self.w.byte(0)
+        self.w.le32(1)
+        if n > 0 {
+            let bm = self.w.out.count
+            for _ in 0..<((n + 7) >> 3) {
+                self.w.out.append(0)
+            }
+            var sig = n
+            for k in 0..<n {
+                let code = when params[k] {
+                    .null -> {
+                        self.w.out[bm + (k >> 3)] = self.w.out[bm + (k >> 3)] | UInt8(1 << (k & 7))
+                        6
+                    }
+                    .bool(_) -> 1
+                    .int(_) -> 8
+                    .double(_) -> 5
+                    .text(_) -> 253
+                    .bytes(_) -> 252
+                }
+                sig = sig.wrappingMul(257).wrappingAdd(code)
+            }
+            if sig == st.sig {
+                self.w.byte(0)
+            } else {
+                self.w.byte(1)
+                for k in 0..<n {
+                    let code = when params[k] {
+                        .null -> 6
+                        .bool(_) -> 1
+                        .int(_) -> 8
+                        .double(_) -> 5
+                        .text(_) -> 253
+                        .bytes(_) -> 252
+                    }
+                    self.w.byte(code)
+                    self.w.byte(0)
+                }
+                st.sig = sig
+            }
+            for k in 0..<n {
+                when params[k] {
+                    .null -> {}
+                    .bool(b) -> self.w.byte(if b { 1 } else { 0 })
+                    .int(x) -> self.w.le64(x)
+                    .double(d) -> self.w.le64(d.toBits())
+                    .text(s) -> self.w.lenBytes(s.bytes())
+                    .bytes(b) -> self.w.lenBytes(b)
+                }
+            }
+        }
+        self.w.finish()
+    }
+
+    /// Whether the definitions in `buf[s..<e]` are the bytes `d`.
+    fun sameDef(s: Int, e: Int, d: [UInt8]) -> Bool {
+        if e - s != d.count {
+            return false
+        }
+        var i = 0
+        while i < d.count {
+            if self.buf[s + i] != d[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    /// Reads one result that is not rows: past the column definitions, if it has them,
+    /// and the rows; the number of rows it changed.
+    fun skipResult() -> Result[Int, MysqlError] {
+        let (s, e) = self.frame(false)?
+        if s == e {
+            return err(self.protocolError("an empty packet"))
+        }
+        let kind = self.buf[s]
+        if kind == 0 {
+            let (affected, _, _) = self.okAt(s, e)
+            self.compact()
+            return ok(affected)
+        }
+        if kind == 255 {
+            let e2 = serverError(self.buf, s, e)
+            self.status = self.status & ~wire.STATUS_MORE_RESULTS
+            self.compact()
+            return err(e2)
+        }
+        if kind == 251 {
+            // a server that asks for a file: only [loadData] sends one
+            self.compact()
+            var w = Writer()
+            w.open(self.seq + 1)
+            w.finish()
+            self.send(w.out)?
+            return self.skipResult()
+        }
+        let (ncols, _) = lenAt(self.buf, s) else {
+            return err(self.protocolError("a result that starts with {kind}"))
+        }
+        self.compact()
+        for _ in 0..<ncols {
+            let _ = self.frame(false)?
+        }
+        if !self.depEof {
+            let _ = self.frame(false)?
+        }
+        while true {
+            let (rs, re) = self.frame(false)?
+            if rs == re {
+                continue
+            }
+            let h = self.buf[rs]
+            if h == 255 {
+                let e2 = serverError(self.buf, rs, re)
+                self.status = self.status & ~wire.STATUS_MORE_RESULTS
+                self.compact()
+                return err(e2)
+            }
+            if h == 254 && re - rs < wire.MAX_PACKET {
+                let _ = self.endAt(rs, re)
+                self.compact()
+                return ok(0)
+            }
+        }
+        ok(0)
+    }
+
+    /// Reads the results that are still to come after the one read last.
+    fun skipMore() -> Result[(), MysqlError] {
+        while self.status & wire.STATUS_MORE_RESULTS != 0 {
+            let _ = self.skipResult()?
+        }
+        ok(())
+    }
+
+    /// Gives the rows noted in `cur` to `body`. (A function of its own, so that the table
+    /// that reads the buffer is gone before the buffer is changed again.)
+    fun deliver(cur: Pending, body: (Row) -> Result[(), MysqlError]) -> Result[(), MysqlError] {
+        let t = table(cur.lay, self.buf, cur.cells, cur.strs, cur.badText)
+        for r in 0..<cur.count {
+            if let err(e) = body(Row(t=t, i=r)) {
+                self.given += r + 1
+                return err(e)
+            }
+        }
+        self.given += cur.count
+        ok(())
+    }
+
+    /// Reads the answer to the statement `st` just sent: its rows (gathered, or given
+    /// to `each` as they arrive) or the rows it changed.
+    fun readResult(st: Stmt, each: ((Row) -> Result[(), MysqlError])?) -> Result[Rows, MysqlError] {
+        self.compact()
+        let (s, e) = self.frame(true)?
+        if s == e {
+            return err(self.protocolError("an empty packet"))
+        }
+        let kind = self.buf[s]
+        if kind == 0 {
+            let (affected, insertId, warnings) = self.okAt(s, e)
+            self.compact()
+            self.skipMore()?
+            return ok(Rows(columns=self.noNames, types=self.noInts, affected=affected, insertId=insertId,
+                warnings=warnings))
+        }
+        if kind == 255 {
+            let e2 = serverError(self.buf, s, e)
+            self.compact()
+            return err(e2)
+        }
+        let (ncols, _) = lenAt(self.buf, s) else {
+            return err(self.protocolError("a result that starts with {kind}"))
+        }
+        var lay = st.lay
+        var same = lay.defs.count == ncols
+        self.spans.truncate(0)
+        for k in 0..<ncols {
+            let (ds, de) = self.frame(true)?
+            if same {
+                same = self.sameDef(ds, de, lay.defs[k])
+            }
+            self.spans.append(ds)
+            self.spans.append(de)
+        }
+        if !same {
+            // described differently than at the prepare (the table changed): the new
+            // description is kept
+            var defs: [[UInt8]] = []
+            for k in 0..<ncols {
+                defs.append(self.buf[self.spans[2 * k]:self.spans[2 * k + 1]])
+            }
+            let fresh = layoutOf(defs) else {
+                return err(self.protocolError("a column definition that cannot be read"))
+            }
+            st.lay = fresh
+            lay = fresh
+        }
+        if !self.depEof {
+            let _ = self.frame(true)?
+        }
+        var cur = Pending(lay=lay, cells=self.noInts, strs=self.noNames)
+        var streaming = false
+        if let some(_) = each {
+            streaming = true
+        }
+        if streaming {
+            // `each` reads each row right after it comes: its texts are made when asked for
+            cur.badText = true
+        } else if lay.cellsSeen > 0 {
+            cur.cells.reserveCapacity(lay.cellsSeen)
+        }
+        var rows = 0
+        // the closure's error: the rest of the rows are read and not given to it
+        var stop: MysqlError? = nil
+        while true {
+            // the rows that wait in the buffer, a whole packet each, are noted in one go
+            let before = cur.count
+            // the list goes in on its own: appends to it then need no look at `cur`
+            var cells = cur.cells
+            cur.cells = self.noInts
+            self.pos = noteRows(self.buf, self.pos, &cur, &cells)
+            cur.cells = cells
+            rows += cur.count - before
+            if cur.mismatch {
+                return err(self.protocolError("a row that does not match its columns"))
+            }
+            if let body = each {
+                if !self.whole() {
+                    // the rows read so far go to `body` while more arrive
+                    if cur.count > 0 {
+                        if stop == nil {
+                            if let err(x) = self.deliver(cur, body) {
+                                stop = some(x)
+                            }
+                        }
+                        cur.cells.truncate(0)
+                        cur.count = 0
+                    }
+                    self.compact()
+                    let _ = self.fill(false)?
+                    continue
+                }
+            }
+            let (rs, re) = self.frame(true)?
+            if rs == re {
+                return err(self.protocolError("an empty packet in a result"))
+            }
+            let h = self.buf[rs]
+            if h == 0 {
+                if !noteRow(self.buf, rs, re, &cur) {
+                    return err(self.protocolError("a row that does not match its columns"))
+                }
+                rows += 1
+            } else if h == 254 && re - rs < wire.MAX_PACKET {
+                let (affected, insertId, warnings) = self.endAt(rs, re)
+                lay.cellsSeen = cur.cells.count
+                var r = Rows(columns=lay.columns, types=lay.types, count=rows, affected=affected, insertId=insertId, warnings=warnings)
+                if let body = each {
+                    if cur.count > 0 && stop == nil {
+                        if let err(x) = self.deliver(cur, body) {
+                            stop = some(x)
+                        }
+                    }
+                    self.compact()
+                } else if cur.count > 0 {
+                    // small results amount a copy and the buffer (with its capacity) stays;
+                    // big ones amount the buffer and it starts again after them
+                    let small = self.pos <= 4096
+                    let data: [UInt8] = if small { self.buf[0:self.pos] } else { self.buf }
+                    if small {
+                        self.compact()
+                    } else {
+                        // the next result like this one fits without the buffer moving
+                        let room = self.pos.min(16777216) + self.readSize
+                        self.buf = self.buf[self.pos:]
+                        self.buf.reserveCapacity(room)
+                        self.pos = 0
+                    }
+                    r.table = some(table(lay, data, cur.cells, cur.strs, cur.badText))
+                } else {
+                    self.compact()
+                }
+                self.skipMore()?
+                if let some(x) = stop {
+                    return err(x)
+                }
+                return ok(r)
+            } else if h == 255 {
+                let e2 = serverError(self.buf, rs, re)
+                self.status = self.status & ~wire.STATUS_MORE_RESULTS
+                // rows that were not given yet are not: the error comes first
+                self.compact()
+                return err(e2)
+            } else {
+                return err(self.protocolError("an unexpected packet in a result ({h})"))
+            }
+        }
+        err(MysqlError.io("unreachable"))
+    }
+
+    /// The time, when a logger wants it.
+    fun now() -> Double {
+        if let some(_) = self.logger {
+            return time.now()
+        }
+        0.0
+    }
+
+    fun log(sql: String, params: Int, started: Double, rows: Int, error: String) {
+        if let some(f) = self.logger {
+            f(QueryEvent(sql=sql, params=params, seconds=time.now() - started, rows=rows, error=error))
+        }
+    }
+
+    /// Runs the statement and handles a statement the server forgot (after a schema
+    /// change, or a reset of the session): it is prepared again, once.
+    fun runOne(sql: String, params: [Value], each: ((Row) -> Result[(), MysqlError])?, retry: Bool) -> Result[Rows, MysqlError] {
+        let st = self.stmtFor(sql)?
+        if params.count != st.nparams {
+            return err(MysqlError.decode("{params.count} values for the {st.nparams} `?` of the statement"))
+        }
+        var streamed = false
+        if let some(_) = each {
+            streamed = true
+        }
+        self.w.out.truncate(0)
+        self.encodeExec(st, params)
+        self.send(self.w.out)?
+        let r = self.readResult(st, each)
+        if self.cacheSize <= 0 {
+            self.closeStmt(st.id)
+        }
+        if let err(e) = r {
+            st.sig = -1
+            let code = e.code()
+            if retry && (code == 1243 || code == 1615) && !streamed {
+                self.forget(st)
+                return self.runOne(sql, params, each, false)
+            }
+            return err(e)
+        }
+        r
+    }
+
+    /// Runs one statement with parameters (a `?` in `sql` for each) and returns its
+    /// rows. A statement the server cannot prepare (`START TRANSACTION`, `USE`, …) runs
+    /// as it is when it has no parameters.
+    ///
+    /// @param params the values of the `?`, in order.
+    /// @return the rows, or `err(.server(code, state, message))` when the server refuses
+    ///   it.
+    public fun query(sql: String, params: [Value] = []) -> Result[Rows, MysqlError] {
+        let started = self.now()
+        var r = self.runOne(sql, params, nil, true)
+        if let err(e) = r {
+            if e.code() == 1295 && params.isEmpty {
+                // not allowed in the prepared statement protocol
+                r = self.simple(sql)
+            }
+        }
+        when r {
+            ok(rows) -> {
+                self.log(sql, params.count, started, if rows.count > 0 { rows.count } else { rows.affected }, "")
+                ok(rows)
+            }
+            err(e) -> {
+                self.log(sql, params.count, started, 0, e.message())
+                err(e)
+            }
+        }
+    }
+
+    /// Runs `sql` as text (a statement that cannot be prepared) and returns the rows it
+    /// changed.
+    fun simple(sql: String) -> Result[Rows, MysqlError] {
+        self.w.out.truncate(0)
+        self.w.open(0)
+        self.w.byte(wire.COM_QUERY)
+        self.w.bytes(sql.bytes())
+        self.w.finish()
+        self.send(self.w.out)?
+        let n = self.skipResult()?
+        self.skipMore()?
+        ok(Rows(columns=self.noNames, types=self.noInts, affected=n))
+    }
+
+    /// Runs one statement and calls `body` with each row as it arrives, while the next
+    /// ones are still on their way: for big results, it is faster than [Client.query]
+    /// and keeps only a part of the rows in memory. A row may be kept after `body`
+    /// returns.
+    ///
+    /// ```
+    /// var total = 0
+    /// db.queryEach("select amount from payments where day = ?", [Value.text(day)]) { row ->
+    ///     total += row.intAt(0)?
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// @return the number of rows; when `body` returns an error, the remaining rows are
+    ///   skipped and that error is returned.
+    public fun queryEach(sql: String, params: [Value] = [], body: (Row) -> Result[(), MysqlError]) -> Result[Int, MysqlError] {
+        let started = self.now()
+        let st = self.stmtFor(sql)?
+        if params.count != st.nparams {
+            return err(MysqlError.decode("{params.count} values for the {st.nparams} `?` of the statement"))
+        }
+        self.w.out.truncate(0)
+        self.encodeExec(st, params)
+        self.send(self.w.out)?
+        self.given = 0
+        let r = self.readResult(st, body)
+        if self.cacheSize <= 0 {
+            self.closeStmt(st.id)
+        }
+        when r {
+            ok(rows) -> {
+                self.log(sql, params.count, started, rows.count, "")
+                ok(rows.count)
+            }
+            err(e) -> {
+                st.sig = -1
+                self.log(sql, params.count, started, self.given, e.message())
+                err(e)
+            }
+        }
+    }
+
+    /// Runs a statement and reads its rows into values of a struct with
+    /// `@derive(Record)` while they arrive: each field from the column of its name.
+    ///
+    /// ```
+    /// @derive(Record)
+    /// struct Todo {
+    ///     id: Int
+    ///     title: String
+    ///     done: Bool
+    /// }
+    ///
+    /// let todos: [Todo] = db.queryAs("select id, title, done from todo")?
+    /// ```
+    ///
+    /// @return the values, or `err(.decode(…))` when a column is missing or has another
+    ///   type.
+    public fun queryAs[T: record.Record](sql: String, params: [Value] = []) -> Result[[T], MysqlError] {
+        let got = Gathered[T]()
+        let _ = self.queryEach(sql, params) { r ->
+            when T.fromRecord(r) {
+                ok(v) -> {
+                    got.items.append(v)
+                    ok(())
+                }
+                err(e) -> err(MysqlError.decode(e.message()))
+            }
+        }?
+        ok(got.items)
+    }
+
+    /// Runs a statement that returns one row, and returns it.
+    ///
+    /// @return the first row, or `err(.noRows)` when there is none.
+    public fun queryRow(sql: String, params: [Value] = []) -> Result[Row, MysqlError] {
+        let r = self.query(sql, params)?
+        let row = r.first() else {
+            return err(MysqlError.noRows)
+        }
+        ok(row)
+    }
+
+    /// Runs one statement with parameters and returns the number of rows it changed
+    /// (inserted, updated, deleted; for an update, the rows it matched).
+    public fun execute(sql: String, params: [Value] = []) -> Result[Int, MysqlError] =
+        ok((self.query(sql, params)?).affected)
+
+    /// Runs statements without parameters, separated by `;` (a schema, a migration), in
+    /// one round trip; the statements after one that fails do not run.
+    public fun batch(sql: String) -> Result[(), MysqlError] {
+        let started = self.now()
+        self.w.out.truncate(0)
+        self.w.open(0)
+        self.w.byte(wire.COM_QUERY)
+        self.w.bytes(sql.bytes())
+        self.w.finish()
+        self.send(self.w.out)?
+        var n = 0
+        var failure: MysqlError? = nil
+        loop {
+            when self.skipResult() {
+                ok(k) -> { n = k }
+                err(e) -> {
+                    failure = some(e)
+                    break
+                }
+            }
+            if self.status & wire.STATUS_MORE_RESULTS == 0 {
+                break
+            }
+        }
+        if let some(e) = failure {
+            if e.code() == 0 {
+                return err(e)
+            }
+            self.log(sql, 0, started, 0, e.message())
+            return err(e)
+        }
+        self.log(sql, 0, started, n, "")
+        ok(())
+    }
+
+    /// Whether the server answers: sends it a `COM_PING`.
+    public fun ping() -> Result[(), MysqlError] {
+        self.w.out.truncate(0)
+        self.w.open(0)
+        self.w.byte(wire.COM_PING)
+        self.w.finish()
+        self.send(self.w.out)?
+        let _ = self.skipResult()?
+        ok(())
+    }
+
+    /// Makes `name` the database of the connection (`USE name`). The statements kept
+    /// prepared are forgotten: they named tables of the old one.
+    public fun use(name: String) -> Result[(), MysqlError] {
+        self.w.out.truncate(0)
+        self.w.open(0)
+        self.w.byte(wire.COM_INIT_DB)
+        self.w.bytes(name.bytes())
+        self.w.finish()
+        self.send(self.w.out)?
+        let _ = self.skipResult()?
+        for (_, st) in self.stmts {
+            self.closeStmt(st.id)
+        }
+        self.stmts = [:]
+        self.lastSql = ""
+        self.lastSt = nil
+        ok(())
+    }
+
+    // ---------- pipelines ----------
+
+    /// Runs the statements of `p` in one round trip: all are sent before the first
+    /// reply is read. Each takes effect by itself (MySQL has no pipeline that undoes
+    /// the rest: run it inside [Client.transaction] for that); after one that fails the
+    /// others still run, and the first error is returned.
+    ///
+    /// @return the result of each statement, in order.
+    public fun pipeline(p: Pipeline) -> Result[[Rows], MysqlError] {
+        if p.sqls.isEmpty {
+            return ok([])
+        }
+        self.pipelined { w ->
+            for i in 0..<p.sqls.count {
+                w.add(p.sqls[i], p.params[i])
+            }
+            ok(())
+        }
+    }
+
+    /// Runs the statements `body` adds, in one round trip, like [Client.pipeline]; but
+    /// each statement goes to the server as soon as it is added, so the server works on
+    /// the first ones while the rest are made. For many statements whose values are
+    /// computed in a loop, it is faster than building a [Pipeline] first.
+    ///
+    /// ```
+    /// let results = db.pipelined { p ->
+    ///     for item in items {
+    ///         p.add("insert into items values (?, ?)", [Value.int(item.id), Value.text(item.name)])
+    ///     }
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// Each statement takes effect by itself: when `body` returns an error, or a
+    /// statement fails, the others that were added already still run (wrap it in
+    /// [Client.transaction] to undo them). The first error is returned.
+    ///
+    /// @return the result of each statement, in order.
+    public fun pipelined(body: (PipelineWriter) -> Result[(), MysqlError]) -> Result[[Rows], MysqlError] {
+        if self.broken != "" {
+            return err(MysqlError.io(self.broken))
+        }
+        let started = self.now()
+        self.w.out.truncate(0)
+        self.sts.truncate(0)
+        self.results.truncate(0)
+        self.failure = nil
+        self.streamOff = 0
+        self.streamed = false
+        let pw = PipelineWriter(db=self)
+        var failure = body(pw).err()
+        if failure == nil {
+            failure = pw.failure
+        }
+        // what was sent is answered whatever came of `body`: the connection stays in step
+        let done = self.finishPipeline()
+        let label = "pipeline of {pw.count}"
+        self.sts.truncate(0)
+        let rs = self.results
+        self.results = []
+        if let err(e) = done {
+            self.log(label, 0, started, 0, e.message())
+            return err(e)
+        }
+        if failure == nil {
+            failure = self.failure
+        }
+        self.failure = nil
+        if let some(f) = failure {
+            self.log(label, 0, started, 0, f.message())
+            return err(f)
+        }
+        var n = 0
+        for x in rs {
+            n += x.affected
+        }
+        self.log(label, 0, started, n, "")
+        ok(rs)
+    }
+
+    /// Sends what is not sent yet and reads the answers to all statements added.
+    fun finishPipeline() -> Result[(), MysqlError] {
+        self.pump(true)?
+        while self.results.count < self.sts.count {
+            let st = self.sts[self.results.count]
+            when self.readResult(st, nil) {
+                ok(r) -> self.results.append(r)
+                err(e) -> {
+                    if e.code() == 0 {
+                        return err(e)
+                    }
+                    st.sig = -1
+                    if self.failure == nil {
+                        self.failure = some(e)
+                    }
+                    self.results.append(Rows())
+                }
+            }
+        }
+        ok(())
+    }
+
+    /// [PipelineWriter.add]: writes the statement, and sends what is written once it is
+    /// enough (a first part soon, so that the server starts).
+    fun streamAdd(sql: String, params: [Value]) -> Result[(), MysqlError] {
+        if self.broken != "" {
+            return err(MysqlError.io(self.broken))
+        }
+        var st: Stmt? = nil
+        if sql == self.lastSql {
+            st = self.lastSt
+        } else {
+            st = self.stmts.get(sql)
+        }
+        let known = st else {
+            // a statement not prepared yet needs its id: the answers to what was sent
+            // come first
+            self.finishPipeline()?
+            let s = self.stmtFor(sql)?
+            return self.streamEncode(s, params)
+        }
+        self.clock += 1
+        known.used = self.clock
+        self.lastSql = sql
+        self.lastSt = some(known)
+        self.streamEncode(known, params)
+    }
+
+    fun streamEncode(st: Stmt, params: [Value]) -> Result[(), MysqlError] {
+        if params.count != st.nparams {
+            return err(MysqlError.decode("{params.count} values for the {st.nparams} `?` of the statement"))
+        }
+        self.encodeExec(st, params)
+        self.sts.append(st)
+        let waiting = self.w.out.count - self.streamOff
+        if waiting >= (if self.streamed { 4096 } else { 1024 }) {
+            self.streamed = true
+            return self.pump(false)
+        }
+        ok(())
+    }
+
+    /// Sends what is written and not sent yet, reading the replies that arrive
+    /// meanwhile (the server may wait for them to be read before it takes more).
+    /// With `all` false it returns as soon as the connection takes no more, unless
+    /// more than 1 MiB waits; with `all` it returns once everything is sent.
+    fun pump(all: Bool) -> Result[(), MysqlError] {
+        while self.w.out.count > self.streamOff {
+            let n = when self.ioTrySend(self.w.out, from=self.streamOff) {
+                ok(n) -> n
+                err(e) -> return err(self.fail(e.message()))
+            }
+            self.streamOff += n
+            self.awaiting = true
+            if self.streamOff == self.w.out.count {
+                self.w.out.truncate(0)
+                self.streamOff = 0
+                return ok(())
+            }
+            if self.streamOff >= 1048576 {
+                self.w.out = self.w.out[self.streamOff:]
+                self.streamOff = 0
+            }
+            var read = false
+            loop {
+                when self.ioTryReadInto(&self.buf) {
+                    ok(some(0)) -> return err(self.fail("the server closed the connection"))
+                    ok(some(_)) -> { read = true }
+                    ok(nil) -> break
+                    err(e) -> return err(self.fail(e.message()))
+                }
+            }
+            if !all && self.w.out.count - self.streamOff < 1048576 {
+                return ok(())
+            }
+            if n == 0 && !read {
+                if let err(e) = self.ioWait(read=true, write=true) {
+                    return err(self.fail(e.message()))
+                }
+            }
+        }
+        ok(())
+    }
+
+    // ---------- bulk loading ----------
+
+    /// Runs a `LOAD DATA LOCAL INFILE` statement, with the data that `body` writes as
+    /// the file: `w.text`, `w.int`, … and `w.endRow()` ([LoadWriter]), or raw bytes
+    /// with `w.raw`. The data is sent while `body` writes it. The server must allow it
+    /// (`local_infile=ON`); the client answers a request for a file only here.
+    ///
+    /// ```
+    /// db.loadData("load data local infile 'rows' into table item character set binary " +
+    ///     "fields terminated by '\t' escaped by '\\\\' lines terminated by '\n' (id, name)") { w ->
+    ///     w.raw("1\talpha\n2\tbeta\n".bytes())
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// @return the rows loaded.
+    public fun loadData(sql: String, body: (LoadWriter) -> Result[(), MysqlError]) -> Result[Int, MysqlError] {
+        let started = self.now()
+        if self.broken != "" {
+            return err(MysqlError.io(self.broken))
+        }
+        self.w.out.truncate(0)
+        self.w.open(0)
+        self.w.byte(wire.COM_QUERY)
+        self.w.bytes(sql.bytes())
+        self.w.finish()
+        self.send(self.w.out)?
+        let (s, e) = self.frame(false)?
+        let kind = self.buf[s]
+        if kind == 255 {
+            let e2 = serverError(self.buf, s, e)
+            self.compact()
+            self.log(sql, 0, started, 0, e2.message())
+            return err(e2)
+        }
+        if kind != 251 {
+            self.compact()
+            return err(self.protocolError("the statement did not ask for a file: it is not a LOAD DATA LOCAL INFILE"))
+        }
+        self.compact()
+        let lw = LoadWriter(db=self, seq=self.seq + 1)
+        let failure = body(lw).err()
+        lw.finish()
+        if let some(f) = lw.failed {
+            return err(self.fail(f))
+        }
+        var result = self.skipResult()
+        if let some(f) = failure {
+            if result.isOk() {
+                result = err(f)
+            }
+        }
+        when result {
+            ok(n) -> {
+                self.log(sql, 0, started, n, "")
+                ok(n)
+            }
+            err(x) -> {
+                self.log(sql, 0, started, 0, x.message())
+                err(x)
+            }
+        }
+    }
+
+    /// Loads rows into `table` (columns `columns`) with `LOAD DATA LOCAL INFILE`: `body`
+    /// writes each row's values in column order with `w.int`, `w.text`, `w.double`,
+    /// `w.bool`, `w.bytes`, `w.null`, then `w.endRow()`. It is the fastest way to put
+    /// many rows in; the server must allow it (`local_infile=ON`).
+    ///
+    /// ```
+    /// db.loadRows("item", ["id", "name"]) { w ->
+    ///     for i in 0..<100000 {
+    ///         w.int(i)
+    ///         w.text("item {i}")
+    ///         w.endRow()
+    ///     }
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// @return the rows loaded.
+    public fun loadRows(table: String, columns: [String], body: (LoadWriter) -> Result[(), MysqlError]) -> Result[Int, MysqlError] {
+        var names: [String] = []
+        for c in columns {
+            names.append(quoteIdent(c))
+        }
+        let sql = "LOAD DATA LOCAL INFILE 'suraes' INTO TABLE {quoteIdent(table)} CHARACTER SET binary " +
+            "FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' LINES TERMINATED BY '\\n' ({names.join(", ")})"
+        self.loadData(sql, body)
+    }
+
+    /// [Client.loadRows] with the rows given as values.
+    public fun loadIn(table: String, columns: [String], rows: [[Value]]) -> Result[Int, MysqlError] {
+        self.loadRows(table, columns) { w ->
+            for row in rows {
+                for v in row {
+                    w.value(v)
+                }
+                w.endRow()
+            }
+            ok(())
+        }
+    }
+
+    // ---------- transactions ----------
+
+    /// Starts a transaction.
+    public fun begin() -> Result[(), MysqlError] = self.batch("START TRANSACTION")
+
+    /// Commits the transaction.
+    public fun commit() -> Result[(), MysqlError] = self.batch("COMMIT")
+
+    /// Rolls the transaction back.
+    public fun rollback() -> Result[(), MysqlError] = self.batch("ROLLBACK")
+
+    /// Marks a point inside the transaction to roll back to ([Client.rollbackTo]).
+    public fun savepoint(name: String) -> Result[(), MysqlError] = self.batch("SAVEPOINT {quoteIdent(name)}")
+
+    /// Undoes what the transaction did since the savepoint, which stays.
+    public fun rollbackTo(name: String) -> Result[(), MysqlError] =
+        self.batch("ROLLBACK TO SAVEPOINT {quoteIdent(name)}")
+
+    /// Forgets the savepoint, keeping what was done since.
+    public fun release(name: String) -> Result[(), MysqlError] = self.batch("RELEASE SAVEPOINT {quoteIdent(name)}")
+
+    /// Runs `body` in a transaction: it commits when `body` returns `ok`, and rolls back
+    /// when it returns `err`. Inside another transaction it uses a savepoint, so an
+    /// inner failure undoes only the inner part. (A statement that changes the schema
+    /// commits the transaction by itself in MySQL.)
+    ///
+    /// @return what `body` returned, or the error of the commit.
+    public fun transaction[T](body: (Client) -> Result[T, MysqlError]) -> Result[T, MysqlError] {
+        let nested = self.inTransaction()
+        let sp = "suraes_sp_{self.savepoints}"
+        if nested {
+            self.savepoints += 1
+            self.savepoint(sp)?
+        } else {
+            self.begin()?
+        }
+        let r = body(self)
+        if nested {
+            self.savepoints -= 1
+        }
+        when r {
+            ok(v) -> {
+                if nested {
+                    self.release(sp)?
+                } else {
+                    self.commit()?
+                }
+                ok(v)
+            }
+            err(e) -> {
+                if nested {
+                    let _ = self.rollbackTo(sp)
+                    let _ = self.release(sp)
+                } else {
+                    let _ = self.rollback()
+                }
+                err(e)
+            }
+        }
+    }
+
+    /// Whether a transaction is open (begun and not yet committed or rolled back).
+    public fun inTransaction() -> Bool = self.status & wire.STATUS_IN_TRANS != 0
+
+    // ---------- migrations ----------
+
+    fun migrationTable() -> Result[(), MysqlError] =
+        self.batch("CREATE TABLE IF NOT EXISTS suraes_migrations (version BIGINT NOT NULL PRIMARY KEY, " +
+            "name VARCHAR(255) NOT NULL, checksum CHAR(64) NOT NULL, " +
+            "applied_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))")
+
+    fun applied() -> Result[[Int: (String, String, String)], MysqlError] {
+        var out: [Int: (String, String, String)] = [:]
+        let rs = self.query("SELECT version, name, checksum, CAST(applied_at AS CHAR) AS at_time FROM suraes_migrations ORDER BY version")?
+        for r in rs.rows() {
+            out[r.int("version")?] = (r.text("name")?, r.text("checksum")?, r.text("at_time")?)
+        }
+        ok(out)
+    }
+
+    /// Runs `body` while holding the migration lock, so two programs that start at once
+    /// do not both migrate.
+    fun locked[T](body: () -> Result[T, MysqlError]) -> Result[T, MysqlError] {
+        let got = (self.queryRow("SELECT GET_LOCK('suraes_migrations', 60) AS got")?).get("got")?
+        if got != some("1") {
+            return err(MysqlError.migration("another program holds the migration lock"))
+        }
+        let r = body()
+        let _ = self.query("SELECT RELEASE_LOCK('suraes_migrations')")
+        r
+    }
+
+    /// Applies the migrations in `dir` that are not applied yet, in order of their
+    /// numbers, each in its own transaction (unless its first line is
+    /// `-- no transaction`; a statement that changes the schema commits by itself in
+    /// MySQL, so such a migration is not undone as a whole when it fails). Files are
+    /// named `001_create_users.up.sql`, with an optional `001_create_users.down.sql`
+    /// that undoes it ([Client.rollbackMigrations]).
+    ///
+    /// @return the names of the migrations applied now; `err(.migration(…))` when an
+    ///   applied migration's file was changed since.
+    public fun migrate(dir: String = "migrations") -> Result[[String], MysqlError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(MysqlError.migration(why))
+        }
+        self.migrateList(list)
+    }
+
+    /// [Client.migrate] with the migrations given in the program (so that one binary
+    /// carries its schema).
+    public fun migrateList(list: [migrate.Migration]) -> Result[[String], MysqlError] {
+        self.migrationTable()?
+        self.locked {
+            let done = self.applied()?
+            var ran: [String] = []
+            for m in list {
+                let sum = migrate.checksum(m.up)
+                if let some((name, old, _)) = done.get(m.version) {
+                    if old != sum {
+                        return err(MysqlError.migration("{m.version}_{name} was changed after it was applied"))
+                    }
+                    continue
+                }
+                let label = "{m.version}_{m.name}"
+                let record = [Value.int(m.version), Value.text(m.name), Value.text(sum)]
+                let insert = "INSERT INTO suraes_migrations (version, name, checksum) VALUES (?, ?, ?)"
+                if migrate.outsideTransaction(m.up) {
+                    if let err(e) = self.batch(m.up) {
+                        return err(MysqlError.migration("{label}: {e.message()}"))
+                    }
+                    self.execute(insert, record)?
+                } else {
+                    let r = self.transaction { db ->
+                        db.batch(m.up)?
+                        db.execute(insert, record)
+                    }
+                    if let err(e) = r {
+                        return err(MysqlError.migration("{label}: {e.message()}"))
+                    }
+                }
+                ran.append(label)
+            }
+            ok(ran)
+        }
+    }
+
+    /// Undoes the last `steps` applied migrations with their `.down.sql` files, newest
+    /// first.
+    ///
+    /// @return the names of the migrations rolled back.
+    public fun rollbackMigrations(dir: String = "migrations", steps: Int = 1) -> Result[[String], MysqlError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(MysqlError.migration(why))
+        }
+        self.rollbackList(list, steps=steps)
+    }
+
+    /// [Client.rollbackMigrations] with the migrations given in the program.
+    public fun rollbackList(list: [migrate.Migration], steps: Int = 1) -> Result[[String], MysqlError] {
+        self.migrationTable()?
+        var byVersion: [Int: migrate.Migration] = [:]
+        for m in list {
+            byVersion[m.version] = m
+        }
+        self.locked {
+            let done = self.applied()?
+            var versions: [Int] = []
+            for (v, _) in done {
+                versions.append(v)
+            }
+            let newest = versions.sorted().reversed()
+            var undone: [String] = []
+            for v in newest {
+                if undone.count >= steps {
+                    break
+                }
+                let (name, _, _) = done[v]
+                let label = "{v}_{name}"
+                let m = byVersion.get(v) else {
+                    return err(MysqlError.migration("{label} is applied but its file is gone"))
+                }
+                if m.down == "" {
+                    return err(MysqlError.migration("{label} has no .down.sql"))
+                }
+                let remove = "DELETE FROM suraes_migrations WHERE version = ?"
+                if migrate.outsideTransaction(m.down) {
+                    if let err(e) = self.batch(m.down) {
+                        return err(MysqlError.migration("{label}: {e.message()}"))
+                    }
+                    self.execute(remove, [Value.int(v)])?
+                } else {
+                    let r = self.transaction { db ->
+                        db.batch(m.down)?
+                        db.execute(remove, [Value.int(v)])
+                    }
+                    if let err(e) = r {
+                        return err(MysqlError.migration("{label}: {e.message()}"))
+                    }
+                }
+                undone.append(label)
+            }
+            ok(undone)
+        }
+    }
+
+    /// Each migration in `dir` and whether it is applied.
+    public fun migrationStatus(dir: String = "migrations") -> Result[[MigrationState], MysqlError] {
+        let list = when migrate.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(MysqlError.migration(why))
+        }
+        self.migrationTable()?
+        let done = self.applied()?
+        var out: [MigrationState] = []
+        for m in list {
+            if let some((_, _, at)) = done.get(m.version) {
+                out.append(MigrationState(version=m.version, name=m.name, applied=true, appliedAt=at))
+            } else {
+                out.append(MigrationState(version=m.version, name=m.name, applied=false))
+            }
+        }
+        ok(out)
+    }
+
+    // ---------- the log ----------
+
+    /// Calls `f` after each statement with what ran, how long it took, and its rows or
+    /// error: `db.onQuery { e -> if e.seconds > 0.1 { print(e) } }` logs the slow ones.
+    public fun onQuery(f: (QueryEvent) -> ()) {
+        self.logger = some(f)
+    }
+
+    // ---------- the server ----------
+
+    /// What another task needs to cancel this client's running statement.
+    public fun cancelToken() -> CancelToken = CancelToken(settings=self.settings, threadId=self.threadId)
+
+    /// The server's version, like `8.0.40`.
+    public fun serverVersion() -> String = self.version
+
+    /// The server's id of this connection (what `CONNECTION_ID()` and `SHOW PROCESSLIST`
+    /// show).
+    public fun connectionId() -> Int = self.threadId
+
+    /// Whether a connection that was not used for a while can still be used: looks,
+    /// without waiting, at what the server sent meanwhile. A server that closed the
+    /// connection (a restart, `wait_timeout`, `KILL`, a proxy) leaves it closed.
+    fun alive() -> Bool {
+        if self.broken != "" {
+            return false
+        }
+        loop {
+            when self.ioTryReadInto(&self.buf, max=self.readSize) {
+                ok(some(0)) -> {
+                    let _ = self.fail("the server closed the connection")
+                    return false
+                }
+                ok(some(_)) -> {}
+                ok(nil) -> break
+                err(e) -> {
+                    let _ = self.fail(e.message())
+                    return false
+                }
+            }
+        }
+        if self.buf.count > self.pos {
+            // the server sent something nobody asked for: an error that ends the session
+            let _ = self.fail("the server ended the session")
+            return false
+        }
+        true
+    }
+
+    /// Closes the connection. Further calls fail with `.io`.
+    public fun close() {
+        if self.broken == "" {
+            var w = Writer()
+            w.open(0)
+            w.byte(wire.COM_QUIT)
+            w.finish()
+            let _ = self.ioWrite(w.out)
+            self.broken = "the client was closed"
+            self.ioClose()
+        }
+    }
+}
+
+/// The statements of a pipeline that go to the server while they are added
+/// ([Client.pipelined]).
+public class PipelineWriter {
+    db: Client
+    count: Int = 0
+    failure: MysqlError? = nil
+
+    /// Adds a statement with its parameters (a `?` for each). It is written now, and
+    /// sent as soon as there are enough statements to send, so the server starts on
+    /// them while the next ones are added.
+    public fun add(sql: String, params: [Value] = []) {
+        if self.failure != nil {
+            return
+        }
+        if let err(e) = self.db.streamAdd(sql, params) {
+            self.failure = some(e)
+        }
+        self.count += 1
+    }
+}
+
+/// Writes the rows of a `LOAD DATA` ([Client.loadRows], [Client.loadData]): the values
+/// of a row in column order, then [LoadWriter.endRow].
+public class LoadWriter {
+    db: Client
+    /// The sequence id of the next packet.
+    seq: Int
+    /// The packet being filled: its header comes first.
+    out: [UInt8] = [0, 0, 0, 0]
+    /// The bytes written before they are sent: a first part soon, so that the server
+    /// starts, then bigger ones.
+    limit: Int = 8192
+    /// Whether the next value starts a row.
+    first: Bool = true
+    failed: String? = nil
+
+    /// Sends the packet being filled.
+    fun flush() {
+        let n = self.out.count - 4
+        if n == 0 || self.failed != nil {
+            return
+        }
+        self.out[0] = UInt8(n & 255)
+        self.out[1] = UInt8((n >> 8) & 255)
+        self.out[2] = UInt8((n >> 16) & 255)
+        self.out[3] = UInt8(self.seq & 255)
+        self.seq += 1
+        if let err(e) = self.db.ioWrite(self.out) {
+            self.failed = some(e.message())
+        }
+        self.db.awaiting = true
+        self.out.truncate(4)
+        self.limit = 262144
+    }
+
+    /// Sends what is written, and ends the file with an empty packet.
+    fun finish() {
+        self.flush()
+        if self.failed == nil {
+            var tail: [UInt8] = []
+            tail.append(0)
+            tail.append(0)
+            tail.append(0)
+            tail.append(UInt8(self.seq & 255))
+            if let err(e) = self.db.ioWrite(tail) {
+                self.failed = some(e.message())
+            }
+            self.db.awaiting = true
+        }
+    }
+
+    /// Writes bytes as they are: the file of [Client.loadData].
+    public fun raw(bs: [UInt8]) {
+        var at = 0
+        while at < bs.count {
+            let amount = (bs.count - at).min(wire.MAX_PACKET - (self.out.count - 4))
+            self.out.addAll(bs[at:at + amount])
+            at += amount
+            if self.out.count - 4 >= self.limit {
+                self.flush()
+            }
+        }
+    }
+
+    fun sep() {
+        if self.first {
+            self.first = false
+        } else {
+            self.out.append(9)
+        }
+    }
+
+    /// An integer.
+    public fun int(n: Int) {
+        self.sep()
+        // the digits go straight in, without a text per number (the smallest Int has no
+        // positive twin, and takes the long way)
+        if n > -9223372036854775807 {
+            self.decimal(n, 0)
+        } else {
+            self.out.addAll(n.toString().bytes())
+        }
+    }
+
+    /// A floating-point number.
+    public fun double(d: Double) {
+        self.sep()
+        if !d.isFinite() {
+            if self.failed == nil {
+                self.failed = some("{d} cannot be loaded into a MySQL column")
+            }
+            return
+        }
+        if let some((m, k)) = shortDecimal(d) {
+            // the digits of a number with few decimals are written without making a text
+            // of it (the shortest text that reads back is slow to find)
+            self.decimal(m, k)
+            return
+        }
+        self.out.addAll(d.toString().bytes())
+    }
+
+    /// `m / 10^k`, written in decimal.
+    fun decimal(m: Int, k: Int) {
+        var x = m
+        if x < 0 {
+            self.out.append(45)
+            x = -x
+        }
+        let at = self.out.count
+        // the digits, last first, then reversed in place
+        var digits = 0
+        while x > 0 || digits <= k {
+            if digits == k && k > 0 {
+                self.out.append(46)
+            }
+            self.out.append(UInt8(48 + x % 10))
+            x /= 10
+            digits += 1
+        }
+        var i = at
+        var j = self.out.count - 1
+        while i < j {
+            let t = self.out[i]
+            self.out[i] = self.out[j]
+            self.out[j] = t
+            i += 1
+            j -= 1
+        }
+    }
+
+    /// A boolean (`1` or `0`).
+    public fun bool(b: Bool) {
+        self.sep()
+        self.out.append(if b { 49 } else { 48 })
+    }
+
+    /// `NULL`.
+    public fun null() {
+        self.sep()
+        self.out.append(92)
+        self.out.append(78)
+    }
+
+    fun escaped(bs: [UInt8]) {
+        for b in bs {
+            if b == 9 {
+                self.out.append(92)
+                self.out.append(116)
+            } else if b == 10 {
+                self.out.append(92)
+                self.out.append(110)
+            } else if b == 13 {
+                self.out.append(92)
+                self.out.append(114)
+            } else if b == 92 {
+                self.out.append(92)
+                self.out.append(92)
+            } else if b == 0 {
+                self.out.append(92)
+                self.out.append(48)
+            } else {
+                self.out.append(b)
+            }
+        }
+    }
+
+    /// Text.
+    public fun text(s: String) {
+        self.sep()
+        // copied as it is (no list is made of it), then escaped only if a byte needs it
+        let at = self.out.count
+        self.out.addAll(s.bytes())
+        if self.needsEscape(at) {
+            self.out.truncate(at)
+            self.escaped(s.bytes())
+        }
+    }
+
+    /// Whether `out` from `at` on has a byte that is written with a backslash.
+    fun needsEscape(at: Int) -> Bool {
+        for j in at..<self.out.count {
+            let b = self.out[j]
+            if b == 92 || (b < 14 && (b == 9 || b == 10 || b == 13 || b == 0)) {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Bytes (a `blob`).
+    public fun bytes(b: [UInt8]) {
+        self.sep()
+        let at = self.out.count
+        self.out.addAll(b)
+        if self.needsEscape(at) {
+            self.out.truncate(at)
+            self.escaped(b)
+        }
+    }
+
+    /// A [Value].
+    public fun value(v: Value) {
+        when v {
+            .null -> self.null()
+            .bool(b) -> self.bool(b)
+            .int(n) -> self.int(n)
+            .double(d) -> self.double(d)
+            .text(s) -> self.text(s)
+            .bytes(b) -> self.bytes(b)
+        }
+    }
+
+    /// Ends the row: the next value starts a new one.
+    public fun endRow() {
+        self.out.append(10)
+        self.first = true
+        if self.out.count - 4 >= self.limit {
+            self.flush()
+        }
+    }
+}
+
+/// Notes the binary rows in `d` from `from` on, a whole packet each, in `cur`: where each
+/// value lies, and the value of each number. It stops at a packet that is not a row, or
+/// not all here; the position after the last row noted. A row that does not match the
+/// columns sets `cur.mismatch`.
+fun noteRows(d: [UInt8], from: Int, inout cur: Pending, inout cells: [Int]) -> Int {
+    let lay = cur.lay
+    let n = lay.columns.count
+    let modes = lay.modes
+    let ords = lay.textOrd
+    let bmLen = (n + 9) >> 3
+    let total = d.count
+    var at = from
+    while at + 5 <= total {
+        let len = Int(d[at]) | (Int(d[at + 1]) << 8) | (Int(d[at + 2]) << 16)
+        let s = at + 4
+        let e = s + len
+        if len >= wire.MAX_PACKET || e > total || d[s] != 0 {
+            break
+        }
+        let bm = s + 1
+        var p = bm + bmLen
+        if p > e {
+            cur.mismatch = true
+            return at
+        }
+        // most rows have no NULL: the bitmap is read once for them
+        var nulls = false
+        for j in bm..<bm + bmLen {
+            if d[j] != 0 {
+                nulls = true
+            }
+        }
+        for k in 0..<n {
+            let bit = k + 2
+            if nulls && ((Int(d[bm + (bit >> 3)]) >> (bit & 7)) & 1) != 0 {
+                cells.append(-1)
+                cells.append(-1)
+                if ords[k] >= 0 && !cur.badText {
+                    cur.strs.append("")
+                }
+                continue
+            }
+            let m = modes[k]
+            if m <= M_LEN_TEXT {
+                var l = Int(d[p])
+                var st = p + 1
+                if l >= 251 {
+                    let (l2, next) = lenAt(d, p) else {
+                        cur.mismatch = true
+                        return at
+                    }
+                    l = l2
+                    st = next
+                }
+                if st + l > e {
+                    cur.mismatch = true
+                    return at
+                }
+                cells.append(st)
+                cells.append(st + l)
+                if m == M_LEN_TEXT && !cur.badText {
+                    var bad = false
+                    let v = net.textOr(d, st, st + l, &bad)
+                    if bad {
+                        cur.badText = true
+                    }
+                    cur.strs.append(v)
+                }
+                p = st + l
+            } else if m == M_I32 {
+                if p + 4 > e {
+                    cur.mismatch = true
+                    return at
+                }
+                // read here, not through int32At: a call per value costs more than the value
+                let v = Int(d[p]) | (Int(d[p + 1]) << 8) | (Int(d[p + 2]) << 16) | (Int(d[p + 3]) << 24)
+                cells.append(p)
+                cells.append(if v >= 2147483648 { v - 4294967296 } else { v })
+                p += 4
+            } else if m == M_I64 || m == M_F64 {
+                if p + 8 > e {
+                    cur.mismatch = true
+                    return at
+                }
+                cells.append(p)
+                cells.append(Int(d[p]) | (Int(d[p + 1]) << 8) | (Int(d[p + 2]) << 16) | (Int(d[p + 3]) << 24) |
+                    (Int(d[p + 4]) << 32) | (Int(d[p + 5]) << 40) | (Int(d[p + 6]) << 48) | (Int(d[p + 7]) << 56))
+                p += 8
+            } else if m == M_I8 || m == M_U8 {
+                if p + 1 > e {
+                    cur.mismatch = true
+                    return at
+                }
+                let v = Int(d[p])
+                cells.append(p)
+                cells.append(if m == M_I8 && v >= 128 { v - 256 } else { v })
+                p += 1
+            } else if m == M_I16 || m == M_U16 {
+                if p + 2 > e {
+                    cur.mismatch = true
+                    return at
+                }
+                let v = int16At(d, p)
+                cells.append(p)
+                cells.append(if m == M_I16 && v >= 32768 { v - 65536 } else { v })
+                p += 2
+            } else if m == M_U32 || m == M_F32 {
+                if p + 4 > e {
+                    cur.mismatch = true
+                    return at
+                }
+                cells.append(p)
+                cells.append(if m == M_U32 { int32At(d, p) } else { floatBits(int32At(d, p)) })
+                p += 4
+            } else {
+                cur.mismatch = true
+                return at
+            }
+        }
+        if p != e {
+            cur.mismatch = true
+            return at
+        }
+        cur.count += 1
+        at = e
+    }
+    at
+}
+
+/// Notes the binary row in `d[s..<e]` in `cur`: where each value lies, and the value of
+/// each number. False when the row does not match the columns.
+fun noteRow(d: [UInt8], s: Int, e: Int, inout cur: Pending) -> Bool {
+    let lay = cur.lay
+    let n = lay.columns.count
+    let bm = s + 1
+    var at = bm + ((n + 9) >> 3)
+    if at > e {
+        return false
+    }
+    let modes = lay.modes
+    let ords = lay.textOrd
+    for k in 0..<n {
+        let bit = k + 2
+        if ((Int(d[bm + (bit >> 3)]) >> (bit & 7)) & 1) != 0 {
+            cur.cells.append(-1)
+            cur.cells.append(-1)
+            if ords[k] >= 0 && !cur.badText {
+                cur.strs.append("")
+            }
+            continue
+        }
+        let m = modes[k]
+        if m <= M_LEN_TEXT {
+            var len = Int(d[at])
+            var st = at + 1
+            if len >= 251 {
+                let (l, next) = lenAt(d, at) else {
+                    return false
+                }
+                len = l
+                st = next
+            }
+            if st + len > e {
+                return false
+            }
+            cur.cells.append(st)
+            cur.cells.append(st + len)
+            if m == M_LEN_TEXT && !cur.badText {
+                // made now, while the next rows are on their way
+                var bad = false
+                let v = net.textOr(d, st, st + len, &bad)
+                if bad {
+                    cur.badText = true
+                }
+                cur.strs.append(v)
+            }
+            at = st + len
+        } else if m == M_I32 {
+            if at + 4 > e {
+                return false
+            }
+            let v = int32At(d, at)
+            cur.cells.append(at)
+            cur.cells.append(if v >= 2147483648 { v - 4294967296 } else { v })
+            at += 4
+        } else if m == M_I64 {
+            if at + 8 > e {
+                return false
+            }
+            cur.cells.append(at)
+            cur.cells.append(int64At(d, at))
+            at += 8
+        } else if m == M_F64 {
+            if at + 8 > e {
+                return false
+            }
+            cur.cells.append(at)
+            cur.cells.append(int64At(d, at))
+            at += 8
+        } else if m == M_I8 || m == M_U8 {
+            if at + 1 > e {
+                return false
+            }
+            let v = Int(d[at])
+            cur.cells.append(at)
+            cur.cells.append(if m == M_I8 && v >= 128 { v - 256 } else { v })
+            at += 1
+        } else if m == M_I16 || m == M_U16 {
+            if at + 2 > e {
+                return false
+            }
+            let v = int16At(d, at)
+            cur.cells.append(at)
+            cur.cells.append(if m == M_I16 && v >= 32768 { v - 65536 } else { v })
+            at += 2
+        } else if m == M_U32 {
+            if at + 4 > e {
+                return false
+            }
+            cur.cells.append(at)
+            cur.cells.append(int32At(d, at))
+            at += 4
+        } else if m == M_F32 {
+            if at + 4 > e {
+                return false
+            }
+            cur.cells.append(at)
+            cur.cells.append(floatBits(int32At(d, at)))
+            at += 4
+        } else {
+            return false
+        }
+    }
+    cur.count += 1
+    at == e
+}
+
+// ---------- the pool ----------
+
+/// Connects to the server at `addr` with up to `size` connections, shared by the tasks
+/// of a program ([Pool]). The first connection is opened now, so that a wrong address
+/// or password shows here; the others when they are needed.
+///
+/// The connection parameters are those of [connect].
+///
+/// @param size the most connections open at once; a [Pool.with] past that waits for
+///   one to be given back. A caller's bug if it is less than 1.
+/// @param maxLifetime a connection opened longer ago than this many seconds is closed
+///   and opened again when it is next taken (so that, after a failover, the pool
+///   reaches the new server); 0: kept as long as it works.
+/// @param waitTimeout the most seconds a [Pool.with] waits for a connection when all
+///   are in use, then `err(.pool(…))`; 0 (the default) waits without limit.
+/// @return the pool, or the error of its first connection.
+public fun pool(addr: String = "127.0.0.1:3306", user: String = "root", password: String = "",
+    database: String = "", timeout: Double = 10.0, options: [String: String] = [:],
+    statementCache: Int = 256, readTimeout: Double = 0.0, size: Int = 10, maxLifetime: Double = 3600.0,
+    waitTimeout: Double = 0.0, sslmode: String = "preferred", sslrootcert: String = "") -> Result[Pool, MysqlError] {
+    let mode = normalMode(sslmode)
+    if mode == "" {
+        return err(MysqlError.connect("ssl-mode `{sslmode}`: not disabled, preferred, required, verify_ca or verify_identity"))
+    }
+    makePool(Settings(addr=addr, user=user, password=password, database=database, timeout=timeout,
+        options=options, statementCache=statementCache, readTimeout=readTimeout, sslmode=mode,
+        sslrootcert=sslrootcert), size, maxLifetime, waitTimeout)
+}
+
+/// [pool] with a URL of [connectUrl]'s form.
+public fun poolUrl(url: String, size: Int = 10, timeout: Double = 10.0, statementCache: Int = 256,
+    readTimeout: Double = 0.0, maxLifetime: Double = 3600.0, waitTimeout: Double = 0.0) -> Result[Pool, MysqlError] =
+        makePool(parseUrl(url, timeout, statementCache, readTimeout)?, size, maxLifetime, waitTimeout)
+
+fun makePool(s: Settings, size: Int, maxLifetime: Double, waitTimeout: Double) -> Result[Pool, MysqlError] {
+    if size < 1 {
+        panic("mysql.pool: size {size}: a pool needs at least one connection")
+    }
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for _ in 0..<size {
+        slots.append(Mutex(Slot()))
+        busy.append(Atomic(false))
+    }
+    let p = Pool(settings=s, size=size, maxLifetime=maxLifetime, waitTimeout=waitTimeout, slots=slots, busy=busy,
+        wake=Channel[Int]())
+    p.with { _ -> ok(()) }?
+    ok(p)
+}
+
+/// A connection of a [Pool], when it was opened, and when it was last given back.
+class Slot {
+    client: Client? = nil
+    opened: Double = 0.0
+    used: Double = 0.0
+}
+
+/// What a [Pool] holds at one moment ([Pool.stats]).
+public struct PoolStats {
+    /// The most connections (the pool's `size`).
+    size: Int
+    /// The connections open now, in use or not.
+    open: Int
+    /// The connections in a [Pool.with] now.
+    inUse: Int
+    /// The connections opened since the pool was made: more than `open` when some were
+    /// replaced (closed by the server, broken, or past `maxLifetime`).
+    opened: Int
+    /// How many times a [Pool.with] waited because every connection was in use.
+    waited: Int
+}
+
+/// Connections to one server, shared by the tasks of a program: each [with] takes a
+/// connection that is not in use (opening one when there are fewer than `size`), runs
+/// its closure with it, and gives it back. Made by [pool] or [poolUrl].
+///
+/// ```
+/// let db = mysql.poolUrl(env.var("DATABASE_URL") ?? "", size=8)?
+/// scope {
+///     for id in ids {
+///         spawn {
+///             db.execute("update item set seen = now() where id = ?", [mysql.Value.int(id)])
+///         }
+///     }
+/// }
+/// let items: [Item] = db.queryAs("select id, name from item")?
+/// ```
+///
+/// A connection belongs to one closure at a time, so what the closure returns should
+/// not keep a part of it: read [Rows] and [Row] into values inside the closure (or use
+/// [Client.queryAs], as [queryAs] does), since they read from objects of the connection.
+/// A connection is given back as it was
+/// taken: an open transaction is rolled back (and `with` returns `err(.pool(…))` if the
+/// closure succeeded), and [Client.onQuery] is removed. Session settings (`SET`) stay with the connection.
+///
+/// A connection that broke, that the server closed while it was not in use, or that is
+/// older than `maxLifetime` is replaced by a new one. The pool closes its connections
+/// when it is no longer used, or at [close].
+///
+/// A `with` inside another `with` of the same pool takes a second connection: with
+/// every connection in use, it waits for itself.
+public class Pool {
+    let settings: Settings
+    let size: Int
+    let maxLifetime: Double
+    let waitTimeout: Double
+    let slots: [Mutex[Slot]]
+    /// Whether each slot is taken by a [with]: taken and given back with an atomic
+    /// instruction, so that callers do not wait for each other's lock.
+    let busy: [Atomic[Bool]]
+    /// The callers that wait for a slot and have not been sent a wake-up yet ([wait]).
+    let waiting: Atomic[Int] = Atomic(0)
+    /// Wake-ups for the callers that wait: one is sent for each count taken from
+    /// [waiting], so none is lost and none is left over.
+    let wake: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nOpen: Atomic[Int] = Atomic(0)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nWaited: Atomic[Int] = Atomic(0)
+
+    /// Takes a slot not in use, the first one free, so that a quiet program keeps using
+    /// few connections; -1 when all are in use.
+    fun claim() -> Int {
+        for i in 0..<self.size {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    /// Gives slot `i` back: to a caller that waits for one, which gets it through
+    /// [wake] (so that the giver, going on, cannot amount it again first and leave the
+    /// woken caller with nothing), else to the free slots.
+    fun giveBack(i: Int) {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                break
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                self.wake.send(i)
+                return
+            }
+        }
+        // an atomic read-modify-write, not a store: a caller that counted itself in
+        // [waiting] after the look above then finds the slot free
+        let _ = self.busy[i].compareSwap(true, false)
+    }
+
+    /// Takes back this caller's count in [waiting]; when a giver took it already and
+    /// sent a slot, passes that slot on.
+    fun stopWaiting() {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                self.giveBack(self.wake.receive() ?? 0)
+                return
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                return
+            }
+        }
+    }
+
+    /// Takes a slot, waiting while all are in use (up to `waitTimeout`).
+    fun acquire() -> Result[Int, MysqlError] {
+        let first = self.claim()
+        if first >= 0 {
+            return ok(first)
+        }
+        let _ = self.nWaited.add(1)
+        let until = time.now() + self.waitTimeout
+        // counted before looking again: a slot given back after the look comes to us
+        let _ = self.waiting.add(1)
+        let i = self.claim()
+        if i >= 0 || self.closed.load() {
+            self.stopWaiting()
+            return if i >= 0 { ok(i) } else { err(MysqlError.pool("the pool is closed")) }
+        }
+        // a giver takes our count and sends us its slot
+        var got = -1
+        if self.waitTimeout <= 0.0 {
+            got = self.wake.receive() ?? -1
+        } else {
+            // a channel has no timeout: look again after a nap that grows to 1 ms
+            var nap = 0.00005
+            while got < 0 {
+                select {
+                    j = self.wake.receive() -> { got = j ?? -1 }
+                    else -> {
+                        if time.now() >= until {
+                            self.stopWaiting()
+                            return err(MysqlError.pool("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+                        }
+                        time.sleep(nap)
+                        nap = (nap * 2.0).min(0.001)
+                    }
+                }
+            }
+        }
+        if self.closed.load() {
+            // passed on: the next caller that waits learns it too
+            self.giveBack(got)
+            return err(MysqlError.pool("the pool is closed"))
+        }
+        ok(got)
+    }
+
+    /// Closes a slot's connection.
+    fun discard(s: Slot) {
+        if let some(c) = s.client {
+            c.close()
+            s.client = nil
+            let _ = self.nOpen.add(-1)
+        }
+    }
+
+    /// Runs `body` with a connection of the pool, and gives the connection back when it
+    /// returns (also when it panics). Waits while every connection is in use.
+    ///
+    /// @return what `body` returned; `err(.connect(…))` / `err(.auth(…))` when a new
+    ///   connection was needed and could not be opened; `err(.pool(…))` when the pool is
+    ///   closed, no connection was free within `waitTimeout`, or `body` left a
+    ///   transaction open.
+    public fun with[R](body: (Client) -> Result[R, MysqlError]) -> Result[R, MysqlError] {
+        if self.closed.load() {
+            return err(MysqlError.pool("the pool is closed"))
+        }
+        let i = self.acquire()?
+        defer {
+            self.giveBack(i)
+        }
+        self.slots[i].with { inout s ->
+            let now = time.now()
+            if let some(c) = s.client {
+                let old = self.maxLifetime > 0.0 && now - s.opened > self.maxLifetime
+                // looking costs a call to the system: only after a second unused
+                if old || c.broken != "" || now - s.used > 1.0 && !c.alive() {
+                    self.discard(s)
+                } else if c.inTransaction() && c.rollback().isErr() {
+                    // left so by a closure that panicked
+                    self.discard(s)
+                }
+            }
+            if s.client == nil {
+                let c = open(self.settings)?
+                // a pool serves several tasks: a read that spins before it sleeps
+                // ([Client.fill]) takes the processor from them and from the server
+                c.spin = 0.0
+                s.client = some(c)
+                s.opened = now
+                let _ = self.nOpen.add(1)
+                let _ = self.nOpened.add(1)
+            }
+            let c = s.client ?? panic("pool: no connection")
+            var r = body(c)
+            c.logger = nil
+            if c.broken == "" && c.inTransaction() {
+                let _ = c.rollback()
+                if r.isOk() {
+                    r = err(MysqlError.pool("the closure left a transaction open; it was rolled back"))
+                }
+            }
+            if c.broken != "" || self.closed.load() {
+                self.discard(s)
+            } else {
+                s.used = time.now()
+            }
+            r
+        }
+    }
+
+    /// Runs `body` in a transaction ([Client.transaction]) on a connection of the pool.
+    public fun transaction[T](body: (Client) -> Result[T, MysqlError]) -> Result[T, MysqlError] =
+        self.with { db -> db.transaction(body) }
+
+    /// [Client.execute] on a connection of the pool.
+    public fun execute(sql: String, params: [Value] = []) -> Result[Int, MysqlError] =
+        self.with { db -> db.execute(sql, params) }
+
+    /// [Client.batch] on a connection of the pool.
+    public fun batch(sql: String) -> Result[(), MysqlError] = self.with { db -> db.batch(sql) }
+
+    /// [Client.queryAs] on a connection of the pool.
+    public fun queryAs[T: record.Record](sql: String, params: [Value] = []) -> Result[[T], MysqlError] =
+        self.with { db -> db.queryAs(sql, params) }
+
+    /// How many connections are open, in use, and were opened, and how often a caller
+    /// waited.
+    public fun stats() -> PoolStats =
+        PoolStats(size=self.size, open=self.nOpen.load(), inUse=self.busy.filter { b -> b.load() }.count,
+            opened=self.nOpened.load(), waited=self.nWaited.load())
+
+    /// Closes the connections not in use now, and each one in use when it is given
+    /// back. A [with] after this returns `err(.pool(…))`. Closing a closed pool does
+    /// nothing.
+    public fun close() {
+        self.closed.store(true)
+        // each slot given back goes to a caller that waits, which sees the pool closed
+        // and passes it on
+        for i in 0..<self.size {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s -> self.discard(s) }
+                self.giveBack(i)
+            }
+        }
+    }
+}

@@ -5,7 +5,7 @@ follows the suraes website: ink, a brass glow, a fading dot grid, large type.
     python3 assets/make_assets.py
 
 The suraes mark is suraes's own (docs/design/logo.md in the suraes repository). The
-PostgreSQL and Redis icons are from Simple Icons (CC0); the names and logos are
+PostgreSQL, MySQL and Redis icons are from Simple Icons (CC0); the names and logos are
 trademarks of their owners, used here only to say what each package talks to.
 """
 import os
@@ -23,10 +23,11 @@ MARK_B = "M15 31H46M54 70.5H86.5"
 BRANDS = {
     "postgres": ("#4169E1", "#7f9cf5", None),
     "redis": ("#FF4438", "#ff6a5f", None),
+    "mysql": ("#4479A1", "#6fa3c7", None),
 }
 
 # the version each package's banner shows
-VERSIONS = {"postgres": "0.2.0", "redis": "0.2.0"}
+VERSIONS = {"postgres": "0.2.0", "redis": "0.2.0", "mysql": "0.2.0"}
 
 
 def brand_path(name):
@@ -160,12 +161,12 @@ def root_banner(dark):
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'No C library, no OpenSSL, faster than the clients of C, Rust and Go.</text>')
-    s = 150
-    for i, (pkg, product) in enumerate([("postgres", "PostgreSQL"), ("redis", "Redis")]):
-        x = 852 + i * 196
-        out.append(tile(x, 146, s, t))
-        out.append(brand(pkg, x + 33, 179, 84, t))
-        out.append(caption(x + s / 2, 146 + s + 40, product, t))
+    s = 122
+    for i, (pkg, product) in enumerate([("postgres", "PostgreSQL"), ("mysql", "MySQL"), ("redis", "Redis")]):
+        x = 828 + i * 148
+        out.append(tile(x, 156, s, t))
+        out.append(brand(pkg, x + 27, 183, 68, t))
+        out.append(caption(x + s / 2, 156 + s + 38, product, t))
     out.append('</svg>')
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
@@ -180,7 +181,9 @@ def icon(pkg):
 # the language of each client, named as in suraes's own benchmarks
 LANG = {"hiredis": "C", "libpq": "C", "redis-rs": "Rust", "tokio-postgres": "Rust", "deadpool": "Rust",
         "go-redis": "Go", "pgx": "Go", "pgxpool": "Go", "ioredis": "JavaScript", "node-postgres": "JavaScript",
-        "redis-py": "Python", "psycopg": "Python"}
+        "redis-py": "Python", "psycopg": "Python", "libmysqlclient": "C", "MariaDB Connector/C": "C",
+        "mysql crate": "Rust", "mysql_async": "Rust", "go-sql-driver": "Go", "mysql2": "JavaScript",
+        "mysqlclient": "Python"}
 
 
 def chart(pkg, eyebrow_text, title, note, rows, dark):
@@ -244,6 +247,17 @@ PG_LINUX = [
     ("pool, 16 tasks", 238, [("pgxpool", 325), ("deadpool", 268), ("node-postgres", 441)]),
 ]
 
+MYSQL_LINUX = [
+    ("point queries", 340, [("MariaDB Connector/C", 629), ("go-sql-driver", 659), ("mysql crate", 750), ("mysqlclient", 738), ("mysql2", 829)]),
+    ("rows", 103, [("MariaDB Connector/C", 104), ("go-sql-driver", 106), ("mysql crate", 102), ("mysqlclient", 404), ("mysql2", 213)]),
+    ("rows into structs", 107, [("go-sql-driver", 110), ("mysql crate", 110), ("MariaDB Connector/C", 127), ("mysqlclient", 383), ("mysql2", 237)]),
+    ("rows by name", 105, [("MariaDB Connector/C", 103), ("go-sql-driver", 112), ("mysql crate", 102), ("mysqlclient", 351), ("mysql2", 199)]),
+    ("inserts", 194, [("MariaDB Connector/C", 340), ("go-sql-driver", 366), ("mysql crate", 407), ("mysqlclient", 428), ("mysql2", 441)]),
+    ("batch inserts", 74.8, [("MariaDB Connector/C", 344), ("go-sql-driver", 363), ("mysql crate", 415), ("mysqlclient", 423), ("mysql2", 428)]),
+    ("LOAD DATA", 129, [("MariaDB Connector/C", 130), ("go-sql-driver", 129), ("mysql crate", 130), ("mysqlclient", 182), ("mysql2", 131)]),
+    ("pool, 16 tasks", 251, [("go-sql-driver", 302), ("mysql crate", 931), ("mysql2", 408), ("mysqlclient", 1668)]),
+]
+
 if __name__ == "__main__":
     for dark in (False, True):
         root_banner(dark)
@@ -251,9 +265,14 @@ if __name__ == "__main__":
                        "No libpq, no OpenSSL. TLS 1.3, pools, migrations, COPY.", dark)
         package_banner("redis", "Redis", ["Redis,", "in pure suraes."],
                        "No hiredis, no OpenSSL. TLS, pools, pub/sub, Lua scripts.", dark)
+        package_banner("mysql", "MySQL", ["MySQL,", "in pure suraes."],
+                       "No libmysqlclient, no OpenSSL. TLS, pools, migrations, LOAD DATA.", dark)
+        chart("mysql", "benchmark · linux · mysql 8.0 · median of 3", ("Up to ", "4.6× faster", " than any other client"),
+              "Each row: suraes against the fastest of MariaDB Connector/C, the mysql crate, go-sql-driver, mysql2 and mysqlclient.", MYSQL_LINUX, dark)
         chart("redis", "benchmark · linux · redis 7 · best of 5", ("", "1.3–1.8× faster", " in every workload"),
               "Each row: suraes against the fastest of hiredis, redis-rs, go-redis, ioredis and redis-py.", REDIS_LINUX, dark)
         chart("postgres", "benchmark · linux · postgresql 17 · median of 3", ("The ", "fastest", " in every workload"),
               "Each row: suraes against the fastest of libpq, tokio-postgres, pgx, node-postgres and psycopg.", PG_LINUX, dark)
     icon("postgres")
+    icon("mysql")
     icon("redis")

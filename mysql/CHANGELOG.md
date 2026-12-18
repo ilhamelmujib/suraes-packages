@@ -1,0 +1,27 @@
+# Changelog
+
+## 0.2.0
+
+- Prepared statements in the binary protocol (`COM_STMT_PREPARE`/`EXECUTE`) with a
+  per-connection statement cache; binary rows read as they arrive.
+- `queryAs` into `@derive(Record)` structs, `queryEach`, `queryRow`, `rows.decode[T]()`.
+- TLS through `std.tls` (1.2 and 1.3): `ssl-mode` `disabled`, `preferred`, `required`,
+  `verify_ca`, `verify_identity`; a CA file or the system roots; the name is checked.
+- Logins: `caching_sha2_password` (fast path, full login over TLS, or with the server's
+  RSA key without TLS), `sha256_password`, `mysql_native_password`, auth switches.
+- `Pool` (`pool`, `poolUrl`): tasks share connections, a returned connection goes to the
+  waiter, broken/idle/old connections are replaced, `waitTimeout`, `stats`, `close`.
+- Transactions with savepoints, `pipeline`/`pipelined`, `loadData`/`loadRows`/`loadIn`
+  (`LOAD DATA LOCAL INFILE`), migrations (`migrate`, `rollbackMigrations`,
+  `migrationStatus`, advisory lock), unix sockets, `onQuery`, `cancelToken`.
+- Benchmarks against libmysqlclient/MariaDB Connector/C, the `mysql` crate,
+  go-sql-driver, mysql2 and mysqlclient (`bench/RESULTS.md`).
+
+## 0.1.0
+
+- First release: `connect` (MySQL protocol 10 over `std.net`, no C library),
+  `caching_sha2_password` and `mysql_native_password` logins including the RSA public
+  key exchange for a full `caching_sha2_password` login and the server's auth switch,
+  `query`/`queryWith`/`execute` with `?` parameters, `Rows`/`Row` reading a cell as
+  text, `Int`, `Double`, `Bool` or bytes, `begin`/`commit`/`rollback`, `ping`, `use`,
+  and `MysqlError` for socket, server and parse failures.

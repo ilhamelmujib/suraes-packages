@@ -1,0 +1,284 @@
+// The protocol without a server: framing, numbers, the greeting, the passwords' scrambles,
+// RSA's padding, and URLs.
+import std.crypto
+import std.math
+import wire
+import wire.{MAX_PACKET, Writer, cstringAt, int16At, int24At, int32At, int64At, lenAt}
+import auth.{nativeScramble, sha2Payload, sha2Scramble}
+import rsa.{PublicKey, encrypt, modPow, oaep, oaepDecode, publicKey}
+import codec.{floatBits, shortDecimal, temporalText, unsignedText}
+import setup.{errorParts, normalMode, parseHello, parseUrl}
+import lib.{MysqlError, Value, quoteIdent, quoteLiteral}
+
+@test
+fun writesPackets() {
+    var w = Writer()
+    w.open(0)
+    w.byte(3)
+    w.bytes("select 1".bytes())
+    w.finish()
+    w.open(2)
+    w.finish()
+    assertEq(w.out, [9, 0, 0, 0, 3] + "select 1".bytes() + [0, 0, 0, 2])
+}
+
+@test
+fun numbersAreLittleEndian() {
+    var w = Writer()
+    w.le16(0x0102)
+    w.le32(-2)
+    w.le64(-3)
+    assertEq(w.out, [2, 1, 254, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255])
+    assertEq(int16At(w.out, 0), 258)
+    assertEq(int32At(w.out, 2), 4294967294)
+    assertEq(int64At(w.out, 6), -3)
+    assertEq(int24At([1, 2, 3], 0), 197121)
+}
+
+@test
+fun lengthEncodedNumbers() {
+    for n in [0, 250, 251, 65535, 65536, 16777215, 16777216, 4294967296] {
+        var w = Writer()
+        w.len(n)
+        let (back, next) = lenAt(w.out, 0) ?? panic("not a length")
+        assertEq(back, n)
+        assertEq(next, w.out.count)
+    }
+    // 0xfb is a NULL in a text row, 0xff an error: neither is a length
+    assertEq(lenAt([251], 0), nil)
+    assertEq(lenAt([255], 0), nil)
+    // cut short
+    assertEq(lenAt([252, 1], 0), nil)
+}
+
+@test
+fun aBodyOf16MBIsCutIntoPackets() {
+    var w = Writer()
+    w.open(0)
+    w.bytes(List.filled(MAX_PACKET + 10, UInt8(7)))
+    w.finish()
+    // a full packet, then the 10 bytes that did not fit
+    assertEq(w.out.count, 4 + MAX_PACKET + 4 + 10)
+    assertEq(w.out[:4], [255, 255, 255, 0])
+    assertEq(w.out[4 + MAX_PACKET:4 + MAX_PACKET + 4], [10, 0, 0, 1])
+    var exact = Writer()
+    exact.open(0)
+    exact.bytes(List.filled(MAX_PACKET, UInt8(1)))
+    exact.finish()
+    // an exact multiple ends with an empty packet
+    assertEq(exact.out[4 + MAX_PACKET:], [0, 0, 0, 1])
+}
+
+@test
+fun zeroEndedStrings() {
+    assertEq(cstringAt([104, 105, 0, 1], 0), some(("hi", 3)))
+    assertEq(cstringAt([104, 105], 0), nil)
+}
+
+/// The greeting of a MySQL 8 server: protocol 10, version, thread, nonce, capabilities,
+/// the plugin.
+fun greeting() -> [UInt8] {
+    var w = Writer()
+    w.byte(10)
+    w.cstring("8.0.40")
+    w.le32(77)
+    w.bytes([1, 2, 3, 4, 5, 6, 7, 8])
+    w.byte(0)
+    let caps = 0xf7ffffff
+    w.le16(caps & 65535)
+    w.byte(255)
+    w.le16(2)
+    w.le16(caps >> 16)
+    w.byte(21)
+    for _ in 0..<10 {
+        w.byte(0)
+    }
+    w.bytes([9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0])
+    w.cstring("caching_sha2_password")
+    w.out
+}
+
+@test
+fun readsTheGreeting() {
+    let h = parseHello(greeting()).unwrap()
+    assertEq(h.version, "8.0.40")
+    assertEq(h.threadId, 77)
+    assertEq(h.plugin, "caching_sha2_password")
+    // the 8 + 12 bytes of the nonce, without the zero that pads it
+    assertEq(h.nonce, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+    assert(h.caps & wire.CLIENT_SSL != 0)
+    assert(h.caps & wire.CLIENT_DEPRECATE_EOF != 0)
+    assert(parseHello([9, 1]).isErr())
+    assert(parseHello([]).isErr())
+    assert(parseHello(greeting()[:20]).isErr())
+}
+
+@test
+fun readsErrorPackets() {
+    var w = Writer()
+    w.byte(255)
+    w.le16(1062)
+    w.bytes("#23000Duplicate entry '1' for key 'PRIMARY'".bytes())
+    assertEq(errorParts(w.out, 0, w.out.count), (1062, "23000", "Duplicate entry '1' for key 'PRIMARY'"))
+    assertEq(MysqlError.server(1062, "23000", "dup").message(), "mysql: dup (1062, 23000)")
+    assertEq(MysqlError.server(1062, "23000", "dup").sqlState(), "23000")
+    assertEq(MysqlError.server(1062, "23000", "dup").code(), 1062)
+    // before the login, an error has no SQLSTATE
+    var old = Writer()
+    old.byte(255)
+    old.le16(1045)
+    old.bytes("Access denied".bytes())
+    assertEq(errorParts(old.out, 0, old.out.count), (1045, "HY000", "Access denied"))
+    assertEq(errorParts([255, 1], 0, 2).0, 0)
+    assertEq(MysqlError.noRows.code(), 0)
+}
+
+@test
+fun scramblesFollowTheFormulas() {
+    let nonce = crypto.fromHex("0102030405060708090a0b0c0d0e0f1011121314") ?? []
+    // sha1(pw) XOR sha1(nonce ++ sha1(sha1(pw)))
+    assertEq(crypto.hex(nativeScramble("hunter2", nonce)), "be2cbec13fd268cf921774da8dde99447d699455")
+    // sha256(pw) XOR sha256(sha256(sha256(pw)) ++ nonce)
+    assertEq(crypto.hex(sha2Scramble("hunter2", nonce)), "04917479a40a673ae2388df86966d1b73768b4452df9a624881d93be865dc44c")
+    assertEq(nativeScramble("", nonce).count, 0)
+    assertEq(sha2Scramble("", nonce).count, 0)
+    // the password and a zero, XORed with the nonce as it repeats
+    assertEq(sha2Payload("ab", [1, 2]), [96, 96, 1])
+}
+
+/// A 1024-bit RSA key made for this test, its public half as a server sends it, and its
+/// modulus and private exponent.
+const PEM = "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC8dAxkn4rBN/S+kFoWgb81UyjD\nE9zZ4v8c1jpaEcuEFHkMoLA+o7D8eQUwMzklPF1dYs7Ib0L6GqVX3h0K9OqeNg3A\nMPJEkke4weNUXNLtpnRBEGsJ07mc2IDKqbpBX8qbvSxW2oC2jeVf+CtiMWMg25Ga\nX734sql2RGgjM6qu0wIDAQAB\n-----END PUBLIC KEY-----\n"
+
+const MODULUS = "bc740c649f8ac137f4be905a1681bf355328c313dcd9e2ff1cd63a5a11cb8414790ca0b03ea3b0fc7905303339253c5d5d62cec86f42fa1aa557de1d0af4ea9e360dc030f2449247b8c1e3545cd2eda67441106b09d3b99cd880caa9ba415fca9bbd2c56da80b68de55ff82b62316320db919a5fbdf8b2a97644682333aaaed3"
+
+const PRIVATE = "6674792063949e437badf6f0e3779aaab5115e2d784e8518c966b6c6ad120636d330c853c95a592889eb062f730c096b810fecf80f754c601c304f335ef7946d8c2f008270831bc5370df2f2f142042241d673fa3d9947ef64d0992f83d40ef18af0e5f1c05bcc3f00aafcb5556dfd4d21542a3a7ee4464f342a8af6d6f6ee41"
+
+@test
+fun readsAServersPublicKey() {
+    let key = publicKey(PEM) ?? panic("the key does not read")
+    assertEq(key.modulus.count, 128)
+    assertEq(crypto.hex(key.modulus), MODULUS)
+    assertEq(key.exponent, [1, 0, 1])
+    assertEq(publicKey("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"), nil)
+    assertEq(publicKey("nothing"), nil)
+}
+
+@test
+fun aPasswordEncryptedForTheServerDecrypts() {
+    let key = publicKey(PEM) ?? panic("the key does not read")
+    let message = sha2Payload("a password", [9, 8, 7])
+    let sealed = encrypt(key, message) ?? panic("no encryption")
+    assertEq(sealed.count, 128)
+    // another seed, another ciphertext
+    assert(sealed != (encrypt(key, message) ?? []))
+    let n = crypto.fromHex(MODULUS) ?? []
+    let d = crypto.fromHex(PRIVATE) ?? []
+    let em = modPow(sealed, d, n)
+    assertEq(oaepDecode(em), some(message))
+    // a flipped bit does not decrypt
+    var bad = sealed
+    bad[5] = bad[5] ^ 1
+    assertEq(oaepDecode(modPow(bad, d, n)), nil)
+}
+
+@test
+fun oaepPaddingHasItsShape() {
+    let seed = List.filled(20, UInt8(5))
+    let em = oaep("pw".bytes(), 128, seed) ?? panic("no padding")
+    assertEq(em.count, 128)
+    assertEq(em[0], 0)
+    // a message too long for the key is refused
+    assertEq(oaep(List.filled(100, UInt8(1)), 128, seed), nil)
+    // modular exponentiation: 3^5 mod 7 = 5, and the exponent of a key
+    var m = List.filled(128, UInt8(0))
+    m[127] = 7
+    let r = modPow([3], [5], m)
+    assertEq(r[127], 243 % 7)
+}
+
+@test
+fun urlsAreSplitIntoSettings() {
+    let s = parseUrl("mysql://app:p%40ss@db.example:3307/shop?ssl-mode=verify_ca&ssl-ca=/etc/ca.pem&time_zone=%2B00:00", 5.0, 128, 2.0).unwrap()
+    assertEq(s.addr, "db.example:3307")
+    assertEq(s.user, "app")
+    assertEq(s.password, "p@ss")
+    assertEq(s.database, "shop")
+    assertEq(s.sslmode, "verify_ca")
+    assertEq(s.sslrootcert, "/etc/ca.pem")
+    assertEq(s.options["time_zone"], "+00:00")
+    assertEq(s.timeout, 5.0)
+    assertEq(s.statementCache, 128)
+    assertEq(s.readTimeout, 2.0)
+    let d = parseUrl("mysql://", 1.0, 1, 0.0).unwrap()
+    assertEq(d.addr, "127.0.0.1:3306")
+    assertEq(d.user, "root")
+    assertEq(d.sslmode, "preferred")
+    assertEq(parseUrl("mariadb://u@h/d", 1.0, 1, 0.0).unwrap().addr, "h:3306")
+    assertEq(parseUrl("mysql://u@[::1]/d", 1.0, 1, 0.0).unwrap().addr, "[::1]:3306")
+    assertEq(parseUrl("mysql://u@%2Frun%2Fmysqld%2Fmysqld.sock/d", 1.0, 1, 0.0).unwrap().addr, "/run/mysqld/mysqld.sock")
+    assertEq(parseUrl("mysql://u@h/d?socket=/tmp/my.sock", 1.0, 1, 0.0).unwrap().addr, "/tmp/my.sock")
+    assertEq(parseUrl("mysql://u@h/d?sslmode=require", 1.0, 1, 0.0).unwrap().sslmode, "required")
+    assert(parseUrl("postgres://u@h/d", 1.0, 1, 0.0).isErr())
+    assert(parseUrl("mysql://u@h/d?ssl-mode=sometimes", 1.0, 1, 0.0).isErr())
+    assert(parseUrl("mysql://u%zz@h/d", 1.0, 1, 0.0).isErr())
+}
+
+@test
+fun sslModesHaveManySpellings() {
+    assertEq(normalMode("DISABLED"), "disabled")
+    assertEq(normalMode("prefer"), "preferred")
+    assertEq(normalMode("require"), "required")
+    assertEq(normalMode("verify-ca"), "verify_ca")
+    assertEq(normalMode("verify-full"), "verify_identity")
+    assertEq(normalMode("verify_identity"), "verify_identity")
+    assertEq(normalMode("whenever"), "")
+}
+
+@test
+fun quoting() {
+    assertEq(quoteIdent("my`table"), "`my``table`")
+    assertEq(quoteLiteral("it's"), "'it\\'s'")
+    assertEq(quoteLiteral("a\\b\n"), "'a\\\\b\\n'")
+}
+
+@test
+fun valuesOfTheServersTypes() {
+    assertEq(unsignedText(-1), "18446744073709551615")
+    assertEq(unsignedText(5), "5")
+    assertEq(unsignedText(Int.MIN), "9223372036854775808")
+    // the bits of a 32-bit float, as the bits of the double of the same value
+    assertEq(Double.fromBits(floatBits(0x3f800000)), 1.0)
+    assertEq(Double.fromBits(floatBits(0xc0490fdb)), -3.1415927410125732)
+    assertEq(Double.fromBits(floatBits(0)), 0.0)
+    assert(Double.fromBits(floatBits(0x7f800000)) == math.INF)
+    assert(Double.fromBits(floatBits(0x7fc00000)).isNan())
+    assertEq(Double.fromBits(floatBits(1)), 1.401298464324817e-45)
+    assertEq(shortDecimal(1.5), some((15, 1)))
+    assertEq(shortDecimal(3.0), some((3, 0)))
+    assertEq(shortDecimal(0.1), some((1, 1)))
+    assertEq(shortDecimal(1e20), nil)
+    assertEq(shortDecimal(0.1234567891), nil)
+}
+
+@test
+fun datesAndTimes() {
+    // DATETIME: year 2024 (0x07e8), 2, 29, 13:14:15, 123456 µs
+    let dt: [UInt8] = [0xe8, 0x07, 2, 29, 13, 14, 15, 0x40, 0xe2, 0x01, 0]
+    assertEq(temporalText(12, dt, 0, 11), "2024-02-29 13:14:15.123456")
+    assertEq(temporalText(12, dt, 0, 7), "2024-02-29 13:14:15")
+    assertEq(temporalText(12, dt, 0, 4), "2024-02-29 00:00:00")
+    assertEq(temporalText(10, dt, 0, 4), "2024-02-29")
+    assertEq(temporalText(12, [], 0, 0), "0000-00-00 00:00:00")
+    assertEq(temporalText(10, [], 0, 0), "0000-00-00")
+    // TIME: negative, 1 day 2:03:04
+    let t: [UInt8] = [1, 1, 0, 0, 0, 2, 3, 4]
+    assertEq(temporalText(11, t, 0, 8), "-26:03:04")
+    assertEq(temporalText(11, [], 0, 0), "00:00:00")
+}
+
+@test
+fun parametersAreValues() {
+    let vs = [Value.null, Value.bool(true), Value.int(1), Value.double(1.5), Value.text("x"), Value.bytes([1])]
+    assertEq(vs.count, 6)
+}

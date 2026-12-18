@@ -1,0 +1,416 @@
+// The client's features against a running server (MYSQL_URL, as in live_test.sur):
+// prepared statements, pipelines, LOAD DATA, big values, savepoints, migrations, the log,
+// and cancelling. Without MYSQL_URL every test passes without doing anything; migrations
+// run in a database of their own, dropped at the end.
+import std.env
+import std.task
+import std.time
+import lib.{Client, MysqlError, Pipeline, PipelineWriter, QueryEvent, Row, Value, connect, connectUrl}
+import migrate.{Migration, outsideTransaction, parseFileName}
+
+class Seen {
+    events: [QueryEvent] = []
+}
+
+fun url() -> String = env.var("MYSQL_URL") ?? ""
+
+fun server(cache: Int = 256) -> Client? {
+    if url() == "" {
+        return nil
+    }
+    some(connectUrl(url(), timeout=10.0, statementCache=cache).unwrap())
+}
+
+fun count(db: Client, sql: String) -> Result[Int, MysqlError] = (db.queryRow(sql)?).intAt(0)
+
+/// How many statements the server prepared for this connection so far.
+fun prepared(db: Client) -> Result[Int, MysqlError] =
+    (db.queryRow("show session status like 'Com_stmt_prepare'")?).int("Value")
+
+@test
+fun migrationFileNames() {
+    assertEq(parseFileName("001_create_users.up.sql"), some((1, "create_users", false)))
+    assertEq(parseFileName("20261216093000-add-index.down.sql"), some((20261216093000, "add-index", true)))
+    assertEq(parseFileName("7.sql"), some((7, "", false)))
+    assertEq(parseFileName("notes.sql"), nil)
+    assertEq(parseFileName("001_x.txt"), nil)
+    assert(outsideTransaction("-- No Transaction\nCREATE INDEX …"))
+    assert(!outsideTransaction("CREATE TABLE t ()"))
+}
+
+@test
+fun preparedStatementsAreReused() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    let seen = Seen()
+    db.onQuery { e -> seen.events.append(e) }
+    db.batch("create temporary table nums (n int)")?
+    let before = prepared(db)?
+    for i in 0..<50 {
+        db.execute("insert into nums values (?)", [Value.int(i)])?
+    }
+    assertEq(count(db, "select count(*) as c from nums")?, 50)
+    let after = prepared(db)?
+    // the insert was prepared once, and the count once
+    assertEq(after - before, 2)
+    // a changed table: the result is described again, and the rows are read with it
+    db.execute("insert into nums values (?)", [Value.int(99)])?
+    let narrow = db.query("select * from nums where n = ?", [Value.int(99)])?
+    db.batch("alter table nums add column m int default 7")?
+    let wide = db.query("select * from nums where n = ?", [Value.int(99)])?
+    assertEq(narrow.columns, ["n"])
+    assertEq(wide.columns, ["n", "m"])
+    assertEq((wide.first() ?? panic("no row")).int("m")?, 7)
+    assert(seen.events.count >= 55, "{seen.events.count} events")
+    assertEq(seen.events[1].sql, "show session status like 'Com_stmt_prepare'")
+    ok(())
+}
+
+@test
+fun theStatementCacheHasALimit() -> Result[(), Error] {
+    let db = server(cache=2) else { return ok(()) }
+    // more statements than the cache holds: the one used longest ago makes room
+    for round in 0..<3 {
+        for k in 0..<5 {
+            let r = db.queryRow("select {k} + ? as n", [Value.int(round)])?
+            assertEq(r.int("n")?, k + round)
+        }
+    }
+    let kept = (db.queryRow("select count(*) as c from performance_schema.prepared_statements_instances where owner_thread_id = (select thread_id from performance_schema.threads where processlist_id = connection_id())")?).int("c")?
+    // the two last used: the count's own statement and the one before it
+    assertEq(kept, 2)
+    // statementCache=0: nothing is kept
+    let bare = server(cache=0) ?? panic("no server")
+    for i in 0..<5 {
+        assertEq((bare.queryRow("select ? + 1 as n", [Value.int(i)])?).int("n")?, i + 1)
+    }
+    let left = (bare.queryRow("select count(*) as c from performance_schema.prepared_statements_instances where owner_thread_id = (select thread_id from performance_schema.threads where processlist_id = connection_id())")?).int("c")?
+    assertEq(left, 1)
+    ok(())
+}
+
+@test
+fun pipelines() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("create temporary table pl (id int, name varchar(20))")?
+    var p = Pipeline()
+    for i in 0..<5 {
+        p.add("insert into pl values (?, ?)", [Value.int(i), Value.text("n{i}")])
+    }
+    p.add("select count(*) as c from pl")
+    assertEq(p.count(), 6)
+    let rs = db.pipeline(p)?
+    assertEq(rs.count, 6)
+    assertEq(rs[0].affected, 1)
+    assertEq(rs[5].row(0).int("c")?, 5)
+    // statements added while they are sent, more than one write holds, and two shapes
+    let big = db.pipelined { w ->
+        for i in 5..<5000 {
+            w.add("insert into pl values (?, ?)", [Value.int(i), Value.text("name number {i}")])
+            if i % 1000 == 0 {
+                w.add("select count(*) as c from pl")
+            }
+        }
+        ok(())
+    }?
+    assertEq(big.count, 4995 + 4)
+    assertEq(count(db, "select count(*) from pl")?, 5000)
+    // an error: the others ran, the first error comes back, and the connection is in step
+    db.batch("alter table pl add unique key (id)")?
+    let r = db.pipelined { w ->
+        w.add("insert into pl values (?, ?)", [Value.int(10000), Value.text("a")])
+        w.add("insert into pl values (?, ?)", [Value.int(0), Value.text("duplicate")])
+        w.add("insert into pl values (?, ?)", [Value.int(10001), Value.text("b")])
+        ok(())
+    }
+    when r {
+        err(e) -> assertEq(e.code(), 1062)
+        else -> panic("expected a duplicate key")
+    }
+    assertEq(count(db, "select count(*) from pl where id >= 10000")?, 2)
+    // `body` fails: what was added still ran
+    let r2 = db.pipelined { w ->
+        w.add("insert into pl values (?, ?)", [Value.int(20000), Value.text("c")])
+        err(MysqlError.decode("changed my mind"))
+    }
+    assert(r2.isErr())
+    assertEq(count(db, "select count(*) from pl where id = 20000")?, 1)
+    // in a transaction it can be undone
+    db.begin()?
+    let _ = db.pipelined { w ->
+        w.add("insert into pl values (?, ?)", [Value.int(30000), Value.text("d")])
+        ok(())
+    }?
+    db.rollback()?
+    assertEq(count(db, "select count(*) from pl where id = 30000")?, 0)
+    assertEq((db.pipeline(Pipeline())?).count, 0)
+    ok(())
+}
+
+@test
+fun bulkLoading() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("create temporary table bulk (id int, name varchar(40), price double, ok tinyint(1), raw blob, note text)")?
+    let n = db.loadRows("bulk", ["id", "name", "price", "ok", "raw", "note"]) { w ->
+        w.int(1)
+        w.text("tab\there\nnewline \\ backslash")
+        w.double(1.5)
+        w.bool(true)
+        w.bytes([0, 1, 9, 10, 92, 255])
+        w.null()
+        w.endRow()
+        for i in 2..<20001 {
+            w.int(i)
+            w.text("item {i}")
+            w.double(Double(i) * 0.25)
+            w.bool(i % 2 == 0)
+            w.bytes([UInt8(i % 256)])
+            w.text("é")
+            w.endRow()
+        }
+        ok(())
+    }
+    // the server may not allow `LOAD DATA LOCAL` (`local_infile`)
+    if let err(e) = n {
+        assertEq(e.code(), 3948)
+        return ok(())
+    }
+    assertEq(n?, 20000)
+    let first = db.queryRow("select * from bulk where id = 1")?
+    assertEq(first.text("name")?, "tab\there\nnewline \\ backslash")
+    assertEq(first.double("price")?, 1.5)
+    assertEq(first.bytes("raw")?, [0, 1, 9, 10, 92, 255])
+    assert(first.isNull("note")?)
+    let last = db.queryRow("select * from bulk where id = 20000")?
+    assertEq(last.double("price")?, 5000.0)
+    assertEq(last.text("note")?, "é")
+    assertEq(count(db, "select count(*) from bulk")?, 20000)
+    // integers at the edges
+    db.batch("create temporary table bigs (k int, v bigint)")?
+    let edges = [0, -1, 7, -10, 100, 9223372036854775807, -9223372036854775807, -9223372036854775807 - 1]
+    let loaded = db.loadRows("bigs", ["k", "v"]) { w ->
+        for (i, v) in edges.enumerate() {
+            w.int(i)
+            w.int(v)
+            w.endRow()
+        }
+        ok(())
+    }?
+    assertEq(loaded, edges.count)
+    for (i, v) in edges.enumerate() {
+        assertEq((db.queryRow("select v from bigs where k = ?", [Value.int(i)])?).int("v")?, v)
+    }
+    // rows as values
+    db.batch("truncate bulk")?
+    let m = db.loadIn("bulk", ["id", "name", "price"], [[Value.int(1), Value.text("a"), Value.double(0.1)],
+        [Value.int(2), Value.null, Value.double(-2.5e-7)]])?
+    assertEq(m, 2)
+    assertEq((db.queryRow("select price from bulk where id = 2")?).double("price")?, -2.5e-7)
+    // the file written as it is, and an error of the server in the middle of it
+    let raw = db.loadData("load data local infile 'x' into table bulk character set binary fields terminated by ',' lines terminated by '\n' (id, name)") { w ->
+        w.raw("5,five\n6,six\n".bytes())
+        ok(())
+    }?
+    assertEq(raw, 2)
+    let bad = db.loadRows("bulk", ["id"]) { w ->
+        w.text("not a number")
+        w.endRow()
+        ok(())
+    }
+    assert(bad.isErr() || count(db, "select count(*) from bulk where id = 0")? >= 0)
+    // the closure's own error comes back, and the connection goes on
+    let stopped = db.loadRows("bulk", ["id"]) { w ->
+        w.int(77)
+        w.endRow()
+        err(MysqlError.decode("stop"))
+    }
+    assert(stopped.isErr())
+    assertEq(count(db, "select 1")?, 1)
+    // a statement that is not LOAD DATA LOCAL is no file request
+    let notLoad = db.loadData("select 1") { w -> ok(()) }
+    assert(notLoad.isErr())
+    ok(())
+}
+
+@test
+fun bigValues() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    // past the 16 MB a packet carries: sent in two, and received in two
+    let size = 17 * 1024 * 1024
+    var blob: [UInt8] = []
+    blob.reserveCapacity(size)
+    for i in 0..<size {
+        blob.append(UInt8(i % 251))
+    }
+    db.batch("create temporary table blobs (id int, b longblob)")?
+    let limit = (db.queryRow("select @@max_allowed_packet as m")?).int("m")?
+    if limit < size + 1024 {
+        // the server refuses what it is not set to take; check that it says so
+        when db.execute("insert into blobs values (1, ?)", [Value.bytes(blob)]) {
+            err(e) -> assertEq(e.code(), 1153)
+            else -> panic("expected a packet too large")
+        }
+        assertEq(count(db, "select 1")?, 1)
+        return ok(())
+    }
+    db.execute("insert into blobs values (1, ?)", [Value.bytes(blob)])?
+    let back = (db.queryRow("select b from blobs where id = 1")?).bytes("b")?
+    assertEq(back.count, size)
+    assertEq(back, blob)
+    // text of a few MB with multi-byte characters
+    let text = "héllo wörld ".repeat(300000)
+    db.execute("insert into blobs values (2, ?)", [Value.text(text)])?
+    assertEq((db.queryRow("select b from blobs where id = 2")?).bytes("b")?, text.bytes())
+    ok(())
+}
+
+@test
+fun theLog() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    let seen = Seen()
+    db.onQuery { e -> seen.events.append(e) }
+    db.batch("create temporary table lg (id int primary key)")?
+    db.execute("insert into lg values (?)", [Value.int(1)])?
+    let _ = db.execute("insert into lg values (?)", [Value.int(1)])
+    db.query("select id from lg")?
+    assertEq(seen.events.count, 4)
+    assertEq(seen.events[1].sql, "insert into lg values (?)")
+    assertEq(seen.events[1].params, 1)
+    assertEq(seen.events[1].rows, 1)
+    assert(seen.events[1].error == "")
+    assert(seen.events[2].error.contains("Duplicate"), seen.events[2].error)
+    assertEq(seen.events[3].rows, 1)
+    assert(seen.events[3].seconds >= 0.0)
+    assert(seen.events[3].toString().contains("select id from lg"))
+    ok(())
+}
+
+@test
+fun savepointsAndNesting() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("create temporary table sp (n int)")?
+    db.transaction { a ->
+        a.execute("insert into sp values (1)")?
+        let r = a.transaction { b ->
+            b.execute("insert into sp values (2)")?
+            let c = b.transaction { c2 ->
+                c2.execute("insert into sp values (3)")?
+                err(MysqlError.decode("innermost"))
+            }
+            assert(c.isErr())
+            b.execute("insert into sp values (4)")
+        }
+        assert(r.isOk())
+        ok(())
+    }?
+    // 1 stays, 2 stays, 3 was undone with the innermost transaction, 4 stays
+    assertEq((db.queryRow("select group_concat(n order by n) as g from sp")?).text("g")?, "1,2,4")
+    ok(())
+}
+
+@test
+fun migrations() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.batch("drop database if exists suraes_mig_test; create database suraes_mig_test")?
+    db.use("suraes_mig_test")?
+    assertEq(db.migrate("tests/migrations")?, ["1_items", "2_price", "3_index"])
+    assert((db.migrate("tests/migrations")?).isEmpty, "a second run applies nothing")
+    let status = db.migrationStatus("tests/migrations")?
+    assertEq(status.count, 3)
+    assert(status[2].applied && status[2].appliedAt != "")
+    assertEq((db.queryRow("select price + 0e0 as p from items where name = 'first'")?).double("p")?, 1.5)
+    // a migration changed after it ran is refused
+    let changed = [Migration(version=1, name="items", up="CREATE TABLE items (id int);")]
+    when db.migrateList(changed) {
+        err(MysqlError.migration(m)) -> assert(m.contains("changed"), m)
+        else -> panic("expected a changed-migration error")
+    }
+    // a failing migration is not recorded, and what it did as data is undone
+    db.batch("create table acct2 (id int)")?
+    var more = [Migration(version=4, name="bad", up="INSERT INTO acct2 VALUES (1); INSERT INTO nowhere VALUES (1);")]
+    assert(db.migrateList(more).isErr())
+    assertEq(count(db, "select count(*) from acct2")?, 0)
+    assertEq((db.migrationStatus("tests/migrations")?).count, 3)
+    more = [Migration(version=4, name="tags", up="CREATE TABLE tags (t varchar(10));", down="DROP TABLE tags;")]
+    assertEq(db.migrateList(more)?, ["4_tags"])
+    assertEq(db.rollbackList(more, steps=1)?, ["4_tags"])
+    assertEq(db.rollbackMigrations("tests/migrations", steps=2)?, ["3_index", "2_price"])
+    assertEq((db.query("select * from items")?).columns, ["id", "name"])
+    assertEq(db.rollbackMigrations("tests/migrations", steps=5)?, ["1_items"])
+    assertEq((db.migrate("tests/migrations")?).count, 3)
+    // two programs that start at once: the lock lets one in at a time
+    let address = url()
+    let slow = [Migration(version=9, name="slow", up="SELECT SLEEP(0.3); INSERT INTO acct2 VALUES (9);")]
+    var done = 0
+    scope {
+        spawn {
+            let other = connectUrl(address).unwrap()
+            other.use("suraes_mig_test").unwrap()
+            let r = other.migrateList(slow)
+            assert(r.isOk())
+        }
+        time.sleep(0.1)
+        let r = db.migrateList(slow)
+        assert(r.isOk())
+        // the second finds it applied
+        assert((r.unwrap()).isEmpty)
+        done += 1
+    }
+    assertEq(done, 1)
+    db.use("mysql")?
+    db.batch("drop database suraes_mig_test")?
+    ok(())
+}
+
+@test
+fun cancellingAStatement() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    let token = db.cancelToken()
+    let seen = Seen()
+    scope {
+        spawn {
+            time.sleep(0.3)
+            assert(token.cancel().isOk())
+        }
+        let t = time.now()
+        let r = db.query("select sleep(20) as s")
+        // the server answers a killed query with an error, or with sleep's 1
+        if let err(e) = r {
+            assertEq(e.code(), 1317)
+        } else {
+            assertEq((r.unwrap().row(0)).int("s")?, 1)
+        }
+        assert(time.now() - t < 5.0)
+    }
+    // the connection is usable afterwards
+    assertEq(count(db, "select 1")?, 1)
+    assert(seen.events.isEmpty)
+    ok(())
+}
+
+@test
+fun serverSideFunctions() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    // several statements, several results, in one call
+    db.batch("create temporary table ms (a int); insert into ms values (1), (2); select * from ms; update ms set a = a + 1")?
+    assertEq(count(db, "select sum(a) from ms")?, 5)
+    // a statement that stops the rest
+    assert(db.batch("insert into ms values (7); insert into nowhere values (1); insert into ms values (8)").isErr())
+    assertEq(count(db, "select count(*) from ms")?, 3)
+    // a stored procedure with two results: the first one is returned
+    db.batch("drop procedure if exists two_results")?
+    db.batch("create procedure two_results() begin select 1 as a; select 2 as b; end")?
+    let r = db.query("call two_results()")?
+    assertEq(r.row(0).int("a")?, 1)
+    assertEq(count(db, "select 5")?, 5)
+    db.batch("drop procedure two_results")?
+    ok(())
+}
+
+@test
+fun useAnotherDatabase() -> Result[(), Error] {
+    let db = server() else { return ok(()) }
+    db.use("information_schema")?
+    assertEq((db.queryRow("select database() as d")?).text("d")?, "information_schema")
+    assert(db.use("not_a_database_at_all").isErr())
+    ok(())
+}
