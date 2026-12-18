@@ -92,8 +92,11 @@ auto-pipelining), redis-py 8.2 with hiredis 3.5.
 ## Install
 
 ```sh
-suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis
+suraes add redis               # or redis@0.2.1
 ```
+
+With suraes 0.3, which cannot add by name yet:
+`suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`.
 
 ## Quick start
 

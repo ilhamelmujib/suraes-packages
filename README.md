@@ -51,9 +51,13 @@
 Add a package to your project, then import it:
 
 ```sh
-suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.2.0 --dir postgres
-suraes add redis    --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis
+suraes add postgres
+suraes add redis
 ```
+
+`suraes add` picks the newest release that works with your suraes (`suraes add redis@0.2.1`
+picks one), and pins it in `suraes.toml`. Adding by name needs suraes 0.4; with suraes 0.3,
+give the source: `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`.
 
 ```suraes
 import pkg.postgres

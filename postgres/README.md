@@ -173,8 +173,11 @@ libpq (with `?sslmode=disable`).
 ## Install
 
 ```sh
-suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.2.0 --dir postgres
+suraes add postgres            # or postgres@0.2.0
 ```
+
+With suraes 0.3, which cannot add by name yet:
+`suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.2.0 --dir postgres`.
 
 ## Quick start
 
