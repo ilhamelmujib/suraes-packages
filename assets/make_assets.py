@@ -1,5 +1,6 @@
 """Makes the README artwork in this folder: banners, package icons, and benchmark charts,
-each in a light and a dark version (`<picture>` in the READMEs picks one).
+each in a light and a dark version (`<picture>` in the READMEs picks one). The look
+follows the suraes website: ink, a brass glow, a fading dot grid, large type.
 
     python3 assets/make_assets.py
 
@@ -12,29 +13,43 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 INK, PAPER, BRASS, DARK_BRASS = "#0e1512", "#f2f3ee", "#c9a45c", "#9a7426"
-FONT = "ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
-MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace"
+FONT = "'Avenir Next', Avenir, 'Segoe UI', Inter, -apple-system, Helvetica, Arial, sans-serif"
+MONO = "'SF Mono', ui-monospace, Menlo, Consolas, monospace"
 
 MARK_S = "M69 33.5V31A19 19 0 1 0 50 50A20.5 20.5 0 1 1 29.5 70.5V68.0"
 MARK_B = "M15 31H46M54 70.5H86.5"
 
+# brand colour on light, brand colour on dark, path (None: read from <name>-icon.path)
 BRANDS = {
-    "postgres": ("#4169E1", "M23.5594 14.7228a.5269.5269 0 0 0-.0563-.1191c-.139-.2632-.4768-.3418-1.0074-.2321-1.6533.3411-2.2935.1312-2.5256-.0191 1.342-2.0482 2.445-4.522 3.0411-6.8297.2714-1.0507.7982-3.5237.1222-4.7316a1.5641 1.5641 0 0 0-.1509-.235C21.6931.9086 19.8007.0248 17.5099.0005c-1.4947-.0158-2.7705.3461-3.1161.4794a9.449 9.449 0 0 0-.5159-.0816 8.044 8.044 0 0 0-1.3114-.1278c-1.1822-.0184-2.2038.2642-3.0498.8406-.8573-.3211-4.7888-1.645-7.2219.0788C.9359 2.1526.3086 3.8733.4302 6.3043c.0409.818.5069 3.334 1.2423 5.7436.4598 1.5065.9387 2.7019 1.4334 3.582.553.9942 1.1259 1.5933 1.7143 1.7895.4474.1491 1.1327.1441 1.8581-.7279.8012-.9635 1.5903-1.8258 1.9446-2.2069.4351.2355.9064.3625 1.39.3772a.0569.0569 0 0 0 .0004.0041 11.0312 11.0312 0 0 0-.2472.3054c-.3389.4302-.4094.5197-1.5002.7443-.3102.064-1.1344.2339-1.1464.8115-.0025.1224.0329.2309.0919.3268.2269.4231.9216.6097 1.015.6331 1.3345.3335 2.5044.092 3.3714-.6787-.017 2.231.0775 4.4174.3454 5.0874.2212.5529.7618 1.9045 2.4692 1.9043.2505 0 .5263-.0291.8296-.0941 1.7819-.3821 2.5557-1.1696 2.855-2.9059.1503-.8707.4016-2.8753.5388-4.1012.0169-.0703.0357-.1207.057-.1362.0007-.0005.0697-.0471.4272.0307a.3673.3673 0 0 0 .0443.0068l.2539.0223.0149.001c.8468.0384 1.9114-.1426 2.5312-.4308.6438-.2988 1.8057-1.0323 1.5951-1.6698zM2.371 11.8765c-.7435-2.4358-1.1779-4.8851-1.2123-5.5719-.1086-2.1714.4171-3.6829 1.5623-4.4927 1.8367-1.2986 4.8398-.5408 6.108-.13-.0032.0032-.0066.0061-.0098.0094-2.0238 2.044-1.9758 5.536-1.9708 5.7495-.0002.0823.0066.1989.0162.3593.0348.5873.0996 1.6804-.0735 2.9184-.1609 1.1504.1937 2.2764.9728 3.0892.0806.0841.1648.1631.2518.2374-.3468.3714-1.1004 1.1926-1.9025 2.1576-.5677.6825-.9597.5517-1.0886.5087-.3919-.1307-.813-.5871-1.2381-1.3223-.4796-.839-.9635-2.0317-1.4155-3.5126zm6.0072 5.0871c-.1711-.0428-.3271-.1132-.4322-.1772.0889-.0394.2374-.0902.4833-.1409 1.2833-.2641 1.4815-.4506 1.9143-1.0002.0992-.126.2116-.2687.3673-.4426a.3549.3549 0 0 0 .0737-.1298c.1708-.1513.2724-.1099.4369-.0417.156.0646.3078.26.3695.4752.0291.1016.0619.2945-.0452.4444-.9043 1.2658-2.2216 1.2494-3.1676 1.0128zm2.094-3.988-.0525.141c-.133.3566-.2567.6881-.3334 1.003-.6674-.0021-1.3168-.2872-1.8105-.8024-.6279-.6551-.9131-1.5664-.7825-2.5004.1828-1.3079.1153-2.4468.079-3.0586-.005-.0857-.0095-.1607-.0122-.2199.2957-.2621 1.6659-.9962 2.6429-.7724.4459.1022.7176.4057.8305.928.5846 2.7038.0774 3.8307-.3302 4.7363-.084.1866-.1633.3629-.2311.5454zm7.3637 4.5725c-.0169.1768-.0358.376-.0618.5959l-.146.4383a.3547.3547 0 0 0-.0182.1077c-.0059.4747-.054.6489-.115.8693-.0634.2292-.1353.4891-.1794 1.0575-.11 1.4143-.8782 2.2267-2.4172 2.5565-1.5155.3251-1.7843-.4968-2.0212-1.2217a6.5824 6.5824 0 0 0-.0769-.2266c-.2154-.5858-.1911-1.4119-.1574-2.5551.0165-.5612-.0249-1.9013-.3302-2.6462.0044-.2932.0106-.5909.019-.8918a.3529.3529 0 0 0-.0153-.1126 1.4927 1.4927 0 0 0-.0439-.208c-.1226-.4283-.4213-.7866-.7797-.9351-.1424-.059-.4038-.1672-.7178-.0869.067-.276.1831-.5875.309-.9249l.0529-.142c.0595-.16.134-.3257.213-.5012.4265-.9476 1.0106-2.2453.3766-5.1772-.2374-1.0981-1.0304-1.6343-2.2324-1.5098-.7207.0746-1.3799.3654-1.7088.5321a5.6716 5.6716 0 0 0-.1958.1041c.0918-1.1064.4386-3.1741 1.7357-4.4823a4.0306 4.0306 0 0 1 .3033-.276.3532.3532 0 0 0 .1447-.0644c.7524-.5706 1.6945-.8506 2.802-.8325.4091.0067.8017.0339 1.1742.081 1.939.3544 3.2439 1.4468 4.0359 2.3827.8143.9623 1.2552 1.9315 1.4312 2.4543-1.3232-.1346-2.2234.1268-2.6797.779-.9926 1.4189.543 4.1729 1.2811 5.4964.1353.2426.2522.4522.2889.5413.2403.5825.5515.9713.7787 1.2552.0696.087.1372.1714.1885.245-.4008.1155-1.1208.3825-1.0552 1.717-.0123.1563-.0423.4469-.0834.8148-.0461.2077-.0702.4603-.0994.7662zm.8905-1.6211c-.0405-.8316.2691-.9185.5967-1.0105a2.8566 2.8566 0 0 0 .135-.0406 1.202 1.202 0 0 0 .1342.103c.5703.3765 1.5823.4213 3.0068.1344-.2016.1769-.5189.3994-.9533.6011-.4098.1903-1.0957.333-1.7473.3636-.7197.0336-1.0859-.0807-1.1721-.151zm.5695-9.2712c-.0059.3508-.0542.6692-.1054 1.0017-.055.3576-.112.7274-.1264 1.1762-.0142.4368.0404.8909.0932 1.3301.1066.887.216 1.8003-.2075 2.7014a3.5272 3.5272 0 0 1-.1876-.3856c-.0527-.1276-.1669-.3326-.3251-.6162-.6156-1.1041-2.0574-3.6896-1.3193-4.7446.3795-.5427 1.3408-.5661 2.1781-.463zm.2284 7.0137a12.3762 12.3762 0 0 0-.0853-.1074l-.0355-.0444c.7262-1.1995.5842-2.3862.4578-3.4385-.0519-.4318-.1009-.8396-.0885-1.2226.0129-.4061.0666-.7543.1185-1.0911.0639-.415.1288-.8443.1109-1.3505.0134-.0531.0188-.1158.0118-.1902-.0457-.4855-.5999-1.938-1.7294-3.253-.6076-.7073-1.4896-1.4972-2.6889-2.0395.5251-.1066 1.2328-.2035 2.0244-.1859 2.0515.0456 3.6746.8135 4.8242 2.2824a.908.908 0 0 1 .0667.1002c.7231 1.3556-.2762 6.2751-2.9867 10.5405zm-8.8166-6.1162c-.025.1794-.3089.4225-.6211.4225a.5821.5821 0 0 1-.0809-.0056c-.1873-.026-.3765-.144-.5059-.3156-.0458-.0605-.1203-.178-.1055-.2844.0055-.0401.0261-.0985.0925-.1488.1182-.0894.3518-.1226.6096-.0867.3163.0441.6426.1938.6113.4186zm7.9305-.4114c.0111.0792-.049.201-.1531.3102-.0683.0717-.212.1961-.4079.2232a.5456.5456 0 0 1-.075.0052c-.2935 0-.5414-.2344-.5607-.3717-.024-.1765.2641-.3106.5611-.352.297-.0414.6111.0088.6356.1851z"),
-    "redis": ("#FF4438", None),
+    "postgres": ("#4169E1", "#7f9cf5", None),
+    "redis": ("#FF4438", "#ff6a5f", None),
 }
 
 
-def load_redis_path():
-    # the Redis path is long: it is kept in redis-icon.path, next to this script
-    return open(os.path.join(HERE, "redis-icon.path")).read().strip()
+def brand_path(name):
+    # the icon paths are long: each is kept in <name>-icon.path, next to this script
+    return open(os.path.join(HERE, f"{name}-icon.path")).read().strip()
 
 
 def theme(dark):
     if dark:
-        return dict(bg="#0e1512", card="#151e1a", line="#25302b", ink=PAPER, muted="#a6ada6",
-                    s=BRASS, b=BRASS, accent=BRASS, bar_other="#3a4640", grid="#1f2925")
-    return dict(bg="#ffffff", card=PAPER, line="#dfe2d9", ink=INK, muted="#5b625d",
-                s=INK, b=DARK_BRASS, accent=DARK_BRASS, bar_other="#c9cdc4", grid="#e9ebe4")
+        return dict(dark=True, bg="#0e1512", line="#233029", ink=PAPER, soft="#c6ccc5",
+                    muted="#8b958e", s=BRASS, b=BRASS, accent=BRASS, accent2="#e2c27f",
+                    other="#34423b", dot=BRASS, dot_op=0.35, glow_op=0.30,
+                    tile="#ffffff", tile_op=0.035, tile_line=BRASS, tile_line_op=0.28)
+    return dict(dark=False, bg="#fbfaf6", line="#e4e1d6", ink=INK, soft="#2e3833",
+                muted="#6b736d", s=INK, b=DARK_BRASS, accent=DARK_BRASS, accent2="#c9a45c",
+                other="#dedbd0", dot=DARK_BRASS, dot_op=0.30, glow_op=0.22,
+                tile="#ffffff", tile_op=0.9, tile_line=DARK_BRASS, tile_line_op=0.22)
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def write(name, svg):
+    with open(os.path.join(HERE, name), "w") as f:
+        f.write(svg + "\n")
 
 
 def mark(x, y, h, t):
@@ -44,116 +59,161 @@ def mark(x, y, h, t):
             f'<path stroke="{t["b"]}" stroke-width="4" d="{MARK_B}"/></g></svg>')
 
 
-def brand(name, x, y, size):
-    color, path = BRANDS[name]
-    if path is None:
-        path = load_redis_path()
+def brand(name, x, y, size, t):
+    color = BRANDS[name][1] if t["dark"] else BRANDS[name][0]
     return (f'<svg x="{x}" y="{y}" width="{size}" height="{size}" viewBox="0 0 24 24">'
-            f'<path fill="{color}" d="{path}"/></svg>')
+            f'<path fill="{color}" d="{brand_path(name)}"/></svg>')
 
 
-def esc(s):
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def backdrop(W, H, t, glow_x, glow_y, glow_r):
+    """The card: ink (or paper), a brass glow, and a dot grid that fades out from it."""
+    return [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}">',
+        '<defs>',
+        f'<radialGradient id="glow" cx="{glow_x}" cy="{glow_y}" r="{glow_r}" gradientUnits="userSpaceOnUse">'
+        f'<stop offset="0" stop-color="{BRASS}" stop-opacity="{t["glow_op"]}"/>'
+        f'<stop offset="1" stop-color="{BRASS}" stop-opacity="0"/></radialGradient>',
+        f'<radialGradient id="fade" cx="{glow_x}" cy="{glow_y}" r="{glow_r * 1.2}" gradientUnits="userSpaceOnUse">'
+        f'<stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>',
+        f'<mask id="dots"><rect width="{W}" height="{H}" fill="url(#fade)"/></mask>',
+        f'<pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">'
+        f'<circle cx="11" cy="11" r="1.1" fill="{t["dot"]}" fill-opacity="{t["dot_op"]}"/></pattern>',
+        f'<linearGradient id="brass" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="{t["accent2"]}"/>'
+        f'<stop offset="1" stop-color="{t["accent"]}"/></linearGradient>',
+        f'<linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{t["tile_line"]}" stop-opacity="{t["tile_line_op"] * 1.6:.2f}"/>'
+        f'<stop offset="1" stop-color="{t["tile_line"]}" stop-opacity="{t["tile_line_op"] * 0.4:.2f}"/></linearGradient>',
+        f'<clipPath id="card"><rect width="{W}" height="{H}" rx="24"/></clipPath>',
+        '</defs>',
+        '<g clip-path="url(#card)">',
+        f'<rect width="{W}" height="{H}" fill="{t["bg"]}"/>',
+        f'<rect width="{W}" height="{H}" fill="url(#grid)" mask="url(#dots)"/>',
+        f'<rect width="{W}" height="{H}" fill="url(#glow)"/>',
+        '</g>',
+        f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="24" fill="none" stroke="{t["line"]}"/>',
+    ]
 
 
-def write(name, svg):
-    with open(os.path.join(HERE, name), "w") as f:
-        f.write(svg)
+def tile(x, y, s, t):
+    """A glass square for a logo."""
+    return (f'<rect x="{x}" y="{y}" width="{s}" height="{s}" rx="{s*0.24:.0f}" fill="{t["tile"]}" fill-opacity="{t["tile_op"]}" '
+            f'stroke="url(#edge)" stroke-width="1.5"/>')
 
 
-def banner(pkg, title, tagline, dark):
+def eyebrow(x, y, text, t, anchor="start"):
+    return (f'<text x="{x}" y="{y}" text-anchor="{anchor}" font-family="{MONO}" font-size="15" letter-spacing="2.4" '
+            f'fill="{t["accent"]}">{esc(text.upper())}</text>')
+
+
+def headline(x, y, lines, t, size=66):
+    out = []
+    for i, line in enumerate(lines):
+        fill = "url(#brass)" if i == len(lines) - 1 else t["ink"]
+        out.append(f'<text x="{x}" y="{y}" font-family="{FONT}" font-size="{size}" font-weight="500" letter-spacing="-1.6" '
+                   f'fill="{fill}">{esc(line)}</text>')
+        y += size * 1.15
+    return out, y
+
+
+def caption(x, y, text, t, anchor="middle"):
+    return (f'<text x="{x}" y="{y}" text-anchor="{anchor}" font-family="{MONO}" font-size="13" letter-spacing="2" '
+            f'fill="{t["muted"]}">{esc(text.upper())}</text>')
+
+
+def package_banner(pkg, product, lines, sub, dark):
     t = theme(dark)
-    W, H = 1200, 400
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" '
-           f'aria-label="suraes + {title}">',
-           f'<rect width="{W}" height="{H}" rx="28" fill="{t["card"]}" stroke="{t["line"]}" stroke-width="2"/>']
-    # a faint dot grid behind the logos
-    for gx in range(60, W, 40):
-        for gy in range(40, 220, 40):
-            out.append(f'<circle cx="{gx}" cy="{gy}" r="1.6" fill="{t["grid"]}"/>')
-    # the two logos side by side, a brass plus between them
-    out.append(f'<rect x="{W/2 - 230}" y="44" width="180" height="180" rx="40" fill="{t["bg"]}" stroke="{t["line"]}" stroke-width="2"/>')
-    out.append(mark(W / 2 - 230 + 38, 63, 140, t))
-    out.append(f'<rect x="{W/2 + 50}" y="44" width="180" height="180" rx="40" fill="{t["bg"]}" stroke="{t["line"]}" stroke-width="2"/>')
-    out.append(brand(pkg, W / 2 + 50 + 35, 79, 110))
-    cx, cy = W / 2, 134
-    out.append(f'<path d="M{cx-16} {cy}H{cx+16}M{cx} {cy-16}V{cy+16}" stroke="{t["accent"]}" stroke-width="6" stroke-linecap="round"/>')
-    out.append(f'<text x="{W/2}" y="300" text-anchor="middle" font-family="{MONO}" font-size="44" fill="{t["ink"]}">'
-               f'<tspan fill="{t["muted"]}">import </tspan><tspan fill="{t["accent"]}">pkg</tspan>'
-               f'<tspan fill="{t["muted"]}">.</tspan><tspan font-weight="700">{esc(pkg)}</tspan></text>')
-    out.append(f'<text x="{W/2}" y="352" text-anchor="middle" font-family="{FONT}" font-size="24" fill="{t["muted"]}">{esc(tagline)}</text>')
+    W, H = 1280, 480
+    out = backdrop(W, H, t, 1010, 110, 560)
+    out.append(eyebrow(80, 112, f"suraes packages · {pkg} v0.2.0", t))
+    words, y = headline(76, 196, lines, t)
+    out += words
+    out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">{esc(sub)}</text>')
+    out.append(f'<text x="80" y="{y + 58}" font-family="{MONO}" font-size="19" fill="{t["muted"]}">'
+               f'<tspan fill="{t["accent"]}">import</tspan> pkg.<tspan fill="{t["ink"]}">{esc(pkg)}</tspan></text>')
+    # the two marks, joined
+    s = 168
+    x1, x2, ty = 812, 1032, 138
+    out.append(tile(x1, ty, s, t))
+    out.append(tile(x2, ty, s, t))
+    out.append(mark(x1 + 38, ty + 26, 116, t))
+    out.append(brand(pkg, x2 + 34, ty + 34, 100, t))
+    cy, cx = ty + s / 2, (x1 + s + x2) / 2
+    out.append(f'<path d="M{x1 + s + 10} {cy}H{x2 - 10}" stroke="{t["accent"]}" stroke-opacity="0.6" stroke-width="1.5" stroke-dasharray="1 6" stroke-linecap="round"/>')
+    out.append(f'<circle cx="{cx}" cy="{cy}" r="10" fill="{t["accent"]}" fill-opacity="0.16"/>')
+    out.append(f'<circle cx="{cx}" cy="{cy}" r="3.6" fill="{t["accent2"]}"/>')
+    out.append(caption(x1 + s / 2, ty + s + 40, "suraes", t))
+    out.append(caption(x2 + s / 2, ty + s + 40, product, t))
     out.append('</svg>')
     write(f"banner-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
 def root_banner(dark):
     t = theme(dark)
-    W, H = 1200, 400
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="suraes packages">',
-           f'<rect width="{W}" height="{H}" rx="28" fill="{t["card"]}" stroke="{t["line"]}" stroke-width="2"/>']
-    for gx in range(60, W, 40):
-        for gy in range(40, H - 20, 40):
-            out.append(f'<circle cx="{gx}" cy="{gy}" r="1.6" fill="{t["grid"]}"/>')
-    out.append(mark(190, 82, 150, t))
-    out.append(f'<text x="352" y="170" font-family="{FONT}" font-size="92" font-weight="500" fill="{t["ink"]}">suraes</text>')
-    out.append(f'<text x="356" y="220" font-family="{MONO}" font-size="34" fill="{t["accent"]}">packages</text>')
-    out.append(f'<path d="M738 92V222" stroke="{t["line"]}" stroke-width="2"/>')
-    # the products, in a row of tiles
-    names = ["postgres", "redis"]
-    for i, n in enumerate(names):
-        x = 790 + i * 124
-        out.append(f'<rect x="{x}" y="107" width="100" height="100" rx="26" fill="{t["bg"]}" stroke="{t["line"]}" stroke-width="2"/>')
-        out.append(brand(n, x + 21, 128, 58))
-    out.append(f'<text x="{W/2}" y="330" text-anchor="middle" font-family="{FONT}" font-size="26" fill="{t["muted"]}">'
-               f'Official libraries for suraes. Pure suraes, no C, and faster than the clients of C, Go and Rust.</text>')
+    W, H = 1280, 480
+    out = backdrop(W, H, t, 990, 130, 560)
+    out.append(mark(80, 78, 58, t))
+    out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
+    out.append(f'<text x="242" y="122" font-family="{MONO}" font-size="19" fill="{t["accent"]}">packages</text>')
+    words, y = headline(76, 234, ["Database clients,", "written in suraes."], t)
+    out += words
+    out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
+               f'No C library, no OpenSSL, faster than the clients of C, Rust and Go.</text>')
+    s = 150
+    for i, (pkg, product) in enumerate([("postgres", "PostgreSQL"), ("redis", "Redis")]):
+        x = 852 + i * 196
+        out.append(tile(x, 146, s, t))
+        out.append(brand(pkg, x + 33, 179, 84, t))
+        out.append(caption(x + s / 2, 146 + s + 40, product, t))
     out.append('</svg>')
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
 def icon(pkg):
-    size = 64
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" width="{size}" height="{size}">',
-           f'<rect width="{size}" height="{size}" rx="16" fill="#f2f3ee"/>', brand(pkg, 12, 12, 40), '</svg>']
+    t = theme(False)
+    out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">',
+           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fbfaf6" stroke="#e4e1d6"/>', brand(pkg, 14, 14, 36, t), '</svg>']
     write(f"icon-{pkg}.svg", "\n".join(out))
-
-
-def chart(pkg, title, note, rows, dark):
-    """rows: (workload, suraes ms, [(client, ms), …]): suraes against the fastest other."""
-    t = theme(dark)
-    W = 1000
-    row_h = 74
-    top = 92
-    H = top + row_h * len(rows) + 56
-    label_w = 170
-    bar_x = label_w + 20
-    bar_w = W - bar_x - 230
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="{esc(title)}">',
-           f'<rect width="{W}" height="{H}" rx="20" fill="{t["card"]}" stroke="{t["line"]}" stroke-width="2"/>',
-           f'<text x="32" y="50" font-family="{FONT}" font-size="26" font-weight="600" fill="{t["ink"]}">{esc(title)}</text>',
-           f'<text x="{W-32}" y="50" text-anchor="end" font-family="{FONT}" font-size="18" fill="{t["muted"]}">{esc(note)}</text>']
-    for i, (work, ms, others) in enumerate(rows):
-        y = top + i * row_h
-        best_name, best_ms = min(others, key=lambda o: o[1])
-        best_name = f"{LANG[best_name]} · {best_name}"
-        scale = bar_w / max(ms, best_ms)
-        out.append(f'<text x="32" y="{y+30}" font-family="{FONT}" font-size="20" font-weight="600" fill="{t["ink"]}">{esc(work)}</text>')
-        out.append(f'<text x="32" y="{y+54}" font-family="{FONT}" font-size="16" font-weight="700" fill="{t["accent"]}">{best_ms/ms:.2f}× faster</text>')
-        out.append(f'<rect x="{bar_x}" y="{y+8}" width="{ms*scale:.1f}" height="24" rx="6" fill="{t["accent"]}"/>')
-        out.append(f'<text x="{bar_x + ms*scale + 10:.1f}" y="{y+27}" font-family="{FONT}" font-size="17" fill="{t["ink"]}">'
-                   f'<tspan font-weight="700">{fmt(ms)}</tspan> suraes</text>')
-        out.append(f'<rect x="{bar_x}" y="{y+38}" width="{best_ms*scale:.1f}" height="24" rx="6" fill="{t["bar_other"]}"/>')
-        out.append(f'<text x="{bar_x + best_ms*scale + 10:.1f}" y="{y+57}" font-family="{FONT}" font-size="17" fill="{t["muted"]}">'
-                   f'{fmt(best_ms)} {esc(best_name)}</text>')
-    out.append(f'<text x="32" y="{H-24}" font-family="{FONT}" font-size="16" fill="{t["muted"]}">'
-               f'Milliseconds, lower is better. Each row: suraes against the fastest client of C, Rust, Go, JavaScript and Python.</text>')
-    out.append('</svg>')
-    write(f"bench-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
 # the language of each client, named as in suraes's own benchmarks
 LANG = {"hiredis": "C", "libpq": "C", "redis-rs": "Rust", "tokio-postgres": "Rust", "deadpool": "Rust",
         "go-redis": "Go", "pgx": "Go", "pgxpool": "Go", "ioredis": "JavaScript", "node-postgres": "JavaScript",
         "redis-py": "Python", "psycopg": "Python"}
+
+
+def chart(pkg, eyebrow_text, title, note, rows, dark):
+    """rows: (workload, suraes ms, [(client, ms), …]): suraes against the fastest other."""
+    t = theme(dark)
+    W = 1280
+    top, row_h = 206, 68
+    H = top + row_h * len(rows) + 70
+    out = backdrop(W, H, t, W - 140, 30, 700)
+    out.append(eyebrow(64, 74, eyebrow_text, t))
+    out.append(f'<text x="62" y="132" font-family="{FONT}" font-size="46" font-weight="500" letter-spacing="-1.2" fill="{t["ink"]}">'
+               f'{esc(title[0])}<tspan fill="url(#brass)">{esc(title[1])}</tspan>{esc(title[2])}</text>')
+    out.append(f'<rect x="64" y="160" width="24" height="7" rx="3.5" fill="url(#brass)"/>')
+    out.append(f'<text x="98" y="168" font-family="{FONT}" font-size="16" fill="{t["soft"]}">suraes</text>')
+    out.append(f'<rect x="172" y="160" width="24" height="7" rx="3.5" fill="{t["other"]}"/>')
+    out.append(f'<text x="206" y="168" font-family="{FONT}" font-size="16" fill="{t["soft"]}">the fastest client of C, Rust, Go, JavaScript, Python</text>')
+    out.append(f'<text x="{W - 64}" y="168" text-anchor="end" font-family="{FONT}" font-size="16" fill="{t["muted"]}">milliseconds · lower is better</text>')
+    out.append(f'<line x1="64" y1="{top - 8}" x2="{W - 64}" y2="{top - 8}" stroke="{t["line"]}"/>')
+    bar_x, bar_w = 280, 560
+    for i, (work, ms, others) in enumerate(rows):
+        y = top + i * row_h
+        best_name, best_ms = min(others, key=lambda o: o[1])
+        scale = bar_w / max(ms, best_ms)
+        out.append(f'<line x1="64" y1="{y + row_h - 8}" x2="{W - 64}" y2="{y + row_h - 8}" stroke="{t["line"]}"/>')
+        out.append(f'<text x="64" y="{y + 36}" font-family="{FONT}" font-size="21" fill="{t["ink"]}">{esc(work)}</text>')
+        b1, b2 = y + 15, y + 35
+        out.append(f'<rect x="{bar_x}" y="{b1}" width="{ms * scale:.1f}" height="8" rx="4" fill="url(#brass)"/>')
+        out.append(f'<text x="{bar_x + ms * scale + 12:.1f}" y="{b1 + 8}" font-family="{FONT}" font-size="15" font-weight="600" fill="{t["ink"]}">{fmt(ms)}</text>')
+        out.append(f'<rect x="{bar_x}" y="{b2}" width="{best_ms * scale:.1f}" height="8" rx="4" fill="{t["other"]}"/>')
+        out.append(f'<text x="{bar_x + best_ms * scale + 12:.1f}" y="{b2 + 8}" font-family="{FONT}" font-size="15" fill="{t["muted"]}">'
+                   f'{fmt(best_ms)} · {esc(LANG[best_name])} {esc(best_name)}</text>')
+        out.append(f'<text x="{W - 64}" y="{y + 40}" text-anchor="end" font-family="{FONT}" font-size="30" font-weight="500" '
+                   f'letter-spacing="-0.5" fill="{t["accent"]}">{best_ms / ms:.2f}×</text>')
+    out.append(f'<text x="64" y="{H - 30}" font-family="{FONT}" font-size="15" fill="{t["muted"]}">{esc(note)}</text>')
+    out.append('</svg>')
+    write(f"bench-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
 def fmt(ms):
@@ -178,15 +238,19 @@ PG_LINUX = [
     ("inserts", 172, [("libpq", 336), ("pgx", 348), ("tokio-postgres", 345), ("psycopg", 334), ("node-postgres", 372)]),
     ("pipeline", 12.3, [("libpq", 13.2), ("pgx", 16.7), ("tokio-postgres", 59.1), ("psycopg", 71.2), ("node-postgres", 372)]),
     ("COPY", 28.7, [("libpq", 38.0), ("pgx", 32.5), ("tokio-postgres", 29.1), ("psycopg", 37.9), ("node-postgres", 38.7)]),
-    ("pool (16 tasks)", 238, [("pgxpool", 325), ("deadpool", 268), ("node-postgres", 441)]),
+    ("pool, 16 tasks", 238, [("pgxpool", 325), ("deadpool", 268), ("node-postgres", 441)]),
 ]
 
 if __name__ == "__main__":
     for dark in (False, True):
         root_banner(dark)
-        banner("postgres", "PostgreSQL", "PostgreSQL in pure suraes: no libpq, no OpenSSL. TLS 1.3, pools, COPY, migrations.", dark)
-        banner("redis", "Redis", "Redis in pure suraes: no hiredis, no OpenSSL. TLS, pools, pub/sub, scripts.", dark)
-        chart("redis", "pkg.redis against the fastest client, per workload", "Linux · Redis 7 · best of 5", REDIS_LINUX, dark)
-        chart("postgres", "pkg.postgres against the fastest client, per workload", "Linux · PostgreSQL 17 · median of 3", PG_LINUX, dark)
+        package_banner("postgres", "PostgreSQL", ["PostgreSQL,", "in pure suraes."],
+                       "No libpq, no OpenSSL. TLS 1.3, pools, migrations, COPY.", dark)
+        package_banner("redis", "Redis", ["Redis,", "in pure suraes."],
+                       "No hiredis, no OpenSSL. TLS, pools, pub/sub, Lua scripts.", dark)
+        chart("redis", "benchmark · linux · redis 7 · best of 5", ("", "1.3–1.8× faster", " in every workload"),
+              "Each row: suraes against the fastest of hiredis, redis-rs, go-redis, ioredis and redis-py.", REDIS_LINUX, dark)
+        chart("postgres", "benchmark · linux · postgresql 17 · median of 3", ("The ", "fastest", " in every workload"),
+              "Each row: suraes against the fastest of libpq, tokio-postgres, pgx, node-postgres and psycopg.", PG_LINUX, dark)
     icon("postgres")
     icon("redis")

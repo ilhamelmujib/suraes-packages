@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=3">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=3" width="100%">
 </picture>
 </p>
 
@@ -22,7 +22,7 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-postgres.svg" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-postgres.svg?v=3" width="48" align="left" alt="">
       <h3><a href="postgres/">postgres</a></h3>
       PostgreSQL: rows into your structs, transactions, migrations, pools, pipelines,
       COPY, LISTEN/NOTIFY, TLS 1.3 with SCRAM.
@@ -33,7 +33,7 @@
       <code>v0.2.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-redis.svg" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-redis.svg?v=3" width="48" align="left" alt="">
       <h3><a href="redis/">redis</a></h3>
       Redis: every data type, pools, pipelines, transactions, publish/subscribe, Lua
       scripts, scans, TLS and unix sockets.

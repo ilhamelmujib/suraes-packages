@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-dark.svg">
-  <img alt="suraes + Redis" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-dark.svg?v=3">
+  <img alt="suraes + Redis" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-light.svg?v=3" width="100%">
 </picture>
 </p>
 
@@ -33,8 +33,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-dark.svg">
-  <img alt="pkg.redis against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-dark.svg?v=3">
+  <img alt="pkg.redis against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-light.svg?v=3" width="100%">
 </picture>
 </p>
 

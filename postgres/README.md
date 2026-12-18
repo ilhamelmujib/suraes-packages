@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-dark.svg">
-  <img alt="suraes + PostgreSQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-dark.svg?v=3">
+  <img alt="suraes + PostgreSQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-light.svg?v=3" width="100%">
 </picture>
 </p>
 
@@ -33,8 +33,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-dark.svg">
-  <img alt="pkg.postgres against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-dark.svg?v=3">
+  <img alt="pkg.postgres against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-light.svg?v=3" width="100%">
 </picture>
 </p>
 
