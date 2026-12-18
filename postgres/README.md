@@ -16,7 +16,7 @@
 <h3 align="center">Faster than libpq. Written in suraes.</h3>
 
 <p align="center">
-  On Linux, faster than libpq, pgx, tokio-postgres, psycopg and node-postgres in every workload:<br>
+  On Linux, faster than the fastest client of C, Rust, Go, JavaScript and Python in every workload:<br>
   up to 1.9× on point queries and inserts, over TLS too. No libpq, no OpenSSL.
 </p>
 
@@ -39,22 +39,22 @@
 </p>
 
 Seven workloads, the same in six clients, each in its library's fastest usual way
-(prepared statements, pipelining, and binary COPY where it has them): libpq (C), pgx 5.7
-(Go), tokio-postgres 0.7 (Rust), psycopg 3.3 with its C implementation (Python), and
-node-postgres 8.13 (Node.js). Linux (arm64, in Docker on an Apple M5), PostgreSQL 17 in a
+(prepared statements, pipelining, and binary COPY where it has them): C (libpq), Rust
+(tokio-postgres 0.7), Go (pgx 5.7), JavaScript (node-postgres 8.13 on Node.js), and Python
+(psycopg 3.3 with its C implementation). Linux (arm64, in Docker on an Apple M5), PostgreSQL 17 in a
 container beside the clients, with `fsync=off` and checkpoints out of the way so that
 the server's disk does not hide the clients' differences. Median of 3 rounds of best of
 5; milliseconds, lower is better.
 
-| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
+| Workload | suraes | C<br><sub>libpq</sub> | Rust<br><sub>tokio-postgres</sub> | Go<br><sub>pgx</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg 3</sub> |
 |---|---|---|---|---|---|---|
-| point: 20,000 one-row queries | **334** | 654 | 820 | 671 | 643 | 686 |
-| rows: 10 × 100,000 rows as they arrive | **180** | 255 | 188 | 185 | 563 | 300 |
-| rows-all: the same into structs | **178** | — | 241 | 209 | 372 | 357 |
-| rows-named: fields found by column name | **177** | 293 | 272 | 212 | 557 | 373 |
-| insert: 10,000 in one transaction | **172** | 336 | 348 | 345 | 334 | 372 |
-| pipeline: 10 × 1,000 inserts | **12.3** | 13.2 | 16.7 | 59.1 | 71.2 | 372 |
-| copy: 200,000 rows | **28.7** | 38.0 | 32.5 | 29.1 | 37.9 | 38.7 |
+| point: 20,000 one-row queries | **334** | 654 | 671 | 820 | 686 | 643 |
+| rows: 10 × 100,000 rows as they arrive | **180** | 255 | 185 | 188 | 300 | 563 |
+| rows-all: the same into structs | **178** | — | 209 | 241 | 357 | 372 |
+| rows-named: fields found by column name | **177** | 293 | 212 | 272 | 373 | 557 |
+| insert: 10,000 in one transaction | **172** | 336 | 345 | 348 | 372 | 334 |
+| pipeline: 10 × 1,000 inserts | **12.3** | 13.2 | 59.1 | 16.7 | 372 | 71.2 |
+| copy: 200,000 rows | **28.7** | 38.0 | 29.1 | 32.5 | 38.7 | 37.9 |
 
 This package is the fastest in every workload. On macOS pgx is about 5% ahead in
 rows-all, from how macOS schedules the two processes, and copy is within the server's
@@ -67,15 +67,15 @@ A local PostgreSQL 17.12 over TCP on an Apple M5 (on battery), with the same set
 and clients. Best of 5 runs, then the median of 3 rounds that took turns; milliseconds,
 lower is better.
 
-| Workload | suraes | libpq (C) | pgx (Go) | tokio-postgres (Rust) | psycopg 3 (Python) | node-postgres |
+| Workload | suraes | C<br><sub>libpq</sub> | Rust<br><sub>tokio-postgres</sub> | Go<br><sub>pgx</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg 3</sub> |
 |---|---|---|---|---|---|---|
-| point: 20,000 one-row queries | **196** | 311 | 374 | 562 | 444 | 464 |
-| rows: 10 × 100,000 rows as they arrive | **183** | 213 | 187 | 191 | 554 | 296 |
-| rows-all: the same into structs | 187 | — | **178** | 209 | 313 | 313 |
-| rows-named: fields found by column name | **187** | 248 | 208 | 212 | 531 | 328 |
-| insert: 10,000 in one transaction | **113** | 166 | 200 | 294 | 231 | 243 |
-| pipeline: 10 × 1,000 inserts | **13.8** | 14.3 | 16.4 | 40.2 | 59.4 | 241 |
-| copy: 200,000 rows | 48.9 | 54.5 | 50.7 | 49.1 | 55.1 | 46.9 |
+| point: 20,000 one-row queries | **196** | 311 | 562 | 374 | 464 | 444 |
+| rows: 10 × 100,000 rows as they arrive | **183** | 213 | 191 | 187 | 296 | 554 |
+| rows-all: the same into structs | 187 | — | 209 | **178** | 313 | 313 |
+| rows-named: fields found by column name | **187** | 248 | 212 | 208 | 328 | 531 |
+| insert: 10,000 in one transaction | **113** | 166 | 294 | 200 | 243 | 231 |
+| pipeline: 10 × 1,000 inserts | **13.8** | 14.3 | 40.2 | 16.4 | 241 | 59.4 |
+| copy: 200,000 rows | 48.9 | 54.5 | 49.1 | 50.7 | 46.9 | 55.1 |
 
 What this shows:
 
@@ -101,7 +101,7 @@ What this shows:
 Linux as above, with the server's `ssl=on` and `?sslmode=require` (TLS 1.3, AES-GCM;
 best of 3 runs):
 
-| Workload | suraes | libpq (C) | pgx (Go) | psycopg 3 (Python) |
+| Workload | suraes | C<br><sub>libpq</sub> | Go<br><sub>pgx</sub> | Python<br><sub>psycopg 3</sub> |
 |---|---|---|---|---|
 | point | **378** | 738 | 786 | 822 |
 | rows | **176** | 265 | 189 | 591 |
@@ -124,14 +124,14 @@ best of 3 runs), against libpq: point **263** / 457, rows **166** / 247, rows-na
 <details>
 <summary><b>Pool: 16 tasks sharing 8 connections</b></summary>
 
-16 callers share 8 connections: pgxpool (Go), deadpool-postgres 0.14 on tokio's
-multi-threaded runtime (Rust), psycopg_pool with threads (Python), and node-postgres's
-`Pool`. The same server and settings, on AC power; median of 3 rounds of best of 5.
+16 callers share 8 connections: Rust (deadpool-postgres 0.14 on tokio's multi-threaded
+runtime), Go (pgxpool), JavaScript (node-postgres's `Pool`), and Python (psycopg_pool with
+threads). The same server and settings, on AC power; median of 3 rounds of best of 5.
 
-| Workload | suraes | pgxpool (Go) | deadpool-postgres (Rust) | psycopg_pool (Python) | node-postgres |
+| Workload | suraes | Rust<br><sub>deadpool-postgres</sub> | Go<br><sub>pgxpool</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg_pool</sub> |
 |---|---|---|---|---|---|
-| pool-point: 32,000 one-row queries | **177.5** | 232.2 | 198.2 | 1722 | 295.5 |
-| pool-rows: 3,200 × 100 rows into structs | **34.4** | 41.4 | 36.0 | 179 | 85.5 |
+| pool-point: 32,000 one-row queries | **177.5** | 198.2 | 232.2 | 295.5 | 1722 |
+| pool-rows: 3,200 × 100 rows into structs | **34.4** | 36.0 | 41.4 | 85.5 | 179 |
 
 - On macOS and Linux a suraes task is a lightweight task that suraes switches itself, on one
   thread per core, as Go and tokio do; a caller that waits for a connection or a reply

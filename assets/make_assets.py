@@ -134,6 +134,7 @@ def chart(pkg, title, note, rows, dark):
     for i, (work, ms, others) in enumerate(rows):
         y = top + i * row_h
         best_name, best_ms = min(others, key=lambda o: o[1])
+        best_name = f"{LANG[best_name]} · {best_name}"
         scale = bar_w / max(ms, best_ms)
         out.append(f'<text x="32" y="{y+30}" font-family="{FONT}" font-size="20" font-weight="600" fill="{t["ink"]}">{esc(work)}</text>')
         out.append(f'<text x="32" y="{y+54}" font-family="{FONT}" font-size="16" font-weight="700" fill="{t["accent"]}">{best_ms/ms:.2f}× faster</text>')
@@ -144,9 +145,15 @@ def chart(pkg, title, note, rows, dark):
         out.append(f'<text x="{bar_x + best_ms*scale + 10:.1f}" y="{y+57}" font-family="{FONT}" font-size="17" fill="{t["muted"]}">'
                    f'{fmt(best_ms)} {esc(best_name)}</text>')
     out.append(f'<text x="32" y="{H-24}" font-family="{FONT}" font-size="16" fill="{t["muted"]}">'
-               f'Milliseconds, lower is better. Each row: suraes against the fastest other client in that workload.</text>')
+               f'Milliseconds, lower is better. Each row: suraes against the fastest client of C, Rust, Go, JavaScript and Python.</text>')
     out.append('</svg>')
     write(f"bench-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
+
+
+# the language of each client, named as in suraes's own benchmarks
+LANG = {"hiredis": "C", "libpq": "C", "redis-rs": "Rust", "tokio-postgres": "Rust", "deadpool": "Rust",
+        "go-redis": "Go", "pgx": "Go", "pgxpool": "Go", "ioredis": "JavaScript", "node-postgres": "JavaScript",
+        "redis-py": "Python", "psycopg": "Python"}
 
 
 def fmt(ms):

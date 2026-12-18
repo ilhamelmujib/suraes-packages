@@ -16,8 +16,8 @@
 <h3 align="center">The fastest Redis client we have measured.</h3>
 
 <p align="center">
-  On Linux, 1.3–1.8× faster than the fastest of hiredis, go-redis, redis-rs, ioredis and<br>
-  redis-py, in every one of seven workloads; ahead in all seven on macOS too. No C library, no OpenSSL.
+  On Linux, 1.3–1.8× faster than the fastest client of C, Rust, Go, JavaScript and Python<br>
+  in every one of seven workloads; ahead in all seven on macOS too. No C library, no OpenSSL.
 </p>
 
 <p align="center">
@@ -38,41 +38,42 @@
 </picture>
 </p>
 
-Seven workloads, the same in six clients, each with one connection and RESP2, each
-turning replies into the values a program uses (text, a list, a map). Best of 5 runs,
-milliseconds, lower is better. [bench/](bench/) has the programs and how to run them.
+Seven workloads, the same in suraes and in the fastest common client of C (hiredis),
+Rust (redis-rs), Go (go-redis), JavaScript (ioredis) and Python (redis-py), each with one
+connection and RESP2, each turning replies into the values a program uses (text, a
+list, a map). Best of 5 runs, milliseconds, lower is better. [bench/](bench/) has the programs and how to run them.
 
 Linux (Docker on an M-series Mac, 4 CPUs, Redis 7.0 in the same container):
 
-| Workload | suraes | hiredis (C) | go-redis | redis-rs | ioredis (Node) | redis-py + hiredis |
+| Workload | suraes | C<br><sub>hiredis</sub> | Rust<br><sub>redis-rs</sub> | Go<br><sub>go-redis</sub> | JavaScript<br><sub>ioredis</sub> | Python<br><sub>redis-py</sub> |
 |---|---:|---:|---:|---:|---:|---:|
-| set: 20,000 `SET` of a 16-byte value, one round trip each | **269** | 459 | 638 | 457 | 605 | 750 |
-| get: 20,000 `GET`, one round trip each | **271** | 454 | 630 | 458 | 602 | 723 |
-| mget: 200 × `MGET` of 1,000 keys (32-byte values) | **22.7** | 29.1 | 32.1 | 42.1 | 38.1 | 76.2 |
-| pipeline: 10 × 10,000 `INCR` in one round trip | **17.9** | 35.5 | 25.4 | 32.0 | 100.1 | 201.6 |
-| big: 200 × `GET` of a 1 MB value, as bytes | **16.9** | 29.1 | 37.4 | 34.9 | 44.0 | 32.7 |
-| hgetall: 2,000 × `HGETALL` of a 100-field hash, into a map | **43.4** | 79.7 | 84.1 | 120.4 | 124.1 | 108.9 |
-| lrange: 1,000 × `LRANGE 0 -1` of a 1,000-value list | **51.8** | 85.9 | 76.0 | 153.3 | 107.0 | 74.6 |
+| set: 20,000 `SET` of a 16-byte value, one round trip each | **269** | 459 | 457 | 638 | 605 | 750 |
+| get: 20,000 `GET`, one round trip each | **271** | 454 | 458 | 630 | 602 | 723 |
+| mget: 200 × `MGET` of 1,000 keys (32-byte values) | **22.7** | 29.1 | 42.1 | 32.1 | 38.1 | 76.2 |
+| pipeline: 10 × 10,000 `INCR` in one round trip | **17.9** | 35.5 | 32.0 | 25.4 | 100.1 | 201.6 |
+| big: 200 × `GET` of a 1 MB value, as bytes | **16.9** | 29.1 | 34.9 | 37.4 | 44.0 | 32.7 |
+| hgetall: 2,000 × `HGETALL` of a 100-field hash, into a map | **43.4** | 79.7 | 120.4 | 84.1 | 124.1 | 108.9 |
+| lrange: 1,000 × `LRANGE 0 -1` of a 1,000-value list | **51.8** | 85.9 | 153.3 | 76.0 | 107.0 | 74.6 |
 
 <details>
 <summary><b>macOS, and the versions</b></summary>
 
 macOS (M-series, Redis 8.12 on the same machine):
 
-| Workload | suraes | hiredis (C) | go-redis | redis-rs | ioredis (Node) | redis-py + hiredis |
+| Workload | suraes | C<br><sub>hiredis</sub> | Rust<br><sub>redis-rs</sub> | Go<br><sub>go-redis</sub> | JavaScript<br><sub>ioredis</sub> | Python<br><sub>redis-py</sub> |
 |---|---:|---:|---:|---:|---:|---:|
-| set: 20,000 `SET` of a 16-byte value, one round trip each | **869** | 1068 | 1114 | 1076 | 1141 | 1455 |
-| get: 20,000 `GET`, one round trip each | **869** | 1077 | 1112 | 1071 | 1134 | 1416 |
-| mget: 200 × `MGET` of 1,000 keys (32-byte values) | **40.7** | 42.6 | 42.6 | 47.7 | 51.2 | 102.1 |
-| pipeline: 10 × 10,000 `INCR` in one round trip | **27.6** | 60.2 | 31.8 | 39.3 | 76.3 | 226.5 |
-| big: 200 × `GET` of a 1 MB value, as bytes | **28.7** | 32.1 | 31.2 | 39.4 | 53.4 | 40.7 |
-| hgetall: 2,000 × `HGETALL` of a 100-field hash, into a map | **127.0** | 129.6 | 131.2 | 150.6 | 176.5 | 189.9 |
-| lrange: 1,000 × `LRANGE 0 -1` of a 1,000-value list | **91.8** | 108.2 | 99.3 | 137.6 | 135.6 | 115.5 |
+| set: 20,000 `SET` of a 16-byte value, one round trip each | **869** | 1068 | 1076 | 1114 | 1141 | 1455 |
+| get: 20,000 `GET`, one round trip each | **869** | 1077 | 1071 | 1112 | 1134 | 1416 |
+| mget: 200 × `MGET` of 1,000 keys (32-byte values) | **40.7** | 42.6 | 47.7 | 42.6 | 51.2 | 102.1 |
+| pipeline: 10 × 10,000 `INCR` in one round trip | **27.6** | 60.2 | 39.3 | 31.8 | 76.3 | 226.5 |
+| big: 200 × `GET` of a 1 MB value, as bytes | **28.7** | 32.1 | 39.4 | 31.2 | 53.4 | 40.7 |
+| hgetall: 2,000 × `HGETALL` of a 100-field hash, into a map | **127.0** | 129.6 | 150.6 | 131.2 | 176.5 | 189.9 |
+| lrange: 1,000 × `LRANGE 0 -1` of a 1,000-value list | **91.8** | 108.2 | 137.6 | 99.3 | 135.6 | 115.5 |
 
 On macOS a round trip on the loopback costs more, and the server's own time is most of
-`hgetall`: there the clients are close. The versions: go-redis 9.24, redis-rs 0.27 (a
-sync connection), hiredis 1.5 (macOS) and 0.14 (Debian's, on Linux), ioredis 5.11
-(no auto-pipelining), redis-py 8.2 with hiredis 3.5.
+`hgetall`: there the clients are close. The versions: hiredis 1.5 (macOS) and 0.14
+(Debian's, on Linux), redis-rs 0.27 (a sync connection), go-redis 9.24, ioredis 5.11 (no
+auto-pipelining), redis-py 8.2 with hiredis 3.5.
 
 </details>
 
