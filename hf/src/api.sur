@@ -1,0 +1,760 @@
+// The Hub client: metadata, downloads into the shared cache (resumable, checked,
+// parallel for big files), snapshots, and the information of the API.
+import std.crypto
+import std.fs
+import std.file
+import std.json
+import std.net
+import std.task
+import std.time
+import cache.{token as envToken, endpoint as envEndpoint, cacheDir as envCacheDir, offlineMode as envOffline, RepoType, parseRepoType, repoFolder, blobPath, snapshotPath, readRef, writeRef, linkSnapshot, fileSize, isCommitHash, isSha256, mkdirs, checkRepoId, checkFilename, dirName}
+import blob.{BlobSpec, fetchBlob}
+import client.{Client, Response, newClient, parseUrl}
+import errors.{HfError}
+import glob.{keeps}
+import safetensors.{Header, headerLength, parseHeader, headerText}
+
+/// What the Hub says about one file of a repository at one revision.
+public struct FileMeta {
+    /// The commit the revision points to now.
+    public commit: String
+    /// The name of the file's blob in the cache: the SHA-256 of an LFS file, the git
+    /// object id of any other.
+    public etag: String
+    /// The size in bytes.
+    public size: Int
+    /// Where the bytes are: the URL of the file, or the one it was redirected to.
+    public location: String
+    /// Whether the Hub says the server takes `Range` requests.
+    public ranges: Bool
+}
+
+/// The percent-encoding of `s`: letters, digits and `-_.~` stay, and so do the
+/// characters of `safe`.
+public fun quote(s: String, safe: String = "/") -> String {
+    let hex = "0123456789ABCDEF".bytes()
+    let keep = safe.bytes()
+    var out: [UInt8] = []
+    for b in s.bytes() {
+        let c = Int(b)
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 126 || keep.contains(b)
+        if plain {
+            out.append(b)
+        } else {
+            out.append(37)
+            out.append(hex[c >> 4])
+            out.append(hex[c & 15])
+        }
+    }
+    net.text(out) ?? s
+}
+
+/// An etag as a name: without `W/` and the quotes.
+public fun cleanEtag(raw: String) -> String {
+    var t = raw.trim()
+    if t.startsWith("W/") {
+        t = t[2:]
+    }
+    if t.startsWith("\"") && t.endsWith("\"") && t.count >= 2 {
+        t = t[1:t.count - 1]
+    }
+    t
+}
+
+fun safeName(s: String) -> Bool {
+    if s.isEmpty || s.byteCount() > 128 {
+        return false
+    }
+    for b in s.bytes() {
+        let c = Int(b)
+        let good = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46
+        if !good {
+            return false
+        }
+    }
+    true
+}
+
+/// The Hub, a cache folder, a token and the settings of the downloads. Made by [hub];
+/// shared by tasks.
+public class Hub {
+    /// The address of the Hub (`https://huggingface.co`).
+    public let endpoint: String
+    /// The cache of repositories.
+    public let cacheDir: String
+    /// The token sent to the Hub, if any (never printed).
+    public let token: String?
+    /// Whether to use the cache only.
+    public let offline: Bool
+    /// How many connections a big file is fetched with at once.
+    public let connections: Int
+    /// The size from which a file is fetched in parts over several connections.
+    public let parallelFrom: Int
+    /// Whether the SHA-256 of an LFS file is checked.
+    public let verify: Bool
+    public let client: Client
+    /// The commits of the revisions this hub looked up (key: the repository's folder and
+    /// the revision), so that a lookup that uses only the cache reads no file twice.
+    let commits: Mutex[[String: String]] = Mutex([:])
+
+    /// The URL of the file's content at a revision.
+    public fun resolveUrl(repo: String, filename: String, revision: String, repoType: RepoType) -> String {
+        "{endpoint}/{repoType.urlPrefix()}{repo}/resolve/{quote(revision, safe="")}/{quote(filename)}"
+    }
+
+    /// The URL of an API path (`models/gpt2`).
+    public fun apiUrl(path: String) -> String = "{endpoint}/api/{path}"
+
+    /// The headers of a request to `url`: the token goes only to the Hub's own host.
+    public fun headersFor(url: String, extra: [String: String] = [:]) -> [String: String] {
+        var h = extra
+        if let some(t) = token {
+            let a = parseUrl(url)
+            let b = parseUrl(endpoint)
+            if a != nil && b != nil && a?.host == b?.host && a?.port == b?.port {
+                h["Authorization"] = "Bearer " + t
+            }
+        }
+        h
+    }
+
+    /// Reads the answer to a request that did not succeed as an error.
+    public fun failure(r: Response, what: String) -> HfError {
+        var detail = ""
+        if let some(m) = r.header("x-error-message") {
+            detail = m
+        } else if let some(text) = r.text().ok() {
+            detail = text
+            if let some(v) = json.decode[json.Value](text).ok() {
+                if let some(e) = v.get("error")?.asStr() {
+                    detail = e
+                }
+            }
+        }
+        r.abandon()
+        if detail.byteCount() > 300 {
+            detail = detail[:300]
+        }
+        let code = r.header("x-error-code") ?? ""
+        let note = if detail.isEmpty { what } else { "{what} ({detail})" }
+        if r.status == 401 || r.status == 403 {
+            return HfError.auth(note)
+        }
+        if r.status == 404 || code == "RepoNotFound" || code == "EntryNotFound" || code == "RevisionNotFound" {
+            return HfError.notFound(note)
+        }
+        HfError.http(r.status, note)
+    }
+
+    /// What the Hub says about a file, from a `HEAD` request.
+    public fun metadata(repo: String, filename: String, revision: String = "main", repoType: String = "model") -> Result[FileMeta, HfError] {
+        let rt = parseRepoType(repoType)?
+        checkRepoId(repo)?
+        checkFilename(filename)?
+        if offline {
+            return err(HfError.offline("the Hub is not asked in offline mode"))
+        }
+        var url = resolveUrl(repo, filename, revision, rt)
+        // a redirect to a path of the same host (a renamed repository) is followed; one to
+        // another host is where the bytes are
+        for _ in 0..<5 {
+            let r = client.send("HEAD", url, headers=headersFor(url))?
+            if r.status >= 300 && r.status < 400 {
+                if let some(loc) = r.header("location") {
+                    let next = client.resolve(url, loc)
+                    if sameHost(next, url) && r.header("x-linked-etag") == nil {
+                        url = next
+                        continue
+                    }
+                }
+            }
+            return metaOf(r, url, "{repo}/{filename}")
+        }
+        err(HfError.network("too many redirects for {repo}/{filename}"))
+    }
+
+    /// The metadata in the headers of an answer to a request for a file.
+    public fun metaOf(r: Response, url: String, what: String) -> Result[FileMeta, HfError] {
+        let redirected = r.status >= 300 && r.status < 400
+        if !r.isSuccess() && !redirected {
+            return err(failure(r, what))
+        }
+        var commit = r.header("x-repo-commit") ?? ""
+        let etag = cleanEtag(r.header("x-linked-etag") ?? r.header("etag") ?? "")
+        let size = (r.header("x-linked-size") ?? r.header("content-length") ?? "").parseInt().ok() ?? -1
+        if !safeName(etag) {
+            return err(HfError.invalid("{what}: the Hub sent no usable ETag"))
+        }
+        if size < 0 {
+            return err(HfError.invalid("{what}: the Hub sent no size"))
+        }
+        if commit.isEmpty {
+            let parts = url.split("/resolve/")
+            if parts.count == 2 {
+                let rev = parts[1].split("/")[0]
+                if isCommitHash(rev) {
+                    commit = rev
+                }
+            }
+        }
+        if !safeName(commit) {
+            return err(HfError.invalid("{what}: the Hub sent no commit hash"))
+        }
+        var location = url
+        if redirected {
+            if let some(loc) = r.header("location") {
+                location = client.resolve(url, loc)
+            }
+        }
+        ok(FileMeta(commit=commit, etag=etag, size=size, location=location, ranges=(r.header("accept-ranges") ?? "").contains("bytes")))
+    }
+
+    /// Closes the connections kept open.
+    public fun close() {
+        client.close()
+    }
+
+    /// The commit a revision pointed to when last seen: from what this hub remembers
+    /// while the snapshot is still on disk, else from the `refs` file.
+    fun knownCommit(folder: String, revision: String) -> String? {
+        if isCommitHash(revision) {
+            return some(revision)
+        }
+        let key = folder + "\n" + revision
+        let seen = commits.with { m -> m.get(key) }
+        if let some(c) = seen {
+            if fs.exists(folder + "/snapshots/" + c) {
+                return some(c)
+            }
+        }
+        let c = readRef(folder, revision)
+        if let some(v) = c {
+            commits.with { inout m -> m[key] = v }
+        }
+        c
+    }
+
+    fun remember(folder: String, revision: String, commit: String) {
+        let key = folder + "\n" + revision
+        commits.with { inout m -> m[key] = commit }
+    }
+
+    /// Forgets the commits of the revisions seen: the next lookup reads the `refs` files.
+    public fun forgetRefs() {
+        commits.with { inout m -> m.clear() }
+    }
+
+    /// Downloads a file of a repository into the cache and gives the path of the file
+    /// in its snapshot: `<cache>/models--org--name/snapshots/<commit>/<filename>`.
+    ///
+    /// A file that is in the cache is not fetched again: when `revision` is a commit
+    /// hash, the Hub is not asked; for a branch or a tag one `HEAD` request tells if
+    /// it still points to the commit that is in the cache. A download that was cut goes
+    /// on from where it stopped. With `localFilesOnly` (or `HF_HUB_OFFLINE=1`) only the
+    /// cache is used.
+    public fun download(repo: String, filename: String, revision: String = "main", repoType: String = "model", localFilesOnly: Bool = false, forceDownload: Bool = false) -> Result[String, HfError] {
+        let rt = parseRepoType(repoType)?
+        checkRepoId(repo)?
+        checkFilename(filename)?
+        let folder = repoFolder(cacheDir, rt, repo)
+        if !forceDownload && isCommitHash(revision) {
+            let p = snapshotPath(folder, revision, filename)
+            if fs.exists(p) {
+                return ok(p)
+            }
+        }
+        let known = knownCommit(folder, revision)
+        var cachedPath = ""
+        if let some(c) = known {
+            let p = snapshotPath(folder, c, filename)
+            if fs.exists(p) {
+                cachedPath = p
+            }
+        }
+        if offline || localFilesOnly {
+            if !cachedPath.isEmpty && !forceDownload {
+                return ok(cachedPath)
+            }
+            return err(HfError.offline("{filename} of {repo} at {revision} is not in the cache {cacheDir}"))
+        }
+        if !cachedPath.isEmpty && !forceDownload {
+            // is it still the revision's commit? one HEAD request says
+            when metadata(repo, filename, revision, repoType) {
+                ok(meta) -> {
+                    writeRef(folder, revision, meta.commit)?
+                    remember(folder, revision, meta.commit)
+                    let p = snapshotPath(folder, meta.commit, filename)
+                    if fs.exists(p) {
+                        return ok(p)
+                    }
+                    return store(folder, meta, filename, false)
+                }
+                err(e) -> {
+                    // a Hub that cannot be reached leaves the cache as the answer
+                    let down = when e {
+                        .network(_) -> true
+                        .http(code, _) -> code >= 500
+                        else -> false
+                    }
+                    if down {
+                        return ok(cachedPath)
+                    }
+                    return err(e)
+                }
+            }
+        }
+        getFirst(folder, repo, filename, revision, rt, forceDownload)
+    }
+
+    /// Asks for the file with `GET`: a small file arrives with the answer, and for an
+    /// LFS file the head of the answer (a redirect) holds what `HEAD` would tell.
+    fun getFirst(folder: String, repo: String, filename: String, revision: String, repoType: RepoType, force: Bool) -> Result[String, HfError] {
+        var url = resolveUrl(repo, filename, revision, repoType)
+        let what = "{repo}/{filename}"
+        var r = client.send("GET", url, headers=headersFor(url))?
+        for _ in 0..<5 {
+            if r.status >= 300 && r.status < 400 && r.header("x-linked-etag") == nil {
+                if let some(loc) = r.header("location") {
+                    let next = client.resolve(url, loc)
+                    if sameHost(next, url) {
+                        let _ = r.readAll()
+                        url = next
+                        r = client.send("GET", url, headers=headersFor(url))?
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        let meta = when metaOf(r, url, what) {
+            ok(m) -> m
+            err(e) -> return err(e)
+        }
+        writeRef(folder, revision, meta.commit)?
+        remember(folder, revision, meta.commit)
+        let pointer = snapshotPath(folder, meta.commit, filename)
+        let blob = blobPath(folder, meta.etag)
+        if !force && fs.exists(pointer) {
+            r.abandon()
+            return ok(pointer)
+        }
+        if !force && fileSize(blob) == some(meta.size) {
+            r.abandon()
+            return linkSnapshot(folder, meta.commit, filename, meta.etag)
+        }
+        if r.status == 200 && meta.size < parallelFrom {
+            return storeBody(folder, meta, filename, r)
+        }
+        if r.status == 200 {
+            // a big file served by the Hub itself: fetch it in parts from the same URL
+            r.abandon()
+            return store(folder, FileMeta(commit=meta.commit, etag=meta.etag, size=meta.size, location=url, ranges=meta.ranges), filename, force)
+        }
+        // the redirect: its small body is read so that the connection can be used again
+        let _ = r.readAll()
+        store(folder, meta, filename, force)
+    }
+
+    /// Keeps the body of an answer as the blob.
+    fun storeBody(folder: String, meta: FileMeta, filename: String, r: Response) -> Result[String, HfError] {
+        let body = r.readAll()?
+        if body.count != meta.size {
+            return err(HfError.integrity("{filename}: {body.count} bytes arrived, the Hub says {meta.size}"))
+        }
+        if verify && isSha256(meta.etag) {
+            let got = crypto.hex(crypto.sha256(body))
+            if got != meta.etag {
+                return err(HfError.integrity("{filename} has SHA-256 {got}, the Hub says {meta.etag}"))
+            }
+        }
+        mkdirs(folder + "/blobs")?
+        let blob = blobPath(folder, meta.etag)
+        let part = blob + ".incomplete"
+        if let err(e) = fs.writeBytes(part, body) {
+            return err(HfError.io(e.message()))
+        }
+        if let err(e) = fs.rename(part, blob) {
+            return err(HfError.io(e.message()))
+        }
+        linkSnapshot(folder, meta.commit, filename, meta.etag)
+    }
+
+    /// Fetches the blob (unless it is whole in the cache) and makes the snapshot's link.
+    fun store(folder: String, meta: FileMeta, filename: String, force: Bool) -> Result[String, HfError] {
+        mkdirs(folder + "/blobs")?
+        let blob = blobPath(folder, meta.etag)
+        let part = blob + ".incomplete"
+        if force {
+            let _ = fs.remove(blob)
+            let _ = fs.remove(part)
+            let _ = fs.remove(part + ".chunks")
+        }
+        if fileSize(blob) != some(meta.size) {
+            let spec = BlobSpec(url=meta.location, headers=headersFor(meta.location), dest=part, size=meta.size, sha256=if verify && isSha256(meta.etag) { meta.etag } else { "" }, connections=connections, parallelFrom=parallelFrom, ranges=meta.ranges)
+            fetchBlob(client, spec)?
+            if let err(e) = fs.rename(part, blob) {
+                return err(HfError.io(e.message()))
+            }
+        }
+        linkSnapshot(folder, meta.commit, filename, meta.etag)
+    }
+
+    /// Gets a JSON answer of the API.
+    fun getJson(url: String, what: String) -> Result[json.Value, HfError] {
+        if offline {
+            return err(HfError.offline("{what} needs the Hub"))
+        }
+        let r = client.fetch("GET", url, headers=headersFor(url, extra=["Accept": "application/json"]))?
+        if !r.isSuccess() {
+            return err(failure(r, what))
+        }
+        parseJson(r.text()?, what)
+    }
+
+    /// What the Hub says about a repository at a revision, with its files and their
+    /// sizes (`GET /api/models/<repo>/revision/<revision>?blobs=true`).
+    public fun info(repo: String, revision: String = "main", repoType: String = "model") -> Result[RepoInfo, HfError] {
+        let rt = parseRepoType(repoType)?
+        checkRepoId(repo)?
+        let url = apiUrl("{rt.folderPrefix()}/{repo}/revision/{quote(revision, safe="")}?blobs=true")
+        let v = getJson(url, repo)?
+        var files: [RepoFile] = []
+        for f in v.get("siblings")?.asList() ?? [] {
+            files.append(fileOf(f, "rfilename"))
+        }
+        var tags: [String] = []
+        for t in v.get("tags")?.asList() ?? [] {
+            if let some(x) = t.asStr() {
+                tags.append(x)
+            }
+        }
+        let gatedValue = v.get("gated")
+        let gated = gatedValue?.asBool() ?? (gatedValue?.asStr() != nil)
+        ok(RepoInfo(id=textOf(v, "id"), sha=textOf(v, "sha"), isPrivate=v.get("private")?.asBool() ?? false, gated=gated, downloads=intOf(v, "downloads"), likes=intOf(v, "likes"), tags=tags, pipelineTag=textOf(v, "pipeline_tag"), libraryName=textOf(v, "library_name"), lastModified=textOf(v, "lastModified"), files=files))
+    }
+
+    /// The files of a repository at a revision (`GET /api/models/<repo>/tree/<revision>`),
+    /// all pages of it. With `recursive=false` the entries of one folder (`folder`), folders
+    /// included.
+    public fun listFiles(repo: String, revision: String = "main", repoType: String = "model", folder: String = "", recursive: Bool = true) -> Result[[RepoFile], HfError] {
+        let rt = parseRepoType(repoType)?
+        checkRepoId(repo)?
+        var url = apiUrl("{rt.folderPrefix()}/{repo}/tree/{quote(revision, safe="")}")
+        if !folder.isEmpty {
+            url += "/" + quote(folder)
+        }
+        if recursive {
+            url += "?recursive=true"
+        }
+        var out: [RepoFile] = []
+        for _ in 0..<10000 {
+            if offline {
+                return err(HfError.offline("the list of files needs the Hub"))
+            }
+            let r = client.fetch("GET", url, headers=headersFor(url, extra=["Accept": "application/json"]))?
+            if !r.isSuccess() {
+                return err(failure(r, repo))
+            }
+            let next = nextLink(r.header("link") ?? "")
+            let v = parseJson(r.text()?, repo)?
+            for e in v.asList() ?? [] {
+                out.append(fileOf(e, "path"))
+            }
+            if next.isEmpty {
+                return ok(out)
+            }
+            url = client.resolve(url, next)
+        }
+        err(HfError.invalid("{repo}: the list of files has too many pages"))
+    }
+
+    /// Whether a file exists in a repository at a revision.
+    public fun fileExists(repo: String, filename: String, revision: String = "main", repoType: String = "model") -> Result[Bool, HfError] {
+        when metadata(repo, filename, revision, repoType) {
+            ok(_) -> ok(true)
+            err(e) -> when e {
+                .notFound(_) -> ok(false)
+                else -> err(e)
+            }
+        }
+    }
+
+    /// Downloads the files of a repository at a revision (all of them, or the ones that
+    /// match `allow` and not `ignore`, as shell patterns: `*.safetensors`, `onnx/`) with
+    /// `workers` tasks at once; gives the folder of the snapshot.
+    ///
+    /// The Hub is asked once for the list of files with their sizes and checksums; a
+    /// file that is in the cache costs no request, and a small one only its own `GET`.
+    public fun snapshot(repo: String, revision: String = "main", repoType: String = "model", allow: [String] = [], ignore: [String] = [], localFilesOnly: Bool = false, forceDownload: Bool = false, workers: Int = 8) -> Result[String, HfError] {
+        let rt = parseRepoType(repoType)?
+        checkRepoId(repo)?
+        let folder = repoFolder(cacheDir, rt, repo)
+        if offline || localFilesOnly {
+            if let some(c) = readRef(folder, revision) {
+                let dir = "{folder}/snapshots/{c}"
+                if fs.listDir(dir).isOk() {
+                    return ok(dir)
+                }
+            }
+            return err(HfError.offline("{repo} at {revision} is not in the cache {cacheDir}"))
+        }
+        let i = info(repo, revision, repoType)?
+        if !safeName(i.sha) {
+            return err(HfError.invalid("{repo}: the Hub sent no commit hash"))
+        }
+        var jobs: [RepoFile] = []
+        var seen: Set[String] = Set()
+        for f in i.files {
+            checkFilename(f.path)?
+            if !keeps(f.path, allow, ignore) {
+                continue
+            }
+            jobs.append(f)
+        }
+        writeRef(folder, revision, i.sha)?
+        remember(folder, revision, i.sha)
+        let dir = "{folder}/snapshots/{i.sha}"
+        mkdirs(dir)?
+        mkdirs(folder + "/blobs")?
+        // one fetch for each blob: files that have the same content share it
+        var todo: [Int] = []
+        var linkOnly: [Int] = []
+        for k in 0..<jobs.count {
+            let f = jobs[k]
+            let at = snapshotPath(folder, i.sha, f.path)
+            if !forceDownload && fs.exists(at) {
+                continue
+            }
+            if !forceDownload && fileSize(blobPath(folder, f.etag())) == some(f.size) {
+                linkOnly.append(k)
+                continue
+            }
+            if seen.contains(f.etag()) {
+                linkOnly.append(k)
+            } else {
+                seen.insert(f.etag())
+                todo.append(k)
+            }
+        }
+        // the biggest first, so that the last to finish is a small one
+        todo.sortBy { k -> -jobs[k].size }
+        let queue = Channel[Int]()
+        for k in todo {
+            queue.send(k)
+        }
+        queue.close()
+        let failed: Atomic[Bool] = Atomic(false)
+        var results: [Result[(), HfError]] = []
+        scope {
+            var tasks: [Task[Result[(), HfError]]] = []
+            for _ in 0..<workers.max(1).min(todo.count.max(1)) {
+                tasks.append(spawn snapshotWorker(self, folder, repo, i.sha, rt, jobs, queue, failed, forceDownload))
+            }
+            for t in tasks {
+                results.append(t.join())
+            }
+        }
+        for r in results {
+            r?
+        }
+        for k in linkOnly {
+            let _ = linkSnapshot(folder, i.sha, jobs[k].path, jobs[k].etag())?
+        }
+        ok(dir)
+    }
+
+    /// Fetches one file of a snapshot at its commit.
+    fun snapshotFile(folder: String, repo: String, commit: String, repoType: RepoType, f: RepoFile, force: Bool) -> Result[(), HfError] {
+        let etag = f.etag()
+        if f.size >= parallelFrom && connections > 1 {
+            let meta = metadata(repo, f.path, commit, repoType.name())?
+            let _ = store(folder, meta, f.path, force)?
+            return ok(())
+        }
+        let url = resolveUrl(repo, f.path, commit, repoType)
+        let r = client.fetch("GET", url, headers=headersFor(url))?
+        if !r.isSuccess() {
+            return err(failure(r, "{repo}/{f.path}"))
+        }
+        let body = r.readAll()?
+        if body.count != f.size {
+            return err(HfError.integrity("{f.path}: {body.count} bytes arrived, the Hub says {f.size}"))
+        }
+        if verify && isSha256(etag) {
+            let got = crypto.hex(crypto.sha256(body))
+            if got != etag {
+                return err(HfError.integrity("{f.path} has SHA-256 {got}, the Hub says {etag}"))
+            }
+        }
+        let blob = blobPath(folder, etag)
+        let part = blob + ".incomplete"
+        if force {
+            let _ = fs.remove(blob)
+        }
+        if let err(e) = fs.writeBytes(part, body) {
+            return err(HfError.io(e.message()))
+        }
+        if let err(e) = fs.rename(part, blob) {
+            return err(HfError.io(e.message()))
+        }
+        let _ = linkSnapshot(folder, commit, f.path, etag)?
+        ok(())
+    }
+
+    /// The header of a safetensors file of a repository, read with `Range` requests (the
+    /// first 64 KB, and the rest of the header when it is longer): the tensors and their
+    /// shapes without the weights.
+    public fun safetensorsHeader(repo: String, filename: String, revision: String = "main", repoType: String = "model") -> Result[Header, HfError] {
+        let rt = parseRepoType(repoType)?
+        checkRepoId(repo)?
+        checkFilename(filename)?
+        if offline {
+            return err(HfError.offline("a remote header needs the Hub"))
+        }
+        let url = resolveUrl(repo, filename, revision, rt)
+        var first = rangeOf(url, 0, 65535, "{repo}/{filename}")?
+        let n = headerLength(first)?
+        if 8 + n > first.count {
+            // the rest of the header
+            let rest = rangeOf(url, first.count, 8 + n - 1, "{repo}/{filename}")?
+            first.addAll(rest)
+        }
+        if first.count < 8 + n {
+            return err(HfError.invalid("{repo}/{filename}: the file ends inside its header"))
+        }
+        parseHeader(headerText(first[8:8 + n], filename)?, n)
+    }
+
+    /// Bytes `a` through `b` of what `url` serves (fewer when the file is shorter).
+    fun rangeOf(url: String, a: Int, b: Int, what: String) -> Result[[UInt8], HfError] {
+        let r = client.fetch("GET", url, headers=headersFor(url, extra=["Range": "bytes={a}-{b}"]))?
+        if r.status != 206 && r.status != 200 {
+            return err(failure(r, what))
+        }
+        // a server that ignores Range sends the whole file: read what is needed and stop
+        let skip = if r.status == 200 { a } else { 0 }
+        let want = b - a + 1
+        var out: [UInt8] = []
+        var got = 0
+        loop {
+            let n = r.next(&out)?
+            if n == 0 {
+                break
+            }
+            got += n
+            if got >= skip + want {
+                r.abandon()
+                break
+            }
+        }
+        if skip > 0 {
+            out = if out.count > skip { out[skip:] } else { [] }
+        }
+        if out.count > want {
+            out = out[:want]
+        }
+        ok(out)
+    }
+}
+
+fun sameHost(a: String, b: String) -> Bool {
+    let x = parseUrl(a)
+    let y = parseUrl(b)
+    if x == nil || y == nil {
+        return false
+    }
+    x?.host == y?.host && x?.port == y?.port
+}
+
+/// A file of a repository, as the Hub lists it.
+public struct RepoFile {
+    /// The path inside the repository.
+    public path: String
+    /// The size in bytes.
+    public size: Int
+    /// The git object id (the blob's name in the cache, unless the file is in LFS).
+    public oid: String
+    /// The SHA-256 of an LFS file; empty for any other.
+    public sha256: String
+    /// `file` or `directory` (a listing with `recursive=false` has folders too).
+    public kind: String
+
+    /// The name of the file's blob in the cache.
+    public fun etag() -> String = if sha256.isEmpty { oid } else { sha256 }
+}
+
+/// What the Hub says about a repository.
+public struct RepoInfo {
+    /// `org/name`.
+    public id: String
+    /// The commit of the revision asked for.
+    public sha: String
+    public isPrivate: Bool
+    /// Whether access needs approval (`gated`: "auto" or "manual").
+    public gated: Bool
+    public downloads: Int
+    public likes: Int
+    public tags: [String]
+    public pipelineTag: String
+    public libraryName: String
+    /// ISO 8601, as the Hub writes it.
+    public lastModified: String
+    /// The files of the revision, with sizes.
+    public files: [RepoFile]
+}
+
+fun textOf(v: json.Value, key: String) -> String = v.get(key)?.asStr() ?? ""
+fun intOf(v: json.Value, key: String) -> Int = v.get(key)?.asInt() ?? 0
+
+fun fileOf(v: json.Value, nameKey: String) -> RepoFile {
+    var sha = ""
+    if let some(l) = v.get("lfs") {
+        sha = textOf(l, "sha256")
+        if sha.isEmpty {
+            sha = textOf(l, "oid")
+        }
+    }
+    RepoFile(path=textOf(v, nameKey), size=intOf(v, "size"), oid=textOf(v, "blobId") + textOf(v, "oid"), sha256=sha, kind=if v.get("type")?.asStr() == some("directory") { "directory" } else { "file" })
+}
+
+/// The URL in the `Link` header with `rel="next"`, or "".
+fun nextLink(link: String) -> String {
+    for part in link.split(",") {
+        if part.contains("rel=\"next\"") {
+            if let some(a) = part.find("<") {
+                if let some(b) = part.find(">") {
+                    return part[a + 1:b]
+                }
+            }
+        }
+    }
+    ""
+}
+
+fun parseJson(text: String, what: String) -> Result[json.Value, HfError] {
+    when json.decode[json.Value](text) {
+        ok(v) -> ok(v)
+        err(e) -> err(HfError.invalid("{what}: {e.message()}"))
+    }
+}
+
+fun snapshotWorker(h: Hub, folder: String, repo: String, commit: String, repoType: RepoType, jobs: [RepoFile], queue: Channel[Int], failed: Atomic[Bool], force: Bool) -> Result[(), HfError] {
+    for k in queue {
+        if failed.load() {
+            break
+        }
+        if let err(e) = h.snapshotFile(folder, repo, commit, repoType, jobs[k], force) {
+            failed.store(true)
+            return err(e)
+        }
+    }
+    ok(())
+}
+
+/// A hub: settings that are not given come from the environment (`HF_ENDPOINT`,
+/// `HF_HUB_CACHE`/`HF_HOME`, `HF_TOKEN` or the token file, `HF_HUB_OFFLINE`).
+public fun hub(endpoint: String? = nil, cacheDir: String? = nil, token: String? = nil, offline: Bool? = nil, connections: Int = 8, verify: Bool = true, parallelFrom: Int = 33554432, timeout: Double = 30.0) -> Hub {
+    // an empty token says "none", even when the environment has one
+    let t = if token == some("") { nil } else { token ?? envToken() }
+    Hub(endpoint=endpoint ?? envEndpoint(), cacheDir=cacheDir ?? envCacheDir(), token=t, offline=offline ?? envOffline(), connections=connections, parallelFrom=parallelFrom, verify=verify, client=newClient(timeout=timeout))
+}

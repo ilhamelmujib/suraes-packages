@@ -1,0 +1,351 @@
+// A small Hub on the loopback, for tests of this package and of programs that use it:
+// resolve (with LFS files redirected to a
+// "CDN" that takes Range), the model API, the tree API in pages, and counters of what
+// was asked.
+import std.crypto
+import std.net
+import std.task
+import std.time
+
+public const COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+/// A file of the mock repository.
+public struct Entry {
+    public repo: String
+    public name: String
+    public body: [UInt8]
+    public lfs: Bool
+}
+
+public fun etagOf(e: Entry) -> String = if e.lfs { crypto.hex(crypto.sha256(e.body)) } else { crypto.hex(crypto.sha1(e.body)) }
+
+/// A deterministic body of `n` bytes.
+public fun bytesOf(n: Int, seed: Int) -> [UInt8] {
+    var out: [UInt8] = []
+    out.reserveCapacity(n)
+    var x = (seed * 2654435761 + 12345) & 0x7fffffff
+    for _ in 0..<n {
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        out.append(UInt8((x >> 16) & 255))
+    }
+    out
+}
+
+/// What the mock saw.
+public struct Seen {
+    public requests: [String]
+    public ranges: [String]
+    public auths: [String]
+}
+
+public class Mock {
+    public let port: Int
+    public let entries: [Entry]
+    let listener: net.Listener
+    let seen: Mutex[Seen] = Mutex(Seen(requests=[], ranges=[], auths=[]))
+    /// When positive, the next big download is cut after this many bytes.
+    public let cut: Atomic[Int] = Atomic(0)
+    let stopping: Atomic[Bool] = Atomic(false)
+    /// When true, the CDN ignores Range.
+    public let noRanges: Atomic[Bool] = Atomic(false)
+
+    public fun base() -> String = "http://127.0.0.1:{port}"
+    fun cdn() -> String = "http://localhost:{port}"
+
+    public fun log() -> Seen = seen.get()
+
+    public fun count(prefix: String) -> Int {
+        var n = 0
+        for r in seen.get().requests {
+            if r.startsWith(prefix) {
+                n += 1
+            }
+        }
+        n
+    }
+
+    public fun reset() {
+        seen.with { inout s ->
+            s.requests.clear()
+            s.ranges.clear()
+            s.auths.clear()
+        }
+    }
+
+    /// Stops accepting. (A connection to itself wakes the task that waits in `accept`:
+    /// closing the listener does not always.)
+    public fun stop() {
+        stopping.store(true)
+        let c = net.connect("127.0.0.1:{port}", timeout=2.0)
+        if let ok(x) = c {
+            x.close()
+        }
+    }
+
+    /// Accepts connections until [stop].
+    public fun run() {
+        scope {
+            loop {
+                let c = when listener.accept() {
+                    ok(c) -> c
+                    err(_) -> break
+                }
+                if stopping.load() {
+                    c.close()
+                    break
+                }
+                spawn serve(c)
+            }
+        }
+        listener.close()
+    }
+
+    fun find(repo: String, name: String) -> Entry? {
+        for e in entries {
+            if e.repo == repo && e.name == name {
+                return some(e)
+            }
+        }
+        nil
+    }
+
+    fun etagFor(e: Entry) -> String = etagOf(e)
+
+    fun answer(c: net.Conn, status: String, headers: [String: String], body: [UInt8], head: Bool, cutAt: Int = -1) -> Bool {
+        var text = "HTTP/1.1 {status}\r\n"
+        for (k, v) in headers {
+            text += "{k}: {v}\r\n"
+        }
+        text += "Content-Length: {body.count}\r\n\r\n"
+        var out = text.bytes()
+        if !head {
+            if cutAt >= 0 {
+                out.addAll(body[0:cutAt.min(body.count)])
+            } else {
+                out.addAll(body)
+            }
+        }
+        if let err(_) = c.write(out) {
+            return false
+        }
+        cutAt < 0
+    }
+
+    fun missing(c: net.Conn, code: String, head: Bool) -> Bool {
+        answer(c, "404 Not Found", ["X-Error-Code": code, "X-Error-Message": "not here"], "{{\"error\":\"not here\"}}".bytes(), head)
+    }
+
+    fun serve(c: net.Conn) {
+        var buf: [UInt8] = []
+        loop {
+            var end = -1
+            while end < 0 {
+                var i = 3
+                while i < buf.count {
+                    if buf[i] == 10 && buf[i - 1] == 13 && buf[i - 2] == 10 && buf[i - 3] == 13 {
+                        end = i + 1
+                        break
+                    }
+                    i += 1
+                }
+                if end < 0 {
+                    let n = c.readInto(&buf).unwrapOr(0)
+                    if n == 0 {
+                        c.close()
+                        return
+                    }
+                }
+            }
+            let text = net.text(buf, from=0, to=end) ?? ""
+            buf = buf[end:]
+            let lines = text.split("\r\n")
+            let first = lines[0].splitWhitespace()
+            let method = first[0]
+            let target = first[1]
+            var headers: [String: String] = [:]
+            for k in 1..<lines.count {
+                if let some(p) = lines[k].find(":") {
+                    headers[lines[k][:p].lowercased()] = lines[k][p + 1:].trim()
+                }
+            }
+            seen.with { inout s ->
+                s.requests.append("{method} {target}")
+                if let some(r) = headers.get("range") {
+                    s.ranges.append(r)
+                }
+                s.auths.append("{target} {headers.get("authorization") ?? "-"}")
+            }
+            if !route(c, method, target, headers) {
+                c.close()
+                return
+            }
+        }
+    }
+
+    fun route(c: net.Conn, method: String, target: String, headers: [String: String]) -> Bool {
+        let head = method == "HEAD"
+        var path = target
+        var query = ""
+        if let some(q) = target.find("?") {
+            path = target[:q]
+            query = target[q + 1:]
+        }
+        if path.startsWith("/cdn/") {
+            // /cdn/<repo with ->/<name with ~>
+            let parts = path[5:].split("/")
+            let repo = parts[0].replace("~", "/")
+            let name = parts[1].replace("~", "/")
+            let e = find(repo, name) else { return missing(c, "EntryNotFound", head) }
+            let total = e.body.count
+            var lo = 0
+            var hi = total - 1
+            var status = "200 OK"
+            var h: [String: String] = ["Accept-Ranges": "bytes"]
+            if let some(r) = headers.get("range") {
+                if !noRanges.load() && r.startsWith("bytes=") {
+                    let ab = r[6:].split("-")
+                    lo = ab[0].parseInt().ok() ?? 0
+                    if ab.count > 1 && !ab[1].isEmpty {
+                        hi = (ab[1].parseInt().ok() ?? hi).min(total - 1)
+                    }
+                    if lo >= total {
+                        return answer(c, "416 Range Not Satisfiable", ["Content-Range": "bytes */{total}"], [], head)
+                    }
+                    status = "206 Partial Content"
+                    h["Content-Range"] = "bytes {lo}-{hi}/{total}"
+                }
+            }
+            let part = e.body[lo:hi + 1]
+            var cutAt = -1
+            if part.count > 100000 {
+                let k = cut.load()
+                if k > 0 && cut.compareSwap(k, 0) {
+                    cutAt = k
+                }
+            }
+            return answer(c, status, h, part, head, cutAt=cutAt)
+        }
+        if path.startsWith("/api/") {
+            return api(c, path[5:], query, head)
+        }
+        // /[models|datasets/|spaces/]repo/resolve/rev/file
+        let cut = path.split("/resolve/")
+        if cut.count != 2 {
+            return missing(c, "RepoNotFound", head)
+        }
+        var repo = cut[0][1:]
+        for p in ["datasets/", "spaces/"] {
+            if repo.startsWith(p) {
+                repo = repo[p.count:]
+            }
+        }
+        let rest = cut[1]
+        let slash = rest.find("/") else { return missing(c, "EntryNotFound", head) }
+        let rev = rest[:slash]
+        let name = rest[slash + 1:].replace("%20", " ")
+        if rev != "main" && rev != COMMIT && rev != "refs%2Fpr%2F1" {
+            return missing(c, "RevisionNotFound", head)
+        }
+        let e = find(repo, name) else { return missing(c, "EntryNotFound", head) }
+        var h: [String: String] = ["X-Repo-Commit": COMMIT, "ETag": "\"{etagFor(e)}\""]
+        if e.lfs {
+            h["X-Linked-Etag"] = "\"{etagFor(e)}\""
+            h["X-Linked-Size"] = "{e.body.count}"
+            h["Accept-Ranges"] = "bytes"
+            h["Location"] = "{cdn()}/cdn/{e.repo.replace("/", "~")}/{e.name.replace("/", "~")}"
+            return answer(c, "302 Found", h, "redirect".bytes(), head)
+        }
+        return answer(c, "200 OK", h, e.body, head)
+    }
+
+    fun api(c: net.Conn, path: String, query: String, head: Bool) -> Bool {
+        // models/<repo>/revision/<rev>  or  models/<repo>/tree/<rev>
+        var kind = "models"
+        var rest = path
+        for k in ["models/", "datasets/", "spaces/"] {
+            if path.startsWith(k) {
+                kind = k[:k.count - 1]
+                rest = path[k.count:]
+            }
+        }
+        var repo = rest
+        var action = ""
+        var rev = ""
+        for a in ["/revision/", "/tree/"] {
+            if let some(i) = rest.find(a) {
+                repo = rest[:i]
+                action = a
+                rev = rest[i + a.count:]
+            }
+        }
+        var files: [Entry] = []
+        for e in entries {
+            if e.repo == repo {
+                files.append(e)
+            }
+        }
+        if files.isEmpty && action != "" {
+            return missing(c, "RepoNotFound", head)
+        }
+        if action == "" {
+            if files.isEmpty {
+                return missing(c, "RepoNotFound", head)
+            }
+            let body = "{{\"id\":\"{repo}\",\"sha\":\"{COMMIT}\",\"private\":false,\"gated\":false,\"downloads\":7,\"likes\":3,\"tags\":[\"a\",\"b\"],\"pipeline_tag\":\"fill-mask\",\"library_name\":\"x\",\"lastModified\":\"2024-01-01T00:00:00.000Z\"}}"
+            return answer(c, "200 OK", ["Content-Type": "application/json"], body.bytes(), head)
+        }
+        if rev != "main" && rev != COMMIT {
+            return missing(c, "RevisionNotFound", head)
+        }
+        if action == "/revision/" {
+            var items: [String] = []
+            for e in files {
+                var s = "{{\"rfilename\":\"{e.name}\",\"size\":{e.body.count},\"blobId\":\"{etagOf(e)}\""
+                if e.lfs {
+                    s += ",\"lfs\":{{\"sha256\":\"{etagOf(e)}\",\"size\":{e.body.count},\"pointerSize\":132}}"
+                }
+                items.append(s + "}}")
+            }
+            let body = "{{\"id\":\"{repo}\",\"sha\":\"{COMMIT}\",\"private\":false,\"siblings\":[{items.join(",")}]}}"
+            return answer(c, "200 OK", ["Content-Type": "application/json"], body.bytes(), head)
+        }
+        // the tree, two entries a page
+        var cursor = 0
+        for kv in query.split("&") {
+            if kv.startsWith("cursor=") {
+                cursor = kv[7:].parseInt().ok() ?? 0
+            }
+        }
+        var items: [String] = []
+        var i = cursor
+        while i < files.count && i < cursor + 2 {
+            let e = files[i]
+            var s = "{{\"type\":\"file\",\"oid\":\"{etagOf(e)}\",\"size\":{e.body.count},\"path\":\"{e.name}\""
+            if e.lfs {
+                s += ",\"lfs\":{{\"oid\":\"{etagOf(e)}\",\"size\":{e.body.count},\"pointerSize\":132}}"
+            }
+            items.append(s + "}}")
+            i += 1
+        }
+        var h: [String: String] = ["Content-Type": "application/json"]
+        if i < files.count {
+            h["Link"] = "<http://127.0.0.1:{port}/api/{kind}/{repo}/tree/{rev}?recursive=true&cursor={i}>; rel=\"next\""
+        }
+        return answer(c, "200 OK", h, "[{items.join(",")}]".bytes(), head)
+    }
+}
+
+/// Runs `body` with a mock Hub that has these files; it stops when `body` returns, so
+/// close every [Client](client.Client) and [Hub](hub.Hub) the body made before that.
+public fun withMock(entries: [Entry], body: (Mock) -> Result[(), Error]) -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    let port = (l.address.split(":").last() ?? "0").parseInt().ok() ?? 0
+    let m = Mock(port=port, entries=entries, listener=l)
+    var out: Result[(), Error] = ok(())
+    scope {
+        spawn m.run()
+        out = body(m)
+        m.stop()
+    }
+    out
+}

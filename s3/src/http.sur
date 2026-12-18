@@ -1,0 +1,464 @@
+// An HTTP/1.1 connection: plain TCP or TLS, a request written in one piece, a response
+// head parsed in place, and bodies read with a length, in chunks, or until the
+// connection closes. One connection is used by one task at a time.
+import std.fs
+import std.file.{File}
+import std.net
+import std.task
+import std.time
+import std.tls
+import std.x509
+
+/// A connection that is TCP or TLS; the two have the same methods in `std`.
+public enum Wire {
+    plain(net.Conn)
+    secure(tls.TlsConn)
+
+    fun readInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self {
+        .plain(c) -> c.readInto(&buf, max=max)
+        .secure(c) -> c.readInto(&buf, max=max)
+    }
+
+    fun tryReadInto(inout buf: [UInt8], max: Int) -> Result[Int?, Error] = when self {
+        .plain(c) -> c.tryReadInto(&buf, max=max)
+        .secure(c) -> c.tryReadInto(&buf, max=max)
+    }
+
+    fun write(bytes: [UInt8], from: Int, to: Int) -> Result[(), Error] = when self {
+        .plain(c) -> c.write(bytes, from=from, to=to)
+        .secure(c) -> c.write(bytes, from=from, to=to)
+    }
+
+    fun readable() -> Bool = when self {
+        .plain(c) -> (c.wait(read=true, seconds=0.0).unwrapOr((true, false))).0
+        .secure(c) -> (c.wait(read=true, seconds=0.0).unwrapOr((true, false))).0
+    }
+
+    fun setTimeout(seconds: Double) {
+        when self {
+            .plain(c) -> c.setTimeout(seconds)
+            .secure(c) -> c.setTimeout(seconds)
+        }
+    }
+
+    fun close() {
+        when self {
+            .plain(c) -> c.close()
+            .secure(c) -> c.close()
+        }
+    }
+}
+
+/// The head of a response.
+public struct Head {
+    public status: Int
+    /// Header names in lowercase.
+    public headers: [String: String]
+    /// -1 when the head has no length
+    public length: Int
+    public chunked: Bool
+    public keepAlive: Bool
+}
+
+/// A connection to one host.
+public class Conn {
+    /// `host:port` it connects to (the key of the pool it comes from)
+    public let key: String
+    let wire: Wire
+    buf: [UInt8] = []
+    pos: Int = 0
+    /// how many requests it has served
+    public uses: Int = 0
+    /// a byte of the answer came in the request now being served
+    public gotBytes: Bool = false
+    /// when it was last given back
+    public used: Double = 0.0
+    readSize: Int = 16384
+    /// how long a read looks for the reply before it sleeps (seconds)
+    spin: Double = 0.0
+    awaiting: Bool = false
+
+    public fun close() {
+        self.wire.close()
+    }
+
+    /// Whether the server closed it or sent something unasked while it was idle.
+    public fun stale() -> Bool = self.pos < self.buf.count || self.wire.readable()
+
+    /// Opens a connection.
+    ///
+    /// @param addr `host:port` to connect to
+    /// @param serverName the name TLS checks the certificate for
+    public static fun open(addr: String, secure: Bool, serverName: String, timeout: Double, roots: [x509.Cert],
+        insecure: Bool) -> Result[Conn, String] {
+        let c = when net.connect(addr, timeout=timeout) {
+            ok(c) -> c
+            err(e) -> return err("cannot connect to {addr}: {e.message()}")
+        }
+        c.setTimeout(timeout)
+        if !secure {
+            return ok(Conn(key=addr, wire=Wire.plain(c)))
+        }
+        let cfg = tls.Config(serverName=serverName, verifyChain=!insecure, verifyName=!insecure, roots=roots)
+        when tls.client(c, cfg) {
+            ok(t) -> ok(Conn(key=addr, wire=Wire.secure(t)))
+            err(e) -> {
+                c.close()
+                err("TLS to {addr}: {e.message()}")
+            }
+        }
+    }
+
+    /// Sends `head`, then `body[from..<to]`.
+    public fun send(head: [UInt8], body: [UInt8], from: Int, to: Int) -> Result[(), String] {
+        self.gotBytes = false
+        if self.pos >= self.buf.count {
+            self.buf.truncate(0)
+            self.pos = 0
+        }
+        // a small request goes out in one write
+        if to - from <= 16384 && to > from {
+            var all = head
+            all.addAll(body[from:to])
+            if let err(e) = self.wire.write(all, 0, all.count) {
+                return err(e.message())
+            }
+        } else {
+            if let err(e) = self.wire.write(head, 0, head.count) {
+                return err(e.message())
+            }
+            if to > from {
+                if let err(e) = self.wire.write(body, from, to) {
+                    return err(e.message())
+                }
+            }
+        }
+        self.awaiting = true
+        ok(())
+    }
+
+    /// Sends more of a body.
+    public fun sendMore(body: [UInt8]) -> Result[(), String] {
+        if let err(e) = self.wire.write(body, 0, body.count) {
+            return err(e.message())
+        }
+        ok(())
+    }
+
+    /// Reads more bytes into the buffer; false when the other side closed.
+    fun fill() -> Result[Bool, String] {
+        if self.pos > 0 && self.pos * 2 >= self.buf.count {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+        let n = when self.wire.readInto(&self.buf, self.readSize) {
+            ok(n) -> n
+            err(e) -> return err(e.message())
+        }
+        if n > 0 {
+            self.gotBytes = true
+        }
+        if n == self.readSize && self.readSize < 1048576 {
+            self.readSize *= 4
+        } else if n * 16 < self.readSize && self.readSize > 16384 {
+            self.readSize = 16384
+        }
+        ok(n > 0)
+    }
+
+    /// Reads the head of the next response.
+    public fun readHead() -> Result[Head, String] {
+        var scan = self.pos
+        var end = -1
+        loop {
+            var i = scan
+            let count = self.buf.count - 3
+            while i < count {
+                if self.buf[i + 3] == 10 && self.buf[i + 2] == 13 && self.buf[i + 1] == 10 && self.buf[i] == 13 {
+                    end = i
+                    break
+                }
+                i += 1
+            }
+            if end >= 0 {
+                break
+            }
+            let rel = if i > self.pos { i - self.pos } else { 0 }
+            if self.buf.count - self.pos > 65536 {
+                return err("the response head is too long")
+            }
+            if !self.fill()? {
+                return err("the connection closed before the response")
+            }
+            scan = self.pos + rel
+        }
+        let b = self.buf
+        // "HTTP/1.1 200 OK"
+        var i = self.pos
+        if end - i < 12 || b[i] != 72 {
+            return err("not an HTTP response")
+        }
+        let http11 = b[i + 7] == 49
+        var status = 0
+        for k in 9..<12 {
+            let d = Int(b[i + k]) - 48
+            if d < 0 || d > 9 {
+                return err("bad status line")
+            }
+            status = status * 10 + d
+        }
+        while i < end && b[i] != 10 {
+            i += 1
+        }
+        i += 1
+        var headers: [String: String] = [:]
+        var length = -1
+        var chunked = false
+        var keep = http11
+        while i < end + 2 {
+            var colon = i
+            var eol = i
+            while eol < end + 2 && b[eol] != 13 {
+                if b[eol] == 58 && colon == i {
+                    colon = eol
+                }
+                eol += 1
+            }
+            if colon > i {
+                var upper = false
+                for k in i..<colon {
+                    if b[k] >= 65 && b[k] <= 90 {
+                        upper = true
+                        break
+                    }
+                }
+                var bad = false
+                var name = net.textOr(b, i, colon, &bad)
+                if upper {
+                    name = name.lowercased()
+                }
+                var vs = colon + 1
+                while vs < eol && b[vs] == 32 {
+                    vs += 1
+                }
+                var ve = eol
+                while ve > vs && b[ve - 1] == 32 {
+                    ve -= 1
+                }
+                let value = net.textOr(b, vs, ve, &bad)
+                if name == "content-length" {
+                    length = value.parseInt().ok() ?? -1
+                } else if name == "transfer-encoding" {
+                    chunked = value.lowercased().contains("chunked")
+                } else if name == "connection" {
+                    let v = value.lowercased()
+                    if v == "close" {
+                        keep = false
+                    } else if v == "keep-alive" {
+                        keep = true
+                    }
+                }
+                headers[name] = value
+            }
+            i = eol + 2
+        }
+        self.pos = end + 4
+        self.uses += 1
+        ok(Head(status=status, headers=headers, length=length, chunked=chunked, keepAlive=keep))
+    }
+
+    /// The next chunk of a chunked body: its size, with the buffer positioned at its
+    /// bytes; 0 at the end (the trailer is consumed).
+    fun chunkSize() -> Result[Int, String] {
+        // a line "hex[;ext]\r\n"
+        var scan = self.pos
+        loop {
+            var i = scan
+            while i + 1 < self.buf.count {
+                if self.buf[i] == 13 && self.buf[i + 1] == 10 {
+                    var n = 0
+                    var k = self.pos
+                    var seen = false
+                    while k < i && self.buf[k] != 59 {
+                        let c = self.buf[k]
+                        var d = -1
+                        if c >= 48 && c <= 57 {
+                            d = Int(c) - 48
+                        } else if c >= 97 && c <= 102 {
+                            d = Int(c) - 87
+                        } else if c >= 65 && c <= 70 {
+                            d = Int(c) - 55
+                        }
+                        if d >= 0 {
+                            n = n * 16 + d
+                            seen = true
+                        }
+                        k += 1
+                    }
+                    if !seen {
+                        return err("a bad chunk size")
+                    }
+                    self.pos = i + 2
+                    return ok(n)
+                }
+                i += 1
+            }
+            let rel = i - self.pos
+            if !self.fill()? {
+                return err("the connection closed inside a chunked body")
+            }
+            scan = self.pos + rel
+        }
+        err("unreachable")
+    }
+
+    /// Takes `n` bytes of the buffer's CRLF after a chunk, then the trailer after the
+    /// last one.
+    fun skipCrlf() -> Result[(), String] {
+        while self.buf.count - self.pos < 2 {
+            if !self.fill()? {
+                return err("the connection closed inside a chunked body")
+            }
+        }
+        self.pos += 2
+        ok(())
+    }
+
+    fun skipTrailer() -> Result[(), String] {
+        loop {
+            // lines until an empty one
+            var i = self.pos
+            var found = -1
+            while i + 1 < self.buf.count {
+                if self.buf[i] == 13 && self.buf[i + 1] == 10 {
+                    found = i
+                    break
+                }
+                i += 1
+            }
+            if found < 0 {
+                if !self.fill()? {
+                    return err("the connection closed inside a chunked body")
+                }
+                continue
+            }
+            let empty = found == self.pos
+            self.pos = found + 2
+            if empty {
+                return ok(())
+            }
+        }
+        ok(())
+    }
+
+    /// Reads `n` bytes of the body onto the end of `out` (what is in the buffer first,
+    /// then straight from the connection).
+    fun takeInto(inout out: [UInt8], n: Int) -> Result[(), String] {
+        let have = (self.buf.count - self.pos).min(n)
+        if have > 0 {
+            out.addAll(self.buf[self.pos:self.pos + have])
+            self.pos += have
+        }
+        var left = n - have
+        while left > 0 {
+            let got = when self.wire.readInto(&out, left.min(4194304)) {
+                ok(g) -> g
+                err(e) -> return err(e.message())
+            }
+            if got == 0 {
+                return err("the connection closed inside the body")
+            }
+            self.gotBytes = true
+            left -= got
+        }
+        ok(())
+    }
+
+    /// The body of a response as bytes (up to `limit`).
+    public fun readBody(h: Head, limit: Int) -> Result[[UInt8], String] {
+        var out: [UInt8] = []
+        if h.chunked {
+            loop {
+                let n = self.chunkSize()?
+                if n == 0 {
+                    self.skipTrailer()?
+                    break
+                }
+                if out.count + n > limit {
+                    return err("the body is longer than {limit} bytes")
+                }
+                self.takeInto(&out, n)?
+                self.skipCrlf()?
+            }
+        } else if h.length >= 0 {
+            if h.length > limit {
+                return err("the body is longer than {limit} bytes")
+            }
+            if h.length > 0 {
+                self.takeInto(&out, h.length)?
+            }
+        } else {
+            loop {
+                if self.pos < self.buf.count {
+                    out.addAll(self.buf[self.pos:])
+                    self.pos = self.buf.count
+                }
+                if out.count > limit {
+                    return err("the body is longer than {limit} bytes")
+                }
+                if !self.fill()? {
+                    break
+                }
+            }
+        }
+        ok(out)
+    }
+
+    /// Writes the body of a response into `file` from `offset`; how many bytes.
+    public fun readBodyToFile(h: Head, dest: Mutex[File], offset: Int) -> Result[Int, String] {
+        var at = offset
+        var tmp: [UInt8] = []
+        if h.chunked {
+            loop {
+                let n = self.chunkSize()?
+                if n == 0 {
+                    self.skipTrailer()?
+                    break
+                }
+                tmp.truncate(0)
+                self.takeInto(&tmp, n)?
+                let put = at
+                let wrote = dest.with { inout f -> f.writeAt(put, tmp) }
+                if let err(e) = wrote {
+                    return err(e.message())
+                }
+                at += n
+                self.skipCrlf()?
+            }
+            return ok(at - offset)
+        }
+        if h.length < 0 {
+            return err("a download without a length")
+        }
+        var left = h.length
+        while left > 0 {
+            tmp.truncate(0)
+            let n = left.min(4194304)
+            self.takeInto(&tmp, n)?
+            let put = at
+            let wrote = dest.with { inout f -> f.writeAt(put, tmp) }
+            if let err(e) = wrote {
+                return err(e.message())
+            }
+            at += n
+            left -= n
+        }
+        ok(at - offset)
+    }
+
+    /// Reads and drops the body (a small one).
+    public fun skipBody(h: Head) -> Result[(), String] {
+        let _ = self.readBody(h, 1073741824)?
+        ok(())
+    }
+}

@@ -1,0 +1,285 @@
+// The client against a small fake server that fails in the ways real ones do: no
+// server of S3 is needed.
+import std.net
+import std.task
+import lib.{Client, Part, S3Error, connect}
+
+/// The index of `needle` in `hay` from `from`, or -1.
+fun indexOf(hay: [UInt8], needle: [UInt8], from: Int) -> Int {
+    var i = from
+    while i + needle.count <= hay.count {
+        var k = 0
+        while k < needle.count && hay[i + k] == needle[k] {
+            k += 1
+        }
+        if k == needle.count {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Reads one request: its head as text; the body is read and dropped. `nil` when the
+/// client closed.
+fun readRequest(c: net.Conn, inout buf: [UInt8]) -> String? {
+    let end = [UInt8(13), UInt8(10), UInt8(13), UInt8(10)]
+    var at = indexOf(buf, end, 0)
+    while at < 0 {
+        let n = c.readInto(&buf).unwrapOr(0)
+        if n == 0 {
+            return nil
+        }
+        at = indexOf(buf, end, 0)
+    }
+    let head = net.text(buf, 0, at) ?? ""
+    var length = 0
+    for line in head.split("\r\n") {
+        let l = line.lowercased()
+        if l.startsWith("content-length:") {
+            length = l[15:].trim().parseInt().ok() ?? 0
+        }
+    }
+    let total = at + 4 + length
+    while buf.count < total {
+        let n = c.readInto(&buf).unwrapOr(0)
+        if n == 0 {
+            return nil
+        }
+    }
+    buf = buf[total:]
+    some(head)
+}
+
+fun reply(status: String, headers: String, body: String) -> [UInt8] =
+    "HTTP/1.1 {status}\r\n{headers}content-length: {body.byteCount()}\r\n\r\n{body}".bytes()
+
+const ERR503 = "<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>R1</RequestId></Error>"
+
+/// What the fake server sends for request number `n` (counted from 0) in `mode`; `true`
+/// closes the connection after it.
+fun answer(mode: String, n: Int, head: String) -> ([UInt8], Bool) {
+    if mode == "retry" {
+        if n < 2 {
+            return (reply("503 Service Unavailable", "content-type: application/xml\r\n", ERR503), false)
+        }
+        return (reply("200 OK", "etag: \"abc\"\r\n", ""), false)
+    }
+    if mode == "down" {
+        return (reply("503 Service Unavailable", "", ERR503), false)
+    }
+    if mode == "stale" {
+        // keeps the connection in its answer, then drops it
+        return (reply("200 OK", "etag: \"n{n}\"\r\n", ""), true)
+    }
+    if mode == "chunked" {
+        let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a</Key><Size>3</Size></Contents><Contents><Key>b</Key><Size>4</Size></Contents></ListBucketResult>"
+        let cut = 40
+        let c1 = xml[:cut]
+        let c2 = xml[cut:]
+        let text = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{c1.byteCount():x}\r\n{c1}\r\n{c2.byteCount():x};ext=1\r\n{c2}\r\n0\r\nx-trailer: 1\r\n\r\n"
+        return (text.bytes(), false)
+    }
+    if mode == "region" {
+        if n == 0 {
+            return (reply("400 Bad Request", "x-amz-bucket-region: eu-west-1\r\n",
+                "<Error><Code>AuthorizationHeaderMalformed</Code><Message>wrong region</Message><Region>eu-west-1</Region></Error>"), false)
+        }
+        return (reply("200 OK", "etag: \"r\"\r\n", ""), false)
+    }
+    if mode == "completeFails" {
+        return (reply("200 OK", "", "<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"), false)
+    }
+    if mode == "close" {
+        return ("HTTP/1.1 200 OK\r\n\r\nuntil the end".bytes(), true)
+    }
+    (reply("200 OK", "", ""), false)
+}
+
+fun serve(c: net.Conn, mode: String, log: Mutex[[String]], counter: Atomic[Int]) {
+    var buf: [UInt8] = []
+    loop {
+        let head = readRequest(c, &buf) else { break }
+        log.with { inout l -> l.append(head) }
+        let n = counter.add(1)
+        let (bytes, close) = answer(mode, n, head)
+        if c.write(bytes).isErr() || close {
+            break
+        }
+    }
+    c.close()
+}
+
+fun acceptLoop(l: net.Listener, mode: String, log: Mutex[[String]], counter: Atomic[Int], stop: Atomic[Bool]) {
+    scope {
+        loop {
+            let got = l.accept()
+            if stop.load() {
+                break
+            }
+            if let ok(c) = got {
+                spawn serve(c, mode, log, counter)
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// Runs `body` with a client for a fake server in `mode`.
+fun withFake(mode: String, retries: Int, body: (Client, Mutex[[String]]) -> Result[(), Error]) -> Result[(), Error] =
+    withFakeAt(mode, retries, false, body)
+
+/// [withFake], with the client in virtual-host style (`bucket.localhost`) when `virtual`.
+fun withFakeAt(mode: String, retries: Int, virtual: Bool,
+    body: (Client, Mutex[[String]]) -> Result[(), Error]) -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    let log: Mutex[[String]] = Mutex([])
+    let counter = Atomic(0)
+    let stop = Atomic(false)
+    let ep = if virtual { "http://localhost:{l.address.split(":")[1]}" } else { "http://{l.address}" }
+    let c = connect(endpoint=ep, accessKey="AK", secretKey="SK", maxRetries=retries, timeout=5.0,
+        pathStyle=if virtual { some(false) } else { nil })?
+    var result: Result[(), Error] = ok(())
+    scope {
+        spawn acceptLoop(l, mode, log, counter, stop)
+        result = body(c, log)
+        c.close()
+        // a connection wakes the accept that waits, which sees the flag
+        stop.store(true)
+        // (the listener is not closed here: closing it as the accept wakes can lose the wake-up)
+        let _ = net.connect(l.address, timeout=2.0)
+    }
+    result
+}
+
+@test
+fun retriesThrottling() -> Result[(), Error] {
+    withFake("retry", 3) { c, log ->
+        let r = c.putText("b", "k", "v")?
+        assertEq(r.etag, "abc")
+        assertEq(c.stats().retries, 2)
+        assertEq(c.stats().requests, 3)
+        // one connection served the three tries
+        assertEq(c.stats().opened, 1)
+        ok(())
+    }
+}
+
+@test
+fun givesUpAfterTheRetries() -> Result[(), Error] {
+    withFake("down", 2) { c, log ->
+        when c.getObject("b", "k") {
+            ok(_) -> panic("a 503 is a success")
+            err(e) -> {
+                assertEq(e.status(), 503)
+                assertEq(e.code(), "SlowDown")
+                assert(e.message().contains("request R1"))
+            }
+        }
+        assertEq(c.stats().requests, 3)
+        ok(())
+    }
+}
+
+@test
+fun noRetryForARefusal() -> Result[(), Error] {
+    withFake("down", 0) { c, log ->
+        assert(c.getObject("b", "k").isErr())
+        assertEq(c.stats().requests, 1)
+        ok(())
+    }
+}
+
+@test
+fun reconnectsWhenTheServerDroppedAKeptConnection() -> Result[(), Error] {
+    withFake("stale", 0) { c, log ->
+        for i in 0..<4 {
+            let r = c.putText("b", "k{i}", "v")?
+            assertEq(r.etag, "n{i}")
+        }
+        assertEq(c.stats().retries, 0)
+        assertEq(c.stats().opened, 4)
+        ok(())
+    }
+}
+
+@test
+fun readsChunkedBodies() -> Result[(), Error] {
+    withFake("chunked", 0) { c, log ->
+        let page = c.listObjectsV2("b")?
+        assertEq(page.objects.count, 2)
+        assertEq(page.objects[1].key, "b")
+        assertEq(page.objects[1].size, 4)
+        assert(!page.truncated)
+        // the trailer was consumed: the next request rides the same connection
+        assertEq((c.listObjectsV2("b")?).objects.count, 2)
+        assertEq(c.stats().opened, 1)
+        ok(())
+    }
+}
+
+@test
+fun followsTheBucketsRegion() -> Result[(), Error] {
+    withFake("region", 0) { c, log ->
+        c.putText("b", "k", "v")?
+        c.putText("b", "k2", "v")?
+        let heads = log.with { inout l -> l }
+        assertEq(heads.count, 3)
+        assert(heads[0].contains("/us-east-1/s3/aws4_request"))
+        assert(heads[1].contains("/eu-west-1/s3/aws4_request"))
+        assert(heads[2].contains("/eu-west-1/s3/aws4_request"), "the region is remembered")
+        ok(())
+    }
+}
+
+@test
+fun signsEachRequest() -> Result[(), Error] {
+    withFake("ok", 0) { c, log ->
+        c.putText("b", "dir/a b", "v", contentType="text/x", metadata=["Tag": "1"])?
+        let h = (log.with { inout l -> l })[0]
+        assert(h.startsWith("PUT /b/dir/a%20b HTTP/1.1\r\n"), h)
+        assert(h.contains("host: 127.0.0.1:"))
+        assert(h.contains("x-amz-content-sha256: UNSIGNED-PAYLOAD"))
+        assert(h.contains("x-amz-meta-tag: 1"))
+        assert(h.contains("content-type: text/x"))
+        assert(h.contains("content-length: 1"))
+        assert(h.contains("authorization: AWS4-HMAC-SHA256 Credential=AK/"))
+        assert(h.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-tag"), h)
+        ok(())
+    }
+}
+
+@test
+fun anErrorInsideA200() -> Result[(), Error] {
+    withFake("completeFails", 0) { c, log ->
+        when c.completeMultipartUpload("b", "k", "id", [Part(number=1, etag="x")]) {
+            ok(_) -> panic("an Error document is a success")
+            err(e) -> assertEq(e.code(), "InternalError")
+        }
+        ok(())
+    }
+}
+
+@test
+fun refusesWhenNothingListens() -> Result[(), Error] {
+    let c = connect(endpoint="http://127.0.0.1:1", accessKey="a", secretKey="b", maxRetries=1, timeout=2.0)?
+    when c.listBuckets() {
+        ok(_) -> panic("connected to nothing")
+        err(e) -> assert(e.message().contains("cannot connect"), e.message())
+    }
+    ok(())
+}
+
+@test
+fun virtualHostStyle() -> Result[(), Error] {
+    withFakeAt("ok", 0, true) { c, log ->
+        c.putText("mybucket", "dir/k", "v")?
+        let _ = c.listObjectsV2("mybucket", prefix="d")
+        let heads = log.with { inout l -> l }
+        assert(heads[0].startsWith("PUT /dir/k HTTP/1.1\r\n"), heads[0])
+        assert(heads[0].contains("host: mybucket.localhost:"), heads[0])
+        assert(heads[1].contains("GET /?list-type=2&prefix=d HTTP/1.1"), heads[1])
+        ok(())
+    }
+}

@@ -1,0 +1,384 @@
+// Where things are: the environment (HF_ENDPOINT, HF_HOME, tokens), the cache of
+// huggingface_hub (`models--org--name/{blobs,snapshots,refs}`, which Python, Rust and
+// this package share), and the links that make a snapshot.
+import std.env
+import std.fs
+import std.file
+import std.net
+import std.unsafe as mem
+import errors.{HfError}
+
+/// What kind of repository.
+public enum RepoType {
+    model
+    dataset
+    space
+
+    /// `model`, `dataset` or `space`.
+    public fun name() -> String = when self {
+        .model -> "model"
+        .dataset -> "dataset"
+        .space -> "space"
+    }
+
+    /// The part of the Hub's URLs before the repository: empty for models.
+    public fun urlPrefix() -> String = when self {
+        .model -> ""
+        .dataset -> "datasets/"
+        .space -> "spaces/"
+    }
+
+    /// The first words of the name of the repository's folder in the cache.
+    public fun folderPrefix() -> String = when self {
+        .model -> "models"
+        .dataset -> "datasets"
+        .space -> "spaces"
+    }
+}
+
+/// The repository type named by a string (`model`, `dataset` or `space`).
+public fun parseRepoType(name: String) -> Result[RepoType, HfError] = when name {
+    "model" | "models" -> ok(RepoType.model)
+    "dataset" | "datasets" -> ok(RepoType.dataset)
+    "space" | "spaces" -> ok(RepoType.space)
+    else -> err(HfError.invalid("repoType \"{name}\" is not model, dataset or space"))
+}
+
+/// The value of an environment variable that is set and not empty.
+fun envText(name: String) -> String? {
+    let v = env.var(name) ?? ""
+    if v.isEmpty { nil } else { some(v) }
+}
+
+/// Whether the variable says yes (`1`, `ON`, `YES`, `TRUE`, as huggingface_hub reads it).
+fun envFlag(name: String) -> Bool {
+    let v = (envText(name) ?? "").uppercased()
+    v == "1" || v == "ON" || v == "YES" || v == "TRUE"
+}
+
+/// The user's home folder.
+fun homeDir() -> String = envText("HOME") ?? envText("USERPROFILE") ?? "."
+
+/// The folder of huggingface_hub's files: `HF_HOME`, else `$XDG_CACHE_HOME/huggingface`,
+/// else `~/.cache/huggingface`.
+public fun hfHome() -> String {
+    if let some(h) = envText("HF_HOME") {
+        return h
+    }
+    if let some(x) = envText("XDG_CACHE_HOME") {
+        return x + "/huggingface"
+    }
+    homeDir() + "/.cache/huggingface"
+}
+
+/// The cache of repositories: `HF_HUB_CACHE` (or `HUGGINGFACE_HUB_CACHE`), else
+/// `<HF_HOME>/hub`.
+public fun cacheDir() -> String = envText("HF_HUB_CACHE") ?? envText("HUGGINGFACE_HUB_CACHE") ?? (hfHome() + "/hub")
+
+/// The Hub's address: `HF_ENDPOINT` without a trailing `/`, else `https://huggingface.co`.
+public fun endpoint() -> String {
+    var e = envText("HF_ENDPOINT") ?? "https://huggingface.co"
+    while e.endsWith("/") {
+        e = e[:e.count - 1]
+    }
+    e
+}
+
+/// Whether `HF_HUB_OFFLINE` asks for no network.
+public fun offlineMode() -> Bool = envFlag("HF_HUB_OFFLINE")
+
+/// The user's token, or `nil`: `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`), else the file
+/// `HF_TOKEN_PATH` names (by default `<HF_HOME>/token`); none when
+/// `HF_HUB_DISABLE_IMPLICIT_TOKEN` is set. Nothing here prints it.
+public fun token() -> String? {
+    if let some(t) = envText("HF_TOKEN") ?? envText("HUGGING_FACE_HUB_TOKEN") {
+        return some(t.trim())
+    }
+    if envFlag("HF_HUB_DISABLE_IMPLICIT_TOKEN") {
+        return nil
+    }
+    let file = envText("HF_TOKEN_PATH") ?? (hfHome() + "/token")
+    if !fs.exists(file) {
+        return nil
+    }
+    let t = (fs.readText(file).ok() ?? "").trim()
+    if t.isEmpty { nil } else { some(t) }
+}
+
+/// Whether `name` is a full commit hash: 40 hexadecimal digits.
+public fun isCommitHash(name: String) -> Bool {
+    if name.byteCount() != 40 {
+        return false
+    }
+    for c in name.chars() {
+        if !c.isAsciiHexdigit() {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `name` is 64 hexadecimal digits: the SHA-256 that names an LFS blob.
+public fun isSha256(name: String) -> Bool {
+    if name.byteCount() != 64 {
+        return false
+    }
+    for c in name.chars() {
+        if !c.isAsciiHexdigit() {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the part `b[from..<to]` of a path is empty, `.` or `..`.
+fun oddPart(b: [UInt8], from: Int, to: Int) -> Bool {
+    let n = to - from
+    n == 0 || (n == 1 && b[from] == 46) || (n == 2 && b[from] == 46 && b[from + 1] == 46)
+}
+
+/// Checks a repository id (`gpt2`, `org/name`).
+public fun checkRepoId(repo: String) -> Result[(), HfError] {
+    let b = repo.bytes()
+    var good = b.count > 0 && b.count <= 200
+    var slashes = 0
+    var start = 0
+    var i = 0
+    while good && i <= b.count {
+        if i == b.count || b[i] == 47 {
+            if oddPart(b, start, i) {
+                good = false
+            }
+            if i < b.count {
+                slashes += 1
+                good = good && slashes <= 1
+            }
+            start = i + 1
+        } else {
+            let c = Int(b[i])
+            // controls, space, `\`, `?`, `#`, `%` and DEL
+            if c <= 32 || c == 92 || c == 63 || c == 35 || c == 37 || c == 127 {
+                good = false
+            }
+        }
+        i += 1
+    }
+    if !good {
+        return err(HfError.invalid("repository id \"{repo}\" is not `name` or `org/name`"))
+    }
+    ok(())
+}
+
+/// Checks the path of a file inside a repository: relative, with no `..`, no empty
+/// parts and no NUL (a name that comes from the Hub must not leave the folder it is
+/// stored in).
+public fun checkFilename(name: String) -> Result[(), HfError] {
+    let b = name.bytes()
+    var good = b.count > 0 && b[0] != 47
+    var start = 0
+    var i = 0
+    while good && i <= b.count {
+        if i == b.count || b[i] == 47 {
+            if oddPart(b, start, i) {
+                good = false
+            }
+            start = i + 1
+        } else if b[i] == 92 || b[i] == 0 {
+            good = false
+        }
+        i += 1
+    }
+    if !good {
+        return err(HfError.invalid("file name \"{name}\" is not a path inside a repository"))
+    }
+    ok(())
+}
+
+/// The folder of a repository in the cache: `<cache>/models--org--name`.
+public fun repoFolder(cache: String, repoType: RepoType, repo: String) -> String {
+    cache + "/" + repoType.folderPrefix() + "--" + repo.replace("/", "--")
+}
+
+/// Where the blob with this etag is: `<repo folder>/blobs/<etag>`.
+public fun blobPath(folder: String, etag: String) -> String = folder + "/blobs/" + etag
+
+/// Where a file of a snapshot is: `<repo folder>/snapshots/<commit>/<file>`.
+public fun snapshotPath(folder: String, commit: String, filename: String) -> String {
+    folder + "/snapshots/" + commit + "/" + filename
+}
+
+/// The commit a revision (a branch or a tag) pointed to when it was last seen, from
+/// `<repo folder>/refs/<revision>`.
+public fun readRef(folder: String, revision: String) -> String? {
+    if isCommitHash(revision) {
+        return some(revision)
+    }
+    let t = (fs.readText(folder + "/refs/" + revision).ok() ?? "").trim()
+    if t.isEmpty { nil } else { some(t) }
+}
+
+/// Remembers that `revision` pointed to `commit`.
+public fun writeRef(folder: String, revision: String, commit: String) -> Result[(), HfError] {
+    if isCommitHash(revision) {
+        return ok(())
+    }
+    let p = folder + "/refs/" + revision
+    if fs.exists(p) && (fs.readText(p).ok() ?? "").trim() == commit {
+        return ok(())
+    }
+    mkdirs(dirName(p))?
+    if let err(e) = fs.writeText(p, commit) {
+        return err(HfError.io(e.message()))
+    }
+    ok(())
+}
+
+/// The folder part of a path.
+public fun dirName(p: String) -> String {
+    let parts = p.split("/")
+    var out = ""
+    for i in 0..<(parts.count - 1) {
+        if i > 0 {
+            out += "/"
+        }
+        out += parts[i]
+    }
+    out
+}
+
+/// Makes a folder and the ones above it.
+public fun mkdirs(p: String) -> Result[(), HfError] {
+    if let err(e) = fs.mkdir(p) {
+        return err(HfError.io(e.message()))
+    }
+    ok(())
+}
+
+@extern("malloc")
+unsafe fun cMalloc(n: Int) -> *UInt8
+@extern("free")
+unsafe fun cFree(p: *UInt8)
+@extern("symlink")
+@cfg("linux", "macos")
+unsafe fun cSymlink(target: *UInt8, link: *UInt8) -> Int32
+@extern("readlink")
+@cfg("linux", "macos")
+unsafe fun cReadlink(path: *UInt8, buf: *UInt8, n: Int) -> Int
+
+/// A copy of `s` in C memory, ending with a zero byte.
+unsafe fun cText(s: String) -> *UInt8 {
+    let b = s.bytes()
+    let p = cMalloc(b.count + 1)
+    var i = 0
+    while i < b.count {
+        p.offset(i).write(b[i])
+        i += 1
+    }
+    p.offset(b.count).write(0)
+    p
+}
+
+@extern("rmdir")
+@cfg("linux", "macos")
+unsafe fun cRmdir(path: *UInt8) -> Int32
+
+/// Removes an empty folder.
+@cfg("linux", "macos")
+public fun removeDir(path: String) -> Bool {
+    unsafe {
+        let a = cText(path)
+        let r = Int(cRmdir(a))
+        cFree(a)
+        r == 0
+    }
+}
+
+@cfg("windows")
+public fun removeDir(path: String) -> Bool = false
+
+/// Makes a symbolic link at `link` that points to `target`.
+@cfg("linux", "macos")
+fun symlink(target: String, link: String) -> Bool {
+    unsafe {
+        let a = cText(target)
+        let b = cText(link)
+        let r = Int(cSymlink(a, b))
+        cFree(a)
+        cFree(b)
+        r == 0
+    }
+}
+
+/// Where the symbolic link `link` points, or `nil` when it is not one.
+@cfg("linux", "macos")
+public fun readLink(link: String) -> String? {
+    unsafe {
+        let a = cText(link)
+        let buf = cMalloc(4096)
+        let n = cReadlink(a, buf, 4096)
+        var bytes: [UInt8] = []
+        if n > 0 {
+            for i in 0..<n {
+                bytes.append(buf.offset(i).read())
+            }
+        }
+        cFree(a)
+        cFree(buf)
+        if n <= 0 {
+            return nil
+        }
+        net.text(bytes)
+    }
+}
+
+/// Windows has no cheap links: the snapshot gets a copy of the blob.
+@cfg("windows")
+fun symlink(target: String, link: String) -> Bool {
+    let from = dirName(link) + "/" + target
+    when fs.readBytes(from) {
+        ok(b) -> fs.writeBytes(link, b).isOk()
+        err(_) -> false
+    }
+}
+
+@cfg("windows")
+public fun readLink(link: String) -> String? = nil
+
+/// Makes `<snapshots>/<commit>/<file>` a link to the blob with this etag, as
+/// huggingface_hub does (`../../blobs/<etag>`, with one more `../` for each folder in
+/// the file's name), replacing what is there.
+public fun linkSnapshot(folder: String, commit: String, filename: String, etag: String) -> Result[String, HfError] {
+    let at = snapshotPath(folder, commit, filename)
+    mkdirs(dirName(at))?
+    var target = "../../blobs/" + etag
+    let depth = filename.split("/").count - 1
+    for _ in 0..<depth {
+        target = "../" + target
+    }
+    if readLink(at) == some(target) && fs.exists(at) {
+        return ok(at)
+    }
+    if readLink(at) != nil || fs.exists(at) {
+        let _ = fs.remove(at)
+    }
+    if !symlink(target, at) {
+        // the folder may be on a file system without links: copy instead
+        let blob = blobPath(folder, etag)
+        let data = when fs.readBytes(blob) {
+            ok(d) -> d
+            err(e) -> return err(HfError.io(e.message()))
+        }
+        if let err(e) = fs.writeBytes(at, data) {
+            return err(HfError.io(e.message()))
+        }
+    }
+    ok(at)
+}
+
+/// The size of a file, or `nil` when it is not there.
+public fun fileSize(p: String) -> Int? {
+    let f = file.File.open(p, create=false).ok() else { return nil }
+    let n = f.size().ok()
+    f.close()
+    n
+}

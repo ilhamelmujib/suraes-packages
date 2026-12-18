@@ -1,0 +1,1672 @@
+//! An S3 client for AWS S3 and the servers that speak its protocol (MinIO, Cloudflare R2,
+//! Backblaze B2, Ceph, Wasabi, …): objects, buckets, multipart uploads, listings,
+//! presigned URLs, retries and a pool of keep-alive connections. It signs requests with
+//! Signature Version 4 and speaks HTTP/1.1 over TCP or TLS (`std.tls`), in suraes, with
+//! no C library.
+//!
+//! ```
+//! import pkg.s3
+//!
+//! fun main() -> Result[(), Error] {
+//!     let c = s3.connect(endpoint="http://127.0.0.1:9000", accessKey="minio", secretKey="minio123")?
+//!     c.createBucket("photos")?
+//!     c.putText("photos", "hello.txt", "hello", contentType="text/plain")?
+//!     print(c.getText("photos", "hello.txt")?)       // hello
+//!     for o in c.listObjects("photos", prefix="h")?.objects {
+//!         print("{o.key} {o.size}")
+//!     }
+//!     ok(())
+//! }
+//! ```
+//!
+//! A [Client] is shared by the tasks of a program: each request takes a connection from
+//! the client's pool (opening one when none is idle) and gives it back, so the tasks do
+//! not wait for each other.
+//!
+//! Not supported: S3 Select, object lock and legal hold, bucket policies, lifecycle and
+//! other bucket configuration calls, SSE-C keys, event streams, and `aws-chunked`
+//! (signed streaming) uploads: a body goes out with `UNSIGNED-PAYLOAD` (or its SHA-256
+//! with `signPayload=true`).
+
+import std.crypto
+import std.env
+import std.file.{File}
+import std.fs
+import std.net
+import std.task
+import std.time
+import std.x509
+import http.{Conn, Head}
+import sigv4
+import xml
+
+/// What an S3 server answered a request with.
+public struct ApiError {
+    /// The HTTP status.
+    public status: Int
+    /// The error code (`NoSuchKey`, `AccessDenied`, `SlowDown`, …); for a `HEAD`, which
+    /// has no body, one made from the status (`NotFound`).
+    public code: String
+    /// The server's message.
+    public message: String
+    /// The `RequestId` of the server, for its support.
+    public requestId: String
+    /// The bucket's region when the server said (`x-amz-bucket-region`).
+    public bucketRegion: String
+}
+
+/// What can go wrong talking to an S3 server.
+public enum S3Error: Error {
+    /// The server could not be reached.
+    connect(String)
+    /// The connection failed or timed out while a request was on its way.
+    io(String)
+    /// The server sent something that is not HTTP, or a reply that is not what the call
+    /// needs.
+    protocol(String)
+    /// The server refused or failed the request.
+    api(ApiError)
+    /// A call with arguments that cannot be sent (an empty key, a bad endpoint).
+    invalid(String)
+    /// A local file could not be read or written.
+    file(String)
+
+    fun message() -> String = when self {
+        .connect(m) -> "s3: cannot connect: {m}"
+        .io(m) -> "s3: {m}"
+        .protocol(m) -> "s3: unexpected reply: {m}"
+        .api(a) -> "s3: {a.code}: {a.message} (status {a.status}{if a.requestId == "" { "" } else { ", request " + a.requestId }})"
+        .invalid(m) -> "s3: {m}"
+        .file(m) -> "s3: {m}"
+    }
+
+    /// The HTTP status of an [api] error, else 0.
+    public fun status() -> Int = when self {
+        .api(a) -> a.status
+        else -> 0
+    }
+
+    /// The code of an [api] error (`NoSuchKey`, …), else `""`.
+    public fun code() -> String = when self {
+        .api(a) -> a.code
+        else -> ""
+    }
+
+    /// Whether the server said the bucket or object does not exist.
+    public fun isNotFound() -> Bool = when self {
+        .api(a) -> a.status == 404
+        else -> false
+    }
+}
+
+/// What a bucket's object is, from a listing, a `HEAD` or a `GET`.
+public struct ObjectInfo {
+    public key: String = ""
+    public size: Int = 0
+    /// The entity tag, without its quotes.
+    public etag: String = ""
+    /// A listing gives ISO 8601 (`2026-01-02T03:04:05.000Z`), a `HEAD` or `GET` an HTTP
+    /// date (`Fri, 02 Jan 2026 03:04:05 GMT`).
+    public lastModified: String = ""
+    public contentType: String = ""
+    public storageClass: String = ""
+    public versionId: String = ""
+    /// The user metadata (`x-amz-meta-*`), names in lowercase.
+    public metadata: [String: String] = [:]
+}
+
+/// An object read by [Client.getObject].
+public struct Object {
+    public info: ObjectInfo
+    public body: [UInt8]
+    /// `bytes 0-9/100` when a range was asked for.
+    public contentRange: String = ""
+}
+
+/// What a write answers with.
+public struct PutResult {
+    public etag: String
+    public versionId: String
+}
+
+/// One page of [Client.listObjectsV2].
+public struct ListPage {
+    public objects: [ObjectInfo]
+    /// The "folders" between the prefix and the delimiter (`photos/2026/`).
+    public prefixes: [String]
+    public truncated: Bool
+    /// The `token` of the next page, when `truncated`.
+    public nextToken: String
+}
+
+/// Everything a listing found.
+public struct Listing {
+    public objects: [ObjectInfo]
+    public prefixes: [String]
+}
+
+/// A bucket from [Client.listBuckets].
+public struct BucketInfo {
+    public name: String
+    public created: String
+}
+
+/// An object [Client.deleteObjects] could not delete.
+public struct DeleteFailure {
+    public key: String
+    public code: String
+    public message: String
+}
+
+/// A part of a multipart upload that is complete: its number and entity tag.
+public struct Part {
+    public number: Int
+    public etag: String
+    public size: Int = 0
+}
+
+/// What a [Client] holds at one moment ([Client.stats]).
+public struct Stats {
+    /// The connections waiting for a request.
+    public idle: Int
+    /// The connections opened since the client was made.
+    public opened: Int
+    /// The requests sent, retries included.
+    public requests: Int
+    /// The requests sent again after a failure.
+    public retries: Int
+}
+
+/// How to reach the server, and how a client behaves.
+struct Settings {
+    secure: Bool
+    host: String
+    port: Int
+    prefix: String
+    region: String
+    accessKey: String
+    secretKey: String
+    token: String
+    virtualHost: Bool
+    timeout: Double
+    maxRetries: Int
+    maxIdle: Int
+    signPayload: Bool
+    roots: [x509.Cert]
+    insecure: Bool
+    partSize: Int
+    threshold: Int
+    concurrency: Int
+}
+
+/// Where a request goes.
+struct Target {
+    addr: String
+    serverName: String
+    hostHeader: String
+    uri: String
+}
+
+/// A request, before it is signed.
+struct Request {
+    method: String
+    bucket: String
+    key: String = ""
+    query: [(String, String)] = []
+    headers: [(String, String)] = []
+    body: [UInt8] = []
+    bodyFrom: Int = 0
+    bodyTo: Int = 0
+    file: File? = nil
+    fileOffset: Int = 0
+    fileLength: Int = 0
+    sink: Mutex[File]? = nil
+    sinkOffset: Int = 0
+    noBody: Bool = false
+}
+
+/// An answer that is not an error.
+struct Reply {
+    status: Int
+    headers: [String: String]
+    body: [UInt8]
+}
+
+/// A connection slot of a client.
+class Slot {
+    conn: Conn? = nil
+    used: Double = 0.0
+}
+
+/// What one try of a request came to.
+struct Outcome {
+    reply: Reply? = nil
+    error: S3Error? = nil
+    /// the failure looks like a kept connection the server had closed
+    stale: Bool = false
+    /// the connection can serve another request
+    keep: Bool = false
+}
+
+/// The key of a day's requests, kept for the next.
+class KeyCache {
+    day: String = ""
+    region: String = ""
+    key: [UInt8] = []
+}
+
+const DEFAULT_REGION = "us-east-1"
+const MAX_ERROR_BODY = 1048576
+const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+const MIN_PART = 5242880
+const MAX_PARTS = 10000
+
+fun hostOnly(s: String) -> String {
+    when s.find(":") {
+        some(i) -> s[:i]
+        nil -> s
+    }
+}
+
+/// Splits an endpoint (`https://host[:port][/prefix]`, `http://…`, or `host[:port]`).
+fun parseEndpoint(endpoint: String) -> Result[(Bool, String, Int, String), S3Error] {
+    var rest = endpoint
+    var secure = true
+    if rest.startsWith("https://") {
+        rest = rest[8:]
+    } else if rest.startsWith("http://") {
+        rest = rest[7:]
+        secure = false
+    } else if rest.contains("://") {
+        return err(S3Error.invalid("endpoint {endpoint}: only http:// and https://"))
+    }
+    var prefix = ""
+    if let some(i) = rest.find("/") {
+        prefix = rest[i:]
+        rest = rest[:i]
+    }
+    while prefix.endsWith("/") {
+        prefix = prefix[:prefix.byteCount() - 1]
+    }
+    var host = rest
+    var port = if secure { 443 } else { 80 }
+    if rest.startsWith("[") {
+        if let some(i) = rest.find("]") {
+            host = rest[:i + 1]
+            let tail = rest[i + 1:]
+            if tail.startsWith(":") {
+                port = tail[1:].parseInt().ok() ?? 0
+            }
+        }
+    } else if let some(i) = rest.find(":") {
+        host = rest[:i]
+        port = rest[i + 1:].parseInt().ok() ?? 0
+    }
+    if host == "" || port <= 0 || port > 65535 {
+        return err(S3Error.invalid("endpoint {endpoint}: not a host and port"))
+    }
+    ok((secure, host, port, prefix))
+}
+
+/// Opens a client. No connection is made until the first request.
+///
+/// @param endpoint `https://host[:port]` or `http://host[:port]` of the server; empty:
+///   AWS S3 of `region`.
+/// @param region the region the requests are signed for (a server that has no regions
+///   takes `us-east-1`).
+/// @param accessKey the access key id.
+/// @param secretKey the secret access key.
+/// @param sessionToken the session token of temporary credentials.
+/// @param pathStyle `true`: `host/bucket/key`; `false`: `bucket.host/key`; `nil`: virtual
+///   host for AWS, path style for any other endpoint.
+/// @param timeout the most seconds to wait for a connection and for each read or write.
+/// @param maxRetries how many times a request is sent again after a connection error, a
+///   5xx answer or throttling (with a growing wait).
+/// @param maxIdle the most idle connections kept for the next requests.
+/// @param signPayload sign each body with its SHA-256 (slower) instead of sending
+///   `UNSIGNED-PAYLOAD`.
+/// @param tlsRoots a PEM file of the certificates to trust; empty: the system's.
+/// @param tlsInsecure do not check the server's certificate (a test server).
+/// @param partSize the size of a part of a multipart upload or of a parallel download (at
+///   least 5 MiB).
+/// @param multipartThreshold bodies larger than this go as a multipart upload.
+/// @param concurrency how many parts go at once.
+public fun connect(endpoint: String = "", region: String = DEFAULT_REGION, accessKey: String = "",
+    secretKey: String = "", sessionToken: String = "", pathStyle: Bool? = nil, timeout: Double = 30.0,
+    maxRetries: Int = 3, maxIdle: Int = 64, signPayload: Bool = false, tlsRoots: String = "",
+    tlsInsecure: Bool = false, partSize: Int = 16777216, multipartThreshold: Int = 33554432,
+    concurrency: Int = 8) -> Result[Client, S3Error] {
+    let ep = if endpoint == "" { "https://s3.{region}.amazonaws.com" } else { endpoint }
+    let (secure, host, port, prefix) = parseEndpoint(ep)?
+    var roots: [x509.Cert] = []
+    if tlsRoots != "" && !tlsInsecure {
+        let text = when fs.readText(tlsRoots) {
+            ok(t) -> t
+            err(e) -> return err(S3Error.invalid("tlsRoots {tlsRoots}: {e.message()}"))
+        }
+        roots = x509.parsePem(text)
+        if roots.isEmpty {
+            return err(S3Error.invalid("tlsRoots {tlsRoots}: no certificates in it"))
+        }
+    }
+    if partSize < MIN_PART {
+        return err(S3Error.invalid("partSize {partSize}: parts are at least 5 MiB"))
+    }
+    let virtual = when pathStyle {
+        some(p) -> !p
+        nil -> endpoint == "" || host.endsWith(".amazonaws.com")
+    }
+    let s = Settings(secure=secure, host=host, port=port, prefix=prefix, region=region, accessKey=accessKey,
+        secretKey=secretKey, token=sessionToken, virtualHost=virtual, timeout=timeout, maxRetries=maxRetries,
+        maxIdle=maxIdle, signPayload=signPayload, roots=roots, insecure=tlsInsecure, partSize=partSize,
+        threshold=multipartThreshold, concurrency=concurrency.max(1))
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for _ in 0..<maxIdle.max(1) {
+        slots.append(Mutex(Slot()))
+        busy.append(Atomic(false))
+    }
+    ok(Client(s=s, slots=slots, busy=busy))
+}
+
+/// The sections of an INI file (`~/.aws/credentials`): section name → settings. A
+/// section `[profile x]` of the config file is called `x`.
+public fun parseIni(text: String) -> [String: [String: String]] {
+    var out: [String: [String: String]] = [:]
+    var section = ""
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line == "" || line.startsWith("#") || line.startsWith(";") {
+            continue
+        }
+        if line.startsWith("[") && line.endsWith("]") {
+            section = line[1:line.byteCount() - 1].trim()
+            if section.startsWith("profile ") {
+                section = section[8:].trim()
+            }
+            if out.get(section) == nil {
+                out[section] = [:]
+            }
+            continue
+        }
+        if let some(i) = line.find("=") {
+            var m = out.get(section) ?? [:]
+            m[line[:i].trim()] = line[i + 1:].trim()
+            out[section] = m
+        }
+    }
+    out
+}
+
+/// Credentials: an access key, its secret, and a session token of temporary ones.
+public struct Credentials {
+    public accessKey: String
+    public secretKey: String
+    public sessionToken: String = ""
+}
+
+/// The credentials of `profile` in the shared credentials file (`path`; empty:
+/// `AWS_SHARED_CREDENTIALS_FILE` or `~/.aws/credentials`), or `nil`.
+public fun loadCredentials(profile: String = "default", path: String = "") -> Credentials? {
+    var credFile = path
+    if credFile == "" {
+        credFile = env.var("AWS_SHARED_CREDENTIALS_FILE") ?? ""
+    }
+    if credFile == "" {
+        let home = env.var("HOME") ?? ""
+        if home == "" {
+            return nil
+        }
+        credFile = "{home}/.aws/credentials"
+    }
+    let text = fs.readText(credFile).ok() else { return nil }
+    let sections = parseIni(text)
+    let sec = sections.get(profile) else { return nil }
+    let key = sec.get("aws_access_key_id") else { return nil }
+    let secret = sec.get("aws_secret_access_key") else { return nil }
+    some(Credentials(accessKey=key, secretKey=secret, sessionToken=sec.get("aws_session_token") ?? ""))
+}
+
+/// A client set up from the environment, as the AWS tools do: `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, else the profile (`AWS_PROFILE`, or
+/// `default`) of `~/.aws/credentials`; `AWS_REGION` or `AWS_DEFAULT_REGION`, else the
+/// profile's `region` in `~/.aws/config`; and the server in `AWS_ENDPOINT_URL_S3` or
+/// `AWS_ENDPOINT_URL`. The arguments, when given, take precedence.
+public fun fromEnv(endpoint: String = "", region: String = "", profile: String = "", pathStyle: Bool? = nil,
+    timeout: Double = 30.0, maxRetries: Int = 3, signPayload: Bool = false, tlsRoots: String = "",
+    tlsInsecure: Bool = false, partSize: Int = 16777216, multipartThreshold: Int = 33554432,
+    concurrency: Int = 8) -> Result[Client, S3Error] {
+    let prof = if profile != "" { profile } else { env.var("AWS_PROFILE") ?? "default" }
+    var creds = Credentials(accessKey=env.var("AWS_ACCESS_KEY_ID") ?? "", secretKey=env.var("AWS_SECRET_ACCESS_KEY") ?? "",
+        sessionToken=env.var("AWS_SESSION_TOKEN") ?? "")
+    if creds.accessKey == "" || creds.secretKey == "" {
+        if let some(c) = loadCredentials(prof) {
+            creds = c
+        }
+    }
+    var reg = if region != "" { region } else { env.var("AWS_REGION") ?? env.var("AWS_DEFAULT_REGION") ?? "" }
+    if reg == "" {
+        var cfg = env.var("AWS_CONFIG_FILE") ?? ""
+        if cfg == "" {
+            cfg = "{env.var("HOME") ?? ""}/.aws/config"
+        }
+        if let some(text) = fs.readText(cfg).ok() {
+            reg = (parseIni(text).get(prof) ?? [:]).get("region") ?? ""
+        }
+    }
+    if reg == "" {
+        reg = DEFAULT_REGION
+    }
+    var ep = endpoint
+    if ep == "" {
+        ep = env.var("AWS_ENDPOINT_URL_S3") ?? env.var("AWS_ENDPOINT_URL") ?? ""
+    }
+    connect(endpoint=ep, region=reg, accessKey=creds.accessKey, secretKey=creds.secretKey,
+        sessionToken=creds.sessionToken, pathStyle=pathStyle, timeout=timeout, maxRetries=maxRetries,
+        signPayload=signPayload, tlsRoots=tlsRoots, tlsInsecure=tlsInsecure, partSize=partSize,
+        multipartThreshold=multipartThreshold, concurrency=concurrency)
+}
+
+fun trimQuotes(s: String) -> String {
+    var t = s
+    if t.startsWith("\"") {
+        t = t[1:]
+    }
+    if t.endsWith("\"") {
+        t = t[:t.byteCount() - 1]
+    }
+    t
+}
+
+fun quoted(etag: String) -> String = if etag.startsWith("\"") || etag.startsWith("W/") || etag == "*" { etag } else { "\"{etag}\"" }
+
+/// The error of an answer that is not a success.
+fun apiError(status: Int, headers: [String: String], body: [UInt8]) -> S3Error {
+    var code = ""
+    var message = ""
+    var rid = headers.get("x-amz-request-id") ?? ""
+    var region = headers.get("x-amz-bucket-region") ?? ""
+    if let some(root) = xml.parse(body) {
+        if root.name == "Error" {
+            code = root.textOf("Code")
+            message = root.textOf("Message")
+            let r = root.textOf("RequestId")
+            if r != "" {
+                rid = r
+            }
+            let reg = root.textOf("Region")
+            if reg != "" && region == "" {
+                region = reg
+            }
+        }
+    }
+    if code == "" {
+        code = when status {
+            304 -> "NotModified"
+            400 -> "BadRequest"
+            403 -> "Forbidden"
+            404 -> "NotFound"
+            409 -> "Conflict"
+            412 -> "PreconditionFailed"
+            416 -> "InvalidRange"
+            500 -> "InternalError"
+            503 -> "ServiceUnavailable"
+            else -> "HTTP{status}"
+        }
+    }
+    if message == "" {
+        message = "the server answered {status}"
+    }
+    S3Error.api(ApiError(status=status, code=code, message=message, requestId=rid, bucketRegion=region))
+}
+
+fun retryable(e: S3Error) -> Bool = when e {
+    .connect(_) -> true
+    .io(_) -> true
+    .api(a) -> a.status == 500 || a.status == 502 || a.status == 503 || a.status == 504 || a.status == 429 ||
+        a.code == "SlowDown" || a.code == "RequestTimeout" || a.code == "InternalError" ||
+        a.code == "ServiceUnavailable" || a.code == "Throttling" || a.code == "ThrottlingException" ||
+        a.code == "RequestLimitExceeded" || a.code == "TooManyRequestsException"
+    else -> false
+}
+
+fun isPartHeader(name: String) -> Bool = name.startsWith("x-amz-meta-")
+
+fun infoOf(key: String, h: [String: String]) -> ObjectInfo {
+    var meta: [String: String] = [:]
+    for (k, v) in h {
+        if k.startsWith("x-amz-meta-") {
+            meta[k[11:]] = v
+        }
+    }
+    var size = (h.get("content-length") ?? "").parseInt().ok() ?? 0
+    // a ranged answer: the object's size is after the slash
+    let cr = h.get("content-range") ?? ""
+    if let some(i) = cr.find("/") {
+        size = cr[i + 1:].parseInt().ok() ?? size
+    }
+    ObjectInfo(key=key, size=size, etag=trimQuotes(h.get("etag") ?? ""), lastModified=h.get("last-modified") ?? "",
+        contentType=h.get("content-type") ?? "", storageClass=h.get("x-amz-storage-class") ?? "",
+        versionId=h.get("x-amz-version-id") ?? "", metadata=meta)
+}
+
+fun mimeOf(path: String) -> String {
+    let dot = path.split(".")
+    if dot.count < 2 {
+        return ""
+    }
+    let ext = dot[dot.count - 1].lowercased()
+    when ext {
+        "txt" -> "text/plain"
+        "html" | "htm" -> "text/html"
+        "css" -> "text/css"
+        "js" -> "text/javascript"
+        "json" -> "application/json"
+        "xml" -> "application/xml"
+        "csv" -> "text/csv"
+        "md" -> "text/markdown"
+        "png" -> "image/png"
+        "jpg" | "jpeg" -> "image/jpeg"
+        "gif" -> "image/gif"
+        "webp" -> "image/webp"
+        "svg" -> "image/svg+xml"
+        "pdf" -> "application/pdf"
+        "zip" -> "application/zip"
+        "gz" -> "application/gzip"
+        "tar" -> "application/x-tar"
+        "mp4" -> "video/mp4"
+        "mp3" -> "audio/mpeg"
+        "wasm" -> "application/wasm"
+        else -> ""
+    }
+}
+
+/// A client of one S3 server: from [connect] or [fromEnv]. It keeps connections to the
+/// server for the next requests, and is shared by the tasks of a program.
+public class Client {
+    let s: Settings
+    let slots: [Mutex[Slot]]
+    let busy: [Atomic[Bool]]
+    let nOpen: Atomic[Int] = Atomic(0)
+    let keys: Mutex[KeyCache] = Mutex(KeyCache())
+    let regions: Mutex[[String: String]] = Mutex([:])
+    let anyRegion: Atomic[Bool] = Atomic(false)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nRequests: Atomic[Int] = Atomic(0)
+    let nRetries: Atomic[Int] = Atomic(0)
+
+    // ---------- the transport ----------
+
+    fun regionFor(bucket: String) -> String {
+        if !self.anyRegion.load() {
+            return self.s.region
+        }
+        let r = self.regions.with { inout m -> m.get(bucket) }
+        r ?? self.s.region
+    }
+
+    fun target(bucket: String, key: String) -> Target {
+        let s = self.s
+        let virtual = s.virtualHost && bucket != "" && !(s.secure && bucket.contains("."))
+        let host = if virtual { "{bucket}.{s.host}" } else { s.host }
+        let std = if s.secure { 443 } else { 80 }
+        let hh = if s.port == std { host } else { "{host}:{s.port}" }
+        var uri = s.prefix
+        if !virtual && bucket != "" {
+            uri += "/" + bucket
+        }
+        if key != "" {
+            uri += "/" + sigv4.encode(key, true)
+        }
+        if uri == s.prefix {
+            uri += "/"
+        }
+        Target(addr="{host}:{s.port}", serverName=hostOnly(host), hostHeader=hh, uri=uri)
+    }
+
+    fun signingKey(day: String, region: String) -> [UInt8] {
+        self.keys.with { inout c ->
+            if c.day != day || c.region != region {
+                c.key = sigv4.signingKey(self.s.secretKey, day, region, "s3")
+                c.day = day
+                c.region = region
+            }
+            c.key
+        }
+    }
+
+    /// Takes a connection slot that is not in use (the first, so that a quiet program keeps
+    /// few connections open); -1 when all are in use.
+    fun claim() -> Int {
+        for i in 0..<self.busy.count {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    fun openConn(t: Target) -> Result[Conn, S3Error] {
+        let c = when Conn.open(t.addr, self.s.secure, t.serverName, self.s.timeout, self.s.roots, self.s.insecure) {
+            ok(c) -> c
+            err(m) -> return err(S3Error.connect(m))
+        }
+        let _ = self.nOpened.add(1)
+        ok(c)
+    }
+
+    /// The request's head: the request line and the signed headers.
+    fun buildHead(r: Request, t: Target, region: String, bodyLen: Int, hash: String) -> [UInt8] {
+        let stamp = sigv4.amzDate(time.now())
+        var hs: [(String, String)] = [("host", t.hostHeader), ("x-amz-content-sha256", hash), ("x-amz-date", stamp)]
+        if self.s.token != "" {
+            hs.append(("x-amz-security-token", self.s.token))
+        }
+        for h in r.headers {
+            hs.append(h)
+        }
+        hs = sigv4.sortPairs(hs)
+        let q = sigv4.canonicalQuery(r.query)
+        let day = stamp[:8]
+        let credScope = "{day}/{region}/s3/aws4_request"
+        let canonical = sigv4.canonicalRequest(r.method, t.uri, q, hs, hash)
+        let sig = sigv4.sign(self.signingKey(day, region), canonical, stamp, credScope)
+        var names = ""
+        var text = if q == "" { "{r.method} {t.uri} HTTP/1.1\r\n" } else { "{r.method} {t.uri}?{q} HTTP/1.1\r\n" }
+        for (k, v) in hs {
+            text += "{k}: {v}\r\n"
+            names += if names == "" { k } else { ";" + k }
+        }
+        text += "authorization: AWS4-HMAC-SHA256 Credential={self.s.accessKey}/{credScope}, SignedHeaders={names}, Signature={sig}\r\n"
+        if r.method == "PUT" || r.method == "POST" || bodyLen > 0 {
+            text += "content-length: {bodyLen}\r\n"
+        }
+        text += "\r\n"
+        text.bytes()
+    }
+
+    /// One try of a request. `stale` tells the caller the failure looks like a kept
+    /// connection the server had closed, which is tried again at once.
+    fun attempt(r: Request, region: String, inout stale: Bool) -> Result[Reply, S3Error] {
+        let t = self.target(r.bucket, r.key)
+        var bodyLen = r.bodyTo - r.bodyFrom
+        if r.file != nil {
+            bodyLen = r.fileLength
+        }
+        var hash = EMPTY_SHA
+        if bodyLen > 0 {
+            hash = "UNSIGNED-PAYLOAD"
+            if self.s.signPayload && r.file == nil {
+                hash = crypto.hex(crypto.sha256(r.body[r.bodyFrom:r.bodyTo]))
+            }
+        }
+        let head = self.buildHead(r, t, region, bodyLen, hash)
+        let _ = self.nRequests.add(1)
+        let i = self.claim()
+        var out: Outcome = Outcome()
+        if i < 0 {
+            // every slot is busy: a connection for this request alone
+            when self.openConn(t) {
+                ok(c) -> {
+                    out = self.exchange(c, r, head)
+                    c.close()
+                }
+                err(e) -> {
+                    out.error = some(e)
+                }
+            }
+        } else {
+            out = self.slots[i].with { inout s ->
+                var c: Conn? = s.conn
+                s.conn = nil
+                if let some(old) = c {
+                    // a connection idle a while may have been closed by the server
+                    if old.key != t.addr || (time.now() - s.used > 2.0 && old.stale()) {
+                        old.close()
+                        let _ = self.nOpen.add(-1)
+                        c = nil
+                    }
+                }
+                if c == nil {
+                    when self.openConn(t) {
+                        ok(n) -> {
+                            c = some(n)
+                            let _ = self.nOpen.add(1)
+                        }
+                        err(e) -> {
+                            return Outcome(error=some(e))
+                        }
+                    }
+                }
+                let conn = c ?? panic("s3: no connection")
+                let o = self.exchange(conn, r, head)
+                if o.keep {
+                    s.conn = some(conn)
+                    s.used = time.now()
+                } else {
+                    conn.close()
+                    let _ = self.nOpen.add(-1)
+                }
+                o
+            }
+            let _ = self.busy[i].compareSwap(true, false)
+        }
+        if let some(e) = out.error {
+            stale = out.stale
+            return err(e)
+        }
+        ok(out.reply ?? panic("s3: no reply"))
+    }
+
+    /// Sends the request on `conn` and reads the answer; the connection is closed here
+    /// when it failed (and `keep` says whether it can serve another request).
+    fun exchange(conn: Conn, r: Request, head: [UInt8]) -> Outcome {
+        let reused = conn.uses > 0
+        var o = Outcome()
+        if let some(f) = r.file {
+            if let err(m) = conn.send(head, [], 0, 0) {
+                return Outcome(error=some(S3Error.io(m)), stale=reused)
+            }
+            var at = 0
+            while at < r.fileLength {
+                let n = (r.fileLength - at).min(4194304)
+                // readAt: in suraes 0.3 a File has no readInto
+                let chunk = when f.readAt(r.fileOffset + at, n) {
+                    ok(c) -> c
+                    err(e) -> {
+                        return Outcome(error=some(S3Error.file(e.message())))
+                    }
+                }
+                if chunk.count != n {
+                    return Outcome(error=some(S3Error.file("{f.path}: the file is shorter than it was")))
+                }
+                if let err(m) = conn.sendMore(chunk) {
+                    return Outcome(error=some(S3Error.io(m)))
+                }
+                at += n
+            }
+        } else {
+            if let err(m) = conn.send(head, r.body, r.bodyFrom, r.bodyTo) {
+                return Outcome(error=some(S3Error.io(m)), stale=reused)
+            }
+        }
+        let h = when conn.readHead() {
+            ok(h) -> h
+            err(m) -> {
+                return Outcome(error=some(S3Error.io(m)), stale=reused && !conn.gotBytes)
+            }
+        }
+        o.keep = h.keepAlive
+        let noBody = r.method == "HEAD" || h.status == 204 || h.status == 304
+        if h.status >= 300 {
+            var body: [UInt8] = []
+            if !noBody {
+                body = when conn.readBody(h, MAX_ERROR_BODY) {
+                    ok(b) -> b
+                    err(m) -> {
+                        return Outcome(error=some(S3Error.io(m)))
+                    }
+                }
+            }
+            o.error = some(apiError(h.status, h.headers, body))
+            return o
+        }
+        var body: [UInt8] = []
+        if !noBody {
+            if let some(f) = r.sink {
+                when conn.readBodyToFile(h, f, r.sinkOffset) {
+                    ok(_) -> {}
+                    err(m) -> {
+                        return Outcome(error=some(S3Error.io(m)))
+                    }
+                }
+            } else {
+                body = when conn.readBody(h, 1099511627776) {
+                    ok(b) -> b
+                    err(m) -> {
+                        return Outcome(error=some(S3Error.io(m)))
+                    }
+                }
+            }
+        }
+        o.reply = some(Reply(status=h.status, headers=h.headers, body=body))
+        o
+    }
+
+    /// Sends a request, again after a failure that may pass (with a growing wait).
+    fun execute(r: Request) -> Result[Reply, S3Error] {
+        var tries = 0
+        var stales = 0
+        var redirected = false
+        var region = self.regionFor(r.bucket)
+        loop {
+            var stale = false
+            let res = self.attempt(r, region, &stale)
+            when res {
+                ok(rep) -> return ok(rep)
+                err(e) -> {
+                    if stale && stales < 4 {
+                        stales += 1
+                        continue
+                    }
+                    if !redirected {
+                        if let .api(a) = e {
+                            if a.bucketRegion != "" && a.bucketRegion != region && r.bucket != "" {
+                                redirected = true
+                                region = a.bucketRegion
+                                let b = r.bucket
+                                self.regions.with { inout m -> m[b] = region }
+                                self.anyRegion.store(true)
+                                continue
+                            }
+                        }
+                    }
+                    if tries < self.s.maxRetries && retryable(e) {
+                        tries += 1
+                        let _ = self.nRetries.add(1)
+                        var wait = 0.05
+                        for _ in 1..<tries {
+                            wait *= 2.0
+                        }
+                        wait = wait.min(2.0)
+                        let f = time.now() * 1000.0
+                        time.sleep(wait * (0.5 + 0.5 * (f - f.floor())))
+                        continue
+                    }
+                    return err(e)
+                }
+            }
+        }
+        err(S3Error.invalid("unreachable"))
+    }
+
+    fun call(method: String, bucket: String, key: String = "", query: [(String, String)] = [],
+        headers: [(String, String)] = []) -> Result[Reply, S3Error] =
+            self.execute(Request(method=method, bucket=bucket, key=key, query=query, headers=headers))
+
+    fun callBody(method: String, bucket: String, key: String, query: [(String, String)], headers: [(String, String)],
+        body: [UInt8]) -> Result[Reply, S3Error] =
+            self.execute(Request(method=method, bucket=bucket, key=key, query=query, headers=headers, body=body,
+                bodyFrom=0, bodyTo=body.count))
+
+    /// The connections and requests so far.
+    public fun stats() -> Stats =
+        Stats(idle=self.nOpen.load(), opened=self.nOpened.load(), requests=self.nRequests.load(),
+            retries=self.nRetries.load())
+
+    /// Closes the connections not in use. The client can be used again: it opens new ones.
+    public fun close() {
+        for i in 0..<self.busy.count {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s ->
+                    if let some(c) = s.conn {
+                        c.close()
+                        s.conn = nil
+                        let _ = self.nOpen.add(-1)
+                    }
+                }
+                let _ = self.busy[i].compareSwap(true, false)
+            }
+        }
+    }
+
+    // ---------- checks ----------
+
+    fun need(bucket: String, key: String = "-") -> Result[(), S3Error] {
+        if bucket == "" {
+            return err(S3Error.invalid("the bucket name is empty"))
+        }
+        if key == "" {
+            return err(S3Error.invalid("the object key is empty"))
+        }
+        ok(())
+    }
+
+    // ---------- objects: writing ----------
+
+    /// The headers of a write: content type, user metadata, conditions, and any other
+    /// header in `headers` (names in any case).
+    fun writeHeaders(contentType: String, metadata: [String: String], ifMatch: String, ifNoneMatch: String,
+        cacheControl: String, storageClass: String, acl: String, headers: [String: String]) -> [(String, String)] {
+        var hs: [(String, String)] = []
+        if contentType != "" {
+            hs.append(("content-type", contentType))
+        }
+        for (k, v) in metadata {
+            hs.append(("x-amz-meta-{k.lowercased()}", v.trim()))
+        }
+        if ifMatch != "" {
+            hs.append(("if-match", quoted(ifMatch)))
+        }
+        if ifNoneMatch != "" {
+            hs.append(("if-none-match", quoted(ifNoneMatch)))
+        }
+        if cacheControl != "" {
+            hs.append(("cache-control", cacheControl))
+        }
+        if storageClass != "" {
+            hs.append(("x-amz-storage-class", storageClass))
+        }
+        if acl != "" {
+            hs.append(("x-amz-acl", acl))
+        }
+        for (k, v) in headers {
+            hs.append((k.lowercased(), v.trim()))
+        }
+        hs
+    }
+
+    fun putResult(rep: Reply) -> PutResult =
+        PutResult(etag=trimQuotes(rep.headers.get("etag") ?? ""), versionId=rep.headers.get("x-amz-version-id") ?? "")
+
+    /// Writes an object from bytes; one more than `multipartThreshold` long goes as a
+    /// multipart upload, its parts in parallel.
+    ///
+    /// @param contentType the `Content-Type` the object is served with.
+    /// @param metadata user metadata, kept with the object (`x-amz-meta-*`).
+    /// @param ifNoneMatch `"*"`: write only when the key is free (`412` otherwise).
+    /// @param ifMatch write only when the object has this entity tag.
+    /// @param headers any other header (`content-disposition`, `x-amz-tagging`, …).
+    public fun putObject(bucket: String, key: String, data: [UInt8], contentType: String = "",
+        metadata: [String: String] = [:], ifMatch: String = "", ifNoneMatch: String = "", cacheControl: String = "",
+        storageClass: String = "", acl: String = "", headers: [String: String] = [:]) -> Result[PutResult, S3Error] {
+        self.need(bucket, key)?
+        let hs = self.writeHeaders(contentType, metadata, ifMatch, ifNoneMatch, cacheControl, storageClass, acl, headers)
+        if data.count > self.s.threshold {
+            return self.multipart(bucket, key, data.count, data, "", hs)
+        }
+        let rep = self.callBody("PUT", bucket, key, [], hs, data)?
+        ok(self.putResult(rep))
+    }
+
+    /// [putObject] with the UTF-8 bytes of `text`.
+    public fun putText(bucket: String, key: String, text: String, contentType: String = "text/plain; charset=utf-8",
+        metadata: [String: String] = [:], ifMatch: String = "", ifNoneMatch: String = "", cacheControl: String = "",
+        storageClass: String = "", acl: String = "", headers: [String: String] = [:]) -> Result[PutResult, S3Error] =
+            self.putObject(bucket, key, text.bytes(), contentType=contentType, metadata=metadata, ifMatch=ifMatch,
+                ifNoneMatch=ifNoneMatch, cacheControl=cacheControl, storageClass=storageClass, acl=acl, headers=headers)
+
+    /// Uploads the file at `path`, read in pieces (the file is not held in memory). A file
+    /// larger than `multipartThreshold` goes as a multipart upload with parts in
+    /// parallel, each retried by itself; a failed upload is aborted, so no parts are left
+    /// to be paid for. The content type comes from the file's extension unless given.
+    public fun putFile(bucket: String, key: String, path: String, contentType: String = "",
+        metadata: [String: String] = [:], ifMatch: String = "", ifNoneMatch: String = "", cacheControl: String = "",
+        storageClass: String = "", acl: String = "", headers: [String: String] = [:]) -> Result[PutResult, S3Error] {
+        self.need(bucket, key)?
+        let f = when File.open(path, create=false) {
+            ok(f) -> f
+            err(e) -> return err(S3Error.file(e.message()))
+        }
+        let size = when f.size() {
+            ok(n) -> n
+            err(e) -> return err(S3Error.file(e.message()))
+        }
+        let ct = if contentType != "" { contentType } else { mimeOf(path) }
+        let hs = self.writeHeaders(ct, metadata, ifMatch, ifNoneMatch, cacheControl, storageClass, acl, headers)
+        if size > self.s.threshold {
+            f.close()
+            return self.multipart(bucket, key, size, [], path, hs)
+        }
+        let rep = self.execute(Request(method="PUT", bucket=bucket, key=key, headers=hs, file=some(f), fileOffset=0,
+            fileLength=size))?
+        f.close()
+        ok(self.putResult(rep))
+    }
+
+    fun partSizeFor(total: Int) -> Int {
+        var p = self.s.partSize
+        while (total + p - 1) / p > MAX_PARTS {
+            p *= 2
+        }
+        p
+    }
+
+    /// A multipart upload of `total` bytes from `data` (or the file at `path`).
+    fun multipart(bucket: String, key: String, total: Int, data: [UInt8], path: String,
+        hs: [(String, String)]) -> Result[PutResult, S3Error] {
+        let uploadId = self.startUpload(bucket, key, hs)?
+        let size = self.partSizeFor(total)
+        let count = (total + size - 1) / size
+        let next = Atomic(0)
+        let etags: Mutex[[String]] = Mutex(List.filled(count, ""))
+        let errors: Mutex[[S3Error]] = Mutex([])
+        let workers = self.s.concurrency.min(count)
+        scope {
+            for _ in 0..<workers {
+                spawn {
+                    self.partWorker(bucket, key, uploadId, total, size, count, data, path, next, etags, errors)
+                }
+            }
+        }
+        let failed = errors.with { inout l -> l }
+        if !failed.isEmpty {
+            let _ = self.abortUpload(bucket, key, uploadId)
+            return err(failed[0])
+        }
+        let tags = etags.with { inout l -> l }
+        var parts: [Part] = []
+        for i in 0..<count {
+            parts.append(Part(number=i + 1, etag=tags[i]))
+        }
+        when self.completeUpload(bucket, key, uploadId, parts) {
+            ok(r) -> ok(r)
+            err(e) -> {
+                let _ = self.abortUpload(bucket, key, uploadId)
+                err(e)
+            }
+        }
+    }
+
+    fun partWorker(bucket: String, key: String, uploadId: String, total: Int, size: Int, count: Int, data: [UInt8],
+        path: String, next: Atomic[Int], etags: Mutex[[String]], errors: Mutex[[S3Error]]) {
+        var handle: File? = nil
+        if path != "" {
+            when File.open(path, create=false) {
+                ok(f) -> { handle = some(f) }
+                err(e) -> {
+                    errors.with { inout l -> l.append(S3Error.file(e.message())) }
+                    return
+                }
+            }
+        }
+        loop {
+            let i = next.add(1)
+            if i >= count {
+                break
+            }
+            let stop = errors.with { inout l -> !l.isEmpty }
+            if stop {
+                break
+            }
+            let from = i * size
+            let to = (from + size).min(total)
+            var r = Request(method="PUT", bucket=bucket, key=key,
+                query=[("partNumber", (i + 1).toString()), ("uploadId", uploadId)])
+            if let some(f) = handle {
+                r.file = some(f)
+                r.fileOffset = from
+                r.fileLength = to - from
+            } else {
+                r.body = data
+                r.bodyFrom = from
+                r.bodyTo = to
+            }
+            when self.execute(r) {
+                ok(rep) -> {
+                    let tag = trimQuotes(rep.headers.get("etag") ?? "")
+                    etags.with { inout l -> l[i] = tag }
+                }
+                err(e) -> {
+                    errors.with { inout l -> l.append(e) }
+                }
+            }
+        }
+        if let some(f) = handle {
+            f.close()
+        }
+    }
+
+    // ---------- multipart, step by step ----------
+
+    fun startUpload(bucket: String, key: String, hs: [(String, String)]) -> Result[String, S3Error] {
+        let rep = self.call("POST", bucket, key, query=[("uploads", "")], headers=hs)?
+        let root = xml.parse(rep.body) else { return err(S3Error.protocol("no XML in the answer to uploads")) }
+        let id = root.textOf("UploadId")
+        if id == "" {
+            return err(S3Error.protocol("no UploadId in the answer"))
+        }
+        ok(id)
+    }
+
+    fun abortUpload(bucket: String, key: String, uploadId: String) -> Result[(), S3Error] {
+        let _ = self.call("DELETE", bucket, key, query=[("uploadId", uploadId)])?
+        ok(())
+    }
+
+    fun completeUpload(bucket: String, key: String, uploadId: String, parts: [Part]) -> Result[PutResult, S3Error] {
+        var body = "<CompleteMultipartUpload>"
+        for p in parts {
+            body += "<Part><PartNumber>{p.number}</PartNumber><ETag>{xml.escape(quoted(p.etag))}</ETag></Part>"
+        }
+        body += "</CompleteMultipartUpload>"
+        let rep = self.callBody("POST", bucket, key, [("uploadId", uploadId)], [("content-type", "application/xml")],
+            body.bytes())?
+        // the server may answer 200 and then fail: the error is in the body
+        let root = xml.parse(rep.body) else { return err(S3Error.protocol("no XML in the answer to complete")) }
+        if root.name == "Error" {
+            return err(S3Error.api(ApiError(status=500, code=root.textOf("Code"), message=root.textOf("Message"),
+                requestId=root.textOf("RequestId"), bucketRegion="")))
+        }
+        ok(PutResult(etag=trimQuotes(root.textOf("ETag")), versionId=rep.headers.get("x-amz-version-id") ?? ""))
+    }
+
+    /// Starts a multipart upload: its upload id. Send each part with [uploadPart] and end
+    /// with [completeMultipartUpload] (or [abortMultipartUpload]). [putFile] and
+    /// [putObject] do all this on their own for large bodies.
+    public fun createMultipartUpload(bucket: String, key: String, contentType: String = "",
+        metadata: [String: String] = [:], headers: [String: String] = [:]) -> Result[String, S3Error] {
+        self.need(bucket, key)?
+        self.startUpload(bucket, key, self.writeHeaders(contentType, metadata, "", "", "", "", "", headers))
+    }
+
+    /// Sends part `number` (1 to 10,000; every part but the last at least 5 MiB): its entity
+    /// tag.
+    public fun uploadPart(bucket: String, key: String, uploadId: String, number: Int,
+        data: [UInt8]) -> Result[Part, S3Error] {
+        self.need(bucket, key)?
+        let rep = self.callBody("PUT", bucket, key, [("partNumber", number.toString()), ("uploadId", uploadId)], [], data)?
+        ok(Part(number=number, etag=trimQuotes(rep.headers.get("etag") ?? ""), size=data.count))
+    }
+
+    /// Joins the parts into the object.
+    public fun completeMultipartUpload(bucket: String, key: String, uploadId: String,
+        parts: [Part]) -> Result[PutResult, S3Error] {
+        self.need(bucket, key)?
+        self.completeUpload(bucket, key, uploadId, parts)
+    }
+
+    /// Drops an upload and its parts.
+    public fun abortMultipartUpload(bucket: String, key: String, uploadId: String) -> Result[(), S3Error] {
+        self.need(bucket, key)?
+        self.abortUpload(bucket, key, uploadId)
+    }
+
+    /// The parts sent so far of an upload.
+    public fun listParts(bucket: String, key: String, uploadId: String) -> Result[[Part], S3Error] {
+        self.need(bucket, key)?
+        var parts: [Part] = []
+        var marker = ""
+        loop {
+            var q: [(String, String)] = [("uploadId", uploadId)]
+            if marker != "" {
+                q.append(("part-number-marker", marker))
+            }
+            let rep = self.call("GET", bucket, key, query=q)?
+            let root = xml.parse(rep.body) else { return err(S3Error.protocol("no XML in the list of parts")) }
+            for p in root.all("Part") {
+                parts.append(Part(number=p.textOf("PartNumber").parseInt().ok() ?? 0, etag=trimQuotes(p.textOf("ETag")),
+                    size=p.textOf("Size").parseInt().ok() ?? 0))
+            }
+            if root.textOf("IsTruncated") != "true" {
+                break
+            }
+            marker = root.textOf("NextPartNumberMarker")
+            if marker == "" {
+                break
+            }
+        }
+        ok(parts)
+    }
+
+    /// The uploads begun and not completed in a bucket: `(key, upload id)`.
+    public fun listMultipartUploads(bucket: String, prefix: String = "") -> Result[[(String, String)], S3Error] {
+        self.need(bucket)?
+        var out: [(String, String)] = []
+        var keyMarker = ""
+        var idMarker = ""
+        loop {
+            var q: [(String, String)] = [("uploads", "")]
+            if prefix != "" {
+                q.append(("prefix", prefix))
+            }
+            if keyMarker != "" {
+                q.append(("key-marker", keyMarker))
+            }
+            if idMarker != "" {
+                q.append(("upload-id-marker", idMarker))
+            }
+            let rep = self.call("GET", bucket, query=q)?
+            let root = xml.parse(rep.body) else { return err(S3Error.protocol("no XML in the list of uploads")) }
+            for u in root.all("Upload") {
+                out.append((u.textOf("Key"), u.textOf("UploadId")))
+            }
+            if root.textOf("IsTruncated") != "true" {
+                break
+            }
+            keyMarker = root.textOf("NextKeyMarker")
+            idMarker = root.textOf("NextUploadIdMarker")
+        }
+        ok(out)
+    }
+
+    // ---------- objects: reading ----------
+
+    fun rangeHeader(start: Int, end: Int) -> [(String, String)] {
+        if start < 0 && end < 0 {
+            return []
+        }
+        if start < 0 {
+            // the last `end` bytes
+            return [("range", "bytes=-{end}")]
+        }
+        if end < 0 {
+            return [("range", "bytes={start}-")]
+        }
+        [("range", "bytes={start}-{end}")]
+    }
+
+    fun readHeaders(start: Int, end: Int, ifMatch: String, ifNoneMatch: String, ifModifiedSince: String,
+        ifUnmodifiedSince: String) -> [(String, String)] {
+        var hs = self.rangeHeader(start, end)
+        if ifMatch != "" {
+            hs.append(("if-match", quoted(ifMatch)))
+        }
+        if ifNoneMatch != "" {
+            hs.append(("if-none-match", quoted(ifNoneMatch)))
+        }
+        if ifModifiedSince != "" {
+            hs.append(("if-modified-since", ifModifiedSince))
+        }
+        if ifUnmodifiedSince != "" {
+            hs.append(("if-unmodified-since", ifUnmodifiedSince))
+        }
+        hs
+    }
+
+    /// Reads an object (or a range of it) with its metadata.
+    ///
+    /// @param start the first byte of a range; with `end` -1 it reads to the end of the
+    ///   object; with `start` -1 and `end` > 0, the last `end` bytes.
+    /// @param end the last byte of a range (inclusive).
+    /// @param ifNoneMatch an entity tag: when the object still has it, the call fails with
+    ///   status 304 (`code` `NotModified`).
+    /// @param ifMatch an entity tag: when the object has another, status 412.
+    /// @param ifModifiedSince an HTTP date for a conditional read.
+    /// @param versionId a version of a bucket that keeps them.
+    public fun getObject(bucket: String, key: String, start: Int = -1, end: Int = -1, ifMatch: String = "",
+        ifNoneMatch: String = "", ifModifiedSince: String = "", ifUnmodifiedSince: String = "",
+        versionId: String = "") -> Result[Object, S3Error] {
+        self.need(bucket, key)?
+        let hs = self.readHeaders(start, end, ifMatch, ifNoneMatch, ifModifiedSince, ifUnmodifiedSince)
+        let q: [(String, String)] = if versionId == "" { [] } else { [("versionId", versionId)] }
+        let rep = self.call("GET", bucket, key, query=q, headers=hs)?
+        ok(Object(info=infoOf(key, rep.headers), body=rep.body, contentRange=rep.headers.get("content-range") ?? ""))
+    }
+
+    /// The bytes of an object, or of a range of it ([getObject]).
+    public fun getBytes(bucket: String, key: String, start: Int = -1, end: Int = -1) -> Result[[UInt8], S3Error] {
+        let o = self.getObject(bucket, key, start=start, end=end)?
+        ok(o.body)
+    }
+
+    /// The text of an object (UTF-8).
+    public fun getText(bucket: String, key: String) -> Result[String, S3Error] {
+        let o = self.getObject(bucket, key)?
+        when net.text(o.body) {
+            some(t) -> ok(t)
+            nil -> err(S3Error.protocol("{key} is not UTF-8 text: read it with getBytes"))
+        }
+    }
+
+    /// Downloads an object into the file at `path` (made, or cut to the object's size),
+    /// written as it arrives, so the object is not held in memory. An object larger than
+    /// one part is read as several ranges in parallel, each checked against the first
+    /// entity tag so the pieces come from one version.
+    ///
+    /// @return how many bytes the file holds.
+    public fun getToFile(bucket: String, key: String, path: String, concurrency: Int = 0,
+        versionId: String = "") -> Result[Int, S3Error] {
+        self.need(bucket, key)?
+        let workers = if concurrency > 0 { concurrency } else { self.s.concurrency }
+        let q: [(String, String)] = if versionId == "" { [] } else { [("versionId", versionId)] }
+        let f = when File.open(path, create=true) {
+            ok(f) -> f
+            err(e) -> return err(S3Error.file(e.message()))
+        }
+        let shared = Mutex(f)
+        let part = self.s.partSize
+        // the first range tells the size, so a small object takes one request
+        let probe = 1048576.min(part)
+        var first = Request(method="GET", bucket=bucket, key=key, query=q, headers=[("range", "bytes=0-{probe - 1}")],
+            sink=some(shared), sinkOffset=0)
+        var rep: Reply = Reply(status=0, headers=[:], body=[])
+        when self.execute(first) {
+            ok(r) -> { rep = r }
+            err(e) -> {
+                if e.status() == 416 {
+                    // an empty object has no first byte
+                    first.headers = []
+                    rep = self.execute(first)?
+                } else {
+                    shared.with { inout g -> g.close() }
+                    return err(e)
+                }
+            }
+        }
+        var total = (rep.headers.get("content-length") ?? "0").parseInt().ok() ?? 0
+        if rep.status == 206 {
+            let cr = rep.headers.get("content-range") ?? ""
+            if let some(i) = cr.find("/") {
+                total = cr[i + 1:].parseInt().ok() ?? total
+            }
+        }
+        let etag = rep.headers.get("etag") ?? ""
+        let cut = shared.with { inout g -> g.truncate(total) }
+        if let err(e) = cut {
+            shared.with { inout g -> g.close() }
+            return err(S3Error.file(e.message()))
+        }
+        if rep.status == 206 && total > probe {
+            let rest = total - probe
+            let count = (rest + part - 1) / part
+            let next = Atomic(0)
+            let errors: Mutex[[S3Error]] = Mutex([])
+            scope {
+                for _ in 0..<workers.min(count) {
+                    spawn {
+                        self.fetchWorker(bucket, key, q, etag, shared, probe, part, total, count, next, errors)
+                    }
+                }
+            }
+            let failed = errors.with { inout l -> l }
+            if !failed.isEmpty {
+                shared.with { inout g -> g.close() }
+                return err(failed[0])
+            }
+        }
+        shared.with { inout g -> g.close() }
+        ok(total)
+    }
+
+    fun fetchWorker(bucket: String, key: String, q: [(String, String)], etag: String, shared: Mutex[File], probe: Int,
+        part: Int, total: Int, count: Int, next: Atomic[Int], errors: Mutex[[S3Error]]) {
+        loop {
+            let i = next.add(1)
+            if i >= count {
+                break
+            }
+            let stop = errors.with { inout l -> !l.isEmpty }
+            if stop {
+                break
+            }
+            let from = probe + i * part
+            let to = (from + part).min(total) - 1
+            var hs: [(String, String)] = [("range", "bytes={from}-{to}")]
+            if etag != "" {
+                hs.append(("if-match", etag))
+            }
+            let r = Request(method="GET", bucket=bucket, key=key, query=q, headers=hs, sink=some(shared), sinkOffset=from)
+            if let err(e) = self.execute(r) {
+                errors.with { inout l -> l.append(e) }
+            }
+        }
+    }
+
+    /// An object's size, type, entity tag, date and metadata, without its body.
+    public fun headObject(bucket: String, key: String, ifMatch: String = "", ifNoneMatch: String = "",
+        versionId: String = "") -> Result[ObjectInfo, S3Error] {
+        self.need(bucket, key)?
+        let hs = self.readHeaders(-1, -1, ifMatch, ifNoneMatch, "", "")
+        let q: [(String, String)] = if versionId == "" { [] } else { [("versionId", versionId)] }
+        let rep = self.call("HEAD", bucket, key, query=q, headers=hs)?
+        ok(infoOf(key, rep.headers))
+    }
+
+    /// Whether the object exists (`false` for a 404; other failures are errors).
+    public fun objectExists(bucket: String, key: String) -> Result[Bool, S3Error] {
+        when self.headObject(bucket, key) {
+            ok(_) -> ok(true)
+            err(e) -> if e.status() == 404 { ok(false) } else { err(e) }
+        }
+    }
+
+    // ---------- objects: deleting and copying ----------
+
+    /// Deletes an object (deleting a key that is not there succeeds).
+    public fun deleteObject(bucket: String, key: String, versionId: String = "") -> Result[(), S3Error] {
+        self.need(bucket, key)?
+        let q: [(String, String)] = if versionId == "" { [] } else { [("versionId", versionId)] }
+        let _ = self.call("DELETE", bucket, key, query=q)?
+        ok(())
+    }
+
+    /// Deletes many objects, up to 1,000 to a request.
+    ///
+    /// @return the objects that could not be deleted (empty when all were).
+    public fun deleteObjects(bucket: String, keys: [String]) -> Result[[DeleteFailure], S3Error] {
+        self.need(bucket)?
+        var failures: [DeleteFailure] = []
+        var at = 0
+        while at < keys.count {
+            let to = (at + 1000).min(keys.count)
+            var body = "<Delete><Quiet>true</Quiet>"
+            for k in keys[at:to] {
+                body += "<Object><Key>{xml.escape(k)}</Key></Object>"
+            }
+            body += "</Delete>"
+            let bytes = body.bytes()
+            let sum = sigv4.base64(crypto.sha256(bytes))
+            let rep = self.callBody("POST", bucket, "", [("delete", "")],
+                [("content-type", "application/xml"), ("x-amz-checksum-sha256", sum),
+                    ("x-amz-sdk-checksum-algorithm", "SHA256")], bytes)?
+            if let some(root) = xml.parse(rep.body) {
+                for e in root.all("Error") {
+                    failures.append(DeleteFailure(key=e.textOf("Key"), code=e.textOf("Code"), message=e.textOf("Message")))
+                }
+            }
+            at = to
+        }
+        ok(failures)
+    }
+
+    /// Copies an object inside the server (nothing goes through this client). With
+    /// `metadata` or `contentType` the copy gets them instead of the source's. A source over
+    /// 5 GiB is copied part by part.
+    public fun copyObject(srcBucket: String, srcKey: String, bucket: String, key: String, contentType: String = "",
+        metadata: [String: String] = [:], ifMatch: String = "", ifNoneMatch: String = "",
+        headers: [String: String] = [:]) -> Result[PutResult, S3Error] {
+        self.need(srcBucket, srcKey)?
+        self.need(bucket, key)?
+        var hs = self.writeHeaders(contentType, metadata, ifMatch, ifNoneMatch, "", "", "", headers)
+        hs.append(("x-amz-copy-source", "/{srcBucket}/{sigv4.encode(srcKey, true)}"))
+        if contentType != "" || !metadata.isEmpty {
+            hs.append(("x-amz-metadata-directive", "REPLACE"))
+        }
+        var rep: Reply = Reply(status=0, headers=[:], body=[])
+        when self.call("PUT", bucket, key, headers=hs) {
+            ok(r) -> { rep = r }
+            err(e) -> {
+                if e.status() == 400 && e.code() == "InvalidRequest" {
+                    return self.copyLarge(srcBucket, srcKey, bucket, key, hs)
+                }
+                return err(e)
+            }
+        }
+        let root = xml.parse(rep.body) else { return err(S3Error.protocol("no XML in the answer to a copy")) }
+        if root.name == "Error" {
+            return err(S3Error.api(ApiError(status=500, code=root.textOf("Code"), message=root.textOf("Message"),
+                requestId=root.textOf("RequestId"), bucketRegion="")))
+        }
+        ok(PutResult(etag=trimQuotes(root.textOf("ETag")), versionId=rep.headers.get("x-amz-version-id") ?? ""))
+    }
+
+    /// A copy of an object too large for one request: `UploadPartCopy` of ranges.
+    fun copyLarge(srcBucket: String, srcKey: String, bucket: String, key: String,
+        hs: [(String, String)]) -> Result[PutResult, S3Error] {
+        let info = self.headObject(srcBucket, srcKey)?
+        var keep: [(String, String)] = []
+        for h in hs {
+            if h.0 != "x-amz-copy-source" && h.0 != "x-amz-metadata-directive" {
+                keep.append(h)
+            }
+        }
+        let uploadId = self.startUpload(bucket, key, keep)?
+        let size = 1073741824
+        var parts: [Part] = []
+        var from = 0
+        var n = 1
+        while from < info.size {
+            let to = (from + size).min(info.size) - 1
+            let rep = self.call("PUT", bucket, key, query=[("partNumber", n.toString()), ("uploadId", uploadId)],
+                headers=[("x-amz-copy-source", "/{srcBucket}/{sigv4.encode(srcKey, true)}"),
+                    ("x-amz-copy-source-range", "bytes={from}-{to}")])
+            when rep {
+                ok(r) -> {
+                    let root = xml.parse(r.body)
+                    parts.append(Part(number=n, etag=trimQuotes(root?.textOf("ETag") ?? "")))
+                }
+                err(e) -> {
+                    let _ = self.abortUpload(bucket, key, uploadId)
+                    return err(e)
+                }
+            }
+            from = to + 1
+            n += 1
+        }
+        self.completeUpload(bucket, key, uploadId, parts)
+    }
+
+    // ---------- listings ----------
+
+    /// One page of a bucket's objects.
+    ///
+    /// @param prefix only keys that start with it.
+    /// @param delimiter group keys at this character (`/`): `prefixes` has the groups and
+    ///   `objects` the keys before the first delimiter.
+    /// @param maxKeys the most keys in a page (the server's most, 1,000, when 0).
+    /// @param token the `nextToken` of the page before.
+    /// @param startAfter list the keys after this one.
+    public fun listObjectsV2(bucket: String, prefix: String = "", delimiter: String = "", maxKeys: Int = 0,
+        token: String = "", startAfter: String = "") -> Result[ListPage, S3Error] {
+        self.need(bucket)?
+        var q: [(String, String)] = [("list-type", "2")]
+        if prefix != "" {
+            q.append(("prefix", prefix))
+        }
+        if delimiter != "" {
+            q.append(("delimiter", delimiter))
+        }
+        if maxKeys > 0 {
+            q.append(("max-keys", maxKeys.toString()))
+        }
+        if token != "" {
+            q.append(("continuation-token", token))
+        }
+        if startAfter != "" {
+            q.append(("start-after", startAfter))
+        }
+        let rep = self.call("GET", bucket, query=q)?
+        let r = xml.parseListing(rep.body) else { return err(S3Error.protocol("no ListBucketResult in the listing")) }
+        var objects: [ObjectInfo] = []
+        objects.reserveCapacity(r.entries.count)
+        for e in r.entries {
+            objects.append(ObjectInfo(key=e.key, size=e.size, etag=e.etag, lastModified=e.lastModified,
+                storageClass=e.storageClass))
+        }
+        ok(ListPage(objects=objects, prefixes=r.prefixes, truncated=r.truncated, nextToken=r.nextToken))
+    }
+
+    /// All the objects (and prefixes) a listing finds, page after page.
+    public fun listObjects(bucket: String, prefix: String = "", delimiter: String = "",
+        limit: Int = 0) -> Result[Listing, S3Error] {
+        var objects: [ObjectInfo] = []
+        var prefixes: [String] = []
+        var token = ""
+        loop {
+            let want = if limit > 0 { (limit - objects.count).min(1000) } else { 0 }
+            let page = self.listObjectsV2(bucket, prefix=prefix, delimiter=delimiter, maxKeys=want, token=token)?
+            objects.addAll(page.objects)
+            prefixes.addAll(page.prefixes)
+            if !page.truncated || page.nextToken == "" || (limit > 0 && objects.count >= limit) {
+                break
+            }
+            token = page.nextToken
+        }
+        ok(Listing(objects=objects, prefixes=prefixes))
+    }
+
+    /// Runs `body` on each object of a listing as pages arrive, without holding them all;
+    /// `body` returns false to stop.
+    public fun forEachObject(bucket: String, prefix: String, body: (ObjectInfo) -> Bool) -> Result[(), S3Error] {
+        var token = ""
+        loop {
+            let page = self.listObjectsV2(bucket, prefix=prefix, token=token)?
+            for o in page.objects {
+                if !body(o) {
+                    return ok(())
+                }
+            }
+            if !page.truncated || page.nextToken == "" {
+                break
+            }
+            token = page.nextToken
+        }
+        ok(())
+    }
+
+    // ---------- buckets ----------
+
+    /// Makes a bucket (in `region`, or the client's).
+    public fun createBucket(bucket: String, region: String = "") -> Result[(), S3Error] {
+        self.need(bucket)?
+        let reg = if region != "" { region } else { self.s.region }
+        if reg != DEFAULT_REGION {
+            let body = "<CreateBucketConfiguration><LocationConstraint>{xml.escape(reg)}</LocationConstraint></CreateBucketConfiguration>"
+            let _ = self.callBody("PUT", bucket, "", [], [("content-type", "application/xml")], body.bytes())?
+        } else {
+            let _ = self.call("PUT", bucket)?
+        }
+        ok(())
+    }
+
+    /// Removes an empty bucket.
+    public fun deleteBucket(bucket: String) -> Result[(), S3Error] {
+        self.need(bucket)?
+        let _ = self.call("DELETE", bucket)?
+        ok(())
+    }
+
+    /// Whether a bucket exists and the credentials may see it (`false` for a 404).
+    public fun bucketExists(bucket: String) -> Result[Bool, S3Error] {
+        self.need(bucket)?
+        when self.call("HEAD", bucket) {
+            ok(_) -> ok(true)
+            err(e) -> if e.status() == 404 { ok(false) } else { err(e) }
+        }
+    }
+
+    /// The buckets of the account.
+    public fun listBuckets() -> Result[[BucketInfo], S3Error] {
+        let rep = self.call("GET", "")?
+        let root = xml.parse(rep.body) else { return err(S3Error.protocol("no XML in the list of buckets")) }
+        var out: [BucketInfo] = []
+        if let some(bs) = root.child("Buckets") {
+            for b in bs.all("Bucket") {
+                out.append(BucketInfo(name=b.textOf("Name"), created=b.textOf("CreationDate")))
+            }
+        }
+        ok(out)
+    }
+
+    // ---------- presigned URLs ----------
+
+    /// A URL that allows one request (`GET`, `PUT`, `HEAD`, `DELETE`) to whoever has it,
+    /// for `expires` seconds (at most 7 days), without the credentials.
+    ///
+    /// @param query more query parameters to sign (`response-content-type`, …).
+    public fun presign(method: String, bucket: String, key: String, expires: Int = 3600,
+        query: [String: String] = [:]) -> Result[String, S3Error] {
+        self.need(bucket, key)?
+        if expires < 1 || expires > 604800 {
+            return err(S3Error.invalid("expires {expires}: 1 to 604800 seconds"))
+        }
+        let t = self.target(bucket, key)
+        var extra: [(String, String)] = []
+        for (k, v) in query {
+            extra.append((k, v))
+        }
+        let q = sigv4.presignQuery(self.s.secretKey, self.s.accessKey, self.s.token, self.regionFor(bucket), "s3",
+            sigv4.amzDate(time.now()), method, t.hostHeader, t.uri, expires, extra)
+        let scheme = if self.s.secure { "https" } else { "http" }
+        ok("{scheme}://{t.hostHeader}{t.uri}?{q}")
+    }
+
+    /// A URL to read an object with, for `expires` seconds.
+    public fun presignGet(bucket: String, key: String, expires: Int = 3600,
+        query: [String: String] = [:]) -> Result[String, S3Error] = self.presign("GET", bucket, key, expires, query)
+
+    /// A URL to write an object with (a `PUT` of its bytes), for `expires` seconds.
+    public fun presignPut(bucket: String, key: String, expires: Int = 3600,
+        query: [String: String] = [:]) -> Result[String, S3Error] = self.presign("PUT", bucket, key, expires, query)
+}

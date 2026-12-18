@@ -1,0 +1,611 @@
+// An HTTP/1.1 client for the Hub: keep-alive connections kept per host, bodies with a
+// length, in chunks or up to the end of the connection, `Range`, and redirects that
+// drop the credentials when they leave the host. `std.http` reads a whole response into
+// memory; a model file needs to go to disk as it arrives.
+import std.net
+import std.task
+import std.tls
+import errors.{HfError}
+
+/// A connection: TCP, or TLS over TCP.
+public enum Wire {
+    /// TCP (an endpoint of `http://`, used by tests and mirrors).
+    plain(net.Conn)
+    /// TLS over TCP.
+    secure(tls.TlsConn)
+
+    /// Adds the bytes that arrive to `buf`; 0 when the other side closed.
+    public fun readInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self {
+        .plain(c) -> c.readInto(&buf, max=max)
+        .secure(c) -> c.readInto(&buf, max=max)
+    }
+
+    /// Sends all the bytes.
+    public fun write(bytes: [UInt8]) -> Result[(), Error] = when self {
+        .plain(c) -> c.write(bytes)
+        .secure(c) -> c.write(bytes)
+    }
+
+    /// Closes the connection.
+    public fun close() {
+        when self {
+            .plain(c) -> c.close()
+            .secure(c) -> c.close()
+        }
+    }
+}
+
+/// A URL split in its parts.
+public struct Url {
+    /// `https` (true) or `http`.
+    public secure: Bool
+    public host: String
+    public port: Int
+    /// The path and the query: `/gpt2/resolve/main/config.json`.
+    public target: String
+
+    /// `host:port`, to connect to.
+    public fun address() -> String = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+
+    /// The value of the `Host` header.
+    public fun hostHeader() -> String {
+        let h = if host.contains(":") { "[{host}]" } else { host }
+        if (secure && port == 443) || (!secure && port == 80) {
+            return h
+        }
+        "{h}:{port}"
+    }
+
+    /// Where connections to this host are kept for the next request.
+    public fun key() -> String = "{secure}:{host}:{port}"
+}
+
+/// Splits `http://host:port/path?query` or `https://…`; `nil` for anything else.
+public fun parseUrl(url: String) -> Url? {
+    var rest = ""
+    var secure = false
+    if url.startsWith("http://") {
+        rest = url[7:]
+    } else if url.startsWith("https://") {
+        rest = url[8:]
+        secure = true
+    } else {
+        return nil
+    }
+    var hostPort = rest
+    var target = "/"
+    if let some(i) = rest.find("/") {
+        hostPort = rest[:i]
+        target = rest[i:]
+    } else if let some(i) = rest.find("?") {
+        hostPort = rest[:i]
+        target = "/" + rest[i:]
+    }
+    if let some(i) = target.find("#") {
+        target = target[:i]
+    }
+    var host = hostPort
+    var port = if secure { 443 } else { 80 }
+    if hostPort.startsWith("[") {
+        let close = hostPort.find("]") else { return nil }
+        host = hostPort[1:close]
+        let after = hostPort[close + 1:]
+        if after.startsWith(":") {
+            port = after[1:].parseInt().ok() ?? -1
+        }
+    } else if let some(i) = hostPort.find(":") {
+        host = hostPort[:i]
+        port = hostPort[i + 1:].parseInt().ok() ?? -1
+    }
+    if host.isEmpty || port <= 0 || port > 65535 || host.contains("@") {
+        return nil
+    }
+    some(Url(secure=secure, host=host.lowercased(), port=port, target=target))
+}
+
+/// The URL that `location` (a `Location` header: absolute, `//host/…`, `/path` or a
+/// path relative to the request's) stands for when the request was to `base`.
+public fun resolveLocation(base: Url, location: String) -> String {
+    let scheme = if base.secure { "https" } else { "http" }
+    if location.startsWith("http://") || location.startsWith("https://") {
+        return location
+    }
+    let origin = "{scheme}://{base.hostHeader()}"
+    if location.startsWith("//") {
+        return "{scheme}:{location}"
+    }
+    if location.startsWith("/") {
+        return origin + location
+    }
+    var dir = base.target
+    if let some(i) = dir.find("?") {
+        dir = dir[:i]
+    }
+    let parts = dir.split("/")
+    var out = ""
+    for i in 0..<(parts.count - 1) {
+        out += parts[i] + "/"
+    }
+    origin + (if out.isEmpty { "/" } else { out }) + location
+}
+
+/// An answer to a request: its head, and the body still on the connection, read with
+/// [Response.next] or [Response.readAll].
+public class Response {
+    public let status: Int
+    /// Header names are lowercase.
+    public let headers: [String: String]
+    public let url: Url
+    let wire: Wire
+    let client: Client
+    buf: [UInt8]
+    pos: Int
+    /// Bytes of the body not yet read, for a body with a length.
+    left: Int
+    /// 0: a length (`left`); 1: chunked; 2: up to the end of the connection.
+    let mode: Int
+    /// In chunked mode: bytes of the current chunk left, -1 when a size is next,
+    /// -2 when the chunk's closing CRLF is next.
+    chunk: Int = -1
+    over: Bool = false
+    reusable: Bool
+
+    /// The value of a header (the name in lowercase).
+    public fun header(name: String) -> String? = headers.get(name)
+
+    /// Whether the status is 2xx.
+    public fun isSuccess() -> Bool = status >= 200 && status < 300
+
+    /// Adds the next part of the body to `out`.
+    ///
+    /// @return how many bytes were added; 0 at the end of the body.
+    public fun next(inout out: [UInt8], max: Int = 262144) -> Result[Int, HfError] {
+        if over {
+            return ok(0)
+        }
+        if mode == 0 {
+            return nextLength(&out, max)
+        }
+        if mode == 2 {
+            return nextToClose(&out, max)
+        }
+        nextChunked(&out, max)
+    }
+
+    fun nextLength(inout out: [UInt8], max: Int) -> Result[Int, HfError] {
+        var n = 0
+        if pos < buf.count {
+            let amount = (buf.count - pos).min(left)
+            out.addAll(buf[pos:pos + amount])
+            pos += amount
+            n = amount
+            if pos >= buf.count {
+                buf = []
+                pos = 0
+            }
+        } else {
+            let want = max.min(left)
+            n = when wire.readInto(&out, max=want) {
+                ok(k) -> k
+                err(e) -> return err(HfError.network(e.message()))
+            }
+            if n == 0 {
+                reusable = false
+                over = true
+                finish()
+                return err(HfError.network("the connection closed with {left} bytes of the body to come"))
+            }
+        }
+        left -= n
+        if left == 0 {
+            over = true
+            finish()
+        }
+        ok(n)
+    }
+
+    fun nextToClose(inout out: [UInt8], max: Int) -> Result[Int, HfError] {
+        if pos < buf.count {
+            let n = buf.count - pos
+            out.addAll(buf[pos:])
+            buf = []
+            pos = 0
+            return ok(n)
+        }
+        let n = when wire.readInto(&out, max=max) {
+            ok(k) -> k
+            err(e) -> return err(HfError.network(e.message()))
+        }
+        if n == 0 {
+            over = true
+            reusable = false
+            finish()
+        }
+        ok(n)
+    }
+
+    /// Reads more of the connection into `buf`; false at its end.
+    fun more() -> Result[Bool, HfError] {
+        if pos > 0 && pos >= buf.count {
+            buf = []
+            pos = 0
+        }
+        let n = when wire.readInto(&buf, max=65536) {
+            ok(k) -> k
+            err(e) -> return err(HfError.network(e.message()))
+        }
+        ok(n > 0)
+    }
+
+    fun nextChunked(inout out: [UInt8], max: Int) -> Result[Int, HfError] {
+        loop {
+            if chunk == -2 {
+                while buf.count - pos < 2 {
+                    if !more()? {
+                        return err(HfError.network("a chunked body ended in the middle of a chunk"))
+                    }
+                }
+                pos += 2
+                chunk = -1
+            }
+            if chunk == -1 {
+                // the size line
+                var eol = -1
+                var scan = pos
+                while eol < 0 {
+                    var i = scan
+                    while i + 1 < buf.count {
+                        if buf[i] == 13 && buf[i + 1] == 10 {
+                            eol = i
+                            break
+                        }
+                        i += 1
+                    }
+                    if eol < 0 {
+                        scan = (buf.count - 1).max(pos)
+                        if !more()? {
+                            return err(HfError.network("a chunked body ended in the middle of a chunk"))
+                        }
+                    }
+                }
+                var size = 0
+                var i = pos
+                while i < eol {
+                    let c = Int(buf[i])
+                    var d = -1
+                    if c >= 48 && c <= 57 {
+                        d = c - 48
+                    } else if c >= 97 && c <= 102 {
+                        d = c - 87
+                    } else if c >= 65 && c <= 70 {
+                        d = c - 55
+                    }
+                    if d < 0 {
+                        break
+                    }
+                    size = size * 16 + d
+                    i += 1
+                }
+                if i == pos {
+                    return err(HfError.network("a chunk size is not a number"))
+                }
+                pos = eol + 2
+                if size == 0 {
+                    // trailers, up to an empty line
+                    loop {
+                        var e2 = -1
+                        var j = pos
+                        while j + 1 < buf.count {
+                            if buf[j] == 13 && buf[j + 1] == 10 {
+                                e2 = j
+                                break
+                            }
+                            j += 1
+                        }
+                        if e2 < 0 {
+                            if !more()? {
+                                break
+                            }
+                            continue
+                        }
+                        let empty = e2 == pos
+                        pos = e2 + 2
+                        if empty {
+                            break
+                        }
+                    }
+                    over = true
+                    finish()
+                    return ok(0)
+                }
+                chunk = size
+            }
+            // the data of the chunk
+            if pos >= buf.count {
+                if !more()? {
+                    return err(HfError.network("a chunked body ended in the middle of a chunk"))
+                }
+            }
+            let amount = (buf.count - pos).min(chunk).min(max)
+            out.addAll(buf[pos:pos + amount])
+            pos += amount
+            chunk -= amount
+            if chunk == 0 {
+                chunk = -2
+            }
+            return ok(amount)
+        }
+    }
+
+    /// Reads the rest of the body.
+    public fun readAll() -> Result[[UInt8], HfError] {
+        var out: [UInt8] = []
+        loop {
+            let n = next(&out, max=1048576)?
+            if n == 0 {
+                break
+            }
+        }
+        ok(out)
+    }
+
+    /// The body as text.
+    public fun text() -> Result[String, HfError] {
+        let b = readAll()?
+        when net.text(b) {
+            some(s) -> ok(s)
+            none -> err(HfError.invalid("the answer of {url.host} is not UTF-8 text"))
+        }
+    }
+
+    /// Gives the connection back when the body was read to its end, or closes it.
+    fun finish() {
+        if over && reusable && buf.count == pos {
+            client.give(url.key(), wire)
+        } else {
+            wire.close()
+        }
+    }
+
+    /// Stops reading the body: the connection is closed, as it cannot be used again.
+    public fun abandon() {
+        if !over {
+            over = true
+            wire.close()
+        }
+    }
+}
+
+/// A client that waits at most `timeout` seconds for each read.
+public fun newClient(timeout: Double = 30.0, userAgent: String = "suraes-hf/0.1.0") -> Client = Client(timeout=timeout, userAgent=userAgent)
+
+/// A client: connections to the hosts it has talked to stay open for the next request.
+/// Shared by tasks (each request takes a connection for itself).
+public class Client {
+    public let timeout: Double
+    public let userAgent: String
+    let idle: Mutex[[String: [Wire]]] = Mutex([:])
+
+    fun grab(key: String) -> Wire? {
+        var found: Wire? = nil
+        idle.with { inout m ->
+            var list = m.get(key) ?? []
+            if !list.isEmpty {
+                found = list.removeLast()
+                m[key] = list
+            }
+        }
+        found
+    }
+
+    fun give(key: String, w: Wire) {
+        var keep = true
+        idle.with { inout m ->
+            var list = m.get(key) ?? []
+            if list.count >= 16 {
+                keep = false
+            } else {
+                list.append(w)
+                m[key] = list
+            }
+        }
+        if !keep {
+            w.close()
+        }
+    }
+
+    /// Closes the connections kept open.
+    public fun close() {
+        var all: [String: [Wire]] = [:]
+        idle.with { inout m ->
+            all = m
+            m.clear()
+        }
+        for (_, list) in all {
+            for w in list {
+                w.close()
+            }
+        }
+    }
+
+    fun open(u: Url) -> Result[Wire, HfError] {
+        if u.secure {
+            let c = when tls.connect(u.address(), tls.Config(serverName=u.host)) {
+                ok(c) -> c
+                err(e) -> return err(HfError.network("{u.host}: {e.message()}"))
+            }
+            c.setTimeout(timeout)
+            return ok(Wire.secure(c))
+        }
+        let c = when net.connect(u.address(), timeout=timeout) {
+            ok(c) -> c
+            err(e) -> return err(HfError.network("{u.host}: {e.message()}"))
+        }
+        c.setTimeout(timeout)
+        ok(Wire.plain(c))
+    }
+
+    /// Sends one request and reads the head of the answer (no redirects followed). The
+    /// body is read from the [Response].
+    public fun send(method: String, url: String, headers: [String: String] = [:], body: [UInt8] = []) -> Result[Response, HfError] {
+        let u = when parseUrl(url) {
+            some(u) -> u
+            none -> return err(HfError.invalid("not an http(s) URL: {url}"))
+        }
+        var head = "{method} {u.target} HTTP/1.1\r\nHost: {u.hostHeader()}\r\nUser-Agent: {userAgent}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
+        for (k, v) in headers {
+            head += "{k}: {v}\r\n"
+        }
+        if !body.isEmpty || method == "POST" || method == "PUT" {
+            head += "Content-Length: {body.count}\r\n"
+        }
+        head += "\r\n"
+        var request = head.bytes()
+        request.addAll(body)
+        let key = u.key()
+        var attempt = 0
+        loop {
+            let kept = if attempt == 0 { grab(key) } else { nil }
+            let reused = kept != nil
+            let wire = when kept {
+                some(w) -> w
+                none -> open(u)?
+            }
+            when exchange(wire, u, method, request) {
+                ok(r) -> return ok(r)
+                err(e) -> {
+                    wire.close()
+                    // a connection kept open may have been closed by the server meanwhile
+                    if reused && attempt == 0 {
+                        attempt = 1
+                        continue
+                    }
+                    return err(e)
+                }
+            }
+        }
+    }
+
+    fun exchange(wire: Wire, u: Url, method: String, request: [UInt8]) -> Result[Response, HfError] {
+        if let err(e) = wire.write(request) {
+            return err(HfError.network(e.message()))
+        }
+        var buf: [UInt8] = []
+        var scan = 0
+        loop {
+            var end = -1
+            var i = scan.max(3)
+            while i < buf.count {
+                if buf[i] == 10 && buf[i - 1] == 13 && buf[i - 2] == 10 && buf[i - 3] == 13 {
+                    end = i + 1
+                    break
+                }
+                i += 1
+            }
+            if end < 0 {
+                scan = (buf.count - 3).max(0)
+                if buf.count > 262144 {
+                    return err(HfError.network("the head of the answer is too long"))
+                }
+                let n = when wire.readInto(&buf, max=65536) {
+                    ok(k) -> k
+                    err(e) -> return err(HfError.network(e.message()))
+                }
+                if n == 0 {
+                    return err(HfError.network("the connection closed before an answer"))
+                }
+                continue
+            }
+            let text = net.text(buf, from=0, to=end) ?? ""
+            let lines = text.split("\r\n")
+            let parts = lines[0].splitWhitespace()
+            if parts.count < 2 || !parts[0].startsWith("HTTP/1.") {
+                return err(HfError.network("not an HTTP answer: {lines[0]}"))
+            }
+            let status = parts[1].parseInt().ok() ?? -1
+            if status < 100 {
+                return err(HfError.network("not an HTTP answer: {lines[0]}"))
+            }
+            var headers: [String: String] = [:]
+            for li in 1..<lines.count {
+                let line = lines[li]
+                if let some(c) = line.find(":") {
+                    let name = line[:c].trim().lowercased()
+                    let value = line[c + 1:].trim()
+                    if let some(old) = headers.get(name) {
+                        headers[name] = old + ", " + value
+                    } else {
+                        headers[name] = value
+                    }
+                }
+            }
+            if status >= 100 && status < 200 && status != 101 {
+                // an interim answer: the real one follows
+                buf = buf[end:]
+                scan = 0
+                continue
+            }
+            let rest = buf[end:]
+            let closes = (headers.get("connection") ?? "").lowercased().contains("close") || parts[0] == "HTTP/1.0"
+            var mode = 2
+            var left = 0
+            let noBody = method == "HEAD" || status == 204 || status == 304 || status == 101
+            if noBody {
+                mode = 0
+            } else if (headers.get("transfer-encoding") ?? "").lowercased().contains("chunked") {
+                mode = 1
+            } else if let some(cl) = headers.get("content-length") {
+                mode = 0
+                left = cl.parseInt().ok() ?? -1
+                if left < 0 {
+                    return err(HfError.network("bad Content-Length: {cl}"))
+                }
+            }
+            let r = Response(status=status, headers=headers, url=u, wire=wire, client=self, buf=rest, pos=0, left=left, mode=mode, reusable=!closes && mode != 2)
+            if mode == 0 && left == 0 {
+                r.over = true
+                r.finish()
+            }
+            return ok(r)
+        }
+    }
+
+    /// The URL that `location` stands for in an answer to a request for `url`.
+    public fun resolve(url: String, location: String) -> String {
+        let base = parseUrl(url) ?? Url(secure=true, host="", port=443, target="/")
+        resolveLocation(base, location)
+    }
+
+    /// Sends a request and follows redirects (at most 10). The `Authorization` header
+    /// goes only to the host of the first URL. A 301/302/303 answer to a POST is
+    /// followed with a GET, with no body.
+    public fun fetch(method: String, url: String, headers: [String: String] = [:], body: [UInt8] = []) -> Result[Response, HfError] {
+        var current = url
+        var m = method
+        var b = body
+        var h = headers
+        let origin = parseUrl(url)?.host ?? ""
+        for _ in 0..<10 {
+            let r = send(m, current, headers=h, body=b)?
+            if r.status != 301 && r.status != 302 && r.status != 303 && r.status != 307 && r.status != 308 {
+                return ok(r)
+            }
+            let loc = when r.header("location") {
+                some(l) -> l
+                none -> return ok(r)
+            }
+            r.abandon()
+            let from = parseUrl(current) ?? r.url
+            current = resolveLocation(from, loc)
+            if (r.status == 301 || r.status == 302 || r.status == 303) && m != "GET" && m != "HEAD" {
+                m = "GET"
+                b = []
+            }
+            if (parseUrl(current)?.host ?? "") != origin {
+                h.remove("authorization")
+                h.remove("Authorization")
+            }
+        }
+        err(HfError.network("too many redirects from {url}"))
+    }
+}

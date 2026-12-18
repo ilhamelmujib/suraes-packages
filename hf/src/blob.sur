@@ -1,0 +1,456 @@
+// Fetching one blob into a `.incomplete` file: one connection that goes on where an
+// earlier try stopped (`Range`), or several connections that each take parts of a big
+// file; the SHA-256 is computed by another task while the bytes arrive.
+import std.file.{File}
+import std.fs
+import std.task
+import std.time
+import cache.{fileSize}
+import client.{Client, Response}
+import errors.{HfError}
+import sha.{Sha256}
+
+const FLUSH = 262144
+const CHUNK_MIN = 4194304
+const CHUNK_MAX = 33554432
+
+/// What to fetch and where to put it.
+public struct BlobSpec {
+    /// Where the bytes are (the Hub's URL, or the one it redirected to).
+    public url: String
+    /// The headers of the requests (the token, when the URL is the Hub's).
+    public headers: [String: String]
+    /// The file that gets the bytes (`<blob>.incomplete`).
+    public dest: String
+    /// The size the Hub says.
+    public size: Int
+    /// The SHA-256 the bytes must have, in 64 hex digits; empty: not checked.
+    public sha256: String
+    /// How many connections to use at most for a big file.
+    public connections: Int
+    /// From which size the file is fetched in parts.
+    public parallelFrom: Int
+    /// Whether the server said it takes `Range` requests.
+    public ranges: Bool
+}
+
+fun ioError(e: Error) -> HfError = HfError.io(e.message())
+
+/// Hashes `path` up to each mark that arrives; the digest, or "" when `enabled` is false.
+fun hashTask(path: String, marks: Channel[Int], size: Int, enabled: Bool) -> Result[String, HfError] {
+    let h = Sha256()
+    var done = 0
+    var f: File? = nil
+    for w in marks {
+        if !enabled {
+            continue
+        }
+        if f == nil {
+            f = when File.open(path, create=false) {
+                ok(x) -> some(x)
+                err(e) -> return err(ioError(e))
+            }
+        }
+        while done < w {
+            let part = when f?.readAt(done, (w - done).min(FLUSH)) {
+                some(ok(b)) -> b
+                some(err(e)) -> return err(ioError(e))
+                none -> []
+            }
+            if part.isEmpty {
+                return err(HfError.io("{path}: shorter than the {w} bytes written"))
+            }
+            h.update(part, 0, part.count)
+            done += part.count
+        }
+    }
+    if !enabled {
+        return ok("")
+    }
+    f?.close()
+    if done != size {
+        return err(HfError.integrity("only {done} of {size} bytes were hashed"))
+    }
+    ok(h.hexDigest())
+}
+
+/// Makes sure the digest is the one expected.
+fun checkDigest(digest: String, spec: BlobSpec) -> Result[(), HfError] {
+    if spec.sha256.isEmpty {
+        return ok(())
+    }
+    if digest != spec.sha256.lowercased() {
+        return err(HfError.integrity("{spec.dest} has SHA-256 {digest}, the Hub says {spec.sha256}"))
+    }
+    ok(())
+}
+
+/// Fetches the blob into `spec.dest` and checks its size and SHA-256: afterwards the
+/// file is the blob. An `.incomplete` file from an earlier try is continued.
+public fun fetchBlob(client: Client, spec: BlobSpec) -> Result[(), HfError] {
+    let big = spec.size >= spec.parallelFrom && spec.connections > 1 && spec.ranges
+    let marks = Channel[Int]()
+    let want = !spec.sha256.isEmpty
+    var outcome: Result[(), HfError] = ok(())
+    var digest = ""
+    scope {
+        let hasher = spawn hashTask(spec.dest, marks, spec.size, want)
+        if big {
+            outcome = parallel(client, spec, marks)
+            if let err(e) = outcome {
+                if isRangeRefusal(e) {
+                    cleanPartial(spec)
+                    outcome = sequential(client, spec, marks)
+                }
+            }
+        } else {
+            outcome = sequential(client, spec, marks)
+        }
+        marks.close()
+        let hashed = hasher.join()
+        if let ok(d) = hashed {
+            digest = d
+        } else if let err(e) = hashed {
+            if outcome.isOk() {
+                outcome = err(e)
+            }
+        }
+    }
+    outcome?
+    let size = fileSize(spec.dest) ?? -1
+    if size != spec.size {
+        let _ = fs.remove(spec.dest)
+        return err(HfError.integrity("{spec.dest} has {size} bytes, the Hub says {spec.size}"))
+    }
+    if let err(e) = checkDigest(digest, spec) {
+        let _ = fs.remove(spec.dest)
+        return err(e)
+    }
+    let _ = fs.remove(spec.dest + ".chunks")
+    ok(())
+}
+
+fun isRangeRefusal(e: HfError) -> Bool = when e {
+    .invalid(m) -> m == "ranges"
+    else -> false
+}
+
+fun cleanPartial(spec: BlobSpec) {
+    let _ = fs.remove(spec.dest)
+    let _ = fs.remove(spec.dest + ".chunks")
+}
+
+/// One connection, from where the file stops.
+fun sequential(client: Client, spec: BlobSpec, marks: Channel[Int]) -> Result[(), HfError] {
+    if fs.exists(spec.dest + ".chunks") {
+        cleanPartial(spec)
+    }
+    var have = fileSize(spec.dest) ?? 0
+    if have > spec.size {
+        let _ = fs.remove(spec.dest)
+        have = 0
+    }
+    if have > 0 {
+        marks.send(have)
+    }
+    var attempt = 0
+    loop {
+        have = fileSize(spec.dest) ?? 0
+        if have == spec.size {
+            if !fs.exists(spec.dest) {
+                // an empty file: nothing to fetch, but the file must be there
+                if let err(e) = fs.writeBytes(spec.dest, []) {
+                    return err(ioError(e))
+                }
+            }
+            return ok(())
+        }
+        when streamOnce(client, spec, have, marks) {
+            ok(_) -> return ok(())
+            err(e) -> {
+                let again = when e {
+                    .network(_) -> true
+                    else -> false
+                }
+                attempt += 1
+                if !again || attempt > 3 {
+                    return err(e)
+                }
+                time.sleep(0.25 * Double(attempt))
+            }
+        }
+    }
+}
+
+fun streamOnce(client: Client, spec: BlobSpec, have: Int, marks: Channel[Int]) -> Result[(), HfError] {
+    var headers = spec.headers
+    if have > 0 {
+        headers["Range"] = "bytes={have}-"
+    }
+    let r = client.fetch("GET", spec.url, headers=headers)?
+    var skip = 0
+    if have > 0 && r.status == 206 {
+        let cr = r.header("content-range") ?? ""
+        if !cr.startsWith("bytes {have}-") {
+            r.abandon()
+            return err(HfError.network("the Range answer says \"{cr}\", not bytes {have}-"))
+        }
+    } else if r.status == 200 {
+        // the server sent the whole file: what is on disk is skipped
+        skip = have
+    } else {
+        return err(failureOf(r, spec.url))
+    }
+    let f = when File.open(spec.dest, create=true) {
+        ok(x) -> x
+        err(e) -> {
+            r.abandon()
+            return err(ioError(e))
+        }
+    }
+    var offset = have
+    var seen = 0
+    var out: [UInt8] = []
+    var finished = false
+    while !finished {
+        let n = when r.next(&out) {
+            ok(k) -> k
+            err(e) -> {
+                // keep what arrived: the next try goes on from there
+                let _ = flush(f, &out, &offset, marks, skip, &seen)
+                f.close()
+                return err(e)
+            }
+        }
+        if n == 0 {
+            finished = true
+        }
+        if out.count >= FLUSH || finished {
+            if let err(e) = flush(f, &out, &offset, marks, skip, &seen) {
+                f.close()
+                r.abandon()
+                return err(e)
+            }
+        }
+        if offset > spec.size {
+            f.close()
+            r.abandon()
+            return err(HfError.integrity("more than the {spec.size} bytes the Hub says arrived"))
+        }
+    }
+    f.close()
+    if offset != spec.size {
+        return err(HfError.network("{offset} of {spec.size} bytes arrived"))
+    }
+    ok(())
+}
+
+/// Writes what is in `out` (without the first bytes that were already on disk).
+fun flush(f: File, inout out: [UInt8], inout offset: Int, marks: Channel[Int], skip: Int, inout seen: Int) -> Result[(), HfError] {
+    if out.isEmpty {
+        return ok(())
+    }
+    let before = seen
+    seen += out.count
+    if before < skip {
+        // the first bytes of this answer are already on disk: keep the rest
+        let drop = (skip - before).min(out.count)
+        out = out[drop:]
+        if out.isEmpty {
+            return ok(())
+        }
+    }
+    if let err(e) = f.writeAt(offset, out) {
+        return err(ioError(e))
+    }
+    offset += out.count
+    out.clear()
+    marks.send(offset)
+    ok(())
+}
+
+fun failureOf(r: Response, url: String) -> HfError {
+    r.abandon()
+    if r.status == 401 || r.status == 403 {
+        return HfError.auth(url)
+    }
+    if r.status == 404 {
+        return HfError.notFound(url)
+    }
+    HfError.http(r.status, url)
+}
+
+/// What the workers of a big file share.
+class Shared {
+    let next: Atomic[Int] = Atomic(0)
+    let failed: Atomic[Bool] = Atomic(false)
+    let state: Mutex[Parts]
+    let marks: Channel[Int]
+}
+
+/// Which parts are on disk, and how far they reach without a gap.
+struct Parts {
+    done: [Bool]
+    upto: Int
+}
+
+/// Several connections, each taking parts of the file.
+fun parallel(client: Client, spec: BlobSpec, marks: Channel[Int]) -> Result[(), HfError] {
+    let conns = spec.connections
+    let chunk = (spec.size / (conns * 4)).max(CHUNK_MIN).min(CHUNK_MAX)
+    let n = (spec.size + chunk - 1) / chunk
+    let mapPath = spec.dest + ".chunks"
+    let header = "v1 {spec.size} {chunk}"
+    var done = List.filled(n, false)
+    var resumed = false
+    if fs.exists(mapPath) && fileSize(spec.dest) == some(spec.size) {
+        let lines = (fs.readText(mapPath).ok() ?? "").lines()
+        if lines.count > 0 && lines[0] == header {
+            resumed = true
+            for k in 1..<lines.count {
+                if let some(i) = lines[k].parseInt().ok() {
+                    if i >= 0 && i < n {
+                        done[i] = true
+                    }
+                }
+            }
+        }
+    }
+    if !resumed {
+        cleanPartial(spec)
+        if let err(e) = fs.writeText(mapPath, header + "\n") {
+            return err(ioError(e))
+        }
+        let f = when File.open(spec.dest, create=true) {
+            ok(x) -> x
+            err(e) -> return err(ioError(e))
+        }
+        if let err(e) = f.truncate(spec.size) {
+            f.close()
+            return err(ioError(e))
+        }
+        f.close()
+    }
+    var upto = 0
+    while upto < n && done[upto] {
+        upto += 1
+    }
+    if upto > 0 {
+        marks.send((upto * chunk).min(spec.size))
+    }
+    let sh = Shared(state=Mutex(Parts(done=done, upto=upto)), marks=marks)
+    let workers = conns.min(n)
+    var results: [Result[(), HfError]] = []
+    scope {
+        var tasks: [Task[Result[(), HfError]]] = []
+        for _ in 0..<workers {
+            tasks.append(spawn worker(client, spec, chunk, n, sh, mapPath))
+        }
+        for t in tasks {
+            results.append(t.join())
+        }
+    }
+    for r in results {
+        r?
+    }
+    ok(())
+}
+
+fun worker(client: Client, spec: BlobSpec, chunk: Int, n: Int, sh: Shared, mapPath: String) -> Result[(), HfError] {
+    let f = when File.open(spec.dest, create=false) {
+        ok(x) -> x
+        err(e) -> {
+            sh.failed.store(true)
+            return err(ioError(e))
+        }
+    }
+    loop {
+        if sh.failed.load() {
+            break
+        }
+        let i = sh.next.add(1)
+        if i >= n {
+            break
+        }
+        let have = sh.state.with { p -> p.done[i] }
+        if have {
+            continue
+        }
+        let a = i * chunk
+        let b = (a + chunk).min(spec.size) - 1
+        var tries = 0
+        loop {
+            when fetchPart(client, spec, f, a, b) {
+                ok(_) -> break
+                err(e) -> {
+                    tries += 1
+                    let again = when e {
+                        .network(_) -> true
+                        else -> false
+                    }
+                    if !again || tries >= 3 {
+                        sh.failed.store(true)
+                        f.close()
+                        return err(e)
+                    }
+                    time.sleep(0.25 * Double(tries))
+                }
+            }
+        }
+        let _ = fs.appendText(mapPath, "{i}\n")
+        sh.state.with { inout p ->
+            p.done[i] = true
+            var moved = false
+            while p.upto < n && p.done[p.upto] {
+                p.upto += 1
+                moved = true
+            }
+            if moved {
+                sh.marks.send((p.upto * chunk).min(spec.size))
+            }
+        }
+    }
+    f.close()
+    ok(())
+}
+
+/// Fetches bytes a through b (inclusive) into the file at their place.
+fun fetchPart(client: Client, spec: BlobSpec, f: File, a: Int, b: Int) -> Result[(), HfError] {
+    var headers = spec.headers
+    headers["Range"] = "bytes={a}-{b}"
+    let r = client.fetch("GET", spec.url, headers=headers)?
+    if r.status != 206 {
+        if r.status == 200 {
+            r.abandon()
+            return err(HfError.invalid("ranges"))
+        }
+        return err(failureOf(r, spec.url))
+    }
+    var offset = a
+    var out: [UInt8] = []
+    var finished = false
+    while !finished {
+        let n = r.next(&out)?
+        if n == 0 {
+            finished = true
+        }
+        if out.count >= FLUSH || finished {
+            if !out.isEmpty {
+                if let err(e) = f.writeAt(offset, out) {
+                    r.abandon()
+                    return err(ioError(e))
+                }
+                offset += out.count
+                out.clear()
+            }
+        }
+        if offset > b + 1 {
+            r.abandon()
+            return err(HfError.integrity("more bytes than asked for arrived"))
+        }
+    }
+    if offset != b + 1 {
+        return err(HfError.network("{offset - a} of {b + 1 - a} bytes arrived"))
+    }
+    ok(())
+}
