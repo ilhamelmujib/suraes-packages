@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.2.1" src="https://img.shields.io/badge/redis-v0.2.1-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.3.1" src="https://img.shields.io/badge/redis-v0.3.1-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3%20%C2%B7%201.2-0e1512?style=flat-square">
@@ -92,7 +92,7 @@ auto-pipelining), redis-py 8.2 with hiredis 3.5.
 ## Install
 
 ```sh
-suraes add redis               # or redis@0.3.0
+suraes add redis               # or redis@0.3.1
 ```
 
 redis 0.3 needs suraes 0.4. With suraes 0.3, use redis 0.2.1:

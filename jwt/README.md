@@ -1,7 +1,7 @@
 # jwt
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/jwt-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.2" src="https://img.shields.io/badge/jwt-v0.1.2-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="algorithms" src="https://img.shields.io/badge/HS%20%C2%B7%20RS%20%C2%B7%20PS%20%C2%B7%20ES-256%2F384-0e1512?style=flat-square">
@@ -17,7 +17,7 @@ bound to one family of algorithms, and every check of the claims (`exp`, `nbf`, 
 ## Install
 
 ```sh
-suraes add jwt                  # or jwt@0.1.1
+suraes add jwt                  # or jwt@0.1.2
 ```
 
 It needs suraes 0.4: signing is `std.crypto.ec.sign` and `std.crypto.rsa.signPkcs1`/`signPss`.

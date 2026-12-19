@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+
 ## 0.3.0
 
 Needs suraes 0.4.

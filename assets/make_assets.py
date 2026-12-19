@@ -150,23 +150,41 @@ def package_banner(pkg, product, lines, sub, dark):
     write(f"banner-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
+# the packages on the front banner, in rows of five
+ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb",
+                 "nats", "mqtt", "amqp", "grpc", "web",
+                 "websocket", "s3", "smtp", "mcp", "openai",
+                 "hf", "jwt", "image", "yaml"]
+
+
+def package_glyph(pkg, x, y, size):
+    """The inside of a package's icon (icon-<pkg>.svg, from make_glyph_icons.py and
+    icon()), without its own tile."""
+    src = open(os.path.join(HERE, f"icon-{pkg}.svg")).read()
+    body = src.split(">", 1)[1].rsplit("</svg>", 1)[0]
+    lines = [l for l in body.strip().splitlines() if not l.startswith("<rect")]
+    return (f'<svg x="{x}" y="{y}" width="{size}" height="{size}" viewBox="0 0 64 64">'
+            + "".join(lines) + "</svg>")
+
+
 def root_banner(dark):
     t = theme(dark)
     W, H = 1280, 480
     out = backdrop(W, H, t, 990, 130, 560)
     out.append(mark(80, 78, 58, t))
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
-    out.append(f'<text x="242" y="122" font-family="{MONO}" font-size="19" fill="{t["accent"]}">packages</text>')
-    words, y = headline(76, 234, ["Database clients,", "written in suraes."], t)
+    out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
+               .replace(FONT, MONO))
+    words, y = headline(76, 234, ["Nineteen packages,", "written in suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
-               f'No C library, no OpenSSL, faster than the clients of C, Rust and Go.</text>')
-    s = 122
-    for i, (pkg, product) in enumerate([("postgres", "PostgreSQL"), ("mysql", "MySQL"), ("redis", "Redis")]):
-        x = 828 + i * 148
-        out.append(tile(x, 156, s, t))
-        out.append(brand(pkg, x + 27, 183, 68, t))
-        out.append(caption(x + s / 2, 156 + s + 38, product, t))
+               f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
+    s, gap, x0, y0 = 78, 16, 760, 52
+    for i, pkg in enumerate(ROOT_PACKAGES):
+        x = x0 + (i % 5) * (s + gap)
+        yy = y0 + (i // 5) * (s + gap)
+        out.append(tile(x, yy, s, t))
+        out.append(package_glyph(pkg, x + 7, yy + 7, s - 14))
     out.append('</svg>')
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 

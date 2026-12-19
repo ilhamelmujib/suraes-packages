@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+
 ## 0.1.1
 
 Speed: the package is now the fastest on every workload of `bench/` (15 of them) against

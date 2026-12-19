@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/sqlite-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.3.0" src="https://img.shields.io/badge/sqlite-v0.3.0-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/libsqlite3-loaded%20at%20run%20time-0e1512?style=flat-square">
   <img alt="no headers" src="https://img.shields.io/badge/sqlite3.h-not%20needed-0e1512?style=flat-square">
@@ -126,7 +126,7 @@ Homebrew's `sqlite`); the method and the other tables are in [bench/RESULTS.md](
 ## Install
 
 ```sh
-suraes add sqlite            # or sqlite@0.2.0
+suraes add sqlite            # or sqlite@0.3.0
 ```
 
 With suraes 0.3, which cannot add by name yet:

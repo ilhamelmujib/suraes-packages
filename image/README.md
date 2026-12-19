@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/image-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.2" src="https://img.shields.io/badge/image-v0.1.2-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -53,7 +53,7 @@ closest competitor, 1.8 times slower.
 ## Install
 
 ```sh
-suraes add image               # or image@0.1.1
+suraes add image               # or image@0.1.2
 ```
 
 The package needs suraes 0.4 for `std.compress`.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+
 ## 0.1.0
 
 The first release: gRPC in pure suraes, on `std.net` and `std.tls`, with no C library.

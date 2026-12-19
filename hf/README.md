@@ -1,7 +1,7 @@
 <h1 align="center">suraes + Hugging Face Hub</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/hf-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.1" src="https://img.shields.io/badge/hf-v0.2.1-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="cache" src="https://img.shields.io/badge/cache-shared%20with%20huggingface__hub-0e1512?style=flat-square">
@@ -16,7 +16,7 @@
 </p>
 
 ```sh
-suraes add hf                  # or hf@0.2.0
+suraes add hf                  # or hf@0.2.1
 ```
 
 hf 0.2 needs suraes 0.4. With suraes 0.3, use hf 0.1.0:

@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=3">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=4">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -13,9 +13,9 @@
 </p>
 
 <p align="center">
-  The official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: database clients, a web framework<br>
-  and protocol libraries written in suraes, with no C library and no OpenSSL,<br>
-  each measured against the best libraries of C, Go and Rust.
+  The nineteen official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  the web and AI, written in suraes with no C library and no OpenSSL,<br>
+  most of them measured against the best libraries of C, Go and Rust.
 </p>
 
 ## Packages
@@ -31,7 +31,7 @@
       <b>Up to 1.9× faster than libpq</b>, and faster than the clients of C, Rust, Go,
       JavaScript and Python in every workload on Linux.
       <br><br>
-      <code>v0.3.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
+      <code>v0.4.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mysql.svg?v=3" width="48" align="left" alt="">
@@ -42,7 +42,7 @@
       <b>Up to 4.6× faster than libmysqlclient and the clients of Rust, Go, JavaScript
       and Python</b> where the client is the cost; level where the server is.
       <br><br>
-      <code>v0.3.0</code> · <a href="mysql/#benchmarks">benchmarks</a> · <a href="mysql/CHANGELOG.md">changes</a>
+      <code>v0.4.0</code> · <a href="mysql/#benchmarks">benchmarks</a> · <a href="mysql/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -55,7 +55,7 @@
       <b>At least 1.3× faster than the clients of C, Rust and Go</b>, in every
       workload on Linux.
       <br><br>
-      <code>v0.3.0</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
+      <code>v0.3.1</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt="">
@@ -67,7 +67,7 @@
       <b>Level with rusqlite</b>, and 2–4.5× ahead of the Go, JavaScript and Python clients
       on scans.
       <br><br>
-      <code>v0.2.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -80,7 +80,7 @@
       <b>More calls a second than the official SDKs of Rust, Go, TypeScript and Python</b>
       in every workload measured on macOS.
       <br><br>
-      <code>v0.2.0</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-web.svg?v=3" width="48" align="left" alt="">
@@ -91,7 +91,7 @@
       <b>Level with actix-web and axum in requests a second</b>, with half the idle memory of
       actix-web and a 0.47 MB binary.
       <br><br>
-      <code>v0.2.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@
       <br><br>
       Benchmarks and the Autobahn test suite are still to come.
       <br><br>
-      <code>v0.2.0</code> · <a href="websocket/CHANGELOG.md">changes</a>
+      <code>v0.2.1</code> · <a href="websocket/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=3" width="48" align="left" alt="">
@@ -116,7 +116,7 @@
       3× less CPU per operation; behind them on start-up with a password login and on decoding
       into nested structs.
       <br><br>
-      <code>v0.2.0</code> · <a href="mongodb/#benchmarks">benchmarks</a> · <a href="mongodb/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="mongodb/#benchmarks">benchmarks</a> · <a href="mongodb/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -130,6 +130,106 @@
       at set limits.
       <br><br>
       <code>v0.1.0</code> · <a href="yaml/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="nats/">nats</a></h3>
+      NATS, with JetStream and key-value: wildcards, queue groups, headers; request/reply that knows when no one answers; JetStream streams, pull consumers, key-value buckets.
+      <br><br>
+      <b>Faster than nats.go, async-nats and nats-py</b> at publishing and at request/reply; slower to connect.
+      <br><br>
+      <code>v0.2.1</code> · <a href="nats/#benchmarks">benchmarks</a> · <a href="nats/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mqtt.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="mqtt/">mqtt</a></h3>
+      MQTT 3.1.1 and 5.0, over TCP, TLS and WebSocket: retained messages and last will; shared subscriptions, request/response, topic aliases; backoff on reconnect, and an offline buffer.
+      <br><br>
+      <b>QoS 0, 1 and 2</b>, sessions that resume, and a client that reconnects by itself.
+      <br><br>
+      <code>v0.2.1</code> · <a href="mqtt/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="amqp/">amqp</a></h3>
+      RabbitMQ, AMQP 0-9-1, over TCP or TLS: publisher confirms and returned messages; consumers with prefetch and acknowledgements; exchanges, queues, bindings, transactions.
+      <br><br>
+      <b>The highest rate in every throughput row</b> against amqp091-go, amqprs, lapin, pika and amqplib; amqprs and amqplib use less CPU when consuming.
+      <br><br>
+      <code>v0.1.1</code> · <a href="amqp/#benchmarks">benchmarks</a> · <a href="amqp/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grpc.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="grpc/">grpc</a></h3>
+      gRPC over HTTP/2, with code from <code>.proto</code> files: unary and streaming calls, deadlines, metadata; status codes and gzip, checked against grpc-go; HTTP/2 flow control and HPACK, no C library.
+      <br><br>
+      <b>Servers level with tonic and ahead of grpc-go</b>; the unary client faster than both, server streams slower than tonic.
+      <br><br>
+      <code>v0.1.1</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="s3/">s3</a></h3>
+      AWS S3, MinIO, R2, B2, Ceph: objects, buckets, listings, conditional requests; multipart uploads and downloads in parallel parts; presigned URLs, retries, a keep-alive pool.
+      <br><br>
+      <b>1.7× the 4 KB GETs a second</b> of the fastest other SDK (Go, Rust); the Rust SDK downloads a large file to disk faster.
+      <br><br>
+      <code>v0.2.1</code> · <a href="s3/#benchmarks">benchmarks</a> · <a href="s3/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-smtp.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="smtp/">smtp</a></h3>
+      Any SMTP server, over STARTTLS or TLS: HTML, attachments, inline images, non-ASCII headers; PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 logins; pipelining, chunking, and a pool for many tasks.
+      <br><br>
+      <b>About twice the messages a second</b> of lettre, net/smtp, go-mail, nodemailer and smtplib; behind lettre at encoding an attachment.
+      <br><br>
+      <code>v0.2.1</code> · <a href="smtp/#benchmarks">benchmarks</a> · <a href="smtp/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jwt.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="jwt/">jwt</a></h3>
+      JSON Web Tokens, HS, RS, PS256/384/512 and ES256/384: an allow-list of algorithms per verifier; <code>none</code> refused; <code>exp</code>, <code>nbf</code>, <code>iss</code>, <code>aud</code> and more checked by default; keys from PEM, DER and JWK; a JWKS client that caches.
+      <br><br>
+      <b>HS256 signing and RS256 verification at Go’s level</b>, behind Rust; RSA and ECDSA signing slower than the other libraries.
+      <br><br>
+      <code>v0.1.2</code> · <a href="jwt/#benchmarks">benchmarks</a> · <a href="jwt/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-image.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="image/">image</a></h3>
+      Images, PNG, JPEG, GIF, BMP and PPM: every file of PngSuite read as libpng reads it; four resize filters, crops, flips, turns; <code>toTensor</code> for <code>std.ai</code>; limits for hostile files.
+      <br><br>
+      <b>The same JPEG pixels as libjpeg-turbo</b>, bit for bit, and resizes within 1 of Pillow’s.
+      <br><br>
+      <code>v0.1.2</code> · <a href="image/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="openai/">openai</a></h3>
+      OpenAI and compatible servers (vLLM, llama.cpp, Ollama): streaming that can be cancelled; a tool-calling loop; <code>chatJson[T]</code> into your structs; retries that follow <code>Retry-After</code>, a keep-alive pool.
+      <br><br>
+      <b>Chat, streaming, tool calls, structured output and embeddings</b> for OpenAI’s API and the servers that speak it.
+      <br><br>
+      <code>v0.2.1</code> · <a href="openai/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-hf.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="hf/">hf</a></h3>
+      The Hugging Face Hub, in Python’s own cache: resumable downloads, parallel parts for big files; SHA-256 checks of every large file; snapshots with allow and ignore patterns.
+      <br><br>
+      <b>A 61-file snapshot in 14 ms</b> from a local Hub (Python 193 ms, Rust 31–39 ms); on huggingface.co level with Python or about 14% behind.
+      <br><br>
+      <code>v0.2.1</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
     </td>
   </tr>
 </table>
