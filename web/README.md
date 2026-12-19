@@ -161,6 +161,8 @@ makes all of them, and the 404 and 405 of the router, as you like.
 | `req.query("page")` | a query parameter, decoded, or `nil`; `req.queries()` all of them in order |
 | `req.header("content-type")` | any case, or `nil`; `req.headers()` all of them (lowercase names), read from the request when first asked |
 | `req.cookie("session")` | or `nil` |
+| `req.ip()` | the client's IP address; behind a proxy, see [Behind a proxy](#behind-a-proxy) |
+| `req.remoteAddr()` | the other end of the connection, `host:port` |
 | `req.text()` | the body as text |
 | `req.json()` | the body decoded into the type asked for (`let n: Note = req.json()?`) |
 | `req.form()` | the fields of an `application/x-www-form-urlencoded` body |
@@ -242,6 +244,24 @@ scope {
 A unix socket path (`/run/app.sock`) is an address too, for a proxy in front. Settings:
 `app.maxBody` (10 MB; `413` above it), `app.maxHead` (64 KB; `431`), `app.idleTimeout`
 (60 s a connection may wait for its next request).
+
+### Behind a proxy
+
+`req.ip()` is the address of the connection, which a client cannot fake. Behind a
+reverse proxy (Caddy, nginx, a load balancer) that is the proxy, so tell the app which
+proxies to believe:
+
+```suraes
+app.trustedProxies = ["10.0.0.0/8"]          // or "loopback", "private", "::1", "fd00::/8"
+app.get("/") { req -> ok(web.text("hello {req.ip()}")) }
+```
+
+For a request from a trusted proxy, `req.ip()` reads `X-Forwarded-For` from the right,
+skipping your proxies, and returns the first address that is not one of them. Whatever a
+client puts in the header itself sits to the left of what your proxies added, so it
+cannot pass for the client's address. Requests that do not come from a trusted proxy keep
+the connection's address, header or not. `web.request(…, remoteAddr="203.0.113.7:5000")`
+sets the address in tests.
 
 Each connection is served by a lightweight task (a pool of 256, and more when they are
 busy), so a handler may block on a database or a file without holding up the others.

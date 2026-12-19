@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.6 (`Conn.peerAddress()`).
+
+- `req.ip()`: the client's IP address. It is the connection's, unless the request comes
+  from one of `app.trustedProxies` (addresses, ranges such as `10.0.0.0/8`, `loopback`,
+  `private`); then it is read from `X-Forwarded-For` from the right, skipping trusted
+  proxies, so a client cannot forge it.
+- `req.remoteAddr()`: the other end of the connection, `host:port`.
+- `web.request(…, remoteAddr=)` for tests.
+
 ## 0.3.0
 
 Needs suraes 0.5.
