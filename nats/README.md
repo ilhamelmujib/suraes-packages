@@ -96,7 +96,7 @@ is inside the run-to-run spread; see [RESULTS.md](bench/RESULTS.md)).
 
 | | |
 |---|---|
-| `nats.connect(addr, …)`, `nats.connectUrl(url, …)` | `nats://[user:pass@\|token@]host[:port]`, `tls://…`, a comma separated list of servers |
+| `nats.connect(addr, …)`, `nats.connectUrl(url, …)` | `nats://[user:pass@\|token@]host[:port]`, `tls://…`, a comma separated list of servers; `credsFile=`, `nkeySeed=` for NKey logins |
 | `nc.publish`, `publishBytes` | reply subject, headers; gathered and written in large pieces |
 | `nc.subscribe(subject, queue=, maxMsgs=, pendingMsgs=, pendingBytes=)` | wildcards, queue groups, slow-consumer limits |
 | `sub.next(timeout)`, `tryNext()`, `unsubscribe(max=)` | `err(.timeout)`, `err(.closed)` |
@@ -115,7 +115,12 @@ server's messages and hands them to the subscriptions; another writes what publi
 ```suraes
 let nc = nats.connect("10.0.0.5:4222,10.0.0.6:4222", user="app", password=secret, name="billing")?
 let nc = nats.connectUrl("tls://token@nats.example.com", tlsRoots="ca.pem")?
+let nc = nats.connect("nats.example.com:4222", credsFile="user.creds")?    // a user JWT and its NKey, from nsc
+let nc = nats.connect("10.0.0.5:4222", nkeySeed=env.var("NATS_NKEY") ?? "")?  // SU…: a login with an NKey
 ```
+
+With `credsFile` or `nkeySeed` the client signs the server's nonce with the NKey (ed25519, from
+`std.crypto.ed25519`), and sends the user JWT of the `.creds` file, or the public NKey.
 
 `timeout` bounds the connection and its handshake. With `reconnect=true` (the default), a lost
 connection is retried over the server list (and the servers the cluster announces) every
@@ -156,8 +161,6 @@ let entry = kv.get("theme")?                                     // KvEntry? (va
 
 ### Not supported
 
-- NKEY and JWT (`.creds`) logins: they sign the server's challenge with ed25519, which `std.crypto`
-  has not got yet. `credsFile=` returns `err(.unsupported)`; use a user and password, a token, or TLS.
 - JetStream push and ordered consumers, `Watch` on a key-value bucket, the object store, and
   the leaf-node and WebSocket listeners of the server.
 
@@ -170,8 +173,9 @@ NATS_URL=nats://127.0.0.1:4222 NATS_JS_URL=nats://127.0.0.1:4223 suraes test
 
 `tests/live_test.sur` runs against a server (default `nats://127.0.0.1:14222`; JetStream tests use
 `NATS_JS_URL`, a server started with `-js`) and passes without doing anything when none answers.
-`NATS_TOKEN_URL`, `NATS_USER_URL`, `NATS_TLS_URL` and `NATS_TLS_CERT` switch on the tests of the logins
-and of TLS; the top of the file says how to start those servers.
+`NATS_TOKEN_URL`, `NATS_USER_URL`, `NATS_NKEY_ADDR`, `NATS_JWT_ADDR`, `NATS_TLS_URL` and `NATS_TLS_CERT`
+switch on the tests of the logins and of TLS; the file says how to start those servers (the NKey and
+JWT ones from `tests/data/nkey.conf` and `jwt.conf`).
 
 ## License
 

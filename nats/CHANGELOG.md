@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **NKey and `.creds` logins.** `connect` and `connectUrl` take `credsFile` (a user JWT and
+  its NKey seed, as `nsc` writes them) and `nkeySeed` (`SU…`, a login with an NKey): the
+  client signs the server's nonce with ed25519. Checked against keys and signatures made
+  by Go's `nkeys`, and against nats-server 2.15 with an NKey user and with an operator,
+  an account and a user JWT. Needs suraes 0.4 (`std.crypto.ed25519`).
+
 ## 0.1.0
 
 The first release: a NATS client in pure suraes, on `std.net` and `std.tls`, with no C
