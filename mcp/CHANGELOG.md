@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Needs suraes 0.4.
 
 - `b64.sur` now runs on `std.base64` (its encoders and the decoder's core); the lenient decoder is kept as a thin wrapper, so both alphabets and missing padding are still accepted. Needs suraes 0.4. One difference: base64 whose last character carries nonzero spare bits is now rejected (it used to be taken).
 

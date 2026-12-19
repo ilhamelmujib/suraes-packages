@@ -81,8 +81,11 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 ## Install
 
 ```sh
-suraes add web --git https://github.com/ilhamelmujib/suraes-packages --tag web-v0.1.0
+suraes add web               # or web@0.2.0
 ```
+
+web 0.2 needs suraes 0.4. With suraes 0.3, use web 0.1.0:
+`suraes add web --git https://github.com/ilhamelmujib/suraes-packages.git --tag web-v0.1.0 --dir web`.
 
 ## Quick start
 
@@ -261,4 +264,4 @@ balancer), HTTP/2, WebSocket (a `websocket` package is planned), compression.
 
 ## Requirements
 
-suraes 0.3 or later; macOS, Linux.
+suraes 0.4 or later (web 0.1.0 works with suraes 0.3); macOS, Linux.

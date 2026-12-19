@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Needs suraes 0.4.
 
 - `b64.encode` and `isKey` now run on `std.base64` (the hand-written codec is gone). Needs suraes 0.4. No behaviour difference.
 

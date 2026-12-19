@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Reading a row of a statement is faster: the values are read where SQLite keeps them, after
   checking at load time that the library's `sqlite3_value` has the layout the package knows

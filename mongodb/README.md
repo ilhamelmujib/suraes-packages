@@ -57,7 +57,8 @@ Peak memory of the process that loaded 10,000 documents and read them back: **17
 suraes add mongodb        # adds it to suraes.toml
 ```
 
-Needs suraes 0.3 or later. Then `import pkg.mongodb`. The types of BSON are in
+Needs suraes 0.4 (with suraes 0.3, use mongodb 0.1.0:
+`suraes add mongodb --git https://github.com/ilhamelmujib/suraes-packages.git --tag mongodb-v0.1.0 --dir mongodb`). Then `import pkg.mongodb`. The types of BSON are in
 `pkg.mongodb.bson` (`import pkg.mongodb.bson.{Bson, ObjectId}`), the parts of a connection
 string in `pkg.mongodb.uri`.
 

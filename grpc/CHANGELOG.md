@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-The client, measured again (see [bench/RESULTS.md](bench/RESULTS.md)).
+The first release: gRPC in pure suraes, on `std.net` and `std.tls`, with no C library.
+It needs suraes 0.4.
+
+Before the release the client was measured again (see [bench/RESULTS.md](bench/RESULTS.md)).
 
 - **Client streams push back.** The client gave a stream's window back as the bytes
   arrived, so a stream that the application reads slowly (or a fast server) piled up in an
@@ -29,10 +32,7 @@ The client, measured again (see [bench/RESULTS.md](bench/RESULTS.md)).
 - `bench/run.py` records a client that the server turns away (tonic's against grpc-go,
   with GOAWAY ENHANCE_YOUR_CALM) as a failed cell and goes on.
 
-## 0.1.0
-
-The first release: gRPC in pure suraes, on `std.net` and `std.tls`, with no C library.
-It needs suraes 0.4.
+What it has:
 
 - **Code from `.proto` files**: `grpc.generate` reads proto3 and proto2 files and the files
   they import (the well-known types `empty`, `timestamp`, `duration`, `wrappers` and `any`

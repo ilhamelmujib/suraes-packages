@@ -31,7 +31,7 @@
       <b>Up to 1.9× faster than libpq</b>, and faster than the clients of C, Rust, Go,
       JavaScript and Python in every workload on Linux.
       <br><br>
-      <code>v0.2.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mysql.svg?v=3" width="48" align="left" alt="">
@@ -42,7 +42,7 @@
       <b>Up to 4.6× faster than libmysqlclient and the clients of Rust, Go, JavaScript
       and Python</b> where the client is the cost; level where the server is.
       <br><br>
-      <code>v0.2.0</code> · <a href="mysql/#benchmarks">benchmarks</a> · <a href="mysql/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="mysql/#benchmarks">benchmarks</a> · <a href="mysql/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -55,7 +55,7 @@
       <b>At least 1.3× faster than the clients of C, Rust and Go</b>, in every
       workload on Linux.
       <br><br>
-      <code>v0.2.1</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt="">
@@ -67,7 +67,7 @@
       <b>Level with rusqlite</b>, and 2–4.5× ahead of the Go, JavaScript and Python clients
       on scans.
       <br><br>
-      <code>v0.1.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -80,7 +80,7 @@
       <b>More calls a second than the official SDKs of Rust, Go, TypeScript and Python</b>
       in every workload measured on macOS.
       <br><br>
-      <code>v0.1.0</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-web.svg?v=3" width="48" align="left" alt="">
@@ -91,7 +91,7 @@
       <b>Level with actix-web and axum in requests a second</b>, with half the idle memory of
       actix-web and a 0.47 MB binary.
       <br><br>
-      <code>v0.1.0 · not tagged yet</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@
       <br><br>
       Benchmarks and the Autobahn test suite are still to come.
       <br><br>
-      <code>v0.1.0 · not tagged yet</code> · <a href="websocket/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="websocket/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=3" width="48" align="left" alt="">
@@ -116,7 +116,7 @@
       3× less CPU per operation; behind them on start-up with a password login and on decoding
       into nested structs.
       <br><br>
-      <code>v0.1.0 · not tagged yet</code> · <a href="mongodb/#benchmarks">benchmarks</a> · <a href="mongodb/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="mongodb/#benchmarks">benchmarks</a> · <a href="mongodb/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -129,7 +129,7 @@
       <b>Passes all 402 cases of the yaml-test-suite</b>, and stops alias bombs and deep nesting
       at set limits.
       <br><br>
-      <code>v0.1.0 · not tagged yet</code> · <a href="yaml/CHANGELOG.md">changes</a>
+      <code>v0.1.0</code> · <a href="yaml/CHANGELOG.md">changes</a>
     </td>
   </tr>
 </table>
@@ -150,10 +150,10 @@ suraes add websocket
 suraes add yaml
 ```
 
-`suraes add` picks the newest release that works with your suraes (`suraes add redis@0.2.1`
+`suraes add` picks the newest release that works with your suraes (`suraes add redis@0.3.0`
 picks one), and pins it in `suraes.toml`. Adding by name needs suraes 0.4; with suraes 0.3,
-give the source: `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`.
-mongodb, web, websocket and yaml have no release tag yet.
+give the source of a release made for it: `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`
+(each package's CHANGELOG says which suraes it needs).
 
 ```suraes
 import pkg.postgres

@@ -17,7 +17,7 @@ bound to one family of algorithms, and every check of the claims (`exp`, `nbf`, 
 ## Install
 
 ```sh
-suraes add jwt                  # or jwt@0.1.0
+suraes add jwt                  # or jwt@0.1.1
 ```
 
 It needs suraes 0.4: signing is `std.crypto.ec.sign` and `std.crypto.rsa.signPkcs1`/`signPss`.

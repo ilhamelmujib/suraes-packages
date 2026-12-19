@@ -139,8 +139,11 @@ against a server of your own; see [bench/README.md](bench/README.md).
 ## Install
 
 ```sh
-suraes add mysql --git https://github.com/ilhamelmujib/suraes-packages.git --tag mysql-v0.2.0 --dir mysql
+suraes add mysql               # or mysql@0.3.0
 ```
+
+mysql 0.3 needs suraes 0.4. With suraes 0.3, use mysql 0.2.0:
+`suraes add mysql --git https://github.com/ilhamelmujib/suraes-packages.git --tag mysql-v0.2.0 --dir mysql`.
 
 ## Quick start
 

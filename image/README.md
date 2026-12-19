@@ -53,11 +53,9 @@ closest competitor, 1.8 times slower.
 ## Install
 
 ```sh
-suraes add image               # or image@0.1.0
+suraes add image               # or image@0.1.1
 ```
 
-With suraes 0.4-dev, which cannot add by name yet:
-`suraes add image --git https://github.com/ilhamelmujib/suraes-packages.git --tag image-v0.1.0 --dir image`.
 The package needs suraes 0.4 for `std.compress`.
 
 ## Quick start

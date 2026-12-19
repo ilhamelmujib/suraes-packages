@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 Speed: the package is now the fastest on every workload of `bench/` (15 of them) against
 image-rs, zune, Go, Pillow, stb_image and sharp; the results, unchanged by it, stay exact.

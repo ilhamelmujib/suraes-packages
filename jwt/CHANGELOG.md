@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Base64url and PEM line breaking now use `std.base64` (suraes 0.4) instead of the package's own codec; `jwt/b64` keeps its functions and the same strictness (no padding, no `+` `/`, no whitespace, zero spare bits). No behaviour change; HS256 verify about 2% faster.
+
 ## 0.1.0
 
 First release: JSON Web Tokens (RFC 7519) with JWS (RFC 7515) and JWK/JWKS (RFC 7517, 7518,

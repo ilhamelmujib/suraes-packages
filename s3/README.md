@@ -16,10 +16,10 @@ presigned URLs, conditional requests, retries and a pool of keep-alive connectio
 ## Install
 
 ```sh
-suraes add s3                  # or s3@0.1.0
+suraes add s3                  # or s3@0.2.0
 ```
 
-With suraes 0.3, which cannot add by name yet:
+s3 0.2 needs suraes 0.4. With suraes 0.3, use s3 0.1.0:
 `suraes add s3 --git https://github.com/ilhamelmujib/suraes-packages.git --tag s3-v0.1.0 --dir s3`.
 
 ## Quick start

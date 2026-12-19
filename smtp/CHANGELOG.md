@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Needs suraes 0.4.
 
 - Base64 (`encode.base64`, `base64Into`, `unbase64`) is `std.base64`'s now, and the URL's `%xx`
   decoding is `std.url`'s, not copies. `unbase64` still reads sloppy mail (missing or extra

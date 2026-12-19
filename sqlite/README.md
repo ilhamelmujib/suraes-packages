@@ -126,11 +126,11 @@ Homebrew's `sqlite`); the method and the other tables are in [bench/RESULTS.md](
 ## Install
 
 ```sh
-suraes add sqlite            # or sqlite@0.1.0
+suraes add sqlite            # or sqlite@0.2.0
 ```
 
 With suraes 0.3, which cannot add by name yet:
-`suraes add sqlite --git https://github.com/ilhamelmujib/suraes-packages.git --tag sqlite-v0.1.0 --dir sqlite`.
+`suraes add sqlite --git https://github.com/ilhamelmujib/suraes-packages.git --tag sqlite-v0.2.0 --dir sqlite`.
 
 The package needs a `libsqlite3` **at run time**, not to build: macOS has one
 (`/usr/lib/libsqlite3.dylib`); on Linux install it (`apt install libsqlite3-0`,

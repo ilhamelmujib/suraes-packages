@@ -9,10 +9,10 @@
 ## Install
 
 ```sh
-suraes add smtp               # or smtp@0.1.0
+suraes add smtp               # or smtp@0.2.0
 ```
 
-With suraes 0.3, which cannot add by name yet:
+smtp 0.2 needs suraes 0.4. With suraes 0.3, use smtp 0.1.0:
 `suraes add smtp --git https://github.com/ilhamelmujib/suraes-packages.git --tag smtp-v0.1.0 --dir smtp`.
 
 ## Quick start

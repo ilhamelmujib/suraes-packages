@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Needs suraes 0.4.
 
 - The URL's `%xx` decoding is `std.url`'s now, not a copy. Needs suraes 0.4. No behaviour change.
 

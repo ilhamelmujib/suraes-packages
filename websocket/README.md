@@ -11,8 +11,11 @@ server side of a connection, on its own or behind the [web](../web) package.
 ## Install
 
 ```sh
-suraes add websocket            # or websocket@0.1.0
+suraes add websocket            # or websocket@0.2.0
 ```
+
+websocket 0.2 needs suraes 0.4. With suraes 0.3, use websocket 0.1.0:
+`suraes add websocket --git https://github.com/ilhamelmujib/suraes-packages.git --tag websocket-v0.1.0 --dir websocket`.
 
 ## Client
 

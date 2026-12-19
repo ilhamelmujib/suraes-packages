@@ -77,7 +77,7 @@ so they measure the protocol and the transport, not your tools; Linux was not me
 suraes add mcp
 ```
 
-Adding by name needs suraes 0.4; with suraes 0.3, give the source:
+mcp 0.2 needs suraes 0.4. With suraes 0.3, use mcp 0.1.0:
 `suraes add mcp --git https://github.com/ilhamelmujib/suraes-packages.git --tag mcp-v0.1.0 --dir mcp`.
 
 ```suraes

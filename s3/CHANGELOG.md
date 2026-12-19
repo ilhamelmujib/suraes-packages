@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+Needs suraes 0.4.
+
+- The SigV4 URI encoding (`sigv4.encode`) and the base64 of `Content-MD5`/checksums (`sigv4.base64`) now come from `std.url` and `std.base64` (suraes 0.4) instead of the package's own copies. Same output (upper-case hex, unreserved `A-Za-z0-9-._~`, `/` kept for object keys).
+
 ## 0.1.0
 
 First release.

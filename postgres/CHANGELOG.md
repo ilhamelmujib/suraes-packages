@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Needs suraes 0.4.
 
 - The SCRAM login's base64 and the URL's `%xx` decoding are `std.base64` and `std.url`'s now, not
-  copies; `scram.base64`/`scram.unbase64` stay. Needs suraes 0.4. No behaviour change.
+  copies; `scram.base64`/`scram.unbase64` stay. Needs suraes 0.4. `unbase64` now refuses base64 whose last
+  character has spare bits set, which no server sends.
 - TLS: connections are encrypted with suraes's own `std.tls` (TLS 1.3), with
   libpq's `sslmode` (`disable`, `allow`, `prefer` — the default now —, `require`,
   `verify-ca`, `verify-full`) and `sslrootcert` (a PEM file or `system`), as

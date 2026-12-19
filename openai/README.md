@@ -42,10 +42,10 @@ on streams, on the time to the first token, on the p99 of single requests and on
 ## Install
 
 ```sh
-suraes add openai                  # or openai@0.1.0
+suraes add openai                  # or openai@0.2.0
 ```
 
-With suraes 0.3, which cannot add by name yet:
+openai 0.2 needs suraes 0.4. With suraes 0.3, use openai 0.1.0:
 `suraes add openai --git https://github.com/ilhamelmujib/suraes-packages.git --tag openai-v0.1.0 --dir openai`.
 
 ## Quick start
