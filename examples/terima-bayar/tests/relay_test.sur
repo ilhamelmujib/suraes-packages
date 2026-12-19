@@ -1,0 +1,109 @@
+// The relay against PostgreSQL: publishing, retries, dead letters and reviving them; and
+// against NATS JetStream with NATS_URL (the duplicate is stored once).
+import std.env
+import std.crypto
+import pkg.nats
+import store.{Store}
+import outbox
+import relay.{Relay, MAX_ATTEMPTS}
+import publisher
+import publisher.{MemoryPublisher, NatsPublisher}
+import testkit.{fresh, deliver, body, build}
+
+fun due(s: Store) -> Result[(), Error] {
+    // the backoff made them wait: the test does not
+    let _ = s.pool.execute("update outbox set next_at = now() where sent_at is null", [])?
+    ok(())
+}
+
+@test
+fun everyChangeIsPublishedOnce() -> Result[(), Error] {
+    let some(s) = fresh("tb_relay")? else { return ok(()) }
+    let a = build(s)
+    s.create("INV-1", 150000)?
+    s.create("INV-2", 20000)?
+    let _ = deliver(a, "msg_1", body("payment.succeeded", "INV-1"))
+    let _ = deliver(a, "msg_2", body("payment.expired", "INV-2", amount=20000))
+    let sink = MemoryPublisher()
+    let r = Relay(store=s, publisher=sink, log=false)
+    assertEq(r.runOnce()?, 2)
+    assertEq(r.runOnce()?, 0)
+    let sent = sink.all()
+    assertEq(sent.map { p -> p.subject }, ["pembayaran.paid", "pembayaran.expired"])
+    assertEq(sent[0].id, "outbox-1")
+    assert(sent[0].payload.contains("\"invoice\":\"INV-1\""), sent[0].payload)
+    ok(())
+}
+
+@test
+fun aBrokerAwayIsWaitedForThenGivenUpOn() -> Result[(), Error] {
+    let some(s) = fresh("tb_dead")? else { return ok(()) }
+    let a = build(s)
+    s.create("INV-1", 150000)?
+    let _ = deliver(a, "msg_1", body("payment.succeeded", "INV-1"))
+    let sink = MemoryPublisher()
+    let r = Relay(store=s, publisher=sink, log=false)
+
+    // away for two tries, then back
+    sink.fail(2)
+    assertEq(r.runOnce()?, 1)
+    assertEq(r.runOnce()?, 0)
+    due(s)?
+    assertEq(r.runOnce()?, 1)
+    due(s)?
+    assertEq(r.runOnce()?, 1)
+    assertEq(sink.all().count, 1)
+    // the same id every time: a broker that dedupes stores it once
+    assertEq(sink.all()[0].id, "outbox-1")
+
+    // away for good: a dead letter after MAX_ATTEMPTS
+    s.create("INV-2", 150000)?
+    let _ = deliver(a, "msg_2", body("payment.succeeded", "INV-2"))
+    sink.fail(1000)
+    for _ in 0..<MAX_ATTEMPTS {
+        due(s)?
+        assertEq(r.runOnce()?, 1)
+    }
+    due(s)?
+    assertEq(r.runOnce()?, 0)
+    let dead = s.pool.with { c -> outbox.dead(c) }?
+    assertEq(dead.map { d -> (d.id, d.attempts, d.lastError) }, [(2, MAX_ATTEMPTS, "the broker is away")])
+
+    // a person looks, the broker is back: `terima-bayar ulang`
+    sink.fail(0)
+    assertEq(s.pool.with { c -> outbox.revive(c, 0) }?, 1)
+    assertEq(r.runOnce()?, 1)
+    assertEq(sink.all().count, 2)
+    let counts = s.pool.with { c -> outbox.counts(c) }?
+    assertEq((counts.waiting, counts.dead), (0, 0))
+    ok(())
+}
+
+@test
+fun jetStreamKeepsOneCopyOfARepeat() -> Result[(), Error] {
+    let some(url) = env.var("NATS_URL") else { return ok(()) }
+    let p = NatsPublisher(url=url)
+    defer {
+        p.close()
+    }
+    let client = nats.connectUrl(url)?
+    defer {
+        client.close()
+    }
+    let js = client.jetStream()
+    let tag = crypto.hex(crypto.randomBytes(4))
+    let subject = "pembayaran.test{tag}"
+    let consumer = "test-{tag}"
+    let _ = js.addConsumer(publisher.STREAM, consumer, filter=subject)?
+    // the relay died after publishing and publishes again: the same outbox id
+    p.publish(subject, "{{\"n\":1}}", "outbox-test-{tag}")?
+    p.publish(subject, "{{\"n\":1}}", "outbox-test-{tag}")?
+    p.publish(subject, "{{\"n\":2}}", "outbox-test-{tag}-2")?
+    let got = js.fetch(publisher.STREAM, consumer, batch=10, wait=1.0)?
+    assertEq(got.map { m -> m.text() }, ["{{\"n\":1}}", "{{\"n\":2}}"])
+    for m in got {
+        js.ack(m)?
+    }
+    js.deleteConsumer(publisher.STREAM, consumer)?
+    ok(())
+}

@@ -1,0 +1,105 @@
+// The webhook against PostgreSQL: signatures, duplicates (also at the same moment), late
+// events, and what is written to the outbox. Without PG_URL these tests do nothing.
+import std.json as js
+import pkg.web
+import std.crypto
+import store.{Store}
+import outbox
+import testkit.{fresh, deliver, body, build}
+
+@derive(Json)
+struct Answer {
+    outcome: String
+}
+
+fun outcome(r: web.Response) -> String = (js.decode[Answer](r.text()).ok()?.outcome) ?? "{r.status} {r.text()}"
+
+fun outboxRows(s: Store) -> Result[[outbox.Entry], Error] =
+    ok(s.pool.queryAs("select id, subject, payload, attempts, coalesce(last_error, '') as \"lastError\" from outbox order by id", [])?)
+
+@test
+fun aPaymentWithItsRepeatsAndStragglers() -> Result[(), Error] {
+    let some(s) = fresh("tb_flow")? else { return ok(()) }
+    let a = build(s)
+    s.create("INV-1", 150000)?
+    assertEq(outcome(deliver(a, "msg_1", body("payment.succeeded", "INV-1"))), "paid")
+    // the gateway did not hear our 200 and sends it again
+    assertEq(outcome(deliver(a, "msg_1", body("payment.succeeded", "INV-1"))), "duplicate")
+    // an earlier failed attempt, delivered late
+    assertEq(outcome(deliver(a, "msg_0", body("payment.failed", "INV-1"))), "ignored: late: the order is paid")
+    assertEq(outcome(deliver(a, "msg_2", body("refund.succeeded", "INV-1"))), "refunded")
+    assertEq((s.order("INV-1")?)?.status, some("refunded"))
+
+    // one outbox row per change, none for the duplicate or the straggler
+    let rows = outboxRows(s)?
+    assertEq(rows.map { r -> r.subject }, ["pembayaran.paid", "pembayaran.refunded"])
+    assert(rows[0].payload.contains("\"event\":\"msg_1\""), rows[0].payload)
+
+    // the back office sees every webhook and what it did
+    let page = a.handle(web.request("GET", "/orders/INV-1"))
+    assertEq(page.status, 200)
+    for word in ["msg_0", "msg_1", "msg_2", "ignored: late"] {
+        assert(page.text().contains(word), page.text())
+    }
+    assertEq(a.handle(web.request("GET", "/orders/INV-404")).status, 404)
+    ok(())
+}
+
+@test
+fun whatIsRefusedChangesNothing() -> Result[(), Error] {
+    let some(s) = fresh("tb_refused")? else { return ok(()) }
+    let a = build(s)
+    s.create("INV-2", 50000)?
+    let forged = deliver(a, "msg_f", body("payment.succeeded", "INV-2", amount=50000), k=crypto.randomBytes(24))
+    assertEq(forged.status, 401)
+    let stale = deliver(a, "msg_s", body("payment.succeeded", "INV-2", amount=50000), age=3600)
+    assertEq(stale.status, 401)
+    assert(stale.text().contains("from now"), stale.text())
+    assertEq(deliver(a, "msg_j", "{{bukan json").status, 400)
+    assertEq((s.order("INV-2")?)?.status, some("pending"))
+    assertEq((outboxRows(s)?).count, 0)
+
+    // a payment for an order we do not have, or for the wrong amount: 200, and nothing
+    // paid; the gateway would only send it again
+    assertEq(outcome(deliver(a, "msg_u", body("payment.succeeded", "INV-404"))), "ignored: no order INV-404")
+    assertEq(outcome(deliver(a, "msg_m", body("payment.succeeded", "INV-2", amount=5000))),
+        "review: paid IDR 5000, the order is IDR 50000")
+    assertEq((s.order("INV-2")?)?.status, some("review"))
+    let review = outboxRows(s)?
+    assertEq(review.map { r -> r.subject }, ["pembayaran.review"])
+    ok(())
+}
+
+@test
+fun theSameWebhookTwentyTimesAtOnce() -> Result[(), Error] {
+    let some(s) = fresh("tb_race")? else { return ok(()) }
+    let a = build(s)
+    s.create("INV-3", 75000)?
+    let text = body("payment.succeeded", "INV-3", amount=75000)
+    var answers: [String] = []
+    scope {
+        let tasks = (0..<20).map { _ -> spawn outcome(deliver(a, "msg_race", text)) }
+        for t in tasks {
+            answers.append(t.join())
+        }
+    }
+    answers.sort()
+    assertEq(answers.filter { x -> x == "paid" }.count, 1)
+    assertEq(answers.filter { x -> x == "duplicate" }.count, 19)
+    assertEq((outboxRows(s)?).count, 1)
+
+    // two different webhooks of one order at once: applied one after the other
+    s.create("INV-4", 75000)?
+    let paid = body("payment.succeeded", "INV-4", amount=75000)
+    let late = body("payment.failed", "INV-4", amount=75000)
+    var both: [String] = []
+    scope {
+        let x = spawn outcome(deliver(a, "msg_a", paid))
+        let y = spawn outcome(deliver(a, "msg_b", late))
+        both = [x.join(), y.join()]
+    }
+    // whichever came first, the order ends paid or the failure is ignored: never both changes lost
+    let status = (s.order("INV-4")?)?.status ?? ""
+    assert(status == "paid", "INV-4 ended {status} after {both}")
+    ok(())
+}

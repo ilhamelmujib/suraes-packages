@@ -1,0 +1,90 @@
+// All the SQL of orders and webhooks. `receive` is the heart of the service: one
+// transaction records the webhook, changes the order, and writes what other services
+// must hear (the outbox), so either all three happen or none.
+import std.json
+import pkg.postgres
+import pkg.postgres.{Value}
+import payment
+import payment.{Event, Order, Decision, Status, Changed}
+
+@derive(Record, Json)
+public struct OrderRow {
+    public id: String
+    public amount: Int
+    public currency: String
+    public status: String
+    public payment: String
+    public note: String
+
+    public fun order() -> Order = Order(id=id, amount=amount, currency=currency,
+        status=payment.statusOf(status) ?? Status.review, payment=self.payment)
+}
+
+@derive(Record, Json)
+public struct EventRow {
+    public id: String
+    public kind: String
+    public outcome: String
+    public at: String
+}
+
+const ORDER = "select id, amount, currency, status, coalesce(payment, '') as payment, coalesce(note, '') as note from orders"
+
+public class Store {
+    public let pool: postgres.Pool
+
+    /// A new order waiting for its payment (what the shop's checkout does).
+    public fun create(id: String, amount: Int) -> Result[(), postgres.PgError] {
+        let _ = pool.execute("insert into orders (id, amount) values ($1, $2)", [Value.text(id), Value.int(amount)])?
+        ok(())
+    }
+
+    public fun order(id: String) -> Result[OrderRow?, postgres.PgError] {
+        let rows: [OrderRow] = pool.queryAs("{ORDER} where id = $1", [Value.text(id)])?
+        ok(rows.first)
+    }
+
+    /// The webhooks of an order, oldest first.
+    public fun events(invoice: String) -> Result[[EventRow], postgres.PgError] =
+        pool.queryAs("select id, type as kind, outcome, to_char(received_at, 'YYYY-MM-DD HH24:MI:SS') as at from webhook_events where invoice = $1 order by received_at, id",
+            [Value.text(invoice)])
+
+    /// Records webhook `id` and applies it; what it did, in a word or a sentence:
+    /// `duplicate`, `paid`, `review: …`, `ignored: …`.
+    public fun receive(id: String, e: Event, body: String) -> Result[String, postgres.PgError] = pool.transaction { c ->
+        // The id first. Two deliveries of one webhook at once: the second waits here for
+        // the first's transaction, then finds its row and does nothing.
+        let fresh = c.execute("insert into webhook_events (id, type, invoice, payload, outcome) values ($1, $2, $3, $4, '') on conflict (id) do nothing",
+            [Value.text(id), Value.text(e.kind), Value.text(e.data.invoice), Value.text(body)])?
+        if fresh == 0 {
+            ok("duplicate")
+        } else {
+            // `for update`: two different webhooks of one order are applied one after the other
+            let rows: [OrderRow] = c.queryAs("{ORDER} where id = $1 for update", [Value.text(e.data.invoice)])?
+            let outcome = if let some(row) = rows.first { apply(c, id, row.order(), e)? } else { "ignored: no order {e.data.invoice}" }
+            let _ = c.execute("update webhook_events set outcome = $2 where id = $1", [Value.text(id), Value.text(outcome)])?
+            ok(outcome)
+        }
+    }
+
+    fun apply(c: postgres.Client, id: String, o: Order, e: Event) -> Result[String, postgres.PgError] = when payment.decide(o, e) {
+        .ignore(why) -> ok("ignored: {why}")
+        .move(to, note) -> {
+            let paidBy = if to == Status.paid { e.data.payment } else { o.payment }
+            let _ = c.execute("update orders set status = $2, payment = nullif($3, ''), note = nullif($4, ''), updated_at = now() where id = $1",
+                [Value.text(o.id), Value.text(to.text()), Value.text(paidBy), Value.text(note)])?
+            let changed = Changed(invoice=o.id, status=to.text(), amount=o.amount, payment=e.data.payment, event=id, note=note)
+            let _ = c.execute("insert into outbox (subject, payload) values ($1, $2)",
+                [Value.text(payment.subjectOf(to)), Value.text(json.encode(changed))])?
+            ok(if note.isEmpty { to.text() } else { "{to.text()}: {note}" })
+        }
+    }
+}
+
+/// Connects and brings the tables up to date (under an advisory lock: several instances
+/// may start at once).
+public fun open(url: String, size: Int = 8, migrations: String = "migrations") -> Result[Store, Error] {
+    let pool = postgres.poolUrl(url, size=size)?
+    let _ = pool.with { c -> c.migrate(migrations) }?
+    ok(Store(pool=pool))
+}
