@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
         int len, w, h, c; unsigned char *b = rd("thumb224.png", &len); unsigned char *img = stbi_load_from_memory(b, len, &w, &h, &c, 3);
         float mean[3] = {0.485f, 0.456f, 0.406f}, std[3] = {0.229f, 0.224f, 0.225f};
         float *o = malloc(sizeof(float) * 3 * w * h);
-        BENCH("totensor_224", 9, { for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int ch = 0; ch < 3; ch++) o[ch * w * h + y * w + x] = (img[(y * w + x) * 3 + ch] / 255.0f - mean[ch]) / std[ch]; out = h + (long)o[0] * 0; });
+        BENCH("totensor_224", 9, { for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int ch = 0; ch < 3; ch++) o[ch * w * h + y * w + x] = (img[(y * w + x) * 3 + ch] / 255.0f - mean[ch]) / std[ch]; __asm__ volatile("" : : "r"(o) : "memory"); out = h; });
     }
     if (want("startup")) {
         double t = now(); int len, w, h, c; unsigned char *b = rd("kodim23.png", &len); unsigned char *img = stbi_load_from_memory(b, len, &w, &h, &c, 3);

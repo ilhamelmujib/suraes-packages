@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+Speed: the package is now the fastest on every workload of `bench/` (15 of them) against
+image-rs, zune, Go, Pillow, stb_image and sharp; the results, unchanged by it, stay exact.
+
+| workload (ms, Apple M5) | before | now |
+|---|---:|---:|
+| PNG decode, photograph 1080p / 4K | 31.4 / 115 | 13.3 / 48.8 |
+| PNG decode, screenshot 1080p / 4K | 8.37 / 35.6 | 1.54 / 7.39 |
+| JPEG decode, photograph 1080p / 4K | 21.0 / 77.9 | 2.85 / 9.29 |
+| JPEG decode, 4:4:4 1080p / screenshot | 22.4 / 12.0 | 3.32 / 1.28 |
+| PNG encode, photograph 1080p / 4K | 221 / 1019 | 46.9 / 196 |
+| PNG encode, screenshot 1080p | 48.4 | 9.34 |
+| JPEG encode, photograph 1080p / 4K | 33.6 / 127 | 3.06 / 9.89 |
+| thumbnail of 4K to 256×144 (Lanczos3) | 36.5 | 2.21 |
+| image to a 3×224×224 tensor | 2.74 | 0.01 |
+
+- NEON kernels (the compiler's `@kernel`, as in `std.crypto`) for the JPEG Huffman decoding,
+  the inverse transform, the upsampling and the color conversion, the removal of the
+  stuffing, the JPEG encoder (conversion, transform, quantization, Huffman), PNG
+  unfiltering, the CRC-32 (the hardware instructions), a DEFLATE reader, the passes of
+  resizing and the conversion of samples to floats. Each has a portable body in the package
+  that gives the same bytes, which runs on the other processors (no kernel there, so slower).
+- JPEG and PNG decoding in steps over threads (the entropy decoding in the calling thread, the
+  transform and the conversion in two others); the PNG decoder unfilters in the buffer of
+  the inflated data and keeps no copy of the compressed one; PNG encoding compresses bands of
+  rows on several threads, as pieces of one zlib stream; resizing and JPEG encoding use
+  threads for bands of rows.
+- The JPEG decoder keeps the fast Huffman table at 11 bits and does the whole symbol in
+  it, as libjpeg-turbo does, with 64-bit refills.
+- Behind on memory: the JPEG decoder and the PNG encoder keep buffers for each thread, and
+  a suraes process starts at about 6 MB.
+- Needs the suraes that follows 0.4.0 (`@kernel` entries, `std.compress.deflate(…, last=)`,
+  big byte lists from fresh pages, `Float[a, b, c]` data at an address).
+
 ## 0.1.0
 
 The first release.

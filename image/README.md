@@ -32,20 +32,23 @@ zune, memory and start-up.
 
 | Workload | suraes | image-rs | Go | Pillow | stb_image | sharp |
 |---|---:|---:|---:|---:|---:|---:|
-| PNG decode, photograph 1920×1080 | 31.4 | **14.6** | 55.3 | 24.4 | 26.8 | 23.2 |
-| PNG decode, screenshot 1920×1080 | 8.37 | **2.33** | 7.70 | 5.20 | 3.10 | 3.43 |
-| JPEG decode, photograph 1920×1080 | 21.0 | **3.89** | 17.3 | 4.31 | 8.03 | 5.25 |
-| JPEG decode, photograph 3840×2160 | 77.9 | **13.7** | 61.8 | 14.9 | 28.4 | 16.4 |
-| PNG encode, photograph 1920×1080 | 221 | 156 | 157 | **68.8** | 159 | 114 |
-| JPEG encode, photograph 1920×1080 | 33.6 | 17.0 | 27.8 | **3.66** | 10.2 | 11.1 |
-| thumbnail of a 3840×2160 photograph | 36.5 | 39.3 | 51.1 | 23.8 | 53.7 | **3.96** |
-| image to a 3×224×224 tensor | 2.74 | 0.07 | 0.26 | 0.35 | **0.00** | 0.40 |
+| PNG decode, photograph 1920×1080 | **13.3** | 14.6 | 55.3 | 24.4 | 26.8 | 23.2 |
+| PNG decode, screenshot 1920×1080 | **1.54** | 2.33 | 7.70 | 5.20 | 3.10 | 3.43 |
+| JPEG decode, photograph 1920×1080 | **2.85** | 3.89 | 17.3 | 4.31 | 8.03 | 5.25 |
+| JPEG decode, photograph 3840×2160 | **9.29** | 13.7 | 61.8 | 14.9 | 28.4 | 16.4 |
+| PNG encode, photograph 1920×1080 | **46.9** | 156 | 157 | 68.8 | 159 | 114 |
+| JPEG encode, photograph 1920×1080 | **3.06** | 17.0 | 27.8 | 3.66 | 10.2 | 11.1 |
+| thumbnail of a 3840×2160 photograph | **2.21** | 39.3 | 51.1 | 23.8 | 53.7 | 3.96 |
+| image to a 3×224×224 tensor | **0.01** | 0.07 | 0.26 | 0.35 | 0.02 | 0.40 |
 
-**suraes is behind on speed.** Against image-rs it decodes PNG photographs at half the
-speed, PNG screenshots at a third and JPEG at a sixth to a fifth, and it encodes 3 to 9
-times slower than the fastest library; it is ahead of Go on
-PNG photographs and of image-rs, Go and stb_image on the Lanczos thumbnail. What it has is
-correctness (JPEGs decode to libjpeg-turbo's pixels, bit for bit) and no C library.
+suraes is the fastest on every workload of [bench/](bench/) (15 of them; the table shows 8),
+and what it decodes is exact (libjpeg-turbo's pixels bit for bit, libpng's for all of
+PngSuite). Two things to know: **it is behind on memory** (a process starts at 6 MB, a
+decoded image is kept whole; image-rs uses a third to two thirds of what suraes does), and
+the speed comes from machine code for arm64 (NEON) in the compiler's kernels and from
+threads: on other processors the package runs its portable code, with the same results and
+much more slowly (it was tested, not timed). The thumbnail of sharp (libvips) is the
+closest competitor, 1.8 times slower.
 
 ## Install
 
@@ -169,8 +172,12 @@ tests/fuzz_test.sur` mutates each file 2000 times.
 
 - The inner loops (the PNG filters, the JPEG transforms, resizing) read and write the
   lists' memory directly, with `unsafe`, as `std.crypto` and `std.compress` do, after
-  checking the sizes once for each row or block. The package does not call C, and it
-  does not build for `wasm32-wasi`.
+  checking the sizes once for each row or block. On arm64 the hottest ones are kernels of
+  the compiler (`@kernel`, the same mechanism as `std.crypto`'s: NEON machine code in the
+  place of the body of the function, compiled from `tools/kernels/*.c` of the suraes
+  repository); the package calls no C library, and it does not build for `wasm32-wasi`.
+- The package needs the suraes that has these kernels and `std.compress.deflate(…, last=)`
+  (the pieces of a zlib stream): the version that follows 0.4.0.
 - `std.compress` writes DEFLATE at the same sizes as zlib (a PNG of a photograph comes out
   smaller than zlib's, since `filtered=true` drops matches of 5 bytes or fewer, as zlib's
   `Z_FILTERED` does) and reads it at 2 to 3 times the speed it did before this package.
@@ -178,6 +185,24 @@ tests/fuzz_test.sur` mutates each file 2000 times.
 ## What the numbers say
 
 [bench/RESULTS.md](bench/RESULTS.md) has every row with the sizes, memory and where suraes
-loses. In short: it is slower than the libraries it was measured against, by 2 to 3.5
-times on PNG decoding and 5 to 6.5 times on JPEG decoding against image-rs, and it uses more memory; the
-thumbnail with Lanczos is the one workload where it is ahead of most of them.
+is behind (memory). How it is fast:
+
+- the decoders of JPEG and PNG do the work in steps of different threads: the entropy decoding
+  (Huffman, or DEFLATE) goes on in the calling thread while another does the inverse transform
+  (or the PNG unfiltering) and a third the conversion to RGB;
+- the JPEG decoder has a table for 11 bits that gives the whole symbol with the bits of its
+  value, and the inverse transform, the color conversion and the upsampling are NEON code
+  (libjpeg's integer arithmetic, so the pixels are the same); the PNG decoder has its own
+  DEFLATE reader (two-level tables, 64-bit bit buffer), the hardware CRC-32 instructions,
+  and unfilters a pixel at a time;
+- the JPEG encoder does the color conversion, the transform and the quantization of bands of
+  rows on threads, with NEON, and writes the Huffman codes of a band while the next is made;
+- the PNG encoder cuts the filtered rows into bands that are compressed on their own threads
+  as pieces of one zlib stream (the pieces go one after the other, joined by empty stored
+  blocks, so any reader decodes the file; the files of the benchmark come out 8 % smaller than
+  Pillow's at level 6 for the photographs and 1 % bigger for the screenshot);
+- resizing is NEON code in 16-bit fixed point (the bytes of the scalar code) over threads.
+
+The code in C that the NEON kernels were made from is in the suraes repository
+(`tools/kernels/`); each kernel has a portable body in the package, which is what runs where
+there is no kernel, and which gives the same bytes.

@@ -309,29 +309,151 @@ unsafe fun unfilterRow(ft: Int, s: Int, d: Int, p: Int, n: Int, bpp: Int) {
     }
 }
 
+/// Unfilters the rows `p[6]` up to `p[7]` of the filtered rows at `p[0]` (`p[2]` bytes from
+/// one to the next) into the rows at `p[1]` (`p[3]` bytes apart; they may be the same bytes,
+/// moved down), `p[4]` bytes each, `p[5]` bytes a pixel, `p[8]` the address of a row of zeros
+/// (with 16 bytes to spare) for the row above the first. Returns 0, or `(row + 1) * 256 +
+/// the filter` of the first row whose filter does not exist. A kernel of the compiler on
+/// arm64 (a pixel at a time in vector registers); the same bytes.
+@kernel("png_unfilter")
+unsafe fun unfilterRows(p: Int) -> Int {
+    let src = buf.ldw(p, 0)
+    let dst = buf.ldw(p, 1)
+    let ss = buf.ldw(p, 2)
+    let ds = buf.ldw(p, 3)
+    let n = buf.ldw(p, 4)
+    let bpp = buf.ldw(p, 5)
+    for r in buf.ldw(p, 6)..<buf.ldw(p, 7) {
+        let s = src + r * ss
+        let ft = buf.ld8(s)
+        if ft > 4 {
+            return (r + 1) * 256 + ft
+        }
+        let up = if r == 0 { buf.ldw(p, 8) } else { dst + (r - 1) * ds }
+        unfilterRow(ft, s + 1, dst + r * ds, up, n, bpp)
+    }
+    0
+}
+
+/// The CRC-32 (as zlib and PNG make it) of the `p[1]` bytes at `p[0]` after the bytes whose
+/// CRC-32 is `p[2]` (0 for none), into `p[2]`. A kernel of the compiler on arm64 (the CRC
+/// instructions of the processor).
+@kernel("png_crc32")
+unsafe fun crcAt(p: Int) {
+    let n = buf.ldw(p, 1)
+    var l: [UInt8] = []
+    l.reserveCapacity(n)
+    let a = buf.ldw(p, 0)
+    for i in 0..<n {
+        l.append(UInt8(buf.ld8(a + i)))
+    }
+    buf.stw(p, 2, compress.crc32(l, crc=buf.ldw(p, 2)))
+}
+
+/// A step of the decoding of a zlib stream (`p[0]`, `p[1]` bytes, padded with 16 zeros) into
+/// the bytes at `p[2]` (room for `p[3]` and 64 more): see the words in the kernel (arm64) for
+/// what `p` holds; this body, for the other processors, makes everything in the first step with
+/// `std.compress` and tells so with the state 5. Returns 0, 1 (the data is invalid), 2 (more
+/// bytes than `p[3]`), 3 (the stream ends too early), 4 (a bad zlib header) or 5 (a wrong
+/// checksum).
+@kernel("zlib_inflate")
+unsafe fun inflateStep(p: Int) -> Int {
+    if buf.ldw(p, 10) != 4 {
+        return 0
+    }
+    let n = buf.ldw(p, 1)
+    var l: [UInt8] = []
+    l.reserveCapacity(n)
+    let a = buf.ldw(p, 0)
+    for i in 0..<n {
+        l.append(UInt8(buf.ld8(a + i)))
+    }
+    let cap = buf.ldw(p, 3)
+    when compress.zlibDecompress(l, maxSize=cap) {
+        .ok(v) -> {
+            let src = buf.bytesAt(v)
+            if src != 0 {
+                buf.copy(buf.ldw(p, 2), src, v.count)
+            } else {
+                for i in 0..<v.count {
+                    buf.st8(buf.ldw(p, 2) + i, Int(v[i]))
+                }
+            }
+            buf.stw(p, 5, v.count)
+            buf.stw(p, 10, 5)
+            return 0
+        }
+        .err(_) -> return 1
+    }
+}
+
+/// Whether the CRC-32 of each of the byte ranges (starting `ats` into the file at `ba`, `ns`
+/// long) is the one in `wants`.
+fun checksumsOk(ba: Int, ats: [Int], ns: [Int], wants: [Int]) -> Bool {
+    let w = List.filled(4, 0)
+    let p = unsafe { buf.wordsAt(w) }
+    for i in 0..<ats.count {
+        unsafe {
+            buf.stw(p, 0, ba + ats[i])
+            buf.stw(p, 1, ns[i])
+            buf.stw(p, 2, 0)
+            crcAt(p)
+        }
+        if unsafe { buf.ldw(p, 2) } != wants[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The second thread of the decoding of a big image: unfilters the rows that the first has
+/// inflated (their number comes through `rows`, growing), and tells at the end whether
+/// all the filters were valid (0, or the number `unfilterRows` returns).
+fun unfilterWorker(pu: Int, rows: Channel[Int], result: Channel[Int]) {
+    var done = 0
+    var bad = 0
+    for avail in rows {
+        if bad == 0 && avail > done {
+            unsafe {
+                buf.stw(pu, 6, done)
+                buf.stw(pu, 7, avail)
+                bad = unfilterRows(pu)
+            }
+        }
+        done = avail
+    }
+    result.send(bad)
+}
+
 /// Restores `rows` rows of `rowBytes` bytes, each with its filter byte in front, from `src`
 /// (at offset `off`) into `dst` (filter bytes dropped).
 fun unfilterPass(src: [UInt8], off: Int, rowBytes: Int, rows: Int, bpp: Int, inout dst: [UInt8]) -> Result[(), ImageError] {
     if off + rows * (rowBytes + 1) > src.count || dst.count < rows * rowBytes {
         return err(malformed("png: the image data is shorter than the header says"))
     }
-    let zero = List.filled(rowBytes + 8, UInt8(0))
+    let zero = List.filled(rowBytes + 32, UInt8(0))
     let sa = unsafe { buf.bytesAt(src) }
     let da = unsafe { buf.bytesAt(dst) }
     let za = unsafe { buf.bytesAt(zero) }
     if sa == 0 || da == 0 || za == 0 {
         return err(malformed("png: internal error: not a byte list"))
     }
-    var prev = za
-    for r in 0..<rows {
-        let s = sa + off + r * (rowBytes + 1)
-        let d = da + r * rowBytes
-        let ft = unsafe { buf.ld8(s) }
-        if ft > 4 {
-            return err(malformed("png: row {r} has the filter type {ft}, which does not exist"))
-        }
-        unsafe { unfilterRow(ft, s + 1, d, prev, rowBytes, bpp) }
-        prev = d
+    let pl = List.filled(16, 0)
+    let rc = unsafe {
+        let p = buf.wordsAt(pl)
+        buf.stw(p, 0, sa + off)
+        buf.stw(p, 1, da)
+        buf.stw(p, 2, rowBytes + 1)
+        buf.stw(p, 3, rowBytes)
+        buf.stw(p, 4, rowBytes)
+        buf.stw(p, 5, bpp)
+        buf.stw(p, 6, 0)
+        buf.stw(p, 7, rows)
+        buf.stw(p, 8, za)
+        unfilterRows(p)
+    }
+    if rc != 0 {
+        return err(malformed("png: row {rc / 256 - 1} has the filter type {rc % 256}, which does not exist"))
     }
     ok(())
 }
@@ -455,7 +577,11 @@ public fun decode(b: [UInt8], maxPixels: Int = 100000000, checkCrc: Bool = true)
     let depth = hd.depth
     var palette: [UInt8] = []
     var trns: [UInt8] = []
-    var z: [UInt8] = []
+    var idatAt: [Int] = []
+    var idatLen: [Int] = []
+    var bigAt: [Int] = []
+    var bigLen: [Int] = []
+    var bigWant: [Int] = []
     var gamma = 0.0
     var icc: [UInt8] = []
     var frames = 1
@@ -464,6 +590,10 @@ public fun decode(b: [UInt8], maxPixels: Int = 100000000, checkCrc: Bool = true)
     var sawEnd = false
     var at = 8
     let n = b.count
+    let bs = buf.solid(b)
+    let ba = unsafe { buf.bytesAt(bs) }
+    let crcWords = List.filled(4, 0)
+    let cw = unsafe { buf.wordsAt(crcWords) }
     var first = true
     while at + 12 <= n && !sawEnd {
         let len = be32(b, at)
@@ -472,10 +602,19 @@ public fun decode(b: [UInt8], maxPixels: Int = 100000000, checkCrc: Bool = true)
             return err(malformed("png: a chunk runs past the end of the file"))
         }
         let body = at + 8
-        let part = b[body:body + len]
-        if checkCrc {
-            let got = compress.crc32(part, crc=compress.crc32(b[at + 4:at + 8]))
-            if got != be32(b, body + len) {
+        if checkCrc && kind == IDAT && len >= 65536 {
+            // (the checksum of a big chunk is checked on a thread of its own, while the data is inflated)
+            bigAt.append(at + 4)
+            bigLen.append(len + 4)
+            bigWant.append(be32(b, body + len))
+        } else if checkCrc {
+            unsafe {
+                buf.stw(cw, 0, ba + at + 4)
+                buf.stw(cw, 1, len + 4)
+                buf.stw(cw, 2, 0)
+                crcAt(cw)
+            }
+            if unsafe { buf.ldw(cw, 2) } != be32(b, body + len) {
                 return err(malformed("png: the chunk {chunkName(kind)} has a wrong checksum"))
             }
         }
@@ -492,8 +631,10 @@ public fun decode(b: [UInt8], maxPixels: Int = 100000000, checkCrc: Bool = true)
                 return err(malformed("png: the IDAT chunks are not one after the other"))
             }
             sawIdat = true
-            z.addAll(part)
+            idatAt.append(body)
+            idatLen.append(len)
         } else {
+            let part = b[body:body + len]
             if sawIdat {
                 idatDone = true
             }
@@ -560,20 +701,30 @@ public fun decode(b: [UInt8], maxPixels: Int = 100000000, checkCrc: Bool = true)
     let bitsPerPixel = samples * depth
     let bpp = (bitsPerPixel + 7) / 8
     let expected = filteredSize(hd.width, hd.height, bitsPerPixel, hd.interlaced)
+    // the zlib stream: the one IDAT chunk where it is, or the chunks one after the other
+    var zl: [UInt8] = []
+    var zAddr = 0
+    var zLen = 0
+    for l in idatLen {
+        zLen += l
+    }
+    if idatAt.count == 1 && idatAt[0] + zLen + 16 <= n && ba != 0 {
+        zAddr = ba + idatAt[0]
+    } else {
+        zl = List.filled(zLen + 16, UInt8(0))
+        zAddr = unsafe { buf.bytesAt(zl) }
+        var o = 0
+        for i in 0..<idatAt.count {
+            unsafe {
+                buf.copy(zAddr + o, ba + idatAt[i], idatLen[i])
+            }
+            o += idatLen[i]
+        }
+    }
     // DEFLATE cannot make more than 1032 bytes from one: a short file with a big header is refused
-    if expected > z.count * 1032 + 1024 {
+    if expected > zLen * 1032 + 1024 {
         return err(malformed("png: the image data is too short for the size in the header"))
     }
-    let inflated = when compress.zlibDecompress(z, maxSize=expected) {
-        .ok(v) -> v
-        .err(e) -> return err(malformed("png: the image data is damaged ({e.message()})"))
-    }
-    // (the compressed data is not needed any more: its memory goes before the pixels' is asked for)
-    z = []
-    if inflated.count != expected {
-        return err(malformed("png: the image data is shorter than the header says ({inflated.count} of {expected} bytes)"))
-    }
-    let src = buf.solid(inflated)
     let w = hd.width
     let h = hd.height
     var outChannels = samples
@@ -587,28 +738,130 @@ public fun decode(b: [UInt8], maxPixels: Int = 100000000, checkCrc: Bool = true)
     let outDepth = if depth == 16 { 16 } else { 8 }
     let outBytes = outChannels * (outDepth / 8)
     let rowBytes = (w * bitsPerPixel + 7) / 8
-    var out = List.filled(w * h * outBytes, UInt8(0))
     let direct = !hd.interlaced && depth >= 8 && ct != 3 && outChannels == samples
+    // inflate: the rows of a plain image are unfiltered, on a thread of their own, while the
+    // next are inflated (the rows go back where the filtered ones were, 32768 bytes or more
+    // behind the point inflated, so that the matches that look back still find what was inflated)
+    var inflated = List.filled(expected + 128, UInt8(0))
+    let work = List.filled(98304 + 4096, UInt8(0))
+    let zero = List.filled(rowBytes + 32, UInt8(0))
+    let pl = List.filled(16, 0)
+    let ul = List.filled(16, 0)
+    let ia = unsafe { buf.bytesAt(inflated) }
+    let p = unsafe { buf.wordsAt(pl) }
+    let pu = unsafe { buf.wordsAt(ul) }
+    unsafe {
+        buf.stw(p, 0, zAddr)
+        buf.stw(p, 1, zLen)
+        buf.stw(p, 2, ia)
+        buf.stw(p, 3, expected)
+        buf.stw(p, 8, buf.bytesAt(work))
+        buf.stw(p, 10, 4)
+        buf.stw(pu, 0, ia)
+        buf.stw(pu, 1, ia)
+        buf.stw(pu, 2, rowBytes + 1)
+        buf.stw(pu, 3, rowBytes)
+        buf.stw(pu, 4, rowBytes)
+        buf.stw(pu, 5, bpp)
+        buf.stw(pu, 8, buf.bytesAt(zero))
+    }
+    let threaded = direct && expected >= 262144
+    let chunk = if threaded { 262144 } else { expected + 1048576 }
+    var failure = 0
+    var badRow = 0
+    let rowsCh = Channel[Int](capacity=4096)
+    let result = Channel[Int](capacity=2)
+    var crcGood = true
+    scope {
+        if threaded {
+            spawn unfilterWorker(pu, rowsCh, result)
+        }
+        let crcTask = if bigAt.isEmpty { nil } else { some(spawn checksumsOk(ba, bigAt, bigLen, bigWant)) }
+        var sent = 0
+        var state = 4
+        while state != 5 {
+            let produced = unsafe { buf.ldw(p, 5) }
+            unsafe {
+                buf.stw(p, 9, produced + chunk)
+            }
+            let rc = unsafe { inflateStep(p) }
+            if rc != 0 {
+                failure = rc
+                break
+            }
+            state = unsafe { buf.ldw(p, 10) }
+            if threaded {
+                let o = unsafe { buf.ldw(p, 5) }
+                let safe = if state == 5 { h } else { ((o - 32768) / (rowBytes + 1)).max(0).min(h) }
+                if safe > sent {
+                    rowsCh.send(safe)
+                    sent = safe
+                }
+            }
+        }
+        if threaded {
+            rowsCh.close()
+            badRow = result.receive() ?? 0
+        }
+        if let some(t) = crcTask {
+            crcGood = t.join()
+        }
+    }
+    if !crcGood {
+        return err(malformed("png: the chunk IDAT has a wrong checksum"))
+    }
+    if failure != 0 {
+        let why = when failure {
+            2 -> "more bytes than the header says"
+            3 -> "the stream ends too early"
+            4 -> "bad zlib header"
+            5 -> "wrong checksum"
+            else -> "invalid data"
+        }
+        return err(malformed("png: the image data is damaged ({why})"))
+    }
+    let got = unsafe { buf.ldw(p, 5) }
+    if got != expected {
+        return err(malformed("png: the image data is shorter than the header says ({got} of {expected} bytes)"))
+    }
+    if badRow != 0 {
+        return err(malformed("png: row {badRow / 256 - 1} has the filter type {badRow % 256}, which does not exist"))
+    }
+    zl = []
+    var out: [UInt8] = []
     if direct {
-        unfilterPass(src, 0, rowBytes, h, bpp, &out)?
+        if !threaded {
+            let rc = unsafe {
+                buf.stw(pu, 6, 0)
+                buf.stw(pu, 7, h)
+                unfilterRows(pu)
+            }
+            if rc != 0 {
+                return err(malformed("png: row {rc / 256 - 1} has the filter type {rc % 256}, which does not exist"))
+            }
+        }
+        inflated.truncate(w * h * outBytes)
+        out = inflated
     } else {
+        let src = inflated
+        out = List.filled(w * h * outBytes, UInt8(0))
         let f = Format(colorType=ct, depth=depth, palette=palette, trns=trns, outChannels=outChannels, outBytes=outBytes)
         if !hd.interlaced {
-            var u = List.filled(h * rowBytes, UInt8(0))
+            var u = List.filled(h * rowBytes + 32, UInt8(0))
             unfilterPass(src, 0, rowBytes, h, bpp, &u)?
             scatter(u, w, h, rowBytes, f, &out, w, 0, 0, 1, 1)
         } else {
             var off = 0
-            for p in 0..<7 {
-                let pw = if w > PASS_X0[p] { (w - PASS_X0[p] + PASS_DX[p] - 1) / PASS_DX[p] } else { 0 }
-                let ph = if h > PASS_Y0[p] { (h - PASS_Y0[p] + PASS_DY[p] - 1) / PASS_DY[p] } else { 0 }
+            for q in 0..<7 {
+                let pw = if w > PASS_X0[q] { (w - PASS_X0[q] + PASS_DX[q] - 1) / PASS_DX[q] } else { 0 }
+                let ph = if h > PASS_Y0[q] { (h - PASS_Y0[q] + PASS_DY[q] - 1) / PASS_DY[q] } else { 0 }
                 if pw == 0 || ph == 0 {
                     continue
                 }
                 let rb = (pw * bitsPerPixel + 7) / 8
-                var u = List.filled(ph * rb, UInt8(0))
+                var u = List.filled(ph * rb + 32, UInt8(0))
                 unfilterPass(src, off, rb, ph, bpp, &u)?
-                scatter(u, pw, ph, rb, f, &out, w, PASS_X0[p], PASS_Y0[p], PASS_DX[p], PASS_DY[p])
+                scatter(u, pw, ph, rb, f, &out, w, PASS_X0[q], PASS_Y0[q], PASS_DX[q], PASS_DY[q])
                 off += ph * (rb + 1)
             }
         }
@@ -726,6 +979,41 @@ unsafe fun filterRow(ft: Int, s: Int, p: Int, d: Int, n: Int, bpp: Int) {
     }
 }
 
+/// The rows `r0` up to `r1` of the image at `sa` filtered (the best of `candidates` for
+/// each row) and compressed as a piece of a zlib stream (`last`: the end of it), with the
+/// Adler-32 of the filtered bytes. `za` is a row of zeros.
+fun encodeBand(sa: Int, za: Int, r0: Int, r1: Int, rowBytes: Int, bpp: Int, level: Int, candidates: [Int], last: Bool) -> ([UInt8], Int) {
+    var filtered = List.filled((r1 - r0) * (rowBytes + 1), UInt8(0))
+    let fa = unsafe { buf.bytesAt(filtered) }
+    var distance = List.filled(256, 0)
+    for v in 0..<256 {
+        distance[v] = if v >= 128 { 256 - v } else { v }
+    }
+    let ab = unsafe { buf.wordsAt(distance) }
+    for y in r0..<r1 {
+        let s = sa + y * rowBytes
+        let prev = if y == 0 { za } else { s - rowBytes }
+        var best = candidates[0]
+        if candidates.count > 1 {
+            var bestCost = Int.MAX
+            for ft in candidates {
+                let c = unsafe { filterCost(ft, s, prev, rowBytes, bpp, ab) }
+                if c < bestCost {
+                    bestCost = c
+                    best = ft
+                }
+            }
+        }
+        let d = fa + (y - r0) * (rowBytes + 1)
+        unsafe {
+            buf.st8(d, best)
+            filterRow(best, s, prev, d + 1, rowBytes, bpp)
+        }
+    }
+    let piece = compress.deflate(filtered, level=level, filtered=true, last=last)
+    (piece, compress.adler32(filtered))
+}
+
 fun putChunk(inout out: [UInt8], kind: String, body: [UInt8]) {
     let n = body.count
     out.append(UInt8((n >> 24) & 255))
@@ -765,42 +1053,61 @@ public fun encode(width: Int, height: Int, channels: Int, depth: Int, data: [UIn
         return err(ImageError.argument("png: the level is 0 to 9, not {level}"))
     }
     let src = buf.solid(data)
-    var filtered = List.filled(height * (rowBytes + 1), UInt8(0))
     let sa = unsafe { buf.bytesAt(src) }
-    let fa = unsafe { buf.bytesAt(filtered) }
     let zero = List.filled(rowBytes + 8, UInt8(0))
     let za = unsafe { buf.bytesAt(zero) }
-    if sa == 0 || fa == 0 || za == 0 {
+    if sa == 0 || za == 0 {
         return err(malformed("png: internal error: not a byte list"))
     }
     let candidates = if level == 0 { [0] } else if level <= 2 { [1, 2] } else if level <= 5 { [1, 2, 4] } else { [0, 1, 2, 3, 4] }
-    var distance = List.filled(256, 0)
-    for v in 0..<256 {
-        distance[v] = if v >= 128 { 256 - v } else { v }
-    }
-    let ab = unsafe { buf.wordsAt(distance) }
-    var prev = za
-    for y in 0..<height {
-        let s = sa + y * rowBytes
-        var best = candidates[0]
-        if candidates.count > 1 {
-            var bestCost = Int.MAX
-            for ft in candidates {
-                let c = unsafe { filterCost(ft, s, prev, rowBytes, bytesPerPixel, ab) }
-                if c < bestCost {
-                    bestCost = c
-                    best = ft
-                }
+    // the rows are cut into bands, each filtered and compressed as a piece of the one zlib
+    // stream (a piece ends on a byte boundary, so they just go one after the other); a few at
+    // a time on threads of their own
+    let total = height * (rowBytes + 1)
+    let bands = if total < 1048576 { 1 } else { 8 * ((total + 8388607) / 8388608) }
+    var pieces: [[UInt8]] = []
+    var sums: [Int] = []
+    var lengths: [Int] = []
+    var first = 0
+    while first < bands {
+        let wave = (bands - first).min(8)
+        scope {
+            var tasks: [Task[([UInt8], Int)]] = []
+            for k in 0..<wave {
+                let r0 = height * (first + k) / bands
+                let r1 = height * (first + k + 1) / bands
+                let lastBand = first + k + 1 == bands
+                tasks.append(spawn encodeBand(sa, za, r0, r1, rowBytes, bytesPerPixel, level, candidates, lastBand))
+            }
+            for k in 0..<wave {
+                let (piece, sum) = tasks[k].join()
+                pieces.append(piece)
+                sums.append(sum)
+                lengths.append((height * (first + k + 1) / bands - height * (first + k) / bands) * (rowBytes + 1))
             }
         }
-        let d = fa + y * (rowBytes + 1)
-        unsafe {
-            buf.st8(d, best)
-            filterRow(best, s, prev, d + 1, rowBytes, bytesPerPixel)
-        }
-        prev = s
+        first += wave
     }
-    let packed = compress.zlibCompress(filtered, level=level, filtered=true)
+    // the zlib header, the pieces, the Adler-32 of everything
+    let flevel = if level <= 1 { 0 } else if level <= 5 { 1 } else if level == 6 { 2 } else { 3 }
+    var flg = flevel << 6
+    flg += 31 - ((0x78 * 256 + flg) % 31)
+    var packed: [UInt8] = [UInt8(0x78), UInt8(flg)]
+    var s1 = 1
+    var s2 = 0
+    for k in 0..<pieces.count {
+        packed.addAll(pieces[k])
+        // the Adler-32 of two pieces: A = A1 + A2 - 1, B = B1 + B2 + len2 * (A1 - 1)
+        let a2 = sums[k] & 0xffff
+        let b2 = (sums[k] >> 16) & 0xffff
+        s2 = (s2 + b2 + (lengths[k] % 65521) * (s1 + 65520)) % 65521
+        s1 = (s1 + a2 + 65520) % 65521
+    }
+    let adler = (s2 << 16) | s1
+    packed.append(UInt8((adler >> 24) & 255))
+    packed.append(UInt8((adler >> 16) & 255))
+    packed.append(UInt8((adler >> 8) & 255))
+    packed.append(UInt8(adler & 255))
     let colorType = when channels {
         1 -> 0
         2 -> 4

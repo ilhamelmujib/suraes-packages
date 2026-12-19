@@ -41,4 +41,7 @@ them to RGBA, as the others give RGB. Go's PNG encoder writes RGBA here, Rust's 
 encodes with the `png` crate at `Level(6)` with adaptive filters, stb at level 6, Pillow at
 `compress_level=6`, sharp at `compressionLevel: 6`; the encoded sizes are in the third
 column of each program's output and in RESULTS.md. libvips, libjpeg-turbo (Pillow) and
-zune use SIMD; the rest of the libraries do not.
+zune use SIMD; the rest of the libraries do not. suraes uses NEON kernels (arm64) and threads
+(JPEG and PNG decoding 2 or 3, PNG encoding, JPEG encoding and resizing up to 8): the tables
+say wall time; `results.txt` has the CPU time too. The stb_image tensor loop ends with an
+empty `asm` with a memory clobber so that the compiler cannot drop the stores.
