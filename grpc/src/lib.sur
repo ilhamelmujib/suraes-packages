@@ -1,0 +1,1484 @@
+//! gRPC for suraes: a server and a client over HTTP/2, protobuf messages from `.proto`
+//! files ([generate]), unary and streaming calls, metadata, deadlines, gzip.
+//!
+//!     // the code of a .proto file, written once (or by a build step)
+//!     let code = grpc.generate("helloworld.proto", { n -> fs.readText("protos/{n}").ok() })?
+//!
+//!     // a server
+//!     let server = grpc.Server()
+//!     helloworld.addGreeter(server, helloworld.GreeterHandlers(sayHello={ req, ctx ->
+//!         ok(helloworld.HelloReply(message="Hello {req.name}"))
+//!     }))
+//!     server.listen("127.0.0.1:50051")?
+//!
+//!     // a client
+//!     let c = helloworld.GreeterClient(conn=grpc.connect("http://127.0.0.1:50051")?)
+//!     print(c.sayHello(helloworld.HelloRequest(name="suraes"))?.message)
+//!
+//! The server speaks HTTP/2 without TLS (h2c, as behind a proxy or inside a cluster);
+//! the client speaks h2c and TLS (`https://`, ALPN "h2").
+
+import std.net
+import std.tls
+import std.time
+import std.task
+import std.task.{Mutex, Atomic, Channel}
+import std.compress
+import pb
+import pb.{Message}
+import proto
+import gen
+import hpack
+import h2
+import h2.{Out, FrameReader}
+
+// ---------- status ----------
+
+public const OK = 0
+public const CANCELLED = 1
+public const UNKNOWN = 2
+public const INVALID_ARGUMENT = 3
+public const DEADLINE_EXCEEDED = 4
+public const NOT_FOUND = 5
+public const ALREADY_EXISTS = 6
+public const PERMISSION_DENIED = 7
+public const RESOURCE_EXHAUSTED = 8
+public const FAILED_PRECONDITION = 9
+public const ABORTED = 10
+public const OUT_OF_RANGE = 11
+public const UNIMPLEMENTED = 12
+public const INTERNAL = 13
+public const UNAVAILABLE = 14
+public const DATA_LOSS = 15
+public const UNAUTHENTICATED = 16
+
+const CODE_NAMES = ["OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
+
+/// The name of a status code (`NOT_FOUND`).
+public fun codeName(code: Int) -> String = if code >= 0 && code < CODE_NAMES.count { CODE_NAMES[code] } else { "CODE_{code}" }
+
+/// How a call ended, when it did not end well: a code and a message.
+public struct Status: Error {
+    /// one of the codes ([NOT_FOUND], [UNAVAILABLE], …)
+    public code: Int
+    public msg: String = ""
+    /// the trailers the server sent with it
+    public trailers: [(String, String)] = []
+
+    fun message() -> String = if msg.isEmpty { "grpc: {codeName(code)}" } else { "grpc: {codeName(code)}: {msg}" }
+}
+
+/// A status with `code` and `msg`.
+public fun status(code: Int, msg: String) -> Status = Status(code=code, msg=msg)
+
+/// `grpc-message` is percent-encoded: bytes outside printable ASCII, and `%`.
+public fun percentEncode(s: String) -> String {
+    let hex = "0123456789ABCDEF".bytes()
+    var out: [UInt8] = []
+    for b in s.bytes() {
+        let c = Int(b)
+        if c < 0x20 || c > 0x7e || c == 0x25 {
+            out.append(0x25)
+            out.append(hex[c >> 4])
+            out.append(hex[c & 15])
+        } else {
+            out.append(b)
+        }
+    }
+    net.text(out) ?? s
+}
+
+fun hexValue(b: UInt8) -> Int {
+    let c = Int(b)
+    if c >= 0x30 && c <= 0x39 {
+        return c - 0x30
+    }
+    if c >= 0x41 && c <= 0x46 {
+        return c - 0x37
+    }
+    if c >= 0x61 && c <= 0x66 {
+        return c - 0x57
+    }
+    -1
+}
+
+/// The text of a percent-encoded `grpc-message` (a bad escape is kept as it is).
+public fun percentDecode(s: String) -> String {
+    let b = s.bytes()
+    var out: [UInt8] = []
+    var i = 0
+    while i < b.count {
+        if b[i] == 0x25 && i + 2 < b.count {
+            let h = hexValue(b[i + 1])
+            let l = hexValue(b[i + 2])
+            if h >= 0 && l >= 0 {
+                out.append(UInt8(h * 16 + l))
+                i += 3
+                continue
+            }
+        }
+        out.append(b[i])
+        i += 1
+    }
+    net.text(out) ?? s
+}
+
+/// The `grpc-timeout` value for `seconds`.
+public fun timeoutHeader(seconds: Double) -> String {
+    let us = Int(seconds * 1000000.0).max(1)
+    if us < 100000000 {
+        return "{us}u"
+    }
+    let ms = us / 1000
+    if ms < 100000000 {
+        return "{ms}m"
+    }
+    "{ms / 1000}S"
+}
+
+/// The seconds of a `grpc-timeout` value, or -1 when it is not one.
+public fun parseTimeout(v: String) -> Double {
+    if v.count < 2 || v.count > 9 {
+        return -1.0
+    }
+    let n = v[:v.count - 1].parseInt().unwrapOr(-1)
+    if n < 0 {
+        return -1.0
+    }
+    let unit = v[v.count - 1:]
+    let x = Double(n)
+    if unit == "H" { x * 3600.0 } else if unit == "M" { x * 60.0 } else if unit == "S" { x } else if unit == "m" { x / 1000.0 } else if unit == "u" { x / 1000000.0 } else if unit == "n" { x / 1000000000.0 } else { -1.0 }
+}
+
+// ---------- calls ----------
+
+/// The settings of one call from the client.
+public struct CallOptions {
+    /// the most seconds the call may take (sent as `grpc-timeout`); negative: no limit
+    public timeout: Double = -1.0
+    /// headers to send (names in lowercase; `-bin` names hold base64)
+    public metadata: [(String, String)] = []
+    /// compress the request with gzip
+    public gzip: Bool = false
+}
+
+/// What a server handler knows about its call.
+public struct Context {
+    /// the method's path: `/package.Service/Method`
+    public path: String
+    /// the request's headers other than the pseudo-headers and those of gRPC itself
+    public metadata: [(String, String)]
+    /// when the client gives up (`time.now()` seconds), or -1
+    public deadline: Double = -1.0
+
+    /// The value of a metadata header (the first, name in lowercase).
+    public fun header(name: String) -> String? {
+        for (n, v) in metadata {
+            if n == name {
+                return some(v)
+            }
+        }
+        nil
+    }
+
+    /// Whether the deadline has passed.
+    public fun expired() -> Bool = deadline >= 0.0 && time.now() > deadline
+}
+
+/// What reaches a call: from the reading task to the task of the call.
+enum Ev {
+    headers([(String, String)])
+    message([UInt8])
+    trailers([(String, String)])
+    /// the other side sent END_STREAM after its messages
+    end
+    reset(Int)
+    closed(String)
+    timeout
+}
+
+/// The gRPC frame of a message: compressed flag, length, bytes.
+fun frameMsg(b: [UInt8], gzip: Bool) -> [UInt8] {
+    let body = if gzip { compress.gzip(b) } else { b }
+    var out: [UInt8] = []
+    out.reserveCapacity(5 + body.count)
+    out.append(UInt8(if gzip { 1 } else { 0 }))
+    h2.put32(&out, body.count)
+    out.addAll(body)
+    out
+}
+
+/// The status in trailers (or in the headers of a Trailers-Only answer).
+fun statusOf(h: [(String, String)]) -> Status? {
+    var code = -1
+    var msg = ""
+    for (n, v) in h {
+        if n == "grpc-status" {
+            code = v.parseInt().unwrapOr(UNKNOWN)
+        } else if n == "grpc-message" {
+            msg = percentDecode(v)
+        }
+    }
+    if code < 0 {
+        return nil
+    }
+    some(Status(code=code, msg=msg, trailers=h))
+}
+
+/// The status for an HTTP status other than 200 (gRPC's table).
+fun httpStatus(s: String) -> Status {
+    let code = if s == "400" { INTERNAL } else if s == "401" { UNAUTHENTICATED } else if s == "403" { PERMISSION_DENIED } else if s == "404" { UNIMPLEMENTED } else if s == "429" || s == "502" || s == "503" || s == "504" { UNAVAILABLE } else { UNKNOWN }
+    Status(code=code, msg="HTTP status {s}")
+}
+
+fun resetStatus(code: Int) -> Status {
+    if code == h2.CANCEL {
+        return status(CANCELLED, "the stream was cancelled")
+    }
+    if code == h2.REFUSED_STREAM {
+        return status(UNAVAILABLE, "the stream was refused")
+    }
+    if code == h2.ENHANCE_YOUR_CALM {
+        return status(RESOURCE_EXHAUSTED, "the peer asked to calm down")
+    }
+    status(INTERNAL, "the stream was reset with code {code}")
+}
+
+/// Takes the messages that are whole off the front of `buf` (gRPC framing).
+fun takeMessages(inout buf: [UInt8], gzipped: Bool, maxSize: Int) -> Result[[[UInt8]], Status] {
+    var out: [[UInt8]] = []
+    var at = 0
+    while buf.count - at >= 5 {
+        let flag = Int(buf[at])
+        let len = h2.get32(buf, at + 1)
+        if len > maxSize {
+            return err(status(RESOURCE_EXHAUSTED, "a message of {len} bytes (the limit is {maxSize})"))
+        }
+        if buf.count - at - 5 < len {
+            break
+        }
+        var m = buf[at + 5:at + 5 + len]
+        if flag == 1 {
+            if !gzipped {
+                return err(status(INTERNAL, "a compressed message without grpc-encoding"))
+            }
+            m = when compress.gunzip(m, maxSize=maxSize) {
+                ok(x) -> x
+                err(e) -> return err(status(INTERNAL, "gzip: {e.message()}"))
+            }
+        } else if flag != 0 {
+            return err(status(INTERNAL, "the compressed flag {flag}"))
+        }
+        out.append(m)
+        at += 5 + len
+    }
+    if at > 0 {
+        buf = buf[at:]
+    }
+    ok(out)
+}
+
+/// Messages of type `T` as they arrive on a call.
+public class Receiver[T: Message] {
+    let ch: Channel[Ev]
+    let onEnd: () -> ()
+    /// the call's context (on a server); empty on a client
+    public let context: Context
+    let ended: Atomic[Bool] = Atomic(false)
+    let clientSide: Bool
+
+    fun finish() {
+        if !ended.load() {
+            ended.store(true)
+            onEnd()
+        }
+    }
+
+    /// The next message, `nil` when the other side has sent all of them, or how the
+    /// call failed.
+    public fun next() -> Result[T?, Status] {
+        if ended.load() {
+            return ok(nil)
+        }
+        loop {
+            let ev = ch.receive() ?? Ev.closed("the connection closed")
+            when ev {
+                .headers(h) -> {
+                    if clientSide {
+                        if let some(s) = statusOf(h) {
+                            finish()
+                            return if s.code == OK { ok(nil) } else { err(s) }
+                        }
+                        if let some(e) = checkResponseHeaders(h) {
+                            finish()
+                            return err(e)
+                        }
+                    }
+                }
+                .message(b) -> {
+                    return when pb.decode[T](b) {
+                        ok(m) -> ok(some(m))
+                        err(e) -> {
+                            finish()
+                            err(status(INTERNAL, "the message could not be decoded: {e.message()}"))
+                        }
+                    }
+                }
+                .trailers(h) -> {
+                    finish()
+                    let s = statusOf(h) ?? status(INTERNAL, "the trailers have no grpc-status")
+                    return if s.code == OK { ok(nil) } else { err(s) }
+                }
+                .end -> {
+                    finish()
+                    return if clientSide { err(status(INTERNAL, "the stream ended without trailers")) } else { ok(nil) }
+                }
+                .reset(c) -> {
+                    finish()
+                    return err(resetStatus(c))
+                }
+                .closed(m) -> {
+                    finish()
+                    return err(status(UNAVAILABLE, m))
+                }
+                .timeout -> {
+                    finish()
+                    return err(status(DEADLINE_EXCEEDED, "the deadline passed"))
+                }
+            }
+        }
+        err(status(INTERNAL, "unreachable"))
+    }
+
+    /// Every message left.
+    public fun all() -> Result[[T], Status] {
+        var out: [T] = []
+        while let some(m) = next()? {
+            out.append(m)
+        }
+        ok(out)
+    }
+}
+
+/// Sends messages of type `T` on a call.
+public class Sender[T: Message] {
+    let out: Out
+    let id: Int
+    /// a server's answer: its HEADERS go with the first message
+    let server: Bool
+    let started: Atomic[Bool] = Atomic(false)
+    let gzip: Bool
+    /// the call's context (on a server); empty on a client
+    public let context: Context
+
+    /// Sends one message (waiting while the peer's window is full).
+    public fun send(m: T) -> Result[(), Status] {
+        let b = frameMsg(pb.encode(m), gzip)
+        var pre: [(String, String)] = []
+        if server && !started.load() {
+            started.store(true)
+            pre = responseHeaders(gzip)
+        }
+        if !out.data(id, b, false, prefixHeaders=pre) {
+            return err(status(if server { CANCELLED } else { UNAVAILABLE }, "the stream is closed"))
+        }
+        ok(())
+    }
+}
+
+fun responseHeaders(gzip: Bool) -> [(String, String)] {
+    if gzip {
+        return [(":status", "200"), ("content-type", "application/grpc"), ("grpc-encoding", "gzip")]
+    }
+    [(":status", "200"), ("content-type", "application/grpc")]
+}
+
+/// The error for response headers that are not a gRPC answer, or nil.
+fun checkResponseHeaders(h: [(String, String)]) -> Status? {
+    for (n, v) in h {
+        if n == ":status" && v != "200" {
+            return some(httpStatus(v))
+        }
+        if n == "content-type" && !v.startsWith("application/grpc") {
+            return some(status(UNKNOWN, "the content type {v}"))
+        }
+    }
+    nil
+}
+
+// ---------- the server ----------
+
+/// A method of the server, with its types erased.
+enum Route {
+    unary(([UInt8], Context) -> Result[[UInt8], Status])
+    /// 1 server streaming, 2 client streaming, 3 both: runs on its own task with the
+    /// messages that arrive and the sending side
+    stream((Channel[Ev], Out, Int, Context, Bool, () -> ()) -> ())
+}
+
+/// A gRPC server: add services (the `add…` functions of the generated code), then
+/// [Server.listen].
+public class Server {
+    let routes: Mutex[[String: Route]] = Mutex([:])
+    let stopped: Atomic[Bool] = Atomic(false)
+    /// the listener being served (none or one)
+    let listener: Mutex[[net.Listener]] = Mutex([])
+    let open: Mutex[[Int: net.Conn]] = Mutex([:])
+    let nextConn: Atomic[Int] = Atomic(0)
+    let active: Atomic[Int] = Atomic(0)
+    /// 1 while [Server.serveOn] runs, 2 once it returned
+    let state: Atomic[Int] = Atomic(0)
+    /// the tasks that run unary calls: a pool that grows up to `pool` tasks as calls
+    /// come at once (a task that waits for work costs a channel receive; a new task
+    /// costs much more). The calls of one read of a connection go together, one after
+    /// the other; past `pool` tasks they wait in the channel for a free one.
+    let jobs: Channel[Batch] = Channel()
+    let idle: Atomic[Int] = Atomic(0)
+    let workers: Atomic[Int] = Atomic(0)
+    /// the most tasks kept for unary calls
+    public let pool: Int = 256
+    /// run unary handlers on the connection's reading task instead of a task each: no
+    /// task to start, and every answer of one read leaves in one write; a slow handler
+    /// then delays the other calls of its connection
+    public let inline: Bool = false
+    /// the largest message accepted
+    public let maxMessage: Int = 4194304
+    /// the most calls at once on one connection (told to the client; more are refused)
+    public let maxStreams: Int = 1000
+    /// answer with gzip when the client sends with it
+    public let gzip: Bool = true
+
+    /// Adds a unary method.
+    public fun unary[I: Message, O: Message](path: String, take f: (I, Context) -> Result[O, Status]) {
+        let r = Route.unary({ b, ctx ->
+            let req = when pb.decode[I](b) {
+                ok(m) -> m
+                err(e) -> return err(status(INTERNAL, "the request could not be decoded: {e.message()}"))
+            }
+            let res = f(req, ctx)?
+            ok(pb.encode(res))
+        })
+        routes.with { inout m -> m[path] = r }
+    }
+
+    /// Adds a method that answers one request with a stream.
+    public fun serverStream[I: Message, O: Message](path: String, take f: (I, Sender[O]) -> Result[(), Status]) {
+        let r = Route.stream({ ch, out, id, ctx, gz, done ->
+            let rx = Receiver[I](ch=ch, onEnd={ () }, context=ctx, clientSide=false)
+            let tx = Sender[O](out=out, id=id, server=true, gzip=gz, context=ctx)
+            let result = when rx.next() {
+                ok(some(req)) -> f(req, tx)
+                ok(nil) -> err(status(INTERNAL, "no request message"))
+                err(e) -> err(e)
+            }
+            finishStream(out, id, tx.started.load(), result, gz)
+            done()
+        })
+        routes.with { inout m -> m[path] = r }
+    }
+
+    /// Adds a method that takes a stream and answers once.
+    public fun clientStream[I: Message, O: Message](path: String, take f: (Receiver[I]) -> Result[O, Status]) {
+        let r = Route.stream({ ch, out, id, ctx, gz, done ->
+            let rx = Receiver[I](ch=ch, onEnd={ () }, context=ctx, clientSide=false)
+            let result = f(rx)
+            when result {
+                ok(res) -> {
+                    let _ = out.data(id, frameMsg(pb.encode(res), gz), false, prefixHeaders=responseHeaders(gz), trailers=[("grpc-status", "0")])
+                }
+                err(s) -> finishStream(out, id, false, err(s), gz)
+            }
+            done()
+        })
+        routes.with { inout m -> m[path] = r }
+    }
+
+    /// Adds a method with streams both ways.
+    public fun bidiStream[I: Message, O: Message](path: String, take f: (Receiver[I], Sender[O]) -> Result[(), Status]) {
+        let r = Route.stream({ ch, out, id, ctx, gz, done ->
+            let rx = Receiver[I](ch=ch, onEnd={ () }, context=ctx, clientSide=false)
+            let tx = Sender[O](out=out, id=id, server=true, gzip=gz, context=ctx)
+            let result = f(rx, tx)
+            finishStream(out, id, tx.started.load(), result, gz)
+            done()
+        })
+        routes.with { inout m -> m[path] = r }
+    }
+
+    /// Accepts connections on `addr` and serves them until [Server.stop].
+    public fun listen(addr: String) -> Result[(), Error] {
+        let l = net.listen(addr)?
+        serveOn(l)
+        ok(())
+    }
+
+    /// Serves the connections of `l` until [Server.stop].
+    public fun serveOn(l: net.Listener) {
+        listener.with { inout x -> x.append(l) }
+        state.store(1)
+        if stopped.load() {
+            l.close()
+        }
+        let table = routes.get()
+        loop {
+            let accepted = l.accept()
+            if stopped.load() {
+                if let ok(c) = accepted {
+                    c.close()
+                }
+                break
+            }
+            let ok(conn) = accepted else { continue }
+            let id = nextConn.add(1)
+            open.with { inout m -> m[id] = conn }
+            let _ = active.add(1)
+            let _ = task.spawnDetached {
+                self.serveConn(table, conn)
+                self.open.with { inout m -> let _ = m.remove(id) }
+                let _ = self.active.add(-1)
+            }
+        }
+        let all = open.get()
+        for (_, c) in all {
+            c.shutdown()
+        }
+        while active.load() > 0 {
+            time.sleep(0.002)
+        }
+        jobs.close()
+        while workers.load() > 0 {
+            time.sleep(0.001)
+        }
+        listener.with { inout x -> x.clear() }
+        state.store(2)
+    }
+
+    /// Stops accepting, closes the connections, and waits until [Server.listen] has
+    /// returned (the calls running are cut off: their streams end with the connection).
+    public fun stop() {
+        stopped.store(true)
+        listener.with { inout x ->
+            for l in x {
+                // wakes the accepting task
+                l.close()
+            }
+        }
+        if state.load() == 1 {
+            while state.load() != 2 {
+                time.sleep(0.002)
+            }
+        }
+    }
+
+    fun serveConn(table: [String: Route], conn: net.Conn) {
+        let wire = h2.plain(conn)
+        let out = Out(conn=wire)
+        out.startWriter()
+        let rd = FrameReader(conn=wire)
+        // the client's preface
+        while rd.buf.count < 24 {
+            if !rd.fill() {
+                conn.close()
+                return
+            }
+        }
+        for i in 0..<24 {
+            if rd.buf[i] != h2.PREFACE[i] {
+                conn.close()
+                return
+            }
+        }
+        rd.pos = 24
+        var hello: [UInt8] = []
+        h2.putSettings(&hello, [(h2.S_MAX_CONCURRENT_STREAMS, maxStreams), (h2.S_INITIAL_WINDOW_SIZE, h2.OUR_STREAM_WINDOW), (h2.S_MAX_HEADER_LIST_SIZE, 65536)])
+        h2.putWindowUpdate(&hello, 0, h2.OUR_CONN_WINDOW - 65535)
+        out.raw(hello)
+        let dec = hpack.Decoder()
+        // the streams this task reads for
+        var streams: [Int: SStream] = [:]
+        var lastId = 0
+        var recvUsed = 0
+        // a header block in CONTINUATION frames
+        var block: [UInt8] = []
+        var blockStream = 0
+        var blockEnd = false
+        var goaway = -1
+        let inflight: Atomic[Int] = Atomic(0)
+        // the unary calls whose requests came in this read
+        var batch: [Job] = []
+        loop {
+            if !rd.ready() {
+                // the unary calls of this read go to a task of the pool together
+                if !batch.isEmpty {
+                    let _ = inflight.add(1)
+                    dispatch(Batch(jobs=batch, inflight=inflight))
+                    batch = []
+                }
+                out.uncork()
+                if !rd.fill() {
+                    break
+                }
+                out.cork()
+                continue
+            }
+            let fr = rd.next() else {
+                goaway = h2.FRAME_SIZE_ERROR
+                break
+            }
+            if blockStream != 0 && fr.kind != h2.CONTINUATION {
+                goaway = h2.PROTOCOL_ERROR
+                break
+            }
+            if fr.kind == h2.SETTINGS {
+                if (fr.flags & h2.ACK) == 0 {
+                    if (fr.to - fr.from) % 6 != 0 {
+                        goaway = h2.FRAME_SIZE_ERROR
+                        break
+                    }
+                    var pairs: [(Int, Int)] = []
+                    var p = fr.from
+                    while p < fr.to {
+                        pairs.append(((Int(rd.buf[p]) << 8) | Int(rd.buf[p + 1]), h2.get32(rd.buf, p + 2)))
+                        p += 6
+                    }
+                    if !out.settings(pairs) {
+                        goaway = h2.PROTOCOL_ERROR
+                        break
+                    }
+                }
+            } else if fr.kind == h2.PING {
+                if (fr.flags & h2.ACK) == 0 && fr.to - fr.from == 8 {
+                    var b: [UInt8] = []
+                    h2.putHeader(&b, 8, h2.PING, h2.ACK, 0)
+                    b.addAll(rd.buf[fr.from:fr.to])
+                    out.raw(b)
+                }
+            } else if fr.kind == h2.WINDOW_UPDATE {
+                if fr.to - fr.from == 4 {
+                    let inc = h2.get32(rd.buf, fr.from) & 0x7fffffff
+                    let _ = out.windowUpdate(fr.stream, inc)
+                }
+            } else if fr.kind == h2.GOAWAY {
+                break
+            } else if fr.kind == h2.RST_STREAM {
+                if let some(s) = streams.remove(fr.stream) {
+                    let code = if fr.to - fr.from == 4 { h2.get32(rd.buf, fr.from) } else { h2.CANCEL }
+                    if let some(ch) = s.inbox {
+                        ch.send(Ev.reset(code))
+                        ch.close()
+                    }
+                    out.closeStream(fr.stream)
+                }
+            } else if fr.kind == h2.HEADERS || fr.kind == h2.CONTINUATION {
+                if fr.kind == h2.HEADERS {
+                    if fr.stream == 0 || (fr.stream & 1) == 0 {
+                        goaway = h2.PROTOCOL_ERROR
+                        break
+                    }
+                    block = rd.buf[fr.from:fr.to]
+                    blockStream = fr.stream
+                    blockEnd = (fr.flags & h2.END_STREAM) != 0
+                } else {
+                    if fr.stream != blockStream {
+                        goaway = h2.PROTOCOL_ERROR
+                        break
+                    }
+                    block.addAll(rd.buf[fr.from:fr.to])
+                }
+                if (fr.flags & h2.END_HEADERS) == 0 {
+                    continue
+                }
+                let id = blockStream
+                blockStream = 0
+                let hs = when dec.decode(block) {
+                    ok(x) -> x
+                    err(_) -> {
+                        goaway = h2.COMPRESSION_ERROR
+                        break
+                    }
+                }
+                if streams.contains(id) {
+                    // trailers from the client: the end of its messages
+                    if blockEnd {
+                        endOfRequest(table, out, &streams, id, inflight, &batch)
+                    }
+                    continue
+                }
+                if id <= lastId {
+                    goaway = h2.PROTOCOL_ERROR
+                    break
+                }
+                lastId = id
+                // past the limit the client was told: refused, so it may retry
+                if streams.count + inflight.load() >= maxStreams {
+                    var b: [UInt8] = []
+                    h2.putRst(&b, id, h2.REFUSED_STREAM)
+                    out.raw(b)
+                    continue
+                }
+                out.openStream(id)
+                let s = startStream(table, out, id, hs, inflight) else {
+                    continue
+                }
+                streams[id] = s
+                if blockEnd {
+                    endOfRequest(table, out, &streams, id, inflight, &batch)
+                }
+            } else if fr.kind == h2.DATA {
+                let n = fr.to - fr.from
+                recvUsed += n
+                if recvUsed >= h2.OUR_CONN_WINDOW / 2 {
+                    var b: [UInt8] = []
+                    h2.putWindowUpdate(&b, 0, recvUsed)
+                    out.raw(b)
+                    recvUsed = 0
+                }
+                if let some(s0) = streams.get(fr.stream) {
+                    var s = s0
+                    s.buf.addAll(rd.buf[fr.from:fr.to])
+                    s.recvUsed += n
+                    if s.recvUsed >= h2.OUR_STREAM_WINDOW / 2 && (fr.flags & h2.END_STREAM) == 0 {
+                        var b: [UInt8] = []
+                        h2.putWindowUpdate(&b, fr.stream, s.recvUsed)
+                        out.raw(b)
+                        s.recvUsed = 0
+                    }
+                    if let some(ch) = s.inbox {
+                        when takeMessages(&s.buf, s.gzip, maxMessage) {
+                            ok(ms) -> {
+                                for m in ms {
+                                    ch.send(Ev.message(m))
+                                }
+                            }
+                            err(e) -> {
+                                ch.send(Ev.closed(e.msg))
+                            }
+                        }
+                    }
+                    streams[fr.stream] = s
+                    if (fr.flags & h2.END_STREAM) != 0 {
+                        endOfRequest(table, out, &streams, fr.stream, inflight, &batch)
+                    }
+                }
+            }
+        }
+        if !batch.isEmpty {
+            let _ = inflight.add(1)
+            dispatch(Batch(jobs=batch, inflight=inflight))
+        }
+        if goaway >= 0 {
+            var b: [UInt8] = []
+            h2.putGoaway(&b, lastId, goaway)
+            out.raw(b)
+        }
+        out.uncork()
+        for (_, s) in streams {
+            if let some(ch) = s.inbox {
+                ch.send(Ev.closed("the connection closed"))
+                ch.close()
+            }
+        }
+        // the calls still running answer into a closed connection
+        while inflight.load() > 0 {
+            time.sleep(0.001)
+        }
+        out.close()
+        conn.close()
+    }
+
+    /// A stream whose request headers arrived: checks them; a streaming method starts.
+    fun startStream(table: [String: Route], out: Out, id: Int, hs: [(String, String)], inflight: Atomic[Int]) -> SStream? {
+        var path = ""
+        var method = ""
+        var ctype = ""
+        var gz = false
+        var deadline = -1.0
+        var md: [(String, String)] = []
+        for (n, v) in hs {
+            if n == ":path" {
+                path = v
+            } else if n == ":method" {
+                method = v
+            } else if n == "content-type" {
+                ctype = v
+            } else if n == "grpc-encoding" {
+                if v == "gzip" {
+                    gz = true
+                } else if v != "identity" {
+                    trailersOnly(out, id, status(UNIMPLEMENTED, "the encoding {v}"))
+                    return nil
+                }
+            } else if n == "grpc-timeout" {
+                let t = parseTimeout(v)
+                if t >= 0.0 {
+                    deadline = time.now() + t
+                }
+            } else if !n.startsWith(":") && n != "te" && n != "grpc-accept-encoding" && n != "user-agent" {
+                md.append((n, v))
+            }
+        }
+        if method != "POST" || !ctype.startsWith("application/grpc") {
+            // not gRPC: 415 for a bad content type, as the protocol asks
+            out.headers(id, [(":status", if ctype.startsWith("application/grpc") { "405" } else { "415" })], true)
+            out.closeStream(id)
+            return nil
+        }
+        let route = table.get(path) else {
+            trailersOnly(out, id, status(UNIMPLEMENTED, "the method {path} does not exist"))
+            return nil
+        }
+        let ctx = Context(path=path, metadata=md, deadline=deadline)
+        let answerGzip = gz && gzip
+        when route {
+            .unary(_) -> return some(SStream(route=route, ctx=ctx, gzip=gz, answerGzip=answerGzip))
+            .stream(f) -> {
+                let ch: Channel[Ev] = Channel()
+                let _ = inflight.add(1)
+                let _ = task.spawnDetached {
+                    f(ch, out, id, ctx, answerGzip, { out.closeStream(id) })
+                    let _ = inflight.add(-1)
+                }
+                return some(SStream(route=route, ctx=ctx, gzip=gz, answerGzip=answerGzip, inbox=some(ch)))
+            }
+        }
+    }
+
+    /// Runs the unary calls of one read on a task of the pool.
+    fun dispatch(b: Batch) {
+        loop {
+            let n = idle.load()
+            if n <= 0 {
+                break
+            }
+            if idle.compareSwap(n, n - 1) {
+                jobs.send(b)
+                return
+            }
+        }
+        if workers.add(1) >= pool {
+            // every task busy: the first one free takes it
+            let _ = workers.add(-1)
+            jobs.send(b)
+            return
+        }
+        let _ = task.spawnDetached {
+            runBatch(b)
+            loop {
+                let _ = self.idle.add(1)
+                let next = self.jobs.receive() else {
+                    break
+                }
+                runBatch(next)
+            }
+            let _ = self.workers.add(-1)
+        }
+    }
+
+    /// The client's END_STREAM: a unary call runs now; a streaming one learns that the
+    /// requests ended.
+    fun endOfRequest(table: [String: Route], out: Out, inout streams: [Int: SStream], id: Int, inflight: Atomic[Int], inout batch: [Job]) {
+        let s0 = streams.remove(id) else {
+            return
+        }
+        var s = s0
+        if let some(ch) = s.inbox {
+            ch.send(Ev.end)
+            ch.close()
+            return
+        }
+        let ms = when takeMessages(&s.buf, s.gzip, maxMessage) {
+            ok(x) -> x
+            err(e) -> {
+                trailersOnly(out, id, e)
+                return
+            }
+        }
+        if ms.count != 1 || !s.buf.isEmpty {
+            trailersOnly(out, id, status(UNIMPLEMENTED, "a unary call with {ms.count} request messages"))
+            return
+        }
+        if let .unary(f) = s.route {
+            let ctx = s.ctx
+            let body = ms[0]
+            let gz = s.answerGzip
+            if inline {
+                answerUnary(out, id, f(body, ctx), gz)
+            } else {
+                batch.append(Job(f=f, body=body, ctx=ctx, out=out, id=id, gz=gz))
+            }
+        }
+    }
+}
+
+/// A unary call for a task of the pool.
+struct Job {
+    f: ([UInt8], Context) -> Result[[UInt8], Status]
+    body: [UInt8]
+    ctx: Context
+    out: Out
+    id: Int
+    gz: Bool
+}
+
+/// The unary calls of one read of a connection, for a task of the pool.
+struct Batch {
+    jobs: [Job]
+    /// the connection's count of calls running
+    inflight: Atomic[Int]
+}
+
+fun runBatch(b: Batch) {
+    for j in b.jobs {
+        answerUnary(j.out, j.id, j.f(j.body, j.ctx), j.gz)
+    }
+    let _ = b.inflight.add(-1)
+}
+
+/// What the reading task keeps of a stream.
+struct SStream {
+    route: Route
+    ctx: Context
+    gzip: Bool
+    answerGzip: Bool
+    buf: [UInt8] = []
+    recvUsed: Int = 0
+    /// a streaming call's messages go here
+    inbox: Channel[Ev]? = nil
+}
+
+/// An answer that is only trailers (an error before any message).
+fun trailersOnly(out: Out, id: Int, s: Status) {
+    var h = [(":status", "200"), ("content-type", "application/grpc"), ("grpc-status", "{s.code}")]
+    if !s.msg.isEmpty {
+        h.append(("grpc-message", percentEncode(s.msg)))
+    }
+    out.headers(id, h, true)
+    out.closeStream(id)
+}
+
+fun answerUnary(out: Out, id: Int, r: Result[[UInt8], Status], gz: Bool) {
+    when r {
+        ok(b) -> {
+            let _ = out.data(id, frameMsg(b, gz), false, prefixHeaders=responseHeaders(gz), trailers=[("grpc-status", "0")])
+            out.closeStream(id)
+        }
+        err(s) -> trailersOnly(out, id, s)
+    }
+}
+
+/// The end of a streamed answer: trailers with the status.
+fun finishStream(out: Out, id: Int, started: Bool, r: Result[(), Status], gz: Bool) {
+    let s = when r {
+        ok(_) -> Status(code=OK)
+        err(e) -> e
+    }
+    if !started {
+        trailersOnly(out, id, s)
+        return
+    }
+    var h = [("grpc-status", "{s.code}")]
+    if !s.msg.isEmpty {
+        h.append(("grpc-message", percentEncode(s.msg)))
+    }
+    out.headers(id, h, true)
+    out.closeStream(id)
+}
+
+// ---------- the client ----------
+
+/// A call waiting for its deadline.
+struct Deadline {
+    ch: Channel[Ev]
+    at: Double
+}
+
+/// A connection to a gRPC server, shared by any number of tasks and calls.
+public class Client {
+    let out: Out
+    let calls: Mutex[[Int: Channel[Ev]]] = Mutex([:])
+    let nextId: Atomic[Int] = Atomic(1)
+    let authority: String
+    let scheme: String
+    let closed: Atomic[Bool] = Atomic(false)
+    let deadlines: Mutex[[Int: Deadline]] = Mutex([:])
+    let timerOn: Atomic[Bool] = Atomic(false)
+    /// the reading task and the timer task, while they run
+    let running: Atomic[Int] = Atomic(1)
+    /// the largest message accepted
+    public let maxMessage: Int = 4194304
+    /// sent with every call
+    public let userAgent: String = "grpc-suraes/0.1.0"
+
+    /// Opens a stream for a call and queues its request headers.
+    fun open(path: String, opts: CallOptions) -> (Int, Channel[Ev]) {
+        let ch: Channel[Ev] = Channel()
+        let id = out.request(requestHeaders(path, opts), { id -> self.calls.with { inout m -> m[id] = ch } })
+        (id, ch)
+    }
+
+    fun forget(id: Int) {
+        calls.with { inout m -> let _ = m.remove(id) }
+        deadlines.with { inout m -> let _ = m.remove(id) }
+        out.closeStream(id)
+    }
+
+    fun requestHeaders(path: String, opts: CallOptions) -> [(String, String)] {
+        var h = [(":method", "POST"), (":scheme", scheme), (":path", path), (":authority", authority), ("content-type", "application/grpc"), ("te", "trailers")]
+        if opts.gzip {
+            h.append(("grpc-encoding", "gzip"))
+        }
+        h.append(("grpc-accept-encoding", "gzip"))
+        h.append(("user-agent", userAgent))
+        if opts.timeout >= 0.0 {
+            h.append(("grpc-timeout", timeoutHeader(opts.timeout)))
+        }
+        for (n, v) in opts.metadata {
+            h.append((n, v))
+        }
+        h
+    }
+
+    /// Puts the call under the timer.
+    fun watch(id: Int, ch: Channel[Ev], opts: CallOptions) {
+        if opts.timeout < 0.0 {
+            return
+        }
+        deadlines.with { inout m -> m[id] = Deadline(ch=ch, at=time.now() + opts.timeout) }
+        if timerOn.compareSwap(false, true) {
+            let _ = running.add(1)
+            let _ = task.spawnDetached {
+                self.timerLoop()
+            }
+        }
+    }
+
+    fun timerLoop() {
+        loop {
+            time.sleep(0.002)
+            if closed.load() {
+                let _ = running.add(-1)
+                return
+            }
+            let now = time.now()
+            var late: [Int] = []
+            deadlines.with { inout m ->
+                for (id, d) in m {
+                    if d.at <= now {
+                        late.append(id)
+                    }
+                }
+            }
+            for id in late {
+                let d = deadlines.with({ inout m -> m.remove(id) })
+                if let some(x) = d {
+                    // the call gives up: the server is told
+                    var b: [UInt8] = []
+                    h2.putRst(&b, id, h2.CANCEL)
+                    out.raw(b)
+                    calls.with { inout m -> let _ = m.remove(id) }
+                    x.ch.send(Ev.timeout)
+                }
+            }
+        }
+    }
+
+    /// The answer of a call whose request was sent: its one message and status.
+    fun awaitUnary(id: Int, ch: Channel[Ev]) -> Result[[UInt8], Status] {
+        var body: [UInt8]? = nil
+        var res: Result[[UInt8], Status] = err(status(INTERNAL, "no answer"))
+        loop {
+            let ev = ch.receive() ?? Ev.closed("the connection closed")
+            when ev {
+                .headers(h) -> {
+                    if let some(s) = statusOf(h) {
+                        res = if s.code == OK { err(status(INTERNAL, "the answer has no message")) } else { err(s) }
+                        break
+                    }
+                    if let some(e) = checkResponseHeaders(h) {
+                        res = err(e)
+                        break
+                    }
+                }
+                .message(b) -> {
+                    if body != nil {
+                        res = err(status(INTERNAL, "a unary answer with two messages"))
+                        break
+                    }
+                    body = some(b)
+                }
+                .trailers(h) -> {
+                    let s = statusOf(h) ?? status(INTERNAL, "the trailers have no grpc-status")
+                    res = if s.code != OK { err(s) } else if let some(b) = body { ok(b) } else { err(status(INTERNAL, "the answer has no message")) }
+                    break
+                }
+                .end -> {
+                    res = err(status(INTERNAL, "the stream ended without trailers"))
+                    break
+                }
+                .reset(c) -> {
+                    res = err(resetStatus(c))
+                    break
+                }
+                .closed(m) -> {
+                    res = err(status(UNAVAILABLE, m))
+                    break
+                }
+                .timeout -> {
+                    res = err(status(DEADLINE_EXCEEDED, "the deadline passed"))
+                    break
+                }
+            }
+        }
+        forget(id)
+        res
+    }
+
+    /// A unary call.
+    public fun unary[I: Message, O: Message](path: String, req: I, opts: CallOptions = CallOptions()) -> Result[O, Status] {
+        if closed.load() || out.broken.load() {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        let (id, ch) = open(path, opts)
+        if id < 0 {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        watch(id, ch, opts)
+        if !out.data(id, frameMsg(pb.encode(req), opts.gzip), true) {
+            forget(id)
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        let b = awaitUnary(id, ch)?
+        when pb.decode[O](b) {
+            ok(m) -> ok(m)
+            err(e) -> err(status(INTERNAL, "the answer could not be decoded: {e.message()}"))
+        }
+    }
+
+    /// A call that sends one request and receives a stream.
+    public fun serverStream[I: Message, O: Message](path: String, req: I, opts: CallOptions = CallOptions()) -> Result[Receiver[O], Status] {
+        if closed.load() || out.broken.load() {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        let (id, ch) = open(path, opts)
+        if id < 0 {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        watch(id, ch, opts)
+        if !out.data(id, frameMsg(pb.encode(req), opts.gzip), true) {
+            forget(id)
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        ok(Receiver[O](ch=ch, onEnd={ self.forget(id) }, context=Context(path=path, metadata=[]), clientSide=true))
+    }
+
+    /// A call that sends a stream and receives one answer ([ClientStream.finish]).
+    public fun clientStream[I: Message, O: Message](path: String, opts: CallOptions = CallOptions()) -> Result[ClientStream[I, O], Status] {
+        if closed.load() || out.broken.load() {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        let (id, ch) = open(path, opts)
+        if id < 0 {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        watch(id, ch, opts)
+        out.flush()
+        let tx = Sender[I](out=out, id=id, server=false, gzip=opts.gzip, context=Context(path=path, metadata=[]))
+        ok(ClientStream[I, O](client=self, id=id, ch=ch, tx=tx))
+    }
+
+    /// A call with streams both ways.
+    public fun bidiStream[I: Message, O: Message](path: String, opts: CallOptions = CallOptions()) -> Result[BidiStream[I, O], Status] {
+        if closed.load() || out.broken.load() {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        let (id, ch) = open(path, opts)
+        if id < 0 {
+            return err(status(UNAVAILABLE, "the connection is closed"))
+        }
+        watch(id, ch, opts)
+        out.flush()
+        let ctx = Context(path=path, metadata=[])
+        let tx = Sender[I](out=out, id=id, server=false, gzip=opts.gzip, context=ctx)
+        let rx = Receiver[O](ch=ch, onEnd={ self.forget(id) }, context=ctx, clientSide=true)
+        ok(BidiStream[I, O](out=out, id=id, tx=tx, rx=rx))
+    }
+
+    /// Closes the connection, and waits for its tasks; calls still waiting fail with
+    /// UNAVAILABLE.
+    public fun close() {
+        if closed.compareSwap(false, true) {
+            var b: [UInt8] = []
+            h2.putGoaway(&b, 0, h2.NO_ERROR)
+            out.raw(b)
+        }
+        out.conn.shutdown()
+        while running.load() > 0 {
+            time.sleep(0.001)
+        }
+    }
+
+    fun readLoop(rd: FrameReader) {
+        let dec = hpack.Decoder()
+        // what each stream has received of a message
+        var partial: [Int: [UInt8]] = [:]
+        var gzipped: Set[Int] = Set()
+        var headersSeen: Set[Int] = Set()
+        var recvUsed = 0
+        var streamUsed: [Int: Int] = [:]
+        var block: [UInt8] = []
+        var blockStream = 0
+        var blockEnd = false
+        var why = "the connection closed"
+        loop {
+            if !rd.ready() {
+                if !rd.fill() {
+                    break
+                }
+                continue
+            }
+            let fr = rd.next() else {
+                why = "a frame too large or malformed"
+                break
+            }
+            if fr.kind == h2.SETTINGS {
+                if (fr.flags & h2.ACK) == 0 {
+                    var pairs: [(Int, Int)] = []
+                    var p = fr.from
+                    while p + 6 <= fr.to {
+                        pairs.append(((Int(rd.buf[p]) << 8) | Int(rd.buf[p + 1]), h2.get32(rd.buf, p + 2)))
+                        p += 6
+                    }
+                    let _ = out.settings(pairs)
+                }
+            } else if fr.kind == h2.PING {
+                if (fr.flags & h2.ACK) == 0 && fr.to - fr.from == 8 {
+                    var b: [UInt8] = []
+                    h2.putHeader(&b, 8, h2.PING, h2.ACK, 0)
+                    b.addAll(rd.buf[fr.from:fr.to])
+                    out.raw(b)
+                }
+            } else if fr.kind == h2.WINDOW_UPDATE {
+                if fr.to - fr.from == 4 {
+                    let _ = out.windowUpdate(fr.stream, h2.get32(rd.buf, fr.from) & 0x7fffffff)
+                }
+            } else if fr.kind == h2.GOAWAY {
+                why = "the server sent GOAWAY"
+                // the calls above its last stream were not handled; the others finish
+                let last = if fr.to - fr.from >= 8 { h2.get32(rd.buf, fr.from) & 0x7fffffff } else { 0 }
+                calls.with { inout m ->
+                    for (id, ch) in m {
+                        if id > last {
+                            ch.send(Ev.closed("the server sent GOAWAY"))
+                        }
+                    }
+                }
+                closed.store(true)
+            } else if fr.kind == h2.RST_STREAM {
+                let code = if fr.to - fr.from == 4 { h2.get32(rd.buf, fr.from) } else { h2.CANCEL }
+                if let some(ch) = calls.with({ inout m -> m.remove(fr.stream) }) {
+                    ch.send(Ev.reset(code))
+                }
+                let _ = partial.remove(fr.stream)
+            } else if fr.kind == h2.HEADERS || fr.kind == h2.CONTINUATION {
+                if fr.kind == h2.HEADERS {
+                    block = rd.buf[fr.from:fr.to]
+                    blockStream = fr.stream
+                    blockEnd = (fr.flags & h2.END_STREAM) != 0
+                } else {
+                    block.addAll(rd.buf[fr.from:fr.to])
+                }
+                if (fr.flags & h2.END_HEADERS) == 0 {
+                    continue
+                }
+                let id = blockStream
+                blockStream = 0
+                let hs = when dec.decode(block) {
+                    ok(x) -> x
+                    err(e) -> {
+                        why = e.message()
+                        break
+                    }
+                }
+                let ch = calls.with({ inout m -> m.get(id) }) else {
+                    continue
+                }
+                if headersSeen.contains(id) {
+                    ch.send(Ev.trailers(hs))
+                } else {
+                    headersSeen.insert(id)
+                    for (n, v) in hs {
+                        if n == "grpc-encoding" && v == "gzip" {
+                            gzipped.insert(id)
+                        }
+                    }
+                    if blockEnd {
+                        // Trailers-Only
+                        ch.send(Ev.headers(hs))
+                    } else {
+                        ch.send(Ev.headers(hs))
+                    }
+                }
+                if blockEnd {
+                    headersSeen.remove(id)
+                    gzipped.remove(id)
+                    let _ = partial.remove(id)
+                    let _ = streamUsed.remove(id)
+                }
+            } else if fr.kind == h2.DATA {
+                let n = fr.to - fr.from
+                recvUsed += n
+                if recvUsed >= h2.OUR_CONN_WINDOW / 2 {
+                    var b: [UInt8] = []
+                    h2.putWindowUpdate(&b, 0, recvUsed)
+                    out.raw(b)
+                    recvUsed = 0
+                }
+                let ch = calls.with({ inout m -> m.get(fr.stream) }) else {
+                    continue
+                }
+                var buf = partial.remove(fr.stream) ?? []
+                buf.addAll(rd.buf[fr.from:fr.to])
+                let used = (streamUsed.get(fr.stream) ?? 0) + n
+                if used >= h2.OUR_STREAM_WINDOW / 2 && (fr.flags & h2.END_STREAM) == 0 {
+                    var b: [UInt8] = []
+                    h2.putWindowUpdate(&b, fr.stream, used)
+                    out.raw(b)
+                    streamUsed[fr.stream] = 0
+                } else {
+                    streamUsed[fr.stream] = used
+                }
+                when takeMessages(&buf, gzipped.contains(fr.stream), maxMessage) {
+                    ok(ms) -> {
+                        for m in ms {
+                            ch.send(Ev.message(m))
+                        }
+                    }
+                    err(e) -> {
+                        ch.send(Ev.closed(e.msg))
+                    }
+                }
+                if (fr.flags & h2.END_STREAM) != 0 {
+                    ch.send(Ev.end)
+                    headersSeen.remove(fr.stream)
+                    gzipped.remove(fr.stream)
+                    let _ = streamUsed.remove(fr.stream)
+                } else {
+                    partial[fr.stream] = buf
+                }
+            }
+        }
+        closed.store(true)
+        out.close()
+        calls.with { inout m ->
+            for (_, ch) in m {
+                ch.send(Ev.closed(why))
+            }
+            m.clear()
+        }
+        deadlines.with { inout m -> m.clear() }
+        let _ = running.add(-1)
+    }
+}
+
+/// A call that sends a stream of requests and gets one answer.
+public class ClientStream[I: Message, O: Message] {
+    let client: Client
+    let id: Int
+    let ch: Channel[Ev]
+    let tx: Sender[I]
+
+    /// Sends one request.
+    public fun send(m: I) -> Result[(), Status] = tx.send(m)
+
+    /// Ends the requests and waits for the answer.
+    public fun finish() -> Result[O, Status] {
+        let _ = tx.out.data(id, [], true)
+        let b = client.awaitUnary(id, ch)?
+        when pb.decode[O](b) {
+            ok(m) -> ok(m)
+            err(e) -> err(status(INTERNAL, "the answer could not be decoded: {e.message()}"))
+        }
+    }
+}
+
+/// A call with streams both ways: send with [BidiStream.send], end the requests with
+/// [BidiStream.closeSend], read the answers with [BidiStream.next].
+public class BidiStream[I: Message, O: Message] {
+    let out: Out
+    let id: Int
+    let tx: Sender[I]
+    let rx: Receiver[O]
+
+    public fun send(m: I) -> Result[(), Status] = tx.send(m)
+
+    /// Tells the server that no more requests come.
+    public fun closeSend() {
+        let _ = out.data(id, [], true)
+    }
+
+    /// The next answer; nil when the server has ended its stream.
+    public fun next() -> Result[O?, Status] = rx.next()
+}
+
+/// Connects to a server: `http://host:port` (HTTP/2 without TLS), `https://host:port`
+/// (TLS, ALPN "h2"; `tlsConfig` sets the trusted roots and checks, and the server name
+/// defaults to the host) or `host:port` (as http://).
+public fun connect(target: String, timeout: Double = 10.0, tlsConfig: tls.Config = tls.Config()) -> Result[Client, Status] {
+    var t = target
+    var secure = false
+    if t.startsWith("https://") {
+        secure = true
+        t = t[8:]
+    } else if t.startsWith("http://") {
+        t = t[7:]
+    }
+    if t.endsWith("/") {
+        t = t[:t.count - 1]
+    }
+    let conn = when net.connect(t, timeout=timeout) {
+        ok(c) -> c
+        err(e) -> return err(status(UNAVAILABLE, "{t}: {e.message()}"))
+    }
+    if !secure {
+        return ok(clientOn(h2.plain(conn), t, "http"))
+    }
+    let host = when t.find(":") {
+        some(i) -> t[:i]
+        nil -> t
+    }
+    let cfg = tls.Config(serverName=if tlsConfig.serverName.isEmpty { host } else { tlsConfig.serverName }, verifyChain=tlsConfig.verifyChain, verifyName=tlsConfig.verifyName, roots=tlsConfig.roots, alpn=["h2"])
+    conn.setTimeout(timeout)
+    let sess = when tls.client(conn, cfg) {
+        ok(x) -> x
+        err(e) -> {
+            conn.close()
+            return err(status(UNAVAILABLE, "{t}: TLS: {e.message()}"))
+        }
+    }
+    conn.setTimeout(0.0)
+    if sess.alpn != "h2" {
+        sess.close()
+        conn.close()
+        return err(status(UNAVAILABLE, "{t}: the server does not speak HTTP/2 over TLS (ALPN)"))
+    }
+    ok(clientOn(h2.secured(conn, sess), t, "https"))
+}
+
+/// A client over a connection already open, past its TLS handshake if any (`scheme`:
+/// "http" or "https", sent as `:scheme`).
+public fun clientOn(wire: h2.Wire, authority: String, scheme: String) -> Client {
+    let out = Out(conn=wire)
+    out.startWriter()
+    var hello: [UInt8] = h2.PREFACE
+    h2.putSettings(&hello, [(h2.S_ENABLE_PUSH, 0), (h2.S_INITIAL_WINDOW_SIZE, h2.OUR_STREAM_WINDOW), (h2.S_MAX_HEADER_LIST_SIZE, 65536)])
+    h2.putWindowUpdate(&hello, 0, h2.OUR_CONN_WINDOW - 65535)
+    out.raw(hello)
+    let c = Client(out=out, authority=authority, scheme=scheme)
+    let _ = task.spawnDetached {
+        c.readLoop(FrameReader(conn=wire))
+    }
+    c
+}
+
+/// The suraes source for a `.proto` file and its imports (see [gen.generate]).
+public fun generate(name: String, load: (String) -> String?, opts: gen.GenOptions = gen.GenOptions()) -> Result[String, proto.ParseError] = gen.generate(name, load, opts)

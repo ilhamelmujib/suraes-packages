@@ -1,0 +1,385 @@
+//! HPACK (RFC 7541), the header compression of HTTP/2: a decoder with its dynamic table
+//! and the Huffman code, and an encoder that indexes the headers it sends again (on a
+//! gRPC connection, after the first call every header is one or two bytes).
+
+import std.net
+import hpacktab.{STATIC, HUFF_CODES, HUFF_LENS}
+
+/// A header block that is not valid HPACK.
+public enum HpackError: Error {
+    bad(String)
+
+    fun message() -> String = when self {
+        .bad(m) -> "hpack: {m}"
+    }
+}
+
+/// The Huffman decoding tree, as arrays: node `i`'s children are `kids[2i]` and
+/// `kids[2i + 1]` (0: none), a leaf's symbol is `sym[i]` (256 for EOS, -1 inner).
+struct Tree {
+    kids: [Int]
+    sym: [Int]
+}
+
+fun buildTree() -> Tree {
+    var kids = List.filled(1040, 0)
+    var sym = List.filled(520, -1)
+    var nodes = 1
+    for s in 0..<257 {
+        let code = if s == 256 { 0x3fffffff } else { HUFF_CODES[s] }
+        let len = if s == 256 { 30 } else { HUFF_LENS[s] }
+        var n = 0
+        var b = len - 1
+        while b >= 0 {
+            let bit = (code >> b) & 1
+            if kids[2 * n + bit] == 0 {
+                kids[2 * n + bit] = nodes
+                nodes += 1
+            }
+            n = kids[2 * n + bit]
+            b -= 1
+        }
+        sym[n] = s
+    }
+    Tree(kids=kids, sym=sym)
+}
+
+/// Decodes the Huffman-coded `b[from..<to]`.
+fun huffDecode(t: Tree, b: [UInt8], from: Int, to: Int) -> Result[String, HpackError] {
+    var out: [UInt8] = []
+    var n = 0
+    var depth = 0
+    var ones = true
+    for i in from..<to {
+        let byte = Int(b[i])
+        var k = 7
+        while k >= 0 {
+            let bit = (byte >> k) & 1
+            n = t.kids[2 * n + bit]
+            depth += 1
+            if bit == 0 {
+                ones = false
+            }
+            if n == 0 {
+                return err(HpackError.bad("a Huffman code that does not exist"))
+            }
+            let s = t.sym[n]
+            if s >= 0 {
+                if s == 256 {
+                    return err(HpackError.bad("EOS in a Huffman string"))
+                }
+                out.append(UInt8(s))
+                n = 0
+                depth = 0
+                ones = true
+            }
+            k -= 1
+        }
+    }
+    // the padding: fewer than 8 bits, all ones (the start of EOS)
+    if depth > 7 || !ones {
+        return err(HpackError.bad("bad Huffman padding"))
+    }
+    ok(net.text(out) ?? "")
+}
+
+/// The Huffman code of `s` when it is shorter than `s` itself, else nil.
+public fun huffEncode(s: [UInt8]) -> [UInt8]? {
+    var bits = 0
+    for c in s {
+        bits += HUFF_LENS[Int(c)]
+    }
+    let n = (bits + 7) / 8
+    if n >= s.count {
+        return nil
+    }
+    var out: [UInt8] = []
+    var acc = 0
+    var have = 0
+    for c in s {
+        acc = (acc << HUFF_LENS[Int(c)]) | HUFF_CODES[Int(c)]
+        have += HUFF_LENS[Int(c)]
+        while have >= 8 {
+            have -= 8
+            out.append(UInt8((acc >> have) & 255))
+        }
+        acc = acc & ((1 << have) - 1)
+    }
+    if have > 0 {
+        out.append(UInt8(((acc << (8 - have)) | ((1 << (8 - have)) - 1)) & 255))
+    }
+    some(out)
+}
+
+/// An integer with an `n`-bit prefix, the prefix's other bits `flags`.
+public fun putInt(inout out: [UInt8], v: Int, n: Int, flags: Int) {
+    let max = (1 << n) - 1
+    if v < max {
+        out.append(UInt8(flags | v))
+        return
+    }
+    out.append(UInt8(flags | max))
+    var x = v - max
+    while x >= 128 {
+        out.append(UInt8((x & 127) | 128))
+        x = x >> 7
+    }
+    out.append(UInt8(x))
+}
+
+/// The size of an entry in the dynamic table.
+fun entrySize(name: String, value: String) -> Int = 32 + name.byteCount() + value.byteCount()
+
+/// The dynamic table: the newest entry last (entry `d`, 0 the newest, is at
+/// `count - 1 - d`).
+struct Table {
+    names: [String] = []
+    values: [String] = []
+    size: Int = 0
+    max: Int = 4096
+
+    mutating fun evict() {
+        var k = 0
+        while size > max && k < names.count {
+            size -= entrySize(names[k], values[k])
+            k += 1
+        }
+        if k > 0 {
+            names = names[k:]
+            values = values[k:]
+        }
+    }
+
+    mutating fun add(name: String, value: String) {
+        let s = entrySize(name, value)
+        if s > max {
+            names.clear()
+            values.clear()
+            size = 0
+            return
+        }
+        names.append(name)
+        values.append(value)
+        size += s
+        evict()
+    }
+
+    mutating fun resize(m: Int) {
+        max = m
+        evict()
+    }
+}
+
+/// The decoder of one connection's header blocks (one direction).
+public class Decoder {
+    table: Table = Table()
+    tree: Tree = buildTree()
+    /// the most the peer may make the table (our SETTINGS_HEADER_TABLE_SIZE)
+    public limit: Int = 4096
+    /// the most bytes of names and values a block may have
+    public maxListSize: Int = 1048576
+
+    fun entry(i: Int) -> Result[(String, String), HpackError] {
+        if i >= 1 && i <= 61 {
+            return ok(STATIC[i - 1])
+        }
+        let d = i - 62
+        if i < 1 || d >= table.names.count {
+            return err(HpackError.bad("the index {i} is not in the table"))
+        }
+        let k = table.names.count - 1 - d
+        ok((table.names[k], table.values[k]))
+    }
+
+    fun readInt(b: [UInt8], inout pos: Int, n: Int) -> Result[Int, HpackError] {
+        if pos >= b.count {
+            return err(HpackError.bad("the block ends in an integer"))
+        }
+        let max = (1 << n) - 1
+        var v = Int(b[pos]) & max
+        pos += 1
+        if v < max {
+            return ok(v)
+        }
+        var shift = 0
+        loop {
+            if pos >= b.count || shift > 28 {
+                return err(HpackError.bad("an integer is cut short or too large"))
+            }
+            let c = Int(b[pos])
+            pos += 1
+            v += (c & 127) << shift
+            if c < 128 {
+                return ok(v)
+            }
+            shift += 7
+        }
+    }
+
+    fun readStr(b: [UInt8], inout pos: Int) -> Result[String, HpackError] {
+        if pos >= b.count {
+            return err(HpackError.bad("the block ends before a string"))
+        }
+        let huff = (Int(b[pos]) & 128) != 0
+        let n = readInt(b, &pos, 7)?
+        if n > b.count - pos {
+            return err(HpackError.bad("a string runs past the block"))
+        }
+        let s = if huff { huffDecode(tree, b, pos, pos + n)? } else { net.text(b, pos, pos + n) ?? "" }
+        pos += n
+        ok(s)
+    }
+
+    /// The headers of a block (names as sent: lowercase in HTTP/2).
+    public fun decode(b: [UInt8]) -> Result[[(String, String)], HpackError] {
+        var out: [(String, String)] = []
+        var pos = 0
+        var total = 0
+        var started = false
+        while pos < b.count {
+            let c = Int(b[pos])
+            if c >= 128 {
+                // indexed
+                let i = readInt(b, &pos, 7)?
+                out.append(entry(i)?)
+                started = true
+            } else if c >= 64 || c < 32 {
+                // literal: with indexing (01), without (0000) or never indexed (0001)
+                let indexing = c >= 64
+                let n = if indexing { 6 } else { 4 }
+                let i = readInt(b, &pos, n)?
+                var name = ""
+                if i == 0 {
+                    name = readStr(b, &pos)?
+                } else {
+                    let (en, _) = entry(i)?
+                    name = en
+                }
+                let value = readStr(b, &pos)?
+                if indexing {
+                    table.add(name, value)
+                }
+                out.append((name, value))
+                started = true
+            } else {
+                // a dynamic table size update: only at the start of a block
+                if started {
+                    return err(HpackError.bad("a table size update after a header"))
+                }
+                let m = readInt(b, &pos, 5)?
+                if m > limit {
+                    return err(HpackError.bad("a table size of {m} (the limit is {limit})"))
+                }
+                table.resize(m)
+                continue
+            }
+            let (n, v) = out[out.count - 1]
+            total += n.byteCount() + v.byteCount() + 32
+            if total > maxListSize {
+                return err(HpackError.bad("the headers are larger than {maxListSize} bytes"))
+            }
+        }
+        ok(out)
+    }
+}
+
+fun staticNames() -> [String: Int] {
+    var m: [String: Int] = [:]
+    for i in 0..<STATIC.count {
+        let (n, _) = STATIC[i]
+        if !m.contains(n) {
+            m[n] = i + 1
+        }
+    }
+    m
+}
+
+fun staticPairs() -> [String: Int] {
+    var m: [String: Int] = [:]
+    for i in 0..<STATIC.count {
+        let (n, v) = STATIC[i]
+        m["{n}\u{0}{v}"] = i + 1
+    }
+    m
+}
+
+/// The encoder of one connection's header blocks (one direction).
+public class Encoder {
+    table: Table = Table()
+    /// a size update to send at the start of the next block (-1: none)
+    pendingResize: Int = -1
+    /// the static table's first index of each name
+    staticName: [String: Int] = staticNames()
+    /// the static table's index of each name and value
+    staticPair: [String: Int] = staticPairs()
+
+    /// The peer's SETTINGS_HEADER_TABLE_SIZE: the table is kept within it.
+    public fun setMax(m: Int) {
+        let t = m.min(4096)
+        if t != table.max {
+            table.resize(t)
+            pendingResize = t
+        }
+    }
+
+    fun putStr(inout out: [UInt8], s: String) {
+        let b = s.bytes()
+        if let some(h) = huffEncode(b) {
+            putInt(&out, h.count, 7, 128)
+            out.addAll(h)
+        } else {
+            putInt(&out, b.count, 7, 0)
+            out.addAll(b)
+        }
+    }
+
+    /// Appends the block for `headers` to `out`. Values of `sensitive` names
+    /// (`authorization`, …) are never indexed.
+    public fun encode(inout out: [UInt8], headers: [(String, String)]) {
+        if pendingResize >= 0 {
+            putInt(&out, pendingResize, 5, 32)
+            pendingResize = -1
+        }
+        for (n, v) in headers {
+            if let some(i) = staticPair.get("{n}\u{0}{v}") {
+                putInt(&out, i, 7, 128)
+                continue
+            }
+            var found = -1
+            var nameAt = staticName.get(n) ?? -1
+            for d in 0..<table.names.count {
+                let k = table.names.count - 1 - d
+                if table.names[k] == n {
+                    if table.values[k] == v {
+                        found = 62 + d
+                        break
+                    }
+                    if nameAt < 0 {
+                        nameAt = 62 + d
+                    }
+                }
+            }
+            if found > 0 {
+                putInt(&out, found, 7, 128)
+                continue
+            }
+            let sensitive = n == "authorization" || n == "cookie" || n == "proxy-authorization"
+            // values that change with every call are not worth a table entry
+            let index = !sensitive && n != "grpc-timeout" && n != "content-length" && n != "grpc-message"
+            if sensitive {
+                putInt(&out, if nameAt > 0 { nameAt } else { 0 }, 4, 16)
+            } else if index {
+                putInt(&out, if nameAt > 0 { nameAt } else { 0 }, 6, 64)
+            } else {
+                putInt(&out, if nameAt > 0 { nameAt } else { 0 }, 4, 0)
+            }
+            if nameAt <= 0 {
+                putStr(&out, n)
+            }
+            putStr(&out, v)
+            if index {
+                table.add(n, v)
+            }
+        }
+    }
+}

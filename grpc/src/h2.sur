@@ -1,0 +1,606 @@
+//! HTTP/2 (RFC 9113) as gRPC uses it: frames, and the sending side of a connection
+//! shared by every task of it.
+//!
+//! Sending: a task adds its frames to the connection's buffer under a lock; the first
+//! one that finds no write going on writes the buffer, and keeps writing what the
+//! others added meanwhile. While the reading task handles the frames of one read, the
+//! buffer is corked: the answers to all the calls of that read leave in one write.
+
+import std.net
+import std.tls
+import std.task
+import std.time
+import std.task.{Mutex, Atomic, Channel}
+import hpack
+
+public const DATA = 0
+public const HEADERS = 1
+public const PRIORITY = 2
+public const RST_STREAM = 3
+public const SETTINGS = 4
+public const PUSH_PROMISE = 5
+public const PING = 6
+public const GOAWAY = 7
+public const WINDOW_UPDATE = 8
+public const CONTINUATION = 9
+
+public const END_STREAM = 1
+public const ACK = 1
+public const END_HEADERS = 4
+public const PADDED = 8
+public const PRIORITY_FLAG = 32
+
+public const S_HEADER_TABLE_SIZE = 1
+public const S_ENABLE_PUSH = 2
+public const S_MAX_CONCURRENT_STREAMS = 3
+public const S_INITIAL_WINDOW_SIZE = 4
+public const S_MAX_FRAME_SIZE = 5
+public const S_MAX_HEADER_LIST_SIZE = 6
+
+/// Error codes of RST_STREAM and GOAWAY.
+public const NO_ERROR = 0
+public const PROTOCOL_ERROR = 1
+public const INTERNAL_ERROR = 2
+public const FLOW_CONTROL_ERROR = 3
+public const STREAM_CLOSED = 5
+public const FRAME_SIZE_ERROR = 6
+public const REFUSED_STREAM = 7
+public const CANCEL = 8
+public const COMPRESSION_ERROR = 9
+public const ENHANCE_YOUR_CALM = 11
+
+/// The client's first bytes: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".
+public const PREFACE = [UInt8(0x50), 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a, 0x0d, 0x0a, 0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a]
+
+/// The window this side offers each stream, and the connection (raised at the start).
+public const OUR_STREAM_WINDOW = 4194304
+public const OUR_CONN_WINDOW = 16777216
+
+/// Appends a frame header.
+public fun putHeader(inout out: [UInt8], len: Int, kind: Int, flags: Int, stream: Int) {
+    out.append(UInt8((len >> 16) & 255))
+    out.append(UInt8((len >> 8) & 255))
+    out.append(UInt8(len & 255))
+    out.append(UInt8(kind))
+    out.append(UInt8(flags))
+    put32(&out, stream & 0x7fffffff)
+}
+
+public fun put32(inout out: [UInt8], v: Int) {
+    out.append(UInt8((v >> 24) & 255))
+    out.append(UInt8((v >> 16) & 255))
+    out.append(UInt8((v >> 8) & 255))
+    out.append(UInt8(v & 255))
+}
+
+public fun get32(b: [UInt8], at: Int) -> Int = (Int(b[at]) << 24) | (Int(b[at + 1]) << 16) | (Int(b[at + 2]) << 8) | Int(b[at + 3])
+
+/// A SETTINGS frame with `pairs` (identifier, value).
+public fun putSettings(inout out: [UInt8], pairs: [(Int, Int)]) {
+    putHeader(&out, 6 * pairs.count, SETTINGS, 0, 0)
+    for (id, v) in pairs {
+        out.append(UInt8((id >> 8) & 255))
+        out.append(UInt8(id & 255))
+        put32(&out, v)
+    }
+}
+
+public fun putWindowUpdate(inout out: [UInt8], stream: Int, inc: Int) {
+    putHeader(&out, 4, WINDOW_UPDATE, 0, stream)
+    put32(&out, inc)
+}
+
+public fun putRst(inout out: [UInt8], stream: Int, code: Int) {
+    putHeader(&out, 4, RST_STREAM, 0, stream)
+    put32(&out, code)
+}
+
+public fun putGoaway(inout out: [UInt8], last: Int, code: Int) {
+    putHeader(&out, 8, GOAWAY, 0, 0)
+    put32(&out, last)
+    put32(&out, code)
+}
+
+/// A frame read: where its payload is in the reader's buffer.
+public struct Frame {
+    public kind: Int
+    public flags: Int
+    public stream: Int
+    /// the payload: `buf[from..<to]` of the reader (padding taken off)
+    public from: Int
+    public to: Int
+}
+
+/// A connection as HTTP/2 uses it: a socket, or a TLS session over one. The reading
+/// task and the writing tasks share it; a TLS session is used under a lock (the reader
+/// takes what has come without waiting, and waits for the socket outside the lock).
+public class Wire {
+    public let conn: net.Conn
+    /// the TLS session (none: plain TCP)
+    let sec: Mutex[[tls.TlsConn]] = Mutex([])
+    public let secure: Bool = false
+
+    /// Sends all of `b`.
+    public fun write(b: [UInt8]) -> Result[(), Error] {
+        if !secure {
+            return conn.write(b)
+        }
+        sec.with { inout t ->
+            if t.isEmpty { err(Error.msg("the connection is closed")) } else { t[0].write(b) }
+        }
+    }
+
+    /// Adds what comes to `buf` (at most `max` bytes), waiting for some: how many, 0
+    /// when the peer closed.
+    public fun readInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] {
+        if !secure {
+            return conn.readInto(&buf, max=max)
+        }
+        loop {
+            var got: Result[Int?, Error] = ok(nil)
+            var into = buf
+            buf = []
+            sec.with { inout t ->
+                got = if t.isEmpty { ok(some(0)) } else { t[0].tryReadInto(&into, max=max) }
+            }
+            buf = into
+            when got {
+                ok(some(n)) -> return ok(n)
+                ok(nil) -> {
+                    if let err(e) = conn.wait(read=true) {
+                        return err(e)
+                    }
+                }
+                err(e) -> return err(e)
+            }
+        }
+        ok(0)
+    }
+
+    /// Ends both directions: a reader waiting returns.
+    public fun shutdown() {
+        conn.shutdown()
+    }
+
+    public fun close() {
+        sec.with { inout t ->
+            for x in t {
+                x.close()
+            }
+            t.clear()
+        }
+        conn.close()
+    }
+}
+
+/// A plain TCP connection.
+public fun plain(c: net.Conn) -> Wire = Wire(conn=c)
+
+/// A TLS session over `c` (its handshake done).
+public fun secured(c: net.Conn, t: tls.TlsConn) -> Wire {
+    let w = Wire(conn=c, secure=true)
+    w.sec.with { inout x -> x.append(t) }
+    w
+}
+
+/// What the sending side keeps, under the connection's lock.
+struct OutState {
+    buf: [UInt8] = []
+    /// a task is writing the buffer, or the reader has corked it
+    flushing: Bool = false
+    corked: Bool = false
+    enc: hpack.Encoder = hpack.Encoder()
+    /// the peer's windows: the connection's, and each open stream's
+    connWindow: Int = 65535
+    windows: [Int: Int] = [:]
+    initialWindow: Int = 65535
+    maxFrame: Int = 16384
+    closed: Bool = false
+    /// tasks waiting for window: stream → its channel
+    waiters: [Int: Channel[Bool]] = [:]
+    /// the next stream a client opens
+    nextStream: Int = 1
+
+    /// Whether the caller, who just added to the buffer, is the one to write it.
+    mutating fun claim() -> Bool {
+        if flushing || corked || closed || buf.isEmpty {
+            return false
+        }
+        flushing = true
+        true
+    }
+}
+
+/// The sending side of a connection: any task may send.
+public class Out {
+    public let conn: Wire
+    let st: Mutex[OutState] = Mutex(OutState())
+    /// set once a write failed or the connection closed
+    public let broken: Atomic[Bool] = Atomic(false)
+    /// the writing task ([Out.startWriter]) and how it is woken
+    let wake: Channel[Bool] = Channel(capacity=1)
+    let writerOn: Atomic[Int] = Atomic(0)
+
+    /// Starts a task that writes what the other tasks add (as grpc-go's writer and
+    /// hyper's connection task do): a task that adds to an idle buffer wakes it instead
+    /// of writing, and the writer takes everything added meanwhile in one write. The
+    /// reader still writes what it held corked itself.
+    public fun startWriter() {
+        let _ = writerOn.add(1)
+        let _ = task.spawnDetached {
+            while let some(_) = self.wake.receive() {
+                self.flushLoop()
+            }
+            let _ = self.writerOn.add(-1)
+        }
+    }
+
+    /// Writes the buffer that this task claimed: through the writer if there is one.
+    fun handOff() {
+        if writerOn.load() > 0 {
+            wake.send(true)
+        } else {
+            flushLoop()
+        }
+    }
+
+    /// Writes the buffer, and what others add meanwhile, if no one else is writing.
+    fun flushLoop() {
+        loop {
+            var chunk: [UInt8] = []
+            let go = st.with { inout s ->
+                if s.buf.isEmpty || s.corked {
+                    s.flushing = false
+                    false
+                } else {
+                    // (`s.buf = …` here would leak the old list with suraes 0.3)
+                    chunk = s.buf
+                    s.buf.clear()
+                    true
+                }
+            }
+            if !go {
+                return
+            }
+            if !broken.load() {
+                if let err(_) = conn.write(chunk) {
+                    broken.store(true)
+                }
+            }
+        }
+    }
+
+    /// Holds the buffer back (the reader, while it handles the frames of one read).
+    public fun cork() {
+        st.with { inout s -> s.corked = true }
+    }
+
+    /// Lets the buffer go, and writes what was held.
+    public fun uncork() {
+        let write = st.with { inout s ->
+            s.corked = false
+            s.claim()
+        }
+        if write {
+            flushLoop()
+        }
+    }
+
+    /// Sends raw frames (settings, pings, window updates, resets).
+    public fun raw(b: [UInt8]) {
+        let write = st.with { inout s ->
+            s.buf.addAll(b)
+            s.claim()
+        }
+        if write {
+            handOff()
+        }
+    }
+
+    /// Opens the peer's window for a new stream.
+    public fun openStream(id: Int) {
+        st.with { inout s -> s.windows[id] = s.initialWindow }
+    }
+
+    /// Forgets a stream's window.
+    public fun closeStream(id: Int) {
+        st.with { inout s ->
+            let _ = s.windows.remove(id)
+            if let some(c) = s.waiters.remove(id) {
+                c.close()
+            }
+        }
+    }
+
+    /// Appends a HEADERS frame (and CONTINUATIONs) for `headers` to `s.buf`.
+    fun headersInto(inout s: OutState, id: Int, headers: [(String, String)], endStream: Bool) {
+        var block: [UInt8] = []
+        s.enc.encode(&block, headers)
+        let flags = if endStream { END_STREAM } else { 0 }
+        if block.count <= s.maxFrame {
+            putHeader(&s.buf, block.count, HEADERS, flags | END_HEADERS, id)
+            s.buf.addAll(block)
+            return
+        }
+        var at = 0
+        var first = true
+        while at < block.count {
+            let n = (block.count - at).min(s.maxFrame)
+            let last = at + n == block.count
+            let kind = if first { HEADERS } else { CONTINUATION }
+            let fl = (if first { flags } else { 0 }) | (if last { END_HEADERS } else { 0 })
+            putHeader(&s.buf, n, kind, fl, id)
+            s.buf.addAll(block[at:at + n])
+            at += n
+            first = false
+        }
+    }
+
+    /// Opens a client's stream: takes the next id (streams must start in the order of
+    /// their ids, so the id is taken where the HEADERS are queued), lets `register` see
+    /// it before any answer can arrive, and queues the HEADERS. They leave with the next
+    /// write ([data] or [flush]). Returns the id, or -1 when the connection is closed or
+    /// out of ids.
+    public fun request(headers: [(String, String)], register: (Int) -> ()) -> Int {
+        var id = -1
+        st.with { inout s ->
+            if !s.closed && s.nextStream < 2147483647 {
+                id = s.nextStream
+                s.nextStream += 2
+                s.windows[id] = s.initialWindow
+                register(id)
+                headersInto(&s, id, headers, false)
+            }
+        }
+        id
+    }
+
+    /// Writes what is queued.
+    public fun flush() {
+        let write = st.with { inout s -> s.claim() }
+        if write {
+            handOff()
+        }
+    }
+
+    /// Sends a HEADERS frame.
+    public fun headers(id: Int, headers: [(String, String)], endStream: Bool) {
+        let write = st.with { inout s ->
+            headersInto(&s, id, headers, endStream)
+            s.claim()
+        }
+        if write {
+            handOff()
+        }
+    }
+
+    /// Sends what fits of `b[at..]` as DATA now; returns how much was sent (all, or
+    /// less when a window is closed).
+    fun dataSome(inout s: OutState, id: Int, b: [UInt8], at: Int, endStream: Bool) -> Int {
+        var sent = 0
+        var w = s.windows.get(id) ?? 0
+        loop {
+            let left = b.count - at - sent
+            let n = left.min(s.connWindow).min(w).min(s.maxFrame)
+            if n <= 0 && left > 0 {
+                break
+            }
+            let last = n == left
+            putHeader(&s.buf, n, DATA, if last && endStream { END_STREAM } else { 0 }, id)
+            s.buf.addAll(b[at + sent:at + sent + n])
+            sent += n
+            s.connWindow -= n
+            w -= n
+            if last {
+                break
+            }
+        }
+        s.windows[id] = w
+        sent
+    }
+
+    /// Sends `b` as DATA on stream `id`, waiting for window when the peer has none left
+    /// (false when the stream or the connection closed meanwhile). `prefix`: frames to
+    /// send first in the same write (the response's HEADERS).
+    public fun data(id: Int, b: [UInt8], endStream: Bool, prefixHeaders: [(String, String)] = [], trailers: [(String, String)] = []) -> Bool {
+        var at = 0
+        var first = true
+        loop {
+            var wait: Channel[Bool]? = nil
+            var done = false
+            let write = st.with { inout s ->
+                if s.closed {
+                    done = true
+                } else {
+                    if first && !prefixHeaders.isEmpty {
+                        headersInto(&s, id, prefixHeaders, false)
+                    }
+                    first = false
+                    if !s.windows.contains(id) {
+                        done = true
+                    } else {
+                        let n = dataSome(&s, id, b, at, endStream && trailers.isEmpty)
+                        at += n
+                        if at == b.count {
+                            if !trailers.isEmpty {
+                                headersInto(&s, id, trailers, true)
+                            }
+                            done = true
+                        } else {
+                            let c: Channel[Bool] = Channel(capacity=1)
+                            s.waiters[id] = c
+                            wait = some(c)
+                        }
+                    }
+                }
+                s.claim()
+            }
+            if write {
+                handOff()
+            }
+            if done {
+                return at == b.count
+            }
+            if let some(c) = wait {
+                if c.receive() == nil {
+                    return false
+                }
+            }
+        }
+        false
+    }
+
+    /// The peer's WINDOW_UPDATE: more window for stream `id` (0: the connection).
+    public fun windowUpdate(id: Int, inc: Int) -> Bool {
+        var ok = true
+        st.with { inout s ->
+            if id == 0 {
+                s.connWindow += inc
+                if s.connWindow > 2147483647 {
+                    ok = false
+                }
+                for (_, c) in s.waiters {
+                    c.send(true)
+                }
+                s.waiters.clear()
+            } else if let some(w) = s.windows.get(id) {
+                s.windows[id] = w + inc
+                if w + inc > 2147483647 {
+                    ok = false
+                }
+                if let some(c) = s.waiters.remove(id) {
+                    c.send(true)
+                }
+            }
+        }
+        ok
+    }
+
+    /// The peer's SETTINGS.
+    public fun settings(pairs: [(Int, Int)]) -> Bool {
+        var ok = true
+        st.with { inout s ->
+            for (id, v) in pairs {
+                if id == S_HEADER_TABLE_SIZE {
+                    s.enc.setMax(v)
+                } else if id == S_INITIAL_WINDOW_SIZE {
+                    if v > 2147483647 {
+                        ok = false
+                    }
+                    let d = v - s.initialWindow
+                    s.initialWindow = v
+                    for (k, w) in s.windows {
+                        s.windows[k] = w + d
+                    }
+                    if d > 0 {
+                        for (_, c) in s.waiters {
+                            c.send(true)
+                        }
+                        s.waiters.clear()
+                    }
+                } else if id == S_MAX_FRAME_SIZE {
+                    if v < 16384 || v > 16777215 {
+                        ok = false
+                    } else {
+                        s.maxFrame = v
+                    }
+                }
+            }
+            putHeader(&s.buf, 0, SETTINGS, ACK, 0)
+        }
+        let write = st.with { inout s -> s.claim() }
+        if write {
+            handOff()
+        }
+        ok
+    }
+
+    /// Marks the connection closed: waiting senders give up, and the writer writes
+    /// what was claimed before and ends.
+    public fun close() {
+        st.with { inout s ->
+            s.closed = true
+            for (_, c) in s.waiters {
+                c.close()
+            }
+            s.waiters.clear()
+        }
+        if writerOn.load() > 0 {
+            wake.close()
+            while writerOn.load() > 0 {
+                time.sleep(0.001)
+            }
+        }
+        broken.store(true)
+    }
+}
+
+/// Reads frames from a connection into one buffer.
+public class FrameReader {
+    public let conn: Wire
+    public buf: [UInt8] = []
+    public pos: Int = 0
+    public maxFrame: Int = 16384
+    readSize: Int = 16384
+
+    /// Whether a whole frame is in the buffer.
+    public fun ready() -> Bool {
+        if buf.count - pos < 9 {
+            return false
+        }
+        let len = (Int(buf[pos]) << 16) | (Int(buf[pos + 1]) << 8) | Int(buf[pos + 2])
+        buf.count - pos >= 9 + len
+    }
+
+    /// Reads more bytes; false when the peer closed or the read failed.
+    public fun fill() -> Bool {
+        if pos > 0 && pos == buf.count {
+            buf.clear()
+            pos = 0
+        } else if pos > 1048576 {
+            buf = buf[pos:]
+            pos = 0
+        }
+        when conn.readInto(&buf, max=readSize) {
+            ok(n) -> {
+                if n == readSize && readSize < 262144 {
+                    readSize *= 2
+                }
+                n > 0
+            }
+            err(_) -> false
+        }
+    }
+
+    /// The next frame (when [ready]): nil for a frame that is too large or malformed.
+    public fun next() -> Frame? {
+        let len = (Int(buf[pos]) << 16) | (Int(buf[pos + 1]) << 8) | Int(buf[pos + 2])
+        let kind = Int(buf[pos + 3])
+        let flags = Int(buf[pos + 4])
+        let stream = get32(buf, pos + 5) & 0x7fffffff
+        var from = pos + 9
+        var to = from + len
+        pos = to
+        if len > maxFrame {
+            return nil
+        }
+        if (kind == DATA || kind == HEADERS) && (flags & PADDED) != 0 {
+            if len < 1 {
+                return nil
+            }
+            let pad = Int(buf[from])
+            from += 1
+            if pad > to - from {
+                return nil
+            }
+            to -= pad
+        }
+        if kind == HEADERS && (flags & PRIORITY_FLAG) != 0 {
+            if to - from < 5 {
+                return nil
+            }
+            from += 5
+        }
+        some(Frame(kind=kind, flags=flags, stream=stream, from=from, to=to))
+    }
+}
