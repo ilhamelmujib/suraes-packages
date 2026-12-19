@@ -21,6 +21,25 @@ GLYPHS = {
     "websocket": '<path d="M14 36H82M66 20L82 36L66 52"/><path d="M86 64H18M34 48L18 64L34 80" stroke-opacity="0.55"/>',
     # indented lines: YAML
     "yaml": '<path d="M14 18H56"/><path d="M32 40H86M32 62H74" stroke-opacity="0.55"/><path d="M14 84H64"/>',
+    # a bucket: object storage
+    "s3": '<path d="M16 26H84L76 86H24Z"/><path d="M16 26C16 36 84 36 84 26" stroke-opacity="0.55"/>',
+    # an arrow into a tray: models downloaded from a hub
+    "hf": '<path d="M50 12V62M30 44L50 64L70 44"/><path d="M16 70V86H84V70" stroke-opacity="0.55"/>',
+    # an envelope: mail
+    "smtp": '<path d="M12 24H88V78H12Z"/><path d="M12 26L50 54L88 26" stroke-opacity="0.55"/>',
+    # a speech bubble: a chat with a model
+    "openai": '<path d="M14 18H86V66H44L26 84V66H14Z"/><path d="M32 36H68M32 50H56" stroke-opacity="0.55"/>',
+    # a point that sends to rings around it: publish and subscribe
+    "mqtt": '<circle cx="24" cy="76" r="6"/><path d="M24 48A28 28 0 0 1 52 76"/>'
+            '<path d="M24 22A54 54 0 0 1 78 76" stroke-opacity="0.55"/>',
+    # a hub with three subjects: a message bus
+    "nats": '<circle cx="50" cy="50" r="10"/><path d="M42 44L22 24M58 44L78 24M50 60V82" stroke-opacity="0.55"/>'
+            '<circle cx="18" cy="20" r="6"/><circle cx="82" cy="20" r="6"/><circle cx="50" cy="88" r="6"/>',
+    # a key: signed tokens
+    "jwt": '<circle cx="32" cy="50" r="18"/><path d="M50 50H90"/><path d="M76 50V66M88 50V62" stroke-opacity="0.55"/>',
+    # a picture: hills and a sun in a frame
+    "image": '<path d="M12 18H88V82H12Z"/><path d="M12 70L38 46L58 64L70 54L88 70" stroke-opacity="0.55"/>'
+             '<circle cx="68" cy="36" r="7"/>',
 }
 
 
