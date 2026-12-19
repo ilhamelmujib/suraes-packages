@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.6 (`RecordReader.hasField`).
+
+- `findAllRecords` and `allRecords` leave a field with a default at its default when the
+  document has no element of its name.
+
 ## 0.3.0
 
 Needs suraes 0.5.

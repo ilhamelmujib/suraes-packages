@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.6 (`RecordReader.hasField`).
+
+- `queryAs` and `records()` leave a field with a default at its default when the result has
+  no column of its name (`Row.hasField`), so a query need not name every column.
+
 ## 0.3.0
 
 Needs suraes 0.5.
