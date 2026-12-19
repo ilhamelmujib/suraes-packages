@@ -1,12 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Needs suraes 0.4.
 
 - **NKey and `.creds` logins.** `connect` and `connectUrl` take `credsFile` (a user JWT and
   its NKey seed, as `nsc` writes them) and `nkeySeed` (`SU…`, a login with an NKey): the
   client signs the server's nonce with ed25519. Checked against keys and signatures made
   by Go's `nkeys`, and against nats-server 2.15 with an NKey user and with an operator,
   an account and a user JWT. Needs suraes 0.4 (`std.crypto.ed25519`).
+- **Base64 and `%xx` escapes come from the standard library.** JetStream message bodies
+  are read with `std.base64` and the login of a `nats://` URL with `url.percentDecode`;
+  the package's own copies are gone. Nothing changes for callers.
 
 ## 0.1.0
 

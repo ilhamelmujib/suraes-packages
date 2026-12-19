@@ -8,10 +8,10 @@
 ## Install
 
 ```sh
-suraes add nats               # or nats@0.1.0
+suraes add nats               # or nats@0.2.0
 ```
 
-With suraes 0.3, which cannot add by name yet:
+nats 0.2 needs suraes 0.4. With suraes 0.3, use nats 0.1.0 (no NKey or `.creds` logins):
 `suraes add nats --git https://github.com/ilhamelmujib/suraes-packages.git --tag nats-v0.1.0 --dir nats`.
 
 ## Quick start
