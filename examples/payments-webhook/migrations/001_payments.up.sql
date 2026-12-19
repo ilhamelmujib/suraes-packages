@@ -2,8 +2,8 @@
 
 create table orders (
     id text primary key,                         -- the invoice number: INV-1001
-    amount bigint not null check (amount > 0),   -- in IDR
-    currency text not null default 'IDR',
+    amount bigint not null check (amount > 0),   -- in cents: 4999 is USD 49.99
+    currency text not null default 'USD',
     status text not null default 'pending',      -- pending, paid, failed, expired, refunded, review
     payment text,                                -- the gateway's id of the payment that paid it
     note text,                                   -- why it waits for a person (status review)

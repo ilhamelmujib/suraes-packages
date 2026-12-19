@@ -49,10 +49,10 @@ export PAYMENTS_WEBHOOK_SECRET=whsec_c2VjcmV0LWZyb20tdGhlLWdhdGV3YXktZGFzaGJvYXJ
 export NATS_URL=nats://127.0.0.1:4222     # without it, changes are only printed
 
 suraes build
-./build/payments_webhook order INV-1001 150000   # an order from the shop's checkout
+./build/payments_webhook order INV-1001 4999     # an order from the shop's checkout: USD 49.99, in cents
 ./build/payments_webhook &                       # serve: webhook endpoint + relay
 ./build/payments_webhook listen &                # another service, listening
-./build/payments_webhook gateway http://127.0.0.1:8090/webhooks/payments INV-1001 150000
+./build/payments_webhook gateway http://127.0.0.1:8090/webhooks/payments INV-1001 4999
 ```
 
 `gateway` plays the payment gateway. It sends five signed webhooks, the way a real
@@ -67,7 +67,7 @@ the refund: refund.succeeded msg_3f2a_2 -> 200 {"outcome":"refunded"}
 ```
 
 Then `listen` prints two messages, `payments.paid` and `payments.refunded`. A single event
-can also be sent on its own: `gateway URL INV-1001 150000 payment.expired`.
+can also be sent on its own: `gateway URL INV-1001 4999 payment.expired`.
 
 | Command | Purpose |
 |---|---|

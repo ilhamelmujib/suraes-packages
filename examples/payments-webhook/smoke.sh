@@ -35,7 +35,7 @@ fail() {
 T=./build/payments_webhook
 $T migrate >"$WORK/log" 2>&1 || fail "migrate"
 INV="INV-SMOKE-$(date +%s)-$$"
-$T order "$INV" 150000 >>"$WORK/log" 2>&1 || fail "order"
+$T order "$INV" 4999 >>"$WORK/log" 2>&1 || fail "order"
 
 if [ -n "${NATS_URL:-}" ]; then
     # a service on the other side, listening before anything happens
@@ -52,7 +52,7 @@ until curl -sf "http://$PAYMENTS_ADDR/health" >/dev/null 2>&1; do
     sleep 0.1
 done
 
-$T gateway "http://$PAYMENTS_ADDR/webhooks/payments" "$INV" 150000 >"$WORK/sent" 2>&1 || fail "gateway: $(cat "$WORK/sent")"
+$T gateway "http://$PAYMENTS_ADDR/webhooks/payments" "$INV" 4999 >"$WORK/sent" 2>&1 || fail "gateway: $(cat "$WORK/sent")"
 expect() {
     grep -q "^$1:.*-> $2" "$WORK/sent" || fail "gateway: $1 is not $2: $(cat "$WORK/sent")"
 }
