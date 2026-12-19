@@ -189,12 +189,80 @@ public struct Context {
 enum Ev {
     headers([(String, String)])
     message([UInt8])
+    /// the bytes of a stream's DATA frames as they came (gRPC framing not taken apart):
+    /// what the client's receiver gets, one chunk for the frames of one read
+    data([UInt8])
     trailers([(String, String)])
+    /// the trailers of a unary answer, with the status OK (the message is in the
+    /// call's `body`)
+    done
     /// the other side sent END_STREAM after its messages
     end
     reset(Int)
     closed(String)
     timeout
+}
+
+/// What the reading task of a client keeps for one call, and shares with the task of the
+/// call. A unary answer's DATA goes to `body` (no event per frame, and the `Ev` that
+/// ends the call is `done`, which has no payload): everything the reader allocated for
+/// a call and the call's task freed would stay on the lists of the reader's worker
+/// (the allocator's lists are per worker), so a client that does many calls would grow;
+/// the calls are reused instead (see [Client.newCall]).
+class Call {
+    let ch: Channel[Ev] = Channel()
+    /// a unary call's wake-ups: 1 the answer is whole (`Ev.done`), 2 another event, in
+    /// `ev` (a number goes through a channel with nothing for the allocator: an `Ev`
+    /// the reader made, freed by the task of the call, would stay on the reader's
+    /// worker)
+    let sig: Channel[Int] = Channel()
+    /// a unary answer: its DATA is gathered in `body`; otherwise a stream, whose DATA
+    /// goes to the receiver in chunks and whose window the receiver gives back
+    let unary: Bool
+    let st: Mutex[CallState] = Mutex(CallState())
+
+    /// Tells the task of the call (from the reader, or the timer).
+    fun deliver(ev: Ev) {
+        if unary {
+            // the first one counts (a timeout and the server's reset can meet)
+            st.with { inout x ->
+                if x.ev == nil {
+                    x.ev = some(ev)
+                }
+            }
+            sig.send(2)
+        } else {
+            ch.send(ev)
+        }
+    }
+
+    /// The answer of a unary call is whole.
+    fun deliverDone() {
+        if unary {
+            sig.send(1)
+        } else {
+            ch.send(Ev.done)
+        }
+    }
+}
+
+/// What the reader gathers of a call (only it and, once the reader's last event for
+/// the call is taken, the task of the call touch it).
+struct CallState {
+    /// the bytes not yet sent (a stream) or all of them (a unary answer)
+    body: [UInt8] = []
+    /// the response HEADERS came
+    seen: Bool = false
+    /// the answer is gzip
+    gz: Bool = false
+    /// the chunk is on the list of chunks to send
+    dirty: Bool = false
+    /// DATA bytes of a unary answer not given back to the window
+    used: Int = 0
+    /// a unary call's event (see `Call.sig`)
+    ev: Ev? = nil
+    /// when the call's deadline passes (`time.now()` seconds), or -1
+    at: Double = -1.0
 }
 
 /// The gRPC frame of a message: compressed flag, length, bytes.
@@ -286,11 +354,86 @@ public class Receiver[T: Message] {
     public let context: Context
     let ended: Atomic[Bool] = Atomic(false)
     let clientSide: Bool
+    /// a client: where the stream's window goes back when the bytes are taken from
+    /// the channel (the reader gives it back for nothing that waits there), and the
+    /// stream
+    let wout: Out? = nil
+    let sid: Int = 0
+    /// a client: the bytes taken from the channel, `buf[at...]` not yet decoded
+    buf: [UInt8] = []
+    at: Int = 0
+    gz: Bool = false
+    /// a client: bytes taken, not yet given back
+    taken: Int = 0
 
     fun finish() {
         if !ended.load() {
             ended.store(true)
             onEnd()
+        }
+    }
+
+    /// Takes what was received from the channel: the window is given back once half
+    /// of it was (as grpc-go's and h2's flow control do).
+    fun took(n: Int) {
+        if let some(o) = wout {
+            taken += n
+            if taken >= h2.OUR_STREAM_WINDOW / 2 {
+                var b: [UInt8] = []
+                h2.putWindowUpdate(&b, sid, taken)
+                o.raw(b)
+                taken = 0
+            }
+        }
+    }
+
+    /// The next whole message of `buf`, decoded: nil when there is not one yet.
+    fun decodeNext() -> Result[T?, Status] {
+        if buf.count - at < 5 {
+            return ok(nil)
+        }
+        let flag = Int(buf[at])
+        let len = h2.get32(buf, at + 1)
+        if len > 4194304 {
+            finish()
+            return err(status(RESOURCE_EXHAUSTED, "a message of {len} bytes (the limit is 4194304)"))
+        }
+        if buf.count - at - 5 < len {
+            return ok(nil)
+        }
+        let from = at + 5
+        at = from + len
+        var res: Result[T, pb.ProtoError] = err(pb.ProtoError.malformed("the compressed flag {flag}"))
+        if flag == 0 {
+            var r = pb.Reader(buf=buf, pos=from, end=from + len)
+            res = T.decodeFrom(&r)
+        } else if flag == 1 {
+            if !gz {
+                finish()
+                return err(status(INTERNAL, "a compressed message without grpc-encoding"))
+            }
+            let m = when compress.gunzip(buf[from:from + len], maxSize=4194304) {
+                ok(x) -> x
+                err(e) -> {
+                    finish()
+                    return err(status(INTERNAL, "gzip: {e.message()}"))
+                }
+            }
+            res = pb.decode[T](m)
+        }
+        if at == buf.count {
+            buf.clear()
+            at = 0
+        } else if at >= 1048576 {
+            buf = buf[at:]
+            at = 0
+        }
+        when res {
+            ok(m) -> ok(some(m))
+            err(e) -> {
+                finish()
+                err(status(INTERNAL, "the message could not be decoded: {e.message()}"))
+            }
         }
     }
 
@@ -301,6 +444,11 @@ public class Receiver[T: Message] {
             return ok(nil)
         }
         loop {
+            if clientSide && buf.count - at >= 5 {
+                if let some(m) = decodeNext()? {
+                    return ok(some(m))
+                }
+            }
             let ev = ch.receive() ?? Ev.closed("the connection closed")
             when ev {
                 .headers(h) -> {
@@ -313,6 +461,20 @@ public class Receiver[T: Message] {
                             finish()
                             return err(e)
                         }
+                        for (n, v) in h {
+                            if n == "grpc-encoding" && v == "gzip" {
+                                gz = true
+                            }
+                        }
+                    }
+                }
+                .data(c) -> {
+                    took(c.count)
+                    if at == buf.count {
+                        buf = c
+                        at = 0
+                    } else {
+                        buf.addAll(c)
                     }
                 }
                 .message(b) -> {
@@ -328,6 +490,10 @@ public class Receiver[T: Message] {
                     finish()
                     let s = statusOf(h) ?? status(INTERNAL, "the trailers have no grpc-status")
                     return if s.code == OK { ok(nil) } else { err(s) }
+                }
+                .done -> {
+                    finish()
+                    return ok(nil)
                 }
                 .end -> {
                     finish()
@@ -988,14 +1154,16 @@ fun finishStream(out: Out, id: Int, started: Bool, r: Result[(), Status], gz: Bo
 
 /// A call waiting for its deadline.
 struct Deadline {
-    ch: Channel[Ev]
+    call: Call
     at: Double
 }
 
 /// A connection to a gRPC server, shared by any number of tasks and calls.
 public class Client {
     let out: Out
-    let calls: Mutex[[Int: Channel[Ev]]] = Mutex([:])
+    let calls: Mutex[[Int: Call]] = Mutex([:])
+    /// unary calls that ended, to be used again
+    let free: Mutex[[Call]] = Mutex([])
     let nextId: Atomic[Int] = Atomic(1)
     let authority: String
     let scheme: String
@@ -1009,11 +1177,45 @@ public class Client {
     /// sent with every call
     public let userAgent: String = "grpc-suraes/0.1.0"
 
+    /// A call for a new stream: a unary one comes from the calls that ended well
+    /// (`give`), with the room for an answer that fits a small message kept.
+    fun newCall(unary: Bool) -> Call {
+        if unary {
+            if let some(c) = free.with({ inout l -> l.removeLast() }) {
+                return c
+            }
+        }
+        let c = Call(unary=unary)
+        if unary {
+            // more than the allocator's small objects: from `malloc`, which any
+            // worker may free
+            c.st.with { inout x -> x.body.reserveCapacity(512) }
+        }
+        c
+    }
+
+    /// Keeps a call whose answer was taken (the reader sent its last event and will
+    /// not touch it again) for the next one.
+    fun give(c: Call) {
+        c.st.with { inout x ->
+            x.body.clear()
+            x.at = -1.0
+            x.seen = false
+            x.gz = false
+            x.used = 0
+        }
+        free.with { inout l ->
+            if l.count < 256 {
+                l.append(c)
+            }
+        }
+    }
+
     /// Opens a stream for a call and queues its request headers.
-    fun open(path: String, opts: CallOptions) -> (Int, Channel[Ev]) {
-        let ch: Channel[Ev] = Channel()
-        let id = out.request(requestHeaders(path, opts), { id -> self.calls.with { inout m -> m[id] = ch } })
-        (id, ch)
+    fun open(path: String, opts: CallOptions, unary: Bool) -> (Int, Call) {
+        let call = newCall(unary)
+        let id = out.request(requestHeaders(path, opts), { id -> self.calls.with { inout m -> m[id] = call } })
+        (id, call)
     }
 
     fun forget(id: Int) {
@@ -1039,11 +1241,17 @@ public class Client {
     }
 
     /// Puts the call under the timer.
-    fun watch(id: Int, ch: Channel[Ev], opts: CallOptions) {
+    fun watch(id: Int, call: Call, opts: CallOptions) {
         if opts.timeout < 0.0 {
             return
         }
-        deadlines.with { inout m -> m[id] = Deadline(ch=ch, at=time.now() + opts.timeout) }
+        let at = call.st.with({ inout x ->
+            if x.at < 0.0 {
+                x.at = time.now() + opts.timeout
+            }
+            x.at
+        })
+        deadlines.with { inout m -> m[id] = Deadline(call=call, at=at) }
         if timerOn.compareSwap(false, true) {
             let _ = running.add(1)
             let _ = task.spawnDetached {
@@ -1076,18 +1284,64 @@ public class Client {
                     h2.putRst(&b, id, h2.CANCEL)
                     out.raw(b)
                     calls.with { inout m -> let _ = m.remove(id) }
-                    x.ch.send(Ev.timeout)
+                    x.call.deliver(Ev.timeout)
                 }
             }
         }
     }
 
-    /// The answer of a call whose request was sent: its one message and status.
-    fun awaitUnary(id: Int, ch: Channel[Ev]) -> Result[[UInt8], Status] {
-        var body: [UInt8]? = nil
-        var res: Result[[UInt8], Status] = err(status(INTERNAL, "no answer"))
+    /// The answer of a unary call: the message in `call.body`, or its status.
+    fun answerOf[O: Message](call: Call) -> Result[O, Status] {
+        let (b, gz) = call.st.with({ inout x -> (x.body, x.gz) })
+        if b.count < 5 {
+            return err(status(INTERNAL, "the answer has no message"))
+        }
+        let flag = Int(b[0])
+        let len = h2.get32(b, 1)
+        if b.count - 5 > len {
+            return err(status(INTERNAL, "a unary answer with two messages"))
+        }
+        if b.count - 5 < len {
+            return err(status(INTERNAL, "the answer is cut short"))
+        }
+        var res: Result[O, pb.ProtoError] = err(pb.ProtoError.malformed("the compressed flag {flag}"))
+        if flag == 0 {
+            var r = pb.Reader(buf=b, pos=5, end=5 + len)
+            res = O.decodeFrom(&r)
+        } else if flag == 1 {
+            if !gz {
+                return err(status(INTERNAL, "a compressed message without grpc-encoding"))
+            }
+            let m = when compress.gunzip(b[5:], maxSize=maxMessage) {
+                ok(x) -> x
+                err(e) -> return err(status(INTERNAL, "gzip: {e.message()}"))
+            }
+            res = pb.decode[O](m)
+        }
+        when res {
+            ok(m) -> ok(m)
+            err(e) -> err(status(INTERNAL, "the answer could not be decoded: {e.message()}"))
+        }
+    }
+
+    /// The answer of a call whose request was sent: its one message and status. `reuse`:
+    /// the call has no deadline, so it may serve another call when it ended well.
+    fun awaitUnary[O: Message](id: Int, call: Call, reuse: Bool) -> Result[O, Status] {
+        var res: Result[O, Status] = err(status(INTERNAL, "no answer"))
+        // the reader sent the last event, and removed the call from its table
+        var last = true
         loop {
-            let ev = ch.receive() ?? Ev.closed("the connection closed")
+            let code = call.sig.receive() ?? 2
+            if code == 1 {
+                res = answerOf[O](call)
+                break
+            }
+            let got = call.st.with({ inout x ->
+                let e = x.ev
+                x.ev = nil
+                e
+            })
+            let ev = got ?? Ev.closed("the connection closed")
             when ev {
                 .headers(h) -> {
                     if let some(s) = statusOf(h) {
@@ -1099,16 +1353,21 @@ public class Client {
                         break
                     }
                 }
-                .message(b) -> {
-                    if body != nil {
-                        res = err(status(INTERNAL, "a unary answer with two messages"))
-                        break
-                    }
-                    body = some(b)
+                .done -> {
+                    res = answerOf[O](call)
+                    break
                 }
                 .trailers(h) -> {
                     let s = statusOf(h) ?? status(INTERNAL, "the trailers have no grpc-status")
-                    res = if s.code != OK { err(s) } else if let some(b) = body { ok(b) } else { err(status(INTERNAL, "the answer has no message")) }
+                    res = if s.code != OK { err(s) } else { answerOf[O](call) }
+                    break
+                }
+                .message(_) -> {
+                    res = err(status(INTERNAL, "an answer in the wrong form"))
+                    break
+                }
+                .data(_) -> {
+                    res = err(status(INTERNAL, "an answer in the wrong form"))
                     break
                 }
                 .end -> {
@@ -1120,16 +1379,23 @@ public class Client {
                     break
                 }
                 .closed(m) -> {
+                    last = false
                     res = err(status(UNAVAILABLE, m))
                     break
                 }
                 .timeout -> {
+                    last = false
                     res = err(status(DEADLINE_EXCEEDED, "the deadline passed"))
                     break
                 }
             }
         }
-        forget(id)
+        if last && reuse {
+            // (the request went out whole, so the connection keeps nothing of the stream)
+            give(call)
+        } else {
+            forget(id)
+        }
         res
     }
 
@@ -1138,20 +1404,21 @@ public class Client {
         if closed.load() || out.broken.load() {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        let (id, ch) = open(path, opts)
+        let call = newCall(true)
+        if opts.timeout >= 0.0 {
+            let at = time.now() + opts.timeout
+            call.st.with { inout x -> x.at = at }
+        }
+        let (id, sent) = out.requestData(requestHeaders(path, opts), { id -> self.calls.with { inout m -> m[id] = call } }, frameMsg(pb.encode(req), opts.gzip))
         if id < 0 {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        watch(id, ch, opts)
-        if !out.data(id, frameMsg(pb.encode(req), opts.gzip), true) {
+        watch(id, call, opts)
+        if !sent {
             forget(id)
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        let b = awaitUnary(id, ch)?
-        when pb.decode[O](b) {
-            ok(m) -> ok(m)
-            err(e) -> err(status(INTERNAL, "the answer could not be decoded: {e.message()}"))
-        }
+        awaitUnary[O](id, call, opts.timeout < 0.0)
     }
 
     /// A call that sends one request and receives a stream.
@@ -1159,16 +1426,16 @@ public class Client {
         if closed.load() || out.broken.load() {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        let (id, ch) = open(path, opts)
+        let (id, call) = open(path, opts, false)
         if id < 0 {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        watch(id, ch, opts)
+        watch(id, call, opts)
         if !out.data(id, frameMsg(pb.encode(req), opts.gzip), true) {
             forget(id)
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        ok(Receiver[O](ch=ch, onEnd={ self.forget(id) }, context=Context(path=path, metadata=[]), clientSide=true))
+        ok(Receiver[O](ch=call.ch, onEnd={ self.forget(id) }, context=Context(path=path, metadata=[]), clientSide=true, wout=some(out), sid=id))
     }
 
     /// A call that sends a stream and receives one answer ([ClientStream.finish]).
@@ -1176,14 +1443,14 @@ public class Client {
         if closed.load() || out.broken.load() {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        let (id, ch) = open(path, opts)
+        let (id, call) = open(path, opts, true)
         if id < 0 {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        watch(id, ch, opts)
+        watch(id, call, opts)
         out.flush()
         let tx = Sender[I](out=out, id=id, server=false, gzip=opts.gzip, context=Context(path=path, metadata=[]))
-        ok(ClientStream[I, O](client=self, id=id, ch=ch, tx=tx))
+        ok(ClientStream[I, O](client=self, id=id, call=call, tx=tx))
     }
 
     /// A call with streams both ways.
@@ -1191,15 +1458,15 @@ public class Client {
         if closed.load() || out.broken.load() {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        let (id, ch) = open(path, opts)
+        let (id, call) = open(path, opts, false)
         if id < 0 {
             return err(status(UNAVAILABLE, "the connection is closed"))
         }
-        watch(id, ch, opts)
+        watch(id, call, opts)
         out.flush()
         let ctx = Context(path=path, metadata=[])
         let tx = Sender[I](out=out, id=id, server=false, gzip=opts.gzip, context=ctx)
-        let rx = Receiver[O](ch=ch, onEnd={ self.forget(id) }, context=ctx, clientSide=true)
+        let rx = Receiver[O](ch=call.ch, onEnd={ self.forget(id) }, context=ctx, clientSide=true, wout=some(out), sid=id)
         ok(BidiStream[I, O](out=out, id=id, tx=tx, rx=rx))
     }
 
@@ -1217,20 +1484,51 @@ public class Client {
         }
     }
 
+    /// Sends the bytes a stream's call has gathered.
+    fun flushCall(c: Call) {
+        if c.unary {
+            return
+        }
+        let chunk = c.st.with({ inout x ->
+            let b = x.body
+            if !b.isEmpty {
+                x.body = []
+            }
+            b
+        })
+        if !chunk.isEmpty {
+            c.ch.send(Ev.data(chunk))
+        }
+    }
+
+    /// The reader's last word for a call: it leaves the table first, so that nothing is
+    /// sent to it after.
+    fun endCall(id: Int, c: Call, ev: Ev) {
+        calls.with { inout m -> let _ = m.remove(id) }
+        c.deliver(ev)
+    }
+
     fun readLoop(rd: FrameReader) {
         let dec = hpack.Decoder()
-        // what each stream has received of a message
-        var partial: [Int: [UInt8]] = [:]
-        var gzipped: Set[Int] = Set()
-        var headersSeen: Set[Int] = Set()
+        // the stream calls with bytes not yet sent: one chunk per call for the frames
+        // of a read
+        var dirty: [Call] = []
         var recvUsed = 0
-        var streamUsed: [Int: Int] = [:]
         var block: [UInt8] = []
         var blockStream = 0
         var blockEnd = false
+        // the call of the frames just before: a stream's HEADERS, DATA and trailers
+        // usually come together
+        var lastId = 0
+        var lastCall: Call? = nil
         var why = "the connection closed"
         loop {
             if !rd.ready() {
+                for c in dirty {
+                    flushCall(c)
+                    c.st.with { inout x -> x.dirty = false }
+                }
+                dirty.clear()
                 if !rd.fill() {
                     break
                 }
@@ -1265,20 +1563,34 @@ public class Client {
                 why = "the server sent GOAWAY"
                 // the calls above its last stream were not handled; the others finish
                 let last = if fr.to - fr.from >= 8 { h2.get32(rd.buf, fr.from) & 0x7fffffff } else { 0 }
+                for c in dirty {
+                    flushCall(c)
+                    c.st.with { inout x -> x.dirty = false }
+                }
+                dirty.clear()
                 calls.with { inout m ->
-                    for (id, ch) in m {
+                    for (id, c) in m {
                         if id > last {
-                            ch.send(Ev.closed("the server sent GOAWAY"))
+                            c.deliver(Ev.closed("the server sent GOAWAY"))
                         }
                     }
                 }
                 closed.store(true)
             } else if fr.kind == h2.RST_STREAM {
                 let code = if fr.to - fr.from == 4 { h2.get32(rd.buf, fr.from) } else { h2.CANCEL }
-                if let some(ch) = calls.with({ inout m -> m.remove(fr.stream) }) {
-                    ch.send(Ev.reset(code))
+                lastId = 0
+                lastCall = nil
+                if let some(c) = calls.with({ inout m -> m.remove(fr.stream) }) {
+                    flushCall(c)
+                    // a server that finds the deadline past resets the stream (CANCEL)
+                    // as the timer of the call may be about to
+                    let at = c.st.with({ inout x -> x.at })
+                    if code == h2.CANCEL && at >= 0.0 && time.now() >= at {
+                        c.deliver(Ev.timeout)
+                    } else {
+                        c.deliver(Ev.reset(code))
+                    }
                 }
-                let _ = partial.remove(fr.stream)
             } else if fr.kind == h2.HEADERS || fr.kind == h2.CONTINUATION {
                 if fr.kind == h2.HEADERS {
                     block = rd.buf[fr.from:fr.to]
@@ -1299,30 +1611,56 @@ public class Client {
                         break
                     }
                 }
-                let ch = calls.with({ inout m -> m.get(id) }) else {
+                var found = lastCall
+                if id != lastId {
+                    found = calls.with({ inout m -> m.get(id) })
+                    lastId = id
+                    lastCall = found
+                }
+                let c = found else {
                     continue
                 }
-                if headersSeen.contains(id) {
-                    ch.send(Ev.trailers(hs))
+                flushCall(c)
+                let seen = c.st.with({ inout x ->
+                    let was = x.seen
+                    x.seen = true
+                    was
+                })
+                if seen {
+                    // the trailers: an answer with the status OK ends without a list
+                    // that the task of the call would free
+                    if grpcCode(hs) == OK {
+                        calls.with { inout m -> let _ = m.remove(id) }
+                        c.deliverDone()
+                        lastId = 0
+                        lastCall = nil
+                    } else {
+                        endCall(id, c, Ev.trailers(hs))
+                        lastId = 0
+                        lastCall = nil
+                    }
+                } else if blockEnd {
+                    // Trailers-Only
+                    endCall(id, c, Ev.headers(hs))
+                    lastId = 0
+                    lastCall = nil
                 } else {
-                    headersSeen.insert(id)
+                    var gz = false
                     for (n, v) in hs {
                         if n == "grpc-encoding" && v == "gzip" {
-                            gzipped.insert(id)
+                            gz = true
                         }
                     }
-                    if blockEnd {
-                        // Trailers-Only
-                        ch.send(Ev.headers(hs))
-                    } else {
-                        ch.send(Ev.headers(hs))
+                    if gz {
+                        c.st.with { inout x -> x.gz = true }
                     }
-                }
-                if blockEnd {
-                    headersSeen.remove(id)
-                    gzipped.remove(id)
-                    let _ = partial.remove(id)
-                    let _ = streamUsed.remove(id)
+                    if !c.unary {
+                        c.ch.send(Ev.headers(hs))
+                    } else if checkResponseHeaders(hs) != nil {
+                        endCall(id, c, Ev.headers(hs))
+                        lastId = 0
+                        lastCall = nil
+                    }
                 }
             } else if fr.kind == h2.DATA {
                 let n = fr.to - fr.from
@@ -1333,45 +1671,73 @@ public class Client {
                     out.raw(b)
                     recvUsed = 0
                 }
-                let ch = calls.with({ inout m -> m.get(fr.stream) }) else {
+                var found = lastCall
+                if fr.stream != lastId {
+                    found = calls.with({ inout m -> m.get(fr.stream) })
+                    lastId = fr.stream
+                    lastCall = found
+                }
+                let c = found else {
                     continue
                 }
-                var buf = partial.remove(fr.stream) ?? []
-                buf.addAll(rd.buf[fr.from:fr.to])
-                let used = (streamUsed.get(fr.stream) ?? 0) + n
-                if used >= h2.OUR_STREAM_WINDOW / 2 && (fr.flags & h2.END_STREAM) == 0 {
-                    var b: [UInt8] = []
-                    h2.putWindowUpdate(&b, fr.stream, used)
-                    out.raw(b)
-                    streamUsed[fr.stream] = 0
-                } else {
-                    streamUsed[fr.stream] = used
-                }
-                when takeMessages(&buf, gzipped.contains(fr.stream), maxMessage) {
-                    ok(ms) -> {
-                        for m in ms {
-                            ch.send(Ev.message(m))
+                let endStream = (fr.flags & h2.END_STREAM) != 0
+                // what the call has gathered, and whether it is new on the list
+                var size = 0
+                var used = 0
+                var listed = true
+                c.st.with { inout x ->
+                    x.body.addAll(rd.buf[fr.from:fr.to])
+                    size = x.body.count
+                    listed = x.dirty
+                    if c.unary {
+                        x.used += n
+                        used = x.used
+                        if used >= h2.OUR_STREAM_WINDOW / 2 {
+                            x.used = 0
                         }
-                    }
-                    err(e) -> {
-                        ch.send(Ev.closed(e.msg))
+                    } else if !listed && !endStream && size < 65536 {
+                        x.dirty = true
                     }
                 }
-                if (fr.flags & h2.END_STREAM) != 0 {
-                    ch.send(Ev.end)
-                    headersSeen.remove(fr.stream)
-                    gzipped.remove(fr.stream)
-                    let _ = streamUsed.remove(fr.stream)
-                } else {
-                    partial[fr.stream] = buf
+                if c.unary {
+                    // the window of a unary answer goes back as it arrives (the
+                    // answer is held by the reader, up to the limit)
+                    if size > maxMessage + 5 {
+                        var b: [UInt8] = []
+                        h2.putRst(&b, fr.stream, h2.CANCEL)
+                        out.raw(b)
+                        endCall(fr.stream, c, Ev.closed("a message over the limit of {maxMessage} bytes"))
+                        lastId = 0
+                        lastCall = nil
+                    } else if endStream {
+                        endCall(fr.stream, c, Ev.end)
+                        lastId = 0
+                        lastCall = nil
+                    } else if used >= h2.OUR_STREAM_WINDOW / 2 {
+                        var b: [UInt8] = []
+                        h2.putWindowUpdate(&b, fr.stream, used)
+                        out.raw(b)
+                    }
+                } else if endStream {
+                    flushCall(c)
+                    endCall(fr.stream, c, Ev.end)
+                    lastId = 0
+                    lastCall = nil
+                } else if size >= 65536 {
+                    flushCall(c)
+                } else if !listed {
+                    dirty.append(c)
                 }
             }
         }
         closed.store(true)
         out.close()
+        for c in dirty {
+            flushCall(c)
+        }
         calls.with { inout m ->
-            for (_, ch) in m {
-                ch.send(Ev.closed(why))
+            for (_, c) in m {
+                c.deliver(Ev.closed(why))
             }
             m.clear()
         }
@@ -1380,11 +1746,21 @@ public class Client {
     }
 }
 
+/// The status in the trailers, -1 when there is none.
+fun grpcCode(h: [(String, String)]) -> Int {
+    for (n, v) in h {
+        if n == "grpc-status" {
+            return v.parseInt().unwrapOr(UNKNOWN)
+        }
+    }
+    -1
+}
+
 /// A call that sends a stream of requests and gets one answer.
 public class ClientStream[I: Message, O: Message] {
     let client: Client
     let id: Int
-    let ch: Channel[Ev]
+    let call: Call
     let tx: Sender[I]
 
     /// Sends one request.
@@ -1393,11 +1769,7 @@ public class ClientStream[I: Message, O: Message] {
     /// Ends the requests and waits for the answer.
     public fun finish() -> Result[O, Status] {
         let _ = tx.out.data(id, [], true)
-        let b = client.awaitUnary(id, ch)?
-        when pb.decode[O](b) {
-            ok(m) -> ok(m)
-            err(e) -> err(status(INTERNAL, "the answer could not be decoded: {e.message()}"))
-        }
+        client.awaitUnary[O](id, call, false)
     }
 }
 

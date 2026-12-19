@@ -80,22 +80,18 @@ trailers. [examples/greeter.sur](examples/greeter.sur) runs both sides in one pr
 ## Benchmarks
 
 <!-- bench:start -->
-First measurements (single runs of 10 to 16 s, Apple M5, macOS, loopback; the median of
-three runs of every workload in [bench/](bench/) follows in [bench/RESULTS.md](bench/RESULTS.md)).
-`helloworld.Greeter.SayHello` under [ghz](https://ghz.sh) as grpc_bench runs it: 50
-connections, 1,000 calls at once, a name of 100 bytes.
+Median of three runs of every workload in [bench/](bench/), Apple M5, macOS, loopback; full tables in [bench/RESULTS.md](bench/RESULTS.md). The machine was shared with other jobs during these runs, so the numbers are noisier than a quiet run. `helloworld.Greeter.SayHello` under [ghz](https://ghz.sh): 50 connections, 1,000 calls at once, a name of 100 bytes.
 
 | Server | calls/s | p50 | p99 | memory |
 |---|---:|---:|---:|---:|
-| suraes, one CPU | **113,097** | **3.9 ms** | **13.7 ms** | **7.2 MB** |
-| tonic (Rust), one thread | 101,271 | 5.2 ms | 16.3 ms | 20.3 MB |
-| grpc-go, `GOMAXPROCS=1` | 89,330 | 8.9 ms | 23.3 ms | not measured |
-| suraes, every core | **106,326** | **4.0 ms** | **15.0 ms** | **10.1 MB** |
-| tonic, every core | 82,729 | 5.1 ms | 31.0 ms | 15.8 MB |
-| grpc-go, every core | 80,242 | 5.7 ms | 26.5 ms | 42.6 MB |
+| suraes, one CPU | 75,320 | 6.4 ms | 22.7 ms | 7.1 MB |
+| tonic, one CPU | 75,874 | 7.6 ms | 21.3 ms | 19.9 MB |
+| grpc-go, one CPU | 63,950 | 12.4 ms | 36.2 ms | 31.9 MB |
+| suraes, every core | 75,732 | 5.7 ms | 21.8 ms | 9.4 MB |
+| tonic, every core | 69,924 | 6.4 ms | 28.6 ms | 16.7 MB |
+| grpc-go, every core | 70,313 | 6.7 ms | 25.1 ms | 39.7 MB |
 
-With every core, ghz itself takes much of the machine, so those rows measure less than
-the servers can do. The client and streaming workloads are not measured yet.
+Client, 300,000 unary calls from 100 tasks over one connection to a grpc-go server: suraes 134,891 calls/s (18 MB), grpc-go 126,976 (35 MB), tonic 42,417. Receiving 2,000,000 streamed replies: suraes 2,176,446 msgs/s in 6 MB, grpc-go 1,318,697 in 24 MB (tonic's client is turned away by grpc-go there). Server streaming is not ahead of tonic in these runs.
 <!-- bench:end -->
 
 ## What it does

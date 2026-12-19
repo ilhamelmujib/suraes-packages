@@ -1,0 +1,2615 @@
+//! An AMQP 0-9-1 client for RabbitMQ (and other brokers of the protocol), in suraes, with no
+//! C library: TCP and TLS, channels, exchanges, queues and bindings, publishing with
+//! publisher confirms and returned messages, consumers with prefetch and acknowledgements,
+//! `basic.get`, transactions, heartbeats, and the notices RabbitMQ adds (consumer
+//! cancellation, blocked connections, `update-secret`).
+//!
+//! ```
+//! import pkg.amqp
+//!
+//! fun main() -> Result[(), Error] {
+//!     let c = amqp.connect("amqp://guest:guest@127.0.0.1:5672/")?
+//!     let ch = c.channel()?
+//!     let q = ch.queueDeclare("hello")?
+//!     ch.publish("", q.name, "hi".bytes())?
+//!     let cons = ch.consume(q.name)?
+//!     let d = cons.next()?
+//!     print(d.text())                      // hi
+//!     d.ack()?
+//!     c.close()
+//!     ok(())
+//! }
+//! ```
+//!
+//! A [Connection] and its [AmqpChannel]s are safe to share between tasks. One task of the
+//! connection reads what the broker sends and hands each delivery to its [Consumer] (in
+//! batches); what the channels send is gathered in one buffer that another task writes in large
+//! pieces, so many small messages cost few system calls. The writer sends heartbeats when the
+//! connection is quiet, and the reader finds a broker that has gone silent.
+//!
+//! Not supported: reconnecting (a lost connection ends its channels and consumers with an
+//! error: make a new one), client certificates in TLS and the `EXTERNAL` mechanism (`std.tls`
+//! has none yet), and AMQP 1.0.
+
+import std.fs
+import std.net
+import std.task
+import std.task.{Mutex, Atomic}
+import std.time
+import std.tls
+import std.x509
+import frame
+import frame.{Value, Props, Args, put8, put16, put32, put64, putShort, putShortBytes, putLong, putTable, putProps, set32, methodStart, methodEmpty, frameEnd, frameStart, get32, get16}
+import url
+import pipe.{Pipe}
+
+const OPEN = 1
+const CLOSING = 2
+const CLOSED = 3
+
+/// Bytes gathered before a publisher writes them out itself.
+const FLUSH_AT = 262144
+/// How much a read takes at most (the first reads take less: it grows while reads fill it).
+const READ_SIZE = 262144
+const READ_START = 16384
+/// The longest the reader waits for bytes before it looks at the clock.
+const IDLE_WAIT = 0.25
+/// How many times a waiter looks at its channel before it sleeps on it.
+const SPIN_POLLS = 200
+
+// notes in a consumer's queue
+const D_MSG = 0
+const D_TIMEOUT = 1
+const D_CLOSED = 2
+
+// what a reply is
+const R_METHOD = 0
+/// the channel or connection was closed (`code`, `text`)
+const R_CLOSED = 1
+
+/// The reply codes of AMQP 0-9-1.
+public const REPLY_SUCCESS = 200
+public const CONTENT_TOO_LARGE = 311
+public const NO_ROUTE = 312
+public const NO_CONSUMERS = 313
+public const CONNECTION_FORCED = 320
+public const INVALID_PATH = 402
+public const ACCESS_REFUSED = 403
+public const NOT_FOUND = 404
+public const RESOURCE_LOCKED = 405
+public const PRECONDITION_FAILED = 406
+public const FRAME_ERROR = 501
+public const SYNTAX_ERROR = 502
+public const COMMAND_INVALID = 503
+public const CHANNEL_ERROR = 504
+public const UNEXPECTED_FRAME = 505
+public const RESOURCE_ERROR = 506
+public const NOT_ALLOWED = 530
+public const NOT_IMPLEMENTED = 540
+public const INTERNAL_ERROR = 541
+
+/// What can go wrong talking to an AMQP broker.
+public enum AmqpError: Error {
+    /// The broker could not be reached, or the handshake failed.
+    connect(String)
+    /// The broker refused the login (wrong user or password, no access to the vhost).
+    auth(String)
+    /// The broker closed the connection: the reply code and text.
+    connectionClosed(Int, String)
+    /// The broker closed the channel, after a failed method: the reply code (404 not found,
+    /// 405 resource locked, 406 precondition failed, 403 access refused…), its text, and the
+    /// method that failed (`queue.declare`), or `""`.
+    channelClosed(Int, String, String)
+    /// The connection failed.
+    io(String)
+    /// The broker sent bytes that are not AMQP 0-9-1, or broke a rule of the protocol.
+    protocol(String)
+    /// Nothing came in time.
+    timeout
+    /// The connection, channel or consumer is closed (by this side).
+    closed(String)
+    /// The broker refused a published message (a `basic.nack` of publisher confirms).
+    nacked(Int)
+    /// An argument that is not allowed.
+    invalid(String)
+
+    /// The text of the error.
+    fun message() -> String = when self {
+        .connect(m) -> "amqp: cannot connect: {m}"
+        .auth(m) -> "amqp: login refused: {m}"
+        .connectionClosed(c, m) -> "amqp: the broker closed the connection: {m} (code {c})"
+        .channelClosed(c, m, meth) -> if meth == "" { "amqp: the broker closed the channel: {m} (code {c})" } else {
+            "amqp: the broker closed the channel: {m} (code {c}, in {meth})"
+        }
+        .io(m) -> "amqp: {m}"
+        .protocol(m) -> "amqp: protocol error: {m}"
+        .timeout -> "amqp: timeout"
+        .closed(m) -> "amqp: closed: {m}"
+        .nacked(tag) -> "amqp: the broker refused message {tag} (nack)"
+        .invalid(m) -> "amqp: {m}"
+    }
+
+    /// The reply code of the broker (404, 406…), or 0 when the error has none.
+    public fun code() -> Int = when self {
+        .connectionClosed(c, _) -> c
+        .channelClosed(c, _, _) -> c
+        .auth(_) -> ACCESS_REFUSED
+        else -> 0
+    }
+}
+
+// ---------- messages ----------
+
+/// How a delivery finds its channel (for its `ack`): the connection, weakly, and the
+/// channel's number.
+class ChanRef {
+    let conn: weak Connection?
+    let id: Int
+
+    fun channel() -> AmqpChannel? {
+        let c = self.conn else { return nil }
+        c.channelOf(self.id)
+    }
+}
+
+/// A message the broker delivered to a [Consumer] or answered a [AmqpChannel.get] with.
+public struct Delivery {
+    /// the consumer it was delivered to (`""` for [AmqpChannel.get])
+    public consumerTag: String = ""
+    /// its number on the channel, for [Delivery.ack] and [AmqpChannel.ack]
+    public deliveryTag: Int = 0
+    /// the broker delivered it before and it was not acknowledged
+    public redelivered: Bool = false
+    /// the exchange it was published to (`""`: the default exchange)
+    public exchange: String = ""
+    /// the routing key it was published with
+    public routingKey: String = ""
+    /// for [AmqpChannel.get]: how many messages are left in the queue
+    public messageCount: Int = 0
+    public props: Props = Props()
+    public body: [UInt8] = []
+    chan: ChanRef? = nil
+    note: Int = D_MSG
+
+    /// The body as text (`""` when it is not UTF-8).
+    public fun text() -> String = net.text(self.body) ?? ""
+
+    /// Acknowledges this message (and, with `multiple`, every earlier one of its channel).
+    public fun ack(multiple: Bool = false) -> Result[(), AmqpError] {
+        let c = self.chan?.channel() else { return err(AmqpError.closed("the channel is gone")) }
+        c.ack(self.deliveryTag, multiple=multiple)
+    }
+
+    /// Refuses this message: the broker requeues it (`requeue`) or drops it (or dead-letters it).
+    public fun nack(multiple: Bool = false, requeue: Bool = true) -> Result[(), AmqpError] {
+        let c = self.chan?.channel() else { return err(AmqpError.closed("the channel is gone")) }
+        c.nack(self.deliveryTag, multiple=multiple, requeue=requeue)
+    }
+
+    /// Refuses this message alone (`basic.reject`).
+    public fun reject(requeue: Bool = true) -> Result[(), AmqpError] {
+        let c = self.chan?.channel() else { return err(AmqpError.closed("the channel is gone")) }
+        c.reject(self.deliveryTag, requeue=requeue)
+    }
+}
+
+/// A message published with `mandatory` that no queue took: the broker returned it.
+public struct Returned {
+    /// 312 (no route) or 313 (no consumers)
+    public replyCode: Int
+    public replyText: String
+    public exchange: String
+    public routingKey: String
+    public props: Props
+    public body: [UInt8]
+
+    /// The body as text (`""` when it is not UTF-8).
+    public fun text() -> String = net.text(self.body) ?? ""
+}
+
+/// What `queue.declare` answered.
+public struct QueueInfo {
+    /// the queue's name (the broker's choice when it was declared with `""`)
+    public name: String
+    /// the messages ready in it
+    public messages: Int
+    /// its consumers
+    public consumers: Int
+}
+
+/// The broker as it described itself when the connection opened.
+public struct ServerInfo {
+    /// `product`, `version`, `platform`, `capabilities`… of the broker
+    public properties: [(String, Value)] = []
+    /// the frame size in use (bytes)
+    public frameMax: Int = 131072
+    /// the most channels the connection may open
+    public channelMax: Int = 2047
+    /// the heartbeat interval in use, in seconds (0: none)
+    public heartbeat: Int = 0
+
+    /// `version` of the broker: `"4.1.0"`.
+    public fun version() -> String = frame.lookup(self.properties, "version")?.text() ?? ""
+
+    /// Whether the broker announced the capability `name` (`publisher_confirms`, …).
+    public fun capability(name: String) -> Bool {
+        let caps = frame.lookup(self.properties, "capabilities")?.entries() ?? []
+        frame.lookup(caps, name)?.boolean() ?? false
+    }
+}
+
+/// A reply to a method, or why none will come.
+struct Reply {
+    kind: Int = R_METHOD
+    method: Int = 0
+    args: [UInt8] = []
+    code: Int = 0
+    text: String = ""
+    failed: String = ""
+    msg: Delivery? = nil
+}
+
+fun argsOf(r: Reply) -> Args = Args(b=r.args, pos=0, end=r.args.count)
+
+/// A text in a lock.
+class StrBox {
+    s: String = ""
+}
+
+// ---------- the connection's sockets ----------
+
+/// The socket, and the TLS session over it.
+class Io {
+    sec: tls.TlsConn? = nil
+    /// the bytes being written (swapped with the out buffer, so neither is copied)
+    wbuf: [UInt8] = []
+    conn: net.Conn? = nil
+
+    fun write(bytes: [UInt8]) -> Result[(), Error] {
+        when self.sec {
+            some(t) -> t.write(bytes)
+            nil -> when self.conn {
+                some(c) -> c.write(bytes)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    /// Without waiting: what came, added to `target`; `nil` when nothing did, 0 at the end.
+    fun tryRead(inout target: [UInt8], max: Int) -> Result[Int?, Error] {
+        when self.sec {
+            some(t) -> t.tryReadInto(&target, max=max)
+            nil -> when self.conn {
+                some(c) -> c.tryReadInto(&target, max=max)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    /// Waits for bytes and adds them to `buf`; 0 when the connection ended.
+    fun readBlocking(inout buf: [UInt8]) -> Result[Int, Error] {
+        when self.sec {
+            some(t) -> t.readInto(&buf, max=READ_START)
+            nil -> when self.conn {
+                some(c) -> c.readInto(&buf, max=READ_START)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    fun shutdown() {
+        if let some(c) = self.conn {
+            c.shutdown()
+        }
+    }
+
+    fun close() {
+        if let some(t) = self.sec {
+            t.close()
+        }
+        if let some(c) = self.conn {
+            c.close()
+        }
+    }
+}
+
+/// The out buffer of a connection: what the channels have to send.
+class Out {
+    buf: [UInt8] = []
+    /// the writer has been woken and has not taken the buffer yet
+    kicked: Bool = false
+
+    /// Swaps the out buffer with `w` (empty): the caller writes what was gathered.
+    fun exchange(inout w: [UInt8]) {
+        let t = self.buf
+        self.buf = w
+        w = t
+        self.kicked = false
+    }
+
+    /// True when the caller must wake the writer.
+    fun needKick() -> Bool {
+        if self.kicked {
+            return false
+        }
+        self.kicked = true
+        true
+    }
+}
+
+/// A waiter for a note, given up on at its deadline by the timer task.
+struct Waiter {
+    let ch: Pipe[[Delivery]]
+    deadline: Double
+}
+
+struct IntWaiter {
+    let ch: Pipe[Int]
+    deadline: Double
+}
+
+// ---------- publisher confirms ----------
+
+/// The confirms of a channel in confirm mode.
+class Confirms {
+    on: Bool = false
+    /// the number of the last message published
+    published: Int = 0
+    /// every message up to this one is confirmed (acked or nacked)
+    low: Int = 0
+    /// confirmed messages above `low`, out of order: true for a nack
+    above: [Int: Bool] = [:]
+    /// the nacked messages not yet asked about by [AmqpChannel.publishConfirmed]
+    nackedTags: [Int: Bool] = [:]
+    /// nacks since the last [AmqpChannel.waitConfirms]
+    nacks: Int = 0
+    /// who waits until `low` reaches a number
+    waiters: [(Int, Pipe[Int])] = []
+    /// the most unconfirmed messages (0: no limit)
+    window: Int = 0
+    /// why the channel ended, once it has
+    failed: String = ""
+
+    /// Takes a confirm from the broker.
+    fun confirm(tag: Int, multiple: Bool, nack: Bool) {
+        if multiple {
+            if nack {
+                var t = self.low + 1
+                while t <= tag {
+                    if !self.above.containsKey(t) {
+                        self.nackedTags[t] = true
+                        self.nacks += 1
+                    }
+                    t += 1
+                }
+            }
+            if tag > self.low {
+                self.low = tag
+            }
+        } else if tag > self.low {
+            if nack {
+                self.nackedTags[tag] = true
+                self.nacks += 1
+            }
+            if tag == self.low + 1 {
+                self.low = tag
+            } else {
+                self.above[tag] = nack
+            }
+        }
+        if !self.above.isEmpty {
+            loop {
+                let next = self.low + 1
+                if self.above.remove(next) == nil {
+                    break
+                }
+                self.low = next
+            }
+            // entries at or below `low` (a multiple confirm passed them)
+            if !self.above.isEmpty {
+                var gone: [Int] = []
+                for (k, _) in self.above {
+                    if k <= self.low {
+                        gone.append(k)
+                    }
+                }
+                for k in gone {
+                    self.above.remove(k)
+                }
+            }
+        }
+    }
+
+    /// The waiters whose number is confirmed now, taken out of the list.
+    fun due() -> [Pipe[Int]] {
+        var out: [Pipe[Int]] = []
+        if self.waiters.isEmpty {
+            return out
+        }
+        var keep: [(Int, Pipe[Int])] = []
+        for (n, ch) in self.waiters {
+            if n <= self.low || self.failed != "" {
+                out.append(ch)
+            } else {
+                keep.append((n, ch))
+            }
+        }
+        self.waiters = keep
+        out
+    }
+}
+
+// ---------- consumers ----------
+
+/// The batch of deliveries a taker is going through.
+class Local {
+    items: [Delivery] = []
+    pos: Int = 0
+
+    fun set(b: [Delivery]) {
+        self.items = b
+        self.pos = 1
+    }
+
+    fun next() -> Delivery? {
+        if self.pos >= self.items.count {
+            return nil
+        }
+        let m = self.items[self.pos]
+        self.pos += 1
+        if self.pos >= self.items.count {
+            self.items = []
+            self.pos = 0
+        }
+        some(m)
+    }
+
+    fun left() -> Int = self.items.count - self.pos
+}
+
+/// The messages of one `basic.consume`: take them with [Consumer.next].
+public class Consumer {
+    /// the consumer tag (the broker's choice when none was given)
+    public let tag: String
+    /// the queue consumed from
+    public let queue: String
+    /// the broker does not wait for acknowledgements
+    public let autoAck: Bool
+    let chan: weak AmqpChannel?
+    /// batches of deliveries from the reader, and what the taker has of the batch it took
+    let ch: Pipe[[Delivery]] = Pipe()
+    local: Mutex[Local] = Mutex(Local())
+    pending: Atomic[Int] = Atomic(0)
+    delivered: Atomic[Int] = Atomic(0)
+    done: Atomic[Bool] = Atomic(false)
+    /// the reader has sent its last note
+    ended: Atomic[Bool] = Atomic(false)
+    why: Mutex[StrBox] = Mutex(StrBox())
+
+    /// The next message, waiting at most `timeout` seconds (negative: for ever).
+    ///
+    /// @return the message, `err(.timeout)`, or an error once the consumer has ended (cancelled
+    ///   by [Consumer.cancel] or the broker, or its channel closed) and its messages are taken.
+    public fun next(timeout: Double = -1.0) -> Result[Delivery, AmqpError] {
+        let m = self.pull(timeout)
+        if m.note == D_MSG {
+            return ok(m)
+        }
+        if m.note == D_TIMEOUT {
+            return err(AmqpError.timeout)
+        }
+        err(self.endError())
+    }
+
+    /// The next message if one is waiting, without waiting.
+    public fun tryNext() -> Delivery? {
+        let m = self.pull(0.0)
+        if m.note == D_MSG {
+            return some(m)
+        }
+        nil
+    }
+
+    /// Up to `max` messages at once: waits (at most `timeout` seconds; negative: for ever) for
+    /// the first, then takes the others that are already here.
+    public fun nextBatch(max: Int = 1000, timeout: Double = -1.0) -> Result[[Delivery], AmqpError] {
+        var out: [Delivery] = []
+        let first = self.next(timeout)?
+        out.append(first)
+        while out.count < max {
+            let m = self.pull(0.0)
+            if m.note != D_MSG {
+                break
+            }
+            out.append(m)
+        }
+        ok(out)
+    }
+
+    /// Calls `handler` with each message, in order, until the consumer ends or `timeout`
+    /// seconds pass without one (negative: for ever); returns how many it handled.
+    public fun forEach(timeout: Double, handler: (Delivery) -> ()) -> Int {
+        var n = 0
+        loop {
+            let m = self.pull(timeout)
+            if m.note != D_MSG {
+                break
+            }
+            handler(m)
+            n += 1
+        }
+        n
+    }
+
+    /// Stops the consumer (`basic.cancel`): the broker sends no more, and [Consumer.next] returns
+    /// the messages already here and then an error. Unacknowledged messages stay with the
+    /// channel until they are acknowledged or the channel closes.
+    public fun cancel() -> Result[(), AmqpError] {
+        if self.done.load() || self.ended.load() {
+            return ok(())
+        }
+        let c = self.chan else { return err(AmqpError.closed("the channel is gone")) }
+        c.cancelConsumer(self.tag)
+    }
+
+    /// How many messages are waiting to be taken.
+    public fun pendingCount() -> Int = self.pending.load() + self.local.with { l -> l.left() }
+
+    /// How many messages the consumer has been given.
+    public fun received() -> Int = self.delivered.load()
+
+    /// Whether the consumer has ended and its messages are taken.
+    public fun isClosed() -> Bool = self.done.load()
+
+    fun endError() -> AmqpError {
+        let w = self.why.with { b -> b.s }
+        if w == "" {
+            return AmqpError.closed("consumer {self.tag} is cancelled")
+        }
+        AmqpError.closed("consumer {self.tag}: {w}")
+    }
+
+    /// Takes a message or a note: from the batch in hand, or the next one.
+    fun pull(timeout: Double) -> Delivery {
+        let have = self.local.with { inout l -> l.next() }
+        if let some(m) = have {
+            if m.note == D_CLOSED {
+                self.done.store(true)
+            }
+            return m
+        }
+        if self.done.load() {
+            return Delivery(note=D_CLOSED)
+        }
+        var batch: [Delivery] = []
+        var found = false
+        if let some(x) = self.ch.poll() {
+            batch = x
+            found = true
+        }
+        if !found {
+            if timeout == 0.0 {
+                return Delivery(note=D_TIMEOUT)
+            }
+            // a message often comes within a few tens of microseconds: look before sleeping
+            var polls = 0
+            while polls < SPIN_POLLS && !found {
+                if let some(x) = self.ch.poll() {
+                    batch = x
+                    found = true
+                }
+                polls += 1
+            }
+        }
+        if !found {
+            batch = self.wait(timeout)
+        }
+        if batch.isEmpty {
+            self.done.store(true)
+            return Delivery(note=D_CLOSED)
+        }
+        var n = 0
+        for m in batch {
+            if m.note == D_MSG {
+                n += 1
+            }
+        }
+        if n > 0 {
+            let _ = self.pending.add(0 - n)
+        }
+        let first = batch[0]
+        if first.note == D_TIMEOUT {
+            return first
+        }
+        if batch.count > 1 {
+            self.local.with { inout l -> l.set(batch) }
+        }
+        if first.note == D_CLOSED {
+            self.done.store(true)
+        }
+        first
+    }
+
+    fun wait(timeout: Double) -> [Delivery] {
+        if timeout < 0.0 {
+            return self.ch.receive() ?? []
+        }
+        let c = self.chan else { return [] }
+        let conn = c.conn else { return [] }
+        conn.waitBatch(self.ch, timeout)
+    }
+
+    /// Hands a batch from the reader.
+    fun give(batch: [Delivery]) {
+        let _ = self.pending.add(batch.count)
+        let _ = self.delivered.add(batch.count)
+        self.ch.send(batch)
+    }
+
+    /// The last note: no more messages come (once).
+    fun end(why: String) {
+        if self.ended.compareSwap(false, true) {
+            if why != "" {
+                self.why.with { inout b -> b.s = why }
+            }
+            self.ch.send([Delivery(note=D_CLOSED)])
+        }
+    }
+}
+
+// ---------- channels ----------
+
+/// A channel of a [Connection]: the methods of AMQP are called on it. A failed method (a queue
+/// that does not exist, arguments that differ from an existing queue's) closes the channel, as
+/// the protocol says: [AmqpError.channelClosed] tells why, and the channel can no longer be
+/// used. Open another one.
+public class AmqpChannel {
+    /// its number on the connection
+    public let id: Int
+    let conn: weak Connection?
+    /// one method waits for its reply at a time
+    rpc: Mutex[Int] = Mutex(0)
+    let replies: Pipe[Reply] = Pipe()
+    state: Atomic[Int] = Atomic(OPEN)
+    why: Mutex[Reply] = Mutex(Reply())
+    consumers: Mutex[[String: Consumer]] = Mutex([:])
+    consumerSeq: Atomic[Int] = Atomic(0)
+    confirms: Mutex[Confirms] = Mutex(Confirms())
+    flowActive: Atomic[Bool] = Atomic(true)
+    returnsOn: Atomic[Bool] = Atomic(false)
+    let returned: Pipe[Returned] = Pipe()
+    /// the frames of the last exchange and routing key published to (the next publish is
+    /// likely the same)
+    pubKey: Mutex[PubKey] = Mutex(PubKey())
+    let ref: ChanRef
+
+    /// Whether the channel can be used.
+    public fun isOpen() -> Bool = self.state.load() == OPEN
+
+    /// Why the channel ended: the error, or `nil` while it is open.
+    public fun closeReason() -> AmqpError? {
+        if self.state.load() == OPEN {
+            return nil
+        }
+        some(self.endError())
+    }
+
+    fun endError() -> AmqpError {
+        let r = self.why.with { w -> w }
+        if r.kind == R_CLOSED && r.code != 0 {
+            return AmqpError.channelClosed(r.code, r.text, if r.method != 0 { frame.methodName(r.method) } else { "" })
+        }
+        if r.failed != "" {
+            return AmqpError.io(r.failed)
+        }
+        AmqpError.closed("channel {self.id} is closed")
+    }
+
+    fun connection() -> Result[Connection, AmqpError] {
+        let c = self.conn else { return err(AmqpError.closed("the connection is gone")) }
+        ok(c)
+    }
+
+    /// Sends a method and waits for its reply, one of `expect`.
+    fun call(bytes: [UInt8], expect: Int, expect2: Int = -1) -> Result[Reply, AmqpError] {
+        let c = self.connection()?
+        let r = self.rpc.with { inout _ ->
+            if self.state.load() != OPEN {
+                return Reply(kind=R_CLOSED, failed="closed")
+            }
+            // the caller waits for the answer: written here, not by the writer task (one task
+            // switch less on each call)
+            if !c.sendNow(bytes) {
+                return Reply(kind=R_CLOSED, failed="the connection is closed")
+            }
+            self.replies.receive() ?? Reply(kind=R_CLOSED, failed="the connection is closed")
+        }
+        if r.kind == R_CLOSED {
+            return err(self.endError())
+        }
+        if r.method != expect && r.method != expect2 {
+            return err(AmqpError.protocol("{frame.methodName(r.method)} came in answer to a call that expects {frame.methodName(expect)}"))
+        }
+        ok(r)
+    }
+
+    /// Sends bytes that have no reply.
+    fun cast(bytes: [UInt8]) -> Result[(), AmqpError] {
+        if self.state.load() != OPEN {
+            return err(self.endError())
+        }
+        let c = self.connection()?
+        if !c.send(bytes) {
+            return err(c.endError())
+        }
+        ok(())
+    }
+
+    // ----- exchanges -----
+
+    /// Declares an exchange: makes it, or checks that the one there is the same.
+    ///
+    /// @param kind `direct`, `fanout`, `topic`, `headers`, or a plugin's type.
+    /// @param durable it survives a restart of the broker.
+    /// @param autoDelete it goes when its last binding goes.
+    /// @param internal only other exchanges publish to it.
+    /// @param passive only check that it exists (404 closes the channel when it does not).
+    /// @param args optional arguments (`alternate-exchange`, …).
+    public fun exchangeDeclare(name: String, kind: String = "direct", durable: Bool = false, autoDelete: Bool = false,
+        internal: Bool = false, passive: Bool = false, args: [(String, Value)] = []) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.EXCHANGE_DECLARE)
+        put16(&b, 0)
+        putShort(&b, name)
+        putShort(&b, kind)
+        put8(&b, bitsOf([passive, durable, autoDelete, internal, false]))
+        putTable(&b, args)
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.EXCHANGE_DECLARE_OK)?
+        ok(())
+    }
+
+    /// Deletes an exchange (`ifUnused`: only when it has no bindings).
+    public fun exchangeDelete(name: String, ifUnused: Bool = false) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.EXCHANGE_DELETE)
+        put16(&b, 0)
+        putShort(&b, name)
+        put8(&b, bitsOf([ifUnused, false]))
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.EXCHANGE_DELETE_OK)?
+        ok(())
+    }
+
+    /// Binds the exchange `destination` to `source`: messages of `source` that match `key` go
+    /// to `destination` too (a RabbitMQ extension).
+    public fun exchangeBind(destination: String, source: String, key: String = "", args: [(String, Value)] = []) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.EXCHANGE_BIND)
+        put16(&b, 0)
+        putShort(&b, destination)
+        putShort(&b, source)
+        putShort(&b, key)
+        put8(&b, 0)
+        putTable(&b, args)
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.EXCHANGE_BIND_OK)?
+        ok(())
+    }
+
+    /// Removes a binding made by [AmqpChannel.exchangeBind].
+    public fun exchangeUnbind(destination: String, source: String, key: String = "", args: [(String, Value)] = []) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.EXCHANGE_UNBIND)
+        put16(&b, 0)
+        putShort(&b, destination)
+        putShort(&b, source)
+        putShort(&b, key)
+        put8(&b, 0)
+        putTable(&b, args)
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.EXCHANGE_UNBIND_OK)?
+        ok(())
+    }
+
+    // ----- queues -----
+
+    /// Declares a queue: makes it, or checks that the one there is the same.
+    ///
+    /// @param name `""`: the broker names a new queue ([QueueInfo.name]).
+    /// @param durable it survives a restart of the broker.
+    /// @param exclusive only this connection uses it, and it goes when the connection does.
+    /// @param autoDelete it goes when its last consumer is cancelled.
+    /// @param passive only check that it exists (404 closes the channel when it does not).
+    /// @param args optional arguments: `x-queue-type` (`quorum`, `stream`), `x-message-ttl`,
+    ///   `x-max-length`, `x-dead-letter-exchange`, …
+    public fun queueDeclare(name: String = "", durable: Bool = false, exclusive: Bool = false, autoDelete: Bool = false,
+        passive: Bool = false, args: [(String, Value)] = []) -> Result[QueueInfo, AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.QUEUE_DECLARE)
+        put16(&b, 0)
+        putShort(&b, name)
+        put8(&b, bitsOf([passive, durable, exclusive, autoDelete, false]))
+        putTable(&b, args)
+        frameEnd(&b, at)
+        let r = self.call(b, frame.QUEUE_DECLARE_OK)?
+        var a = argsOf(r)
+        let qn = a.shortstr()
+        let msgs = a.long()
+        let cons = a.long()
+        if a.bad {
+            return err(AmqpError.protocol("a short queue.declare-ok"))
+        }
+        ok(QueueInfo(name=qn, messages=msgs, consumers=cons))
+    }
+
+    /// Binds a queue to an exchange: messages of `exchange` that match `key` (and `args`, for a
+    /// headers exchange) go to the queue.
+    public fun queueBind(queue: String, exchange: String, key: String = "", args: [(String, Value)] = []) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.QUEUE_BIND)
+        put16(&b, 0)
+        putShort(&b, queue)
+        putShort(&b, exchange)
+        putShort(&b, key)
+        put8(&b, 0)
+        putTable(&b, args)
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.QUEUE_BIND_OK)?
+        ok(())
+    }
+
+    /// Removes a binding made by [AmqpChannel.queueBind].
+    public fun queueUnbind(queue: String, exchange: String, key: String = "", args: [(String, Value)] = []) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.QUEUE_UNBIND)
+        put16(&b, 0)
+        putShort(&b, queue)
+        putShort(&b, exchange)
+        putShort(&b, key)
+        putTable(&b, args)
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.QUEUE_UNBIND_OK)?
+        ok(())
+    }
+
+    /// Removes the ready messages of a queue; returns how many.
+    public fun queuePurge(name: String) -> Result[Int, AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.QUEUE_PURGE)
+        put16(&b, 0)
+        putShort(&b, name)
+        put8(&b, 0)
+        frameEnd(&b, at)
+        let r = self.call(b, frame.QUEUE_PURGE_OK)?
+        var a = argsOf(r)
+        ok(a.long())
+    }
+
+    /// Deletes a queue (`ifUnused`: only without consumers; `ifEmpty`: only when empty);
+    /// returns how many messages it had.
+    public fun queueDelete(name: String, ifUnused: Bool = false, ifEmpty: Bool = false) -> Result[Int, AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.QUEUE_DELETE)
+        put16(&b, 0)
+        putShort(&b, name)
+        put8(&b, bitsOf([ifUnused, ifEmpty, false]))
+        frameEnd(&b, at)
+        let r = self.call(b, frame.QUEUE_DELETE_OK)?
+        var a = argsOf(r)
+        ok(a.long())
+    }
+
+    // ----- consuming -----
+
+    /// How many messages (and bytes, 0: no limit) the broker sends before it waits for
+    /// acknowledgements: for the consumers made after this call on this channel, or, with
+    /// `global`, shared by all of them (RabbitMQ's meaning).
+    public fun qos(prefetchCount: Int, prefetchSize: Int = 0, global: Bool = false) -> Result[(), AmqpError] {
+        if prefetchCount < 0 || prefetchCount > 65535 {
+            return err(AmqpError.invalid("prefetchCount {prefetchCount}: it is 0 to 65535"))
+        }
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_QOS)
+        put32(&b, prefetchSize)
+        put16(&b, prefetchCount)
+        put8(&b, if global { 1 } else { 0 })
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.BASIC_QOS_OK)?
+        ok(())
+    }
+
+    /// Starts a consumer on a queue.
+    ///
+    /// @param tag the consumer's name on the channel; `""`: the client makes one.
+    /// @param autoAck the broker takes a message as acknowledged when it sends it (faster; a
+    ///   message is lost if the client fails before handling it).
+    /// @param exclusive no other consumer may use the queue.
+    /// @param args optional arguments (`x-priority`, a stream's `x-stream-offset`, …).
+    public fun consume(queue: String, tag: String = "", autoAck: Bool = false, exclusive: Bool = false, noLocal: Bool = false,
+        args: [(String, Value)] = []) -> Result[Consumer, AmqpError] {
+        let t = if tag == "" { "ctag-{self.id}.{self.consumerSeq.add(1) + 1}" } else { tag }
+        let cons = Consumer(tag=t, queue=queue, autoAck=autoAck, chan=self)
+        // registered before the broker answers: deliveries may follow the answer at once
+        let clash = self.consumers.with { inout m ->
+            if m.containsKey(t) {
+                return true
+            }
+            m[t] = cons
+            false
+        }
+        if clash {
+            return err(AmqpError.invalid("consumer tag {t} is in use on this channel"))
+        }
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_CONSUME)
+        put16(&b, 0)
+        putShort(&b, queue)
+        putShort(&b, t)
+        put8(&b, bitsOf([noLocal, autoAck, exclusive, false]))
+        putTable(&b, args)
+        frameEnd(&b, at)
+        when self.call(b, frame.BASIC_CONSUME_OK) {
+            ok(_) -> ok(cons)
+            err(e) -> {
+                self.consumers.with { inout m -> m.remove(t) }
+                cons.end(e.message())
+                err(e)
+            }
+        }
+    }
+
+    fun cancelConsumer(tag: String) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_CANCEL)
+        putShort(&b, tag)
+        put8(&b, 0)
+        frameEnd(&b, at)
+        // the reader ends the consumer when the answer comes, after the messages before it
+        let _ = self.call(b, frame.BASIC_CANCEL_OK)?
+        ok(())
+    }
+
+    /// Takes one message from a queue (`basic.get`), or `nil` when it is empty. Slower than a
+    /// consumer: one round trip per message.
+    public fun get(queue: String, autoAck: Bool = false) -> Result[Delivery?, AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_GET)
+        put16(&b, 0)
+        putShort(&b, queue)
+        put8(&b, if autoAck { 1 } else { 0 })
+        frameEnd(&b, at)
+        let r = self.call(b, frame.BASIC_GET_OK, frame.BASIC_GET_EMPTY)?
+        if r.method == frame.BASIC_GET_EMPTY {
+            return ok(nil)
+        }
+        ok(r.msg)
+    }
+
+    /// Acknowledges the message `deliveryTag` (and, with `multiple`, every earlier one).
+    /// It is gathered with what the channel sends and written soon after, without waiting.
+    public fun ack(deliveryTag: Int, multiple: Bool = false) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_ACK)
+        put64(&b, deliveryTag)
+        put8(&b, if multiple { 1 } else { 0 })
+        frameEnd(&b, at)
+        self.cast(b)
+    }
+
+    /// Refuses the message `deliveryTag` (and, with `multiple`, every earlier one): the broker
+    /// requeues it (`requeue`) or drops or dead-letters it.
+    public fun nack(deliveryTag: Int, multiple: Bool = false, requeue: Bool = true) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_NACK)
+        put64(&b, deliveryTag)
+        put8(&b, bitsOf([multiple, requeue]))
+        frameEnd(&b, at)
+        self.cast(b)
+    }
+
+    /// Refuses the message `deliveryTag` alone (`basic.reject`).
+    public fun reject(deliveryTag: Int, requeue: Bool = true) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_REJECT)
+        put64(&b, deliveryTag)
+        put8(&b, if requeue { 1 } else { 0 })
+        frameEnd(&b, at)
+        self.cast(b)
+    }
+
+    /// Asks the broker to send again the unacknowledged messages of the channel (requeued for
+    /// any consumer with `requeue`).
+    public fun recover(requeue: Bool = true) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.BASIC_RECOVER)
+        put8(&b, if requeue { 1 } else { 0 })
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.BASIC_RECOVER_OK)?
+        ok(())
+    }
+
+    /// Asks the broker to stop (`false`) or resume (`true`) sending to this channel's
+    /// consumers (`channel.flow`; RabbitMQ does not support stopping, prefer [AmqpChannel.qos]).
+    public fun flow(active: Bool) -> Result[Bool, AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.CHANNEL_FLOW)
+        put8(&b, if active { 1 } else { 0 })
+        frameEnd(&b, at)
+        let r = self.call(b, frame.CHANNEL_FLOW_OK)?
+        var a = argsOf(r)
+        ok(a.flag())
+    }
+
+    /// Whether the broker lets the channel publish (it may stop it with `channel.flow`).
+    public fun isFlowActive() -> Bool = self.flowActive.load()
+
+    // ----- publishing -----
+
+    /// Publishes a message to an exchange (`""`: the default exchange, whose routing keys are
+    /// queue names). It is gathered with what the channel sends and written soon after: the
+    /// call does not wait for the broker. A publisher that has gathered 256 KiB writes it
+    /// itself, so a fast loop cannot outrun the socket.
+    ///
+    /// @param mandatory return the message ([AmqpChannel.returns]) when no queue takes it.
+    /// @return in confirm mode ([AmqpChannel.confirmSelect]), the message's number for the
+    ///   broker's confirm; otherwise 0.
+    public fun publish(exchange: String, routingKey: String, body: [UInt8], props: Props = Props(), mandatory: Bool = false,
+        immediate: Bool = false) -> Result[Int, AmqpError] {
+        if self.state.load() != OPEN {
+            return err(self.endError())
+        }
+        let c = self.connection()?
+        if exchange.byteCount() > 255 || routingKey.byteCount() > 255 {
+            return err(AmqpError.invalid("an exchange name or routing key over 255 bytes"))
+        }
+        // the confirm window: wait for room
+        let window = self.confirms.with { f -> if f.on { f.window } else { 0 } }
+        if window > 0 {
+            self.waitRoom(c, window)?
+        }
+        let key = self.pubKey.with { inout k -> k.frames(self.id, exchange, routingKey, mandatory, immediate) }
+        let n = c.publishFrames(self, key, body, props)
+        if n < 0 {
+            return err(c.endError())
+        }
+        ok(n)
+    }
+
+    /// Waits until fewer than `window` messages are unconfirmed.
+    fun waitRoom(c: Connection, window: Int) -> Result[(), AmqpError] {
+        loop {
+            let (wait, failed) = self.confirms.with { inout f ->
+                if f.failed != "" {
+                    return (Pipe[Int](), true)
+                }
+                if f.published - f.low < window {
+                    return (Pipe[Int](), false)
+                }
+                let w = Pipe[Int]()
+                f.waiters.append((f.published - window + 1, w))
+                (w, false)
+            }
+            if failed {
+                return err(self.endError())
+            }
+            let room = self.confirms.with { f -> f.published - f.low < window }
+            if room {
+                return ok(())
+            }
+            // the reader wakes it; a lost connection wakes every waiter
+            let _ = wait.receive()
+            if self.state.load() != OPEN {
+                return err(self.endError())
+            }
+        }
+        ok(())
+    }
+
+    /// Publishes a message as [AmqpChannel.publish] does, then waits for the broker's confirm of it
+    /// (the channel must be in confirm mode): `err(.nacked)` when the broker refused it.
+    public fun publishConfirmed(exchange: String, routingKey: String, body: [UInt8], props: Props = Props(),
+        mandatory: Bool = false, timeout: Double = -1.0) -> Result[(), AmqpError] {
+        if !self.confirms.with({ f -> f.on }) {
+            return err(AmqpError.invalid("publishConfirmed needs confirm mode: call confirmSelect first"))
+        }
+        let tag = self.publish(exchange, routingKey, body, props=props, mandatory=mandatory)?
+        self.waitFor(tag, timeout)?
+        let nacked = self.confirms.with { inout f -> f.nackedTags.remove(tag) != nil }
+        if nacked {
+            return err(AmqpError.nacked(tag))
+        }
+        ok(())
+    }
+
+    /// Puts the channel in confirm mode: the broker confirms each published message (acked:
+    /// it took responsibility for it; nacked: it could not).
+    ///
+    /// @param window the most messages published and not yet confirmed: [AmqpChannel.publish] waits
+    ///   for room beyond it (0: no limit).
+    public fun confirmSelect(window: Int = 0) -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.CONFIRM_SELECT)
+        put8(&b, 0)
+        frameEnd(&b, at)
+        let _ = self.call(b, frame.CONFIRM_SELECT_OK)?
+        self.confirms.with { inout f ->
+            f.on = true
+            f.window = if window < 0 { 0 } else { window }
+        }
+        ok(())
+    }
+
+    /// Waits until every message published so far is confirmed: true when all were acked,
+    /// false when the broker nacked some since the last call.
+    ///
+    /// @param timeout the most seconds to wait (negative: for ever).
+    public fun waitConfirms(timeout: Double = -1.0) -> Result[Bool, AmqpError] {
+        let target = self.confirms.with { f -> f.published }
+        self.waitFor(target, timeout)?
+        let nacks = self.confirms.with { inout f ->
+            let n = f.nacks
+            f.nacks = 0
+            f.nackedTags = [:]
+            n
+        }
+        ok(nacks == 0)
+    }
+
+    /// How many published messages wait for their confirm.
+    public fun unconfirmed() -> Int = self.confirms.with { f -> f.published - f.low }
+
+    fun waitFor(target: Int, timeout: Double) -> Result[(), AmqpError] {
+        if target <= 0 {
+            return ok(())
+        }
+        let c = self.connection()?
+        let deadline = if timeout < 0.0 { -1.0 } else { time.now() + timeout }
+        loop {
+            let (done, failed, wait) = self.confirms.with { inout f ->
+                if f.low >= target {
+                    return (true, false, Pipe[Int]())
+                }
+                if f.failed != "" {
+                    return (false, true, Pipe[Int]())
+                }
+                let w = Pipe[Int]()
+                f.waiters.append((target, w))
+                (false, false, w)
+            }
+            if done {
+                return ok(())
+            }
+            if failed {
+                return err(self.endError())
+            }
+            if deadline < 0.0 {
+                let _ = wait.receive()
+            } else {
+                let left = deadline - time.now()
+                if left <= 0.0 {
+                    return err(AmqpError.timeout)
+                }
+                let n = c.waitNote(wait, left)
+                if n == D_TIMEOUT {
+                    let still = self.confirms.with { f -> f.low < target }
+                    if still {
+                        return err(AmqpError.timeout)
+                    }
+                }
+            }
+        }
+        ok(())
+    }
+
+    /// The messages the broker returned (published with `mandatory` that no queue took).
+    /// Returned messages are kept only after the first call.
+    public fun returns() -> Pipe[Returned] {
+        self.returnsOn.store(true)
+        self.returned
+    }
+
+    // ----- transactions -----
+
+    /// Puts the channel in transaction mode: publishes and acknowledgements take effect at
+    /// [AmqpChannel.txCommit].
+    public fun txSelect() -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        methodEmpty(&b, self.id, frame.TX_SELECT)
+        let _ = self.call(b, frame.TX_SELECT_OK)?
+        ok(())
+    }
+
+    /// Commits the publishes and acknowledgements of the transaction.
+    public fun txCommit() -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        methodEmpty(&b, self.id, frame.TX_COMMIT)
+        let _ = self.call(b, frame.TX_COMMIT_OK)?
+        ok(())
+    }
+
+    /// Drops the publishes and acknowledgements of the transaction.
+    public fun txRollback() -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        methodEmpty(&b, self.id, frame.TX_ROLLBACK)
+        let _ = self.call(b, frame.TX_ROLLBACK_OK)?
+        ok(())
+    }
+
+    // ----- closing -----
+
+    /// Closes the channel: its consumers end, and its unacknowledged messages go back to their
+    /// queues.
+    public fun close() -> Result[(), AmqpError] {
+        if self.state.load() != OPEN {
+            return ok(())
+        }
+        var b: [UInt8] = []
+        let at = methodStart(&b, self.id, frame.CHANNEL_CLOSE)
+        put16(&b, REPLY_SUCCESS)
+        putShort(&b, "Goodbye")
+        put16(&b, 0)
+        put16(&b, 0)
+        frameEnd(&b, at)
+        let r = self.call(b, frame.CHANNEL_CLOSE_OK)
+        self.finish(Reply(kind=R_CLOSED, failed="closed"))
+        if let some(c) = self.conn {
+            c.forget(self.id)
+        }
+        when r {
+            ok(_) -> ok(())
+            err(e) -> if self.why.with({ w -> w.code }) != 0 { err(e) } else { ok(()) }
+        }
+    }
+
+    /// Ends the channel: the consumers, the waiters of confirms and of a reply.
+    fun finish(why: Reply) {
+        let first = self.state.load() != CLOSED
+        self.state.store(CLOSED)
+        if first {
+            self.why.with { inout w ->
+                if w.kind != R_CLOSED {
+                    w = why
+                }
+            }
+        }
+        let text = self.endError().message()
+        let cs = self.consumers.with { inout m ->
+            let l = m
+            m = [:]
+            l
+        }
+        for (_, cons) in cs {
+            cons.end(text)
+        }
+        let ws = self.confirms.with { inout f ->
+            f.failed = text
+            f.due()
+        }
+        for w in ws {
+            w.send(D_CLOSED)
+        }
+        // a call waiting for its reply
+        let _ = self.replies.send(why)
+    }
+}
+
+/// The frames of `basic.publish` for one exchange and routing key, kept for the next publish.
+class PubKey {
+    exchange: String = "\u{0}"
+    key: String = ""
+    mandatory: Bool = false
+    immediate: Bool = false
+    /// the method frame, whole
+    method: [UInt8] = []
+
+    fun frames(ch: Int, exchange: String, key: String, mandatory: Bool, immediate: Bool) -> [UInt8] {
+        if exchange == self.exchange && key == self.key && mandatory == self.mandatory && immediate == self.immediate {
+            return self.method
+        }
+        var b: [UInt8] = []
+        let at = methodStart(&b, ch, frame.BASIC_PUBLISH)
+        put16(&b, 0)
+        putShort(&b, exchange)
+        putShort(&b, key)
+        put8(&b, bitsOf([mandatory, immediate]))
+        frameEnd(&b, at)
+        self.exchange = exchange
+        self.key = key
+        self.mandatory = mandatory
+        self.immediate = immediate
+        self.method = b
+        b
+    }
+}
+
+/// Bits packed into one byte, the first lowest.
+fun bitsOf(bs: [Bool]) -> Int {
+    var v = 0
+    var i = 0
+    for b in bs {
+        if b {
+            v = v | (1 << i)
+        }
+        i += 1
+    }
+    v
+}
+
+// ---------- the reader ----------
+
+/// A message being put together from its method, header and body frames.
+class Content {
+    method: Int = 0
+    /// the delivery or returned message as far as known
+    d: Delivery = Delivery()
+    code: Int = 0
+    text: String = ""
+    size: Int = 0
+    /// the body so far, when it comes in more than one frame
+    body: [UInt8] = []
+    headerDone: Bool = false
+}
+
+/// What the reader knows of a channel.
+class ChanRd {
+    ch: AmqpChannel
+    content: Content? = nil
+    /// the consumer of the last delivery, and its tag
+    lastTag: [UInt8] = []
+    lastCons: Consumer? = nil
+    /// deliveries gathered for one consumer in one read, sent together
+    cur: [Delivery] = []
+    curCons: Consumer? = nil
+    /// the exchange and routing key of the last delivery, as text
+    exBytes: [UInt8] = []
+    exText: String = ""
+    rkBytes: [UInt8] = []
+    rkText: String = ""
+    /// the latest confirms, applied once per read
+    confirmsSeen: Bool = false
+
+    fun flush() {
+        if let some(c) = self.curCons {
+            if !self.cur.isEmpty {
+                c.give(self.cur)
+                self.cur = []
+            }
+        }
+        self.curCons = nil
+    }
+}
+
+/// Reads frames and hands what they say to the connection's channels.
+class Rd {
+    buf: [UInt8] = []
+    pos: Int = 0
+    chans: [Int: ChanRd] = [:]
+    /// the channels with deliveries or confirms gathered in this read
+    touched: [ChanRd] = []
+    lastIn: Double = 0.0
+    frameMax: Int = 131072
+    /// the confirms to apply after the read, per channel: packed tag << 2 | multiple << 1 | nack
+    confirms: [Int: [Int]] = [:]
+    /// the connection was closed by the broker (or closed with close-ok)
+    over: String = ""
+    overCode: Int = 0
+    overText: String = ""
+
+    fun compact() {
+        if self.pos == self.buf.count {
+            self.buf.truncate(0)
+            self.pos = 0
+        } else if self.pos >= READ_SIZE {
+            self.buf = self.buf[self.pos:]
+            self.pos = 0
+        }
+    }
+}
+
+// ---------- connections ----------
+
+/// A connection to a broker. Open [AmqpChannel]s on it with [Connection.channel], and close it
+/// with [Connection.close] when done.
+public class Connection {
+    let cn: net.Conn
+    let secure: Bool
+    io: Mutex[Io] = Mutex(Io())
+    out: Mutex[Out] = Mutex(Out())
+    let kick: Pipe[Bool] = Pipe()
+    writerOn: Atomic[Bool] = Atomic(false)
+    state: Atomic[Int] = Atomic(OPEN)
+    chans: Mutex[[Int: AmqpChannel]] = Mutex([:])
+    nextChan: Mutex[Int] = Mutex(1)
+    info: Mutex[ServerInfo] = Mutex(ServerInfo())
+    /// channel 0's replies (`connection.close-ok`, `connection.update-secret-ok`)
+    let replies0: Pipe[Reply] = Pipe()
+    rpc0: Mutex[Int] = Mutex(0)
+    why: Mutex[Reply] = Mutex(Reply())
+    blockedOn: Atomic[Bool] = Atomic(false)
+    blockedWhy: Mutex[StrBox] = Mutex(StrBox())
+    lastOut: Atomic[Int] = Atomic(0)
+    heartbeat: Atomic[Int] = Atomic(0)
+    frameMax: Atomic[Int] = Atomic(131072)
+    readerDone: Atomic[Bool] = Atomic(false)
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    waiters: Mutex[[Int: Waiter]] = Mutex([:])
+    iwaiters: Mutex[[Int: IntWaiter]] = Mutex([:])
+    waitSeq: Atomic[Int] = Atomic(0)
+    let timerWake: Pipe[Bool] = Pipe()
+    timerIdle: Atomic[Int] = Atomic(0)
+    timerOn: Atomic[Bool] = Atomic(false)
+    msgsIn: Atomic[Int] = Atomic(0)
+    msgsOut: Atomic[Int] = Atomic(0)
+
+    /// What the broker said about itself, and the limits in use.
+    public fun serverInfo() -> ServerInfo = self.info.with { i -> i }
+
+    /// Whether the connection is open.
+    public fun isOpen() -> Bool = self.state.load() == OPEN
+
+    /// Whether the broker has blocked the publishers of this connection (low on memory or disk:
+    /// RabbitMQ's `connection.blocked`); publishes wait in the socket until it unblocks.
+    public fun isBlocked() -> Bool = self.blockedOn.load()
+
+    /// Why the broker blocked the connection, or `""`.
+    public fun blockedReason() -> String = self.blockedWhy.with { b -> b.s }
+
+    /// Why the connection ended: the error, or `nil` while it is open.
+    public fun closeReason() -> AmqpError? {
+        if self.state.load() == OPEN {
+            return nil
+        }
+        some(self.endError())
+    }
+
+    /// How many messages were delivered to this connection, and published on it.
+    public fun counts() -> (Int, Int) = (self.msgsIn.load(), self.msgsOut.load())
+
+    fun endError() -> AmqpError {
+        let r = self.why.with { w -> w }
+        if r.kind == R_CLOSED && r.code != 0 {
+            return AmqpError.connectionClosed(r.code, r.text)
+        }
+        if r.failed != "" {
+            return AmqpError.io(r.failed)
+        }
+        AmqpError.closed("the connection is closed")
+    }
+
+    /// Opens a channel.
+    public fun channel() -> Result[AmqpChannel, AmqpError] {
+        if self.state.load() != OPEN {
+            return err(self.endError())
+        }
+        let max = self.info.with { i -> i.channelMax }
+        let id = self.chans.with { m ->
+            self.nextChan.with { inout n ->
+                var tries = 0
+                while tries < max {
+                    let c = n
+                    n = if n >= max { 1 } else { n + 1 }
+                    if !m.containsKey(c) {
+                        return c
+                    }
+                    tries += 1
+                }
+                0
+            }
+        }
+        if id == 0 {
+            return err(AmqpError.invalid("all {max} channels are open"))
+        }
+        let ch = AmqpChannel(id=id, conn=self, ref=ChanRef(conn=self, id=id))
+        self.chans.with { inout m -> m[id] = ch }
+        var b: [UInt8] = []
+        let at = methodStart(&b, id, frame.CHANNEL_OPEN)
+        putShort(&b, "")
+        frameEnd(&b, at)
+        when ch.call(b, frame.CHANNEL_OPEN_OK) {
+            ok(_) -> ok(ch)
+            err(e) -> {
+                self.forget(id)
+                err(e)
+            }
+        }
+    }
+
+    fun forget(id: Int) {
+        self.chans.with { inout m -> m.remove(id) }
+    }
+
+    fun channelOf(id: Int) -> AmqpChannel? = self.chans.with { m -> m.get(id) }
+
+    /// Replaces the password (an OAuth 2 token) of the connection, before it expires
+    /// (`connection.update-secret`, RabbitMQ 3.8 and later).
+    public fun updateSecret(secret: String, reason: String = "") -> Result[(), AmqpError] {
+        var b: [UInt8] = []
+        let at = methodStart(&b, 0, frame.CONNECTION_UPDATE_SECRET)
+        putLong(&b, secret.bytes())
+        putShort(&b, reason)
+        frameEnd(&b, at)
+        let r = self.rpc0.with { inout _ ->
+            if !self.sendNow(b) {
+                return Reply(kind=R_CLOSED)
+            }
+            self.replies0.receive() ?? Reply(kind=R_CLOSED)
+        }
+        if r.kind == R_CLOSED {
+            return err(self.endError())
+        }
+        ok(())
+    }
+
+    // ----- writing -----
+
+    /// Adds bytes to the out buffer and wakes the writer; false when the connection is closed.
+    fun send(b: [UInt8]) -> Bool {
+        if self.state.load() == CLOSED {
+            return false
+        }
+        let kick = self.out.with { inout o ->
+            o.buf.extend(b)
+            o.needKick()
+        }
+        if kick {
+            self.kickWriter()
+        }
+        true
+    }
+
+    /// Adds bytes to the out buffer and writes it at once (with what others gathered).
+    fun sendNow(b: [UInt8]) -> Bool {
+        if self.state.load() == CLOSED {
+            return false
+        }
+        self.out.with { inout o -> o.buf.extend(b) }
+        self.flushNow()
+        true
+    }
+
+    /// Adds the frames of a publish; its number in confirm mode (0 otherwise), or -1 when the
+    /// connection is closed.
+    fun publishFrames(ch: AmqpChannel, method: [UInt8], body: [UInt8], props: Props) -> Int {
+        if self.state.load() == CLOSED {
+            return -1
+        }
+        let room = self.frameMax.load() - 8
+        // the content header and the start of the body frame, made before the lock is taken
+        // (appending to the out buffer through nested `inout` calls would copy it)
+        var pre: [UInt8] = []
+        let at = frameStart(&pre, frame.FRAME_HEADER, ch.id)
+        pre.extend([0, 60, 0, 0])
+        put64(&pre, body.count)
+        putProps(&pre, props)
+        frameEnd(&pre, at)
+        let one = body.count <= room
+        if one && body.count > 0 {
+            let bt = frameStart(&pre, frame.FRAME_BODY, ch.id)
+            set32(&pre, bt, body.count)
+        }
+        let (kick, big, seq) = self.out.with { inout o ->
+            // the number in confirm mode, taken with the frames, so the wire keeps its order
+            let seq = ch.confirms.with { inout f ->
+                if !f.on {
+                    return 0
+                }
+                f.published += 1
+                f.published
+            }
+            o.buf.extend(method)
+            o.buf.extend(pre)
+            if one {
+                if body.count > 0 {
+                    o.buf.extend(body)
+                    o.buf.append(UInt8(frame.FRAME_END))
+                }
+            } else {
+                // the body in frames of at most the frame size
+                var p = 0
+                while p < body.count {
+                    let n = if body.count - p < room { body.count - p } else { room }
+                    // (built in a local list: a list literal given to `extend` of a class
+                    // object's field was freed twice by the compiler)
+                    var h: [UInt8] = []
+                    let bt = frameStart(&h, frame.FRAME_BODY, ch.id)
+                    set32(&h, bt, n)
+                    o.buf.extend(h)
+                    o.buf.extend(body[p:p + n])
+                    o.buf.append(UInt8(frame.FRAME_END))
+                    p += n
+                }
+            }
+            if o.buf.count >= FLUSH_AT {
+                return (false, true, seq)
+            }
+            (o.needKick(), false, seq)
+        }
+        let _ = self.msgsOut.add(1)
+        if big {
+            // a fast publisher: write it here, so the buffer cannot grow without bound
+            self.flushNow()
+        } else if kick {
+            self.kickWriter()
+        }
+        seq
+    }
+
+    /// Wakes the writer task, starting it the first time.
+    fun kickWriter() {
+        if !self.writerOn.load() && self.writerOn.compareSwap(false, true) {
+            let w = task.spawnDetached { self.writerLoop() }
+            self.tasks.with { inout l -> l.append(w) }
+        }
+        self.kick.send(true)
+    }
+
+    /// Writes what the out buffer holds, now; how many bytes.
+    fun flushNow() -> Int {
+        if self.state.load() == CLOSED {
+            return 0
+        }
+        let (failed, n) = self.io.with { inout io ->
+            self.out.with { inout o -> o.exchange(&io.wbuf) }
+            var why = ""
+            let n = io.wbuf.count
+            if n > 0 {
+                if let err(e) = io.write(io.wbuf) {
+                    why = e.message()
+                    io.shutdown()
+                } else {
+                    self.lastOut.store(Int(time.now() * 1000000.0))
+                }
+                io.wbuf.truncate(0)
+            }
+            (why, n)
+        }
+        if failed != "" {
+            self.why.with { inout w ->
+                if w.kind != R_CLOSED && w.failed == "" {
+                    w.failed = failed
+                }
+            }
+        }
+        n
+    }
+
+    /// The task that writes the out buffer.
+    fun writerLoop() {
+        var last = 0.0
+        var lastBytes = 0
+        loop {
+            let k = self.kick.receive()
+            if k == nil || self.state.load() == CLOSED {
+                return
+            }
+            // after a big write a publisher is likely in a loop: let it gather a little more;
+            // after a small one, write at once, so that a lone message does not wait
+            if lastBytes >= 2048 && time.now() - last < 0.001 {
+                time.sleep(0.0001)
+            }
+            lastBytes = self.flushNow()
+            last = time.now()
+        }
+    }
+
+    // ----- waiting with a deadline -----
+
+    fun startTimer() {
+        if self.timerOn.compareSwap(false, true) {
+            let t = task.spawnDetached { self.timerRun() }
+            self.tasks.with { inout l -> l.append(t) }
+        }
+    }
+
+    fun nudgeTimer() {
+        self.startTimer()
+        if self.timerIdle.compareSwap(1, 0) {
+            self.timerWake.send(true)
+        }
+    }
+
+    /// Waits for a batch on `ch`, at most `timeout` seconds.
+    fun waitBatch(ch: Pipe[[Delivery]], timeout: Double) -> [Delivery] {
+        let id = self.waitSeq.add(1) + 1
+        self.waiters.with { inout m -> m[id] = Waiter(ch=ch, deadline=time.now() + timeout) }
+        self.nudgeTimer()
+        let b = ch.receive() ?? []
+        let took = self.waiters.with { inout x -> x.remove(id) } != nil
+        if !took && !b.isEmpty && b[0].note != D_TIMEOUT {
+            // the timer took the entry first and a timeout note is on its way
+            let _ = ch.receive()
+        }
+        b
+    }
+
+    /// Waits for a note on `ch`, at most `timeout` seconds; `D_TIMEOUT` when none came.
+    fun waitNote(ch: Pipe[Int], timeout: Double) -> Int {
+        let id = self.waitSeq.add(1) + 1
+        self.iwaiters.with { inout m -> m[id] = IntWaiter(ch=ch, deadline=time.now() + timeout) }
+        self.nudgeTimer()
+        let n = ch.receive() ?? D_CLOSED
+        let took = self.iwaiters.with { inout x -> x.remove(id) } != nil
+        if !took && n != D_TIMEOUT {
+            let _ = ch.receive()
+        }
+        n
+    }
+
+    /// The task that gives up on waiters whose time has run out; with none waiting it sleeps on
+    /// its channel, so an idle connection costs no wake-ups.
+    fun timerRun() {
+        var quiet = 0
+        loop {
+            if self.state.load() == CLOSED {
+                return
+            }
+            let idle = self.waiters.with { m -> m.isEmpty } && self.iwaiters.with { m -> m.isEmpty }
+            if idle {
+                quiet += 1
+                if quiet < 20 {
+                    time.sleep(0.001)
+                    continue
+                }
+                self.timerIdle.store(1)
+                let still = self.waiters.with { m -> m.isEmpty } && self.iwaiters.with { m -> m.isEmpty }
+                if still {
+                    if self.timerWake.receive() == nil {
+                        return
+                    }
+                } else {
+                    let _ = self.timerIdle.compareSwap(1, 0)
+                }
+                quiet = 0
+                continue
+            }
+            quiet = 0
+            time.sleep(0.001)
+            let now = time.now()
+            let due = self.waiters.with { inout m ->
+                var d: [Waiter] = []
+                var ks: [Int] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        d.append(v)
+                        ks.append(k)
+                    }
+                }
+                for k in ks {
+                    m.remove(k)
+                }
+                d
+            }
+            let idue = self.iwaiters.with { inout m ->
+                var d: [IntWaiter] = []
+                var ks: [Int] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        d.append(v)
+                        ks.append(k)
+                    }
+                }
+                for k in ks {
+                    m.remove(k)
+                }
+                d
+            }
+            for w in due {
+                w.ch.send([Delivery(note=D_TIMEOUT)])
+            }
+            for w in idue {
+                w.ch.send(D_TIMEOUT)
+            }
+        }
+    }
+
+    // ----- reading -----
+
+    fun readerMain(rest: [UInt8]) {
+        let rd = Rd()
+        rd.buf = rest
+        rd.frameMax = self.frameMax.load()
+        let why = self.readLoop(rd)
+        self.lost(why, rd)
+        self.readerDone.store(true)
+    }
+
+    /// Reads until the connection ends; why it did.
+    fun readLoop(rd: Rd) -> String {
+        var readMax = READ_START
+        rd.lastIn = time.now()
+        var lastTick = rd.lastIn
+        let hb = Double(self.heartbeat.load())
+        if rd.buf.count > 0 {
+            let bad = self.process(rd)
+            if bad != "" {
+                return bad
+            }
+        }
+        loop {
+            if rd.over != "" {
+                return rd.over
+            }
+            var got: Int? = nil
+            let r = if self.secure { self.io.with { inout i -> i.tryRead(&rd.buf, readMax) } } else { self.cn.tryReadInto(&rd.buf, max=readMax) }
+            when r {
+                ok(g) -> {
+                    got = g
+                }
+                err(e) -> return e.message()
+            }
+            if let some(n) = got {
+                if n == 0 {
+                    return if self.state.load() == CLOSING { "closed" } else { "the broker closed the connection" }
+                }
+                if n >= readMax && readMax < READ_SIZE {
+                    readMax = readMax * 2
+                }
+            } else {
+                if self.state.load() == CLOSED {
+                    return "closed"
+                }
+                when self.cn.wait(read=true, seconds=IDLE_WAIT) {
+                    ok(_) -> {}
+                    err(e) -> return e.message()
+                }
+                if hb > 0.0 {
+                    let t = time.now()
+                    if t - lastTick >= 0.5 {
+                        lastTick = t
+                        let dead = self.heartbeatTick(t, rd.lastIn, hb)
+                        if dead != "" {
+                            return dead
+                        }
+                    }
+                }
+                continue
+            }
+            rd.lastIn = time.now()
+            let bad = self.process(rd)
+            if bad != "" {
+                return bad
+            }
+            rd.compact()
+            if hb > 0.0 && rd.lastIn - lastTick >= 0.5 {
+                lastTick = rd.lastIn
+                let dead = self.heartbeatTick(rd.lastIn, rd.lastIn, hb)
+                if dead != "" {
+                    return dead
+                }
+            }
+        }
+        ""
+    }
+
+    /// Sends a heartbeat when the connection has been quiet for half the interval, and finds a
+    /// broker that has been silent for two: "" or why the connection is dead.
+    fun heartbeatTick(t: Double, lastIn: Double, hb: Double) -> String {
+        if t - lastIn > hb * 2.0 {
+            return "no heartbeat from the broker in {Int(hb * 2.0)} seconds"
+        }
+        let idle = t - Double(self.lastOut.load()) / 1000000.0
+        if idle >= hb / 2.0 {
+            var b: [UInt8] = []
+            frame.heartbeat(&b)
+            let _ = self.send(b)
+        }
+        ""
+    }
+
+    /// Handles every whole frame in the buffer: "" when all is well, or what is wrong.
+    fun process(rd: Rd) -> String {
+        var why = ""
+        loop {
+            let b = rd.pos
+            let count = rd.buf.count
+            if count - b < 8 {
+                break
+            }
+            let kind = Int(rd.buf[b])
+            let chid = get16(rd.buf, b + 1)
+            let size = get32(rd.buf, b + 3)
+            if size > rd.frameMax {
+                why = "a frame of {size} bytes, over the frame size of {rd.frameMax}"
+                break
+            }
+            if count - b < size + 8 {
+                break
+            }
+            let p = b + 7
+            if Int(rd.buf[p + size]) != frame.FRAME_END {
+                why = "a frame without its end byte"
+                break
+            }
+            rd.pos = p + size + 1
+            if kind == frame.FRAME_HEARTBEAT {
+                continue
+            }
+            if chid == 0 {
+                why = self.onConnectionFrame(rd, kind, p, size)
+            } else {
+                why = self.onChannelFrame(rd, kind, chid, p, size)
+            }
+            if why != "" || rd.over != "" {
+                break
+            }
+        }
+        // what was gathered from this read goes out together
+        for c in rd.touched {
+            c.flush()
+            if let some(l) = rd.confirms.remove(c.ch.id) {
+                let ws = c.ch.confirms.with { inout f ->
+                    for x in l {
+                        f.confirm(x >> 2, (x >> 1) & 1 == 1, x & 1 == 1)
+                    }
+                    f.due()
+                }
+                for w in ws {
+                    let _ = w.send(D_MSG)
+                }
+            }
+        }
+        rd.touched = []
+        why
+    }
+
+    fun onConnectionFrame(rd: Rd, kind: Int, p: Int, size: Int) -> String {
+        if kind != frame.FRAME_METHOD || size < 4 {
+            return "a frame of type {kind} on channel 0"
+        }
+        let m = get32(rd.buf, p)
+        var a = Args(b=rd.buf, pos=p + 4, end=p + size)
+        if m == frame.CONNECTION_CLOSE {
+            let code = a.short()
+            let text = a.shortstr()
+            let cls = a.short()
+            let meth = a.short()
+            var b: [UInt8] = []
+            methodEmpty(&b, 0, frame.CONNECTION_CLOSE_OK)
+            let _ = self.send(b)
+            self.flushNow()
+            rd.over = "closed by the broker"
+            rd.overCode = code
+            rd.overText = if cls != 0 { "{text} ({frame.methodName(cls << 16 | meth)})" } else { text }
+            return ""
+        }
+        if m == frame.CONNECTION_CLOSE_OK {
+            rd.over = "closed"
+            return ""
+        }
+        if m == frame.CONNECTION_BLOCKED {
+            let r = a.shortstr()
+            self.blockedWhy.with { inout s -> s.s = r }
+            self.blockedOn.store(true)
+            return ""
+        }
+        if m == frame.CONNECTION_UNBLOCKED {
+            self.blockedOn.store(false)
+            self.blockedWhy.with { inout s -> s.s = "" }
+            return ""
+        }
+        if m == frame.CONNECTION_UPDATE_SECRET_OK {
+            let _ = self.replies0.send(Reply(method=m))
+            return ""
+        }
+        "{frame.methodName(m)} on channel 0"
+    }
+
+    fun chanRd(rd: Rd, id: Int) -> ChanRd? {
+        if let some(c) = rd.chans.get(id) {
+            if c.ch.state.load() != CLOSED {
+                return some(c)
+            }
+        }
+        let ch = self.channelOf(id) else { return nil }
+        let c = ChanRd(ch=ch)
+        rd.chans[id] = c
+        some(c)
+    }
+
+    fun touch(rd: Rd, c: ChanRd) {
+        for t in rd.touched {
+            if t.ch.id == c.ch.id {
+                return
+            }
+        }
+        rd.touched.append(c)
+    }
+
+    fun onChannelFrame(rd: Rd, kind: Int, id: Int, p: Int, size: Int) -> String {
+        let c = self.chanRd(rd, id) else {
+            // a channel closed on this side: the broker may still send what it had on the way
+            return ""
+        }
+        if kind == frame.FRAME_METHOD {
+            if size < 4 {
+                return "a method frame of {size} bytes"
+            }
+            if c.content != nil {
+                return "a method frame where the content of a message goes, on channel {id}"
+            }
+            let m = get32(rd.buf, p)
+            return self.onMethod(rd, c, m, p + 4, p + size)
+        }
+        let ct = c.content else { return "a content frame without its method, on channel {id}" }
+        if kind == frame.FRAME_HEADER {
+            if ct.headerDone {
+                return "two content headers for one message, on channel {id}"
+            }
+            var a = Args(b=rd.buf, pos=p, end=p + size)
+            let cls = a.short()
+            let _ = a.short()
+            ct.size = a.longlong()
+            if cls != frame.CLASS_BASIC {
+                return "a content header of class {cls}"
+            }
+            ct.d.props = a.props()
+            if a.bad {
+                return "a broken content header, on channel {id}"
+            }
+            ct.headerDone = true
+            if ct.size == 0 {
+                self.contentDone(rd, c, ct, [])
+            }
+            return ""
+        }
+        if kind == frame.FRAME_BODY {
+            if !ct.headerDone {
+                return "a body frame before the content header, on channel {id}"
+            }
+            if ct.body.isEmpty && size == ct.size {
+                // the whole body in one frame (the usual case): no second copy
+                self.contentDone(rd, c, ct, rd.buf[p:p + size])
+                return ""
+            }
+            ct.body.extend(rd.buf[p:p + size])
+            if ct.body.count > ct.size {
+                return "a body longer than its header said, on channel {id}"
+            }
+            if ct.body.count == ct.size {
+                let body = ct.body
+                ct.body = []
+                self.contentDone(rd, c, ct, body)
+            }
+            return ""
+        }
+        "a frame of type {kind}"
+    }
+
+    /// The text of a short string at `a`, kept from the last one when it is the same.
+    fun onMethod(rd: Rd, c: ChanRd, m: Int, from: Int, to: Int) -> String {
+        var a = Args(b=rd.buf, pos=from, end=to)
+        if m == frame.BASIC_DELIVER {
+            let tagB = a.shortBytes()
+            let dtag = a.longlong()
+            let redelivered = a.flag()
+            let exB = a.shortBytes()
+            let rkB = a.shortBytes()
+            if a.bad {
+                return "a short basic.deliver"
+            }
+            if tagB != c.lastTag {
+                c.lastTag = tagB
+                let t = frame.lossy(tagB)
+                c.lastCons = c.ch.consumers.with { cs -> cs.get(t) }
+            }
+            if exB != c.exBytes {
+                c.exText = frame.lossy(exB)
+                c.exBytes = exB
+            }
+            if rkB != c.rkBytes {
+                c.rkText = frame.lossy(rkB)
+                c.rkBytes = rkB
+            }
+            let tagText = when c.lastCons {
+                some(x) -> x.tag
+                nil -> frame.lossy(tagB)
+            }
+            c.content = some(Content(method=m, d=Delivery(consumerTag=tagText, deliveryTag=dtag, redelivered=redelivered,
+                exchange=c.exText, routingKey=c.rkText, chan=some(c.ch.ref))))
+            return ""
+        }
+        if m == frame.BASIC_ACK || m == frame.BASIC_NACK {
+            let tag = a.longlong()
+            let multiple = a.flag()
+            if a.bad {
+                return "a short {frame.methodName(m)}"
+            }
+            let nack = if m == frame.BASIC_NACK { 1 } else { 0 }
+            var l = rd.confirms.remove(c.ch.id) ?? []
+            l.append(tag << 2 | (if multiple { 2 } else { 0 }) | nack)
+            rd.confirms[c.ch.id] = l
+            self.touch(rd, c)
+            return ""
+        }
+        if m == frame.BASIC_GET_OK {
+            let dtag = a.longlong()
+            let redelivered = a.flag()
+            let ex = a.shortstr()
+            let rk = a.shortstr()
+            let left = a.long()
+            if a.bad {
+                return "a short basic.get-ok"
+            }
+            c.content = some(Content(method=m, d=Delivery(deliveryTag=dtag, redelivered=redelivered, exchange=ex, routingKey=rk,
+                messageCount=left, chan=some(c.ch.ref))))
+            return ""
+        }
+        if m == frame.BASIC_RETURN {
+            let code = a.short()
+            let text = a.shortstr()
+            let ex = a.shortstr()
+            let rk = a.shortstr()
+            if a.bad {
+                return "a short basic.return"
+            }
+            c.content = some(Content(method=m, d=Delivery(exchange=ex, routingKey=rk), code=code, text=text))
+            return ""
+        }
+        if m == frame.CHANNEL_CLOSE {
+            let code = a.short()
+            let text = a.shortstr()
+            let cls = a.short()
+            let meth = a.short()
+            c.flush()
+            var b: [UInt8] = []
+            methodEmpty(&b, c.ch.id, frame.CHANNEL_CLOSE_OK)
+            let _ = self.send(b)
+            c.ch.finish(Reply(kind=R_CLOSED, code=code, text=text, method=cls << 16 | meth))
+            self.forget(c.ch.id)
+            rd.chans.remove(c.ch.id)
+            return ""
+        }
+        if m == frame.CHANNEL_FLOW {
+            let active = a.flag()
+            c.ch.flowActive.store(active)
+            var b: [UInt8] = []
+            let at = methodStart(&b, c.ch.id, frame.CHANNEL_FLOW_OK)
+            put8(&b, if active { 1 } else { 0 })
+            frameEnd(&b, at)
+            let _ = self.send(b)
+            return ""
+        }
+        if m == frame.BASIC_CANCEL {
+            // the broker cancelled a consumer (its queue was deleted, or a node failed)
+            let tag = a.shortstr()
+            c.flush()
+            let cons = c.ch.consumers.with { inout cs -> cs.remove(tag) }
+            if let some(x) = cons {
+                x.end("cancelled by the broker")
+            }
+            c.lastTag = []
+            c.lastCons = nil
+            return ""
+        }
+        if m == frame.BASIC_CANCEL_OK {
+            let tag = a.shortstr()
+            c.flush()
+            let cons = c.ch.consumers.with { inout cs -> cs.remove(tag) }
+            if let some(x) = cons {
+                x.end("")
+            }
+            c.lastTag = []
+            c.lastCons = nil
+        }
+        if m == frame.CHANNEL_CLOSE_OK {
+            c.flush()
+            rd.chans.remove(c.ch.id)
+        }
+        // the reply to a call
+        c.ch.replies.send(Reply(method=m, args=rd.buf[from:to]))
+        ""
+    }
+
+    /// A whole message: to its consumer, its caller or the returned messages.
+    fun contentDone(rd: Rd, c: ChanRd, ct: Content, body: [UInt8]) {
+        c.content = nil
+        var d = ct.d
+        d.body = body
+        let _ = self.msgsIn.add(1)
+        if ct.method == frame.BASIC_DELIVER {
+            let cons = c.lastCons else { return }
+            if let some(cur) = c.curCons {
+                if cur.tag != cons.tag {
+                    c.flush()
+                }
+            }
+            c.curCons = some(cons)
+            c.cur.append(d)
+            self.touch(rd, c)
+            return
+        }
+        if ct.method == frame.BASIC_GET_OK {
+            c.ch.replies.send(Reply(method=frame.BASIC_GET_OK, msg=some(d)))
+            return
+        }
+        // a returned message
+        if c.ch.returnsOn.load() {
+            c.ch.returned.send(Returned(replyCode=ct.code, replyText=ct.text, exchange=d.exchange, routingKey=d.routingKey,
+                props=d.props, body=d.body))
+        }
+    }
+
+    /// The connection is over: every channel, consumer and waiter ends.
+    fun lost(why: String, rd: Rd) {
+        let wasClosing = self.state.load() != OPEN
+        self.why.with { inout w ->
+            if w.kind != R_CLOSED {
+                if rd.overCode != 0 {
+                    w = Reply(kind=R_CLOSED, code=rd.overCode, text=rd.overText)
+                } else if why != "closed" && !wasClosing {
+                    w = Reply(kind=R_CLOSED, failed=why)
+                } else {
+                    w = Reply(kind=R_CLOSED, failed="")
+                }
+            }
+        }
+        let r = self.why.with { w -> w }
+        self.state.store(CLOSED)
+        for (_, c) in rd.chans {
+            c.flush()
+        }
+        let cs = self.chans.with { inout m ->
+            let l = m
+            m = [:]
+            l
+        }
+        for (_, ch) in cs {
+            ch.finish(r)
+        }
+        let _ = self.replies0.send(Reply(kind=R_CLOSED))
+        // the writer and the timer end
+        self.kick.send(true)
+        self.timerWake.send(true)
+        self.io.with { inout i -> i.shutdown() }
+        // waiters with deadlines: their channels were ended above, the timer goes
+        let ws = self.waiters.with { inout m ->
+            let l = m
+            m = [:]
+            l
+        }
+        for (_, w) in ws {
+            let _ = w.ch.send([])
+        }
+        let iws = self.iwaiters.with { inout m ->
+            let l = m
+            m = [:]
+            l
+        }
+        for (_, w) in iws {
+            let _ = w.ch.send(D_CLOSED)
+        }
+    }
+
+    /// Closes the connection: its channels and consumers end, and the broker requeues their
+    /// unacknowledged messages. Waits (at most `timeout` seconds) for the broker's answer.
+    public fun close(timeout: Double = 5.0) {
+        if self.state.compareSwap(OPEN, CLOSING) {
+            var b: [UInt8] = []
+            let at = methodStart(&b, 0, frame.CONNECTION_CLOSE)
+            put16(&b, REPLY_SUCCESS)
+            putShort(&b, "Goodbye")
+            put16(&b, 0)
+            put16(&b, 0)
+            frameEnd(&b, at)
+            self.out.with { inout o -> o.buf.extend(b) }
+            self.flushNow()
+            // the reader ends when the broker's close-ok comes, or at the deadline
+            let deadline = time.now() + timeout
+            // the answer usually comes within a fraction of a millisecond: look often at first
+            var looks = 0
+            while !self.readerDone.load() && time.now() < deadline {
+                time.sleep(if looks < 200 { 0.0001 } else { 0.002 })
+                looks += 1
+            }
+        }
+        self.state.store(CLOSED)
+        self.io.with { inout i -> i.shutdown() }
+        // the reader ends at the shut socket
+        while !self.readerDone.load() {
+            time.sleep(0.0001)
+        }
+        self.kick.send(true)
+        self.timerWake.send(true)
+        let ts = self.tasks.with { inout l ->
+            let x = l
+            l = []
+            x
+        }
+        for t in ts {
+            let _ = t.join()
+        }
+        self.io.with { inout i -> i.close() }
+    }
+}
+
+// ---------- connecting ----------
+
+/// Connects to the broker at `uri` and logs in; starts the tasks that read and write.
+///
+/// `uri` is `amqp://[user[:password]@]host[:port][/vhost]` (port 5672) or `amqps://…` (TLS,
+/// port 5671); the vhost is escaped (`%2f` for `/`, the default). Options in the query
+/// (`?heartbeat=30&frame_max=131072&channel_max=100&connection_timeout=5000`) are taken when
+/// the arguments are left at their defaults.
+///
+/// @param heartbeat seconds between heartbeats (the lower of this and the broker's; 0: none).
+/// @param frameMax the largest frame in bytes (the lower of this and the broker's).
+/// @param channelMax the most channels (the lower of this and the broker's).
+/// @param timeout the most seconds to wait for the connection and its handshake.
+/// @param name a name for the connection, shown in RabbitMQ's management UI.
+/// @param properties more client properties to send.
+/// @param tlsRoots a PEM file of the certificates to trust; empty: the system's.
+/// @param tlsInsecure do not check the broker's certificate.
+public fun connect(uri: String, heartbeat: Int = -1, frameMax: Int = -1, channelMax: Int = -1, timeout: Double = -1.0,
+    name: String = "", properties: [(String, Value)] = [], tlsRoots: String = "", tlsInsecure: Bool = false) -> Result[Connection, AmqpError] {
+    let u = when url.parse(uri) {
+        ok(x) -> x
+        err(e) -> return err(AmqpError.invalid(e))
+    }
+    let hb = if heartbeat >= 0 { heartbeat } else { optInt(u, "heartbeat", 60) }
+    let fm = if frameMax >= 0 { frameMax } else { optInt(u, "frame_max", 131072) }
+    let cm = if channelMax >= 0 { channelMax } else { optInt(u, "channel_max", 2047) }
+    let to = if timeout >= 0.0 { timeout } else { Double(optInt(u, "connection_timeout", 10000)) / 1000.0 }
+    let roots = if tlsRoots != "" { tlsRoots } else { u.option("cacertfile") ?? "" }
+    let insecure = tlsInsecure || (u.option("verify") ?? "") == "verify_none"
+    let sni = u.option("server_name_indication") ?? u.host
+    let addr = if u.host.contains(":") { "[{u.host}]:{u.port}" } else { "{u.host}:{u.port}" }
+    let conn = when net.connect(addr, timeout=to) {
+        ok(c) -> c
+        err(e) -> return err(AmqpError.connect("{addr}: {e.message()}"))
+    }
+    conn.setTimeout(to)
+    let io = Io()
+    io.conn = some(conn)
+    if u.secure {
+        var rs: [x509.Cert] = []
+        if roots != "" && !insecure {
+            let t = when fs.readText(roots) {
+                ok(t) -> t
+                err(e) -> {
+                    conn.close()
+                    return err(AmqpError.connect("tls roots {roots}: {e.message()}"))
+                }
+            }
+            rs = x509.parsePem(t)
+            if rs.isEmpty {
+                conn.close()
+                return err(AmqpError.connect("tls roots {roots}: no certificates in it"))
+            }
+        }
+        let cfg = tls.Config(serverName=sni, verifyChain=!insecure, verifyName=!insecure, roots=rs)
+        io.sec = when tls.client(conn, cfg) {
+            ok(t) -> some(t)
+            err(e) -> {
+                conn.close()
+                return err(AmqpError.connect("TLS: {e.message()}"))
+            }
+        }
+    }
+    let hs = when handshake(io, u, hb, fm, cm, name, properties) {
+        ok(h) -> h
+        err(e) -> {
+            io.close()
+            return err(e)
+        }
+    }
+    conn.setTimeout(0.0)
+    let c = Connection(cn=conn, secure=u.secure)
+    c.io.with { inout i ->
+        i.conn = io.conn
+        i.sec = io.sec
+    }
+    c.info.with { inout i -> i = hs.info }
+    c.heartbeat.store(hs.info.heartbeat)
+    c.frameMax.store(hs.info.frameMax)
+    c.lastOut.store(Int(time.now() * 1000000.0))
+    let rest = hs.rest
+    let r = task.spawnDetached { c.readerMain(rest) }
+    c.tasks.with { inout l -> l.append(r) }
+    ok(c)
+}
+
+fun optInt(u: url.Uri, key: String, dflt: Int) -> Int {
+    let v = u.option(key) else { return dflt }
+    v.parseInt().ok() ?? dflt
+}
+
+struct Handshake {
+    info: ServerInfo
+    rest: [UInt8]
+}
+
+/// A frame read during the handshake.
+struct HFrame {
+    kind: Int
+    ch: Int
+    payload: [UInt8]
+}
+
+/// Reads one frame (blocking), keeping what follows in `buf`.
+fun readFrame(io: Io, inout buf: [UInt8]) -> Result[HFrame, AmqpError] {
+    loop {
+        if buf.count >= 7 {
+            let size = get32(buf, 3)
+            if size > 1048576 {
+                return err(AmqpError.protocol("a handshake frame of {size} bytes"))
+            }
+            if buf.count >= size + 8 {
+                if Int(buf[size + 7]) != frame.FRAME_END {
+                    return err(AmqpError.protocol("a frame without its end byte"))
+                }
+                let f = HFrame(kind=Int(buf[0]), ch=get16(buf, 1), payload=buf[7:7 + size])
+                buf = buf[size + 8:]
+                return ok(f)
+            }
+        }
+        let n = when io.readBlocking(&buf) {
+            ok(n) -> n
+            err(e) -> return err(AmqpError.connect(e.message()))
+        }
+        if n == 0 {
+            if buf.count >= 8 && buf[0] == 65 {
+                // `AMQP` and a version: the broker wants another protocol version
+                return err(AmqpError.connect("the broker does not speak AMQP 0-9-1"))
+            }
+            return err(AmqpError.connect("the broker closed the connection during the handshake"))
+        }
+    }
+    err(AmqpError.connect("unreachable"))
+}
+
+/// Reads method frames until one that is not a heartbeat; its id and arguments.
+fun readMethod(io: Io, inout buf: [UInt8]) -> Result[(Int, [UInt8]), AmqpError] {
+    loop {
+        let f = readFrame(io, &buf)?
+        if f.kind == frame.FRAME_HEARTBEAT {
+            continue
+        }
+        if f.kind != frame.FRAME_METHOD || f.payload.count < 4 {
+            return err(AmqpError.protocol("a frame of type {f.kind} during the handshake"))
+        }
+        let m = get32(f.payload, 0)
+        if m == frame.CONNECTION_CLOSE {
+            var a = Args(b=f.payload, pos=4, end=f.payload.count)
+            let code = a.short()
+            let text = a.shortstr()
+            if code == ACCESS_REFUSED {
+                return err(AmqpError.auth(text))
+            }
+            return err(AmqpError.connectionClosed(code, text))
+        }
+        return ok((m, f.payload))
+    }
+    err(AmqpError.connect("unreachable"))
+}
+
+/// The lower of two limits where 0 means none.
+fun lowerLimit(a: Int, b: Int) -> Int {
+    if a == 0 {
+        return b
+    }
+    if b == 0 {
+        return a
+    }
+    if a < b { a } else { b }
+}
+
+/// Logs in: protocol header, start / start-ok, tune / tune-ok, open / open-ok.
+fun handshake(io: Io, u: url.Uri, hb: Int, fm: Int, cm: Int, name: String, extra: [(String, Value)]) -> Result[Handshake, AmqpError] {
+    if let err(e) = io.write(frame.protocolHeader()) {
+        return err(AmqpError.connect(e.message()))
+    }
+    var buf: [UInt8] = []
+    let (m, p) = readMethod(io, &buf)?
+    if m != frame.CONNECTION_START {
+        return err(AmqpError.protocol("{frame.methodName(m)} instead of connection.start"))
+    }
+    var a = Args(b=p, pos=4, end=p.count)
+    let major = a.octet()
+    let minor = a.octet()
+    let props = a.table()
+    let mechs = a.longstr()
+    let _ = a.longstr()
+    if a.bad || major != 0 || minor != 9 {
+        return err(AmqpError.protocol("connection.start of version {major}-{minor}"))
+    }
+    var mech = "PLAIN"
+    let want = u.option("auth_mechanism") ?? ""
+    if want != "" {
+        mech = want
+    }
+    if !mech.split(" ").isEmpty && !mechs.split(" ").contains(mech) {
+        return err(AmqpError.connect("the broker does not offer {mech} (it offers {mechs})"))
+    }
+    var resp: [UInt8] = []
+    if mech == "PLAIN" {
+        resp.append(0)
+        resp.extend(u.user.bytes())
+        resp.append(0)
+        resp.extend(u.password.bytes())
+    } else if mech == "AMQPLAIN" {
+        var t: [UInt8] = []
+        putTable(&t, [("LOGIN", Value.string(u.user)), ("PASSWORD", Value.string(u.password))])
+        resp = t[4:]
+    } else {
+        return err(AmqpError.connect("the mechanism {mech} is not supported (PLAIN and AMQPLAIN are)"))
+    }
+    var client: [(String, Value)] = [("product", Value.string("suraes amqp")), ("version", Value.string("0.1.0")),
+        ("platform", Value.string("suraes")), ("information", Value.string("https://github.com/ilhamelmujib/suraes-packages")),
+        ("capabilities", Value.table([("publisher_confirms", Value.bool(true)), ("exchange_exchange_bindings", Value.bool(true)),
+            ("basic.nack", Value.bool(true)), ("consumer_cancel_notify", Value.bool(true)), ("connection.blocked", Value.bool(true)),
+            ("authentication_failure_close", Value.bool(true)), ("per_consumer_qos", Value.bool(true))]))]
+    if name != "" {
+        client.append(("connection_name", Value.string(name)))
+    }
+    for e in extra {
+        client.append(e)
+    }
+    var b: [UInt8] = []
+    let at = methodStart(&b, 0, frame.CONNECTION_START_OK)
+    putTable(&b, client)
+    putShort(&b, mech)
+    putLong(&b, resp)
+    putShort(&b, "en_US")
+    frameEnd(&b, at)
+    if let err(e) = io.write(b) {
+        return err(AmqpError.connect(e.message()))
+    }
+    var (m2, p2) = readMethod(io, &buf)?
+    while m2 == frame.CONNECTION_SECURE {
+        // PLAIN has no challenge; answer with the same response
+        var s: [UInt8] = []
+        let st = methodStart(&s, 0, frame.CONNECTION_SECURE_OK)
+        putLong(&s, resp)
+        frameEnd(&s, st)
+        if let err(e) = io.write(s) {
+            return err(AmqpError.connect(e.message()))
+        }
+        let (x, y) = readMethod(io, &buf)?
+        m2 = x
+        p2 = y
+    }
+    if m2 != frame.CONNECTION_TUNE {
+        return err(AmqpError.protocol("{frame.methodName(m2)} instead of connection.tune"))
+    }
+    var t = Args(b=p2, pos=4, end=p2.count)
+    let sChan = t.short()
+    let sFrame = t.long()
+    let sHb = t.short()
+    if t.bad {
+        return err(AmqpError.protocol("a short connection.tune"))
+    }
+    var chMax = lowerLimit(cm, sChan)
+    if chMax == 0 || chMax > 65535 {
+        chMax = 65535
+    }
+    var frMax = lowerLimit(fm, sFrame)
+    if frMax == 0 {
+        frMax = 131072
+    }
+    if frMax < frame.FRAME_MIN {
+        frMax = frame.FRAME_MIN
+    }
+    // heartbeats: the lower of both, unless one side has none (then the other's)
+    let beat = if hb == 0 || sHb == 0 { if hb > sHb { hb } else { sHb } } else { if hb < sHb { hb } else { sHb } }
+    let heartbeatInUse = if hb == 0 { 0 } else { beat }
+    var tb: [UInt8] = []
+    let tt = methodStart(&tb, 0, frame.CONNECTION_TUNE_OK)
+    put16(&tb, chMax)
+    put32(&tb, frMax)
+    put16(&tb, heartbeatInUse)
+    frameEnd(&tb, tt)
+    let ot = methodStart(&tb, 0, frame.CONNECTION_OPEN)
+    putShort(&tb, u.vhost)
+    putShort(&tb, "")
+    put8(&tb, 0)
+    frameEnd(&tb, ot)
+    if let err(e) = io.write(tb) {
+        return err(AmqpError.connect(e.message()))
+    }
+    let (m3, _) = readMethod(io, &buf)?
+    if m3 != frame.CONNECTION_OPEN_OK {
+        return err(AmqpError.protocol("{frame.methodName(m3)} instead of connection.open-ok"))
+    }
+    ok(Handshake(info=ServerInfo(properties=props, frameMax=frMax, channelMax=chMax, heartbeat=heartbeatInUse), rest=buf))
+}

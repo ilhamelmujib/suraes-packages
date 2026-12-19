@@ -74,11 +74,25 @@ def cpu_seconds(text):
     return secs
 
 
+def port_open(addr):
+    import socket
+    host, port = addr.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), timeout=0.2).close()
+        return True
+    except OSError:
+        return False
+
+
 def start(cmd, env):
+    if port_open(ADDR):
+        raise RuntimeError("something already listens on " + ADDR + ": the numbers would be its")
     e = dict(os.environ)
     e.update(env)
     p = subprocess.Popen(cmd, env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_port(ADDR)
+    if p.poll() is not None:
+        raise RuntimeError(" ".join(cmd) + " exited at start")
     return p
 
 
@@ -118,7 +132,9 @@ def timed(cmd, env=None):
     e.update(env or {})
     r = subprocess.run(["/usr/bin/time", "-l"] + cmd, capture_output=True, text=True, env=e)
     if r.returncode != 0:
-        raise RuntimeError(" ".join(cmd) + ": " + r.stderr[-500:])
+        # what the program said, before the resource lines of `time -l`
+        said = re.split(r"\n\s+[\d.]+ real", r.stderr)[0]
+        raise RuntimeError(" ".join(cmd) + ": " + said[-400:])
     d = json.loads(r.stdout.strip().splitlines()[-1])
     m = re.search(r"([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys", r.stderr)
     rss = re.search(r"(\d+)\s+maximum resident set size", r.stderr)
@@ -129,6 +145,20 @@ def timed(cmd, env=None):
 
 def median(rows):
     return {k: statistics.median(r[k] for r in rows) for k in rows[0]}
+
+
+def runs(name, lang, one):
+    """RUNS runs of `one()`, as their median; a run that fails (a client the server
+    turns away, say) makes the cell {"failed": reason} and the next one goes on."""
+    rows = []
+    for i in range(RUNS):
+        try:
+            rows.append(one())
+        except Exception as e:  # noqa: BLE001 - the reason is the result
+            print("  %s %s run %d FAILED: %s" % (name, lang, i + 1, e), flush=True)
+            return {"failed": str(e)[-300:]}
+        print("  %s %s run %d: %s" % (name, lang, i + 1, rows[-1]), flush=True)
+    return median(rows)
 
 
 def servers(name, table, results):
@@ -146,11 +176,7 @@ def clients(name, args, results):
     p = start([GO, "server", ADDR], {})
     try:
         for lang, binary in CLIENTS.items():
-            rows = []
-            for i in range(RUNS):
-                rows.append(timed([binary] + args))
-                print("  %s %s run %d: %s" % (name, lang, i + 1, rows[-1]), flush=True)
-            results[name][lang] = median(rows)
+            results[name][lang] = runs(name, lang, lambda: timed([binary] + args))
     finally:
         stop(p)
 
@@ -162,11 +188,7 @@ def streams_from(name, args, results):
     for lang, (cmd, env) in SERVERS_ALL.items():
         p = start(cmd, env)
         try:
-            rows = []
-            for i in range(RUNS):
-                rows.append(timed([GO] + args))
-                print("  %s %s run %d: %s" % (name, lang, i + 1, rows[-1]), flush=True)
-            results[name][lang] = median(rows)
+            results[name][lang] = runs(name, lang, lambda: timed([GO] + args))
         finally:
             stop(p)
 

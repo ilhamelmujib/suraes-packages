@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+The client, measured again (see [bench/RESULTS.md](bench/RESULTS.md)).
+
+- **Client streams push back.** The client gave a stream's window back as the bytes
+  arrived, so a stream that the application reads slowly (or a fast server) piled up in an
+  unbounded queue: 2,000,000 replies of 100 bytes took 341 MB. Now the window of a stream
+  goes back when the application takes the bytes out of the queue (half a window at a
+  time, as grpc-go's `inFlow` and h2's `release_capacity` do), so a stream holds at most
+  its window (4 MB); the connection's window still goes back at once, as in grpc-go. The
+  reader also hands over the DATA of one read as one chunk and the receiver takes the
+  messages apart, instead of one queue entry per message: 2,000,000 replies now take
+  about 6 MB, and arrive at 1.6 to 2 times the rate of grpc-go's client (measured on a shared machine).
+- **Unary calls use less memory and fewer locks.** Objects that the reading task made and
+  the task of the call freed (the answer's headers, a queue entry for each message) stay on
+  the reader worker's free lists with suraes 0.4's allocator, so a client that made many
+  calls grew without end (91 MB after 300,000 calls; now 18 to 25 MB, flat from 300,000 to 3,000,000 calls apart from the latency list). A unary call now keeps its answer in
+  a call object that the reader fills and the next call reuses, the reader checks the
+  status itself, and the call is woken through a channel of numbers: nothing is allocated
+  by one task and freed by another. The request's headers, message and the stream's window
+  go out under one lock, and the reader keeps the call of the frames just before (a
+  stream's HEADERS, DATA and trailers come together), which takes the locks of a unary call
+  from about fifteen to nine.
+- A server that finds the deadline past resets the stream with CANCEL; the client now reports
+  DEADLINE_EXCEEDED for that when its own deadline has passed (it said CANCELLED when the
+  server was first).
+- `bench/run.py` records a client that the server turns away (tonic's against grpc-go,
+  with GOAWAY ENHANCE_YOUR_CALM) as a failed cell and goes on.
+
 ## 0.1.0
 
 The first release: gRPC in pure suraes, on `std.net` and `std.tls`, with no C library.
@@ -32,3 +61,4 @@ It needs suraes 0.4.
   own), any number of tasks calling over one connection.
 - **Checked against grpc-go** both ways and over TLS (`interop/run.sh`), and measured
   against grpc-go and tonic (`bench/`).
+- Known: the unary-client memory problem comes from the runtime freeing blocks on another thread's free list; the package avoids it for unary calls, but streams read on one task and consumed on another can still show it until the runtime is fixed.

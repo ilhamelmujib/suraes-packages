@@ -1,0 +1,423 @@
+// Against a running broker: AMQP_URL=amqp://guest:guest@127.0.0.1:35672/ suraes test (that is
+// the default). Without a broker every test here passes without doing anything. Queue and
+// exchange names start with `suraes.test.` plus a random token.
+import std.crypto
+import std.env
+import std.task
+import std.task.{Atomic}
+import std.time
+import frame.{Value, Props, lookup}
+import lib.{Connection, AmqpChannel, Consumer, Delivery, Returned, AmqpError, connect}
+
+fun uri() -> String = env.var("AMQP_URL") ?? "amqp://guest:guest@127.0.0.1:35672/"
+
+/// A connection to the test broker, or `nil` when there is none.
+fun broker() -> Connection? = connect(uri(), timeout=1.0, name="suraes-test").ok()
+
+fun uniq() -> String = "suraes.test.{crypto.hex(crypto.randomBytes(6))}"
+
+@test
+fun publishConsumeAck() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let q = ch.queueDeclare(uniq(), durable=true, autoDelete=true)?
+    assertEq(q.messages, 0)
+    for i in 0..<10 {
+        let _ = ch.publish("", q.name, "msg {i}".bytes(), props=Props(contentType="text/plain", headers=[("n", Value.int(i))]))?
+    }
+    let cons = ch.consume(q.name)?
+    for i in 0..<10 {
+        let d = cons.next(5.0)?
+        assertEq(d.text(), "msg {i}")
+        assertEq(d.props.contentType, "text/plain")
+        assertEq(d.props.header("n")?.integer() ?? -1, i)
+        assertEq(d.routingKey, q.name)
+        assertEq(d.exchange, "")
+        assert(!d.redelivered)
+        d.ack()?
+    }
+    when cons.next(0.05) {
+        err(AmqpError.timeout) -> {}
+        else -> assert(false)
+    }
+    cons.cancel()?
+    when cons.next(1.0) {
+        err(AmqpError.closed(_)) -> {}
+        else -> assert(false)
+    }
+    ch.close()?
+    c.close()
+    ok(())
+}
+
+@test
+fun serverInfoAndBigMessages() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let info = c.serverInfo()
+    assert(info.version() != "")
+    assert(info.capability("publisher_confirms"))
+    assertEq(info.heartbeat, 60)
+    let ch = c.channel()?
+    let q = ch.queueDeclare(uniq(), exclusive=true)?
+    // bigger than one frame: split and joined again
+    var big: [UInt8] = []
+    for i in 0..<(info.frameMax * 3 + 17) {
+        big.append(UInt8(i % 251))
+    }
+    let _ = ch.publish("", q.name, big)?
+    let _ = ch.publish("", q.name, [])?
+    let d = ch.get(q.name, autoAck=true)? ?? Delivery()
+    assertEq(d.body.count, big.count)
+    assert(d.body == big)
+    assertEq(d.messageCount, 1)
+    let e = ch.get(q.name, autoAck=true)? ?? Delivery(body=[1])
+    assertEq(e.body.count, 0)
+    let empty = ch.get(q.name)?
+    assert(empty == nil)
+    c.close()
+    ok(())
+}
+
+@test
+fun channelErrors() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    // a queue that is not there: 404 closes the channel
+    when ch.queueDeclare("suraes.test.missing.{crypto.hex(crypto.randomBytes(4))}", passive=true) {
+        err(e) -> {
+            assertEq(e.code(), 404)
+            assert(e.message().contains("queue.declare"))
+        }
+        ok(_) -> assert(false)
+    }
+    assert(!ch.isOpen())
+    when ch.queuePurge("x") {
+        err(e) -> assertEq(e.code(), 404)
+        ok(_) -> assert(false)
+    }
+    // the connection is still good
+    let ch2 = c.channel()?
+    let name = uniq()
+    let _ = ch2.queueDeclare(name, exclusive=true, args=[("x-max-length", Value.int(5))])?
+    // the same queue with other arguments: 406
+    when ch2.queueDeclare(name, exclusive=true, args=[("x-max-length", Value.int(6))]) {
+        err(e) -> assertEq(e.code(), 406)
+        ok(_) -> assert(false)
+    }
+    // publishing to an exchange that is not there closes the channel later (asynchronously)
+    let ch3 = c.channel()?
+    let _ = ch3.publish("suraes.test.no.such.exchange", "k", "x".bytes())?
+    when ch3.queueDeclare(uniq(), exclusive=true) {
+        err(e) -> assertEq(e.code(), 404)
+        ok(_) -> assert(false)
+    }
+    assert(c.isOpen())
+    c.close()
+    assert(!c.isOpen())
+    ok(())
+}
+
+@test
+fun exchangesAndBindings() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    // a confirm comes once the message is in its queues: counted after it, it is there
+    ch.confirmSelect()?
+    let ex = uniq()
+    ch.exchangeDeclare(ex, kind="topic", autoDelete=true)?
+    let q1 = ch.queueDeclare("", exclusive=true)?
+    let q2 = ch.queueDeclare("", exclusive=true)?
+    assert(q1.name.startsWith("amq.gen-"))
+    ch.queueBind(q1.name, ex, key="a.*")?
+    ch.queueBind(q2.name, ex, key="#")?
+    let _ = ch.publish(ex, "a.b", "one".bytes())?
+    let _ = ch.publish(ex, "c.d", "two".bytes())?
+    assert(ch.waitConfirms(5.0)?)
+    assertEq((ch.queueDeclare(q1.name, passive=true)?).messages, 1)
+    assertEq((ch.queueDeclare(q2.name, passive=true)?).messages, 2)
+    ch.queueUnbind(q1.name, ex, key="a.*")?
+    let _ = ch.publish(ex, "a.b", "three".bytes())?
+    assert(ch.waitConfirms(5.0)?)
+    assertEq((ch.queueDeclare(q1.name, passive=true)?).messages, 1)
+    assertEq(ch.queuePurge(q2.name)?, 3)
+    // exchange to exchange
+    let ex2 = uniq()
+    ch.exchangeDeclare(ex2, kind="fanout", autoDelete=true)?
+    ch.exchangeBind(ex2, ex, key="z.#")?
+    let q3 = ch.queueDeclare("", exclusive=true)?
+    ch.queueBind(q3.name, ex2)?
+    let _ = ch.publish(ex, "z.1", "four".bytes())?
+    assert(ch.waitConfirms(5.0)?)
+    assertEq((ch.queueDeclare(q3.name, passive=true)?).messages, 1)
+    ch.exchangeUnbind(ex2, ex, key="z.#")?
+    assertEq(ch.queueDelete(q3.name)?, 1)
+    ch.exchangeDelete(ex2)?
+    c.close()
+    ok(())
+}
+
+@test
+fun confirms() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    ch.confirmSelect(window=100)?
+    let q = ch.queueDeclare("", exclusive=true)?
+    var last = 0
+    for i in 0..<1000 {
+        last = ch.publish("", q.name, "m{i}".bytes())?
+    }
+    assertEq(last, 1000)
+    assert(ch.waitConfirms(5.0)?)
+    assertEq(ch.unconfirmed(), 0)
+    ch.publishConfirmed("", q.name, "one more".bytes())?
+    assertEq((ch.queueDeclare(q.name, passive=true)?).messages, 1001)
+    // nacks: a queue that refuses messages over its length
+    let full = ch.queueDeclare("", exclusive=true, args=[("x-max-length", Value.int(1)), ("x-overflow", Value.string("reject-publish"))])?
+    ch.publishConfirmed("", full.name, "a".bytes())?
+    when ch.publishConfirmed("", full.name, "b".bytes()) {
+        err(AmqpError.nacked(_)) -> {}
+        else -> assert(false)
+    }
+    let _ = ch.publish("", full.name, "c".bytes())?
+    assert(!ch.waitConfirms(5.0)?)
+    c.close()
+    ok(())
+}
+
+@test
+fun returnedMessages() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let rs = ch.returns()
+    ch.confirmSelect()?
+    let _ = ch.publish("", "suraes.test.nobody.{crypto.hex(crypto.randomBytes(4))}", "lost".bytes(), props=Props(messageId="r1"), mandatory=true)?
+    assert(ch.waitConfirms(5.0)?)
+    let r = rs.receive() ?? Returned(replyCode=0, replyText="", exchange="", routingKey="", props=Props(), body=[])
+    assertEq(r.replyCode, 312)
+    assertEq(r.text(), "lost")
+    assertEq(r.props.messageId, "r1")
+    c.close()
+    ok(())
+}
+
+@test
+fun prefetchNackAndRedelivery() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let q = ch.queueDeclare("", exclusive=true)?
+    for i in 0..<20 {
+        let _ = ch.publish("", q.name, "{i}".bytes())?
+    }
+    ch.qos(5)?
+    let cons = ch.consume(q.name)?
+    // five come, then nothing until one is acknowledged
+    var got: [Delivery] = []
+    for _ in 0..<5 {
+        got.append(cons.next(5.0)?)
+    }
+    when cons.next(0.2) {
+        err(AmqpError.timeout) -> {}
+        else -> assert(false)
+    }
+    // requeue the first: it comes again, redelivered
+    got[0].nack(requeue=true)?
+    ch.ack(got[4].deliveryTag, multiple=true)?
+    var redelivered = false
+    var n = 0
+    while n < 16 {
+        let d = cons.next(5.0)?
+        if d.redelivered && d.text() == "0" {
+            redelivered = true
+        }
+        d.ack()?
+        n += 1
+    }
+    assert(redelivered)
+    cons.cancel()?
+    c.close()
+    ok(())
+}
+
+@test
+fun rejectAndRecover() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let q = ch.queueDeclare("", exclusive=true)?
+    let _ = ch.publish("", q.name, "x".bytes())?
+    let _ = ch.publish("", q.name, "y".bytes())?
+    let a = ch.get(q.name)? ?? Delivery()
+    a.reject(requeue=false)?
+    let b = ch.get(q.name)? ?? Delivery()
+    assertEq(b.text(), "y")
+    ch.recover(requeue=true)?
+    let again = ch.get(q.name, autoAck=true)? ?? Delivery()
+    assertEq(again.text(), "y")
+    assert(again.redelivered)
+    assert(ch.get(q.name)? == nil)
+    c.close()
+    ok(())
+}
+
+@test
+fun transactions() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let q = ch.queueDeclare("", exclusive=true)?
+    ch.txSelect()?
+    let _ = ch.publish("", q.name, "a".bytes())?
+    ch.txRollback()?
+    assertEq((ch.queueDeclare(q.name, passive=true)?).messages, 0)
+    let _ = ch.publish("", q.name, "b".bytes())?
+    ch.txCommit()?
+    assertEq((ch.queueDeclare(q.name, passive=true)?).messages, 1)
+    c.close()
+    ok(())
+}
+
+@test
+fun brokerCancelsConsumer() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let q = ch.queueDeclare(uniq(), exclusive=true)?
+    let cons = ch.consume(q.name, autoAck=true)?
+    let other = c.channel()?
+    let _ = other.queueDelete(q.name)?
+    when cons.next(5.0) {
+        err(e) -> assert(e.message().contains("cancelled by the broker"))
+        ok(_) -> assert(false)
+    }
+    assert(cons.isClosed())
+    c.close()
+    ok(())
+}
+
+@test
+fun requestReply() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let srv = c.channel()?
+    let q = srv.queueDeclare("", exclusive=true)?
+    let reqs = srv.consume(q.name, autoAck=true)?
+    let cli = c.channel()?
+    // direct reply-to: consume from the pseudo-queue before publishing
+    let replies = cli.consume("amq.rabbitmq.reply-to", autoAck=true)?
+    let done = Atomic(false)
+    scope {
+        spawn {
+            var k = 0
+            while k < 50 {
+                when reqs.next(5.0) {
+                    ok(r) -> {
+                        let _ = srv.publish("", r.props.replyTo, "re: {r.text()}".bytes(), props=Props(correlationId=r.props.correlationId))
+                        k += 1
+                    }
+                    err(_) -> break
+                }
+            }
+            done.store(true)
+        }
+        for i in 0..<50 {
+            let _ = cli.publish("", q.name, "q{i}".bytes(), props=Props(replyTo="amq.rabbitmq.reply-to", correlationId="c{i}"))
+            when replies.next(5.0) {
+                ok(r) -> {
+                    assertEq(r.text(), "re: q{i}")
+                    assertEq(r.props.correlationId, "c{i}")
+                }
+                err(_) -> assert(false)
+            }
+        }
+    }
+    assert(done.load())
+    c.close()
+    ok(())
+}
+
+@test
+fun manyTasksShareAChannel() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let q = ch.queueDeclare("", exclusive=true)?
+    ch.confirmSelect()?
+    scope {
+        for t in 0..<8 {
+            spawn {
+                for i in 0..<500 {
+                    let _ = ch.publish("", q.name, "{t}.{i}".bytes())
+                }
+            }
+        }
+    }
+    assert(ch.waitConfirms(10.0)?)
+    assertEq((ch.queueDeclare(q.name, passive=true)?).messages, 4000)
+    let cons = ch.consume(q.name, autoAck=true)?
+    var n = 0
+    while n < 4000 {
+        let b = cons.nextBatch(max=1000, timeout=5.0)?
+        n += b.count
+    }
+    assertEq(n, 4000)
+    c.close()
+    ok(())
+}
+
+@test
+fun loginRefused() {
+    let u = uri()
+    let c0 = broker() else { return }
+    c0.close()
+    let bad = u.replace("guest:guest@", "guest:wrong@")
+    when connect(bad, timeout=2.0) {
+        err(e) -> {
+            assertEq(e.code(), 403)
+        }
+        ok(c) -> {
+            c.close()
+            assert(false)
+        }
+    }
+    when connect(u.replace(":35672/", ":35672/suraes-no-such-vhost"), timeout=2.0) {
+        err(e) -> assert(e.code() != 0)
+        ok(c) -> {
+            c.close()
+            assert(false)
+        }
+    }
+}
+
+@test
+fun closedConnectionEndsEverything() -> Result[(), Error] {
+    let c = broker() else { return ok(()) }
+    let ch = c.channel()?
+    let q = ch.queueDeclare("", exclusive=true)?
+    let cons = ch.consume(q.name)?
+    c.close()
+    when cons.next(1.0) {
+        err(AmqpError.closed(_)) -> {}
+        else -> assert(false)
+    }
+    when ch.publish("", q.name, "x".bytes()) {
+        err(_) -> {}
+        ok(_) -> assert(false)
+    }
+    when c.channel() {
+        err(_) -> {}
+        ok(_) -> assert(false)
+    }
+    ok(())
+}
+
+@test
+fun heartbeatsKeepAnIdleConnection() -> Result[(), Error] {
+    let probe = broker() else { return ok(()) }
+    probe.close()
+    // the broker closes a connection that sends nothing for two intervals: ours sends
+    // heartbeats while it is idle
+    let c = connect(uri(), heartbeat=1, timeout=2.0)?
+    assertEq(c.serverInfo().heartbeat, 1)
+    let ch = c.channel()?
+    time.sleep(3.5)
+    assert(c.isOpen())
+    let q = ch.queueDeclare("", exclusive=true)?
+    assert(q.name != "")
+    c.close()
+    ok(())
+}
