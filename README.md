@@ -138,7 +138,7 @@
       <br><br>
       <b>Faster than nats.go, async-nats and nats-py</b> at publishing and at request/reply; slower to connect.
       <br><br>
-      <code>v0.2.1</code> · <a href="nats/#benchmarks">benchmarks</a> · <a href="nats/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="nats/#benchmarks">benchmarks</a> · <a href="nats/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -238,7 +238,7 @@
       <br><br>
       <b>Faster than franz-go and librdkafka at producing small records</b>, with lower latency and 6 MB of memory against 43–158 MB; franz-go consumes 1.2–1.7× faster.
       <br><br>
-      <code>v0.1.0</code> · <a href="kafka/#benchmarks">benchmarks</a> · <a href="kafka/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="kafka/#benchmarks">benchmarks</a> · <a href="kafka/CHANGELOG.md">changes</a>
     </td>
   </tr>
 </table>
