@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 - WebSocket (RFC 6455): a client, `websocket.connect("ws://…")` and `wss://` (TLS 1.3 and 1.2
   through `std.tls`), with subprotocols and extra request headers; the server side with
