@@ -1,0 +1,146 @@
+#!/bin/sh
+# Runs the helpdesk as a user would and checks one whole support conversation with curl:
+#
+#     HELPDESK_DATABASE_URL=postgres://… sh smoke.sh
+#     sh smoke.sh services          # EXAMPLE_PG_URL and EXAMPLE_REDIS_URL from .ci/examples.sh
+#
+# The helpdesk needs PostgreSQL: without a database URL this prints a note and does
+# nothing. With `services` the events go through Redis, as with several instances.
+# SURAES picks the compiler (default: `suraes` on PATH). Exits non-zero on the first
+# answer that is not the one expected, and prints the server's log.
+set -eu
+cd "$(dirname "$0")"
+SURAES=${SURAES:-suraes}
+if [ "${1:-}" = services ]; then
+    export HELPDESK_DATABASE_URL="$EXAMPLE_PG_URL" HELPDESK_REDIS_URL="$EXAMPLE_REDIS_URL"
+fi
+if [ -z "${HELPDESK_DATABASE_URL:-}" ]; then
+    echo "smoke: skipped, HELPDESK_DATABASE_URL is not set (the helpdesk needs PostgreSQL)"
+    exit 0
+fi
+WORK=$(mktemp -d)
+export HELPDESK_ADDR="${HELPDESK_ADDR:-127.0.0.1:18090}"
+export HELPDESK_JWT_SECRET="${HELPDESK_JWT_SECRET:-smoke-secret-smoke-secret-smoke-secret}"
+PID=
+trap '[ -n "$PID" ] && kill $PID 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
+fail() {
+    echo "smoke: $*" >&2
+    echo "--- server log" >&2
+    cat "$WORK/log" >&2 || true
+    exit 1
+}
+
+"$SURAES" build >/dev/null
+# the deploy steps: migrate (twice: nothing to do the second time), then seed
+./build/helpdesk migrate >"$WORK/log" 2>&1 || fail "migrate"
+./build/helpdesk migrate >>"$WORK/log" 2>&1 || fail "migrate again"
+./build/helpdesk seed >>"$WORK/log" 2>&1 || fail "seed"
+./build/helpdesk >>"$WORK/log" 2>&1 &
+PID=$!
+BASE="http://$HELPDESK_ADDR"
+API="$BASE/api"
+
+# call METHOD PATH STATUS [BODY]: the body of the answer in $OUT
+call() {
+    code=$(curl -s -o "$WORK/out" -w '%{http_code}' -X "$1" "$API$2" \
+        -H 'content-type: application/json' ${TOKEN:+-H "authorization: Bearer $TOKEN"} \
+        ${4:+-d "$4"}) || fail "$1 $2: no answer"
+    OUT=$(cat "$WORK/out")
+    [ "$code" = "$3" ] || fail "$1 $2: status $code, expected $3: $OUT"
+}
+
+# has TEXT: the last answer contains TEXT
+has() {
+    case $OUT in
+        *"$1"*) ;;
+        *) fail "expected $1 in: $OUT" ;;
+    esac
+}
+
+# token: the "token" of the last answer
+token() {
+    printf '%s' "$OUT" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
+}
+
+i=0
+until curl -sf "$API/health" >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ $i -lt 100 ] || fail "the server did not start"
+    kill -0 $PID 2>/dev/null || fail "the server stopped"
+    sleep 0.1
+done
+
+# the pages are served
+curl -sf "$BASE/" | grep -q 'Helpdesk' || fail "no inbox page"
+curl -sf "$BASE/widget.html" | grep -q 'widget' || fail "no widget page"
+
+# a customer writes from the shop's site (widget key `demo`, from seed)
+TOKEN=
+call POST /widget/demo/conversations 201 '{"name": "Citra", "email": "citra@contoh.id", "message": "Paket saya belum sampai"}'
+has '"status":"open"'
+CUSTOMER=$(token)
+ID=$(printf '%s' "$OUT" | sed -n 's/.*"conversation":{"id":\([0-9]*\).*/\1/p')
+[ -n "$ID" ] || fail "no conversation id in: $OUT"
+call POST /widget/nope/conversations 404 '{"name": "X", "email": "x@x.id", "message": "halo"}'
+
+# an agent signs in, sees it, and answers: the conversation is theirs and pending
+call POST /auth/login 401 '{"email": "ana@toko.test", "password": "salah"}'
+call POST /auth/login 200 '{"email": "ana@toko.test", "password": "rahasia123"}'
+AGENT=$(token)
+TOKEN=$AGENT
+call GET /me 200
+has '"name":"Toko Contoh"'
+call GET "/conversations?status=open" 200
+has "Paket saya belum sampai"
+call POST "/conversations/$ID/messages" 201 '{"body": "Kami cek dulu ya, Kak"}'
+call GET "/conversations/$ID" 200
+has '"status":"pending"'
+has '"assigneeName":"Ana"'
+
+# the customer reads the answer and replies: open again
+TOKEN=$CUSTOMER
+call GET /widget/conversation 200
+has "Kami cek dulu ya"
+call POST /widget/conversation/messages 201 '{"body": "Terima kasih"}'
+call GET "/conversations/$ID" 403
+TOKEN=$AGENT
+call GET "/conversations/$ID" 200
+has '"status":"open"'
+call PATCH "/conversations/$ID" 200 '{"status": "resolved"}'
+has '"status":"resolved"'
+call PATCH "/conversations/$ID" 422 '{"status": "closed"}'
+
+# the knowledge base (seed: 4 articles): the widget shows one before a chat ...
+TOKEN=
+call GET "/help/demo?q=Paling%20lambat%20berapa%20hari%20retur%20bisa%20diajukan%3F" 200
+has "Retur dan pengembalian dana"
+# ... the customer asks anyway, and the agent gets a draft, as server-sent events
+TOKEN=$CUSTOMER
+call POST /widget/conversation/messages 201 '{"body": "Paling lambat berapa hari retur bisa diajukan?"}'
+TOKEN=$AGENT
+call GET /articles 200
+has '"title":"Pengiriman"'
+curl -sN --max-time 10 "$API/drafts/$ID?token=$AGENT" >"$WORK/draft" || fail "no draft"
+grep -q '^event: sources' "$WORK/draft" || fail "draft without sources: $(cat "$WORK/draft")"
+grep -q '7' "$WORK/draft" || fail "draft without the answer: $(cat "$WORK/draft")"
+grep -q '^data: true' "$WORK/draft" || fail "draft not done: $(cat "$WORK/draft")"
+call POST /articles 201 '{"title": "Jam layanan", "body": "Tim kami membalas chat setiap hari pukul 08.00 sampai 22.00 WIB."}'
+call GET "/articles/search?q=jam%20layanan%20chat" 200
+has '"answerable":true'
+has 'Jam layanan'
+
+# another company signs up and sees nothing of Toko Contoh
+TOKEN=
+call POST /auth/signup 201 '{"company": "Toko Lain", "name": "Dewi", "email": "dewi@lain.test", "password": "rahasia123"}'
+TOKEN=$(token)
+call GET /conversations 200
+[ "$OUT" = "[]" ] || fail "another tenant sees: $OUT"
+call GET /articles 200
+[ "$OUT" = "[]" ] || fail "another tenant sees articles: $OUT"
+call GET "/conversations/$ID" 404
+
+# an agent is not an admin
+TOKEN=$AGENT
+call POST /agents 403 '{"name": "Eka", "email": "eka@toko.test", "password": "rahasia123"}'
+
+echo "smoke: ok (helpdesk on $HELPDESK_ADDR${HELPDESK_REDIS_URL:+, events through Redis})"

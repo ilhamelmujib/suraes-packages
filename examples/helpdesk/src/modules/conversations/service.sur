@@ -1,0 +1,136 @@
+// The use cases of conversations: a customer opens one from the widget, agents and the
+// customer write in it, agents change its status and assignee. Each change is told to
+// the Bus after its transaction has committed, so watchers never see what was undone.
+import std.json as js
+import platform.db.{Db}
+import platform.errors.{AppError}
+import platform.auth.{Tokens, Caller, CUSTOMER}
+import platform.events.{Bus, Event}
+import modules.accounts.model.{normalizeEmail, checkPerson}
+import modules.accounts.service.{Accounts}
+import modules.conversations.model.{Conversation, Message, Thread, StartChat, Started, Change, checkBody, validStatus, afterMessage, subjectOf}
+import modules.conversations.store
+
+public class Conversations {
+    db: Db
+    bus: any Bus
+    tokens: Tokens
+    accounts: Accounts
+
+    /// A customer opens a conversation from the widget of tenant `widgetKey`.
+    public fun start(widgetKey: String, s: StartChat) -> Result[Started, AppError] {
+        let t = accounts.byWidgetKey(widgetKey)?
+        if let some(problem) = checkPerson(s.name, s.email, "-not-a-password-") {
+            return err(AppError.invalid(problem))
+        }
+        if let some(problem) = checkBody(s.message) {
+            return err(AppError.invalid(problem))
+        }
+        let name = s.name.trim()
+        let made = db.tenant(t.id) { c ->
+            let customer = store.customer(c, t.id, name, normalizeEmail(s.email))?
+            let id = store.createConversation(c, t.id, customer, subjectOf(s.message))?
+            let _ = store.addMessage(c, t.id, id, "customer", customer, name, s.message.trim())?
+            let conv = store.conversation(c, t.id, id)?
+            ok((customer, conv))
+        }?
+        let (customer, conv) = made
+        let some(cv) = conv else { return err(AppError.internal("the new conversation is gone")) }
+        tell("conversation.created", t.id, cv.id, js.encode(cv))
+        let token = tokens.sign(Caller(id=customer, tenant=t.id, role=CUSTOMER, name=name, conversation=cv.id))?
+        ok(Started(thread=thread(Caller(id=customer, tenant=t.id, role=CUSTOMER, name=name, conversation=cv.id), cv.id)?, token=token))
+    }
+
+    /// The conversations of the caller's tenant, newest first (agents only).
+    public fun list(who: Caller, status: String) -> Result[[Conversation], AppError] {
+        if status != "" && !validStatus(status) {
+            return err(AppError.invalid("status is open, pending or resolved"))
+        }
+        db.tenant(who.tenant) { c -> store.conversations(c, who.tenant, status, 100) }
+    }
+
+    /// A conversation and its messages: an agent's of the tenant, a customer's own.
+    public fun thread(who: Caller, id: Int) -> Result[Thread, AppError] {
+        allowed(who, id)?
+        let found = db.tenant(who.tenant) { c ->
+            let conv = store.conversation(c, who.tenant, id)?
+            let msgs = store.messages(c, who.tenant, id)?
+            ok((conv, msgs))
+        }?
+        let (conv, msgs) = found
+        let some(cv) = conv else { return err(AppError.notFound("no conversation {id}")) }
+        ok(Thread(conversation=cv, messages=msgs))
+    }
+
+    /// A message in conversation `id`, by an agent or by its customer.
+    public fun write(who: Caller, id: Int, body: String) -> Result[Message, AppError] {
+        allowed(who, id)?
+        if let some(problem) = checkBody(body) {
+            return err(AppError.invalid(problem))
+        }
+        let fromAgent = who.isAgent()
+        let done = db.tenant(who.tenant) { c ->
+            let some(conv) = store.conversation(c, who.tenant, id)? else { return ok(nil) }
+            let m = store.addMessage(c, who.tenant, id, if fromAgent { "agent" } else { "customer" }, who.id, who.name, body.trim())?
+            let status = afterMessage(conv.status, fromAgent)
+            // the first agent to answer takes the conversation
+            let assignee = if fromAgent && conv.assigneeId == nil { some(who.id) } else { conv.assigneeId }
+            store.update(c, who.tenant, id, status, assignee)?
+            let after = store.conversation(c, who.tenant, id)?
+            ok(some((m, after)))
+        }?
+        let some((m, after)) = done else { return err(AppError.notFound("no conversation {id}")) }
+        tell("message.created", who.tenant, id, js.encode(m))
+        if let some(cv) = after {
+            tell("conversation.updated", who.tenant, id, js.encode(cv))
+        }
+        ok(m)
+    }
+
+    /// An agent sets the status or the assignee.
+    public fun change(who: Caller, id: Int, ch: Change) -> Result[Conversation, AppError] {
+        if !who.isAgent() {
+            return err(AppError.forbidden("only agents change a conversation"))
+        }
+        if let some(s) = ch.status {
+            if !validStatus(s) {
+                return err(AppError.invalid("status is open, pending or resolved"))
+            }
+        }
+        let done = db.tenant(who.tenant) { c ->
+            let some(conv) = store.conversation(c, who.tenant, id)? else { return ok(nil) }
+            var assignee = conv.assigneeId
+            if let some(a) = ch.assigneeId {
+                if a == 0 {
+                    assignee = nil
+                } else if store.agentExists(c, who.tenant, a)? {
+                    assignee = some(a)
+                } else {
+                    return ok(some(nil))
+                }
+            }
+            store.update(c, who.tenant, id, ch.status ?? conv.status, assignee)?
+            ok(some(store.conversation(c, who.tenant, id)?))
+        }?
+        let some(result) = done else { return err(AppError.notFound("no conversation {id}")) }
+        let some(cv) = result else { return err(AppError.invalid("no agent {ch.assigneeId ?? 0} in this team")) }
+        tell("conversation.updated", who.tenant, id, js.encode(cv))
+        ok(cv)
+    }
+
+    /// A customer reaches only their own conversation.
+    fun allowed(who: Caller, id: Int) -> Result[(), AppError] {
+        if !who.isAgent() && who.conversation != id {
+            return err(AppError.notFound("no conversation {id}"))
+        }
+        ok(())
+    }
+
+    /// Tells the watchers. A failure (Redis away) is logged, not returned: what was
+    /// stored stays stored, and the inbox catches up when it reloads.
+    fun tell(kind: String, tenant: Int, conversation: Int, data: String) {
+        if let err(e) = bus.publish(Event(kind=kind, tenant=tenant, conversation=conversation, data=data)) {
+            print("event {kind} of conversation {conversation} not published: {e}")
+        }
+    }
+}

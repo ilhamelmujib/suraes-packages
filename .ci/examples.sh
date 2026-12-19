@@ -8,7 +8,8 @@
 # suraes is skipped with a note, not failed: examples may need the next release.
 #
 # With PG_URL (and psql on PATH) and REDIS_ADDR, `smoke.sh services` also runs against
-# PostgreSQL, in a schema of its own (`ex_<example>`, made anew), and Redis (database 3):
+# PostgreSQL, in a schema of its own (`ex_<example>`, made anew; `public` comes after it in
+# the search path, for extensions such as pgvector), and Redis (database 3):
 # EXAMPLE_PG_URL and EXAMPLE_REDIS_URL. Set SURAES to use a compiler other than `suraes`.
 set -eu
 cd "$(dirname "$0")/.."
@@ -44,7 +45,7 @@ for ex in "$@"; do
             schema="ex_$(printf '%s' "$ex" | tr -c 'a-z0-9\n' '_')"
             PGOPTIONS=--client-min-messages=warning psql -q "$PG_URL" -c "drop schema if exists $schema cascade; create schema $schema" >/dev/null
             case $PG_URL in *\?*) sep='&' ;; *) sep='?' ;; esac
-            EXAMPLE_PG_URL="$PG_URL${sep}search_path=$schema" EXAMPLE_REDIS_URL="redis://$REDIS_ADDR/3" \
+            EXAMPLE_PG_URL="$PG_URL${sep}search_path=$schema,public" EXAMPLE_REDIS_URL="redis://$REDIS_ADDR/3" \
                 sh "$dir/smoke.sh" services || { echo "FAILED $ex: smoke with services"; failed=1; }
         fi
     fi

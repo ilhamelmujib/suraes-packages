@@ -7,10 +7,13 @@ seperlunya.
 |---|---|---|
 | 0 | [hello](hello) | Program web pertama: satu app, dua route, tes tanpa port |
 | 1 | [Cookbook](#cookbook) | Satu resep pendek untuk setiap tugas umum, per package |
-| 2 | [notes-service](notes-service) | API lengkap: akun, JWT, SQLite/PostgreSQL, cache Redis, tes, struktur proyek |
+| 2 | [notes-service](notes-service) | API lengkap: akun, JWT, SQLite/PostgreSQL, cache Redis, idempotency key, tes, struktur proyek |
+| 3 | [tanya-dokumen](tanya-dokumen) | Tanya-jawab dokumen (RAG): pgvector, pencarian hibrida, jawaban di-stream lewat SSE, eval set, mode LLM palsu tanpa API key |
+| 3 | [toko-mcp](toko-mcp) | Server MCP untuk toko online: tool, resource, prompt, lewat stdio (Claude Code) dan HTTP |
+| 4 | [helpdesk](helpdesk) | Proyek nyata: helpdesk multi-tenant dengan draf balasan AI. Modular monolith, row-level security, JWT dengan peran, WebSocket live, Redis untuk beberapa instance, basis pengetahuan per tenant (pgvector + pencarian hibrida), draf AI di-stream lewat SSE dengan manusia yang mengirim, eval set, subcommand migrate/seed |
 
-Yang akan menyusul: tanya-jawab dokumen (RAG), server MCP, chat realtime, dan satu produk
-nyata. Rencananya ada di repositori suraes.
+Yang akan menyusul: CLI, webhook pembayaran, dan versi berikutnya dari helpdesk (antrean kerja,
+email, lampiran, server MCP). Rencananya ada di repositori suraes.
 
 Setiap proyek di folder ini dicek CI pada setiap perubahan: terformat, terkompilasi, tesnya
 lulus, dan `smoke.sh` menjalankannya seperti pengguna sungguhan (lihat
@@ -45,7 +48,7 @@ docker compose -f examples/compose.yaml down
 
 | Server | Layanan di compose | Alamat bawaan contoh |
 |---|---|---|
-| PostgreSQL | `postgres` | `postgres://postgres@127.0.0.1:5432/postgres` |
+| PostgreSQL (+ pgvector) | `postgres` | `postgres://postgres@127.0.0.1:5432/postgres` |
 | MySQL | `mysql` | `mysql://root@127.0.0.1:3306/test` |
 | Redis | `redis` | `127.0.0.1:6379` |
 | MongoDB | `mongodb` | `mongodb://127.0.0.1:27017` (replica set `rs0`) |

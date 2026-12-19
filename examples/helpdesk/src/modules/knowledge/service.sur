@@ -1,0 +1,178 @@
+// The use cases of the knowledge base: agents write articles; a search finds the chunks
+// that answer a question (hybrid: meaning and words); a draft is a reply the model writes
+// from them for the agent, who reads it, changes it and sends it (the model never writes
+// to a customer by itself); the widget shows a customer the articles before they write.
+import platform.db.{Db}
+import platform.errors.{AppError}
+import platform.auth.{Caller, ADMIN}
+import platform.llm.{Llm, Passage}
+import platform.text.{words}
+import modules.accounts.service.{Accounts}
+import modules.conversations.service.{Conversations}
+import modules.knowledge.model.{Article, NewArticle, Source, Found, NO_ANSWER, MAX_QUESTION, checkArticle}
+import modules.knowledge.store.{Hit}
+import modules.knowledge.store
+import modules.knowledge.chunk
+
+/// What a draft starts from: the customer's last message, and what the search found.
+public struct DraftStart {
+    public question: String
+    public found: Found
+}
+
+public class Knowledge {
+    db: Db
+    llm: any Llm
+    accounts: Accounts
+    conversations: Conversations
+    /// Below this cosine similarity, the nearest chunk is taken as unrelated to the
+    /// question (chosen with eval/questions.tsv; see main.sur).
+    minScore: Double = 0.15
+    /// How many chunks the model reads.
+    k: Int = 4
+
+    public fun list(who: Caller) -> Result[[Article], AppError] {
+        agentOnly(who)?
+        db.tenant(who.tenant) { c -> store.articles(c, who.tenant) }
+    }
+
+    public fun add(who: Caller, a: NewArticle) -> Result[Article, AppError] {
+        agentOnly(who)?
+        write(who.tenant, some(who.id), a)
+    }
+
+    /// Writes an article for `tenant`: for `add`, and for the seed (no author).
+    public fun write(tenant: Int, author: Int?, a: NewArticle) -> Result[Article, AppError] {
+        if let some(problem) = checkArticle(a) {
+            return err(AppError.invalid(problem))
+        }
+        let title = a.title.trim()
+        let body = a.body.trim()
+        let chunks = chunk.split(title, body)
+        // the model is asked before the transaction, so that no connection waits for it
+        let vectors = llm.embed(chunks).mapErr { e -> AppError.internal("embedding: {e}") }?
+        let made = db.tenant(tenant) { c ->
+            let id = store.addArticle(c, tenant, title, body, author)?
+            for i in 0..<chunks.count {
+                store.addChunk(c, tenant, id, i, chunks[i], vectors[i])?
+            }
+            store.article(c, tenant, id)
+        }?
+        let some(article) = made else { return err(AppError.internal("the new article is gone")) }
+        ok(article)
+    }
+
+    /// Only an admin removes an article.
+    public fun remove(who: Caller, id: Int) -> Result[(), AppError] {
+        if who.role != ADMIN {
+            return err(AppError.forbidden("only an admin may remove an article"))
+        }
+        let gone = db.tenant(who.tenant) { c -> store.removeArticle(c, who.tenant, id) }?
+        if !gone {
+            return err(AppError.notFound("no article {id}"))
+        }
+        ok(())
+    }
+
+    public fun search(who: Caller, question: String) -> Result[Found, AppError] {
+        agentOnly(who)?
+        find(who.tenant, checked(question)?)
+    }
+
+    /// The articles a customer may read before writing, on the widget of `widgetKey`:
+    /// only when they are near enough to the question.
+    public fun help(widgetKey: String, question: String) -> Result[[Source], AppError] {
+        let t = accounts.byWidgetKey(widgetKey)?
+        let found = find(t.id, checked(question)?)?
+        ok(if found.answerable { found.sources } else { [] })
+    }
+
+    /// What a draft for conversation `id` starts from: the last message of the customer.
+    public fun startDraft(who: Caller, id: Int) -> Result[DraftStart, AppError] {
+        agentOnly(who)?
+        let thread = conversations.thread(who, id)?
+        var question = ""
+        for m in thread.messages {
+            if m.authorKind == "customer" {
+                question = m.body
+            }
+        }
+        if question.isEmpty {
+            return err(AppError.invalid("the customer has written nothing yet"))
+        }
+        let q = if question.count > MAX_QUESTION { question[:MAX_QUESTION] } else { question }
+        ok(DraftStart(question=q, found=find(who.tenant, q)?))
+    }
+
+    /// Writes the draft piece by piece (see Llm.answer), or NO_ANSWER when nothing found
+    /// is near enough: the model is not asked to guess.
+    public fun writeDraft(d: DraftStart, onPiece: (String) -> Bool) -> Result[String, AppError] {
+        if !d.found.answerable {
+            let _ = onPiece(NO_ANSWER)
+            return ok(NO_ANSWER)
+        }
+        let passages = d.found.sources.map { s -> Passage(title=s.title, text=s.text) }
+        llm.answer(d.question, passages, onPiece).mapErr { e -> AppError.internal("the model: {e}") }
+    }
+
+    /// Hybrid search: the nearest vectors and the best keyword matches, each a ranked
+    /// list, merged by reciprocal rank fusion (a chunk scores 1 / (60 + rank) in each
+    /// list it is in). Meaning finds paraphrases; words find names, numbers and codes
+    /// that a vector blurs.
+    public fun find(tenant: Int, question: String) -> Result[Found, AppError] {
+        let v = (llm.embed([question]).mapErr { e -> AppError.internal("embedding: {e}") }?)[0]
+        let lists = db.tenant(tenant) { c ->
+            let near = store.nearest(c, tenant, v, k * 2)?
+            let byWords = store.keyword(c, tenant, words(question), k * 2)?
+            ok((near, byWords))
+        }?
+        let (near, byWords) = lists
+        // ids in the order first seen (nearest first), so that ties always rank the same
+        var order: [Int] = []
+        var score: [Int: Double] = [:]
+        var hit: [Int: Hit] = [:]
+        for list in [near, byWords] {
+            for i in 0..<list.count {
+                let id = list[i].id
+                if hit.get(id) == nil {
+                    order.append(id)
+                    hit[id] = list[i]
+                }
+                score[id] = (score.get(id) ?? 0.0) + 1.0 / Double(60 + i + 1)
+            }
+        }
+        // highest first; a later id moves up only past a strictly lower score
+        var ranked: [Int] = []
+        for id in order {
+            let s = score.get(id) ?? 0.0
+            var at = ranked.count
+            while at > 0 && (score.get(ranked[at - 1]) ?? 0.0) < s {
+                at -= 1
+            }
+            ranked.insert(at, id)
+        }
+        var sources: [Source] = []
+        for id in ranked.take(k) {
+            if let some(h) = hit.get(id) {
+                sources.append(Source(articleId=h.articleId, title=h.title, text=h.text))
+            }
+        }
+        let nearest = if near.isEmpty { 0.0 } else { near[0].score }
+        ok(Found(sources=sources, nearest=nearest, answerable=nearest >= minScore))
+    }
+}
+
+fun agentOnly(who: Caller) -> Result[(), AppError] {
+    if !who.isAgent() {
+        return err(AppError.forbidden("only agents may do this"))
+    }
+    ok(())
+}
+
+fun checked(q: String) -> Result[String, AppError] {
+    let t = q.trim()
+    if t.isEmpty || t.count > MAX_QUESTION {
+        return err(AppError.invalid("a question has 1 to {MAX_QUESTION} characters"))
+    }
+    ok(t)
+}

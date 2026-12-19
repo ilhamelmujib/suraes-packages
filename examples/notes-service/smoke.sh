@@ -76,6 +76,21 @@ ID=$(printf '%s' "$OUT" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
 [ -n "$ID" ] || fail "no id in: $OUT"
 call POST /notes 422 '{"title": "  "}'
 has '"error":"a note needs a title"'
+# a retried POST with the same Idempotency-Key gets the first answer, not a second note
+KEY="smoke-$$"
+keyed() {
+    code=$(curl -s -o "$WORK/out" -D "$WORK/headers" -w '%{http_code}' -X POST "$API/notes" \
+        -H 'content-type: application/json' -H "authorization: Bearer $TOKEN" \
+        -H "idempotency-key: $KEY" -d "$1") || fail "POST /notes with a key: no answer"
+    OUT=$(cat "$WORK/out")
+    [ "$code" = "$2" ] || fail "POST /notes with a key: status $code, expected $2: $OUT"
+}
+keyed '{"title": "sekali saja"}' 201
+FIRST=$OUT
+keyed '{"title": "sekali saja"}' 201
+[ "$OUT" = "$FIRST" ] || fail "the replay differs: $OUT vs $FIRST"
+grep -qi '^idempotent-replayed: true' "$WORK/headers" || fail "no Idempotent-Replayed header"
+keyed '{"title": "lain"}' 422
 call GET "/notes/$ID" 200
 call GET "/notes/$ID" 200
 if [ -n "${CHECK_CACHE:-}" ]; then

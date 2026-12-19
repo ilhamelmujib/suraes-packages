@@ -1,0 +1,200 @@
+// The knowledge base on PostgreSQL with pgvector, with the fake model: the eval set, the
+// drafts, the widget's help, and that a tenant's articles stay its own. Without PG_URL
+// these tests do nothing; the chunking is tested without a database.
+import std.env
+import std.fs
+import std.json as js
+import pkg.web
+import pkg.postgres
+import platform.db
+import platform.db.{Db}
+import platform.auth.{makeTokens}
+import platform.events.{Hub, MemoryBus}
+import platform.llm.{FakeLlm}
+import modules.knowledge.chunk
+import modules.knowledge.model.{NO_ANSWER, Source, fromMarkdown}
+import app.{Services}
+import app
+import seed
+
+@derive(Json)
+struct AgentOf {
+    id: Int
+}
+
+@derive(Json)
+struct TenantOf {
+    id: Int
+    widgetKey: String
+}
+
+@derive(Json)
+struct SessionOf {
+    token: String
+    agent: AgentOf
+    tenant: TenantOf
+}
+
+@derive(Json)
+struct ConvOf {
+    id: Int
+}
+
+@derive(Json)
+struct ThreadOf {
+    conversation: ConvOf
+}
+
+@derive(Json)
+struct Started {
+    token: String
+    thread: ThreadOf
+}
+
+@derive(Json)
+struct Searched {
+    sources: [Source]
+    nearest: Double
+    answerable: Bool
+}
+
+struct World {
+    a: web.App
+    s: Services
+    /// The demo tenant, with the articles of seed/articles, and its admin.
+    shop: SessionOf
+}
+
+/// The app on a new schema `name`, a tenant with the seed articles, or nil without PG_URL.
+fun fresh(name: String) -> Result[World?, Error] {
+    let some(url) = env.var("PG_URL") else { return ok(nil) }
+    let admin = postgres.connectUrl(url)?
+    admin.batch("drop schema if exists {name} cascade; create schema {name}")?
+    let sep = if url.contains("?") { "&" } else { "?" }
+    let database = db.open("{url}{sep}search_path={name},public", 4, "migrations", log=false)?
+    let hub = Hub()
+    let s = app.services(database, MemoryBus(hub=hub), hub, makeTokens("test-secret-test-secret-test-secret!", 600), FakeLlm())
+    let a = app.build(s, log=false)
+    let r = call(a, "POST", "/api/auth/signup", "{{\"company\": \"Toko\", \"name\": \"Admin\", \"email\": \"admin@{name}.test\", \"password\": \"rahasia123\"}}")
+    assert(r.status == 201, r.text())
+    let shop = js.decode[SessionOf](r.text())?
+    let _ = seed.addArticles(s.knowledge, shop.tenant.id, "seed/articles")?
+    ok(some(World(a=a, s=s, shop=shop)))
+}
+
+fun call(a: web.App, method: String, path: String, body: String = "", token: String = "") -> web.Response {
+    var h = ["content-type": "application/json"]
+    if !token.isEmpty {
+        h["authorization"] = "Bearer {token}"
+    }
+    a.handle(web.request(method, path, body=body, headers=h))
+}
+
+fun q(text: String) -> String = text.replace(" ", "%20").replace("?", "%3F")
+
+@test
+fun anArticleIsCutAtItsSections() {
+    let parts = chunk.split("Retur", "Intro.\n\n## Batas waktu\n\nTujuh hari.\n\n## Biaya\n\nGratis.")
+    assertEq(parts, ["Retur: Intro.", "Retur — Batas waktu: Tujuh hari.", "Retur — Biaya: Gratis."])
+    let a = fromMarkdown("# Judul\n\nIsi.")
+    assertEq(a.title, "Judul")
+    assertEq(a.body, "Isi.")
+}
+
+/// eval/questions.tsv: every answerable message finds its article among the chunks the
+/// model reads, and every other one is refused. A change to the chunking, the search or
+/// the threshold that makes retrieval worse fails here.
+@test
+fun theEvalSetPasses() -> Result[(), Error] {
+    let some(w) = fresh("hd_eval")? else { return ok(()) }
+    var failed: [String] = []
+    var n = 0
+    for line in (fs.readText("eval/questions.tsv")?).split("\n") {
+        if line.isEmpty || line.startsWith("#") {
+            continue
+        }
+        let some((title, question)) = line.splitOnce("\t") else { return err(Error.msg("no tab in: {line}")) }
+        n += 1
+        let found = w.s.knowledge.find(w.shop.tenant.id, question)?
+        let titles = found.sources.map { s -> s.title }
+        let good = if title == "-" { !found.answerable } else { found.answerable && titles.contains(title) }
+        if !good {
+            failed.append("{question} (expected {title}; nearest {found.nearest:.2}, found {titles})")
+        }
+    }
+    assert(n >= 16)
+    assert(failed.isEmpty, "{failed.count} of {n} failed:\n{failed.join("\n")}")
+    ok(())
+}
+
+@test
+fun aDraftAnswersTheCustomersLastMessage() -> Result[(), Error] {
+    let some(w) = fresh("hd_draft")? else { return ok(()) }
+    let started = js.decode[Started](call(w.a, "POST", "/api/widget/{w.shop.tenant.widgetKey}/conversations",
+        "{{\"name\": \"Citra\", \"email\": \"c@m.test\", \"message\": \"Halo\"}}").text())?
+    let id = started.thread.conversation.id
+    // nothing to answer yet... then a question
+    assertEq(call(w.a, "POST", "/api/widget/conversation/messages", "{{\"body\": \"Paling lambat berapa hari retur bisa diajukan?\"}}", token=started.token).status, 201)
+
+    // the stream itself is read by smoke.sh (curl): `handle` gives no body for events
+    assertEq(call(w.a, "GET", "/api/drafts/{id}", token=w.shop.token).status, 200)
+    assertEq(call(w.a, "GET", "/api/drafts/999999", token=w.shop.token).status, 404)
+
+    let d = w.s.knowledge.startDraft(w.s.tokens.check(w.shop.token)?, id)?
+    let text = w.s.knowledge.writeDraft(d, { _ -> true })?
+    assert(text.startsWith("Menurut artikel \"Retur dan pengembalian dana\":"), text)
+    assert(text.contains("7 hari"), text)
+
+    // a question no article answers: the draft says so, and the model is not asked
+    assertEq(call(w.a, "POST", "/api/widget/conversation/messages", "{{\"body\": \"Apakah toko punya cabang di Singapura?\"}}", token=started.token).status, 201)
+    let unknown = w.s.knowledge.startDraft(w.s.tokens.check(w.shop.token)?, id)?
+    assertEq(w.s.knowledge.writeDraft(unknown, { _ -> true })?, NO_ANSWER)
+    // a customer gets no draft
+    assertEq(call(w.a, "GET", "/api/drafts/{id}", token=started.token).status, 403)
+    ok(())
+}
+
+@test
+fun theWidgetShowsArticlesBeforeAChat() -> Result[(), Error] {
+    let some(w) = fresh("hd_help")? else { return ok(()) }
+    let r = call(w.a, "GET", "/api/help/{w.shop.tenant.widgetKey}?q={q("Bisa bayar pakai cicilan?")}")
+    assertEq(r.status, 200)
+    let sources = js.decode[[Source]](r.text())?
+    assert(!sources.isEmpty && sources[0].title == "Pembayaran", r.text())
+    assertEq(call(w.a, "GET", "/api/help/{w.shop.tenant.widgetKey}?q={q("Apakah toko punya cabang di Singapura?")}").text(), "[]")
+    assertEq(call(w.a, "GET", "/api/help/nope?q=retur").status, 404)
+    assertEq(call(w.a, "GET", "/api/help/{w.shop.tenant.widgetKey}").status, 422)
+    ok(())
+}
+
+@test
+fun articlesStayWithTheirTenant() -> Result[(), Error] {
+    let some(w) = fresh("hd_kb")? else { return ok(()) }
+    // another tenant, with one article of its own
+    let other = js.decode[SessionOf](call(w.a, "POST", "/api/auth/signup",
+        "{{\"company\": \"Lain\", \"name\": \"Dewi\", \"email\": \"dewi@lain.test\", \"password\": \"rahasia123\"}}").text())?
+    let made = call(w.a, "POST", "/api/articles", "{{\"title\": \"Garansi\", \"body\": \"Garansi servis berlaku 1 tahun untuk semua laptop.\"}}", token=other.token)
+    assertEq(made.status, 201)
+
+    // it finds its own article, and none of the shop's
+    let own = js.decode[Searched](call(w.a, "GET", "/api/articles/search?q={q("garansi laptop")}", token=other.token).text())?
+    assertEq(own.sources.map { s -> s.title }, ["Garansi"])
+    let retur = js.decode[Searched](call(w.a, "GET", "/api/articles/search?q={q("batas waktu retur")}", token=other.token).text())?
+    assert(retur.sources.all { s -> s.title == "Garansi" })
+    // and the shop none of its
+    let shop = js.decode[Searched](call(w.a, "GET", "/api/articles/search?q={q("garansi laptop")}", token=w.shop.token).text())?
+    assert(shop.sources.all { s -> s.title != "Garansi" })
+    assertEq((js.decode[[AgentOf]](call(w.a, "GET", "/api/articles", token=other.token).text())?).count, 1)
+    assertEq((js.decode[[AgentOf]](call(w.a, "GET", "/api/articles", token=w.shop.token).text())?).count, 4)
+
+    // only an admin removes, and only their own tenant's
+    let shopArticles = js.decode[[AgentOf]](call(w.a, "GET", "/api/articles", token=w.shop.token).text())?
+    assertEq(call(w.a, "DELETE", "/api/articles/{shopArticles[0].id}", token=other.token).status, 404)
+    let agent = call(w.a, "POST", "/api/agents", "{{\"name\": \"Eka\", \"email\": \"eka@hd-kb.test\", \"password\": \"rahasia123\"}}", token=w.shop.token)
+    assertEq(agent.status, 201)
+    let eka = js.decode[SessionOf](call(w.a, "POST", "/api/auth/login", "{{\"email\": \"eka@hd-kb.test\", \"password\": \"rahasia123\"}}").text())?
+    assertEq(call(w.a, "DELETE", "/api/articles/{shopArticles[0].id}", token=eka.token).status, 403)
+    assertEq(call(w.a, "DELETE", "/api/articles/{shopArticles[0].id}", token=w.shop.token).status, 204)
+    assertEq(call(w.a, "POST", "/api/articles", "{{\"title\": \"\", \"body\": \"x\"}}", token=eka.token).status, 422)
+    ok(())
+}

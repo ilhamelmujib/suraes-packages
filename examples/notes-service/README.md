@@ -1,6 +1,7 @@
 # notes-service
 
-Contoh REST API kecil tapi lengkap: catatan pribadi dengan akun, login, dan cache.
+Contoh REST API kecil tapi lengkap: catatan pribadi dengan akun, login, cache, dan `POST`
+yang aman dikirim ulang (idempotency key).
 Contoh ini memakai enam package resmi sekaligus, yaitu [`web`](../../web),
 [`sqlite`](../../sqlite) atau [`postgres`](../../postgres), [`redis`](../../redis),
 [`jwt`](../../jwt), dan [`yaml`](../../yaml). Tujuannya bukan aplikasi catatannya,
@@ -46,7 +47,7 @@ suraes run -- --config config.production.yaml
 | `POST` | `/api/auth/register` | `201` profil · `409` e-mail sudah dipakai · `422` input salah |
 | `POST` | `/api/auth/login` | `200 {token, expiresAt, user}` · `401` |
 | `GET` | `/api/notes?limit=20&offset=0` | `200 {items, limit, offset}`, terbaru dulu |
-| `POST` | `/api/notes` | `201` catatan + header `Location` · `422` |
+| `POST` | `/api/notes` | `201` catatan + header `Location` · `422`. Header `Idempotency-Key` opsional (lihat di bawah) |
 | `GET` | `/api/notes/:id` | `200` · `404` |
 | `PATCH` | `/api/notes/:id` | `200`; hanya field yang dikirim yang berubah |
 | `DELETE` | `/api/notes/:id` | `204` · `404` |
@@ -54,6 +55,31 @@ suraes run -- --config config.production.yaml
 Semua route `/api/notes` butuh `Authorization: Bearer <token>`. Setiap error berbentuk
 `{"error": "…"}`. Catatan milik orang lain dijawab `404`, bukan `403`, supaya keberadaannya
 tidak bocor.
+
+### Request yang dikirim dua kali
+
+Client di jaringan seluler sering mengirim ulang `POST` yang tidak sempat dijawab. Tanpa
+perlindungan, hasilnya dua catatan. Dengan header `Idempotency-Key`, ulangan itu aman:
+
+```sh
+curl -X POST localhost:8080/api/notes -H "authorization: Bearer $TOKEN" \
+     -H "idempotency-key: 7f3a…" -d '{"title": "bayar listrik"}'
+```
+
+| Kasus | Jawaban |
+|---|---|
+| Key baru | Request dijalankan; jawabannya disimpan sehari |
+| Key yang sama, request yang sama | Jawaban pertama dikirim lagi, plus header `Idempotent-Replayed: true`; tidak ada yang dijalankan ulang |
+| Key yang sama, isi berbeda | `422` |
+| Key yang sama, request pertama masih berjalan | `409` |
+| Request pertama gagal (`4xx` dari validasi, `5xx`) | Tidak disimpan, jadi boleh dikirim lagi dengan key yang sama |
+
+Aturannya mengikuti Stripe: key milik satu user, maksimal 255 karakter, dan berlaku 24 jam.
+"Request yang sama" berarti method, path, dan body-nya sama (hash SHA-256). Key disimpan di
+**database** (tabel `idempotency_keys`), bukan di memori proses, supaya tetap benar ketika
+service berjalan di beberapa instance. Key diklaim dengan `insert … on conflict do nothing`
+sebelum request dijalankan, sehingga dua request yang tiba bersamaan tidak bisa sama-sama
+lolos. Kodenya ada di `idempotent` di `api/middleware.sur`, dan `KeyRepo` di `repo/`.
 
 ## Struktur
 
@@ -94,6 +120,7 @@ saat fitur bertambah, atau saat ada lebih dari satu implementasi yang perlu ditu
 | **Composition root** | `main.sur` | Dependency dirakit dengan konstruktor biasa, tanpa container DI |
 | **Cache-aside** | `service/notes.sur` | Baca cache dulu; kalau tidak ada, ambil dari database lalu isi cache. Ubah atau hapus menghapus key-nya. Cache yang gagal dianggap tidak ada, jadi Redis yang mati tidak menjatuhkan request |
 | **Config dari env** | `config.sur` | YAML untuk nilai bawaan, env `NOTES_*` untuk tiap mesin dan untuk secret. Service menolak start kalau secret JWT kurang dari 32 karakter |
+| **Idempotency key** | `api/middleware.sur`, `repo/` | Middleware, karena yang diputar ulang adalah jawaban HTTP. Penyimpanannya lewat repository, karena harus dibagi antar-instance dan dites seperti SQL lainnya |
 | **Password dan token** | `service/auth.sur` | `crypto.hashPassword` (PBKDF2) dan JWT HS256 dengan `exp`. Login menjawab sama untuk e-mail tak dikenal dan password salah |
 
 ## Tes
@@ -107,7 +134,7 @@ sh smoke.sh                                       # jalankan service, satu sesi 
 | File | Yang dites | Dengan |
 |---|---|---|
 | `tests/service_test.sur` | Aturan, kepemilikan catatan, cache-aside, register/login/token | Repository in-memory dan cache palsu yang menghitung hit |
-| `tests/api_test.sur` | Route, auth, JSON, status error | `app.handle(web.request(...))`, tanpa socket |
+| `tests/api_test.sur` | Route, auth, JSON, status error, `Idempotency-Key` | `app.handle(web.request(...))`, tanpa socket |
 | `tests/repo_test.sur` | **Satu kontrak** yang dijalankan ke setiap adapter | Memory, SQLite di file sungguhan, PostgreSQL bila `PG_URL` di-set (dalam schema sendiri) |
 
 Logika bisnis dites dengan implementasi palsu yang cepat, sedangkan SQL selalu dites
@@ -122,7 +149,7 @@ contoh, termasuk `smoke.sh` terhadap SQLite dan terhadap PostgreSQL + Redis.
 Misalnya tag pada catatan:
 
 1. **domain**: tipe `Tag` dan aturannya di `domain/`.
-2. **migrasi**: `003_tags.up.sql` di kedua folder `migrations/`.
+2. **migrasi**: `004_tags.up.sql` di kedua folder `migrations/`.
 3. **repo**: method baru di protocol `NoteRepo`, lalu implementasinya di ketiga adapter.
    Tambahkan kasusnya ke `contract` di `tests/repo_test.sur`, sehingga ketiganya ikut dites.
 4. **service**: use case-nya di `service/notes.sur`, dengan tes di `tests/service_test.sur`.
