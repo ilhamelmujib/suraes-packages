@@ -33,12 +33,6 @@ public struct Reply {
     public body: [UInt8] = []
     /// `""`: a response came
     public error: String = ""
-    public timedOut: Bool = false
-}
-
-struct Pend {
-    ch: Channel[Reply]
-    deadline: Double
 }
 
 class StrBox {
@@ -103,7 +97,7 @@ public class Wire {
     /// api key -> [lowest, highest] version the broker takes
     let versions: [Int: [Int]]
     io: Mutex[Io] = Mutex(Io())
-    pend: Mutex[[Int: Pend]] = Mutex([:])
+    pend: Mutex[[Int: Channel[Reply]]] = Mutex([:])
     corr: Atomic[Int] = Atomic(0)
     dead: Atomic[Bool] = Atomic(false)
     why: Mutex[StrBox] = Mutex(StrBox())
@@ -144,18 +138,24 @@ public class Wire {
     }
 
     /// Sends the request `frame` (made by [begin]) and returns the channel its response will
-    /// arrive on. `timeout` seconds from now, the channel gets a timeout reply.
-    public fun submit(inout f: [UInt8], timeout: Double) -> Channel[Reply] {
+    /// arrive on. There is no deadline here: whoever waits on the channel sets it with
+    /// `receive(timeout=…)` (see [call]).
+    public fun submit(inout f: [UInt8]) -> Channel[Reply] {
+        let (_, ch) = self.submitId(&f)
+        ch
+    }
+
+    /// [submit], and the request's correlation id (for [forget]).
+    fun submitId(inout f: [UInt8]) -> (Int, Channel[Reply]) {
         let ch: Channel[Reply] = Channel(capacity=1)
         if self.dead.load() {
             ch.send(Reply(error=self.deathReason()))
-            return ch
+            return (0, ch)
         }
         let id = self.corr.add(1) + 1
         set32at(&f, 0, f.count - 4)
         set32at(&f, 8, id)
-        let deadline = if timeout > 0.0 { time.now() + timeout } else { 0.0 }
-        self.pend.with { inout m -> m[id] = Pend(ch=ch, deadline=deadline) }
+        self.pend.with { inout m -> m[id] = ch }
         let failed = self.io.with { inout i ->
             if let err(e) = i.write(f) {
                 e.message()
@@ -166,7 +166,15 @@ public class Wire {
         if failed != "" {
             self.kill("write failed: {failed}")
         }
-        ch
+        (id, ch)
+    }
+
+    /// Stops waiting for the response to request `id` (it ran out of time); a late answer
+    /// is dropped.
+    public fun forget(id: Int) {
+        self.pend.with { inout m ->
+            let _ = m.remove(id)
+        }
     }
 
     /// Sends a request that the broker does not answer (Produce with `acks=0`).
@@ -189,40 +197,20 @@ public class Wire {
         }
     }
 
-    /// Sends a request and waits for its response (the reply, or why there is none).
+    /// Sends a request and waits for its response (the reply, or why there is none); with a
+    /// `timeout` in seconds (0: none) it gives up with a timeout error.
     public fun call(frame: [UInt8], timeout: Double) -> Result[[UInt8], KafkaError] {
         var f = frame
-        let ch = self.submit(&f, timeout)
-        let r = ch.receive() ?? Reply(error="closed")
-        if r.timedOut {
-            return err(timeoutError("no response from {self.addr}"))
+        let (id, ch) = self.submitId(&f)
+        let got = if timeout > 0.0 { ch.receive(timeout=timeout) } else { ch.receive() }
+        let r = got else {
+            self.forget(id)
+            return err(KafkaError.timeout("no response from {self.addr}"))
         }
         if r.error != "" {
-            return err(ioError("{self.addr}: {r.error}"))
+            return err(KafkaError.io("{self.addr}: {r.error}"))
         }
         ok(r.body)
-    }
-
-    /// Gives a timeout reply to requests whose time has run out.
-    public fun expire(now: Double) {
-        let due = self.pend.with { inout m ->
-            var d: [Int] = []
-            for (k, v) in m {
-                if v.deadline > 0.0 && v.deadline <= now {
-                    d.append(k)
-                }
-            }
-            var out: [Pend] = []
-            for k in d {
-                if let some(p) = m.remove(k) {
-                    out.append(p)
-                }
-            }
-            out
-        }
-        for p in due {
-            p.ch.send(Reply(timedOut=true))
-        }
     }
 
     /// Ends the connection and fails every request still waiting.
@@ -233,7 +221,7 @@ public class Wire {
                 i.shutdown()
             }
             let all = self.pend.with { inout m ->
-                var l: [Pend] = []
+                var l: [Channel[Reply]] = []
                 for (_, v) in m {
                     l.append(v)
                 }
@@ -241,7 +229,7 @@ public class Wire {
                 l
             }
             for p in all {
-                p.ch.send(Reply(error=reason))
+                p.send(Reply(error=reason))
             }
         }
     }
@@ -263,7 +251,7 @@ public class Wire {
     fun deliver(id: Int, body: [UInt8]) {
         let p = self.pend.with { inout m -> m.remove(id) }
         if let some(x) = p {
-            x.ch.send(Reply(body=body))
+            x.send(Reply(body=body))
         }
     }
 
@@ -461,7 +449,7 @@ fun login(io: Io, o: ConnOpts) -> Result[(), String] {
 public fun dial(o: ConnOpts, addr: String, node: Int) -> Result[Wire, KafkaError] {
     let conn = when net.connect(addr, timeout=o.connectTimeout) {
         ok(c) -> c
-        err(e) -> return err(connectError("{addr}: {e.message()}"))
+        err(e) -> return err(KafkaError.connect("{addr}: {e.message()}"))
     }
     conn.setTimeout(o.connectTimeout)
     let io = Io()
@@ -473,13 +461,13 @@ public fun dial(o: ConnOpts, addr: String, node: Int) -> Result[Wire, KafkaError
                 ok(t) -> t
                 err(e) -> {
                     conn.close()
-                    return err(connectError("tls roots {o.tlsRoots}: {e.message()}"))
+                    return err(KafkaError.connect("tls roots {o.tlsRoots}: {e.message()}"))
                 }
             }
             roots = x509.parsePem(text)
             if roots.isEmpty {
                 conn.close()
-                return err(connectError("tls roots {o.tlsRoots}: no certificates in it"))
+                return err(KafkaError.connect("tls roots {o.tlsRoots}: no certificates in it"))
             }
         }
         let cfg = tls.Config(serverName=hostOf(addr), verifyChain=!o.tlsInsecure, verifyName=!o.tlsInsecure, roots=roots)
@@ -487,7 +475,7 @@ public fun dial(o: ConnOpts, addr: String, node: Int) -> Result[Wire, KafkaError
             ok(t) -> some(t)
             err(e) -> {
                 conn.close()
-                return err(connectError("{addr}: TLS: {e.message()}"))
+                return err(KafkaError.connect("{addr}: TLS: {e.message()}"))
             }
         }
     }
@@ -496,14 +484,14 @@ public fun dial(o: ConnOpts, addr: String, node: Int) -> Result[Wire, KafkaError
         ok(b) -> b
         err(e) -> {
             io.close()
-            return err(connectError("{addr}: ApiVersions: {e}"))
+            return err(KafkaError.connect("{addr}: ApiVersions: {e}"))
         }
     }
     var r = reader(vr)
     let vcode = r.i16()
     if vcode != 0 {
         io.close()
-        return err(connectError("{addr}: ApiVersions: {errName(vcode)}"))
+        return err(KafkaError.connect("{addr}: ApiVersions: {errName(vcode)}"))
     }
     var versions: [Int: [Int]] = [:]
     let n = r.count()
@@ -515,12 +503,12 @@ public fun dial(o: ConnOpts, addr: String, node: Int) -> Result[Wire, KafkaError
     }
     if r.bad {
         io.close()
-        return err(connectError("{addr}: a broken ApiVersions response"))
+        return err(KafkaError.connect("{addr}: a broken ApiVersions response"))
     }
     if o.saslMechanism != "" {
         if let err(e) = login(io, o) {
             io.close()
-            return err(authError("{addr}: {e}"))
+            return err(KafkaError.auth("{addr}: {e}"))
         }
     }
     conn.setTimeout(0.0)

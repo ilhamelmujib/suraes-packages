@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.2.0
+
+Cleans up what the 0.1.0 package did to work around the 0.5 compiler. Needs suraes 0.6.
+
+### Breaking
+
+- **`KafkaError` is an enum again.** It was a struct with `kind` and `code` because an enum
+  behind a `typealias` could not be matched. With 0.6 it can, and an enum is the better API:
+  the cases that carry a code or a text say so in their type, a `when` is checked for the
+  cases you left out, and `.broker(code, what)` gives the code without a field that is 0 for
+  every other kind. The cases are `.connect(text)`, `.io(text)`, `.protocol(text)`,
+  `.broker(code, what)`, `.timeout(text)`, `.closed(text)`, `.unsupported(text)`, `.auth(text)`
+  and `.config(text)`. `message()`, `isRetriable()`, `isTimeout()` and `isBroker(code)` stay.
+
+  Migrating:
+
+  | 0.1.0 | 0.2.0 |
+  |---|---|
+  | `e.kind == kafka.KIND_AUTH` | `when e { .auth(_) -> … else -> … }` |
+  | `e.kind == kafka.KIND_TIMEOUT` | `e.isTimeout()` or `.timeout(_)` |
+  | `e.kind == kafka.KIND_BROKER`, `e.code` | `when e { .broker(code, what) -> … }` |
+  | `kafka.KIND_…` constants | removed (match the case) |
+  | `kafka.KafkaError(kind=…, text=…)` | `kafka.KafkaError.config("…")` and so on |
+
+- **`kafka.header(key, bytes)` is gone**: build the struct, `kafka.Header(key="trace", value=id)`
+  (the alias constructs and matches now). `kafka.headerText(key, "text")` stays, it saves the
+  `.bytes()`.
+- Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`).
+
+### Changed
+
+- **No timer task in the client.** The task that woke every 2 ms to time out requests, polls and
+  waits is gone; every deadline is now where the wait is, with `Channel.receive(timeout=)`:
+  `call` (one request and its response), the producer's completion loop (the deadline counts
+  from the send, not from the wait), the consumer's fetch, `poll` and `flush`. A request that
+  runs out of time is forgotten by its connection (a late answer is dropped). The client costs
+  one task less per process, and no wake-up when idle.
+- The producer's timer task (the linger and the metadata refresh) stays, since a batch has to
+  be sent when its linger ends with nobody waiting for it; but it waits on a channel that
+  `close()` closes instead of sleeping, so closing a producer no longer waits for the
+  next tick, and its refreshes are by the clock (0.4 s for partitions without a leader, 60 s
+  for every topic) and not by counting ticks.
+- A consumer's pauses (retry back-off, waiting for a rebalance) end at once on `close()`.
+- `kafka.errName(code)` is public.
+- The imports in `lib.sur` no longer rename the error type (`import errors.{KafkaError as KErr}`
+  was a work-around for a type written as `m.T` when only `import m.*` existed).
+
 ## 0.1.0
 
 The first release: a Kafka client in pure suraes, on `std.net` and `std.tls`, with no C

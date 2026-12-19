@@ -8,10 +8,10 @@
 ## Install
 
 ```sh
-suraes add kafka               # or kafka@0.1.0
+suraes add kafka               # or kafka@0.2.0
 ```
 
-Needs suraes 0.5 and a broker of Kafka 2.1 or later (checked on 3.9).
+Needs suraes 0.6 and a broker of Kafka 2.1 or later (checked on 3.9).
 
 ## Quick start
 
@@ -58,9 +58,26 @@ again); OAUTHBEARER and GSSAPI; ACL and config APIs; message formats older than 
 0.11). Without idempotence (`acks` 0 or 1), a retry with several requests in flight can
 put records of one partition out of order, as in the Java client; set `maxInFlight=1` to keep the order.
 
-Logging is `std.log` (`SURAES_LOG=debug`). The compiler has quirks the package works around:
-a `typealias` of a struct cannot be constructed, nor an enum matched, so errors are one
-struct, [KafkaError] (`kind`, `code`, `isRetriable()`, `isBroker(kafka.ERR_…)`).
+Logging is `std.log` (`SURAES_LOG=debug`).
+
+## Errors
+
+Every call that can fail returns `Result[_, kafka.KafkaError]`, an enum you can match:
+
+```
+when e {
+    .broker(code, what) -> print("the broker said", kafka.errName(code), what)   // kafka.ERR_… are the codes
+    .timeout(_) -> print("too slow")
+    .connect(_) -> print("cannot reach the cluster")
+    else -> print(e.message())
+}
+```
+
+The cases are `.connect`, `.io`, `.protocol`, `.broker(code, what)`, `.timeout`, `.closed`,
+`.unsupported`, `.auth` and `.config` (all but `.broker` carry a text). Without a `when`:
+`e.message()`, `e.isRetriable()`, `e.isTimeout()` and `e.isBroker(kafka.ERR_TOPIC_ALREADY_EXISTS)`.
+A record header is a plain struct, `kafka.Header(key="trace", value=id)`; `kafka.headerText(key, "text")`
+is the shortcut for text values.
 
 ## Benchmarks
 
