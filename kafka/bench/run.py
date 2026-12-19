@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Benchmark driver for pkg.kafka. See README.md. Standard library only.
+
+Needs a broker (KAFKA_ADDR, default 127.0.0.1:19092) that the programs create and delete their
+topics on. Environment: BENCH_LOCK (a directory made with mkdir while a timed run is going;
+others wait), ROUNDS (default 3), ONLY (comma list of clients), WORKLOADS (comma list), OUT
+(json file).
+"""
+import json, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ADDR = os.environ.get("KAFKA_ADDR", "127.0.0.1:19092")
+LOCK = os.environ.get("BENCH_LOCK") or os.path.join(os.environ.get("TMPDIR", "/tmp"), "kafkabench.lock")
+ROUNDS = int(os.environ.get("ROUNDS", "3"))
+OUT = os.environ.get("OUT", os.path.join(HERE, "results.json"))
+
+CLIENTS = {
+    "suraes": [os.path.join(HERE, "suraes/build/kafkabench")],
+    "franz-go": [os.path.join(HERE, "go/bin/kafkabench")],
+    "librdkafka": [os.path.join(HERE, "librdkafka/bin/kafkabenchrd")],
+}
+WORKLOADS = ["startup", "prod-small-a1", "prod-small-all", "prod-1k-a1", "prod-1k-all", "consume-small", "consume-1k", "latency"]
+
+
+def sel(env, names):
+    v = os.environ.get(env)
+    return [n for n in names if not v or n in v.split(",")]
+
+
+def take_lock():
+    while True:
+        try:
+            os.mkdir(LOCK)
+            return
+        except FileExistsError:
+            time.sleep(5)
+
+
+def drop_lock():
+    try:
+        os.rmdir(LOCK)
+    except OSError:
+        pass
+
+
+def run_once(cmd, workload):
+    """One process: its RESULT line, peak memory (MB) and CPU seconds (user + sys)."""
+    env = dict(os.environ, KAFKA_ADDR=ADDR)
+    t0 = time.time()
+    p = subprocess.run(["/usr/bin/time", "-l"] + cmd + [workload], capture_output=True, text=True, env=env, timeout=600)
+    wall = time.time() - t0
+    if p.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} {workload}: {p.stderr[-400:]}")
+    m = re.search(r"RESULT (.*)", p.stdout)
+    fields = dict(kv.split("=") for kv in m.group(1).split())
+    rss = int(re.search(r"(\d+)\s+maximum resident set size", p.stderr).group(1)) / 1048576.0
+    t = re.search(r"([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys", p.stderr)
+    cpu = float(t.group(2)) + float(t.group(3))
+    return {"n": int(fields["n"]), "secs": float(fields["secs"]), "rss_mb": rss, "cpu": cpu, "wall": wall,
+            **{k: float(v) for k, v in fields.items() if k.endswith("_us")}}
+
+
+def main():
+    clients = sel("ONLY", list(CLIENTS))
+    workloads = sel("WORKLOADS", WORKLOADS)
+    for c in clients:
+        if not os.path.exists(CLIENTS[c][0]):
+            print(f"skipping {c}: {CLIENTS[c][0]} is not built", file=sys.stderr)
+    clients = [c for c in clients if os.path.exists(CLIENTS[c][0])]
+    results = {}
+    take_lock()
+    try:
+        for w in workloads:
+            for r in range(ROUNDS):
+                # the clients take turns inside a round, so a slow minute hits all of them
+                for c in clients:
+                    try:
+                        run = run_once(CLIENTS[c], w)
+                    except Exception as e:
+                        print(f"{w:15s} {c:11s} round {r + 1}: FAILED {str(e)[:200]}", flush=True)
+                        continue
+                    results.setdefault(w, {}).setdefault(c, []).append(run)
+                    if w == "latency":
+                        print(f"{w:15s} {c:11s} round {r + 1}: p50 {run['p50_us']:8.0f} us  p99 {run['p99_us']:8.0f} us", flush=True)
+                    else:
+                        print(f"{w:15s} {c:11s} round {r + 1}: {run['n'] / run['secs']:12.0f} /s", flush=True)
+    finally:
+        drop_lock()
+    json.dump(results, open(OUT, "w"), indent=1)
+    print(f"wrote {OUT}")
+
+
+if __name__ == "__main__":
+    main()

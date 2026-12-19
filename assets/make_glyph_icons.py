@@ -43,6 +43,10 @@ GLYPHS = {
     # two boxes that call each other: a remote procedure call
     "grpc": '<path d="M6 28H28V72H6Z"/><path d="M72 28H94V72H72Z"/>'
             '<path d="M38 40H62M54 32L62 40L54 48"/><path d="M62 60H38M46 52L38 60L46 68" stroke-opacity="0.55"/>',
+    # three partitions of a log, records appended at the end: an event stream
+    "kafka": '<path d="M10 24H62M10 50H80M10 76H50"/>'
+             '<path d="M26 18V30M42 18V30M26 44V56M42 44V56M58 44V56M26 70V82" stroke-opacity="0.55"/>'
+             '<path d="M70 24H90M82 16L90 24L82 32"/>',
     # messages waiting in a queue, and one going out: a broker
     "amqp": '<path d="M8 28H68V72H8Z"/><path d="M28 28V72M48 28V72" stroke-opacity="0.55"/>'
             '<path d="M76 50H94M86 42L94 50L86 58"/>',

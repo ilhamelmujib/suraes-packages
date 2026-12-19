@@ -152,9 +152,9 @@ def package_banner(pkg, product, lines, sub, dark):
 
 # the packages on the front banner, in rows of five
 ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb",
-                 "nats", "mqtt", "amqp", "grpc", "web",
-                 "websocket", "s3", "smtp", "mcp", "openai",
-                 "hf", "jwt", "image", "yaml"]
+                 "nats", "mqtt", "amqp", "kafka", "grpc",
+                 "web", "websocket", "s3", "smtp", "mcp",
+                 "openai", "hf", "jwt", "image", "yaml"]
 
 
 def package_glyph(pkg, x, y, size):
@@ -175,7 +175,7 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Nineteen packages,", "written in suraes."], t, size=60)
+    words, y = headline(76, 234, ["Twenty packages,", "written in suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')

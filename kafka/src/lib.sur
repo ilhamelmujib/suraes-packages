@@ -1,0 +1,3041 @@
+//! A Kafka client: produce with batching, compression and idempotence; consume, alone or in
+//! a consumer group; and the basics of administration (create, delete and list topics).
+//! It speaks the Kafka protocol over TCP or TLS (`std.net`, `std.tls`), with SASL PLAIN and
+//! SCRAM, in suraes, with no C library.
+//!
+//! ```
+//! import pkg.kafka
+//!
+//! fun main() -> Result[(), Error] {
+//!     let c = kafka.connect("127.0.0.1:9092")?
+//!     let p = c.producer(kafka.ProducerConfig())?
+//!     p.send("greetings", "hello", key="ana")?       // waits until the broker has it
+//!     p.close()
+//!     let cons = c.consumer(kafka.ConsumerConfig(group="demo", topics=["greetings"], autoOffsetReset="earliest"))?
+//!     for r in cons.poll(5.0)? {
+//!         print(r.keyText(), r.text())
+//!     }
+//!     cons.close()
+//!     c.close()
+//!     ok(())
+//! }
+//! ```
+//!
+//! A [Client] is safe to share between tasks. It keeps the cluster's metadata, one
+//! connection per broker for requests, and gives out [Producer]s and [Consumer]s, each with
+//! connections of its own. A producer gathers records into one batch per partition,
+//! and a task per broker sends them (up to five requests on the way at once, as the Java
+//! client and franz-go do); a consumer has a task per broker that fetches.
+
+import std.crypto
+import std.log
+import std.net
+import std.task
+import std.task.{Mutex, Channel, Atomic}
+import std.time
+import conn.{Wire, ConnOpts, Reply, dial}
+import errors.{KafkaError as KErr, connectError, ioError, protoError, brokerError, timeoutError, closedError, unsupportedError, authError, configError, errName, retriableCode, movedCode}
+import proto
+import wire.{put8, put16, put32, put64, putStr, putBytes, putRecord, putBatch, reader, partitionOf, decodeBatches, Header as WHeader, Record as WRecord}
+
+public typealias KafkaError = KErr
+public typealias Header = WHeader
+public typealias Record = WRecord
+public typealias TopicInfo = proto.TopicInfo
+public typealias PartInfo = proto.PartInfo
+public typealias BrokerInfo = proto.BrokerInfo
+
+/// A header for a record (`produce(…, headers=[kafka.header("trace", id)])`).
+public fun header(key: String, value: [UInt8]) -> Header = WHeader(key=key, value=value)
+
+/// A header with a text value.
+public fun headerText(key: String, value: String) -> Header = WHeader(key=key, value=value.bytes())
+
+/// The kinds of [KafkaError] and the broker's error codes (for `err.isBroker(kafka.ERR_…)`).
+public const KIND_CONNECT = 1
+public const KIND_IO = 2
+public const KIND_PROTOCOL = 3
+public const KIND_BROKER = 4
+public const KIND_TIMEOUT = 5
+public const KIND_CLOSED = 6
+public const KIND_UNSUPPORTED = 7
+public const KIND_AUTH = 8
+public const KIND_CONFIG = 9
+public const ERR_NONE = 0
+public const ERR_OFFSET_OUT_OF_RANGE = 1
+public const ERR_CORRUPT_MESSAGE = 2
+public const ERR_UNKNOWN_TOPIC_OR_PARTITION = 3
+public const ERR_LEADER_NOT_AVAILABLE = 5
+public const ERR_NOT_LEADER_OR_FOLLOWER = 6
+public const ERR_REQUEST_TIMED_OUT = 7
+public const ERR_MESSAGE_TOO_LARGE = 10
+public const ERR_COORDINATOR_LOAD_IN_PROGRESS = 14
+public const ERR_COORDINATOR_NOT_AVAILABLE = 15
+public const ERR_NOT_COORDINATOR = 16
+public const ERR_ILLEGAL_GENERATION = 22
+public const ERR_INCONSISTENT_GROUP_PROTOCOL = 23
+public const ERR_UNKNOWN_MEMBER_ID = 25
+public const ERR_REBALANCE_IN_PROGRESS = 27
+public const ERR_TOPIC_ALREADY_EXISTS = 36
+public const ERR_INVALID_PARTITIONS = 37
+public const ERR_UNSUPPORTED_VERSION = 35
+public const ERR_OUT_OF_ORDER_SEQUENCE_NUMBER = 45
+public const ERR_DUPLICATE_SEQUENCE_NUMBER = 46
+public const ERR_INVALID_PRODUCER_EPOCH = 47
+public const ERR_UNKNOWN_PRODUCER_ID = 59
+public const ERR_SASL_AUTHENTICATION_FAILED = 58
+public const ERR_FENCED_INSTANCE_ID = 82
+public const ERR_MEMBER_ID_REQUIRED = 79
+
+const KIND_GENERAL = 0
+const KIND_PRODUCE = 1
+const KIND_FETCH = 2
+
+/// How to reach the cluster.
+public struct Config {
+    /// the addresses to start from, `host:port` (`connect` takes them from its first argument)
+    public brokers: [String] = ["127.0.0.1:9092"]
+    public clientId: String = "suraes-kafka"
+    /// speak TLS (the system's roots check the broker unless `tlsRoots` names a PEM file)
+    public tls: Bool = false
+    public tlsRoots: String = ""
+    /// do not check the broker's certificate (for tests only)
+    public tlsInsecure: Bool = false
+    /// `""` (no login), `"PLAIN"`, `"SCRAM-SHA-256"` or `"SCRAM-SHA-512"`
+    public saslMechanism: String = ""
+    public saslUser: String = ""
+    public saslPassword: String = ""
+    /// seconds to open a connection
+    public connectTimeout: Double = 10.0
+    /// seconds a request may take before it fails with a timeout
+    public requestTimeout: Double = 30.0
+    /// seconds between tries of a failed call
+    public retryBackoff: Double = 0.1
+}
+
+fun nowMs() -> Int = Int(time.now() * 1000.0)
+
+class StrBox {
+    s: String = ""
+}
+
+class Meta {
+    brokers: [Int: proto.BrokerInfo] = [:]
+    topics: [String: proto.TopicInfo] = [:]
+    controller: Int = -1
+    clusterId: String = ""
+    /// when each topic's metadata was asked for last
+    asked: [String: Double] = [:]
+    ver: Int = 0
+}
+
+struct BoolWait {
+    ch: Channel[Bool]
+    deadline: Double
+}
+
+/// A client of a Kafka cluster.
+public class Client {
+    let cfg: Config
+    let opts: ConnOpts
+    /// the general connections, by `node` (-1: the bootstrap address that worked)
+    conns: Mutex[[Int: Wire]] = Mutex([:])
+    dialMu: Mutex[Int] = Mutex(0)
+    meta: Mutex[Meta] = Mutex(Meta())
+    metaMu: Mutex[Int] = Mutex(0)
+    closed: Atomic[Bool] = Atomic(false)
+    /// connections made for producers and consumers, closed with the client when still open
+    owned: Mutex[[Wire]] = Mutex([])
+    boolWaits: Mutex[[Int: BoolWait]] = Mutex([:])
+    fetchWaits: Mutex[[Int: FetchWait]] = Mutex([:])
+    waitSeq: Atomic[Int] = Atomic(0)
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    timerOn: Atomic[Bool] = Atomic(false)
+
+    /// The addresses the client started from.
+    public fun brokers() -> [String] = self.cfg.brokers
+
+    public fun isClosed() -> Bool = self.closed.load()
+
+    // ----- connections -----
+
+    /// A new connection to broker `node` (-1: a bootstrap address), owned by the caller, which
+    /// closes it (the client closes what is left when it closes).
+    fun dialNode(node: Int) -> Result[Wire, KafkaError] {
+        if self.closed.load() {
+            return err(closedError("the client is closed"))
+        }
+        if node < 0 {
+            var failure = connectError("no broker address")
+            for a in self.cfg.brokers {
+                when dial(self.opts, a, -1) {
+                    ok(w) -> {
+                        return ok(w)
+                    }
+                    err(e) -> {
+                        failure = e
+                    }
+                }
+            }
+            return err(failure)
+        }
+        let b = self.meta.with { inout m -> m.brokers.get(node) }
+        let info = b else {
+            return err(connectError("broker {node} is not in the metadata"))
+        }
+        dial(self.opts, info.addr(), node)
+    }
+
+    /// The shared connection for requests to broker `node` (-1: any), made when there is none.
+    fun general(node: Int) -> Result[Wire, KafkaError] {
+        let have = self.conns.with { inout m -> m.get(node) }
+        if let some(w) = have {
+            if !w.isDead() {
+                return ok(w)
+            }
+        }
+        self.dialMu.with { inout _n ->
+            let again = self.conns.with { inout m -> m.get(node) }
+            if let some(w) = again {
+                if !w.isDead() {
+                    return ok(w)
+                }
+                self.conns.with { inout m ->
+                    let _ = m.remove(node)
+                }
+                w.close()
+            }
+            let w = self.dialNode(node)?
+            self.conns.with { inout m -> m[node] = w }
+            self.startTimer()
+            ok(w)
+        }
+    }
+
+    /// Any working connection: the bootstrap one, or one to a broker in the metadata.
+    fun anyWire() -> Result[Wire, KafkaError] {
+        let first = self.general(-1)
+        if let ok(w) = first {
+            return ok(w)
+        }
+        let ids = self.meta.with { inout m ->
+            var l: [Int] = []
+            for (k, _) in m.brokers {
+                l.append(k)
+            }
+            l
+        }
+        for id in ids {
+            if let ok(w) = self.general(id) {
+                return ok(w)
+            }
+        }
+        first
+    }
+
+    fun own(w: Wire) {
+        self.owned.with { inout l ->
+            var keep: [Wire] = []
+            for x in l {
+                if !x.isDead() {
+                    keep.append(x)
+                }
+            }
+            keep.append(w)
+            l = keep
+        }
+        self.startTimer()
+    }
+
+    /// Starts the task that gives timeouts to requests and waits that have run out of time.
+    fun startTimer() {
+        if self.timerOn.compareSwap(false, true) {
+            let me = self
+            let t = task.spawnDetached { me.timerLoop() }
+            self.tasks.with { inout l -> l.append(t) }
+        }
+    }
+
+    fun timerLoop() {
+        loop {
+            time.sleep(0.002)
+            if self.closed.load() {
+                return
+            }
+            let now = time.now()
+            let ws = self.conns.with { inout m ->
+                var l: [Wire] = []
+                for (_, w) in m {
+                    l.append(w)
+                }
+                l
+            }
+            for w in ws {
+                w.expire(now)
+            }
+            let os = self.owned.with { inout l -> l }
+            for w in os {
+                w.expire(now)
+            }
+            let due = self.boolWaits.with { inout m ->
+                var out: [BoolWait] = []
+                var ks: [Int] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        ks.append(k)
+                    }
+                }
+                for k in ks {
+                    if let some(v) = m.remove(k) {
+                        out.append(v)
+                    }
+                }
+                out
+            }
+            for d in due {
+                d.ch.send(false)
+            }
+            let fdue = self.fetchWaits.with { inout m ->
+                var out: [FetchWait] = []
+                var ks: [Int] = []
+                for (k, v) in m {
+                    if v.deadline <= now {
+                        ks.append(k)
+                    }
+                }
+                for k in ks {
+                    if let some(v) = m.remove(k) {
+                        out.append(v)
+                    }
+                }
+                out
+            }
+            for d in fdue {
+                d.ch.send(Fetched(kind=FETCHED_TIMEOUT))
+            }
+        }
+    }
+
+    /// Waits for a signal on `ch` (true) for at most `timeout` seconds; false: it ran out.
+    fun waitSignal(ch: Channel[Bool], timeout: Double) -> Bool {
+        self.startTimer()
+        let id = self.waitSeq.add(1) + 1
+        self.boolWaits.with { inout m -> m[id] = BoolWait(ch=ch, deadline=time.now() + timeout) }
+        let v = ch.receive() ?? false
+        var took = false
+        if let some(_) = self.boolWaits.with({ inout m -> m.remove(id) }) {
+            took = true
+        }
+        if !took && v {
+            // the timer took the entry first and a note for it is on its way
+            let _ = ch.receive()
+        }
+        v
+    }
+
+    /// One request to a broker and its response, with the client's timeout; the connection
+    /// is made again once when it was lost.
+    fun call(node: Int, frameOf: (Wire) -> [UInt8]) -> Result[[UInt8], KafkaError] {
+        var last = ioError("no connection")
+        for attempt in 0..<2 {
+            let w = when self.general(node) {
+                ok(x) -> x
+                err(e) -> return err(e)
+            }
+            when w.call(frameOf(w), self.cfg.requestTimeout) {
+                ok(b) -> {
+                    return ok(b)
+                }
+                err(e) -> {
+                    last = e
+                    if e.kind == KIND_TIMEOUT || attempt == 1 {
+                        return err(e)
+                    }
+                }
+            }
+        }
+        err(last)
+    }
+
+    // ----- metadata -----
+
+    /// Asks for the metadata of `topics` (every topic when the list is empty) and keeps it.
+    public fun refreshMetadata(topics: [String]) -> Result[(), KafkaError] {
+        self.fetchMetadata(topics, true)
+    }
+
+    fun fetchMetadata(topics: [String], autoCreate: Bool) -> Result[(), KafkaError] {
+        if self.closed.load() {
+            return err(closedError("the client is closed"))
+        }
+        self.metaMu.with { inout _n ->
+            let t: [String]? = if topics.isEmpty { nil } else { some(topics) }
+            var last = ioError("no broker")
+            for _ in 0..<3 {
+                let w = when self.anyWire() {
+                    ok(x) -> x
+                    err(e) -> {
+                        last = e
+                        time.sleep(self.cfg.retryBackoff)
+                        continue
+                    }
+                }
+                if let err(e) = proto.need(w, proto.API_METADATA, proto.V_METADATA, "Metadata") {
+                    return err(e)
+                }
+                when w.call(proto.metadataRequest(w, t, autoCreate), self.cfg.requestTimeout) {
+                    ok(body) -> {
+                        let r = proto.parseMetadata(body)?
+                        self.applyMetadata(r, topics)
+                        return ok(())
+                    }
+                    err(e) -> {
+                        last = e
+                        time.sleep(self.cfg.retryBackoff)
+                    }
+                }
+            }
+            err(last)
+        }
+    }
+
+    fun applyMetadata(r: proto.MetaResp, asked: [String]) {
+        let now = time.now()
+        self.meta.with { inout m ->
+            m.brokers.clear()
+            for b in r.brokers {
+                m.brokers[b.id] = b
+            }
+            m.controller = r.controller
+            m.clusterId = r.clusterId
+            if asked.isEmpty {
+                m.topics.clear()
+            }
+            for t in r.topics {
+                m.topics[t.name] = t
+                m.asked[t.name] = now
+            }
+            m.ver += 1
+        }
+    }
+
+    /// The metadata of `topic` as last asked for (`nil`: never).
+    fun topicMeta(topic: String) -> proto.TopicInfo? = self.meta.with { inout m -> m.topics.get(topic) }
+
+    /// The metadata of `topic`, asked for when the client has none or it is older than `maxAge` seconds.
+    fun topicMetaFresh(topic: String, maxAge: Double) -> Result[proto.TopicInfo, KafkaError] {
+        let now = time.now()
+        let have = self.meta.with { inout m ->
+            let at = m.asked.get(topic) ?? 0.0
+            if now - at <= maxAge {
+                return m.topics.get(topic)
+            }
+            let none: proto.TopicInfo? = nil
+            none
+        }
+        if let some(t) = have {
+            return ok(t)
+        }
+        self.fetchMetadata([topic], true)?
+        let t = self.topicMeta(topic) else {
+            return err(brokerError(ERR_UNKNOWN_TOPIC_OR_PARTITION, topic))
+        }
+        ok(t)
+    }
+
+    /// The broker that leads `topic`'s `partition` as last known (-1: none).
+    fun leaderOf(topic: String, partition: Int) -> Int {
+        self.meta.with { inout m ->
+            if let some(t) = m.topics.get(topic) {
+                for p in t.parts {
+                    if p.id == partition {
+                        return p.leader
+                    }
+                }
+            }
+            -1
+        }
+    }
+
+    // ----- admin -----
+
+    /// The topics of the cluster, with their partitions.
+    public fun listTopics() -> Result[[TopicInfo], KafkaError] {
+        self.fetchMetadata([], false)?
+        let l = self.meta.with { inout m ->
+            var out: [proto.TopicInfo] = []
+            for (_, t) in m.topics {
+                out.append(t)
+            }
+            out
+        }
+        ok(l.sortedBy({ t -> t.name }))
+    }
+
+    /// The metadata of one topic (its partitions with their leaders), or an error
+    /// `ERR_UNKNOWN_TOPIC_OR_PARTITION` when there is none. Topics are not created by asking.
+    public fun describeTopic(topic: String) -> Result[TopicInfo, KafkaError] {
+        self.fetchMetadata([topic], false)?
+        let t = self.topicMeta(topic) else {
+            return err(brokerError(ERR_UNKNOWN_TOPIC_OR_PARTITION, topic))
+        }
+        if t.error != 0 {
+            return err(brokerError(t.error, topic))
+        }
+        ok(t)
+    }
+
+    /// The brokers of the cluster.
+    public fun brokerList() -> Result[[BrokerInfo], KafkaError] {
+        self.fetchMetadata([], false)?
+        let l = self.meta.with { inout m ->
+            var out: [proto.BrokerInfo] = []
+            for (_, b) in m.brokers {
+                out.append(b)
+            }
+            out
+        }
+        ok(l.sortedBy({ b -> b.id }))
+    }
+
+    /// Creates a topic. `configs` are topic settings, as `("retention.ms", "60000")`. A topic
+    /// that exists is an error with `isBroker(ERR_TOPIC_ALREADY_EXISTS)`.
+    public fun createTopic(name: String, partitions: Int = 1, replication: Int = 1, configs: [(String, String)] = []) -> Result[(), KafkaError] {
+        self.fetchMetadata([], false)?
+        let ctl = self.meta.with { inout m -> m.controller }
+        var last = ioError("no broker")
+        for _ in 0..<5 {
+            let node = if ctl >= 0 { ctl } else { -1 }
+            let w = when self.general(node) {
+                ok(x) -> x
+                err(_) -> self.general(-1)?
+            }
+            proto.need(w, proto.API_CREATE_TOPICS, proto.V_CREATE_TOPICS, "CreateTopics")?
+            let body = when w.call(proto.createTopicsRequest(w, name, partitions, replication, configs, false), 60.0) {
+                ok(b) -> b
+                err(e) -> {
+                    last = e
+                    time.sleep(self.cfg.retryBackoff)
+                    continue
+                }
+            }
+            let (code, msg) = proto.parseCreateTopics(body)?
+            if code == 0 {
+                // the brokers need a moment to know the topic and to elect its leaders
+                for _ in 0..<100 {
+                    if let ok(_) = self.fetchMetadata([name], false) {
+                        if let some(t) = self.topicMeta(name) {
+                            var led = t.error == 0 && t.parts.count == partitions
+                            for p in t.parts {
+                                if p.leader < 0 || p.error != 0 {
+                                    led = false
+                                }
+                            }
+                            if led {
+                                break
+                            }
+                        }
+                    }
+                    time.sleep(0.05)
+                }
+                return ok(())
+            }
+            if code == 41 || code == 7 || code == 15 || code == 14 {
+                last = brokerError(code, msg)
+                time.sleep(0.2)
+                continue
+            }
+            return err(brokerError(code, msg))
+        }
+        err(last)
+    }
+
+    /// Deletes a topic.
+    public fun deleteTopic(name: String) -> Result[(), KafkaError] {
+        self.fetchMetadata([], false)?
+        let ctl = self.meta.with { inout m -> m.controller }
+        let w = when self.general(ctl) {
+            ok(x) -> x
+            err(_) -> self.general(-1)?
+        }
+        proto.need(w, proto.API_DELETE_TOPICS, proto.V_DELETE_TOPICS, "DeleteTopics")?
+        let body = w.call(proto.deleteTopicsRequest(w, [name]), 60.0)?
+        let rs = proto.parseDeleteTopics(body)?
+        for (_, code) in rs {
+            if code != 0 {
+                return err(brokerError(code, name))
+            }
+        }
+        self.meta.with { inout m ->
+            let _ = m.topics.remove(name)
+            let _ = m.asked.remove(name)
+        }
+        ok(())
+    }
+
+    /// The offset a partition has at `timestamp` (`-1`: the end, `-2`: the start; or a time in
+    /// milliseconds: the first offset at or after it).
+    public fun offsetAt(topic: String, partition: Int, timestamp: Int) -> Result[Int, KafkaError] {
+        var last = ioError("no leader")
+        for _ in 0..<5 {
+            let t = self.topicMetaFresh(topic, 5.0)?
+            var leader = -1
+            for p in t.parts {
+                if p.id == partition {
+                    leader = p.leader
+                }
+            }
+            if leader < 0 {
+                last = brokerError(ERR_UNKNOWN_TOPIC_OR_PARTITION, "{topic}/{partition}")
+                time.sleep(self.cfg.retryBackoff)
+                let _ = self.fetchMetadata([topic], false)
+                continue
+            }
+            let w = when self.general(leader) {
+                ok(x) -> x
+                err(e) -> {
+                    last = e
+                    time.sleep(self.cfg.retryBackoff)
+                    continue
+                }
+            }
+            proto.need(w, proto.API_LIST_OFFSETS, proto.V_LIST_OFFSETS, "ListOffsets")?
+            let body = when w.call(proto.listOffsetsRequest(w, topic, [partition], timestamp), self.cfg.requestTimeout) {
+                ok(b) -> b
+                err(e) -> {
+                    last = e
+                    continue
+                }
+            }
+            let rs = proto.parseListOffsets(body)?
+            for (p, code, off) in rs {
+                if p == partition {
+                    if code == 0 {
+                        return ok(off)
+                    }
+                    last = brokerError(code, "{topic}/{partition}")
+                    if movedCode(code) || retriableCode(code) {
+                        let _ = self.fetchMetadata([topic], false)
+                        time.sleep(self.cfg.retryBackoff)
+                    } else {
+                        return err(last)
+                    }
+                }
+            }
+        }
+        err(last)
+    }
+
+    /// Closes the client and every connection it still owns.
+    public fun close() {
+        if !self.closed.compareSwap(false, true) {
+            return
+        }
+        let ws = self.conns.with { inout m ->
+            var l: [Wire] = []
+            for (_, w) in m {
+                l.append(w)
+            }
+            m.clear()
+            l
+        }
+        for w in ws {
+            w.close()
+        }
+        let os = self.owned.with { inout l ->
+            let x = l
+            l.clear()
+            x
+        }
+        for w in os {
+            w.close()
+        }
+        let ts = self.tasks.with { inout l ->
+            let x = l
+            l.clear()
+            x
+        }
+        for t in ts {
+            let _ = t.joinResult()
+        }
+    }
+}
+
+/// Connects to a cluster. `brokers` is one address or several, separated by commas
+/// (`"b1:9092,b2:9092"`); the client tries them in order to learn the rest.
+public fun connect(brokers: String, config: Config? = nil) -> Result[Client, KafkaError] {
+    var cfg = config ?? Config()
+    var list: [String] = []
+    for a in brokers.split(",") {
+        let t = a.trim()
+        if t != "" {
+            list.append(if t.contains(":") { t } else { t + ":9092" })
+        }
+    }
+    if list.isEmpty {
+        return err(configError("no broker address"))
+    }
+    cfg.brokers = list
+    let o = ConnOpts(clientId=cfg.clientId, tls=cfg.tls, tlsRoots=cfg.tlsRoots, tlsInsecure=cfg.tlsInsecure,
+        saslMechanism=cfg.saslMechanism, saslUser=cfg.saslUser, saslPassword=cfg.saslPassword, connectTimeout=cfg.connectTimeout)
+    let c = Client(cfg=cfg, opts=o)
+    // the first connection learns the cluster
+    if let err(e) = c.general(-1) {
+        c.close()
+        return err(e)
+    }
+    if let err(e) = c.fetchMetadata([], false) {
+        c.close()
+        return err(e)
+    }
+    ok(c)
+}
+
+// ---------- producing ----------
+
+/// How a [Producer] batches and sends.
+public struct ProducerConfig {
+    /// how many replicas must have a record before the broker answers: 0 (nobody: the broker
+    /// does not answer), 1 (the leader), -1 (all in sync)
+    public acks: Int = -1
+    /// number records once and in order, so that retries cannot duplicate or reorder them
+    /// (used only with `acks=-1`)
+    public idempotent: Bool = true
+    /// `"none"`, `"gzip"`, `"snappy"` or `"lz4"` (zstd is not supported)
+    public compression: String = "none"
+    public compressionLevel: Int = 6
+    /// a batch of one partition is sent once it holds this many bytes of records
+    public batchBytes: Int = 65536
+    /// seconds to wait for more records before a batch that is not full goes out (0: send as
+    /// soon as a request can go; records that come while one is on the way share a batch)
+    public linger: Double = 0.005
+    /// requests on their way to one broker at once
+    public maxInFlight: Int = 5
+    /// bytes of records waiting or on their way; `produce` waits past it
+    public maxBufferBytes: Int = 67108864
+    /// the most bytes of batches in one request
+    public maxRequestBytes: Int = 4194304
+    /// seconds a record may take (with its retries) before it fails
+    public deliveryTimeout: Double = 30.0
+    public requestTimeout: Double = 30.0
+    public retryBackoff: Double = 0.1
+    /// the partition of a record without a key: `"sticky"` (one partition until its batch is
+    /// full, then the next) or `"roundRobin"`; records with a key use the hash of the Java client
+    public partitioner: String = "sticky"
+}
+
+/// Where a record was written.
+public struct Ack {
+    public topic: String
+    public partition: Int
+    public offset: Int
+}
+
+struct AckResult {
+    partition: Int = 0
+    offset: Int
+    code: Int
+    error: String = ""
+}
+
+struct Waiter {
+    delta: Int
+    ch: Channel[AckResult]
+}
+
+struct Batch {
+    topic: String
+    partition: Int
+    records: [UInt8]
+    count: Int
+    bytes: Int
+    firstTs: Int
+    maxTs: Int
+    created: Double
+    baseSeq: Int = -1
+    attempts: Int = 0
+    readyAt: Double = 0.0
+    waiters: [Waiter] = []
+}
+
+class PartBuf {
+    let topic: String
+    let partition: Int
+    leader: Int = -1
+    open: [UInt8] = []
+    count: Int = 0
+    bytes: Int = 0
+    firstTs: Int = 0
+    maxTs: Int = 0
+    openedAt: Double = 0.0
+    waiters: [Waiter] = []
+    sealed: [Batch] = []
+    nextSeq: Int = 0
+    inflight: Int = 0
+    hold: Bool = false
+
+    /// Moves the open batch to the queue of batches ready to send.
+    fun seal() {
+        if self.count == 0 {
+            return
+        }
+        let b = Batch(topic=self.topic, partition=self.partition, records=self.open, count=self.count, bytes=self.bytes, firstTs=self.firstTs,
+            maxTs=self.maxTs, created=self.openedAt, waiters=self.waiters)
+        self.sealed.append(b)
+        self.open = []
+        self.count = 0
+        self.bytes = 0
+        self.waiters = []
+    }
+}
+
+class TopicBufs {
+    parts: [PartBuf] = []
+    sticky: Int = 0
+    rr: Int = 0
+}
+
+class Acc {
+    topics: [String: TopicBufs] = [:]
+    leaders: [Int: [PartBuf]] = [:]
+    rot: [Int: Int] = [:]
+    lastTopic: String = ""
+    lastTb: TopicBufs? = nil
+    flushing: Bool = false
+
+    /// Adds a record. Returns the broker to wake (>= 0), -1 (nobody to wake), -2 (the topic is
+    /// not known yet), -3 (no such partition), or -4 (the partition has no leader).
+    fun add(topic: String, key: [UInt8]?, value: [UInt8]?, headers: [Header], partition: Int, ts: Int, waiter: Channel[AckResult]?,
+        size: Int, cfg: ProducerConfig, now: Double) -> Int {
+        var tb: TopicBufs? = nil
+        if topic == self.lastTopic {
+            tb = self.lastTb
+        } else if let some(t) = self.topics.get(topic) {
+            tb = some(t)
+            self.lastTopic = topic
+            self.lastTb = some(t)
+        }
+        let t = tb else { return -2 }
+        let n = t.parts.count
+        if n == 0 {
+            return -2
+        }
+        var pi = partition
+        var stick = false
+        if pi < 0 {
+            if let some(k) = key {
+                pi = partitionOf(k, n)
+            } else if cfg.partitioner == "roundRobin" {
+                pi = t.rr % n
+                t.rr += 1
+            } else {
+                pi = t.sticky % n
+                stick = true
+            }
+        } else if pi >= n {
+            return -3
+        }
+        let pb = t.parts[pi]
+        if pb.count == 0 {
+            pb.firstTs = ts
+            pb.maxTs = ts
+            pb.openedAt = now
+            pb.open.reserveCapacity(cfg.batchBytes + 1024)
+        } else if ts > pb.maxTs {
+            pb.maxTs = ts
+        }
+        putRecord(&pb.open, pb.count, ts - pb.firstTs, key, value, headers)
+        if let some(w) = waiter {
+            pb.waiters.append(Waiter(delta=pb.count, ch=w))
+        }
+        pb.count += 1
+        pb.bytes += size
+        var kick = -1
+        if pb.open.count >= cfg.batchBytes {
+            pb.seal()
+            if stick {
+                t.sticky = (pi + 1) % n
+            }
+            kick = pb.leader
+        } else if cfg.linger <= 0.0 {
+            kick = pb.leader
+        }
+        if pb.leader < 0 {
+            return -4
+        }
+        kick
+    }
+
+    /// Takes the batches a request to `node` can carry.
+    @allow(slow)
+    fun collect(node: Int, now: Double, cfg: ProducerConfig, idempotent: Bool) -> [Batch] {
+        var out: [Batch] = []
+        let ps = self.leaders.get(node) ?? []
+        let n = ps.count
+        if n == 0 {
+            return out
+        }
+        var total = 0
+        let start = (self.rot.get(node) ?? 0) % n
+        var i = 0
+        while i < n {
+            let pb = ps[(start + i) % n]
+            i += 1
+            if pb.inflight > 0 && pb.hold {
+                continue
+            }
+            var want = false
+            if !pb.sealed.isEmpty {
+                if pb.sealed[0].readyAt > now {
+                    continue
+                }
+                want = true
+            } else if pb.count > 0 && (cfg.linger <= 0.0 || self.flushing || now - pb.openedAt >= cfg.linger) {
+                want = true
+            }
+            if !want {
+                continue
+            }
+            let est = if pb.sealed.isEmpty { pb.open.count } else { pb.sealed[0].records.count }
+            if total + est > cfg.maxRequestBytes && !out.isEmpty {
+                self.rot[node] = (start + i - 1) % n
+                break
+            }
+            if pb.sealed.isEmpty {
+                pb.seal()
+            }
+            var b = pb.sealed.removeAt(0)
+            if idempotent && b.baseSeq < 0 {
+                b.baseSeq = pb.nextSeq
+                pb.nextSeq += b.count
+            }
+            pb.inflight += 1
+            total += b.records.count
+            out.append(b)
+        }
+        out
+    }
+
+    /// Puts a batch that has to go again back in its queue, in sequence order.
+    fun requeue(b: Batch) {
+        let t = self.topics.get(b.topic) else { return }
+        if b.partition >= t.parts.count {
+            return
+        }
+        let pb = t.parts[b.partition]
+        var i = 0
+        while i < pb.sealed.count {
+            let o = pb.sealed[i]
+            if o.baseSeq < 0 || o.baseSeq > b.baseSeq {
+                break
+            }
+            i += 1
+        }
+        pb.sealed.insert(i, b)
+        pb.hold = true
+    }
+
+    fun done(topic: String, partition: Int) {
+        if let some(t) = self.topics.get(topic) {
+            if partition < t.parts.count {
+                let pb = t.parts[partition]
+                pb.inflight -= 1
+                if pb.inflight <= 0 {
+                    pb.inflight = 0
+                    pb.hold = false
+                }
+            }
+        }
+    }
+
+    fun rebuildLeaders() {
+        var m: [Int: [PartBuf]] = [:]
+        for (_, t) in self.topics {
+            for pb in t.parts {
+                if pb.leader >= 0 {
+                    var l = m.get(pb.leader) ?? []
+                    l.append(pb)
+                    m[pb.leader] = l
+                }
+            }
+        }
+        self.leaders = m
+    }
+
+    fun hasData() -> Bool {
+        for (_, t) in self.topics {
+            for pb in t.parts {
+                if pb.count > 0 || !pb.sealed.isEmpty {
+                    return true
+                }
+            }
+        }
+        false
+    }
+}
+
+struct Building {
+    task: Task[[UInt8]]?
+    frame: [UInt8]
+    batches: [Batch]
+    wire: Wire
+}
+
+struct Flight {
+    ch: Channel[Reply]
+    batches: [Batch]
+    wire: Wire
+    noReply: Bool
+}
+
+class WireBox {
+    w: Wire? = nil
+}
+
+class PidBox {
+    id: Int = -1
+    epoch: Int = -1
+}
+
+class ErrBox {
+    e: KafkaError? = nil
+}
+
+class Sender {
+    let node: Int
+    kick: Channel[Bool] = Channel()
+    kicked: Atomic[Bool] = Atomic(false)
+    inflight: Atomic[Int] = Atomic(0)
+    flights: Channel[Flight] = Channel()
+    wire: Mutex[WireBox] = Mutex(WireBox())
+}
+
+/// A producer: gathers records into batches and sends them.
+public class Producer {
+    let client: Client
+    let cfg: ProducerConfig
+    let idempotent: Bool
+    let codec: Int
+    acc: Mutex[Acc] = Mutex(Acc())
+    senders: Mutex[[Int: Sender]] = Mutex([:])
+    pid: Mutex[PidBox] = Mutex(PidBox())
+    closed: Atomic[Bool] = Atomic(false)
+    pending: Atomic[Int] = Atomic(0)
+    buffered: Atomic[Int] = Atomic(0)
+    flushWaiters: Mutex[[Channel[Bool]]] = Mutex([])
+    lastErr: Mutex[ErrBox] = Mutex(ErrBox())
+    refreshed: Mutex[[String: Double]] = Mutex([:])
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    sent: Atomic[Int] = Atomic(0)
+    failed: Atomic[Int] = Atomic(0)
+    retried: Atomic[Int] = Atomic(0)
+    requests: Atomic[Int] = Atomic(0)
+    reinit: Atomic[Bool] = Atomic(false)
+
+    /// Records handed to the broker and acknowledged, records that failed, batches sent again,
+    /// and Produce requests made.
+    public fun stats() -> (Int, Int, Int, Int) = (self.sent.load(), self.failed.load(), self.retried.load(), self.requests.load())
+
+    // ----- adding records -----
+
+    /// Adds a record to its partition's batch and returns at once; the batch is sent by a
+    /// task of the producer. A failure of the broker shows in a later [flush] (or [close]).
+    /// @param partition the partition, or -1 to choose: by the key's hash, or as `partitioner` says.
+    /// @param timestamp milliseconds since 1970 (0: now).
+    public fun produce(topic: String, value: [UInt8], key: [UInt8]? = nil, headers: [Header] = [], partition: Int = -1,
+        timestamp: Int = 0) -> Result[(), KafkaError] =
+            self.enqueue(topic, key, some(value), headers, partition, timestamp, nil)
+
+    /// [produce] for text: the value and the key (when not empty) as UTF-8.
+    public fun produceText(topic: String, value: String, key: String = "", headers: [Header] = [], partition: Int = -1) -> Result[(), KafkaError] =
+        self.enqueue(topic, if key == "" { nil } else { some(key.bytes()) }, some(value.bytes()), headers, partition, 0, nil)
+
+    /// Adds a record with no value (a tombstone for a compacted topic).
+    public fun produceTombstone(topic: String, key: [UInt8], partition: Int = -1) -> Result[(), KafkaError] =
+        self.enqueue(topic, some(key), nil, [], partition, 0, nil)
+
+    /// Adds a record and waits until the broker has it (as `acks` says): where it was written.
+    public fun send(topic: String, value: [UInt8], key: [UInt8]? = nil, headers: [Header] = [], partition: Int = -1,
+        timestamp: Int = 0) -> Result[Ack, KafkaError] {
+        let ch: Channel[AckResult] = Channel(capacity=1)
+        self.enqueue(topic, key, some(value), headers, partition, timestamp, some(ch))?
+        self.waitAck(topic, ch)
+    }
+
+    /// [send] for text.
+    public fun sendText(topic: String, value: String, key: String = "", headers: [Header] = [], partition: Int = -1) -> Result[Ack, KafkaError] {
+        let ch: Channel[AckResult] = Channel(capacity=1)
+        self.enqueue(topic, if key == "" { nil } else { some(key.bytes()) }, some(value.bytes()), headers, partition, 0, some(ch))?
+        self.waitAck(topic, ch)
+    }
+
+    fun waitAck(topic: String, ch: Channel[AckResult]) -> Result[Ack, KafkaError] {
+        self.wakeAll()
+        let r = ch.receive() ?? AckResult(offset=-1, code=-1, error="closed")
+        if r.code > 0 {
+            return err(brokerError(r.code, r.error))
+        }
+        if r.code < 0 {
+            return err(ioError(r.error))
+        }
+        ok(Ack(topic=topic, partition=r.partition, offset=r.offset))
+    }
+
+    fun enqueue(topic: String, key: [UInt8]?, value: [UInt8]?, headers: [Header], partition: Int, timestamp: Int,
+        waiter: Channel[AckResult]?) -> Result[(), KafkaError] {
+        if self.closed.load() {
+            return err(closedError("the producer is closed"))
+        }
+        var size = 24
+        if let some(k) = key {
+            size += k.count
+        }
+        if let some(v) = value {
+            size += v.count
+        }
+        for h in headers {
+            size += h.key.byteCount() + h.value.count + 4
+        }
+        if self.buffered.load() > self.cfg.maxBufferBytes {
+            var waited = 0
+            while self.buffered.load() > self.cfg.maxBufferBytes {
+                self.wakeAll()
+                time.sleep(0.0005)
+                waited += 1
+                if self.closed.load() {
+                    return err(closedError("the producer is closed"))
+                }
+                if waited > 120000 {
+                    return err(timeoutError("the producer's buffer stayed full"))
+                }
+            }
+        }
+        let now = time.now()
+        let ts = if timestamp > 0 { timestamp } else { Int(now * 1000.0) }
+        var tries = 0
+        loop {
+            let r = self.acc.with { inout a -> a.add(topic, key, value, headers, partition, ts, waiter, size, self.cfg, now) }
+            if r == -3 {
+                return err(configError("topic {topic} has no partition {partition}"))
+            }
+            if r == -2 {
+                tries += 1
+                if tries > 3 {
+                    return err(brokerError(ERR_UNKNOWN_TOPIC_OR_PARTITION, topic))
+                }
+                self.loadTopic(topic)?
+                continue
+            }
+            let _ = self.pending.add(1)
+            let _ = self.buffered.add(size)
+            if r >= 0 {
+                self.wake(r)
+            } else if r == -4 {
+                // the partition has no leader yet: the metadata is asked again by the timer
+                self.wakeAll()
+            }
+            return ok(())
+        }
+        ok(())
+    }
+
+    /// Reads the metadata of `topic` and makes its buffers. A topic the broker is making (it
+    /// answers `LEADER_NOT_AVAILABLE`) is waited for.
+    fun loadTopic(topic: String) -> Result[(), KafkaError] {
+        var t = self.client.topicMetaFresh(topic, 0.0)?
+        var tries = 0
+        while (t.error == ERR_LEADER_NOT_AVAILABLE || t.error == ERR_UNKNOWN_TOPIC_OR_PARTITION || t.parts.isEmpty) && tries < 30 {
+            if tries >= 3 && t.error == ERR_UNKNOWN_TOPIC_OR_PARTITION {
+                break
+            }
+            time.sleep(0.1)
+            self.client.fetchMetadata([topic], true)?
+            if let some(x) = self.client.topicMeta(topic) {
+                t = x
+            }
+            tries += 1
+        }
+        if t.error != 0 {
+            return err(brokerError(t.error, topic))
+        }
+        self.installTopic(t)
+        ok(())
+    }
+
+    fun installTopic(t: proto.TopicInfo) {
+        let nodes = self.acc.with { inout a ->
+            var tb = a.topics.get(t.name)
+            if tb == nil {
+                let x = TopicBufs()
+                a.topics[t.name] = x
+                tb = some(x)
+            }
+            let x = tb ?? TopicBufs()
+            var maxId = -1
+            for p in t.parts {
+                if p.id > maxId {
+                    maxId = p.id
+                }
+            }
+            while x.parts.count <= maxId {
+                x.parts.append(PartBuf(topic=t.name, partition=x.parts.count))
+            }
+            var ns: [Int] = []
+            for p in t.parts {
+                if p.id < x.parts.count {
+                    x.parts[p.id].leader = p.leader
+                    if p.leader >= 0 {
+                        ns.append(p.leader)
+                    }
+                }
+            }
+            a.lastTopic = ""
+            a.rebuildLeaders()
+            ns
+        }
+        for n in nodes {
+            self.ensureSender(n)
+        }
+    }
+
+    fun ensureSender(node: Int) {
+        let made: Sender? = self.senders.with { inout m ->
+            if m.containsKey(node) {
+                let none: Sender? = nil
+                return none
+            }
+            let s = Sender(node=node)
+            m[node] = s
+            some(s)
+        }
+        if let some(s) = made {
+            let me = self
+            let t1 = task.spawnDetached { me.sendLoop(s) }
+            let t2 = task.spawnDetached { me.completeLoop(s) }
+            self.tasks.with { inout l ->
+                l.append(t1)
+                l.append(t2)
+            }
+        }
+    }
+
+    // ----- waking the senders -----
+
+    fun wake(node: Int) {
+        let s = self.senders.with { inout m -> m.get(node) }
+        if let some(x) = s {
+            if x.kicked.compareSwap(false, true) {
+                x.kick.send(true)
+            }
+        }
+    }
+
+    fun wakeAll() {
+        let all = self.senders.with { inout m ->
+            var l: [Sender] = []
+            for (_, s) in m {
+                l.append(s)
+            }
+            l
+        }
+        for x in all {
+            if x.kicked.compareSwap(false, true) {
+                x.kick.send(true)
+            }
+        }
+    }
+
+    /// The task that wakes the senders for batches that have waited long enough, and asks for
+    /// the metadata again of partitions that have no leader.
+    fun timerLoop() {
+        var tick = 0
+        let step = if self.cfg.linger > 0.0 { (self.cfg.linger / 2.0).max(0.0005).min(0.005) } else { 0.002 }
+        loop {
+            time.sleep(step)
+            if self.closed.load() {
+                return
+            }
+            tick += 1
+            let busy = self.pending.load() > 0
+            if busy {
+                self.wakeAll()
+            }
+            if tick % 200 == 0 {
+                // partitions without a leader, or topics that may have grown
+                let unled = self.acc.with { inout a ->
+                    var l: [String] = []
+                    for (name, t) in a.topics {
+                        var bad = false
+                        for pb in t.parts {
+                            if pb.leader < 0 {
+                                bad = true
+                            }
+                        }
+                        if bad {
+                            l.append(name)
+                        }
+                    }
+                    l
+                }
+                for name in unled {
+                    self.refreshTopic(name)
+                }
+            }
+            if tick % 30000 == 0 {
+                let names = self.acc.with { inout a ->
+                    var l: [String] = []
+                    for (name, _) in a.topics {
+                        l.append(name)
+                    }
+                    l
+                }
+                for name in names {
+                    self.refreshTopic(name)
+                }
+            }
+        }
+    }
+
+    /// Asks for `topic`'s metadata again (not more than every 100 ms) and applies it.
+    fun refreshTopic(topic: String) {
+        let now = time.now()
+        let skip = self.refreshed.with { inout m ->
+            let at = m.get(topic) ?? 0.0
+            if now - at < 0.1 {
+                return true
+            }
+            m[topic] = now
+            false
+        }
+        if skip {
+            return
+        }
+        if let ok(_) = self.client.fetchMetadata([topic], true) {
+            if let some(t) = self.client.topicMeta(topic) {
+                self.installTopic(t)
+            }
+        }
+    }
+
+    // ----- sending -----
+
+    fun senderWire(s: Sender) -> Result[Wire, KafkaError] {
+        let have = s.wire.with { inout b -> b.w }
+        if let some(w) = have {
+            if !w.isDead() {
+                return ok(w)
+            }
+            w.close()
+        }
+        let w = self.client.dialNode(s.node)?
+        self.client.own(w)
+        s.wire.with { inout b -> b.w = some(w) }
+        ok(w)
+    }
+
+    @allow(slow)
+    fun sendLoop(s: Sender) {
+        loop {
+            let k = s.kick.receive()
+            if k == nil {
+                return
+            }
+            s.kicked.store(false)
+            // requests being built (a big one is built by a task of its own, so that the
+            // checksums of several are worked out at once), in the order they must be sent
+            var building: [Building] = []
+            loop {
+                // start the next requests while there are batches and room for them
+                var out = false
+                while building.count < 3 && s.inflight.load() + building.count < self.cfg.maxInFlight {
+                    if self.reinit.load() {
+                        if !self.maybeReinit() {
+                            out = true
+                            break
+                        }
+                    }
+                    let now = time.now()
+                    let pidOn = self.idempotent
+                    let batches = self.acc.with { inout a ->
+                        let l = a.collect(s.node, now, self.cfg, pidOn)
+                        l
+                    }
+                    if batches.isEmpty {
+                        break
+                    }
+                    let w = when self.senderWire(s) {
+                        ok(x) -> x
+                        err(e) -> {
+                            self.retryAll(batches, e.message(), 0)
+                            time.sleep(self.cfg.retryBackoff)
+                            out = true
+                            break
+                        }
+                    }
+                    var bytes = 0
+                    for b in batches {
+                        bytes += b.records.count
+                    }
+                    if bytes >= 32768 && self.cfg.maxInFlight > 1 {
+                        let me = self
+                        let t = task.spawnDetached { me.buildRequest(w, batches) }
+                        building.append(Building(task=some(t), frame=[], batches=batches, wire=w))
+                    } else {
+                        building.append(Building(task=nil, frame=self.buildRequest(w, batches), batches=batches, wire=w))
+                    }
+                }
+                if building.isEmpty {
+                    break
+                }
+                let next = building.removeAt(0)
+                var frame = next.frame
+                if let some(t) = next.task {
+                    frame = t.join()
+                }
+                if self.cfg.acks == 0 {
+                    // the broker does not answer: written is as good as it gets
+                    next.wire.submitOneWay(&frame)
+                    self.finish(next.batches, -1)
+                    let _ = self.requests.add(1)
+                    continue
+                }
+                let ch = next.wire.submit(&frame, self.cfg.requestTimeout)
+                let _ = self.requests.add(1)
+                let _ = s.inflight.add(1)
+                s.flights.send(Flight(ch=ch, batches=next.batches, wire=next.wire, noReply=false))
+                if out && building.isEmpty {
+                    break
+                }
+            }
+        }
+    }
+
+    fun buildRequest(w: Wire, batches: [Batch]) -> [UInt8] {
+        var total = 0
+        for b in batches {
+            total += b.records.count + 80
+        }
+        var f = w.begin(proto.API_PRODUCE, proto.V_PRODUCE)
+        f.reserveCapacity(f.count + total + 256)
+        put16(&f, 65535)
+        put16(&f, self.cfg.acks)
+        put32(&f, Int(self.cfg.requestTimeout * 1000.0))
+        var order: [String] = []
+        var by: [String: [Int]] = [:]
+        var i = 0
+        for b in batches {
+            if let some(l) = by.get(b.topic) {
+                var x = l
+                x.append(i)
+                by[b.topic] = x
+            } else {
+                order.append(b.topic)
+                by[b.topic] = [i]
+            }
+            i += 1
+        }
+        let (pid, epoch) = self.pid.with { inout p -> (p.id, p.epoch) }
+        put32(&f, order.count)
+        for t in order {
+            putStr(&f, t)
+            let idx = by.get(t) ?? []
+            put32(&f, idx.count)
+            for j in idx {
+                let b = batches[j]
+                put32(&f, b.partition)
+                let at = f.count
+                put32(&f, 0)
+                if self.idempotent {
+                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, pid, epoch, b.baseSeq, self.codec, self.cfg.compressionLevel, false)
+                } else {
+                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, -1, -1, -1, self.codec, self.cfg.compressionLevel, false)
+                }
+                let n = f.count - at - 4
+                f[at] = UInt8((n >> 24) & 255)
+                f[at + 1] = UInt8((n >> 16) & 255)
+                f[at + 2] = UInt8((n >> 8) & 255)
+                f[at + 3] = UInt8(n & 255)
+            }
+        }
+        f
+    }
+
+    /// Takes the responses of a sender's requests in the order they were sent.
+    fun completeLoop(s: Sender) {
+        loop {
+            when s.flights.receive() {
+                some(fl) -> {
+                    let r = fl.ch.receive() ?? Reply(error="closed")
+                    self.handle(fl, r)
+                    let _ = s.inflight.add(-1)
+                    if self.pending.load() > 0 {
+                        if s.kicked.compareSwap(false, true) {
+                            s.kick.send(true)
+                        }
+                    }
+                }
+                nil -> return
+            }
+        }
+    }
+
+    fun handle(fl: Flight, r: Reply) {
+        if r.timedOut {
+            fl.wire.kill("the Produce request timed out")
+            self.retryAll(fl.batches, "the Produce request timed out", REQUEST_TIMED_OUT)
+            return
+        }
+        if r.error != "" {
+            self.retryAll(fl.batches, r.error, 0)
+            return
+        }
+        let parsed = proto.parseProduce(r.body)
+        let rs = when parsed {
+            ok(x) -> x
+            err(e) -> {
+                self.retryAll(fl.batches, e.message(), 0)
+                return
+            }
+        }
+        for b in fl.batches {
+            var found = false
+            var code = 0
+            var base = 0
+            for (t, p, c, o) in rs {
+                if t == b.topic && p == b.partition {
+                    found = true
+                    code = c
+                    base = o
+                }
+            }
+            if !found {
+                self.retryAll([b], "the response has no answer for {b.topic}/{b.partition}", 0)
+            } else if code == 0 || code == ERR_DUPLICATE_SEQUENCE_NUMBER {
+                self.finish([b], base)
+            } else if code == ERR_UNKNOWN_PRODUCER_ID || code == ERR_INVALID_PRODUCER_EPOCH {
+                self.reinit.store(true)
+                self.retryAll([b], errName(code), code)
+            } else if retriableCode(code) || code == ERR_OUT_OF_ORDER_SEQUENCE_NUMBER {
+                self.retryAll([b], errName(code), code)
+            } else {
+                self.fail(b, code, errName(code))
+            }
+        }
+    }
+
+    /// A batch got through: tells its waiters where their records are.
+    fun finish(batches: [Batch], base: Int) {
+        var records = 0
+        var bytes = 0
+        for b in batches {
+            records += b.count
+            bytes += b.bytes
+            for w in b.waiters {
+                w.ch.send(AckResult(partition=b.partition, offset=if base < 0 { -1 } else { base + w.delta }, code=0))
+            }
+        }
+        self.acc.with { inout a ->
+            for b in batches {
+                a.done(b.topic, b.partition)
+            }
+        }
+        let _ = self.sent.add(records)
+        self.settle(records, bytes)
+    }
+
+    fun settle(records: Int, bytes: Int) {
+        let _ = self.buffered.add(0 - bytes)
+        let left = self.pending.add(0 - records) - records
+        if left <= 0 {
+            let ws = self.flushWaiters.with { inout l ->
+                let x = l
+                l.clear()
+                x
+            }
+            for w in ws {
+                w.send(true)
+            }
+        }
+    }
+
+    /// A batch cannot be sent: its records are dropped and the error is kept for [flush].
+    fun fail(b: Batch, code: Int, text: String) {
+        self.acc.with { inout a -> a.done(b.topic, b.partition) }
+        for w in b.waiters {
+            w.ch.send(AckResult(partition=b.partition, offset=-1, code=if code == 0 { -1 } else { code }, error=text))
+        }
+        let e = if code > 0 { brokerError(code, "{b.topic}/{b.partition}") } else { ioError(text) }
+        self.lastErr.with { inout x ->
+            if x.e == nil {
+                x.e = some(e)
+            }
+        }
+        let _ = self.failed.add(b.count)
+        log.warn().str("topic", b.topic).int("partition", b.partition).int("records", b.count).str("error", text).msg("kafka: records dropped")
+        self.settle(b.count, b.bytes)
+    }
+
+    /// Batches that will be sent again after a pause (or dropped, once they are too old).
+    @allow(slow)
+    fun retryAll(batches: [Batch], text: String, code: Int) {
+        let now = time.now()
+        var topics: [String] = []
+        for b in batches {
+            if now - b.created > self.cfg.deliveryTimeout {
+                self.fail(b, code, "{text} (after {b.attempts} tries, delivery timeout)")
+                continue
+            }
+            var nb = b
+            nb.attempts += 1
+            let wait = self.cfg.retryBackoff * Double(if nb.attempts > 10 { 10 } else { nb.attempts })
+            nb.readyAt = now + wait
+            self.acc.with { inout a ->
+                a.requeue(nb)
+                a.done(nb.topic, nb.partition)
+                // a batch that waits keeps the partition on hold until nothing of it is on the way
+                if let some(t) = a.topics.get(nb.topic) {
+                    if nb.partition < t.parts.count {
+                        t.parts[nb.partition].hold = true
+                    }
+                }
+            }
+            let _ = self.retried.add(1)
+            if !topics.contains(b.topic) {
+                topics.append(b.topic)
+            }
+        }
+        for t in topics {
+            self.refreshTopic(t)
+        }
+    }
+
+    /// Asks for a new producer id (after the broker forgot ours) once nothing is on its way.
+    fun maybeReinit() -> Bool {
+        let idle = self.acc.with { inout a ->
+            for (_, t) in a.topics {
+                for pb in t.parts {
+                    if pb.inflight > 0 {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        if !idle {
+            return false
+        }
+        if !self.reinit.compareSwap(true, false) {
+            return true
+        }
+        if let err(e) = self.initPid() {
+            log.warn().str("error", e.message()).msg("kafka: cannot get a new producer id")
+            self.reinit.store(true)
+            return false
+        }
+        self.acc.with { inout a ->
+            for (_, t) in a.topics {
+                for pb in t.parts {
+                    pb.nextSeq = 0
+                    var l: [Batch] = []
+                    for b in pb.sealed {
+                        var x = b
+                        x.baseSeq = -1
+                        l.append(x)
+                    }
+                    pb.sealed = l
+                }
+            }
+        }
+        true
+    }
+
+    fun initPid() -> Result[(), KafkaError] {
+        var last = ioError("no broker")
+        for _ in 0..<5 {
+            let body = when self.client.call(-1, { w -> proto.initProducerIdRequest(w) }) {
+                ok(b) -> b
+                err(e) -> {
+                    last = e
+                    time.sleep(self.cfg.retryBackoff)
+                    continue
+                }
+            }
+            let (code, id, epoch) = proto.parseInitProducerId(body)?
+            if code == 0 {
+                self.pid.with { inout p ->
+                    p.id = id
+                    p.epoch = epoch
+                }
+                return ok(())
+            }
+            last = brokerError(code, "InitProducerId")
+            if !retriableCode(code) {
+                return err(last)
+            }
+            time.sleep(self.cfg.retryBackoff)
+        }
+        err(last)
+    }
+
+    // ----- finishing -----
+
+    /// Sends everything gathered and waits until the brokers have answered. Returns the first
+    /// error that dropped records since the last call, if any.
+    public fun flush(timeout: Double = 60.0) -> Result[(), KafkaError] {
+        self.acc.with { inout a -> a.flushing = true }
+        let start = time.now()
+        var timedOut = false
+        loop {
+            if self.pending.load() <= 0 {
+                break
+            }
+            self.wakeAll()
+            let ch: Channel[Bool] = Channel(capacity=2)
+            self.flushWaiters.with { inout l -> l.append(ch) }
+            if self.pending.load() <= 0 {
+                break
+            }
+            let left = timeout - (time.now() - start)
+            if left <= 0.0 {
+                timedOut = true
+                break
+            }
+            let step = if left > 0.05 { 0.05 } else { left }
+            let _ = self.client.waitSignal(ch, step)
+        }
+        self.acc.with { inout a -> a.flushing = false }
+        let e = self.lastErr.with { inout x ->
+            let v = x.e
+            x.e = nil
+            v
+        }
+        if let some(x) = e {
+            return err(x)
+        }
+        if timedOut {
+            return err(timeoutError("flush: {self.pending.load()} records are not acknowledged"))
+        }
+        ok(())
+    }
+
+    /// Flushes, then stops the producer's tasks and connections.
+    public fun close() -> Result[(), KafkaError] {
+        if self.closed.load() {
+            return ok(())
+        }
+        let r = self.flush(60.0)
+        self.closed.store(true)
+        let ss = self.senders.with { inout m ->
+            var l: [Sender] = []
+            for (_, s) in m {
+                l.append(s)
+            }
+            l
+        }
+        for s in ss {
+            s.kick.close()
+            s.flights.close()
+        }
+        let ts = self.tasks.with { inout l ->
+            let x = l
+            l.clear()
+            x
+        }
+        for t in ts {
+            let _ = t.joinResult()
+        }
+        for s in ss {
+            let w = s.wire.with { inout b -> b.w }
+            if let some(x) = w {
+                x.close()
+            }
+        }
+        r
+    }
+}
+
+const REQUEST_TIMED_OUT = 7
+
+fun gzipLevelOk(l: Int) -> Bool = l >= 0 && l <= 9
+
+// ---------- consuming ----------
+
+/// How a [Consumer] joins a group and fetches.
+public struct ConsumerConfig {
+    /// the consumer group (`""`: none; use [Consumer.assign] to pick partitions)
+    public group: String = ""
+    /// the topics of the group's subscription
+    public topics: [String] = []
+    /// where to start a partition that has no committed offset: `"latest"`, `"earliest"` or
+    /// `"none"` (an error)
+    public autoOffsetReset: String = "latest"
+    /// commit the positions of the records [poll] returned, every `autoCommitInterval`, when a
+    /// rebalance takes partitions away, and on close
+    public autoCommit: Bool = true
+    public autoCommitInterval: Double = 5.0
+    /// seconds without a heartbeat before the broker takes the member out of the group
+    public sessionTimeout: Double = 10.0
+    public heartbeatInterval: Double = 3.0
+    /// seconds the other members wait for this one to rejoin a rebalance
+    public rebalanceTimeout: Double = 60.0
+    /// the broker answers a fetch once it has this many bytes, or after `fetchMaxWait`
+    public fetchMinBytes: Int = 1
+    public fetchMaxWait: Double = 0.5
+    public fetchMaxBytes: Int = 52428800
+    /// the most bytes of one partition in one answer (a bigger batch is still sent whole)
+    public partitionMaxBytes: Int = 1048576
+    /// bytes of fetched records kept for [poll]; fetching waits past it
+    public bufferBytes: Int = 67108864
+    /// verify the CRC of each record batch
+    public checkCrcs: Bool = true
+    /// how the group's leader splits the partitions: `"range"` or `"roundRobin"`
+    public assignor: String = "range"
+    /// a fixed member id (static membership): a member that comes back with it keeps its partitions
+    public instanceId: String = ""
+}
+
+const FETCHED_DATA = 0
+const FETCHED_TIMEOUT = 1
+const FETCHED_ERROR = 2
+const FETCHED_CLOSED = 3
+
+struct Fetched {
+    kind: Int
+    key: String = ""
+    gen: Int = 0
+    part: proto.FetchPart? = nil
+    code: Int = 0
+    text: String = ""
+}
+
+struct FetchWait {
+    ch: Channel[Fetched]
+    deadline: Double
+}
+
+class PartState {
+    let topic: String
+    let partition: Int
+    /// the next offset to fetch (-1: not known yet)
+    fetchOff: Int = -1
+    /// the next offset [poll] will hand out, which is what a commit says
+    consumed: Int = -1
+    committed: Int = -1
+    /// changes when the position is set by hand or the assignment changes, so that what was
+    /// fetched for the old position is dropped
+    gen: Int = 0
+    ready: Bool = false
+    paused: Bool = false
+    maxBytes: Int = 0
+    highWatermark: Int = -1
+    /// -1: as `autoOffsetReset` says, -2: the start, -3: the end (when no offset is committed)
+    startAt: Int = -1
+}
+
+class CState {
+    parts: [String: PartState] = [:]
+    order: [PartState] = []
+    memberId: String = ""
+    generation: Int = -1
+    sources: [Int: Bool] = [:]
+    nextGen: Int = 1
+}
+
+fun partKey(topic: String, partition: Int) -> String = "{topic}#{partition}"
+
+/// A consumer: fetches the records of partitions, which it gets from a group or is given.
+public class Consumer {
+    let client: Client
+    let cfg: ConsumerConfig
+    cs: Mutex[CState] = Mutex(CState())
+    fetched: Channel[Fetched] = Channel()
+    bufBytes: Atomic[Int] = Atomic(0)
+    closed: Atomic[Bool] = Atomic(false)
+    /// the tasks have ended and the consumer is saying goodbye to its group
+    finalizing: Atomic[Bool] = Atomic(false)
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    coord: Mutex[WireBox] = Mutex(WireBox())
+    coordMu: Mutex[Int] = Mutex(0)
+    fetchWires: Mutex[[Wire]] = Mutex([])
+    commitMu: Mutex[Int] = Mutex(0)
+    lastErr: Mutex[ErrBox] = Mutex(ErrBox())
+    joined: Atomic[Int] = Atomic(0)
+    records: Atomic[Int] = Atomic(0)
+
+    /// How many times the consumer has been given partitions by its group.
+    public fun rebalances() -> Int = self.joined.load()
+
+    /// Records [poll] has returned.
+    public fun recordCount() -> Int = self.records.load()
+
+    /// The partitions the consumer reads now: `(topic, partition)`.
+    public fun assignment() -> [(String, Int)] = self.cs.with { inout s ->
+        var out: [(String, Int)] = []
+        for ps in s.order {
+            out.append((ps.topic, ps.partition))
+        }
+        out
+    }
+
+    // ----- positions -----
+
+    /// Reads exactly the given partitions of `topic` (no group assigns them). `offset`: a
+    /// number to start at, -1: where the group committed or `autoOffsetReset` says, -2: the
+    /// start, -3: the end.
+    public fun assign(topic: String, partitions: [Int], offset: Int = -1) -> Result[(), KafkaError] {
+        if self.cfg.group != "" && !self.cfg.topics.isEmpty {
+            return err(configError("this consumer has its partitions from the group"))
+        }
+        let t = self.client.topicMetaFresh(topic, 0.0)?
+        if t.error != 0 {
+            return err(brokerError(t.error, topic))
+        }
+        for p in partitions {
+            var known = false
+            for q in t.parts {
+                if q.id == p {
+                    known = true
+                }
+            }
+            if !known {
+                return err(brokerError(ERR_UNKNOWN_TOPIC_OR_PARTITION, "{topic}/{p}"))
+            }
+        }
+        var added: [(String, Int)] = []
+        self.cs.with { inout s ->
+            for p in partitions {
+                let k = partKey(topic, p)
+                if !s.parts.containsKey(k) {
+                    let ps = PartState(topic=topic, partition=p)
+                    ps.maxBytes = self.cfg.partitionMaxBytes
+                    ps.startAt = offset
+                    if offset >= 0 {
+                        ps.fetchOff = offset
+                        ps.consumed = offset
+                        ps.ready = true
+                    }
+                    ps.gen = s.nextGen
+                    s.nextGen += 1
+                    s.parts[k] = ps
+                    s.order.append(ps)
+                    added.append((topic, p))
+                }
+            }
+        }
+        self.resolve(added)?
+        self.ensureSources()
+        ok(())
+    }
+
+    /// Moves a partition's position: the next record [poll] returns is at `offset`.
+    public fun seek(topic: String, partition: Int, offset: Int) -> Result[(), KafkaError] {
+        let found = self.cs.with { inout s ->
+            if let some(ps) = s.parts.get(partKey(topic, partition)) {
+                ps.fetchOff = offset
+                ps.consumed = offset
+                ps.ready = true
+                ps.gen = s.nextGen
+                s.nextGen += 1
+                return true
+            }
+            false
+        }
+        if !found {
+            return err(configError("{topic}/{partition} is not assigned to this consumer"))
+        }
+        ok(())
+    }
+
+    public fun seekToBeginning(topic: String, partition: Int) -> Result[(), KafkaError] {
+        let o = self.client.offsetAt(topic, partition, -2)?
+        self.seek(topic, partition, o)
+    }
+
+    public fun seekToEnd(topic: String, partition: Int) -> Result[(), KafkaError] {
+        let o = self.client.offsetAt(topic, partition, -1)?
+        self.seek(topic, partition, o)
+    }
+
+    /// The offset of the next record [poll] will return for a partition (-1: not known yet).
+    public fun position(topic: String, partition: Int) -> Int {
+        self.cs.with { inout s ->
+            if let some(ps) = s.parts.get(partKey(topic, partition)) {
+                return ps.consumed
+            }
+            -1
+        }
+    }
+
+    /// Stops fetching a partition until [resume].
+    public fun pause(topic: String, partition: Int) {
+        self.cs.with { inout s ->
+            if let some(ps) = s.parts.get(partKey(topic, partition)) {
+                ps.paused = true
+            }
+        }
+    }
+
+    public fun resume(topic: String, partition: Int) {
+        self.cs.with { inout s ->
+            if let some(ps) = s.parts.get(partKey(topic, partition)) {
+                ps.paused = false
+            }
+        }
+    }
+
+    /// Finds where each of `keys` starts: the committed offset of the group, or by `autoOffsetReset`.
+    fun resolve(keys: [(String, Int)]) -> Result[(), KafkaError] {
+        // (topic, partition, where to start when nothing is committed) of those not ready
+        let need: [(String, Int, Int)] = self.cs.with { inout s ->
+            var out: [(String, Int, Int)] = []
+            for (t, p) in keys {
+                if let some(ps) = s.parts.get(partKey(t, p)) {
+                    if !ps.ready {
+                        out.append((t, p, ps.startAt))
+                    }
+                }
+            }
+            out
+        }
+        if need.isEmpty {
+            return ok(())
+        }
+        if self.cfg.group != "" {
+            var topics: [proto.CommitTopic] = []
+            for (t, p, _) in need {
+                var placed = false
+                var i = 0
+                while i < topics.count {
+                    if topics[i].topic == t {
+                        topics[i].parts.append((p, 0))
+                        placed = true
+                    }
+                    i += 1
+                }
+                if !placed {
+                    topics.append(proto.CommitTopic(topic=t, parts=[(p, 0)]))
+                }
+            }
+            let rs = self.offsetFetch(topics)?
+            for (t, p, o, code) in rs {
+                if code != 0 {
+                    return err(brokerError(code, "offset of {t}/{p}"))
+                }
+                if o >= 0 {
+                    self.cs.with { inout s ->
+                        if let some(ps) = s.parts.get(partKey(t, p)) {
+                            ps.fetchOff = o
+                            ps.consumed = o
+                            ps.committed = o
+                            ps.ready = true
+                        }
+                    }
+                }
+            }
+        }
+        for (t, p, startAt) in need {
+            let done = self.cs.with { inout s ->
+                if let some(ps) = s.parts.get(partKey(t, p)) {
+                    return ps.ready
+                }
+                true
+            }
+            if done {
+                continue
+            }
+            var which = -2
+            if startAt == -2 {
+                which = -2
+            } else if startAt == -3 {
+                which = -1
+            } else if self.cfg.autoOffsetReset == "latest" {
+                which = -1
+            } else if self.cfg.autoOffsetReset == "earliest" {
+                which = -2
+            } else {
+                return err(brokerError(ERR_OFFSET_OUT_OF_RANGE, "{t}/{p} has no committed offset and autoOffsetReset is none"))
+            }
+            let o = self.client.offsetAt(t, p, which)?
+            self.cs.with { inout s ->
+                if let some(ps) = s.parts.get(partKey(t, p)) {
+                    ps.fetchOff = o
+                    ps.consumed = o
+                    ps.ready = true
+                }
+            }
+        }
+        ok(())
+    }
+
+    // ----- fetching -----
+
+    /// Starts a fetch task for each broker that leads one of the partitions.
+    fun ensureSources() {
+        let nodes: [Int] = self.cs.with { inout s ->
+            var out: [Int] = []
+            for ps in s.order {
+                let l = self.client.leaderOf(ps.topic, ps.partition)
+                if l >= 0 && !s.sources.containsKey(l) {
+                    s.sources[l] = true
+                    out.append(l)
+                }
+            }
+            out
+        }
+        for n in nodes {
+            let me = self
+            let t = task.spawnDetached { me.fetchLoop(n) }
+            self.tasks.with { inout l -> l.append(t) }
+        }
+    }
+
+    fun fetchWire(node: Int) -> Result[Wire, KafkaError] {
+        let w = self.client.dialNode(node)?
+        self.client.own(w)
+        self.fetchWires.with { inout l -> l.append(w) }
+        ok(w)
+    }
+
+    fun pause2(secs: Double) {
+        var left = secs
+        while left > 0.0 && !self.closed.load() {
+            let d = if left > 0.02 { 0.02 } else { left }
+            time.sleep(d)
+            left -= d
+        }
+    }
+
+    @allow(slow)
+    fun fetchLoop(node: Int) {
+        var wire: Wire? = nil
+        loop {
+            if self.closed.load() {
+                break
+            }
+            // what to fetch from this broker
+            let plan: [proto.FetchReq] = self.cs.with { inout s ->
+                var out: [proto.FetchReq] = []
+                for ps in s.order {
+                    if ps.ready && !ps.paused && self.client.leaderOf(ps.topic, ps.partition) == node {
+                        out.append(proto.FetchReq(topic=ps.topic, partition=ps.partition, offset=ps.fetchOff))
+                    }
+                }
+                out
+            }
+            if plan.isEmpty || self.bufBytes.load() > self.cfg.bufferBytes {
+                time.sleep(0.002)
+                continue
+            }
+            var gens: [String: Int] = [:]
+            var partMax = self.cfg.partitionMaxBytes
+            self.cs.with { inout s ->
+                for r in plan {
+                    if let some(ps) = s.parts.get(partKey(r.topic, r.partition)) {
+                        gens[partKey(r.topic, r.partition)] = ps.gen
+                        if ps.maxBytes > partMax {
+                            partMax = ps.maxBytes
+                        }
+                    }
+                }
+            }
+            var w: Wire? = wire
+            if let some(x) = w {
+                if x.isDead() {
+                    w = nil
+                }
+            }
+            if w == nil {
+                when self.fetchWire(node) {
+                    ok(x) -> {
+                        w = some(x)
+                        wire = some(x)
+                    }
+                    err(e) -> {
+                        log.warn().int("broker", node).str("error", e.message()).msg("kafka: cannot connect to fetch")
+                        self.pause2(1.0)
+                        continue
+                    }
+                }
+            }
+            let cw = w else {
+                continue
+            }
+            let maxWaitMs = Int(self.cfg.fetchMaxWait * 1000.0)
+            var frame = proto.fetchRequest(cw, plan, maxWaitMs, self.cfg.fetchMinBytes, self.cfg.fetchMaxBytes, partMax, false)
+            let ch = cw.submit(&frame, self.cfg.fetchMaxWait + self.client.cfg.requestTimeout)
+            let rep = ch.receive() ?? Reply(error="closed")
+            if self.closed.load() {
+                break
+            }
+            if rep.error != "" || rep.timedOut {
+                cw.kill(if rep.timedOut { "fetch timed out" } else { rep.error })
+                log.debug().int("broker", node).str("error", rep.error).msg("kafka: fetch failed")
+                self.pause2(self.client.cfg.retryBackoff)
+                continue
+            }
+            let parts = when proto.parseFetch(rep.body) {
+                ok(x) -> x
+                err(e) -> {
+                    log.warn().str("error", e.message()).msg("kafka: bad fetch response")
+                    self.pause2(self.client.cfg.retryBackoff)
+                    continue
+                }
+            }
+            var refresh: [String] = []
+            for fp in parts {
+                let key = partKey(fp.topic, fp.partition)
+                let gen = gens.get(key) ?? -1
+                if fp.error != 0 {
+                    if fp.error == ERR_OFFSET_OUT_OF_RANGE {
+                        self.outOfRange(fp, gen)
+                    } else if movedCode(fp.error) || retriableCode(fp.error) {
+                        if !refresh.contains(fp.topic) {
+                            refresh.append(fp.topic)
+                        }
+                    } else {
+                        self.fetched.send(Fetched(kind=FETCHED_ERROR, key=key, gen=gen, code=fp.error, text="{fp.topic}/{fp.partition}"))
+                        self.cs.with { inout s ->
+                            if let some(ps) = s.parts.get(key) {
+                                ps.paused = true
+                            }
+                        }
+                    }
+                    continue
+                }
+                if fp.to > fp.from {
+                    if fp.next < 0 {
+                        // not even one whole batch: ask for more bytes of this partition next time
+                        self.cs.with { inout s ->
+                            if let some(ps) = s.parts.get(key) {
+                                ps.maxBytes = ps.maxBytes * 2
+                            }
+                        }
+                        continue
+                    }
+                    let ok2 = self.cs.with { inout s ->
+                        if let some(ps) = s.parts.get(key) {
+                            if ps.gen == gen {
+                                ps.fetchOff = fp.next
+                                ps.highWatermark = fp.highWatermark
+                                return true
+                            }
+                        }
+                        false
+                    }
+                    if ok2 {
+                        let _ = self.bufBytes.add(fp.to - fp.from)
+                        self.fetched.send(Fetched(kind=FETCHED_DATA, key=key, gen=gen, part=some(fp)))
+                    }
+                }
+            }
+            if !refresh.isEmpty {
+                for t in refresh {
+                    let _ = self.client.fetchMetadata([t], false)
+                }
+                self.ensureSources()
+                self.pause2(self.client.cfg.retryBackoff)
+            }
+        }
+    }
+
+    /// The offset asked for is not in the log (it was deleted, or the log is shorter): start again as configured.
+    fun outOfRange(fp: proto.FetchPart, gen: Int) {
+        let key = partKey(fp.topic, fp.partition)
+        if self.cfg.autoOffsetReset == "none" {
+            self.fetched.send(Fetched(kind=FETCHED_ERROR, key=key, gen=gen, code=ERR_OFFSET_OUT_OF_RANGE, text="{fp.topic}/{fp.partition}"))
+            self.cs.with { inout s ->
+                if let some(ps) = s.parts.get(key) {
+                    ps.paused = true
+                }
+            }
+            return
+        }
+        let which = if self.cfg.autoOffsetReset == "earliest" { -2 } else { -1 }
+        when self.client.offsetAt(fp.topic, fp.partition, which) {
+            ok(o) -> {
+                log.warn().str("topic", fp.topic).int("partition", fp.partition).int("offset", o).msg("kafka: offset out of range, starting again")
+                self.cs.with { inout s ->
+                    if let some(ps) = s.parts.get(key) {
+                        if ps.gen == gen {
+                            ps.fetchOff = o
+                            ps.consumed = o
+                            ps.gen = s.nextGen
+                            s.nextGen += 1
+                        }
+                    }
+                }
+            }
+            err(_) -> {}
+        }
+    }
+
+    /// Waits for records, at most `timeout` seconds, and returns those of one partition (an
+    /// empty list when none came).
+    public fun poll(timeout: Double = 1.0) -> Result[[Record], KafkaError] {
+        let deadline = time.now() + timeout
+        loop {
+            if self.closed.load() {
+                return err(closedError("the consumer is closed"))
+            }
+            var got: Fetched? = nil
+            select {
+                x = self.fetched.receive() -> {
+                    got = x
+                }
+                else -> {}
+            }
+            if got == nil {
+                let left = deadline - time.now()
+                if left <= 0.0 {
+                    return ok([])
+                }
+                self.client.startTimer()
+                let id = self.client.waitSeq.add(1) + 1
+                self.client.fetchWaits.with { inout m -> m[id] = FetchWait(ch=self.fetched, deadline=deadline) }
+                got = self.fetched.receive()
+                self.client.fetchWaits.with { inout m ->
+                    let _ = m.remove(id)
+                }
+            }
+            let f = got else {
+                return err(closedError("the consumer is closed"))
+            }
+            if f.kind == FETCHED_TIMEOUT {
+                if time.now() >= deadline - 0.001 {
+                    return ok([])
+                }
+                continue
+            }
+            if f.kind == FETCHED_CLOSED {
+                return err(closedError("the consumer is closed"))
+            }
+            if f.kind == FETCHED_ERROR {
+                return err(brokerError(f.code, f.text))
+            }
+            let fp = f.part else { continue }
+            let _ = self.bufBytes.add(0 - (fp.to - fp.from))
+            let (cur, stale) = self.cs.with { inout s ->
+                if let some(st) = s.parts.get(f.key) {
+                    return (st.consumed, st.gen != f.gen)
+                }
+                (-1, true)
+            }
+            if stale {
+                continue
+            }
+            let d = decodeBatches(fp.body, fp.from, fp.to, fp.topic, fp.partition, cur, self.cfg.checkCrcs)
+            if d.error != "" {
+                return err(protoError("{fp.topic}/{fp.partition}: {d.error}"))
+            }
+            self.cs.with { inout s ->
+                if let some(st) = s.parts.get(f.key) {
+                    if st.gen == f.gen && d.next > st.consumed {
+                        st.consumed = d.next
+                    }
+                }
+            }
+            if d.records.isEmpty {
+                continue
+            }
+            let _ = self.records.add(d.records.count)
+            return ok(d.records)
+        }
+        ok([])
+    }
+
+    // ----- offsets -----
+
+    /// The connection to the group's coordinator, found and opened when there is none.
+    fun coordinator() -> Result[Wire, KafkaError] {
+        let have = self.coord.with { inout b -> b.w }
+        if let some(w) = have {
+            if !w.isDead() {
+                return ok(w)
+            }
+        }
+        self.coordMu.with { inout _n ->
+            let again = self.coord.with { inout b -> b.w }
+            if let some(w) = again {
+                if !w.isDead() {
+                    return ok(w)
+                }
+                w.close()
+            }
+            var last = ioError("no coordinator")
+            for _ in 0..<10 {
+                if self.closed.load() && !self.finalizing.load() {
+                    return err(closedError("the consumer is closed"))
+                }
+                let body = when self.client.call(-1, { w -> proto.findCoordinatorRequest(w, self.cfg.group, 0) }) {
+                    ok(b) -> b
+                    err(e) -> {
+                        last = e
+                        time.sleep(self.client.cfg.retryBackoff)
+                        continue
+                    }
+                }
+                when proto.parseFindCoordinator(body) {
+                    ok(c) -> {
+                        let w = when dial(self.client.opts, "{c.host}:{c.port}", c.node) {
+                            ok(x) -> x
+                            err(e) -> {
+                                last = e
+                                time.sleep(self.client.cfg.retryBackoff)
+                                continue
+                            }
+                        }
+                        self.client.own(w)
+                        self.coord.with { inout b -> b.w = some(w) }
+                        return ok(w)
+                    }
+                    err(e) -> {
+                        last = e
+                        if !e.isRetriable() {
+                            return err(e)
+                        }
+                        time.sleep(0.2)
+                    }
+                }
+            }
+            err(last)
+        }
+    }
+
+    fun dropCoordinator() {
+        let w = self.coord.with { inout b ->
+            let x = b.w
+            b.w = nil
+            x
+        }
+        if let some(x) = w {
+            x.close()
+        }
+    }
+
+    fun offsetFetch(topics: [proto.CommitTopic]) -> Result[[(String, Int, Int, Int)], KafkaError] {
+        var last = ioError("no coordinator")
+        for _ in 0..<10 {
+            let w = self.coordinator()?
+            proto.need(w, proto.API_OFFSET_FETCH, proto.V_OFFSET_FETCH, "OffsetFetch")?
+            let body = when w.call(proto.offsetFetchRequest(w, self.cfg.group, topics), self.client.cfg.requestTimeout) {
+                ok(b) -> b
+                err(e) -> {
+                    last = e
+                    self.dropCoordinator()
+                    continue
+                }
+            }
+            let (rs, code) = proto.parseOffsetFetch(body)?
+            if code == 14 || code == 15 || code == 16 {
+                last = brokerError(code, "OffsetFetch")
+                if code != 14 {
+                    self.dropCoordinator()
+                }
+                time.sleep(0.2)
+                continue
+            }
+            if code != 0 {
+                return err(brokerError(code, "OffsetFetch"))
+            }
+            var again = false
+            for (_, _, _, c) in rs {
+                if c == 14 || c == 88 {
+                    again = true
+                }
+            }
+            if again {
+                time.sleep(0.2)
+                continue
+            }
+            return ok(rs)
+        }
+        err(last)
+    }
+
+    /// The offset the group has committed for a partition (`nil`: none).
+    public fun committed(topic: String, partition: Int) -> Result[Int?, KafkaError] {
+        if self.cfg.group == "" {
+            return err(configError("the consumer has no group"))
+        }
+        let rs = self.offsetFetch([proto.CommitTopic(topic=topic, parts=[(partition, 0)])])?
+        for (_, p, o, c) in rs {
+            if p == partition {
+                if c != 0 {
+                    return err(brokerError(c, "{topic}/{partition}"))
+                }
+                if o >= 0 {
+                    return ok(some(o))
+                }
+            }
+        }
+        ok(nil)
+    }
+
+    /// Commits the position of every partition (the offset after the last record [poll]
+    /// returned), for the group. Needs a group.
+    public fun commit() -> Result[(), KafkaError] {
+        if self.cfg.group == "" {
+            return err(configError("the consumer has no group"))
+        }
+        let pairs = self.cs.with { inout s ->
+            var out: [(String, Int, Int)] = []
+            for ps in s.order {
+                if ps.consumed >= 0 && ps.consumed != ps.committed && ps.ready {
+                    out.append((ps.topic, ps.partition, ps.consumed))
+                }
+            }
+            out
+        }
+        if pairs.isEmpty {
+            return ok(())
+        }
+        self.commitOffsets(pairs)
+    }
+
+    /// Commits the given offsets `(topic, partition, offset)`: the offset of the next record to read.
+    public fun commitOffsets(pairs: [(String, Int, Int)]) -> Result[(), KafkaError] {
+        if self.cfg.group == "" {
+            return err(configError("the consumer has no group"))
+        }
+        if pairs.isEmpty {
+            return ok(())
+        }
+        self.commitMu.with { inout _n ->
+            var topics: [proto.CommitTopic] = []
+            for (t, p, o) in pairs {
+                var placed = false
+                var i = 0
+                while i < topics.count {
+                    if topics[i].topic == t {
+                        topics[i].parts.append((p, o))
+                        placed = true
+                    }
+                    i += 1
+                }
+                if !placed {
+                    topics.append(proto.CommitTopic(topic=t, parts=[(p, o)]))
+                }
+            }
+            var last = ioError("no coordinator")
+            for _ in 0..<5 {
+                let w = self.coordinator()?
+                proto.need(w, proto.API_OFFSET_COMMIT, proto.V_OFFSET_COMMIT, "OffsetCommit")?
+                let (gen, member) = self.cs.with { inout s -> (s.generation, s.memberId) }
+                let body = when w.call(proto.offsetCommitRequest(w, self.cfg.group, gen, member, self.cfg.instanceId, topics), self.client.cfg.requestTimeout) {
+                    ok(b) -> b
+                    err(e) -> {
+                        last = e
+                        self.dropCoordinator()
+                        continue
+                    }
+                }
+                let rs = proto.parseOffsetCommit(body)?
+                var bad = 0
+                var retry = false
+                for (_, _, c) in rs {
+                    if c != 0 && bad == 0 {
+                        bad = c
+                    }
+                    if c == 14 || c == 15 || c == 16 {
+                        retry = true
+                    }
+                }
+                if bad == 0 {
+                    self.cs.with { inout s ->
+                        for (t, p, o) in pairs {
+                            if let some(ps) = s.parts.get(partKey(t, p)) {
+                                ps.committed = o
+                            }
+                        }
+                    }
+                    return ok(())
+                }
+                last = brokerError(bad, "OffsetCommit")
+                if !retry {
+                    return err(last)
+                }
+                self.dropCoordinator()
+                time.sleep(0.2)
+            }
+            err(last)
+        }
+    }
+
+    // ----- the group -----
+
+    fun subscriptionMeta() -> [UInt8] {
+        var b: [UInt8] = []
+        put16(&b, 0)
+        put32(&b, self.cfg.topics.count)
+        for t in self.cfg.topics {
+            putStr(&b, t)
+        }
+        put32(&b, 0xffffffff)
+        b
+    }
+
+    fun groupLoop() {
+        loop {
+            if self.closed.load() {
+                return
+            }
+            let r = self.joinAndRun()
+            if self.closed.load() {
+                return
+            }
+            if let err(e) = r {
+                log.warn().str("group", self.cfg.group).str("error", e.message()).msg("kafka: group membership failed, trying again")
+                self.pause2(1.0)
+            }
+        }
+    }
+
+    /// Gives up the partitions: commits their positions and forgets them.
+    fun revoke() {
+        if self.cfg.autoCommit {
+            let _ = self.commit()
+        }
+        self.cs.with { inout s ->
+            s.parts.clear()
+            s.order = []
+            s.nextGen += 1
+        }
+    }
+
+    /// One membership: joins, takes the assignment, and heartbeats until a rebalance or an error.
+    fun joinAndRun() -> Result[(), KafkaError] {
+        self.revoke()
+        let w = self.coordinator()?
+        proto.need(w, proto.API_JOIN_GROUP, proto.V_JOIN_GROUP, "JoinGroup")?
+        proto.need(w, proto.API_SYNC_GROUP, proto.V_SYNC_GROUP, "SyncGroup")?
+        proto.need(w, proto.API_HEARTBEAT, proto.V_HEARTBEAT, "Heartbeat")?
+        let sessionMs = Int(self.cfg.sessionTimeout * 1000.0)
+        let rebalanceMs = Int(self.cfg.rebalanceTimeout * 1000.0)
+        var member = self.cs.with { inout s -> s.memberId }
+        var jr = proto.JoinResp(error=-1)
+        var joined = false
+        for _ in 0..<20 {
+            if self.closed.load() {
+                return ok(())
+            }
+            let proto1 = proto.Protocol(name=self.cfg.assignor, metadata=self.subscriptionMeta())
+            let frame = proto.joinGroupRequest(w, self.cfg.group, sessionMs, rebalanceMs, member, self.cfg.instanceId, [proto1])
+            let body = w.call(frame, self.cfg.rebalanceTimeout + 30.0)?
+            jr = proto.parseJoinGroup(body)?
+            if jr.error == ERR_MEMBER_ID_REQUIRED {
+                member = jr.memberId
+                continue
+            }
+            if jr.error == ERR_UNKNOWN_MEMBER_ID {
+                member = ""
+                continue
+            }
+            if jr.error == ERR_REBALANCE_IN_PROGRESS {
+                time.sleep(0.1)
+                continue
+            }
+            if jr.error == 14 {
+                time.sleep(0.2)
+                continue
+            }
+            if jr.error == 15 || jr.error == 16 {
+                self.dropCoordinator()
+                return err(brokerError(jr.error, "JoinGroup"))
+            }
+            if jr.error != 0 {
+                return err(brokerError(jr.error, "JoinGroup"))
+            }
+            joined = true
+            break
+        }
+        if !joined {
+            return err(timeoutError("could not join group {self.cfg.group}"))
+        }
+        member = jr.memberId
+        self.cs.with { inout s ->
+            s.memberId = member
+            s.generation = jr.generation
+        }
+        // the leader splits the partitions
+        var assignments: [proto.Member] = []
+        if jr.leader == member {
+            assignments = self.assignAll(jr)?
+        }
+        let sframe = proto.syncGroupRequest(w, self.cfg.group, jr.generation, member, self.cfg.instanceId, assignments)
+        let sbody = w.call(sframe, self.cfg.rebalanceTimeout + 30.0)?
+        let (scode, abytes) = proto.parseSyncGroup(sbody)?
+        if scode == ERR_REBALANCE_IN_PROGRESS {
+            return ok(())
+        }
+        if scode == ERR_UNKNOWN_MEMBER_ID || scode == ERR_ILLEGAL_GENERATION {
+            self.cs.with { inout s -> s.memberId = "" }
+            return ok(())
+        }
+        if scode != 0 {
+            if scode == 15 || scode == 16 {
+                self.dropCoordinator()
+            }
+            return err(brokerError(scode, "SyncGroup"))
+        }
+        let mine = parseAssignment(abytes)
+        self.applyAssignment(mine)?
+        let _ = self.joined.add(1)
+        log.info().str("group", self.cfg.group).str("member", member).int("generation", jr.generation).int("partitions", self.assignment().count).msg("kafka: joined the group")
+        // heartbeats
+        var lastBeat = time.now()
+        var lastCommit = time.now()
+        loop {
+            if self.closed.load() {
+                return ok(())
+            }
+            time.sleep(0.025)
+            let now = time.now()
+            if now - lastBeat >= self.cfg.heartbeatInterval {
+                let hf = proto.heartbeatRequest(w, self.cfg.group, jr.generation, member, self.cfg.instanceId)
+                let hb = w.call(hf, self.client.cfg.requestTimeout)?
+                let code = proto.parseCode(hb, "Heartbeat")?
+                if code == ERR_REBALANCE_IN_PROGRESS {
+                    return ok(())
+                }
+                if code == ERR_UNKNOWN_MEMBER_ID || code == ERR_ILLEGAL_GENERATION {
+                    self.cs.with { inout s -> s.memberId = "" }
+                    return ok(())
+                }
+                if code == 15 || code == 16 {
+                    self.dropCoordinator()
+                    return err(brokerError(code, "Heartbeat"))
+                }
+                if code != 0 {
+                    return err(brokerError(code, "Heartbeat"))
+                }
+                lastBeat = now
+            }
+            if self.cfg.autoCommit && now - lastCommit >= self.cfg.autoCommitInterval {
+                if let err(e) = self.commit() {
+                    log.warn().str("error", e.message()).msg("kafka: auto commit failed")
+                }
+                lastCommit = now
+            }
+        }
+        ok(())
+    }
+
+    fun applyAssignment(mine: [(String, [Int])]) -> Result[(), KafkaError] {
+        var topics: [String] = []
+        for (t, _) in mine {
+            topics.append(t)
+        }
+        if !topics.isEmpty {
+            self.client.fetchMetadata(topics, false)?
+        }
+        var added: [(String, Int)] = []
+        self.cs.with { inout s ->
+            for (t, ps) in mine {
+                for p in ps {
+                    let k = partKey(t, p)
+                    let st = PartState(topic=t, partition=p)
+                    st.maxBytes = self.cfg.partitionMaxBytes
+                    st.gen = s.nextGen
+                    s.nextGen += 1
+                    s.parts[k] = st
+                    s.order.append(st)
+                    added.append((t, p))
+                }
+            }
+        }
+        self.resolve(added)?
+        self.ensureSources()
+        ok(())
+    }
+
+    /// The leader's work: the assignment of every member.
+    @allow(slow)
+    fun assignAll(jr: proto.JoinResp) -> Result[[proto.Member], KafkaError] {
+        var subs: [(String, [String])] = []
+        var all: [String] = []
+        for m in jr.members {
+            let ts = parseSubscription(m.metadata)
+            subs.append((m.id, ts))
+            for t in ts {
+                if !all.contains(t) {
+                    all.append(t)
+                }
+            }
+        }
+        if !all.isEmpty {
+            self.client.fetchMetadata(all, false)?
+        }
+        var counts: [String: Int] = [:]
+        for t in all {
+            if let some(info) = self.client.topicMeta(t) {
+                counts[t] = info.parts.count
+            } else {
+                counts[t] = 0
+            }
+        }
+        let assigned = if jr.protoName == "roundrobin" || jr.protoName == "roundRobin" {
+            assignRoundRobin(subs, all, counts)
+        } else {
+            assignRange(subs, all, counts)
+        }
+        var out: [proto.Member] = []
+        for (id, topics) in assigned {
+            out.append(proto.Member(id=id, metadata=encodeAssignment(topics)))
+        }
+        ok(out)
+    }
+
+    // ----- closing -----
+
+    /// Commits (with `autoCommit`), leaves the group, and stops the consumer's tasks.
+    public fun close() {
+        if !self.closed.compareSwap(false, true) {
+            return
+        }
+        self.fetched.send(Fetched(kind=FETCHED_CLOSED))
+        let ts = self.tasks.with { inout l ->
+            let x = l
+            l.clear()
+            x
+        }
+        let ws = self.fetchWires.with { inout l -> l }
+        for w in ws {
+            w.kill("closed")
+        }
+        for t in ts {
+            let _ = t.joinResult()
+        }
+        self.finalizing.store(true)
+        if self.cfg.group != "" {
+            if self.cfg.autoCommit {
+                if let err(e) = self.commit() {
+                    log.warn().str("error", e.message()).msg("kafka: the last commit failed")
+                }
+            }
+            let (member, joined) = self.cs.with { inout s -> (s.memberId, s.generation >= 0) }
+            if joined && member != "" && !self.cfg.topics.isEmpty {
+                if let ok(w) = self.coordinator() {
+                    let _ = w.call(proto.leaveGroupRequest(w, self.cfg.group, member, self.cfg.instanceId), 5.0)
+                }
+            }
+            self.dropCoordinator()
+        }
+        for w in ws {
+            w.close()
+        }
+    }
+}
+
+// ----- group protocol pieces -----
+
+fun parseSubscription(b: [UInt8]) -> [String] {
+    var r = reader(b)
+    let _ = r.i16()
+    var out: [String] = []
+    let n = r.count()
+    for _ in 0..<n {
+        out.append(r.str())
+    }
+    out
+}
+
+fun parseAssignment(b: [UInt8]) -> [(String, [Int])] {
+    var out: [(String, [Int])] = []
+    if b.isEmpty {
+        return out
+    }
+    var r = reader(b)
+    let _ = r.i16()
+    let n = r.count()
+    for _ in 0..<n {
+        let t = r.str()
+        let m = r.count()
+        var ps: [Int] = []
+        for _ in 0..<m {
+            ps.append(r.i32())
+        }
+        out.append((t, ps))
+    }
+    out
+}
+
+fun encodeAssignment(topics: [(String, [Int])]) -> [UInt8] {
+    var b: [UInt8] = []
+    put16(&b, 0)
+    put32(&b, topics.count)
+    for (t, ps) in topics {
+        putStr(&b, t)
+        put32(&b, ps.count)
+        for p in ps {
+            put32(&b, p)
+        }
+    }
+    put32(&b, 0xffffffff)
+    b
+}
+
+/// The Java client's range assignor: for each topic, the members that subscribe to it (in
+/// order of member id) get runs of partitions of nearly the same size.
+fun assignRange(subs: [(String, [String])], topics: [String], counts: [String: Int]) -> [(String, [(String, [Int])])] {
+    var ids: [String] = []
+    for (id, _) in subs {
+        ids.append(id)
+    }
+    ids.sort()
+    var by: [String: [(String, [Int])]] = [:]
+    for id in ids {
+        by[id] = []
+    }
+    var sortedTopics = topics
+    sortedTopics.sort()
+    for t in sortedTopics {
+        var members: [String] = []
+        for id in ids {
+            for (mid, ts) in subs {
+                if mid == id && ts.contains(t) {
+                    members.append(id)
+                }
+            }
+        }
+        let n = counts.get(t) ?? 0
+        let m = members.count
+        if m == 0 || n == 0 {
+            continue
+        }
+        let per = n / m
+        let extra = n % m
+        var i = 0
+        for id in members {
+            let start = per * i + (if i < extra { i } else { extra })
+            let len = per + (if i < extra { 1 } else { 0 })
+            if len > 0 {
+                var ps: [Int] = []
+                for p in start..<(start + len) {
+                    ps.append(p)
+                }
+                var l = by.get(id) ?? []
+                l.append((t, ps))
+                by[id] = l
+            }
+            i += 1
+        }
+    }
+    var out: [(String, [(String, [Int])])] = []
+    for id in ids {
+        out.append((id, by.get(id) ?? []))
+    }
+    out
+}
+
+/// The round-robin assignor: the partitions of all topics, in order, dealt one by one to the
+/// members that subscribe to their topic.
+fun assignRoundRobin(subs: [(String, [String])], topics: [String], counts: [String: Int]) -> [(String, [(String, [Int])])] {
+    var ids: [String] = []
+    for (id, _) in subs {
+        ids.append(id)
+    }
+    ids.sort()
+    var got: [String: [String: [Int]]] = [:]
+    for id in ids {
+        got[id] = [:]
+    }
+    var sortedTopics = topics
+    sortedTopics.sort()
+    var turn = 0
+    for t in sortedTopics {
+        let n = counts.get(t) ?? 0
+        for p in 0..<n {
+            var tries = 0
+            while tries < ids.count {
+                let id = ids[turn % ids.count]
+                turn += 1
+                tries += 1
+                var wants = false
+                for (mid, ts) in subs {
+                    if mid == id && ts.contains(t) {
+                        wants = true
+                    }
+                }
+                if wants {
+                    var m = got.get(id) ?? [:]
+                    var l = m.get(t) ?? []
+                    l.append(p)
+                    m[t] = l
+                    got[id] = m
+                    break
+                }
+            }
+        }
+    }
+    var out: [(String, [(String, [Int])])] = []
+    for id in ids {
+        var ts: [(String, [Int])] = []
+        let m = got.get(id) ?? [:]
+        for t in sortedTopics {
+            if let some(l) = m.get(t) {
+                ts.append((t, l))
+            }
+        }
+        out.append((id, ts))
+    }
+    out
+}
+
+extension Client {
+    /// A producer with connections of its own.
+    public fun producer(given: ProducerConfig? = nil) -> Result[Producer, KafkaError] {
+        let config = given ?? ProducerConfig()
+        var codec = 0
+        if config.compression == "gzip" {
+            codec = 1
+        } else if config.compression == "snappy" {
+            codec = 2
+        } else if config.compression == "lz4" {
+            codec = 3
+        } else if config.compression != "none" {
+            return err(configError("compression {config.compression} is not supported (none, gzip, snappy or lz4)"))
+        }
+        if config.acks != 0 && config.acks != 1 && config.acks != -1 {
+            return err(configError("acks must be 0, 1 or -1"))
+        }
+        if config.batchBytes < 1 || config.maxInFlight < 1 || !gzipLevelOk(config.compressionLevel) {
+            return err(configError("batchBytes, maxInFlight or compressionLevel is out of range"))
+        }
+        if self.closed.load() {
+            return err(closedError("the client is closed"))
+        }
+        let p = Producer(client=self, cfg=config, idempotent=config.idempotent && config.acks == -1, codec=codec)
+        if p.idempotent {
+            p.initPid()?
+        }
+        let me = p
+        let t = task.spawnDetached { me.timerLoop() }
+        p.tasks.with { inout l -> l.append(t) }
+        ok(p)
+    }
+
+    /// A consumer. With a `group` and `topics` it joins the group and is given partitions; otherwise
+    /// use [Consumer.assign].
+    public fun consumer(given: ConsumerConfig? = nil) -> Result[Consumer, KafkaError] {
+        let config = given ?? ConsumerConfig()
+        if config.autoOffsetReset != "latest" && config.autoOffsetReset != "earliest" && config.autoOffsetReset != "none" {
+            return err(configError("autoOffsetReset must be latest, earliest or none"))
+        }
+        if config.assignor != "range" && config.assignor != "roundRobin" && config.assignor != "roundrobin" {
+            return err(configError("assignor must be range or roundRobin"))
+        }
+        if self.closed.load() {
+            return err(closedError("the client is closed"))
+        }
+        if config.group == "" && !config.topics.isEmpty {
+            return err(configError("topics need a group (or use assign)"))
+        }
+        let c = Consumer(client=self, cfg=config)
+        if config.group != "" && !config.topics.isEmpty {
+            let me = c
+            let t = task.spawnDetached { me.groupLoop() }
+            c.tasks.with { inout l -> l.append(t) }
+        }
+        ok(c)
+    }
+}

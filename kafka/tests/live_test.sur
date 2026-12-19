@@ -1,0 +1,441 @@
+// Against a running broker: KAFKA_ADDR=127.0.0.1:9092 suraes test (that is the default
+// address of the test broker: 127.0.0.1:19092). Without a broker every test here passes
+// without doing anything. Topics are named `suraesTest-` and a random token, and deleted
+// at the end of each test.
+import std.crypto
+import std.env
+import std.time
+import std.task
+import std.task.{Channel}
+import lib
+import wire.{partitionOf}
+
+fun addr() -> String = env.var("KAFKA_ADDR") ?? "127.0.0.1:19092"
+
+/// A client for the test broker, or `nil` when there is none to test against.
+fun server() -> lib.Client? {
+    let cfg = lib.Config(connectTimeout=1.0)
+    lib.connect(addr(), cfg).ok()
+}
+
+fun uniq() -> String = "suraesTest-{crypto.hex(crypto.randomBytes(6))}"
+
+fun failure(e: lib.KafkaError) -> Error = Error.msg(e.message())
+
+/// Polls until `n` records came (or 20 seconds passed).
+fun pollN(c: lib.Consumer, n: Int) -> Result[[lib.Record], Error] {
+    var out: [lib.Record] = []
+    let start = time.now()
+    while out.count < n && time.now() - start < 20.0 {
+        let rs = c.poll(0.5).mapErr(failure)?
+        out.addAll(rs)
+    }
+    ok(out)
+}
+
+@test
+fun adminTopics() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=4).mapErr(failure)?
+    let info = c.describeTopic(t).mapErr(failure)?
+    assertEq(info.parts.count, 4)
+    for p in info.parts {
+        assertEq(p.leader >= 0, true)
+    }
+    var found = false
+    for x in c.listTopics().mapErr(failure)? {
+        if x.name == t {
+            found = true
+        }
+    }
+    assertEq(found, true)
+    // a second create is refused with the broker's code
+    let again = c.createTopic(t)
+    assertEq(again.isErr(), true)
+    if let err(e) = again {
+        assertEq(e.isBroker(lib.ERR_TOPIC_ALREADY_EXISTS), true)
+    }
+    c.deleteTopic(t).mapErr(failure)?
+    let gone = c.describeTopic(t)
+    assertEq(gone.isErr(), true)
+    assertEq((c.brokerList().mapErr(failure)?).count >= 1, true)
+    c.close()
+    ok(())
+}
+
+@test
+fun produceAndConsumeKeyed() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=3).mapErr(failure)?
+    let p = c.producer().mapErr(failure)?
+    var want: [String: Int] = [:]
+    for i in 0..<30 {
+        let key = "key-{i % 5}"
+        let a = p.send(t, "value {i}".bytes(), key=some(key.bytes()), headers=[lib.headerText("n", "{i}")]).mapErr(failure)?
+        // the partition is the Java client's: murmur2 of the key
+        assertEq(a.partition, partitionOf(key.bytes(), 3))
+        want[key] = a.partition
+        assertEq(a.offset >= 0, true)
+    }
+    p.close().mapErr(failure)?
+    let cons = c.consumer(lib.ConsumerConfig()).mapErr(failure)?
+    cons.assign(t, [0, 1, 2], offset=-2).mapErr(failure)?
+    let rs = pollN(cons, 30)?
+    assertEq(rs.count, 30)
+    var perPart: [Int: Int] = [:]
+    for r in rs {
+        assertEq(r.header("n") != nil, true)
+        assertEq(r.text().startsWith("value "), true)
+        assertEq(r.partition, want.get(r.keyText()) ?? -1)
+        // offsets run on from 0 in each partition
+        let next = perPart.get(r.partition) ?? 0
+        assertEq(r.offset, next)
+        perPart[r.partition] = next + 1
+    }
+    cons.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun manyRecordsInOrder() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=2).mapErr(failure)?
+    for acks in [1, -1] {
+        // (without idempotence a retry can overtake: one request at a time keeps the order)
+        let cfg = lib.ProducerConfig(acks=acks, batchBytes=4096, linger=0.002, maxInFlight=if acks == 1 { 1 } else { 5 })
+        let p = c.producer(cfg).mapErr(failure)?
+        for i in 0..<5000 {
+            p.produceText(t, "{acks}:{i}", partition=i % 2).mapErr(failure)?
+        }
+        p.flush().mapErr(failure)?
+        let s = p.stats()
+        assertEq(s.0, 5000)
+        assertEq(s.1, 0)
+        p.close().mapErr(failure)?
+    }
+    let cons = c.consumer(lib.ConsumerConfig()).mapErr(failure)?
+    cons.assign(t, [0, 1], offset=-2).mapErr(failure)?
+    let rs = pollN(cons, 10000)?
+    assertEq(rs.count, 10000)
+    // within a partition the records of one producer are in the order they were made
+    var last: [String: Int] = [:]
+    for r in rs {
+        let parts = r.text().split(":")
+        let k = "{r.partition}/{parts[0]}"
+        let i = parts[1].parseInt().unwrapOr(-1)
+        assertEq(i > (last.get(k) ?? -2), true)
+        last[k] = i
+    }
+    cons.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun gzipAndBigRecords() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=1).mapErr(failure)?
+    let p = c.producer(lib.ProducerConfig(compression="gzip", linger=0.0)).mapErr(failure)?
+    var big: [UInt8] = []
+    for i in 0..<900000 {
+        big.append(UInt8(65 + i % 23))
+    }
+    let a = p.send(t, big).mapErr(failure)?
+    assertEq(a.offset, 0)
+    for i in 0..<200 {
+        p.produceText(t, "small {i} small {i} small {i}").mapErr(failure)?
+    }
+    p.close().mapErr(failure)?
+    let cons = c.consumer(lib.ConsumerConfig()).mapErr(failure)?
+    cons.assign(t, [0], offset=-2).mapErr(failure)?
+    let rs = pollN(cons, 201)?
+    assertEq(rs.count, 201)
+    assertEq(rs[0].value() ?? [], big)
+    assertEq(rs[200].text(), "small 199 small 199 small 199")
+    cons.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun everyCompression() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=1).mapErr(failure)?
+    var n = 0
+    for codec in ["gzip", "snappy", "lz4", "none"] {
+        let p = c.producer(lib.ProducerConfig(compression=codec, linger=0.001, idempotent=(codec != "lz4"))).mapErr(failure)?
+        for i in 0..<300 {
+            p.produce(t, "{codec} record {i} with some text some text some text".bytes(), key=some("k{i}".bytes())).mapErr(failure)?
+        }
+        p.close().mapErr(failure)?
+        n += 300
+    }
+    let cons = c.consumer(lib.ConsumerConfig()).mapErr(failure)?
+    cons.assign(t, [0], offset=-2).mapErr(failure)?
+    let rs = pollN(cons, n)?
+    assertEq(rs.count, n)
+    var k = 0
+    for codec in ["gzip", "snappy", "lz4", "none"] {
+        for i in 0..<300 {
+            assertEq(rs[k].text(), "{codec} record {i} with some text some text some text")
+            assertEq(rs[k].keyText(), "k{i}")
+            k += 1
+        }
+    }
+    cons.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun tombstonesAndTimestamps() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=1).mapErr(failure)?
+    let p = c.producer(lib.ProducerConfig(acks=1)).mapErr(failure)?
+    p.produce(t, "v".bytes(), key=some("k".bytes()), timestamp=1700000000123).mapErr(failure)?
+    p.produceTombstone(t, "k".bytes()).mapErr(failure)?
+    p.close().mapErr(failure)?
+    let cons = c.consumer(lib.ConsumerConfig()).mapErr(failure)?
+    cons.assign(t, [0], offset=-2).mapErr(failure)?
+    let rs = pollN(cons, 2)?
+    assertEq(rs.count, 2)
+    assertEq(rs[0].timestamp, 1700000000123)
+    assertEq(rs[0].value() != nil, true)
+    assertEq(rs[1].isTombstone(), true)
+    assertEq(rs[1].keyText(), "k")
+    // the offset of a time: the first record at or after 1700000000123
+    assertEq(c.offsetAt(t, 0, 1700000000123).mapErr(failure)?, 0)
+    assertEq(c.offsetAt(t, 0, -1).mapErr(failure)?, 2)
+    assertEq(c.offsetAt(t, 0, -2).mapErr(failure)?, 0)
+    cons.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun seekAndPositions() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=1).mapErr(failure)?
+    let p = c.producer().mapErr(failure)?
+    for i in 0..<100 {
+        p.produceText(t, "r{i}").mapErr(failure)?
+    }
+    p.close().mapErr(failure)?
+    let cons = c.consumer(lib.ConsumerConfig(autoOffsetReset="latest")).mapErr(failure)?
+    // latest: nothing to read
+    cons.assign(t, [0]).mapErr(failure)?
+    assertEq(cons.position(t, 0), 100)
+    assertEq((cons.poll(0.3).mapErr(failure)?).count, 0)
+    cons.seek(t, 0, 90).mapErr(failure)?
+    var rs = pollN(cons, 10)?
+    assertEq(rs.count, 10)
+    assertEq(rs[0].text(), "r90")
+    assertEq(cons.position(t, 0), 100)
+    cons.seekToBeginning(t, 0).mapErr(failure)?
+    rs = pollN(cons, 100)?
+    assertEq(rs.count, 100)
+    assertEq(rs[0].text(), "r0")
+    cons.seek(t, 0, 50).mapErr(failure)?
+    cons.seekToEnd(t, 0).mapErr(failure)?
+    assertEq((cons.poll(0.3).mapErr(failure)?).count, 0)
+    assertEq(cons.assignment().count, 1)
+    cons.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun groupCommitAndResume() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    let g = uniq()
+    c.createTopic(t, partitions=3).mapErr(failure)?
+    let p = c.producer().mapErr(failure)?
+    for i in 0..<300 {
+        p.produceText(t, "m{i}", partition=i % 3).mapErr(failure)?
+    }
+    p.close().mapErr(failure)?
+    let cfg = lib.ConsumerConfig(group=g, topics=[t], autoOffsetReset="earliest", autoCommit=false)
+    let a = c.consumer(cfg).mapErr(failure)?
+    let first = pollN(a, 120)?
+    assertEq(first.count >= 120, true)
+    assertEq(a.assignment().count, 3)
+    // commit what was returned: exactly the positions
+    a.commit().mapErr(failure)?
+    var total = 0
+    for (_, part) in a.assignment() {
+        let pos = a.position(t, part)
+        let committed = a.committed(t, part).mapErr(failure)?
+        assertEq(committed, some(pos))
+        total += pos
+    }
+    assertEq(total, first.count)
+    a.close()
+    // a new member of the group goes on from there
+    let b = c.consumer(cfg).mapErr(failure)?
+    let rest = pollN(b, 300 - first.count)?
+    assertEq(rest.count, 300 - first.count)
+    var seen: [String: Bool] = [:]
+    for r in first {
+        seen[r.text()] = true
+    }
+    for r in rest {
+        assertEq(seen.get(r.text()) ?? false, false)
+        seen[r.text()] = true
+    }
+    assertEq(seen.count, 300)
+    b.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun groupRebalance() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    let g = uniq()
+    c.createTopic(t, partitions=4).mapErr(failure)?
+    let cfg = lib.ConsumerConfig(group=g, topics=[t], autoOffsetReset="earliest", sessionTimeout=6.0, heartbeatInterval=0.5)
+    let a = c.consumer(cfg).mapErr(failure)?
+    var start = time.now()
+    while a.assignment().count < 4 && time.now() - start < 15.0 {
+        let _ = a.poll(0.2)
+    }
+    assertEq(a.assignment().count, 4)
+    // a second member: the range assignor gives each two
+    let b = c.consumer(cfg).mapErr(failure)?
+    start = time.now()
+    while (a.assignment().count != 2 || b.assignment().count != 2) && time.now() - start < 20.0 {
+        let _ = a.poll(0.1)
+        let _ = b.poll(0.1)
+    }
+    assertEq(a.assignment().count, 2)
+    assertEq(b.assignment().count, 2)
+    var all: [Int] = []
+    for (_, p) in a.assignment() {
+        all.append(p)
+    }
+    for (_, p) in b.assignment() {
+        all.append(p)
+    }
+    all.sort()
+    assertEq(all, [0, 1, 2, 3])
+    // b leaves: a gets everything back
+    b.close()
+    start = time.now()
+    while a.assignment().count != 4 && time.now() - start < 20.0 {
+        let _ = a.poll(0.1)
+    }
+    assertEq(a.assignment().count, 4)
+    a.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun roundRobinAssignor() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    let g = uniq()
+    c.createTopic(t, partitions=3).mapErr(failure)?
+    let cfg = lib.ConsumerConfig(group=g, topics=[t], assignor="roundRobin", sessionTimeout=6.0, heartbeatInterval=0.5)
+    let a = c.consumer(cfg).mapErr(failure)?
+    let b = c.consumer(cfg).mapErr(failure)?
+    let start = time.now()
+    while (a.assignment().count + b.assignment().count != 3 || a.assignment().isEmpty || b.assignment().isEmpty) && time.now() - start < 25.0 {
+        let _ = a.poll(0.1)
+        let _ = b.poll(0.1)
+    }
+    assertEq(a.assignment().count + b.assignment().count, 3)
+    assertEq(a.assignment().isEmpty, false)
+    assertEq(b.assignment().isEmpty, false)
+    a.close()
+    b.close()
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun sendWaitsAndErrors() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    c.createTopic(t, partitions=2).mapErr(failure)?
+    let p = c.producer(lib.ProducerConfig(linger=0.0)).mapErr(failure)?
+    var last = -1
+    for _ in 0..<20 {
+        let a = p.sendText(t, "x", partition=1).mapErr(failure)?
+        assertEq(a.partition, 1)
+        assertEq(a.offset, last + 1)
+        last = a.offset
+    }
+    // a partition that is not there, a record that is too big
+    assertEq(p.produceText(t, "x", partition=9).isErr(), true)
+    let big = List.filled(2000000, UInt8(1))
+    let r = p.send(t, big)
+    assertEq(r.isErr(), true)
+    if let err(e) = r {
+        assertEq(e.isBroker(lib.ERR_MESSAGE_TOO_LARGE), true)
+    }
+    // the producer still works
+    let a = p.sendText(t, "after", partition=0).mapErr(failure)?
+    assertEq(a.offset, 0)
+    let _ = p.flush()
+    p.close().mapErr(failure)?
+    let none = p.produceText(t, "x")
+    assertEq(none.isErr(), true)
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}
+
+@test
+fun producerAutoCreatesAndManyThreads() -> Result[(), Error] {
+    let c = server() else { return ok(()) }
+    let t = uniq()
+    let p = c.producer().mapErr(failure)?
+    // the topic does not exist: the broker makes it (auto.create.topics.enable)
+    let a = p.sendText(t, "first").mapErr(failure)?
+    assertEq(a.offset, 0)
+    scope {
+        var tasks: [Task[Int]] = []
+        for k in 0..<4 {
+            tasks.append(spawn {
+                var n = 0
+                for i in 0..<500 {
+                    if p.produceText(t, "t{k}-{i}", key="k{k}").isOk() {
+                        n += 1
+                    }
+                }
+                n
+            })
+        }
+        var total = 0
+        for x in tasks {
+            total += x.join()
+        }
+        assertEq(total, 2000)
+    }
+    p.flush().mapErr(failure)?
+    assertEq(p.stats().0, 2001)
+    p.close().mapErr(failure)?
+    c.deleteTopic(t).mapErr(failure)?
+    c.close()
+    ok(())
+}

@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=4">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=5">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=5" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The nineteen official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The twenty official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web and AI, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -231,6 +231,15 @@
       <br><br>
       <code>v0.2.1</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
     </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="kafka/">kafka</a></h3>
+      Apache Kafka: a batching producer with acks, idempotence and gzip/snappy/lz4; consumers alone or in a group with commits; topic admin; TLS, SASL PLAIN and SCRAM.
+      <br><br>
+      <b>Faster than franz-go and librdkafka at producing small records</b>, with lower latency and 6 MB of memory against 43–158 MB; franz-go consumes 1.2–1.7× faster.
+      <br><br>
+      <code>v0.1.0</code> · <a href="kafka/#benchmarks">benchmarks</a> · <a href="kafka/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
@@ -302,7 +311,7 @@ read a server's address from the environment, as `REDIS_ADDR` and `PG_URL`), the
 add` line, and every example built from a new project that adds the package.
 
 `python3 assets/make_assets.py` redraws the banners and charts in `assets/`;
-`python3 assets/make_glyph_icons.py` the icons of mongodb, web, websocket and yaml.
+`python3 assets/make_glyph_icons.py` the icons of the packages without a brand mark of their own.
 
 ## License
 

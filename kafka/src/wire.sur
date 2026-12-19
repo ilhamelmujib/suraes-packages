@@ -1,0 +1,619 @@
+//! The bytes of the Kafka protocol: big-endian numbers, strings, arrays, variable-length
+//! integers, the murmur2 hash of the Java client, and the record batch (format v2).
+import std.compress
+import std.net
+import codec as cdc
+import crc.{crc32c}
+
+// ---------- writing ----------
+
+public fun put8(inout b: [UInt8], v: Int) {
+    b.append(UInt8(v & 255))
+}
+
+public fun put16(inout b: [UInt8], v: Int) {
+    b.append(UInt8((v >> 8) & 255))
+    b.append(UInt8(v & 255))
+}
+
+public fun put32(inout b: [UInt8], v: Int) {
+    b.append(UInt8((v >> 24) & 255))
+    b.append(UInt8((v >> 16) & 255))
+    b.append(UInt8((v >> 8) & 255))
+    b.append(UInt8(v & 255))
+}
+
+public fun put64(inout b: [UInt8], v: Int) {
+    put32(&b, (v >> 32) & 0xffffffff)
+    put32(&b, v & 0xffffffff)
+}
+
+/// Writes 32 bits at `at` (over bytes already there).
+public fun set32(inout b: [UInt8], at: Int, v: Int) {
+    b[at] = UInt8((v >> 24) & 255)
+    b[at + 1] = UInt8((v >> 16) & 255)
+    b[at + 2] = UInt8((v >> 8) & 255)
+    b[at + 3] = UInt8(v & 255)
+}
+
+/// A string: 16-bit length, then the bytes.
+public fun putStr(inout b: [UInt8], s: String) {
+    let bs = s.bytes()
+    put16(&b, bs.count)
+    b.addAll(bs)
+}
+
+/// A nullable string: length -1 for `nil`.
+public fun putNStr(inout b: [UInt8], s: String?) {
+    when s {
+        some(x) -> putStr(&b, x)
+        nil -> put16(&b, 65535)
+    }
+}
+
+/// Bytes: 32-bit length, then the bytes.
+public fun putBytes(inout b: [UInt8], d: [UInt8]) {
+    put32(&b, d.count)
+    b.addAll(d)
+}
+
+public fun putNBytes(inout b: [UInt8], d: [UInt8]?) {
+    when d {
+        some(x) -> putBytes(&b, x)
+        nil -> put32(&b, 0xffffffff)
+    }
+}
+
+fun varintSize(zz: Int) -> Int {
+    var n = 1
+    var v = zz
+    while v >= 128 {
+        n += 1
+        v = v >> 7
+    }
+    n
+}
+
+/// The zigzag form of a signed number.
+fun zigzag(v: Int) -> Int = (v << 1) ^ (v >> 63)
+
+/// A signed variable-length integer (zigzag, 7 bits at a time).
+public fun putVarint(inout b: [UInt8], v: Int) {
+    var z = zigzag(v)
+    while z >= 128 {
+        b.append(UInt8((z & 127) | 128))
+        z = z >> 7
+    }
+    b.append(UInt8(z))
+}
+
+/// How many bytes `putVarint(v)` writes.
+public fun varintLen(v: Int) -> Int = varintSize(zigzag(v))
+
+// ---------- reading ----------
+
+/// Reads from `b[pos..<end]`. A read past the end sets `bad` and gives zeros and empty
+/// values.
+public struct Reader {
+    public b: [UInt8]
+    public pos: Int
+    public end: Int
+    public bad: Bool = false
+
+    public fun left() -> Int = self.end - self.pos
+
+    public mutating fun i8() -> Int {
+        if self.pos + 1 > self.end {
+            self.bad = true
+            return 0
+        }
+        let v = Int(self.b[self.pos])
+        self.pos += 1
+        if v >= 128 { v - 256 } else { v }
+    }
+
+    public mutating fun i16() -> Int {
+        if self.pos + 2 > self.end {
+            self.bad = true
+            return 0
+        }
+        let p = self.pos
+        self.pos += 2
+        let v = (Int(self.b[p]) << 8) | Int(self.b[p + 1])
+        if v >= 32768 { v - 65536 } else { v }
+    }
+
+    public mutating fun i32() -> Int {
+        if self.pos + 4 > self.end {
+            self.bad = true
+            return 0
+        }
+        let p = self.pos
+        self.pos += 4
+        let v = (Int(self.b[p]) << 24) | (Int(self.b[p + 1]) << 16) | (Int(self.b[p + 2]) << 8) | Int(self.b[p + 3])
+        if v >= 2147483648 { v - 4294967296 } else { v }
+    }
+
+    public mutating fun i64() -> Int {
+        if self.pos + 8 > self.end {
+            self.bad = true
+            return 0
+        }
+        let p = self.pos
+        self.pos += 8
+        let hi = (Int(self.b[p]) << 24) | (Int(self.b[p + 1]) << 16) | (Int(self.b[p + 2]) << 8) | Int(self.b[p + 3])
+        let lo = (Int(self.b[p + 4]) << 24) | (Int(self.b[p + 5]) << 16) | (Int(self.b[p + 6]) << 8) | Int(self.b[p + 7])
+        (hi << 32) | lo
+    }
+
+    public mutating fun str() -> String {
+        let n = self.i16()
+        if n <= 0 || self.pos + n > self.end {
+            if n > 0 {
+                self.bad = true
+            }
+            return ""
+        }
+        var bad = false
+        let s = net.textOr(self.b, self.pos, self.pos + n, &bad)
+        self.pos += n
+        s
+    }
+
+    /// A nullable string; `nil` for length -1.
+    public mutating fun nstr() -> String? {
+        if self.pos + 2 <= self.end && self.b[self.pos] == 255 && self.b[self.pos + 1] == 255 {
+            self.pos += 2
+            return nil
+        }
+        some(self.str())
+    }
+
+    public mutating fun bytes() -> [UInt8] {
+        let n = self.i32()
+        if n <= 0 || self.pos + n > self.end {
+            if n > 0 {
+                self.bad = true
+            }
+            return []
+        }
+        let p = self.pos
+        self.pos += n
+        self.b[p:p + n]
+    }
+
+    /// An array's length (0 for a null array); sets `bad` for a length that cannot be right.
+    public mutating fun count() -> Int {
+        let n = self.i32()
+        if n < 0 {
+            return 0
+        }
+        if n > self.end - self.pos + 1 && n > 1000000 {
+            self.bad = true
+            return 0
+        }
+        n
+    }
+
+    public mutating fun skip(n: Int) {
+        if n < 0 || self.pos + n > self.end {
+            self.bad = true
+            return
+        }
+        self.pos += n
+    }
+
+    /// A signed variable-length integer.
+    public mutating fun varint() -> Int {
+        if self.pos < self.end {
+            let c0 = Int(self.b[self.pos])
+            if c0 < 128 {
+                self.pos += 1
+                return (c0 >> 1) ^ (0 - (c0 & 1))
+            }
+        }
+        var z = 0
+        var shift = 0
+        loop {
+            if self.pos >= self.end || shift > 63 {
+                self.bad = true
+                return 0
+            }
+            let c = Int(self.b[self.pos])
+            self.pos += 1
+            z = z | ((c & 127) << shift)
+            if c < 128 {
+                break
+            }
+            shift += 7
+        }
+        (z >> 1) ^ (0 - (z & 1))
+    }
+}
+
+public fun reader(b: [UInt8], from: Int = 0) -> Reader = Reader(b=b, pos=from, end=b.count)
+
+// ---------- hashing ----------
+
+/// The 32-bit murmur2 hash of the Java client (`Utils.murmur2`), as an unsigned number.
+public fun murmur2(data: [UInt8]) -> Int {
+    let m = 0x5bd1e995
+    let n = data.count
+    var h = (0x9747b28c ^ n) & 0xffffffff
+    var i = 0
+    while i + 4 <= n {
+        var k = Int(data[i]) | (Int(data[i + 1]) << 8) | (Int(data[i + 2]) << 16) | (Int(data[i + 3]) << 24)
+        k = (k * m) & 0xffffffff
+        k = k ^ (k >> 24)
+        k = (k * m) & 0xffffffff
+        h = (h * m) & 0xffffffff
+        h = h ^ k
+        i += 4
+    }
+    let rest = n - i
+    if rest == 3 {
+        h = h ^ (Int(data[i + 2]) << 16)
+    }
+    if rest >= 2 {
+        h = h ^ (Int(data[i + 1]) << 8)
+    }
+    if rest >= 1 {
+        h = h ^ Int(data[i])
+        h = (h * m) & 0xffffffff
+    }
+    h = h ^ (h >> 13)
+    h = (h * m) & 0xffffffff
+    h = h ^ (h >> 15)
+    h
+}
+
+/// The partition of `key` among `n` (the Java client's default: `toPositive(murmur2) % n`).
+public fun partitionOf(key: [UInt8], n: Int) -> Int = (murmur2(key) & 0x7fffffff) % n
+
+// ---------- records ----------
+
+/// A header of a record.
+public struct Header {
+    public key: String
+    public value: [UInt8] = []
+}
+
+/// A record read from Kafka. It points into the bytes of the response it came in (nothing
+/// is copied until `key()` or `value()` is called), so keeping a record keeps that response.
+public struct Record {
+    public topic: String
+    public partition: Int
+    public offset: Int
+    /// milliseconds since 1970 (the time the producer made it, or the broker's log append time)
+    public timestamp: Int
+    public headers: [Header] = []
+    src: [UInt8] = []
+    kFrom: Int = 0
+    kLen: Int = -1
+    vFrom: Int = 0
+    vLen: Int = -1
+
+    /// The key, or `nil` when the record has none.
+    public fun key() -> [UInt8]? {
+        if self.kLen < 0 {
+            return nil
+        }
+        some(self.src[self.kFrom:self.kFrom + self.kLen])
+    }
+
+    /// The value, or `nil` for a tombstone.
+    public fun value() -> [UInt8]? {
+        if self.vLen < 0 {
+            return nil
+        }
+        some(self.src[self.vFrom:self.vFrom + self.vLen])
+    }
+
+    public fun hasKey() -> Bool = self.kLen >= 0
+
+    public fun isTombstone() -> Bool = self.vLen < 0
+
+    /// The size of the value in bytes (0 for a tombstone).
+    public fun valueSize() -> Int = if self.vLen < 0 { 0 } else { self.vLen }
+
+    /// The value as text (`""` when it is nil or not UTF-8).
+    public fun text() -> String {
+        if self.vLen < 0 {
+            return ""
+        }
+        net.text(self.src, self.vFrom, self.vFrom + self.vLen) ?? ""
+    }
+
+    /// The key as text (`""` when there is none).
+    public fun keyText() -> String {
+        if self.kLen < 0 {
+            return ""
+        }
+        net.text(self.src, self.kFrom, self.kFrom + self.kLen) ?? ""
+    }
+
+    /// The first header called `name`, or `nil`.
+    public fun header(name: String) -> [UInt8]? {
+        for h in self.headers {
+            if h.key == name {
+                return some(h.value)
+            }
+        }
+        nil
+    }
+}
+
+const NO_HEADERS: [Header] = []
+
+/// Appends one record (in the v2 batch format) to `out`: `offsetDelta` is its place in the
+/// batch, `tsDelta` its time after the batch's first record.
+public fun putRecord(inout out: [UInt8], offsetDelta: Int, tsDelta: Int, key: [UInt8]?, value: [UInt8]?, headers: [Header]) {
+    var size = 1 + varintLen(tsDelta) + varintLen(offsetDelta)
+    var klen = 0
+    var vlen = 0
+    var hasKey = false
+    var hasVal = false
+    if let some(k) = key {
+        klen = k.count
+        hasKey = true
+    }
+    if let some(v) = value {
+        vlen = v.count
+        hasVal = true
+    }
+    size += if hasKey { varintLen(klen) + klen } else { 1 }
+    size += if hasVal { varintLen(vlen) + vlen } else { 1 }
+    size += varintLen(headers.count)
+    for h in headers {
+        let kb = h.key.byteCount()
+        size += varintLen(kb) + kb + varintLen(h.value.count) + h.value.count
+    }
+    putVarint(&out, size)
+    out.append(0)
+    putVarint(&out, tsDelta)
+    putVarint(&out, offsetDelta)
+    if let some(k) = key {
+        putVarint(&out, klen)
+        out.addAll(k)
+    } else {
+        putVarint(&out, -1)
+    }
+    if let some(v) = value {
+        putVarint(&out, vlen)
+        out.addAll(v)
+    } else {
+        putVarint(&out, -1)
+    }
+    putVarint(&out, headers.count)
+    for h in headers {
+        let kb = h.key.bytes()
+        putVarint(&out, kb.count)
+        out.addAll(kb)
+        putVarint(&out, h.value.count)
+        out.addAll(h.value)
+    }
+}
+
+public const CODEC_NONE = 0
+public const CODEC_GZIP = 1
+public const CODEC_SNAPPY = 2
+public const CODEC_LZ4 = 3
+
+/// The bytes of a batch's header from `baseOffset` to the record count: 61 bytes, with the
+/// CRC left empty.
+public const BATCH_HEADER = 61
+
+/// Appends a record batch to `out`: `records` holds the `count` records already encoded
+/// (see [putRecord]), `codec` says how to compress them.
+public fun putBatch(inout out: [UInt8], records: [UInt8], count: Int, firstTs: Int, maxTs: Int, producerId: Int,
+    producerEpoch: Int, baseSeq: Int, codec: Int, level: Int, transactional: Bool) {
+    let start = out.count
+    put64(&out, 0)
+    put32(&out, 0)
+    put32(&out, 0xffffffff)
+    out.append(2)
+    put32(&out, 0)
+    var attrs = codec
+    if transactional {
+        attrs = attrs | 0x10
+    }
+    put16(&out, attrs)
+    put32(&out, count - 1)
+    put64(&out, firstTs)
+    put64(&out, maxTs)
+    put64(&out, producerId)
+    put16(&out, producerEpoch)
+    put32(&out, baseSeq)
+    put32(&out, count)
+    if codec == CODEC_GZIP {
+        out.addAll(compress.gzip(records, level=level))
+    } else if codec == CODEC_SNAPPY {
+        out.addAll(cdc.snappyCompress(records))
+    } else if codec == CODEC_LZ4 {
+        out.addAll(cdc.lz4Compress(records))
+    } else {
+        out.addAll(records)
+    }
+    // length: from the leader epoch to the end; CRC: from the attributes to the end
+    set32(&out, start + 8, out.count - start - 12)
+    set32(&out, start + 17, crc32c(out, start + 21, out.count))
+}
+
+/// One piece of a fetch response: what the records of a partition hold.
+public struct Decoded {
+    public records: [Record]
+    /// the offset after the last record seen (batch ends, also of control batches)
+    public next: Int
+    /// an error text, or `""`
+    public error: String = ""
+}
+
+/// Splits `b[from..<to]` into the record batches it holds: for each, the offset after it,
+/// and its last offset; stops at a batch cut short (the broker may cut the last one).
+/// Returns the offset to fetch next (`-1` when there is no whole batch).
+public fun nextOffsetOf(b: [UInt8], from: Int, to: Int) -> Int {
+    var pos = from
+    var next = -1
+    while pos + 12 <= to {
+        let len = (Int(b[pos + 8]) << 24) | (Int(b[pos + 9]) << 16) | (Int(b[pos + 10]) << 8) | Int(b[pos + 11])
+        if len < 49 || pos + 12 + len > to {
+            break
+        }
+        var base = 0
+        var k = 0
+        while k < 8 {
+            base = (base << 8) | Int(b[pos + k])
+            k += 1
+        }
+        let lod = (Int(b[pos + 23]) << 24) | (Int(b[pos + 24]) << 16) | (Int(b[pos + 25]) << 8) | Int(b[pos + 26])
+        next = base + lod + 1
+        pos += 12 + len
+    }
+    next
+}
+
+/// Reads the records of the batches in `b[from..<to]` of `topic` and `partition`, those at or
+/// after `minOffset`. `check`: verify each batch's CRC.
+public fun decodeBatches(b: [UInt8], from: Int, to: Int, topic: String, partition: Int, minOffset: Int, check: Bool) -> Decoded {
+    var out: [Record] = []
+    var pos = from
+    var next = minOffset
+    while pos + 12 <= to {
+        let len = (Int(b[pos + 8]) << 24) | (Int(b[pos + 9]) << 16) | (Int(b[pos + 10]) << 8) | Int(b[pos + 11])
+        if len < 0 || pos + 12 + len > to {
+            break
+        }
+        if len < 49 {
+            return Decoded(records=out, next=next, error="record batch too short")
+        }
+        let end = pos + 12 + len
+        let magic = Int(b[pos + 16])
+        if magic != 2 {
+            return Decoded(records=out, next=next, error="record batch magic {magic}: only format v2 (Kafka 0.11 and later) is read")
+        }
+        if check {
+            let want = (Int(b[pos + 17]) << 24) | (Int(b[pos + 18]) << 16) | (Int(b[pos + 19]) << 8) | Int(b[pos + 20])
+            if crc32c(b, pos + 21, end) != want {
+                return Decoded(records=out, next=next, error="record batch CRC mismatch")
+            }
+        }
+        var r = Reader(b=b, pos=pos, end=end)
+        let base = r.i64()
+        r.skip(4)
+        r.skip(4)
+        r.skip(1)
+        r.skip(4)
+        let attrs = r.i16()
+        let lastDelta = r.i32()
+        let firstTs = r.i64()
+        let maxTs = r.i64()
+        r.skip(8)
+        r.skip(2)
+        r.skip(4)
+        let n = r.i32()
+        let codec = attrs & 7
+        let logAppend = (attrs & 8) != 0
+        let control = (attrs & 32) != 0
+        next = base + lastDelta + 1
+        if control {
+            pos = end
+            continue
+        }
+        var body = b
+        var bp = r.pos
+        var be = end
+        if codec != 0 {
+            let comp = b[r.pos:end]
+            if codec == CODEC_GZIP {
+                let plain = compress.gunzip(comp, maxSize=1073741824)
+                when plain {
+                    ok(p) -> {
+                        body = p
+                    }
+                    err(e) -> return Decoded(records=out, next=next, error="gzip: {e.message()}")
+                }
+            } else if codec == CODEC_SNAPPY {
+                when cdc.snappyDecompress(comp, 1073741824) {
+                    ok(p) -> {
+                        body = p
+                    }
+                    err(e) -> return Decoded(records=out, next=next, error=e)
+                }
+            } else if codec == CODEC_LZ4 {
+                when cdc.lz4Decompress(comp, 1073741824) {
+                    ok(p) -> {
+                        body = p
+                    }
+                    err(e) -> return Decoded(records=out, next=next, error=e)
+                }
+            } else {
+                return Decoded(records=out, next=next, error="compression codec {codec} (zstd) is not supported")
+            }
+            bp = 0
+            be = body.count
+        }
+        out.reserveCapacity(out.count + n)
+        var rr = Reader(b=body, pos=bp, end=be)
+        var i = 0
+        while i < n && !rr.bad {
+            let rl = rr.varint()
+            let recEnd = rr.pos + rl
+            if rl < 0 || recEnd > be {
+                return Decoded(records=out, next=next, error="record cut short")
+            }
+            rr.skip(1)
+            let tsd = rr.varint()
+            let od = rr.varint()
+            let kl = rr.varint()
+            var kFrom = 0
+            if kl >= 0 {
+                if rr.pos + kl > recEnd {
+                    return Decoded(records=out, next=next, error="record key cut short")
+                }
+                kFrom = rr.pos
+                rr.pos += kl
+            }
+            let vl = rr.varint()
+            var vFrom = 0
+            if vl >= 0 {
+                if rr.pos + vl > recEnd {
+                    return Decoded(records=out, next=next, error="record value cut short")
+                }
+                vFrom = rr.pos
+                rr.pos += vl
+            }
+            let hc = rr.varint()
+            var hs: [Header] = NO_HEADERS
+            var h = 0
+            while h < hc && !rr.bad && rr.pos < recEnd {
+                let hkl = rr.varint()
+                if hkl < 0 || rr.pos + hkl > recEnd {
+                    return Decoded(records=out, next=next, error="record header cut short")
+                }
+                var bad = false
+                let hk = net.textOr(body, rr.pos, rr.pos + hkl, &bad)
+                rr.pos += hkl
+                let hvl = rr.varint()
+                var hv: [UInt8] = []
+                if hvl > 0 {
+                    if rr.pos + hvl > recEnd {
+                        return Decoded(records=out, next=next, error="record header cut short")
+                    }
+                    hv = body[rr.pos:rr.pos + hvl]
+                    rr.pos += hvl
+                }
+                hs.append(Header(key=hk, value=hv))
+                h += 1
+            }
+            rr.pos = recEnd
+            let off = base + od
+            if off >= minOffset {
+                out.append(Record(topic=topic, partition=partition, offset=off, timestamp=if logAppend { maxTs } else { firstTs + tsd },
+                    headers=hs, src=body, kFrom=kFrom, kLen=kl, vFrom=vFrom, vLen=vl))
+            }
+            i += 1
+        }
+        pos = end
+    }
+    Decoded(records=out, next=next)
+}
