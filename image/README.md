@@ -24,7 +24,28 @@
 
 ## Benchmarks
 
-BENCH_TABLE
+Decoding, encoding and resizing in suraes and in image-rs (Rust), Go's `image`, Pillow
+(Python), stb_image (C) and sharp (Node, on libvips), on one machine (Apple M5, macOS,
+median of 3 runs, each in a process of its own). Milliseconds, lower is better.
+[bench/](bench/) has the programs; [bench/RESULTS.md](bench/RESULTS.md) every row, with
+zune, memory and start-up.
+
+| Workload | suraes | image-rs | Go | Pillow | stb_image | sharp |
+|---|---:|---:|---:|---:|---:|---:|
+| PNG decode, photograph 1920×1080 | 31.4 | **14.6** | 55.3 | 24.4 | 26.8 | 23.2 |
+| PNG decode, screenshot 1920×1080 | 8.37 | **2.33** | 7.70 | 5.20 | 3.10 | 3.43 |
+| JPEG decode, photograph 1920×1080 | 21.0 | **3.89** | 17.3 | 4.31 | 8.03 | 5.25 |
+| JPEG decode, photograph 3840×2160 | 77.9 | **13.7** | 61.8 | 14.9 | 28.4 | 16.4 |
+| PNG encode, photograph 1920×1080 | 221 | 156 | 157 | **68.8** | 159 | 114 |
+| JPEG encode, photograph 1920×1080 | 33.6 | 17.0 | 27.8 | **3.66** | 10.2 | 11.1 |
+| thumbnail of a 3840×2160 photograph | 36.5 | 39.3 | 51.1 | 23.8 | 53.7 | **3.96** |
+| image to a 3×224×224 tensor | 2.74 | 0.07 | 0.26 | 0.35 | **0.00** | 0.40 |
+
+**suraes is behind on speed.** Against image-rs it decodes PNG photographs at half the
+speed, PNG screenshots at a third and JPEG at a sixth to a fifth, and it encodes 3 to 9
+times slower than the fastest library; it is ahead of Go on
+PNG photographs and of image-rs, Go and stb_image on the Lanczos thumbnail. What it has is
+correctness (JPEGs decode to libjpeg-turbo's pixels, bit for bit) and no C library.
 
 ## Install
 
@@ -157,4 +178,6 @@ tests/fuzz_test.sur` mutates each file 2000 times.
 ## What the numbers say
 
 [bench/RESULTS.md](bench/RESULTS.md) has every row with the sizes, memory and where suraes
-loses. In short: BENCH_SUMMARY
+loses. In short: it is slower than the libraries it was measured against, by 2 to 3.5
+times on PNG decoding and 5 to 6.5 times on JPEG decoding against image-rs, and it uses more memory; the
+thumbnail with Lanczos is the one workload where it is ahead of most of them.

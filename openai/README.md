@@ -16,7 +16,29 @@ embeddings, models, moderations, legacy completions and the Responses API basics
 follow `Retry-After`, and a pool of keep-alive connections that tasks share. It pairs with the
 [`mcp`](../mcp/) package: tools of a server become tools of a model.
 
-@@BENCH@@
+## Benchmarks
+
+The same workloads in suraes and in the official SDKs for Go, Python and Node and in
+async-openai (Rust), against one mock OpenAI server on the same machine (Apple M5, macOS,
+loopback, best of the runs, each client in a process of its own). The mock answers from
+memory, so what is measured is the client. [bench/](bench/) has the programs and how to run
+them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with CPU time per request.
+
+| Workload | suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-node |
+|---|---:|---:|---:|---:|---:|
+| chat request, 1 at a time (requests/s) | 30,092 | 18,458 | **31,246** | 2,410 | 8,146 |
+| chat request, 64 at a time (requests/s) | 132,166 | 48,839 | **149,762** | 2,271 | 14,000 |
+| stream of 100,000 events (tokens/s) | **796,465** | 285,879 | 663,266 | 34,686 | 395,613 |
+| time to first token (µs, lower is better) | **38** | 61 | 53 | 556 | 231 |
+| p99 of a chat request, 1 at a time (µs, lower is better) | **43** | 139 | 46 | 464 | 562 |
+| embeddings 2048×1536 as floats (ms per answer, lower is better) | 93.3 | 454 | **53.0** | 2,576 | 81.3 |
+| embeddings 2048×1536 as base64 (ms per answer, lower is better) | 18.7 | 26.7 | **10.4** | 71.8 | 28.5 |
+| peak memory, 64 chats at a time (MB) | **7** | 34 | 13 | 76 | 325 |
+
+Where it is behind: async-openai answers chat requests 4% to 13% faster and decodes
+embeddings faster (and openai-node decodes the float embeddings faster too). suraes is ahead
+on streams, on the time to the first token, on the p99 of single requests and on memory.
+
 ## Install
 
 ```sh

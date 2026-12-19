@@ -124,6 +124,8 @@ def main():
                         drop_lock()
                     results.setdefault(w, {}).setdefault(c, []).append(run)
                     print(f"{w:16s} {c:17s} round {r + 1}: {run['n'] / run['secs']:12.0f} /s", flush=True)
+            # written after every workload, so that a run stopped half-way keeps what it measured
+            json.dump(results, open(OUT, "w"), indent=1)
     finally:
         for p in procs:
             p.terminate()

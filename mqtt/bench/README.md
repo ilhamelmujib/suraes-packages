@@ -39,8 +39,8 @@ same suraes publisher (2,000,000 messages of 16 bytes, QoS 0), on this machine:
 | NanoMQ 0.24 (C, built from source) | 0.1 M/s |
 
 So the runs use **rumqttd**, with the settings of [rumqttd.toml](rumqttd.toml) (v4 on port 18836, v5
-on 18837). It connects 1,000 clients slowly (the `conns` row takes 5 s for every client; the same
-rows against Mosquitto, which accepts them in a fifth of a second, are in RESULTS.md).
+on 18837). It connects 1,000 clients slowly: the `conns` row takes 5 s for every client
+(Mosquitto accepts them in a fifth of a second).
 
 ## Running
 

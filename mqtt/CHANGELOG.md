@@ -33,7 +33,9 @@ library.
   again when the broker has no session, and publishes made while there is no connection
   wait in an offline buffer (`offlineBuffer`, `offlineMessages`). A refused login is not retried.
 - **`abort`**, **`disconnect(code)`**, **`reconnect`**, **`close`**.
-- **Faster than rumqttc, paho.mqtt.golang, eclipse/paho.golang, mqtt.js and paho-mqtt** on the
-  workloads of `bench/` that it was measured on; see the README.
+- **Benchmarks** against rumqttc, paho.mqtt.golang, mqtt.js and paho-mqtt (MQTT 3.1.1,
+  rumqttd): publishing at QoS 0, 1 and 2 is 1.8 to 3.2 times the fastest of them; rumqttc is a
+  little ahead when one client publishes and receives at QoS 1, and starts faster. The
+  numbers are in the README and `bench/RESULTS.md`.
 - **Not supported**: client certificates in TLS (`std.tls` has none yet), WebSocket
   compression, and MQTT-SN or MQTT over QUIC.
