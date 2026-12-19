@@ -95,9 +95,9 @@ payments-webhook/
 │   ├── relay.sur       # outbox -> publisher, with retries and dead letters
 │   ├── publisher.sur   # Publisher protocol: NATS, print, in memory (tests)
 │   ├── app.sur         # HTTP routes
-│   ├── gateway.sur     # the fake gateway, for trying it out and for the smoke test
-│   └── testkit.sur     # test helpers: fresh schema, signed requests
+│   └── gateway.sur     # the fake gateway, for trying it out and for the smoke test
 └── tests/
+    ├── testkit.sur         # helpers the tests share: fresh schema, signed requests
     ├── signature_test.sur  # the spec's test vector, replay, secret rotation
     ├── payment_test.sur    # every event order, no database
     ├── webhook_test.sur    # PostgreSQL: duplicates, 20 at once, rejections

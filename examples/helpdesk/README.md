@@ -234,6 +234,7 @@ helpdesk/
 │       ├── attachments/         model · store · service · routes · jobs (thumbnail)
 │       └── live/                routes (WebSocket)
 ├── tests/
+│   ├── support.sur              helpers the tests share: fresh schema, signUp, call
 │   ├── rules_test.sur           pure business rules
 │   ├── flow_test.sur            flows over HTTP, real Postgres
 │   ├── tenancy_test.sur         tenant isolation, including RLS

@@ -78,7 +78,8 @@ my-app/
 │   ├── <feature>.sur    the domain: plain functions and types, no I/O where it can be avoided
 │   └── store.sur        I/O behind a small protocol, so tests can swap it
 ├── migrations/          numbered SQL files, applied at start or with `migrate`
-├── tests/               unit tests of the domain, plus end-to-end tests over the app
+├── tests/               unit tests of the domain, plus end-to-end tests over the app,
+│                        and the helpers they share (`tests/support.sur`); src/ cannot see them
 └── smoke.sh             builds and runs the real binary, as CI does
 ```
 
