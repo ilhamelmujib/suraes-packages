@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: calls sent right after `initialize` on stdio.** `serveStdio` gave `initialize`
+  to a worker like any request, so the calls read after it could reach other workers first
+  and be refused as "not initialized". A client that does not wait for the answer can do
+  that, and so can a server slow to start, which finds every line already in the pipe.
+  `initialize` is now served in order, before anything read after it.
+
 ## 0.3.0
 
 Needs suraes 0.5.

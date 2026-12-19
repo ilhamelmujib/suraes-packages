@@ -230,7 +230,8 @@ S3 needs `S3_ENDPOINT`; without it, the recipes talk to AWS S3.
 On every change, CI runs [`.ci/examples.sh`](../.ci/examples.sh) over each project:
 `suraes fmt --check`, `suraes check`, `suraes test`, and `smoke.sh`, which builds the
 binary and drives it like a user would (HTTP requests, CLI commands, an MCP session). With
-PostgreSQL and Redis available, `smoke.sh services` runs again against them. Every recipe
+PostgreSQL, Redis and NATS (with JetStream) available, the tests that need them run, and
+`smoke.sh services` runs again against them. Every recipe
 is built the way a fresh project would build it.
 
 ## Adding a recipe

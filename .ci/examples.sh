@@ -10,7 +10,8 @@
 # With PG_URL (and psql on PATH) and REDIS_ADDR, `smoke.sh services` also runs against
 # PostgreSQL, in a schema of its own (`ex_<example>`, made anew; `public` comes after it in
 # the search path, for extensions such as pgvector), and Redis (database 3):
-# EXAMPLE_PG_URL and EXAMPLE_REDIS_URL. Set SURAES to use a compiler other than `suraes`.
+# EXAMPLE_PG_URL and EXAMPLE_REDIS_URL. With NATS_URL (a server with JetStream), the tests
+# and smoke runs that use NATS run too. Set SURAES to use a compiler other than `suraes`.
 set -eu
 cd "$(dirname "$0")/.."
 SURAES=${SURAES:-suraes}
