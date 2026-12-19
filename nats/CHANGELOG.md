@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`). No change in the public API: nothing to migrate.
+
+- **Waiting with a time-out uses `Channel.receive(timeout=)`.** `request`, `flush`, `drain` and
+  `Sub.next(timeout)` wait on the channel with the time-out of suraes 0.6, so a reply (or a close) ends
+  the wait at once. The registry of waiters with deadlines, and the timer task that scanned it every
+  10 ms, are gone; a request that gives up leaves the reply map by itself.
+- **The keepalive task sleeps on a channel.** It wakes once per `pingInterval` (it used to wake every
+  2 ms) and ends the moment the client closes. A client that closes now also ends the requests still
+  waiting for a reply at once.
+- Benchmarks (the suraes rows) are unchanged within the spread of the runs.
+
 ## 0.2.1
 
 - Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.

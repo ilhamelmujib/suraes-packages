@@ -399,20 +399,6 @@ fun dial(o: Options, addr: String) -> Result[Dialed, NatsError] {
 
 // ---------- subscriptions ----------
 
-/// Someone waiting on a channel, with the time it gives up.
-struct Waiter {
-    ch: Channel[Msg]
-    deadline: Double
-    /// the request waiting in the mux, or `""`
-    token: String
-}
-
-/// Someone waiting for a batch from a subscription.
-struct BWaiter {
-    ch: Channel[[Msg]]
-    deadline: Double
-}
-
 /// The one subscription that carries the replies of every request.
 class Mux {
     prefix: String = ""
@@ -918,9 +904,8 @@ public class Client {
     subsVer: Atomic[Int] = Atomic(0)
     sidSeq: Atomic[Int] = Atomic(0)
     mux: Mutex[Mux] = Mutex(Mux())
-    waiters: Mutex[[Int: Waiter]] = Mutex([:])
-    bwaiters: Mutex[[Int: BWaiter]] = Mutex([:])
-    waitSeq: Atomic[Int] = Atomic(0)
+    /// ends the keepalive task at once when the client closes
+    stop: Channel[Bool] = Channel()
     reqSeq: Atomic[Int] = Atomic(0)
     /// who waits for each `PONG` still to come: a channel for a flush, none for a keepalive
     pongs: Mutex[Deque[Channel[Msg]]] = Mutex(Deque())
@@ -934,7 +919,7 @@ public class Client {
     reconnects: Atomic[Int] = Atomic(0)
     /// the reader task has ended
     readerDone: Atomic[Bool] = Atomic(false)
-    /// the client's tasks (reader, writer, timer), joined by [close]
+    /// the client's tasks (reader, writer, keepalive), joined by [close]
     tasks: Mutex[[Task[()]]] = Mutex([])
     let inboxBase: String
 
@@ -1262,98 +1247,38 @@ public class Client {
         if timeout < 0.0 {
             return ch.receive() ?? [Msg(subject="", ctl=CTL_CLOSED)]
         }
-        let id = self.waitSeq.add(1) + 1
-        let w = BWaiter(ch=ch, deadline=time.now() + timeout)
-        self.bwaiters.with { inout m -> m[id] = w }
-        let b = ch.receive() ?? [Msg(subject="", ctl=CTL_CLOSED)]
-        var took = false
-        if let some(_) = self.bwaiters.with({ inout x -> x.remove(id) }) {
-            took = true
-        }
-        if !took && b[0].ctl != CTL_TIMEOUT {
-            // the timer took the entry first and a note for it is on its way
-            let _ = ch.receive()
-        }
-        b
+        ch.receive(timeout=timeout) ?? [Msg(subject="", ctl=CTL_TIMEOUT)]
     }
 
     /// Waits for a message on `ch`, at most `timeout` seconds (negative: for ever);
-    /// a note with `ctl` timeout or closed when it did not come.
+    /// a note with `ctl` timeout or closed when it did not come. A request that gives up
+    /// leaves the mux (`token`).
     fun waitMsg(ch: Channel[Msg], timeout: Double, token: String) -> Msg {
         if timeout < 0.0 {
             return ch.receive() ?? Msg(subject="", ctl=CTL_CLOSED)
         }
-        let id = self.waitSeq.add(1) + 1
-        let w = Waiter(ch=ch, deadline=time.now() + timeout, token=token)
-        self.waiters.with { inout m -> m[id] = w }
-        let m = ch.receive() ?? Msg(subject="", ctl=CTL_CLOSED)
-        var took = false
-        if let some(_) = self.waiters.with({ inout x -> x.remove(id) }) {
-            took = true
+        if let some(m) = ch.receive(timeout=timeout) {
+            return m
         }
-        if !took && m.ctl != CTL_TIMEOUT {
-            // the timer took the entry first and a note for it is on its way
-            let _ = ch.receive()
+        if token != "" {
+            self.mux.with { inout x -> x.reqs.remove(token) }
         }
-        m
+        Msg(subject="", ctl=CTL_TIMEOUT)
     }
 
-    /// The task that gives up on waiters whose time has run out, and pings an idle server.
+    /// The keepalive task: pings the server every `pingInterval` seconds, and drops a
+    /// connection that did not answer `maxPingsOut` pings. It sleeps on `stop`, so [close]
+    /// ends it at once.
     fun timerLoop() {
-        self.timerRun()
-    }
-
-    fun timerRun() {
-        var lastPing = time.now()
-        var ticks = 0
         loop {
-            // short sleeps, so that a closed client's task ends at once; the work every fifth
-            time.sleep(0.002)
+            if let some(_) = self.stop.receive(timeout=self.opts.pingInterval) {
+                return
+            }
             let st = self.state.load()
             if st == CLOSED {
                 return
             }
-            ticks += 1
-            if ticks < 5 {
-                continue
-            }
-            ticks = 0
-            let now = time.now()
-            let due = self.waiters.with { inout m ->
-                var d: [(Int, Waiter)] = []
-                for (k, v) in m {
-                    if v.deadline <= now {
-                        d.append((k, v))
-                    }
-                }
-                for (k, _) in d {
-                    m.remove(k)
-                }
-                d
-            }
-            let bdue = self.bwaiters.with { inout m ->
-                var d: [(Int, BWaiter)] = []
-                for (k, v) in m {
-                    if v.deadline <= now {
-                        d.append((k, v))
-                    }
-                }
-                for (k, _) in d {
-                    m.remove(k)
-                }
-                d
-            }
-            for (_, w) in bdue {
-                w.ch.send([Msg(subject="", ctl=CTL_TIMEOUT)])
-            }
-            for (_, w) in due {
-                if w.token != "" {
-                    self.mux.with { inout x -> x.reqs.remove(w.token) }
-                }
-                w.ch.send(Msg(subject="", ctl=CTL_TIMEOUT))
-            }
-            if st == CONNECTED && now - lastPing >= self.opts.pingInterval {
-                lastPing = now
+            if st == CONNECTED {
                 if self.pingsOut.load() >= self.opts.maxPingsOut {
                     self.lastErr.with { inout b -> b.s = "stale connection: the server did not answer pings" }
                     self.io.with { inout i -> i.shutdown() }
@@ -1635,27 +1560,18 @@ public class Client {
             s.done.store(true)
             s.ch.send([Msg(subject="", ctl=CTL_CLOSED)])
         }
-        let ws = self.waiters.with { inout m ->
-            var l: [Waiter] = []
-            for (_, w) in m {
-                l.append(w)
+        self.stop.send(true)
+        // requests waiting for a reply
+        let ws = self.mux.with { inout m ->
+            var l: [Channel[Msg]] = []
+            for (_, ch) in m.reqs {
+                l.append(ch)
             }
-            m.clear()
+            m.reqs.clear()
             l
         }
-        for w in ws {
-            w.ch.send(Msg(subject="", ctl=CTL_CLOSED))
-        }
-        let bws = self.bwaiters.with { inout m ->
-            var l: [BWaiter] = []
-            for (_, w) in m {
-                l.append(w)
-            }
-            m.clear()
-            l
-        }
-        for w in bws {
-            w.ch.send([Msg(subject="", ctl=CTL_CLOSED)])
+        for ch in ws {
+            ch.send(Msg(subject="", ctl=CTL_CLOSED))
         }
         self.failPongs()
     }
