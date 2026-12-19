@@ -46,9 +46,24 @@ and request/reply with direct reply-to ([rpc.sur](examples/rpc.sur)).
 ## Benchmarks
 
 <!-- bench:start -->
-Not measured yet. The full run against amqp091-go, amqprs, lapin, pika and amqplib
-waits for a runtime fix that bounds the memory of a consumer whose messages are
-freed on another thread. To measure on your machine, see [bench/](bench/).
+One connection against RabbitMQ 4.4.2 on loopback (Apple M5), median of 3 rounds; CPU is user+sys
+per message of the whole process. Full tables, all clients and the method: [bench/RESULTS.md](bench/RESULTS.md).
+
+| workload | suraes | amqp091-go | amqprs | lapin | pika | amqplib |
+|---|---:|---:|---:|---:|---:|---:|
+| publish 1M × 16 B, msg/s | **254,938** | 186,785 | 143,890 | 37,855 | 46,846 | 203,016 |
+| publish 200k × 1 KB, msg/s | **168,415** | 134,925 | 114,424 | 35,817 | 37,361 | 120,683 |
+| confirm 1M × 16 B, msg/s | **183,697** | 110,861 | 116,980 | 33,133 | 95,850 | 123,518 |
+| consume 1M × 16 B, msg/s | **205,331** | 142,665 | 164,277 | 143,055 | 111,916 | 152,584 |
+| consume-auto 1M × 16 B, msg/s | **239,791** | 154,847 | 201,545 | 155,319 | 160,330 | 156,094 |
+| rpc p50 / p99, µs | **262 / 352** | 280 / 415 | 265 / 357 | 303 / 451 | 385 / 888 | 290 / 459 |
+| consume CPU, µs/msg | 2.99 | 8.27 | **2.12** | 5.61 | 7.45 | 2.17 |
+| publish 16 B CPU, µs/msg | **0.56** | 6.18 | 7.81 | 28.11 | 20.89 | 1.81 |
+| peak RSS, publish 16 B, MB | **4.8** | 17.6 | 8.1 | 8.1 | 30.2 | 136.3 |
+
+suraes has the highest rate in every throughput row and the lowest CPU and memory when publishing,
+but it does not win everywhere: when consuming, amqprs (Rust) and amqplib use less CPU per message,
+and startup (2.1 ms) and rpc latency are ties with Go and amqprs within noise.
 <!-- bench:end -->
 
 ## What it does
