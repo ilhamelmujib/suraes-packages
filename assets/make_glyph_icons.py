@@ -40,6 +40,12 @@ GLYPHS = {
     # a picture: hills and a sun in a frame
     "image": '<path d="M12 18H88V82H12Z"/><path d="M12 70L38 46L58 64L70 54L88 70" stroke-opacity="0.55"/>'
              '<circle cx="68" cy="36" r="7"/>',
+    # two boxes that call each other: a remote procedure call
+    "grpc": '<path d="M6 28H28V72H6Z"/><path d="M72 28H94V72H72Z"/>'
+            '<path d="M38 40H62M54 32L62 40L54 48"/><path d="M62 60H38M46 52L38 60L46 68" stroke-opacity="0.55"/>',
+    # messages waiting in a queue, and one going out: a broker
+    "amqp": '<path d="M8 28H68V72H8Z"/><path d="M28 28V72M48 28V72" stroke-opacity="0.55"/>'
+            '<path d="M76 50H94M86 42L94 50L86 58"/>',
 }
 
 
