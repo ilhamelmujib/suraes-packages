@@ -19,16 +19,16 @@ struktur, pola, dan tes yang kami sarankan untuk layanan produksi.
 
 Package yang dipakai: [`web`](../../web), [`websocket`](../../websocket),
 [`postgres`](../../postgres) dengan pgvector, [`redis`](../../redis), [`jwt`](../../jwt),
-[`openai`](../../openai), [`smtp`](../../smtp), [`s3`](../../s3), dan [`image`](../../image).
+[`openai`](../../openai), [`smtp`](../../smtp), [`s3`](../../s3), [`image`](../../image), dan
+[`mcp`](../../mcp).
 
 - Butuh **suraes 0.4 atau lebih baru** dan **PostgreSQL dengan pgvector**. Redis opsional.
 - **Jalan tanpa API key.** Mode bawaannya memakai model palsu yang deterministik.
-- Ini **v1–v3** dari rencana flagship:
+- Isinya mengikuti empat versi rencana flagship:
   - v1: akun, percakapan, live;
   - v2: basis pengetahuan dan draf AI;
-  - v3: worker, email, lampiran.
-
-  Server MCP dan load generator (v4) menyusul.
+  - v3: worker, email, lampiran;
+  - v4: asisten AI lewat MCP, deploy dengan Docker + Caddy, uji beban.
 - Untuk belajar dan demo. Sebelum dipakai untuk data sungguhan, baca
   [Batasan yang disengaja](#batasan-yang-disengaja).
 
@@ -108,6 +108,88 @@ suraes run -- worker &       # boleh lebih dari satu: job yang sama tidak pernah
 Semua pengaturan datang dari environment, tidak ada file konfigurasi. Build yang sama
 dipakai di laptop dan di produksi, dan rahasia tidak pernah tersimpan di repo.
 
+### Perintah
+
+| Perintah | Butuh | |
+|---|---|---|
+| `helpdesk` atau `helpdesk serve` | database | API, kotak masuk, widget; plus worker bila `HELPDESK_WORKER=inline` |
+| `helpdesk worker` | database | Hanya menjalankan job |
+| `helpdesk migrate` | database | Menerapkan migrasi lalu berhenti (langkah deploy) |
+| `helpdesk seed` | database | Tenant demo dan artikelnya |
+| `helpdesk token EMAIL [HARI]` | database | Token agen untuk asisten (bawaan 30 hari) |
+| `helpdesk mcp` | `HELPDESK_URL`, `HELPDESK_TOKEN` | Server MCP lewat stdio, untuk asisten AI |
+| `helpdesk load URL [--customers N] [--seconds S] [--token T]` | helpdesk yang berjalan | Uji beban |
+
+### Docker, Caddy, dan beberapa instance
+
+`deploy/compose.yaml` menjalankan semuanya seperti di produksi, tapi di satu mesin:
+- dua instance app di belakang Caddy;
+- satu worker;
+- PostgreSQL + pgvector, Redis, S3 (SeaweedFS), dan Mailpit.
+
+```sh
+sh deploy/build.sh                                   # object file Linux untuk image
+docker compose -f deploy/compose.yaml up --build     # http://localhost:8080, email di :8025
+docker compose -f deploy/compose.yaml up --scale app=4   # lebih banyak instance
+```
+
+- **Image.** Satu image untuk semua perintah; yang membedakan hanya `command`.
+  `deploy/build.sh` meminta suraes mengompilasi untuk Linux (`--target aarch64-linux` atau
+  `x86_64-linux`, `--emit=obj`), lalu tahap pertama Dockerfile menautkannya dengan `cc`
+  dari image `gcc:14`. Image akhirnya `debian:trixie-slim`, Debian yang sama dengan
+  `gcc:14`, supaya versi glibc-nya cocok. Proses berjalan sebagai user non-root.
+- **Setup.** Service `setup` menjalankan `seed` sekali (migrasi + data demo). App dan
+  worker baru start setelah setup selesai.
+- **Caddy.** Caddy mencari semua container `app` lewat DNS (`dynamic a`), membagi request
+  secara round robin (WebSocket juga), dan melewati instance yang `/api/health`-nya gagal.
+  `flush_interval -1` memastikan draf AI (SSE) terkirim sepotong-sepotong. Untuk domain
+  sungguhan, ganti `:80` dengan nama domainnya, dan Caddy mengurus sertifikat HTTPS.
+
+### Asisten AI di komputer agen (MCP)
+
+`helpdesk mcp` memberi asisten seperti Claude Code, Claude Desktop, atau IDE akses ke
+kotak masuk lewat MCP.
+- **Tool baca:** `daftar_percakapan`, `baca_percakapan`, `cari_artikel`.
+- **Tool ubah:** `balas`, `ubah_status`. Klien MCP meminta persetujuan orangnya sebelum
+  memanggil tool yang mengubah.
+- **Lainnya:** resource `helpdesk://artikel` dan prompt `ringkas_antrean`.
+
+```sh
+helpdesk token ana@toko.test 30        # dijalankan oleh pengelola server
+claude mcp add helpdesk -e HELPDESK_URL=https://help.example.com -e HELPDESK_TOKEN=eyJ… \
+    -- /path/ke/helpdesk mcp
+```
+
+Server MCP ini **klien dari API HTTP**, bukan dari database. Ia hanya bisa melakukan apa
+yang boleh dilakukan agen pemilik token (tenant dan peran tetap berlaku), dan komputer
+agen tidak menyimpan password database.
+
+### Uji beban
+
+```sh
+helpdesk load http://localhost:8080 --customers 30 --seconds 10 --token "$(helpdesk token ana@toko.test 1)"
+```
+
+Setiap pelanggan membuka percakapan lewat widget, lalu menulis dan membaca bergantian
+sampai waktunya habis. Dengan `--token`, satu koneksi live agen menghitung event yang
+sampai. Hasil di laptop Apple Silicon, dengan compose di atas (2 instance, Caddy, Redis,
+semuanya di Docker pada mesin yang sama):
+
+```
+30 customers for 10.5 s against http://127.0.0.1:8080
+  open a conversation: 30 × p50 38.6 ms, p95 50.7 ms, p99 52.6 ms
+  write a message: 18460 × p50 7.5 ms, p95 17.2 ms, p99 25.9 ms
+  read the conversation: 18460 × p50 6.3 ms, p95 16.0 ms, p99 23.8 ms
+36950 requests, 3516/s, 0 errors
+36950 live events reached the inbox
+```
+
+Beban terbagi rata ke dua instance (9.215 dan 9.245 pesan). Jumlah event live cocok
+dengan yang diharapkan: 30 percakapan baru + 18.460 pesan × 2 event (`message.created`
+dan `conversation.updated`). Artinya, setiap event sampai ke agen lewat Redis, dari
+instance mana pun asalnya. Angka ini contoh, bukan patokan: ukur di mesin dan deploy
+Anda sendiri.
+
 ## API
 
 Semua di bawah `/api`. Body dan jawaban berupa JSON, dan error berbentuk `{"error": "…"}`.
@@ -158,10 +240,13 @@ helpdesk/
 ├── seed/articles/               artikel demo (Markdown)
 ├── eval/questions.tsv           eval set: pesan pelanggan → artikel yang seharusnya ditemukan
 ├── public/                      kotak masuk, artikel, demo widget (HTML + JS biasa)
+├── deploy/                      Dockerfile, compose.yaml, Caddyfile, build.sh
 ├── src/
 │   ├── main.sur                 composition root + subcommand serve | worker | migrate | seed
 │   ├── app.sur                  merakit semua service dan route menjadi satu web.App
 │   ├── worker.sur               menjalankan job: klaim, jalankan, ulangi bila gagal
+│   ├── load.sur                 `helpdesk load`: uji beban
+│   ├── assistant/               `helpdesk mcp`: api.sur (klien HTTP) + server.sur (tool MCP)
 │   ├── seed.sur                 data demo
 │   ├── platform/                hal teknis yang dipakai semua modul
 │   │   ├── config.sur           env → Config
@@ -192,7 +277,8 @@ helpdesk/
 │   ├── knowledge_test.sur       eval set, draf, widget, isolasi artikel
 │   ├── openai_test.sur          adapter OpenAI terhadap mock pkg.openai
 │   ├── jobs_test.sur            email, retry, lease, lampiran + thumbnail
-│   └── adapters_test.sur        satu kontrak Files (memori, folder, S3) + SMTP
+│   ├── adapters_test.sur        satu kontrak Files (memori, folder, S3) + SMTP
+│   └── assistant_test.sur       klien MCP → server MCP → API sungguhan; uji beban
 └── smoke.sh
 ```
 
@@ -360,6 +446,11 @@ Agar tetap terbaca, v1 belum memiliki:
   Draf tetap dibaca agen sebelum dikirim, tapi jangan beri model alat (*tool*) yang bisa
   mengubah data tanpa pengawasan.
 - **Email masuk (membalas lewat email) dan SLA.**
+- **Mencabut token.** Token JWT, termasuk token asisten 30 hari, berlaku sampai
+  kedaluwarsa. Untuk mencabut semuanya, ganti `HELPDESK_JWT_SECRET`. Daftar token yang
+  bisa dicabut satu per satu adalah langkah berikutnya.
+- **Image tanpa compiler di dalamnya.** Sampai suraes dirilis untuk Linux, object file
+  dibuat di host (`deploy/build.sh`).
 
 ## Tes
 

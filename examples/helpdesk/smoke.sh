@@ -186,6 +186,24 @@ call GET "/conversations/$ID" 404
 TOKEN=$AGENT
 call POST /agents 403 '{"name": "Eka", "email": "eka@toko.test", "password": "rahasia123"}'
 
+# an assistant's token, and `helpdesk mcp` over stdio with it: the tools it offers, and
+# the inbox through one of them (a client waits for the answer to initialize)
+MCPTOKEN=$(./build/helpdesk token ana@toko.test 1 2>>"$WORK/log") || fail "helpdesk token"
+{
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}'
+    sleep 0.5
+    printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"daftar_percakapan","arguments":{"status":""}}}'
+    sleep 1
+} | HELPDESK_URL="$BASE" HELPDESK_TOKEN="$MCPTOKEN" ./build/helpdesk mcp >"$WORK/mcp" 2>>"$WORK/log" || fail "helpdesk mcp"
+grep -q '"name":"balas"' "$WORK/mcp" || fail "mcp: no tools: $(cat "$WORK/mcp")"
+grep -q 'Citra <citra@contoh.id>' "$WORK/mcp" || fail "mcp: no conversation: $(cat "$WORK/mcp")"
+
+# a short load test, with the live events of the inbox
+./build/helpdesk load "$BASE" --customers 3 --seconds 1 --token "$MCPTOKEN" >"$WORK/load" 2>&1 || fail "load: $(cat "$WORK/load")"
+grep -q ', 0 errors' "$WORK/load" || fail "load: $(cat "$WORK/load")"
+
 call GET /health 200
 has '"jobsFailed":"0"'
 echo "smoke: ok (helpdesk on $HELPDESK_ADDR${HELPDESK_REDIS_URL:+, events through Redis})"

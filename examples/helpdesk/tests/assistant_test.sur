@@ -1,0 +1,129 @@
+// `helpdesk mcp` and `helpdesk load` against a served helpdesk: the MCP server is a client
+// of the HTTP API (with an agent's token), served here over HTTP on a free port and called
+// with the MCP client of `pkg.mcp`. Without PG_URL these tests do nothing.
+import std.env
+import std.json as js
+import pkg.web
+import pkg.mcp
+import pkg.postgres
+import platform.db
+import platform.auth.{makeTokens}
+import platform.events.{Hub, MemoryBus}
+import platform.llm.{FakeLlm}
+import platform.files.{MemoryFiles}
+import app.{Services}
+import app
+import seed
+import assistant.api as assistantApi
+import assistant.server as assistantServer
+import load
+
+@derive(Json)
+struct TenantOf {
+    id: Int
+    widgetKey: String
+}
+
+@derive(Json)
+struct SessionOf {
+    token: String
+    tenant: TenantOf
+}
+
+/// The helpdesk on a new schema `name`, served on a free port, with a tenant (and the seed
+/// articles); `body` gets its address, the services and the admin's session.
+fun served(name: String, body: (String, Services, SessionOf) -> Result[(), Error]) -> Result[(), Error] {
+    let some(url) = env.var("PG_URL") else { return ok(()) }
+    let admin = postgres.connectUrl(url)?
+    admin.batch("drop schema if exists {name} cascade; create schema {name}")?
+    let sep = if url.contains("?") { "&" } else { "?" }
+    let database = db.open("{url}{sep}search_path={name},public", 8, "migrations", log=false)?
+    let hub = Hub()
+    let s = app.services(database, MemoryBus(hub=hub), hub, makeTokens("test-secret-test-secret-test-secret!", 600), FakeLlm(), MemoryFiles())
+    let a = app.build(s, log=false)
+    let r = a.handle(web.request("POST", "/api/auth/signup", body="{{\"company\": \"Toko\", \"name\": \"Ana\", \"email\": \"ana@{name}.test\", \"password\": \"rahasia123\"}}",
+        headers=["content-type": "application/json"]))
+    assert(r.status == 201, r.text())
+    let shop = js.decode[SessionOf](r.text())?
+    let _ = seed.addArticles(s.knowledge, shop.tenant.id, "seed/articles")?
+    let server = a.bind("127.0.0.1:0")?
+    var result: Result[(), Error] = ok(())
+    scope {
+        spawn a.serve(server)
+        result = body("http://{server.address}", s, shop)
+        server.stop()
+    }
+    result
+}
+
+/// An MCP server over the API at `base` with `token`, and a client connected to it.
+fun withAssistant(base: String, token: String, body: (mcp.Client) -> Result[(), Error]) -> Result[(), Error] {
+    let srv = assistantServer.build(assistantApi.make(base, token))
+    let h = srv.listenHttp("127.0.0.1:0")?
+    var result: Result[(), Error] = ok(())
+    scope {
+        spawn srv.serve(h)
+        result = when mcp.connectHttp("http://{h.address}/mcp") {
+            ok(c) -> {
+                let r = body(c)
+                c.close()
+                r
+            }
+            err(e) -> err(Error.msg("{e}"))
+        }
+        h.stop()
+    }
+    result
+}
+
+@test
+fun anAssistantWorksTheInbox() -> Result[(), Error] = served("hd_mcp") { base, s, shop ->
+    // a customer writes; the agent's assistant does the rest
+    let started = web.request("POST", "/api/widget/{shop.tenant.widgetKey}/conversations",
+        body="{{\"name\": \"Citra\", \"email\": \"citra@mail.test\", \"message\": \"Paling lambat berapa hari retur bisa diajukan?\"}}",
+        headers=["content-type": "application/json"])
+    assertEq(app.build(s, log=false).handle(started).status, 201)
+    let token = s.accounts.tokenFor("ana@hd_mcp.test", 3600)?
+    withAssistant(base, token) { c ->
+        let names = (c.listTools()?).map { t -> t.name }.sorted()
+        assertEq(names, ["baca_percakapan", "balas", "cari_artikel", "daftar_percakapan", "ubah_status"])
+        let list = c.callTool("daftar_percakapan", "{{}}")?
+        assert(!list.isError && list.text().contains("#1 [open] Citra <citra@mail.test>"), list.text())
+        let thread = c.callTool("baca_percakapan", "{{\"id\": 1}}")?
+        assert(thread.text().contains("Citra (pelanggan"), thread.text())
+        let found = c.callTool("cari_artikel", "{{\"pertanyaan\": \"batas waktu retur paling lambat\"}}")?
+        assert(found.text().contains("[Retur dan pengembalian dana]") && found.text().contains("7 hari"), found.text())
+        let unknown = c.callTool("cari_artikel", "{{\"pertanyaan\": \"cabang di Singapura\"}}")?
+        assert(unknown.text().contains("Tidak ada artikel"), unknown.text())
+        let sent = c.callTool("balas", "{{\"id\": 1, \"pesan\": \"Paling lambat 7 hari setelah diterima, Kak.\"}}")?
+        assert(!sent.isError, sent.text())
+        let after = c.callTool("baca_percakapan", "{{\"id\": 1}}")?
+        assert(after.text().contains("#1 [pending]") && after.text().contains("Ana (agen"), after.text())
+        let resolved = c.callTool("ubah_status", "{{\"id\": 1, \"status\": \"resolved\"}}")?
+        assertEq(resolved.text(), "Percakapan #1 sekarang resolved.")
+        // the API's rules hold: an error comes back as the tool's error
+        let bad = c.callTool("ubah_status", "{{\"id\": 1, \"status\": \"closed\"}}")?
+        assert(bad.isError && bad.text().contains("422"), bad.text())
+        let kb = c.readResource("helpdesk://artikel")?
+        assert("{kb}".contains("# Pengiriman"))
+        ok(())
+    }?
+    // a bad token gets nothing
+    withAssistant(base, "nope") { c ->
+        let r = c.callTool("daftar_percakapan", "{{}}")?
+        assert(r.isError && r.text().contains("401"), r.text())
+        ok(())
+    }
+}
+
+@test
+fun theLoadTestRuns() -> Result[(), Error] = served("hd_load") { base, s, shop ->
+    let token = s.accounts.tokenFor("ana@hd_load.test", 3600)?
+    let report = load.run(load.planOf([base, "--customers", "4", "--seconds", "1", "--key", shop.tenant.widgetKey, "--token", token])?)?
+    assert(report.errors == 0, report.text)
+    assert(report.requests > 4, report.text)
+    // every message is an event of the inbox: at least the ones of the conversations opened
+    assert(report.events >= 4, report.text)
+    assert(load.planOf(["--customers", "0"]).isErr())
+    ok(())
+}
