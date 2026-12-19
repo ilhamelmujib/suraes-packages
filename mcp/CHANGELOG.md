@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.5.
+
+- `Mcp-Session-Id` is now a UUID (`std.uuid.v4()`, `8-4-4-4-12`) instead of 32 hex digits,
+  as the specification suggests. Clients treat it as opaque, so nothing else changes.
+
 ## 0.2.0
 
 Needs suraes 0.4.

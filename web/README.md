@@ -187,6 +187,8 @@ app.use(web.logger { line ->                       // GET /notes 200 41µs
     io.flush()                                      // (import std.io) at once, not at exit
 })
 app.use(web.cors(origins=["https://app.example"]))  // and its preflight requests
+app.use(web.requestId())    // X-Request-Id: the client's, or a new UUID v7
+app.use(web.accessLog())    // a std.log event for each request, with the id
 app.use { req, next ->
     let some(token) = req.header("authorization") else {
         return ok(web.text("sign in first", status=401))
@@ -252,7 +254,7 @@ Requests that arrive together on a connection (pipelining) are answered together
   `Transfer-Encoding`, or with two `Content-Length` headers, is refused (no request
   smuggling); response headers with CR, LF or NUL are not sent (no response splitting).
 - Routing with `:params` and `*rest`, `405` with `Allow`, automatic `OPTIONS`, mounted apps.
-- Middleware; `logger` and `cors` built in.
+- Middleware; `logger`, `accessLog` (`std.log` events), `requestId` and `cors` built in.
 - Bodies: text, JSON into any `Json` type, forms, multipart uploads.
 - Cookies (read, and set with every attribute), redirects, files with entity tags and
   ranges, server-sent events.

@@ -244,7 +244,7 @@ PostgreSQL 10 or later.
 | Pipelines | `pipelined { p -> p.add(sql, params) }` sends each statement as it is added, all in one round trip and one transaction, and returns their `[Rows]`; `pipeline(p)` for a `Pipeline` built first |
 | COPY | `copyRows(table, columns) { w -> … }` writes rows with `w.int`, `w.text`, `w.double`, `w.bool`, `w.bytes`, `w.null`, `w.endRow()`, in PostgreSQL's binary format when every column has one; `copyFrom("copy t from stdin") { w -> … }` in text; `copyIn(sql, rows)`; `copyOut(sql)` → text |
 | LISTEN/NOTIFY | `listen`, `unlisten`, `notify(channel, payload)`, `notifications(timeout=)` → `[Notification]` |
-| Query log | `onQuery { e -> print(e) }`: SQL, parameter count, time, and rows of every statement; `onNotice { m -> … }` for the server's notices |
+| Query log | `onQuery { e -> print(e) }`: SQL, parameter count, time, and rows of every statement; `onQuery { e -> e.log() }` writes them with `std.log` (debug, failures as warnings); `onNotice { m -> … }` for the server's notices |
 | Cancel | `db.cancelToken()`, then `token.cancel()` from another task; the statement fails with `57014` |
 | Pool | `postgres.poolUrl(url, size=10)` or `postgres.pool(…)`: connections shared by tasks; `db.with { c -> … }`, `transaction`, `execute`, `batch`, `queryAs`, `stats()`, `close()` |
 

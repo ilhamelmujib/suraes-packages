@@ -345,6 +345,9 @@ SQLite's result code (`19` constraint, `5` busy) and `e.extendedCode()` the exte
 
 `db.onQuery { e -> if e.seconds > 0.05 { print(e) } }` calls the function after each
 statement, with its SQL, number of parameters, time, rows or error.
+`db.onQuery { e -> e.log() }` writes each one with `std.log`: at `debug` (shown with
+`SURAES_LOG=debug`), and a failed one at `warn`, with the fields `sql`, `params`, `ms`
+and `rows` or `error`.
 
 ### Which SQLite it uses
 

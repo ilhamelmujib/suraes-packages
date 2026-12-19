@@ -205,7 +205,7 @@ is not in the tests.
 | Migrations | `migrate(dir)`, `migrateList(list)`, `rollbackMigrations(dir, steps=)`, `migrationStatus(dir)` |
 | Pipelines | `pipelined { p -> p.add(sql, params) }` sends each statement as it is added, all in one round trip, and returns their `[Rows]`; `pipeline(p)` for a `Pipeline` built first |
 | Bulk load | `loadRows(table, columns) { w -> … }` writes rows with `w.int`, `w.text`, `w.double`, `w.bool`, `w.bytes`, `w.null`, `w.endRow()` as a `LOAD DATA LOCAL INFILE`; `loadData(sql) { w -> … }` for your own statement; `loadIn(table, columns, rows)`. The server needs `local_infile=ON` |
-| Query log | `onQuery { e -> print(e) }`: SQL, parameter count, time and rows of every statement |
+| Query log | `onQuery { e -> print(e) }`: SQL, parameter count, time and rows of every statement; `onQuery { e -> e.log() }` writes them with `std.log` (debug, failures as warnings) |
 | Cancel | `db.cancelToken()`, then `token.cancel()` from another task (`KILL QUERY` on a second connection) |
 | Pool | `mysql.poolUrl(url, size=10)` or `mysql.pool(…)`: connections shared by tasks; `db.with { c -> … }`, `transaction`, `execute`, `batch`, `queryAs`, `stats()`, `close()`; `waitTimeout`, `maxLifetime` |
 | Misc | `ping()`, `use(database)`, `serverVersion()`, `connectionId()` |

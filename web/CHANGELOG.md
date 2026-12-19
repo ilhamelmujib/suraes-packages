@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.5.
+
+- `web.accessLog()`: a middleware that logs each request with `std.log` (`method`, `path`,
+  `status`, `ms`, and `requestId`; `warn` for a status of 500 or more).
+- `web.requestId()`: a middleware that keeps the client's `X-Request-Id` (1 to 128 visible
+  characters) or makes a new UUID v7, sets `req.get("requestId")`, and sends it back.
+
 ## 0.2.0
 
 Needs suraes 0.4.

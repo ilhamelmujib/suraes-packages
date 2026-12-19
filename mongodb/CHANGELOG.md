@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.5.
+
+- The session ids (`lsid`) are made with `std.uuid.v4()`. No change in behaviour.
+
 ## 0.2.0
 
 Needs suraes 0.4.

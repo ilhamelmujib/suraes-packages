@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.5.
+
+- `QueryEvent.log()` writes a statement of the query log with `std.log`: at `debug` with
+  `sql`, `params`, `ms` and `rows`, or at `warn` with `error` when it failed
+  (`db.onQuery { e -> e.log() }`).
+
 ## 0.2.0
 
 - Reading a row of a statement is faster: the values are read where SQLite keeps them, after
