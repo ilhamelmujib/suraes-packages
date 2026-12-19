@@ -2,7 +2,7 @@
 const nodemailer = require('nodemailer');
 const MailComposer = require('nodemailer/lib/mail-composer');
 
-const BODY_1K = "Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan. Pesan ini diulang beberapa kali. Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan.";
+const BODY_1K = "Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation. Thank you for reading this far, and have a pleasant day with everything going smoothly. This message is repeated a few times. Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation.";
 
 const [host, port] = (process.env.SINK || '127.0.0.1:12525').split(':');
 const ROUNDS = parseInt(process.env.ROUNDS || '3');
@@ -15,20 +15,20 @@ function blob(n) {
 }
 
 const small = (i) => ({
-  from: 'Ani <ani@example.com>',
-  to: 'Budi <budi@example.org>',
+  from: 'Alice <alice@example.com>',
+  to: 'Bob <bob@example.org>',
   subject: `Message ${i}`,
   text: BODY_1K,
 });
 
 const rich = (i, att) => ({
-  from: 'Ani Putri <ani@example.com>',
-  to: ['Budi <budi@example.org>', 'Citra <citra@example.org>'],
-  cc: 'dewi@example.org',
-  subject: `Laporan bulan Desember \u2013 r\u00e9sum\u00e9 ${i}`,
-  text: 'Halo Budi,\n\nLaporan bulan ini ada di lampiran. Caf\u00e9 \u2615 dan teh \u2013 semuanya aman.\n' + BODY_1K,
-  html: '<html><body><p>Halo <b>Budi</b>,</p><p>Laporan bulan ini ada di lampiran. Caf\u00e9 \u2615 dan teh \u2013 semuanya aman.</p><p>' + BODY_1K + '</p></body></html>',
-  attachments: [{ filename: 'laporan.pdf', content: att, contentType: 'application/pdf' }],
+  from: 'Alice Smith <alice@example.com>',
+  to: ['Bob <bob@example.org>', 'Carol <carol@example.org>'],
+  cc: 'dave@example.org',
+  subject: `December report \u2013 r\u00e9sum\u00e9 ${i}`,
+  text: 'Hello Bob,\n\nThis month's report is attached. Caf\u00e9 \u2615 and tea \u2013 all safe.\n' + BODY_1K,
+  html: '<html><body><p>Hello <b>Bob</b>,</p><p>This month's report is attached. Caf\u00e9 \u2615 and tea \u2013 all safe.</p><p>' + BODY_1K + '</p></body></html>',
+  attachments: [{ filename: 'report.pdf', content: att, contentType: 'application/pdf' }],
 });
 
 function transport(size) {
@@ -82,7 +82,7 @@ const buildBytes = (opts) => new Promise((res, rej) => new MailComposer(opts).co
   const big = want('large_10mb') ? blob(10000000) : null;
   await best('large_10mb', async () => {
     const tr = transport(1);
-    await tr.sendMail({ from: 'ani@example.com', to: 'budi@example.org', subject: '10 MB', text: 'attached', attachments: [{ filename: 'big.bin', content: big }] });
+    await tr.sendMail({ from: 'alice@example.com', to: 'bob@example.org', subject: '10 MB', text: 'attached', attachments: [{ filename: 'big.bin', content: big }] });
     tr.close();
   });
   await best('build_small_100k', async () => {

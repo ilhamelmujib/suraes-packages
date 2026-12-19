@@ -62,16 +62,16 @@ done
 
 TOKEN=
 EMAIL="smoke-$$-$(date +%s)@example.com"
-CRED="{\"email\": \"$EMAIL\", \"password\": \"rahasia123\"}"
+CRED="{\"email\": \"$EMAIL\", \"password\": \"secret123\"}"
 call POST /auth/register 201 "$CRED"
 call POST /auth/register 409 "$CRED"
-call POST /auth/login 401 "{\"email\": \"$EMAIL\", \"password\": \"salah-salah\"}"
+call POST /auth/login 401 "{\"email\": \"$EMAIL\", \"password\": \"wrong-pass\"}"
 call POST /auth/login 200 "$CRED"
 TOKEN=$(printf '%s' "$OUT" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 [ -n "$TOKEN" ] || fail "no token in: $OUT"
 
-call POST /notes 201 '{"title": "  beli susu ", "body": "2 liter"}'
-has '"title":"beli susu"'
+call POST /notes 201 '{"title": "  buy milk ", "body": "2 liters"}'
+has '"title":"buy milk"'
 ID=$(printf '%s' "$OUT" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
 [ -n "$ID" ] || fail "no id in: $OUT"
 call POST /notes 422 '{"title": "  "}'
@@ -85,12 +85,12 @@ keyed() {
     OUT=$(cat "$WORK/out")
     [ "$code" = "$2" ] || fail "POST /notes with a key: status $code, expected $2: $OUT"
 }
-keyed '{"title": "sekali saja"}' 201
+keyed '{"title": "only once"}' 201
 FIRST=$OUT
-keyed '{"title": "sekali saja"}' 201
+keyed '{"title": "only once"}' 201
 [ "$OUT" = "$FIRST" ] || fail "the replay differs: $OUT vs $FIRST"
 grep -qi '^idempotent-replayed: true' "$WORK/headers" || fail "no Idempotent-Replayed header"
-keyed '{"title": "lain"}' 422
+keyed '{"title": "other"}' 422
 call GET "/notes/$ID" 200
 call GET "/notes/$ID" 200
 if [ -n "${CHECK_CACHE:-}" ]; then

@@ -31,9 +31,9 @@ until curl -sf "http://$HELLO_ADDR/" >/dev/null 2>&1; do
 done
 
 out=$(curl -s "http://$HELLO_ADDR/")
-[ "$out" = "Halo, dunia!" ] || fail "GET /: $out"
+[ "$out" = "Hello, world!" ] || fail "GET /: $out"
 out=$(curl -s "http://$HELLO_ADDR/hello/Ana")
-[ "$out" = '{"message":"Halo, Ana!"}' ] || fail "GET /hello/Ana: $out"
+[ "$out" = '{"message":"Hello, Ana!"}' ] || fail "GET /hello/Ana: $out"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://$HELLO_ADDR/nope")
 [ "$code" = 404 ] || fail "GET /nope: status $code"
 

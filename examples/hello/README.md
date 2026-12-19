@@ -1,65 +1,72 @@
 # hello
 
-Program web terkecil yang tetap disusun dengan benar: satu app, dua route, tiga tes. Mulai
-dari sini kalau baru pertama kali memakai suraes dengan package [`web`](../../web).
+The smallest web program that is still structured properly: one app, two routes, three tests. Start here if you are new to suraes and the [`web`](../../web) package.
 
-- Butuh **suraes 0.3 atau lebih baru** (`suraes = ">=0.3"`).
-- Satu-satunya dependensi adalah `web`. Tidak perlu database atau server lain.
+## What it shows
 
-## Menjalankan
+- A web app built by `app.build()` and returned as a `web.App`, without opening a socket
+- Tests that call routes in-process with `app.handle(web.request(...))`
+- A thin `main.sur` that reads the address from the environment and listens
+- A smoke script that builds the binary, runs it and checks it with `curl`
+
+Requires **suraes 0.3 or newer** (`suraes = ">=0.3"`). The only dependency is `web`; no database or other server is needed.
+
+## Project structure
+
+```
+hello/
+├── suraes.toml          # project name, minimum suraes version, dependencies
+├── src/
+│   ├── main.sur         # reads the address, then listens
+│   └── app.sur          # build() -> web.App: all the routes
+├── tests/
+│   └── app_test.sur     # app.build().handle(web.request(...))
+└── smoke.sh             # build, run, check with curl
+```
+
+## Quick start
 
 ```sh
 suraes run
 ```
 
 ```sh
-curl localhost:8080/            # Halo, dunia!
-curl localhost:8080/hello/Ana   # {"message":"Halo, Ana!"}
+curl localhost:8080/            # Hello, world!
+curl localhost:8080/hello/Ana   # {"message":"Hello, Ana!"}
 ```
 
-Alamatnya bisa diganti lewat environment: `HELLO_ADDR=0.0.0.0:3000 suraes run`.
+Change the address through the environment: `HELLO_ADDR=0.0.0.0:3000 suraes run`.
 
-## Tes
+## How it works
+
+One decision here is worth copying even in a program this small: **`main.sur` stays thin.** Routes are assembled in `app.build()`, which returns a `web.App` without opening a socket. Tests can therefore call `app.handle(web.request("GET", "/"))`: fast, no port, no `sleep`. `main` only reads configuration and calls `listen`.
+
+As an app grows, `build` takes its dependencies (database, cache) as arguments and `main` becomes the only place that chooses them. That is how [notes-service](../notes-service) is structured.
+
+## Tests
 
 ```sh
-suraes test      # memanggil route tanpa membuka port
-sh smoke.sh      # build, jalankan, lalu cek dengan curl seperti pengguna sungguhan
+suraes test      # calls the routes without opening a port
+sh smoke.sh      # build, run, then check with curl like a real user
 ```
 
-## Isinya
+## Configuration
 
-```
-hello/
-├── suraes.toml          # nama proyek, versi suraes minimum, dependensi
-├── src/
-│   ├── main.sur         # baca alamat, lalu listen
-│   └── app.sur          # build() -> web.App: semua route
-├── tests/
-│   └── app_test.sur     # app.build().handle(web.request(...))
-└── smoke.sh
-```
+| Variable     | Default          | Meaning                  |
+|--------------|------------------|--------------------------|
+| `HELLO_ADDR` | `127.0.0.1:8080` | Address the server binds |
 
-Ada satu keputusan di sini yang layak ditiru, bahkan untuk program sekecil ini:
-**`main.sur` dibuat tipis.** Route dirakit di `app.build()`, yang mengembalikan `web.App`
-tanpa membuka socket. Karena itu tes cukup memanggil `app.handle(web.request("GET", "/"))`:
-cepat, tanpa port, dan tanpa `sleep`. `main` hanya membaca konfigurasi lalu memanggil
-`listen`. Ketika aplikasinya tumbuh, `build` akan menerima dependensinya (database, cache)
-sebagai argumen, dan `main` menjadi satu-satunya tempat yang memilihnya. Begitulah
-[notes-service](../notes-service) disusun.
-
-## Membuat proyek sendiri
+## Make your own project
 
 ```sh
-suraes new halo
-cd halo
-suraes add web      # menulis dependensi git ke suraes.toml
+suraes new my-app
+cd my-app
+suraes add web      # writes the git dependency into suraes.toml
 ```
 
-Lalu salin `src/app.sur` dan `src/main.sur` dari sini. Di repositori ini `suraes.toml`
-memakai `path = "../../web"` supaya contoh selalu dites dengan kode package terbaru. Di
-proyekmu, `suraes add` menulis bentuk git yang dikunci ke satu tag.
+Then copy `src/app.sur` and `src/main.sur` from here. In this repository `suraes.toml` uses `path = "../../web"` so the example is always tested against the latest package code. In your project, `suraes add` writes the git form pinned to a tag.
 
-## Selanjutnya
+## Next steps
 
-- [Cookbook](../README.md#cookbook): satu resep untuk setiap package.
-- [notes-service](../notes-service): API lengkap dengan akun, database, cache, dan tes.
+- [Cookbook](../README.md#cookbook): one recipe for every package.
+- [notes-service](../notes-service): a full API with accounts, a database, a cache and tests.

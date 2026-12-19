@@ -16,7 +16,7 @@ import (
 	mail "github.com/wneessen/go-mail"
 )
 
-const body1k = "Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan. Pesan ini diulang beberapa kali. Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan."
+const body1k = "Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation. Thank you for reading this far, and have a pleasant day with everything going smoothly. This message is repeated a few times. Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation."
 
 func env(k, d string) string {
 	if v := os.Getenv(k); v != "" {
@@ -86,8 +86,8 @@ func gmClient() *mail.Client {
 
 func gmSmall(i int) *mail.Msg {
 	m := mail.NewMsg()
-	m.From("Ani <ani@example.com>")
-	m.To("Budi <budi@example.org>")
+	m.From("Alice <alice@example.com>")
+	m.To("Bob <bob@example.org>")
 	m.Subject("Message " + strconv.Itoa(i))
 	m.SetBodyString(mail.TypeTextPlain, body1k)
 	return m
@@ -95,15 +95,15 @@ func gmSmall(i int) *mail.Msg {
 
 func gmRich(i int, att []byte) *mail.Msg {
 	m := mail.NewMsg()
-	m.From("Ani Putri <ani@example.com>")
-	m.To("Budi <budi@example.org>", "Citra <citra@example.org>")
-	m.Cc("dewi@example.org")
-	m.Subject("Laporan bulan Desember \u2013 r\u00e9sum\u00e9 " + strconv.Itoa(i))
-	text := "Halo Budi,\n\nLaporan bulan ini ada di lampiran. Caf\u00e9 \u2615 dan teh \u2013 semuanya aman.\n" + body1k
-	html := "<html><body><p>Halo <b>Budi</b>,</p><p>Laporan bulan ini ada di lampiran. Caf\u00e9 \u2615 dan teh \u2013 semuanya aman.</p><p>" + body1k + "</p></body></html>"
+	m.From("Alice Smith <alice@example.com>")
+	m.To("Bob <bob@example.org>", "Carol <carol@example.org>")
+	m.Cc("dave@example.org")
+	m.Subject("December report \u2013 r\u00e9sum\u00e9 " + strconv.Itoa(i))
+	text := "Hello Bob,\n\nThis month's report is attached. Caf\u00e9 \u2615 and tea \u2013 all safe.\n" + body1k
+	html := "<html><body><p>Hello <b>Bob</b>,</p><p>This month's report is attached. Caf\u00e9 \u2615 and tea \u2013 all safe.</p><p>" + body1k + "</p></body></html>"
 	m.SetBodyString(mail.TypeTextPlain, text)
 	m.AddAlternativeString(mail.TypeTextHTML, html)
-	m.AttachReader("laporan.pdf", bytes.NewReader(att))
+	m.AttachReader("report.pdf", bytes.NewReader(att))
 	return m
 }
 
@@ -167,8 +167,8 @@ func gomail() {
 	best("large_10mb", func() {
 		c := gmClient()
 		m := mail.NewMsg()
-		m.From("ani@example.com")
-		m.To("budi@example.org")
+		m.From("alice@example.com")
+		m.To("bob@example.org")
 		m.Subject("10 MB")
 		m.SetBodyString(mail.TypeTextPlain, "attached")
 		m.AttachReader("big.bin", bytes.NewReader(big))
@@ -233,7 +233,7 @@ func nsSend(c *smtp.Client, from, to string, data []byte) {
 }
 
 func nsSmall(i int) []byte {
-	return []byte("From: Ani <ani@example.com>\r\nTo: Budi <budi@example.org>\r\nSubject: Message " + strconv.Itoa(i) +
+	return []byte("From: Alice <alice@example.com>\r\nTo: Bob <bob@example.org>\r\nSubject: Message " + strconv.Itoa(i) +
 		"\r\nDate: Fri, 19 Dec 2026 01:00:00 +0000\r\nMessage-ID: <" + strconv.Itoa(i) + "@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + body1k + "\r\n")
 }
 
@@ -252,14 +252,14 @@ func netsmtp() {
 	if want("startup") {
 		t := time.Now()
 		c := nsClient()
-		nsSend(c, "ani@example.com", "budi@example.org", nsSmall(0))
+		nsSend(c, "alice@example.com", "bob@example.org", nsSmall(0))
 		c.Quit()
 		fmt.Printf("startup %.2f\n", float64(time.Since(t).Microseconds())/1000.0)
 	}
 	best("seq_small_5000", func() {
 		c := nsClient()
 		for i := 0; i < 5000; i++ {
-			nsSend(c, "ani@example.com", "budi@example.org", nsSmall(i))
+			nsSend(c, "alice@example.com", "bob@example.org", nsSmall(i))
 		}
 		c.Quit()
 	})
@@ -275,7 +275,7 @@ func netsmtp() {
 				defer wg.Done()
 				for i := 0; i < 1250; i++ {
 					c := <-pool
-					nsSend(c, "ani@example.com", "budi@example.org", nsSmall(w*1250+i))
+					nsSend(c, "alice@example.com", "bob@example.org", nsSmall(w*1250+i))
 					pool <- c
 				}
 			}(w)

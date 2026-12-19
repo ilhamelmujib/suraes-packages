@@ -1,37 +1,62 @@
 # notes-service
 
-Contoh REST API kecil tapi lengkap: catatan pribadi dengan akun, login, cache, dan `POST`
-yang aman dikirim ulang (idempotency key).
-Contoh ini memakai enam package resmi sekaligus, yaitu [`web`](../../web),
-[`sqlite`](../../sqlite) atau [`postgres`](../../postgres), [`redis`](../../redis),
-[`jwt`](../../jwt), dan [`yaml`](../../yaml). Tujuannya bukan aplikasi catatannya,
-melainkan **cara menyusun proyek suraes**: di mana SQL ditaruh, di mana aturan bisnis,
-bagaimana error menjadi status HTTP, dan bagaimana semuanya dites.
+A small but complete REST API: personal notes with accounts, login, a cache and a `POST` that is safe to retry (idempotency keys).
 
-- Butuh **suraes 0.4 atau lebih baru** (`suraes = ">=0.4"`).
-- Untuk belajar dan sebagai titik awal, **bukan** produk siap pakai.
+It uses six official packages together: [`web`](../../web), [`sqlite`](../../sqlite) or [`postgres`](../../postgres), [`redis`](../../redis), [`jwt`](../../jwt) and [`yaml`](../../yaml). The point is not the notes app but **how to structure a suraes project**: where the SQL lives, where the business rules live, how errors become HTTP statuses, and how everything is tested.
 
-## Menjalankan
+Requires **suraes 0.4 or newer** (`suraes = ">=0.4"`). It is meant for learning and as a starting point, **not** as a ready-made product.
 
-Mode pengembangan memakai SQLite di file `notes.db`, tanpa cache. Tidak perlu server lain:
+## What it shows
+
+- Layering: `api → service → domain`, with protocols only at the I/O boundary
+- The repository pattern with one SQL home, and a single contract test run against every adapter (memory, SQLite, PostgreSQL)
+- Central error handling: the service returns `AppError`, and only the API layer maps it to a status
+- Cache-aside with Redis that degrades gracefully when Redis is down
+- Registration, login, PBKDF2 password hashing and JWT (HS256) auth
+- Idempotency keys for safe `POST` retries, stored in the database
+- Configuration from YAML plus `NOTES_*` environment overrides
+
+## Project structure
+
+```
+notes-service/
+├── suraes.toml               # dependencies
+├── config.yaml               # development: SQLite, no cache
+├── config.production.yaml    # production: PostgreSQL + Redis; secrets from the environment
+├── migrations/{sqlite,postgres}/
+├── smoke.sh                  # runs the service and checks one session with curl
+├── src/
+│   ├── main.sur              # composition root: read config, pick adapters, assemble, serve
+│   ├── config.sur            # Config struct: YAML, then NOTES_* env
+│   ├── domain/               # types and rules; no I/O
+│   ├── repo/                 # storage protocols + sqlite, postgres and memory adapters
+│   ├── cache/                # Cache protocol + Redis / NoCache
+│   ├── service/              # use cases: rules, cache, repository; no HTTP
+│   └── api/                  # routes, middleware, error → HTTP status; no SQL
+└── tests/
+```
+
+## Quick start
+
+Development mode uses SQLite in the file `notes.db` and no cache. No other server is needed:
 
 ```sh
 suraes run
 ```
 
 ```sh
-# daftar, lalu login (jawabannya berisi token)
-curl -X POST localhost:8080/api/auth/register -d '{"email": "ana@example.com", "password": "rahasia123"}'
-curl -X POST localhost:8080/api/auth/login    -d '{"email": "ana@example.com", "password": "rahasia123"}'
-TOKEN=…   # dari jawaban login
+# register, then log in (the response contains a token)
+curl -X POST localhost:8080/api/auth/register -d '{"email": "ana@example.com", "password": "secret123"}'
+curl -X POST localhost:8080/api/auth/login    -d '{"email": "ana@example.com", "password": "secret123"}'
+TOKEN=…   # from the login response
 
-curl -X POST localhost:8080/api/notes -H "authorization: Bearer $TOKEN" -d '{"title": "beli susu"}'
+curl -X POST localhost:8080/api/notes -H "authorization: Bearer $TOKEN" -d '{"title": "buy milk"}'
 curl localhost:8080/api/notes -H "authorization: Bearer $TOKEN"
 curl -X PATCH localhost:8080/api/notes/1 -H "authorization: Bearer $TOKEN" -d '{"done": true}'
 curl -X DELETE localhost:8080/api/notes/1 -H "authorization: Bearer $TOKEN"
 ```
 
-Mode produksi memakai PostgreSQL dan Redis. Secret selalu diambil dari environment:
+Production mode uses PostgreSQL and Redis. Secrets always come from the environment:
 
 ```sh
 NOTES_DATABASE_URL=postgres://notes:notes@127.0.0.1:5432/notes \
@@ -41,133 +66,95 @@ suraes run -- --config config.production.yaml
 
 ## API
 
-| Method | Path | Jawaban |
+| Method | Path | Response |
 |---|---|---|
 | `GET` | `/api/health` | `200 {"status":"ok"}` |
-| `POST` | `/api/auth/register` | `201` profil · `409` e-mail sudah dipakai · `422` input salah |
+| `POST` | `/api/auth/register` | `201` profile · `409` email already taken · `422` invalid input |
 | `POST` | `/api/auth/login` | `200 {token, expiresAt, user}` · `401` |
-| `GET` | `/api/notes?limit=20&offset=0` | `200 {items, limit, offset}`, terbaru dulu |
-| `POST` | `/api/notes` | `201` catatan + header `Location` · `422`. Header `Idempotency-Key` opsional (lihat di bawah) |
+| `GET` | `/api/notes?limit=20&offset=0` | `200 {items, limit, offset}`, newest first |
+| `POST` | `/api/notes` | `201` note + `Location` header · `422`. Optional `Idempotency-Key` header (see below) |
 | `GET` | `/api/notes/:id` | `200` · `404` |
-| `PATCH` | `/api/notes/:id` | `200`; hanya field yang dikirim yang berubah |
+| `PATCH` | `/api/notes/:id` | `200`; only the fields sent are changed |
 | `DELETE` | `/api/notes/:id` | `204` · `404` |
 
-Semua route `/api/notes` butuh `Authorization: Bearer <token>`. Setiap error berbentuk
-`{"error": "…"}`. Catatan milik orang lain dijawab `404`, bukan `403`, supaya keberadaannya
-tidak bocor.
+Every `/api/notes` route needs `Authorization: Bearer <token>`. Every error has the shape `{"error": "…"}`. Someone else's note gets a `404`, not a `403`, so its existence does not leak.
 
-### Request yang dikirim dua kali
+### Requests sent twice
 
-Client di jaringan seluler sering mengirim ulang `POST` yang tidak sempat dijawab. Tanpa
-perlindungan, hasilnya dua catatan. Dengan header `Idempotency-Key`, ulangan itu aman:
+Clients on mobile networks often resend a `POST` that never got an answer. Without protection that creates two notes. With an `Idempotency-Key` header the retry is safe:
 
 ```sh
 curl -X POST localhost:8080/api/notes -H "authorization: Bearer $TOKEN" \
-     -H "idempotency-key: 7f3a…" -d '{"title": "bayar listrik"}'
+     -H "idempotency-key: 7f3a…" -d '{"title": "pay electricity bill"}'
 ```
 
-| Kasus | Jawaban |
+| Case | Response |
 |---|---|
-| Key baru | Request dijalankan; jawabannya disimpan sehari |
-| Key yang sama, request yang sama | Jawaban pertama dikirim lagi, plus header `Idempotent-Replayed: true`; tidak ada yang dijalankan ulang |
-| Key yang sama, isi berbeda | `422` |
-| Key yang sama, request pertama masih berjalan | `409` |
-| Request pertama gagal (`4xx` dari validasi, `5xx`) | Tidak disimpan, jadi boleh dikirim lagi dengan key yang sama |
+| New key | The request runs; its response is stored for a day |
+| Same key, same request | The first response is sent again with an `Idempotent-Replayed: true` header; nothing runs a second time |
+| Same key, different content | `422` |
+| Same key, first request still running | `409` |
+| First request failed (`4xx` from validation, `5xx`) | Not stored, so it can be retried with the same key |
 
-Aturannya mengikuti Stripe: key milik satu user, maksimal 255 karakter, dan berlaku 24 jam.
-"Request yang sama" berarti method, path, dan body-nya sama (hash SHA-256). Key disimpan di
-**database** (tabel `idempotency_keys`), bukan di memori proses, supaya tetap benar ketika
-service berjalan di beberapa instance. Key diklaim dengan `insert … on conflict do nothing`
-sebelum request dijalankan, sehingga dua request yang tiba bersamaan tidak bisa sama-sama
-lolos. Kodenya ada di `idempotent` di `api/middleware.sur`, dan `KeyRepo` di `repo/`.
+The rules follow Stripe: a key belongs to one user, is at most 255 characters, and is valid for 24 hours. "Same request" means the same method, path and body (SHA-256 hash). Keys are stored in the **database** (table `idempotency_keys`), not in process memory, so it stays correct when the service runs on several instances. A key is claimed with `insert … on conflict do nothing` before the request runs, so two requests arriving at the same time cannot both get through. The code is `idempotent` in `api/middleware.sur` and `KeyRepo` in `repo/`.
 
-## Struktur
+## How it works
 
-```
-notes-service/
-├── suraes.toml               # dependency
-├── config.yaml               # pengembangan: SQLite, tanpa cache
-├── config.production.yaml    # produksi: PostgreSQL + Redis; secret dari env
-├── migrations/{sqlite,postgres}/
-├── smoke.sh                  # menjalankan service dan mengetes satu sesi dengan curl
-├── src/
-│   ├── main.sur              # composition root: baca config, pilih adapter, rakit, serve
-│   ├── config.sur            # struct Config: YAML, lalu env NOTES_*
-│   ├── domain/               # tipe dan aturan; tanpa I/O
-│   ├── repo/                 # protocol penyimpanan + adapter sqlite, postgres, memory
-│   ├── cache/                # protocol Cache + Redis / NoCache
-│   ├── service/              # use case: aturan, cache, repository; tanpa HTTP
-│   └── api/                  # route, middleware, error → status HTTP; tanpa SQL
-└── tests/
-```
+Dependencies flow one way: `api → service → domain`. Services know only **protocols** (`any NoteRepo`, `any Cache`), never their adapters. Only `main.sur` knows which database and cache are in use.
 
-Dependency hanya mengalir satu arah: `api → service → domain`. Service hanya mengenal
-**protocol** (`any NoteRepo`, `any Cache`), tidak pernah adapternya. Hanya `main.sur` yang
-tahu database dan cache apa yang dipakai.
+**This is one choice, not a rule.** A smaller app does fine with a few flat files per feature (`notes.sur`, `store.sur`, `app.sur`). Split into folders when there is a reason: the features multiply, or there is more than one implementation to swap.
 
-**Ini satu pilihan, bukan aturan.** Aplikasi yang lebih kecil cukup memakai beberapa file
-datar per fitur (`notes.sur`, `store.sur`, `app.sur`). Pisahkan folder ketika ada alasan:
-saat fitur bertambah, atau saat ada lebih dari satu implementasi yang perlu ditukar.
-
-## Pola yang dipakai, dan alasannya
-
-| Pola | Di mana | Kenapa |
+| Pattern | Where | Why |
 |---|---|---|
-| **Protocol hanya di batas I/O** | `repo/repo.sur`, `cache/cache.sur` | Hanya bagian yang memang berganti implementasi (SQLite/Postgres/memory, Redis/tanpa cache) yang diberi protocol. Service biasa cukup class biasa |
-| **Repository** | `repo/` | Semua SQL di satu tempat. `@derive(Record)` mengisi struct **berdasarkan nama kolom**, jadi kolom `owner_id` diberi alias `as "ownerId"` |
-| **Service layer** | `service/` | Satu method mewakili satu use case. Handler cukup membaca request, memanggil service, lalu menulis jawaban |
-| **Error terpusat** | `domain/errors.sur`, `api/errors.sur` | Service mengembalikan `AppError` (`notFound`, `invalid`, …). Hanya `api/errors.sur` yang tahu statusnya. Error `internal` (SQL, jaringan) menjadi `500` tanpa pesan, sehingga detail database tidak bocor |
-| **Composition root** | `main.sur` | Dependency dirakit dengan konstruktor biasa, tanpa container DI |
-| **Cache-aside** | `service/notes.sur` | Baca cache dulu; kalau tidak ada, ambil dari database lalu isi cache. Ubah atau hapus menghapus key-nya. Cache yang gagal dianggap tidak ada, jadi Redis yang mati tidak menjatuhkan request |
-| **Config dari env** | `config.sur` | YAML untuk nilai bawaan, env `NOTES_*` untuk tiap mesin dan untuk secret. Service menolak start kalau secret JWT kurang dari 32 karakter |
-| **Idempotency key** | `api/middleware.sur`, `repo/` | Middleware, karena yang diputar ulang adalah jawaban HTTP. Penyimpanannya lewat repository, karena harus dibagi antar-instance dan dites seperti SQL lainnya |
-| **Password dan token** | `service/auth.sur` | `crypto.hashPassword` (PBKDF2) dan JWT HS256 dengan `exp`. Login menjawab sama untuk e-mail tak dikenal dan password salah |
+| **Protocols only at the I/O boundary** | `repo/repo.sur`, `cache/cache.sur` | Only the parts that really swap implementations (SQLite/Postgres/memory, Redis/no cache) get a protocol. Ordinary services are plain classes |
+| **Repository** | `repo/` | All SQL in one place. `@derive(Record)` fills structs **by column name**, so the `owner_id` column is aliased `as "ownerId"` |
+| **Service layer** | `service/` | One method per use case. A handler reads the request, calls the service and writes the response |
+| **Central errors** | `domain/errors.sur`, `api/errors.sur` | Services return `AppError` (`notFound`, `invalid`, …). Only `api/errors.sur` knows the status. An `internal` error (SQL, network) becomes a `500` with no message, so database details do not leak |
+| **Composition root** | `main.sur` | Dependencies are assembled with plain constructors, no DI container |
+| **Cache-aside** | `service/notes.sur` | Read the cache first; on a miss, load from the database and fill the cache. Updates and deletes remove the key. A failing cache counts as a miss, so a dead Redis does not take requests down |
+| **Config from env** | `config.sur` | YAML for defaults, `NOTES_*` env for each machine and for secrets. The service refuses to start if the JWT secret is shorter than 32 characters |
+| **Idempotency key** | `api/middleware.sur`, `repo/` | Middleware, because what gets replayed is the HTTP response. Storage goes through a repository, because it must be shared across instances and tested like the rest of the SQL |
+| **Password and token** | `service/auth.sur` | `crypto.hashPassword` (PBKDF2) and HS256 JWT with `exp`. Login answers the same for an unknown email and a wrong password |
 
-## Tes
+## Tests
 
 ```sh
-suraes test                                       # tanpa server apa pun
-PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes test   # + adapter PostgreSQL
-sh smoke.sh                                       # jalankan service, satu sesi lewat curl
+suraes test                                       # no servers needed
+PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes test   # + PostgreSQL adapter
+sh smoke.sh                                       # run the service, one session through curl
 ```
 
-| File | Yang dites | Dengan |
+| File | What it tests | With |
 |---|---|---|
-| `tests/service_test.sur` | Aturan, kepemilikan catatan, cache-aside, register/login/token | Repository in-memory dan cache palsu yang menghitung hit |
-| `tests/api_test.sur` | Route, auth, JSON, status error, `Idempotency-Key` | `app.handle(web.request(...))`, tanpa socket |
-| `tests/repo_test.sur` | **Satu kontrak** yang dijalankan ke setiap adapter | Memory, SQLite di file sungguhan, PostgreSQL bila `PG_URL` di-set (dalam schema sendiri) |
+| `tests/service_test.sur` | Rules, note ownership, cache-aside, register/login/token | In-memory repository and a fake cache that counts hits |
+| `tests/api_test.sur` | Routes, auth, JSON, error statuses, `Idempotency-Key` | `app.handle(web.request(...))`, no socket |
+| `tests/repo_test.sur` | **One contract** run against every adapter | Memory, SQLite in a real file, PostgreSQL when `PG_URL` is set (in its own schema) |
 
-Logika bisnis dites dengan implementasi palsu yang cepat, sedangkan SQL selalu dites
-terhadap database sungguhan. Setiap tes suraes juga memeriksa **kebocoran memori**: tes
-yang meninggalkan nilai tak terbebaskan langsung gagal.
+Business logic is tested with fast fakes, while the SQL is always tested against a real database. Every suraes test also checks for **memory leaks**: a test that leaves a value unreleased fails.
 
-Di CI, [`.ci/examples.sh`](../../.ci/examples.sh) menjalankan semua ini untuk setiap
-contoh, termasuk `smoke.sh` terhadap SQLite dan terhadap PostgreSQL + Redis.
+In CI, [`.ci/examples.sh`](../../.ci/examples.sh) runs all of this for every example, including `smoke.sh` against SQLite and against PostgreSQL + Redis.
 
-## Menambah fitur
+## Configuration
 
-Misalnya tag pada catatan:
-
-1. **domain**: tipe `Tag` dan aturannya di `domain/`.
-2. **migrasi**: `004_tags.up.sql` di kedua folder `migrations/`.
-3. **repo**: method baru di protocol `NoteRepo`, lalu implementasinya di ketiga adapter.
-   Tambahkan kasusnya ke `contract` di `tests/repo_test.sur`, sehingga ketiganya ikut dites.
-4. **service**: use case-nya di `service/notes.sur`, dengan tes di `tests/service_test.sur`.
-5. **api**: route di `api/note_routes.sur`. Kalau ada error baru, petakan statusnya di
-   `api/errors.sur`.
-
-## Konfigurasi
-
-| Kunci YAML | Env | Bawaan |
+| YAML key | Env | Default |
 |---|---|---|
 | `addr` | `NOTES_ADDR` | `127.0.0.1:8080` |
-| `database.url` | `NOTES_DATABASE_URL` | `sqlite:notes.db`; atau `postgres://…` |
+| `database.url` | `NOTES_DATABASE_URL` | `sqlite:notes.db`; or `postgres://…` |
 | `database.pool` | | `8` |
-| `cache.url` | `NOTES_CACHE_URL` | `""` (tanpa cache); atau `redis://…` |
-| `cache.ttl` | | `60` detik |
-| `auth.secret` | `NOTES_JWT_SECRET` | wajib, minimal 32 karakter |
-| `auth.ttl` | | `3600` detik |
-| `debug` | | `false`; `true` mengirim pesan error 500 ke client |
+| `cache.url` | `NOTES_CACHE_URL` | `""` (no cache); or `redis://…` |
+| `cache.ttl` | | `60` seconds |
+| `auth.secret` | `NOTES_JWT_SECRET` | required, at least 32 characters |
+| `auth.ttl` | | `3600` seconds |
+| `debug` | | `false`; `true` sends 500 error messages to the client |
 
-Di proyek Anda sendiri, `suraes add web` (dan package lain) menulis dependency dalam bentuk
-git. Contoh ini membacanya langsung dari folder package di repositori ini.
+## Next steps
+
+Adding a feature, for example tags on notes:
+
+1. **domain**: the `Tag` type and its rules in `domain/`.
+2. **migration**: `004_tags.up.sql` in both `migrations/` folders.
+3. **repo**: a new method on the `NoteRepo` protocol, then its implementation in all three adapters. Add the case to `contract` in `tests/repo_test.sur` so all three are tested.
+4. **service**: the use case in `service/notes.sur`, with tests in `tests/service_test.sur`.
+5. **api**: the route in `api/note_routes.sur`. For a new error, map its status in `api/errors.sur`.
+
+In your own project, `suraes add web` (and the other packages) writes dependencies in git form. This example reads them straight from the package folders in this repository.

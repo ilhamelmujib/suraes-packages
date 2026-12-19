@@ -1,81 +1,63 @@
 # helpdesk
 
-Helpdesk multi-tenant untuk layanan pelanggan, semacam inbox bersama yang dipakai tim CS
-toko online. Contoh **proyek nyata** (flagship) di repo ini: satu aplikasi lengkap dengan
-struktur, pola, dan tes yang kami sarankan untuk layanan produksi.
+A multi-tenant helpdesk with AI reply drafts: a shared inbox for the support team of an online shop. It is the **flagship example** of this repository: one complete application, with the structure, patterns, and tests we recommend for a production service.
 
-- Tiap perusahaan (*tenant*) mendaftar, lalu menambah agen.
-- Pelanggan menulis lewat widget chat di situs perusahaan itu.
-- Agen membalas dari kotak masuk bersama.
-- Pesan muncul di kedua sisi seketika lewat WebSocket.
-- Tiap tenant punya basis pengetahuan (artikel). Dari artikel itu, AI menyusun **draf**
-  balasan yang di-stream ke agen. Agen membaca dan mengubahnya sebelum mengirim. Widget
-  juga menampilkan artikel yang relevan sebelum pelanggan mulai chat.
-- Balasan agen dikirim ke email pelanggan yang sudah meninggalkan halaman, lengkap dengan
-  tautan kembali ke percakapan. Pelanggan dan agen bisa mengirim gambar, dan thumbnail-nya
-  dibuat di latar belakang oleh *worker*.
-- Data satu tenant tidak pernah terlihat oleh tenant lain. Ini dijaga dua lapis: filter di
-  query dan *row-level security* PostgreSQL.
+- Each company (*tenant*) signs up, then adds agents.
+- Customers write through a chat widget on that company's site.
+- Agents reply from the shared inbox.
+- Messages appear on both sides instantly over WebSocket.
+- Each tenant has a knowledge base (articles). From those articles, AI writes a reply **draft** that is streamed to the agent. The agent reads and edits it before sending. The widget also shows relevant articles before the customer starts a chat.
+- An agent's reply is emailed to a customer who has left the page, with a link back to the conversation. Customers and agents can send images, and a *worker* makes the thumbnails in the background.
+- One tenant's data is never visible to another. This is enforced in two layers: filters in the queries and PostgreSQL *row-level security*.
 
-Package yang dipakai: [`web`](../../web), [`websocket`](../../websocket),
-[`postgres`](../../postgres) dengan pgvector, [`redis`](../../redis), [`jwt`](../../jwt),
-[`openai`](../../openai), [`smtp`](../../smtp), [`s3`](../../s3), [`image`](../../image), dan
-[`mcp`](../../mcp).
+Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`openai`](../../openai), [`smtp`](../../smtp), [`s3`](../../s3), [`image`](../../image), and [`mcp`](../../mcp).
 
-- Butuh **suraes 0.4 atau lebih baru** dan **PostgreSQL dengan pgvector**. Redis opsional.
-- **Jalan tanpa API key.** Mode bawaannya memakai model palsu yang deterministik.
-- Isinya mengikuti empat versi rencana flagship:
-  - v1: akun, percakapan, live;
-  - v2: basis pengetahuan dan draf AI;
-  - v3: worker, email, lampiran;
-  - v4: asisten AI lewat MCP, deploy dengan Docker + Caddy, uji beban.
-- Untuk belajar dan demo. Sebelum dipakai untuk data sungguhan, baca
-  [Batasan yang disengaja](#batasan-yang-disengaja).
+- Needs **suraes 0.4 or newer** and **PostgreSQL with pgvector**. Redis is optional.
+- **Runs without an API key.** The default mode uses a deterministic fake model.
+- It follows the four versions of the flagship plan:
+  - v1: accounts, conversations, live updates;
+  - v2: knowledge base and AI drafts;
+  - v3: worker, email, attachments;
+  - v4: AI assistant over MCP, deploy with Docker + Caddy, load test.
+- For learning and demos. Before using it for real data, read [Deliberate limits](#deliberate-limits).
 
-## Menjalankan
+## Run it
 
 ```sh
 docker compose -f ../compose.yaml up -d postgres redis    # image pgvector/pgvector:pg17
 export HELPDESK_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres
-export HELPDESK_JWT_SECRET=ganti-dengan-rahasia-minimal-32-karakter
+export HELPDESK_JWT_SECRET=replace-with-a-secret-of-at-least-32-characters
 
-suraes run -- migrate     # tabel dan policy; aman dijalankan berkali-kali
-suraes run -- seed        # tenant demo "Toko Contoh" + 4 artikel dari seed/articles
-suraes run                # = serve (dengan worker di dalamnya)
+suraes run -- migrate     # tables and policies; safe to run many times
+suraes run -- seed        # demo tenant "Example Shop" + 4 articles from seed/articles
+suraes run                # = serve (with the worker inside)
 ```
 
-- Kotak masuk agen: http://127.0.0.1:8080. Masuk sebagai `ana@toko.test` dengan kata sandi
-  `rahasia123`.
-- Halaman toko dengan widget: http://127.0.0.1:8080/widget.html?key=demo.
-- Buka keduanya berdampingan, lalu kirim pesan dari widget, misalnya *"Paling lambat berapa
-  hari retur bisa diajukan?"*. Di kotak masuk, klik **Draf AI**.
+- Agent inbox: http://127.0.0.1:8080. Sign in as `ana@shop.test` with password `secret123`.
+- Shop page with the widget: http://127.0.0.1:8080/widget.html?key=demo.
+- Open both side by side, then send a message from the widget, for example *"How many days after delivery can I return it?"*. In the inbox, click **AI draft**.
 
-Dengan model sungguhan:
+With a real model:
 
 ```sh
 HELPDESK_LLM=openai OPENAI_API_KEY=sk-… suraes run -- seed
 HELPDESK_LLM=openai OPENAI_API_KEY=sk-… suraes run
 ```
 
-Vektor dari model palsu dan dari model sungguhan tidak bisa dicampur. Kalau model diganti,
-mulai dari database kosong, atau tulis ulang artikelnya. Server lain yang memakai API OpenAI
-juga bisa (Ollama, vLLM, `suraes serve`): set `OPENAI_BASE_URL`, `HELPDESK_CHAT_MODEL`, dan
-`HELPDESK_EMBED_MODEL`. Model embedding-nya harus mendukung `dimensions=256`.
+Vectors from the fake model and from a real model cannot be mixed. If you switch models, start from an empty database, or write the articles again. Other servers that speak the OpenAI API work too (Ollama, vLLM, `suraes serve`): set `OPENAI_BASE_URL`, `HELPDESK_CHAT_MODEL`, and `HELPDESK_EMBED_MODEL`. The embedding model must support `dimensions=256`.
 
-Tanpa server email, email dicetak ke log. Untuk melihatnya seperti di kotak masuk sungguhan,
-pakai Mailpit:
+Without an email server, emails are printed to the log. To see them as in a real inbox, use Mailpit:
 
 ```sh
 docker compose -f ../compose.yaml up -d mailpit
 HELPDESK_SMTP_URL='smtp://127.0.0.1:1025?starttls=none' HELPDESK_EMAIL_DELAY=5 suraes run
-# email terlihat di http://127.0.0.1:8025
+# emails are visible at http://127.0.0.1:8025
 ```
 
-Untuk beberapa instance di belakang load balancer:
-- Set `HELPDESK_REDIS_URL`. Event lalu lewat Redis, sehingga agen di instance A melihat pesan
-  yang masuk ke instance B.
-- Simpan lampiran di S3 (`HELPDESK_S3_BUCKET`), bukan di folder lokal.
-- Jalankan worker sebagai proses tersendiri:
+For several instances behind a load balancer:
+- Set `HELPDESK_REDIS_URL`. Events then travel through Redis, so an agent on instance A sees a message that arrived at instance B.
+- Store attachments in S3 (`HELPDESK_S3_BUCKET`), not in a local folder.
+- Run the worker as a separate process:
 
 ```sh
 docker compose -f ../compose.yaml up -d s3
@@ -83,97 +65,83 @@ export HELPDESK_REDIS_URL=redis://127.0.0.1:6379 HELPDESK_S3_BUCKET=helpdesk HEL
 export S3_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio123
 HELPDESK_ADDR=127.0.0.1:8081 suraes run &
 HELPDESK_ADDR=127.0.0.1:8082 suraes run &
-suraes run -- worker &       # boleh lebih dari satu: job yang sama tidak pernah diambil dua kali
+suraes run -- worker &       # more than one is fine: the same job is never taken twice
 ```
 
-| Env | Bawaan | |
+## Configuration
+
+| Env | Default | |
 |---|---|---|
-| `HELPDESK_DATABASE_URL` | (wajib) | `postgres://…` |
-| `HELPDESK_JWT_SECRET` | (wajib) | Minimal 32 karakter |
+| `HELPDESK_DATABASE_URL` | (required) | `postgres://…` |
+| `HELPDESK_JWT_SECRET` | (required) | At least 32 characters |
 | `HELPDESK_ADDR` | `127.0.0.1:8080` | |
-| `HELPDESK_DB_POOL` | `16` | Koneksi per instance |
-| `HELPDESK_REDIS_URL` | kosong: satu instance | `redis://…` untuk beberapa instance |
-| `HELPDESK_TOKEN_TTL` | `43200` | Umur token, dalam detik |
-| `HELPDESK_LLM` | `fake` | `fake` atau `openai` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`) |
+| `HELPDESK_DB_POOL` | `16` | Connections per instance |
+| `HELPDESK_REDIS_URL` | empty: a single instance | `redis://…` for several instances |
+| `HELPDESK_TOKEN_TTL` | `43200` | Token lifetime, in seconds |
+| `HELPDESK_LLM` | `fake` | `fake` or `openai` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`) |
 | `HELPDESK_CHAT_MODEL`, `HELPDESK_EMBED_MODEL` | `gpt-4o-mini`, `text-embedding-3-small` | |
-| `HELPDESK_MIN_SCORE` | `0.15` (palsu), `0.3` (openai) | Kemiripan minimum agar pesan dianggap bisa dijawab |
-| `HELPDESK_WORKER` | `inline` | `inline`: `serve` juga menjalankan worker; `off`: hanya `helpdesk worker` |
-| `HELPDESK_SMTP_URL` | kosong: dicetak ke log | `smtp://user:pass@host:587` |
+| `HELPDESK_MIN_SCORE` | `0.15` (fake), `0.3` (openai) | Minimum similarity for a message to count as answerable |
+| `HELPDESK_WORKER` | `inline` | `inline`: `serve` also runs the worker; `off`: only `helpdesk worker` does |
+| `HELPDESK_SMTP_URL` | empty: printed to the log | `smtp://user:pass@host:587` |
 | `HELPDESK_MAIL_FROM` | `Helpdesk <helpdesk@localhost>` | |
-| `HELPDESK_EMAIL_DELAY` | `60` | Detik sebelum balasan agen diemail |
-| `HELPDESK_PUBLIC_URL` | `http://` + `HELPDESK_ADDR` | Alamat tautan di email |
-| `HELPDESK_FILES` | `files` | Folder lampiran bila tanpa bucket |
-| `HELPDESK_S3_BUCKET` | kosong: folder | Bucket lampiran; plus `S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| `HELPDESK_EMAIL_DELAY` | `60` | Seconds before an agent's reply is emailed |
+| `HELPDESK_PUBLIC_URL` | `http://` + `HELPDESK_ADDR` | Base of the links in emails |
+| `HELPDESK_FILES` | `files` | Attachment folder when there is no bucket |
+| `HELPDESK_S3_BUCKET` | empty: folder | Attachment bucket; plus `S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 
-Semua pengaturan datang dari environment, tidak ada file konfigurasi. Build yang sama
-dipakai di laptop dan di produksi, dan rahasia tidak pernah tersimpan di repo.
+All settings come from the environment; there is no configuration file. The same build runs on a laptop and in production, and secrets are never stored in the repository.
 
-### Perintah
+### Commands
 
-| Perintah | Butuh | |
+| Command | Needs | |
 |---|---|---|
-| `helpdesk` atau `helpdesk serve` | database | API, kotak masuk, widget; plus worker bila `HELPDESK_WORKER=inline` |
-| `helpdesk worker` | database | Hanya menjalankan job |
-| `helpdesk migrate` | database | Menerapkan migrasi lalu berhenti (langkah deploy) |
-| `helpdesk seed` | database | Tenant demo dan artikelnya |
-| `helpdesk token EMAIL [HARI]` | database | Token agen untuk asisten (bawaan 30 hari) |
-| `helpdesk mcp` | `HELPDESK_URL`, `HELPDESK_TOKEN` | Server MCP lewat stdio, untuk asisten AI |
-| `helpdesk load URL [--customers N] [--seconds S] [--token T]` | helpdesk yang berjalan | Uji beban |
+| `helpdesk` or `helpdesk serve` | database | API, inbox, widget; plus the worker when `HELPDESK_WORKER=inline` |
+| `helpdesk worker` | database | Runs jobs only |
+| `helpdesk migrate` | database | Applies migrations, then exits (a deploy step) |
+| `helpdesk seed` | database | The demo tenant and its articles |
+| `helpdesk token EMAIL [DAYS]` | database | An agent token for the assistant (30 days by default) |
+| `helpdesk mcp` | `HELPDESK_URL`, `HELPDESK_TOKEN` | MCP server over stdio, for AI assistants |
+| `helpdesk load URL [--customers N] [--seconds S] [--token T]` | a running helpdesk | Load test |
 
-### Docker, Caddy, dan beberapa instance
+### Docker, Caddy, and several instances
 
-`deploy/compose.yaml` menjalankan semuanya seperti di produksi, tapi di satu mesin:
-- dua instance app di belakang Caddy;
-- satu worker;
-- PostgreSQL + pgvector, Redis, S3 (SeaweedFS), dan Mailpit.
+`deploy/compose.yaml` runs everything as in production, but on one machine:
+- two app instances behind Caddy;
+- one worker;
+- PostgreSQL + pgvector, Redis, S3 (SeaweedFS), and Mailpit.
 
 ```sh
-sh deploy/build.sh                                   # object file Linux untuk image
-docker compose -f deploy/compose.yaml up --build     # http://localhost:8080, email di :8025
-docker compose -f deploy/compose.yaml up --scale app=4   # lebih banyak instance
+sh deploy/build.sh                                   # Linux object file for the image
+docker compose -f deploy/compose.yaml up --build     # http://localhost:8080, email at :8025
+docker compose -f deploy/compose.yaml up --scale app=4   # more instances
 ```
 
-- **Image.** Satu image untuk semua perintah; yang membedakan hanya `command`.
-  `deploy/build.sh` meminta suraes mengompilasi untuk Linux (`--target aarch64-linux` atau
-  `x86_64-linux`, `--emit=obj`), lalu tahap pertama Dockerfile menautkannya dengan `cc`
-  dari image `gcc:14`. Image akhirnya `debian:trixie-slim`, Debian yang sama dengan
-  `gcc:14`, supaya versi glibc-nya cocok. Proses berjalan sebagai user non-root.
-- **Setup.** Service `setup` menjalankan `seed` sekali (migrasi + data demo). App dan
-  worker baru start setelah setup selesai.
-- **Caddy.** Caddy mencari semua container `app` lewat DNS (`dynamic a`), membagi request
-  secara round robin (WebSocket juga), dan melewati instance yang `/api/health`-nya gagal.
-  `flush_interval -1` memastikan draf AI (SSE) terkirim sepotong-sepotong. Untuk domain
-  sungguhan, ganti `:80` dengan nama domainnya, dan Caddy mengurus sertifikat HTTPS.
+- **Image.** One image for all commands; only the `command` differs. `deploy/build.sh` asks suraes to compile for Linux (`--target aarch64-linux` or `x86_64-linux`, `--emit=obj`), then the first stage of the Dockerfile links the result with `cc` from the `gcc:14` image. The final image is `debian:trixie-slim`, the same Debian as `gcc:14`, so the glibc versions match. The process runs as a non-root user.
+- **Setup.** The `setup` service runs `seed` once (migrations + demo data). The app and worker start only after setup finishes.
+- **Caddy.** Caddy finds all `app` containers through DNS (`dynamic a`), spreads requests round-robin (WebSocket too), and skips instances whose `/api/health` fails. `flush_interval -1` makes sure AI drafts (SSE) are sent piece by piece. For a real domain, replace `:80` with the domain name and Caddy handles the HTTPS certificate.
 
-### Asisten AI di komputer agen (MCP)
+### An AI assistant on the agent's computer (MCP)
 
-`helpdesk mcp` memberi asisten seperti Claude Code, Claude Desktop, atau IDE akses ke
-kotak masuk lewat MCP.
-- **Tool baca:** `daftar_percakapan`, `baca_percakapan`, `cari_artikel`.
-- **Tool ubah:** `balas`, `ubah_status`. Klien MCP meminta persetujuan orangnya sebelum
-  memanggil tool yang mengubah.
-- **Lainnya:** resource `helpdesk://artikel` dan prompt `ringkas_antrean`.
+`helpdesk mcp` gives an assistant such as Claude Code, Claude Desktop, or an IDE access to the inbox over MCP.
+- **Read tools:** `list_conversations`, `read_conversation`, `search_articles`.
+- **Write tools:** `reply`, `set_status`. An MCP client asks the person for approval before calling a tool that changes things.
+- **Also:** the resource `helpdesk://articles` and the prompt `summarize_queue`.
 
 ```sh
-helpdesk token ana@toko.test 30        # dijalankan oleh pengelola server
+helpdesk token ana@shop.test 30        # run by whoever manages the server
 claude mcp add helpdesk -e HELPDESK_URL=https://help.example.com -e HELPDESK_TOKEN=eyJ… \
-    -- /path/ke/helpdesk mcp
+    -- /path/to/helpdesk mcp
 ```
 
-Server MCP ini **klien dari API HTTP**, bukan dari database. Ia hanya bisa melakukan apa
-yang boleh dilakukan agen pemilik token (tenant dan peran tetap berlaku), dan komputer
-agen tidak menyimpan password database.
+This MCP server is a **client of the HTTP API**, not of the database. It can do only what the agent who owns the token may do (tenant and role still apply), and the agent's computer holds no database password.
 
-### Uji beban
+### Load test
 
 ```sh
-helpdesk load http://localhost:8080 --customers 30 --seconds 10 --token "$(helpdesk token ana@toko.test 1)"
+helpdesk load http://localhost:8080 --customers 30 --seconds 10 --token "$(helpdesk token ana@shop.test 1)"
 ```
 
-Setiap pelanggan membuka percakapan lewat widget, lalu menulis dan membaca bergantian
-sampai waktunya habis. Dengan `--token`, satu koneksi live agen menghitung event yang
-sampai. Hasil di laptop Apple Silicon, dengan compose di atas (2 instance, Caddy, Redis,
-semuanya di Docker pada mesin yang sama):
+Each customer opens a conversation through the widget, then writes and reads in turn until time runs out. With `--token`, one live agent connection counts the events that arrive. Results on an Apple Silicon laptop, with the compose setup above (2 instances, Caddy, Redis, all in Docker on the same machine):
 
 ```
 30 customers for 10.5 s against http://127.0.0.1:8080
@@ -184,290 +152,220 @@ semuanya di Docker pada mesin yang sama):
 36950 live events reached the inbox
 ```
 
-Beban terbagi rata ke dua instance (9.215 dan 9.245 pesan). Jumlah event live cocok
-dengan yang diharapkan: 30 percakapan baru + 18.460 pesan × 2 event (`message.created`
-dan `conversation.updated`). Artinya, setiap event sampai ke agen lewat Redis, dari
-instance mana pun asalnya. Angka ini contoh, bukan patokan: ukur di mesin dan deploy
-Anda sendiri.
+The load was split evenly across the two instances (9,215 and 9,245 messages). The number of live events matches what is expected: 30 new conversations + 18,460 messages × 2 events (`message.created` and `conversation.updated`). That means every event reached the agent through Redis, whichever instance it came from. These numbers are an example, not a benchmark: measure on your own machine and deployment.
 
 ## API
 
-Semua di bawah `/api`. Body dan jawaban berupa JSON, dan error berbentuk `{"error": "…"}`.
+Everything is under `/api`. Bodies and answers are JSON, and errors look like `{"error": "…"}`.
 
-| Method | Path | Siapa | |
+| Method | Path | Who | |
 |---|---|---|---|
-| `POST` | `/auth/signup` | publik | `{company, name, email, password}` → `{token, agent, tenant}`; pendaftar menjadi admin |
-| `POST` | `/auth/login` | publik | `{email, password}` → `{token, agent, tenant}` |
-| `GET` | `/me` | agen | Agen dan tenant-nya |
-| `GET`, `POST` | `/agents` | agen; `POST` khusus admin | Tim; `{name, email, password, role}` |
-| `GET` | `/conversations?status=` | agen | Kotak masuk, terbaru dulu |
-| `GET` | `/conversations/:id` | agen | `{conversation, messages}` |
-| `POST` | `/conversations/:id/messages` | agen | `{body}`; agen pertama yang membalas menjadi penanggung jawab |
-| `PATCH` | `/conversations/:id` | agen | `{status?, assigneeId?}` |
-| `POST` | `/widget/:key/conversations` | publik (kunci widget) | `{name, email, message}` → `{thread, token}` |
-| `GET` | `/widget/conversation` | pelanggan | Percakapannya sendiri |
-| `POST` | `/widget/conversation/messages` | pelanggan | `{body}` |
-| `GET` | `/live?token=` | agen, pelanggan | WebSocket; event `{kind, conversation, data}` |
-| `GET`, `POST` | `/articles` | agen | Basis pengetahuan; `{title, body}` (Markdown, dipotong per `##`) |
+| `POST` | `/auth/signup` | public | `{company, name, email, password}` → `{token, agent, tenant}`; the signer becomes admin |
+| `POST` | `/auth/login` | public | `{email, password}` → `{token, agent, tenant}` |
+| `GET` | `/me` | agent | The agent and their tenant |
+| `GET`, `POST` | `/agents` | agent; `POST` admin only | The team; `{name, email, password, role}` |
+| `GET` | `/conversations?status=` | agent | The inbox, newest first |
+| `GET` | `/conversations/:id` | agent | `{conversation, messages}` |
+| `POST` | `/conversations/:id/messages` | agent | `{body}`; the first agent to reply becomes the assignee |
+| `PATCH` | `/conversations/:id` | agent | `{status?, assigneeId?}` |
+| `POST` | `/widget/:key/conversations` | public (widget key) | `{name, email, message}` → `{thread, token}` |
+| `GET` | `/widget/conversation` | customer | Their own conversation |
+| `POST` | `/widget/conversation/messages` | customer | `{body}` |
+| `GET` | `/live?token=` | agent, customer | WebSocket; events `{kind, conversation, data}` |
+| `GET`, `POST` | `/articles` | agent | The knowledge base; `{title, body}` (Markdown, split at each `##`) |
 | `DELETE` | `/articles/:id` | admin | |
-| `GET` | `/articles/search?q=` | agen | `{sources, nearest, answerable}` |
-| `GET` | `/drafts/:conversation?token=` | agen | Server-sent events: `sources`, `piece`…, lalu `done` (`true`/`false`) atau `error` |
-| `GET` | `/help/:key?q=` | publik (kunci widget) | Artikel yang cukup dekat dengan pertanyaan, atau `[]` |
-| `GET` | `/attachments?conversation=` | agen, pelanggan | Lampiran percakapan; pelanggan selalu mendapat percakapannya sendiri |
-| `POST` | `/attachments?conversation=` | agen, pelanggan | `multipart/form-data`, field `file`: PNG, JPEG, atau GIF, maks. 5 MB |
-| `GET` | `/attachments/:id`, `/attachments/:id/thumb` | agen, pelanggan (`?token=` untuk `<img>`) | Byte gambar; thumbnail JPEG 320 px setelah worker selesai, sebelumnya aslinya |
-| `GET` | `/health` | publik | |
+| `GET` | `/articles/search?q=` | agent | `{sources, nearest, answerable}` |
+| `GET` | `/drafts/:conversation?token=` | agent | Server-sent events: `sources`, `piece`…, then `done` (`true`/`false`) or `error` |
+| `GET` | `/help/:key?q=` | public (widget key) | Articles close enough to the question, or `[]` |
+| `GET` | `/attachments?conversation=` | agent, customer | The conversation's attachments; a customer always gets their own conversation |
+| `POST` | `/attachments?conversation=` | agent, customer | `multipart/form-data`, field `file`: PNG, JPEG, or GIF, max. 5 MB |
+| `GET` | `/attachments/:id`, `/attachments/:id/thumb` | agent, customer (`?token=` for `<img>`) | Image bytes; a 320 px JPEG thumbnail once the worker is done, the original before that |
+| `GET` | `/health` | public | |
 
-Status percakapan dihitung dari siapa yang terakhir menulis:
+A conversation's status follows from who wrote last:
 
-- pelanggan menulis → `open` (giliran agen);
-- agen membalas → `pending` (menunggu pelanggan);
-- `resolved` hanya diset oleh agen, dan pesan baru dari pelanggan membukanya lagi.
+- the customer writes → `open` (the agent's turn);
+- an agent replies → `pending` (waiting for the customer);
+- `resolved` is set only by an agent, and a new message from the customer reopens it.
 
-Aturan ini ada di `modules/conversations/model.sur` dan dites tanpa database.
+This rule lives in `modules/conversations/model.sur` and is tested without a database.
 
-## Struktur
+## Project structure
 
 ```
 helpdesk/
 ├── suraes.toml
-├── migrations/                  SQL berurutan, dijalankan saat start dan oleh `migrate`
+├── migrations/                  ordered SQL, run at start and by `migrate`
 │   ├── 001_accounts.up.sql      tenants, agents
 │   ├── 002_conversations.up.sql customers, conversations, messages
 │   ├── 003_row_level_security.up.sql
 │   ├── 004_knowledge.up.sql     articles, chunks (vector + tsvector), RLS
 │   └── 005_jobs_and_attachments.up.sql
-├── seed/articles/               artikel demo (Markdown)
-├── eval/questions.tsv           eval set: pesan pelanggan → artikel yang seharusnya ditemukan
-├── public/                      kotak masuk, artikel, demo widget (HTML + JS biasa)
+├── seed/articles/               demo articles (Markdown)
+├── eval/questions.tsv           eval set: customer message → the article that should be found
+├── public/                      inbox, articles, widget demo (plain HTML + JS)
 ├── deploy/                      Dockerfile, compose.yaml, Caddyfile, build.sh
 ├── src/
-│   ├── main.sur                 composition root + subcommand serve | worker | migrate | seed
-│   ├── app.sur                  merakit semua service dan route menjadi satu web.App
-│   ├── worker.sur               menjalankan job: klaim, jalankan, ulangi bila gagal
-│   ├── load.sur                 `helpdesk load`: uji beban
-│   ├── assistant/               `helpdesk mcp`: api.sur (klien HTTP) + server.sur (tool MCP)
-│   ├── seed.sur                 data demo
-│   ├── platform/                hal teknis yang dipakai semua modul
+│   ├── main.sur                 composition root + subcommands serve | worker | migrate | seed
+│   ├── app.sur                  wires all services and routes into one web.App
+│   ├── worker.sur               runs jobs: claim, run, retry on failure
+│   ├── load.sur                 `helpdesk load`: the load test
+│   ├── assistant/               `helpdesk mcp`: api.sur (HTTP client) + server.sur (MCP tools)
+│   ├── seed.sur                 demo data
+│   ├── platform/                technical concerns shared by all modules
 │   │   ├── config.sur           env → Config
-│   │   ├── errors.sur           AppError dan pemetaannya ke HTTP
-│   │   ├── db.sur               Db.tenant / Db.system (transaksi + RLS)
-│   │   ├── auth.sur             token, peran, middleware, Caller
+│   │   ├── errors.sur           AppError and its mapping to HTTP
+│   │   ├── db.sur               Db.tenant / Db.system (transaction + RLS)
+│   │   ├── auth.sur             tokens, roles, middleware, Caller
 │   │   ├── events.sur           Event, Bus, Hub, MemoryBus
-│   │   ├── redis_bus.sur        Bus lewat Redis pub/sub
-│   │   ├── llm.sur              port Llm (embed, answer) + FakeLlm
-│   │   ├── openai_llm.sur       Llm lewat pkg.openai
-│   │   ├── text.sur             kata dan vektor
-│   │   ├── jobs.sur             antrean job di PostgreSQL (outbox)
-│   │   ├── mail.sur             port Mailer + LogMailer, MemoryMailer
-│   │   ├── smtp_mailer.sur      Mailer lewat pkg.smtp
-│   │   ├── files.sur            port Files + DiskFiles, MemoryFiles
-│   │   └── s3_files.sur         Files lewat pkg.s3
-│   └── modules/                 satu folder per bagian bisnis
+│   │   ├── redis_bus.sur        Bus over Redis pub/sub
+│   │   ├── llm.sur              Llm port (embed, answer) + FakeLlm
+│   │   ├── openai_llm.sur       Llm through pkg.openai
+│   │   ├── text.sur             words and vectors
+│   │   ├── jobs.sur             job queue in PostgreSQL (outbox)
+│   │   ├── mail.sur             Mailer port + LogMailer, MemoryMailer
+│   │   ├── smtp_mailer.sur      Mailer through pkg.smtp
+│   │   ├── files.sur            Files port + DiskFiles, MemoryFiles
+│   │   └── s3_files.sur         Files through pkg.s3
+│   └── modules/                 one folder per business area
 │       ├── accounts/            model · store · service · routes
-│       ├── conversations/       model · store · service · routes · jobs (email balasan)
+│       ├── conversations/       model · store · service · routes · jobs (reply email)
 │       ├── knowledge/           model · chunk · store · service · routes
 │       ├── attachments/         model · store · service · routes · jobs (thumbnail)
 │       └── live/                routes (WebSocket)
 ├── tests/
-│   ├── rules_test.sur           aturan bisnis murni
-│   ├── flow_test.sur            alur lewat HTTP, Postgres sungguhan
-│   ├── tenancy_test.sur         isolasi tenant, termasuk RLS
-│   ├── live_test.sur            WebSocket ujung ke ujung, Redis antar instance
-│   ├── knowledge_test.sur       eval set, draf, widget, isolasi artikel
-│   ├── openai_test.sur          adapter OpenAI terhadap mock pkg.openai
-│   ├── jobs_test.sur            email, retry, lease, lampiran + thumbnail
-│   ├── adapters_test.sur        satu kontrak Files (memori, folder, S3) + SMTP
-│   └── assistant_test.sur       klien MCP → server MCP → API sungguhan; uji beban
+│   ├── rules_test.sur           pure business rules
+│   ├── flow_test.sur            flows over HTTP, real Postgres
+│   ├── tenancy_test.sur         tenant isolation, including RLS
+│   ├── live_test.sur            WebSocket end to end, Redis between instances
+│   ├── knowledge_test.sur       eval set, drafts, widget, article isolation
+│   ├── openai_test.sur          the OpenAI adapter against the pkg.openai mock
+│   ├── jobs_test.sur            email, retry, lease, attachments + thumbnails
+│   ├── adapters_test.sur        one Files contract (memory, folder, S3) + SMTP
+│   └── assistant_test.sur       MCP client → MCP server → real API; load test
 └── smoke.sh
 ```
 
-Ini **modular monolith**: satu program dan satu database, dibagi per bagian bisnis
-(`modules/`), bukan per lapisan teknis. Tiap modul memiliki empat file dengan peran tetap:
+This is a **modular monolith**: one program and one database, divided by business area (`modules/`), not by technical layer. Each module has four files with fixed roles:
 
-| File | Isi | Boleh tahu |
+| File | Contents | May know about |
 |---|---|---|
-| `model.sur` | Tipe dan aturan murni (status, validasi) | tidak ada I/O |
-| `store.sur` | SQL modul ini; fungsi yang menerima `postgres.Client` | database |
-| `service.sur` | Use case: izin, transaksi, event | model, store, platform |
+| `model.sur` | Types and pure rules (status, validation) | no I/O |
+| `store.sur` | This module's SQL; functions that take a `postgres.Client` | the database |
+| `service.sur` | Use cases: permissions, transactions, events | model, store, platform |
 | `routes.sur` | HTTP ↔ service | web, service |
 
-Modul tidak membaca tabel modul lain. `conversations` memanggil `Accounts`, tidak
-langsung ke query `agents`. `knowledge` mengambil pesan pelanggan lewat
-`Conversations.thread`, sehingga izin yang sama ikut berlaku. Kalau suatu saat satu modul perlu dipisah menjadi layanan
-sendiri, batasnya sudah ada.
+A module does not read another module's tables. `conversations` calls `Accounts`, not the `agents` queries directly. `knowledge` gets the customer's message through `Conversations.thread`, so the same permissions apply. If one module ever has to become a service of its own, the boundary is already there.
 
-Untuk proyek yang lebih kecil, struktur `notes-service` (folder per lapisan) lebih cocok.
-Folder per modul baru terasa manfaatnya setelah ada beberapa bagian bisnis.
+For a smaller project, the structure of `notes-service` (one folder per layer) fits better. A folder per module only pays off once there are several business areas.
 
-## Pola yang dipakai
+## How it works
 
-**Dua dinding antar tenant.** Setiap query sudah menulis `where tenant_id = $1`. Itu dinding
-pertama. Dinding kedua ada di `Db.tenant`:
+**Two walls between tenants.** Every query already says `where tenant_id = $1`. That is the first wall. The second is in `Db.tenant`:
 
-- tiap request dijalankan dalam satu transaksi dengan `set local role helpdesk_app`;
-- `app.tenant_id` diset di transaksi itu;
-- policy di migrasi 003 menyembunyikan semua baris tenant lain dari role tersebut.
+- each request runs in one transaction with `set local role helpdesk_app`;
+- `app.tenant_id` is set in that transaction;
+- the policies in migration 003 hide every other tenant's rows from that role.
 
-Jadi query yang lupa filternya tetap hanya melihat data tenant sendiri.
-`tenancy_test.sur` membuktikannya dengan query tanpa `where`. Ada beberapa hal yang perlu
-diketahui:
+So a query that forgets its filter still sees only its own tenant's data. `tenancy_test.sur` proves it with a query that has no `where`. A few things to know:
 
-- Pemilik tabel dan superuser **tidak** terikat RLS. Karena itu, policy hanya berlaku untuk
-  role `helpdesk_app`, dan aplikasi selalu berpindah ke role itu.
-- `Db.system` (tanpa pindah role) hanya dipakai untuk yang terjadi sebelum tenant diketahui:
-  mendaftar, masuk, dan mencari tenant dari kunci widget.
-- `set local` dan `set_config(…, true)` hanya berlaku untuk transaksi itu, jadi koneksi yang
-  kembali ke pool bersih.
+- Table owners and superusers are **not** bound by RLS. That is why the policies apply only to the role `helpdesk_app`, and the application always switches to it.
+- `Db.system` (without switching role) is used only for what happens before the tenant is known: signing up, signing in, and looking up a tenant from a widget key.
+- `set local` and `set_config(…, true)` last only for that transaction, so a connection returned to the pool is clean.
 
-**Peran dari token, bukan dari body.** Middleware `authenticated(tokens, roles)` memeriksa
-JWT dan menaruh `Caller {id, tenant, role, conversation}` di request. Service hanya menerima
-`Caller` dan tidak pernah membaca `tenant_id` dari body. Token pelanggan terikat ke satu
-percakapan, dan dari situlah widget tahu percakapan mana yang miliknya.
+**Role from the token, not from the body.** The `authenticated(tokens, roles)` middleware checks the JWT and puts `Caller {id, tenant, role, conversation}` on the request. Services take only a `Caller` and never read `tenant_id` from a body. A customer token is bound to one conversation, which is how the widget knows which conversation is theirs.
 
-**Event setelah commit.** Service menulis ke database dalam transaksi. Setelah commit
-berhasil, service memberi tahu `Bus`. Event tidak pernah mengabarkan sesuatu yang
-akhirnya di-rollback.
+**Events after commit.** A service writes to the database in a transaction. Once the commit succeeds, the service tells the `Bus`. An event never announces something that ended up rolled back.
 
-**Bus dan Hub.**
-- `Hub` menyimpan koneksi live milik *instance ini*: agen melihat semua percakapan
-  tenant-nya, pelanggan hanya percakapannya.
-- `Bus` adalah protokol dengan dua implementasi. `MemoryBus` langsung ke Hub (satu
-  instance). `RedisBus` mengirim lewat pub/sub, lalu tiap instance meneruskan ke Hub-nya.
-- Kode service sama persis di kedua mode. Pilihannya dibuat sekali, di `main.sur`.
+**Bus and Hub.**
+- `Hub` holds the live connections of *this instance*: an agent sees all conversations of their tenant, a customer only their own.
+- `Bus` is a protocol with two implementations. `MemoryBus` goes straight to the Hub (a single instance). `RedisBus` sends through pub/sub, and each instance forwards to its own Hub.
+- The service code is exactly the same in both modes. The choice is made once, in `main.sur`.
 
-**WebSocket satu arah.** Pesan dikirim lewat HTTP biasa (`POST …/messages`), yang punya
-validasi, status code, dan log. Socket `/api/live` hanya membawa kabar dari server ke
-browser, dan browser lalu memuat ulang yang perlu. Ini lebih sederhana daripada protokol
-dua arah, dan reconnect cukup dengan membuka socket lagi.
+**One-way WebSocket.** Messages are sent over plain HTTP (`POST …/messages`), which has validation, status codes, and logs. The `/api/live` socket only carries news from the server to the browser, and the browser then reloads what it needs. This is simpler than a two-way protocol, and reconnecting is just opening the socket again.
 
-**Satu binary, beberapa perintah.** `helpdesk migrate` dipakai di langkah deploy,
-`helpdesk seed` untuk demo, `helpdesk worker` untuk job, dan `helpdesk` (serve) untuk server.
-Image dan konfigurasinya sama; yang berbeda hanya perintahnya. Migrasi juga jalan saat
-start, di bawah advisory lock, sehingga beberapa instance boleh start bersamaan.
+**One binary, several commands.** `helpdesk migrate` is for the deploy step, `helpdesk seed` for the demo, `helpdesk worker` for jobs, and `helpdesk` (serve) for the server. The image and configuration are the same; only the command differs. Migrations also run at start, under an advisory lock, so several instances may start at the same time.
 
-**AI menyusun draf, manusia yang mengirim.** Model tidak pernah menulis langsung ke
-pelanggan.
-- `/api/drafts/:id` menulis draf dari artikel tenant ke kotak balasan agen. Agen
-  membacanya, mengubahnya, lalu mengirim lewat route biasa.
-- Kalau tidak ada bagian artikel yang cukup dekat (`HELPDESK_MIN_SCORE`), model **tidak
-  dipanggil**. Agen menerima teks tetap: belum ada artikel untuk ini.
+**AI drafts, humans send.** The model never writes to a customer directly.
+- `/api/drafts/:id` writes a draft from the tenant's articles into the agent's reply box. The agent reads it, edits it, and sends it through the normal route.
+- If no article section is close enough (`HELPDESK_MIN_SCORE`), the model is **not called**. The agent gets a fixed text: no article answers this yet.
 
-Ini titik awal yang aman untuk AI di layanan pelanggan: salah jawab tidak sampai ke
-pelanggan, dan kesenjangan basis pengetahuan jadi terlihat.
+This is a safe starting point for AI in customer support: a wrong answer never reaches the customer, and gaps in the knowledge base become visible.
 
-**Pencarian hibrida.** Pencarian menggabungkan dua daftar dengan *reciprocal rank fusion*
-(skor 1/(60 + peringkat)):
-- kedekatan vektor (pgvector, HNSW), untuk parafrase;
-- kecocokan kata (tsvector, GIN), untuk nama, angka, dan kode yang kabur di vektor.
+**Hybrid search.** The search merges two lists with *reciprocal rank fusion* (score 1/(60 + rank)):
+- vector closeness (pgvector, HNSW), for paraphrases;
+- word match (tsvector, GIN), for names, numbers, and codes that blur in a vector.
 
-Urutannya dibuat deterministik agar hasil tes stabil.
+The order is made deterministic so test results are stable.
 
-**HNSW dan tenant.** Satu index HNSW dipakai bersama semua tenant. Tanpa *iterative scan*,
-index memberi 40 tetangga terdekat dari **semua** tenant, lalu filter `tenant_id` membuang
-yang bukan milik tenant ini. Hasilnya bisa kosong untuk tenant kecil. Kami mengukurnya: 0
-dari 8 baris untuk tenant dengan 1 bagian di antara 1000. Karena itu `store.nearest`
-menjalankan `set local hnsw.iterative_scan = strict_order` (pgvector 0.8+).
+**HNSW and tenants.** One HNSW index is shared by all tenants. Without *iterative scan*, the index returns the 40 nearest neighbors from **all** tenants, and then the `tenant_id` filter drops the ones that are not this tenant's. The result can be empty for a small tenant. We measured it: 0 of 8 rows for a tenant with 1 section among 1,000. That is why `store.nearest` runs `set local hnsw.iterative_scan = strict_order` (pgvector 0.8+).
 
-**Eval set dan model palsu.**
-- `eval/questions.tsv` berisi 13 pesan yang bisa dijawab dan 3 yang tidak.
-- `knowledge_test.sur` memeriksa bahwa setiap pesan menemukan artikel yang benar, atau
-  ditolak.
-- Ambang 0,15 untuk model palsu dipilih dari eval ini: skor tertinggi untuk pesan yang tidak
-  bisa dijawab adalah 0,11, dan skor terendah untuk yang bisa dijawab adalah 0,19.
-- Ukur ulang dengan model sungguhan sebelum mengubah `HELPDESK_MIN_SCORE`.
+**Eval set and the fake model.**
+- `eval/questions.tsv` holds 13 answerable messages and 3 that are not.
+- `knowledge_test.sur` checks that every message finds the right article, or is rejected.
+- The 0.15 threshold for the fake model was chosen from this eval: the highest score for an unanswerable message is 0.10, and the lowest for an answerable one is 0.21.
+- Measure again with a real model before changing `HELPDESK_MIN_SCORE`.
 
-**Antrean di PostgreSQL, bukan broker.** Pekerjaan lambat (email, thumbnail) ditulis
-sebagai baris `jobs`, **di transaksi yang sama** dengan perubahan yang memicunya (pola
-*transactional outbox*):
-- balasan yang batal (rollback) tidak pernah mengirim email;
-- balasan yang tersimpan tidak pernah kehilangan email-nya.
+**A queue in PostgreSQL, not a broker.** Slow work (email, thumbnails) is written as `jobs` rows **in the same transaction** as the change that triggers it (the *transactional outbox* pattern):
+- a reply that is rolled back never sends an email;
+- a reply that is saved never loses its email.
 
-Worker mengambil job dengan `for update skip locked` dan sebuah *lease*. Beberapa worker
-tidak pernah mengambil job yang sama, dan job milik worker yang mati diambil lagi setelah
-lease-nya habis. Kalau job gagal, ia dicoba lagi setelah 2, 4, 8, … detik, sampai 6 kali.
-Setelah itu job disimpan dengan `failed_at` dan `last_error`, dan `/api/health`
-melaporkannya.
+A worker takes jobs with `for update skip locked` and a *lease*. Several workers never take the same job, and a job owned by a dead worker is picked up again once its lease runs out. A failing job is retried after 2, 4, 8, … seconds, up to 6 times. After that the job is kept with `failed_at` and `last_error`, and `/api/health` reports it.
 
-Kenapa tidak NATS atau RabbitMQ? Job tetap harus ditulis di transaksi database (outbox).
-Broker hanya menambah satu server dan satu proses pemindah dari outbox ke broker. Pada skala
-ini, PostgreSQL sudah cukup. Broker baru layak dipakai saat banyak layanan lain perlu
-mendengar event yang sama (lihat cookbook [nats](../../nats) dan [amqp](../../amqp)).
+Why not NATS or RabbitMQ? The job still has to be written in the database transaction (outbox). A broker only adds one more server and one more process to move jobs from the outbox to the broker. At this scale, PostgreSQL is enough. A broker becomes worth it when many other services need to hear the same events (see the [nats](../../nats) and [amqp](../../amqp) cookbooks).
 
-**Job harus aman dijalankan dua kali.** Lease bisa habis di tengah pekerjaan, jadi setiap
-handler memeriksa dulu apakah pekerjaannya masih perlu: thumbnail yang sudah ada dilewati.
-Email balasan ditunda (`HELPDESK_EMAIL_DELAY`) dan dibatalkan kalau sudah ada pesan
-sesudahnya. Pelanggan yang membalas berarti sudah membaca, dan rentetan balasan agen hanya
-menghasilkan satu email.
+**Jobs must be safe to run twice.** A lease can expire in the middle of the work, so every handler first checks whether the work is still needed: a thumbnail that already exists is skipped. The reply email is delayed (`HELPDESK_EMAIL_DELAY`) and cancelled if a later message exists. A customer who replied has evidently read it, and a run of agent replies produces only one email.
 
-**Gagal sementara vs gagal permanen.** Server email atau S3 yang mati layak dicoba lagi.
-Gambar yang rusak tidak akan pulih, jadi job thumbnail mencatatnya lalu selesai, dan
-gambar asli tetap ditampilkan. `smoke.sh` menemukan kasus ini: PNG dengan checksum salah
-lolos dari `sniff` (yang hanya membaca header), lalu dicoba ulang tanpa henti.
+**Transient vs permanent failure.** A dead email or S3 server deserves a retry. A corrupt image will never recover, so the thumbnail job records it and finishes, and the original image is shown. `smoke.sh` found this case: a PNG with a wrong checksum passes `sniff` (which reads only the header), and was then retried without end.
 
-**File yang tidak dipercaya.**
-- Jenis file ditentukan dari isinya (`image.sniff`), bukan dari nama atau content-type
-  kiriman browser.
-- Jumlah piksel dibatasi, untuk menahan *decompression bomb*.
-- Nama file dibersihkan dari path.
-- Key penyimpanan acak.
-- File disajikan dengan `x-content-type-options: nosniff`.
-- Akses selalu lewat aplikasi, dengan izin yang sama seperti membaca percakapan.
+**Untrusted files.**
+- The file type is decided from its content (`image.sniff`), not from the name or the content-type the browser sent.
+- The pixel count is limited, to stop *decompression bombs*.
+- The file name is stripped of any path.
+- The storage key is random.
+- Files are served with `x-content-type-options: nosniff`.
+- Access always goes through the application, with the same permissions as reading the conversation.
 
-**Token di fragment URL.** Tautan di email berbentuk `…/widget.html?key=demo#token=…`.
-Bagian setelah `#` tidak pernah dikirim browser ke server, jadi token tidak tercatat di log
-server atau proxy.
+**Token in the URL fragment.** The link in an email looks like `…/widget.html?key=demo#token=…`. The part after `#` is never sent by the browser to the server, so the token does not appear in server or proxy logs.
 
-**Error terpusat.** Service mengembalikan `AppError` (`notFound`, `forbidden`, `invalid`, …).
-Hanya `errors.sur` yang tahu status HTTP-nya. Error database menjadi 500 tanpa teksnya,
-dan teks itu hanya masuk ke log.
+**Centralized errors.** Services return `AppError` (`notFound`, `forbidden`, `invalid`, …). Only `errors.sur` knows the HTTP status. A database error becomes a 500 without its text, and the text goes only to the log.
 
-## Batasan yang disengaja
+## Deliberate limits
 
-Agar tetap terbaca, v1 belum memiliki:
+To stay readable, v1 does not have:
 
-- **Batas laju (rate limit) di widget.** Endpoint `/widget/:key/conversations` publik.
-  `web.Request` saat ini belum memberi alamat IP klien. Di produksi, pasang batas di proxy
-  depan (nginx, Caddy, Cloudflare).
-- **Kehadiran (siapa sedang online) dan indikator "sedang mengetik".**
-- **Antrean event yang terbatas.** Channel per koneksi tidak dibatasi. Browser yang sangat
-  lambat bisa menumpuk pesan di memori server.
-- **Event yang hilang saat koneksi putus.** Browser memuat ulang daftar setelah reconnect,
-  jadi tampilan tetap benar, tapi event di antaranya tidak diputar ulang.
-- **Pemberitahuan ke agen, unsubscribe, dan bounce email.** Hanya pelanggan yang menerima
-  email balasan.
-- **Pemindaian virus dan format lain selain gambar.**
-- **Worker terpisah tanpa Redis.** Event `attachment.ready` dari worker yang berjalan
-  sebagai proses lain hanya sampai ke browser lewat Redis. Tanpa Redis, thumbnail baru
-  muncul saat halaman dimuat ulang.
-- **Embedding di dalam request.** Menambah artikel memanggil model embedding saat itu juga.
-  Untuk artikel panjang atau impor massal, pekerjaan ini sebaiknya pindah ke antrean (v3).
-- **Prompt injection.** Isi artikel dan pesan pelanggan masuk ke prompt model sungguhan.
-  Draf tetap dibaca agen sebelum dikirim, tapi jangan beri model alat (*tool*) yang bisa
-  mengubah data tanpa pengawasan.
-- **Email masuk (membalas lewat email) dan SLA.**
-- **Mencabut token.** Token JWT, termasuk token asisten 30 hari, berlaku sampai
-  kedaluwarsa. Untuk mencabut semuanya, ganti `HELPDESK_JWT_SECRET`. Daftar token yang
-  bisa dicabut satu per satu adalah langkah berikutnya.
-- **Image tanpa compiler di dalamnya.** Sampai suraes dirilis untuk Linux, object file
-  dibuat di host (`deploy/build.sh`).
+- **Rate limiting on the widget.** The `/widget/:key/conversations` endpoint is public. `web.Request` does not yet expose the client IP address. In production, put the limit on the front proxy (nginx, Caddy, Cloudflare).
+- **Presence (who is online) and a "typing" indicator.**
+- **A bounded event queue.** The per-connection channel is unbounded. A very slow browser could pile up messages in server memory.
+- **Events lost when a connection drops.** The browser reloads the list after reconnecting, so the view stays correct, but the events in between are not replayed.
+- **Notifications to agents, unsubscribe, and email bounces.** Only customers receive reply emails.
+- **Virus scanning and formats other than images.**
+- **A separate worker without Redis.** The `attachment.ready` event from a worker running as another process reaches the browser only through Redis. Without Redis, the thumbnail appears only when the page is reloaded.
+- **Embedding inside the request.** Adding an article calls the embedding model right then. For long articles or bulk imports, this work should move to the queue (v3).
+- **Prompt injection.** Article text and customer messages go into a real model's prompt. The draft is still read by an agent before it is sent, but do not give the model tools that can change data without supervision.
+- **Inbound email (replying by email) and SLAs.**
+- **Token revocation.** JWT tokens, including the 30-day assistant token, are valid until they expire. To revoke all of them, change `HELPDESK_JWT_SECRET`. A list of tokens that can be revoked one by one is the next step.
+- **An image without a compiler in it.** Until suraes is released for Linux, the object file is built on the host (`deploy/build.sh`).
 
-## Tes
+## Tests
 
 ```sh
-suraes test                                                      # aturan murni saja
-PG_URL=postgres://postgres@127.0.0.1:5432/postgres suraes test   # + alur, tenant, live
-PG_URL=… REDIS_ADDR=127.0.0.1:6379 suraes test                   # + Redis antar instance
+suraes test                                                      # pure rules only
+PG_URL=postgres://postgres@127.0.0.1:5432/postgres suraes test   # + flows, tenants, live
+PG_URL=… REDIS_ADDR=127.0.0.1:6379 suraes test                   # + Redis between instances
 S3_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio123 \
-SMTP_URL='smtp://127.0.0.1:1025?starttls=none' suraes test        # + S3 dan SMTP sungguhan
-HELPDESK_DATABASE_URL=… sh smoke.sh                              # binary sungguhan + curl
+SMTP_URL='smtp://127.0.0.1:1025?starttls=none' suraes test        # + real S3 and SMTP
+HELPDESK_DATABASE_URL=… sh smoke.sh                              # the real binary + curl
 ```
 
-- Tes yang butuh database membuat schema sendiri (`hd_flow`, `hd_rls`, `hd_live`,
-  `hd_eval`, …) dan tidak menyentuh data lain. PostgreSQL-nya harus punya pgvector.
-- `openai_test.sur` menguji adapter OpenAI terhadap mock dari `pkg.openai`, tanpa jaringan
-  dan tanpa kunci.
-- `live_test.sur` menjalankan server di port acak dan membuka WebSocket sungguhan sebagai
-  agen dan pelanggan.
-- Tanpa `PG_URL`, tes-tes itu tidak melakukan apa pun, jadi `suraes test` tetap hijau di
-  laptop tanpa Postgres.
+- Tests that need a database create their own schemas (`hd_flow`, `hd_rls`, `hd_live`, `hd_eval`, …) and touch no other data. The PostgreSQL must have pgvector.
+- `openai_test.sur` tests the OpenAI adapter against the mock from `pkg.openai`, with no network and no key.
+- `live_test.sur` runs the server on a random port and opens real WebSockets as an agent and a customer.
+- Without `PG_URL`, those tests do nothing, so `suraes test` stays green on a laptop without Postgres.
+
+## Next steps
+
+- Add the limits above that matter to you, starting with rate limiting at the proxy and token revocation.
+- Move article embedding to the job queue for bulk imports.
+- Re-measure `HELPDESK_MIN_SCORE` with your real model and your own eval set.
+- Read the smaller examples first if this is too much at once; they are the steps that lead here.

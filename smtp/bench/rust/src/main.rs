@@ -8,7 +8,7 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, SmtpTransport, Tokio1E
 use std::sync::Arc;
 use std::time::Instant;
 
-const BODY_1K: &str = "Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan. Pesan ini diulang beberapa kali. Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan.";
+const BODY_1K: &str = "Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation. Thank you for reading this far, and have a pleasant day with everything going smoothly. This message is repeated a few times. Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation.";
 
 fn addr() -> (String, u16) {
     let a = std::env::var("SINK").unwrap_or("127.0.0.1:12525".into());
@@ -33,8 +33,8 @@ fn blob(n: usize) -> Vec<u8> {
 
 fn small(i: usize) -> Message {
     Message::builder()
-        .from("Ani <ani@example.com>".parse().unwrap())
-        .to("Budi <budi@example.org>".parse().unwrap())
+        .from("Alice <alice@example.com>".parse().unwrap())
+        .to("Bob <bob@example.org>".parse().unwrap())
         .subject(format!("Message {i}"))
         .header(ContentType::TEXT_PLAIN)
         .body(BODY_1K.to_string())
@@ -42,26 +42,26 @@ fn small(i: usize) -> Message {
 }
 
 fn rich(i: usize, att: &[u8]) -> Message {
-    let text = format!("Halo Budi,\n\nLaporan bulan ini ada di lampiran. Café ☕ dan teh – semuanya aman.\n{BODY_1K}");
-    let html = format!("<html><body><p>Halo <b>Budi</b>,</p><p>Laporan bulan ini ada di lampiran. Café ☕ dan teh – semuanya aman.</p><p>{BODY_1K}</p></body></html>");
+    let text = format!("Hello Bob,\n\nThis month's report is attached. Café ☕ and tea – all safe.\n{BODY_1K}");
+    let html = format!("<html><body><p>Hello <b>Bob</b>,</p><p>This month's report is attached. Café ☕ and tea – all safe.</p><p>{BODY_1K}</p></body></html>");
     Message::builder()
-        .from("Ani Putri <ani@example.com>".parse().unwrap())
-        .to("Budi <budi@example.org>".parse().unwrap())
-        .to("Citra <citra@example.org>".parse().unwrap())
-        .cc("dewi@example.org".parse().unwrap())
-        .subject(format!("Laporan bulan Desember – résumé {i}"))
+        .from("Alice Smith <alice@example.com>".parse().unwrap())
+        .to("Bob <bob@example.org>".parse().unwrap())
+        .to("Carol <carol@example.org>".parse().unwrap())
+        .cc("dave@example.org".parse().unwrap())
+        .subject(format!("December report – résumé {i}"))
         .multipart(
             MultiPart::mixed()
                 .multipart(MultiPart::alternative().singlepart(SinglePart::plain(text)).singlepart(SinglePart::html(html)))
-                .singlepart(Attachment::new("laporan.pdf".to_string()).body(att.to_vec(), ContentType::parse("application/pdf").unwrap())),
+                .singlepart(Attachment::new("report.pdf".to_string()).body(att.to_vec(), ContentType::parse("application/pdf").unwrap())),
         )
         .unwrap()
 }
 
 fn big_message(big: &[u8]) -> Message {
     Message::builder()
-        .from("ani@example.com".parse().unwrap())
-        .to("budi@example.org".parse().unwrap())
+        .from("alice@example.com".parse().unwrap())
+        .to("bob@example.org".parse().unwrap())
         .subject("10 MB")
         .multipart(
             MultiPart::mixed()

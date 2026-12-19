@@ -1,0 +1,134 @@
+// payments-webhook: receives the payment webhooks of a gateway, keeps orders up to date, and
+// tells other services through NATS JetStream.
+//
+//   serve (the default)        the webhook endpoint (and a relay, unless PAYMENTS_RELAY=off)
+//   relay                      only publishes the outbox
+//   migrate                    brings the database up to date and stops
+//   order INV AMOUNT         a new order waiting for payment (what a shop's checkout does)
+//   gateway URL INV AMOUNT [TYPE]  plays the gateway: a demo scenario, or one event of TYPE
+//   listen [--name N] [--subject S] [--limit N]  a service that listens (a durable consumer)
+//   dead                       the dead letters of the outbox
+//   retry [ID]                 sends a dead letter again (without ID: all of them)
+//
+//   PAYMENTS_DATABASE_URL=postgres://… PAYMENTS_WEBHOOK_SECRET=whsec_… NATS_URL=nats://… suraes run
+import std.io
+import std.time
+import std.crypto
+import pkg.nats
+import config
+import store
+import outbox
+import app
+import gateway
+import relay.{Relay}
+import publisher
+import publisher.{Publisher, LogPublisher, NatsPublisher, STREAM}
+
+/// Payment webhooks in, order changes out: payments-webhook COMMAND.
+@derive(Args)
+struct Opts {
+    /// For `listen`: the name of the durable consumer; it remembers where it was.
+    name: String = "example"
+    /// For `listen`: which subjects (payments.paid, payments.>, …).
+    subject: String = "payments.>"
+    /// For `listen`: stop after this many messages (0: never).
+    limit: Int = 0
+    /// The command and its arguments.
+    command: [String] = []
+}
+
+fun main() -> Result[(), Error] {
+    let opts = Opts.parse_args()
+    let args = opts.command
+    let command = args.first ?? "serve"
+    let cfg = config.load()?
+    if command == "gateway" {
+        let (some(url), some(invoice), some(amount)) = (args.get(1), args.get(2), args.get(3)) else {
+            return err(Error.msg("usage: payments-webhook gateway URL INV AMOUNT [TYPE]"))
+        }
+        let value = amount.parseInt()?
+        if let some(kind) = args.get(4) {
+            let (status, answer) = gateway.send(url, cfg.key, "msg_{crypto.hex(crypto.randomBytes(6))}", kind, invoice, value, "pay_{invoice}")?
+            print("{kind} -> {status} {answer}")
+            return ok(())
+        }
+        return gateway.scenario(url, cfg.key, invoice, value)
+    }
+    if command == "listen" {
+        return listen(cfg.natsUrl, opts)
+    }
+    if !["serve", "relay", "migrate", "order", "dead", "retry"].contains(command) {
+        return err(Error.msg("unknown command `{command}`: serve, relay, migrate, order, gateway, listen, dead or retry"))
+    }
+    let s = store.open(cfg.databaseUrl)?
+    when command {
+        "migrate" -> return ok(())
+        "order" -> {
+            let (some(invoice), some(amount)) = (args.get(1), args.get(2)) else {
+                return err(Error.msg("usage: payments-webhook order INV AMOUNT"))
+            }
+            s.create(invoice, amount.parseInt()?)?
+            print("order {invoice}: IDR {amount}, waiting for payment")
+            return ok(())
+        }
+        "dead" -> {
+            let rows = s.pool.with { c -> outbox.dead(c) }?
+            print("{rows.count} dead letters")
+            for r in rows {
+                print("  {r.id}  {r.subject}  {r.attempts} attempts  {r.lastError}")
+            }
+            return ok(())
+        }
+        "retry" -> {
+            let id = (args.get(1) ?? "0").parseInt()?
+            let n = s.pool.with { c -> outbox.revive(c, id) }?
+            print("{n} dead letters will be sent again")
+            return ok(())
+        }
+        else -> {}
+    }
+    let sink: any Publisher = if cfg.natsUrl.isEmpty { LogPublisher() } else { NatsPublisher(url=cfg.natsUrl) }
+    let r = Relay(store=s, publisher=sink)
+    if command == "relay" {
+        print("payments-webhook relay ({if cfg.natsUrl.isEmpty { "printed: NATS_URL is not set" } else { "to {cfg.natsUrl}" }})")
+        io.flush()
+        let _ = r.start()
+        loop {
+            time.sleep(3600.0)
+        }
+    }
+    if cfg.relay == "inline" {
+        let _ = r.start()
+    }
+    print("payments-webhook on http://{cfg.addr}/webhooks/payments ({if cfg.natsUrl.isEmpty { "changes printed" } else { "changes to NATS" }})")
+    io.flush()
+    app.build(s, cfg.key).listen(cfg.addr)
+}
+
+/// A service on the other side: hears the changes, does its work, acknowledges. A message
+/// not acknowledged (the service died halfway) comes again after 30 s: so its work must
+/// be safe to do twice, the `event` of a message tells one change from another.
+fun listen(url: String, opts: Opts) -> Result[(), Error] {
+    if url.isEmpty {
+        return err(Error.msg("NATS_URL is not set: nats://127.0.0.1:4222"))
+    }
+    let client = nats.connectUrl(url, name="payments-webhook-listen")?
+    defer {
+        client.close()
+    }
+    let js = client.jetStream()
+    let _ = js.addStream(STREAM, ["payments.>"], maxAge=7.0 * 86400.0)?
+    let _ = js.addConsumer(STREAM, opts.name, filter=opts.subject, ackWait=30.0, maxDeliver=10)?
+    print("listening to {opts.subject} as {opts.name}")
+    io.flush()
+    var heard = 0
+    while opts.limit == 0 || heard < opts.limit {
+        for m in js.fetch(STREAM, opts.name, batch=10, wait=5.0)? {
+            print("{m.subject} {m.text()}")
+            io.flush()
+            js.ack(m)?
+            heard += 1
+        }
+    }
+    ok(())
+}

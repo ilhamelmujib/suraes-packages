@@ -189,6 +189,52 @@ def root_banner(dark):
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
+# the example projects, from the first program to the flagship, with the packages each uses
+EXAMPLES = [
+    ("hello", "first web app", ["web"]),
+    ("uptime", "CLI monitor", ["yaml", "sqlite", "smtp"]),
+    ("notes-service", "REST API", ["web", "jwt", "postgres", "redis"]),
+    ("docs-qa", "RAG over your docs", ["web", "postgres", "openai"]),
+    ("payments-webhook", "webhook + outbox", ["web", "postgres", "nats"]),
+    ("shop-mcp", "MCP server", ["mcp", "sqlite"]),
+    ("helpdesk", "flagship", ["web", "websocket", "postgres", "redis", "openai", "s3"]),
+]
+
+
+def examples_banner(dark):
+    """The banner of examples/README.md: the headline on the left, the ladder of
+    projects on the right, each with the packages it uses."""
+    t = theme(dark)
+    W, H = 1280, 480
+    out = backdrop(W, H, t, 990, 130, 560)
+    out.append(mark(80, 78, 58, t))
+    out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
+    out.append(f'<text x="242" y="122" font-family="{MONO}" font-size="19" fill="{t["accent"]}">examples</text>')
+    words, y = headline(76, 234, ["Real projects,", "built with suraes."], t, size=60)
+    out += words
+    out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
+               f'From a first web app to a multi-tenant AI helpdesk.</text>')
+    out.append(f'<text x="80" y="{y + 40}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
+               f'Every one tested and run by CI.</text>')
+    x0, y0, rh, rw = 700, 40, 57, 540
+    for i, (name, what, pkgs) in enumerate(EXAMPLES):
+        yy = y0 + i * rh
+        flagship = i == len(EXAMPLES) - 1
+        out.append(f'<rect x="{x0}" y="{yy}" width="{rw}" height="{rh - 9}" rx="12" fill="{t["tile"]}" '
+                   f'fill-opacity="{t["tile_op"]}" stroke="{t["accent"] if flagship else "url(#edge)"}" '
+                   f'stroke-opacity="{0.7 if flagship else 1}" stroke-width="1.2"/>')
+        out.append(f'<text x="{x0 + 18}" y="{yy + 30}" font-family="{MONO}" font-size="13" fill="{t["accent"]}">{i:02d}</text>')
+        out.append(f'<text x="{x0 + 52}" y="{yy + 30}" font-family="{MONO}" font-size="17" '
+                   f'fill="{t["ink"]}">{esc(name)}</text>')
+        out.append(f'<text x="{x0 + 262}" y="{yy + 30}" font-family="{FONT}" font-size="14" '
+                   f'fill="{t["muted"]}">{esc(what)}</text>')
+        g = 30
+        for k, pkg in enumerate(reversed(pkgs)):
+            out.append(package_glyph(pkg, x0 + rw - 14 - (k + 1) * (g + 2), yy + (rh - 9 - g) / 2, g))
+    out.append('</svg>')
+    write(f"banner-examples-{'dark' if dark else 'light'}.svg", "\n".join(out))
+
+
 def icon(pkg):
     t = theme(False)
     out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">',

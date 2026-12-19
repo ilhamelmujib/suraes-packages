@@ -97,30 +97,30 @@ wait_for() {
 
 # a customer writes from the shop's site (widget key `demo`, from seed)
 TOKEN=
-call POST /widget/demo/conversations 201 '{"name": "Citra", "email": "citra@contoh.id", "message": "Paket saya belum sampai"}'
+call POST /widget/demo/conversations 201 '{"name": "Carol", "email": "carol@example.com", "message": "My parcel has not arrived"}'
 has '"status":"open"'
 CUSTOMER=$(token)
 ID=$(printf '%s' "$OUT" | sed -n 's/.*"conversation":{"id":\([0-9]*\).*/\1/p')
 [ -n "$ID" ] || fail "no conversation id in: $OUT"
-call POST /widget/nope/conversations 404 '{"name": "X", "email": "x@x.id", "message": "halo"}'
+call POST /widget/nope/conversations 404 '{"name": "X", "email": "x@x.test", "message": "hello"}'
 
 # an agent signs in, sees it, and answers: the conversation is theirs and pending
-call POST /auth/login 401 '{"email": "ana@toko.test", "password": "salah"}'
-call POST /auth/login 200 '{"email": "ana@toko.test", "password": "rahasia123"}'
+call POST /auth/login 401 '{"email": "ana@shop.test", "password": "wrong"}'
+call POST /auth/login 200 '{"email": "ana@shop.test", "password": "secret123"}'
 AGENT=$(token)
 TOKEN=$AGENT
 call GET /me 200
-has '"name":"Toko Contoh"'
+has '"name":"Example Shop"'
 call GET "/conversations?status=open" 200
-has "Paket saya belum sampai"
-call POST "/conversations/$ID/messages" 201 '{"body": "Kami cek dulu ya, Kak"}'
+has "My parcel has not arrived"
+call POST "/conversations/$ID/messages" 201 '{"body": "We will check right away"}'
 call GET "/conversations/$ID" 200
 has '"status":"pending"'
 has '"assigneeName":"Ana"'
 
 # the worker (inline) e-mails the reply, with a link back into the conversation
 i=0
-until grep -q "mail to Citra <citra@contoh.id>: Re: Paket saya belum sampai" "$WORK/log"; do
+until grep -q "mail to Carol <carol@example.com>: Re: My parcel has not arrived" "$WORK/log"; do
     i=$((i + 1))
     [ $i -lt 50 ] || fail "the reply was not e-mailed"
     sleep 0.1
@@ -143,8 +143,8 @@ curl -sf "$API/attachments/$(printf '%s' "$OUT" | sed -n 's/.*"id":\([0-9]*\).*/
 # the customer reads the answer and replies: open again
 TOKEN=$CUSTOMER
 call GET /widget/conversation 200
-has "Kami cek dulu ya"
-call POST /widget/conversation/messages 201 '{"body": "Terima kasih"}'
+has "We will check right away"
+call POST /widget/conversation/messages 201 '{"body": "Thank you"}'
 call GET "/conversations/$ID" 403
 TOKEN=$AGENT
 call GET "/conversations/$ID" 200
@@ -155,26 +155,26 @@ call PATCH "/conversations/$ID" 422 '{"status": "closed"}'
 
 # the knowledge base (seed: 4 articles): the widget shows one before a chat ...
 TOKEN=
-call GET "/help/demo?q=Paling%20lambat%20berapa%20hari%20retur%20bisa%20diajukan%3F" 200
-has "Retur dan pengembalian dana"
+call GET "/help/demo?q=How%20many%20days%20after%20delivery%20can%20I%20return%20it%3F" 200
+has "Returns and refunds"
 # ... the customer asks anyway, and the agent gets a draft, as server-sent events
 TOKEN=$CUSTOMER
-call POST /widget/conversation/messages 201 '{"body": "Paling lambat berapa hari retur bisa diajukan?"}'
+call POST /widget/conversation/messages 201 '{"body": "How many days after delivery can I return it?"}'
 TOKEN=$AGENT
 call GET /articles 200
-has '"title":"Pengiriman"'
+has '"title":"Shipping"'
 curl -sN --max-time 10 "$API/drafts/$ID?token=$AGENT" >"$WORK/draft" || fail "no draft"
 grep -q '^event: sources' "$WORK/draft" || fail "draft without sources: $(cat "$WORK/draft")"
 grep -q '7' "$WORK/draft" || fail "draft without the answer: $(cat "$WORK/draft")"
 grep -q '^data: true' "$WORK/draft" || fail "draft not done: $(cat "$WORK/draft")"
-call POST /articles 201 '{"title": "Jam layanan", "body": "Tim kami membalas chat setiap hari pukul 08.00 sampai 22.00 WIB."}'
-call GET "/articles/search?q=jam%20layanan%20chat" 200
+call POST /articles 201 '{"title": "Opening hours", "body": "Our team answers chat every day from 8 am to 10 pm."}'
+call GET "/articles/search?q=opening%20hours%20chat" 200
 has '"answerable":true'
-has 'Jam layanan'
+has 'Opening hours'
 
-# another company signs up and sees nothing of Toko Contoh
+# another company signs up and sees nothing of Example Shop
 TOKEN=
-call POST /auth/signup 201 '{"company": "Toko Lain", "name": "Dewi", "email": "dewi@lain.test", "password": "rahasia123"}'
+call POST /auth/signup 201 '{"company": "Other Shop", "name": "Dana", "email": "dana@other.test", "password": "secret123"}'
 TOKEN=$(token)
 call GET /conversations 200
 [ "$OUT" = "[]" ] || fail "another tenant sees: $OUT"
@@ -184,21 +184,21 @@ call GET "/conversations/$ID" 404
 
 # an agent is not an admin
 TOKEN=$AGENT
-call POST /agents 403 '{"name": "Eka", "email": "eka@toko.test", "password": "rahasia123"}'
+call POST /agents 403 '{"name": "Eve", "email": "eve@shop.test", "password": "secret123"}'
 
 # an assistant's token, and `helpdesk mcp` over stdio with it: the tools it offers, and
 # the inbox through one of them (a client waits for the answer to initialize)
-MCPTOKEN=$(./build/helpdesk token ana@toko.test 1 2>>"$WORK/log") || fail "helpdesk token"
+MCPTOKEN=$(./build/helpdesk token ana@shop.test 1 2>>"$WORK/log") || fail "helpdesk token"
 {
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}'
     sleep 0.5
     printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
     printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-    printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"daftar_percakapan","arguments":{"status":""}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_conversations","arguments":{"status":""}}}'
     sleep 1
 } | HELPDESK_URL="$BASE" HELPDESK_TOKEN="$MCPTOKEN" ./build/helpdesk mcp >"$WORK/mcp" 2>>"$WORK/log" || fail "helpdesk mcp"
-grep -q '"name":"balas"' "$WORK/mcp" || fail "mcp: no tools: $(cat "$WORK/mcp")"
-grep -q 'Citra <citra@contoh.id>' "$WORK/mcp" || fail "mcp: no conversation: $(cat "$WORK/mcp")"
+grep -q '"name":"reply"' "$WORK/mcp" || fail "mcp: no tools: $(cat "$WORK/mcp")"
+grep -q 'Carol <carol@example.com>' "$WORK/mcp" || fail "mcp: no conversation: $(cat "$WORK/mcp")"
 
 # a short load test, with the live events of the inbox
 ./build/helpdesk load "$BASE" --customers 3 --seconds 1 --token "$MCPTOKEN" >"$WORK/load" 2>&1 || fail "load: $(cat "$WORK/load")"

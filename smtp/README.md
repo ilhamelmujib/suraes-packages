@@ -22,15 +22,15 @@ import pkg.smtp
 import pkg.smtp.message.{Message}
 
 fun main() -> Result[(), Error] {
-    let mail = smtp.connect("smtp.example.com:587", username="ani@example.com", password="secret")?
+    let mail = smtp.connect("smtp.example.com:587", username="alice@example.com", password="secret")?
 
     var m = Message()
-    m.setFrom("Ani Putri <ani@example.com>")
-    m.addTo("Budi <budi@example.org>")
-    m.subject = "Selamat datang"
-    m.text = "Halo Budi,\nselamat datang di suraes."
-    m.html = "<p>Halo <b>Budi</b>,<br>selamat datang di suraes.</p>"
-    m.attach("catatan.txt", "isi catatan".bytes())
+    m.setFrom("Alice Smith <alice@example.com>")
+    m.addTo("Bob <bob@example.org>")
+    m.subject = "Welcome"
+    m.text = "Hello Bob,\nwelcome to suraes."
+    m.html = "<p>Hello <b>Bob</b>,<br>welcome to suraes.</p>"
+    m.attach("notes.txt", "the notes".bytes())
 
     let receipt = mail.send(m)?
     print(receipt.reply)                       // 2.0.0 Ok: queued as 4F1A2
@@ -108,15 +108,15 @@ inside the run-to-run spread.
 
 ```suraes
 var m = Message()
-m.setFrom("Ani <ani@example.com>")
-m.addTo("budi@example.org, \"Putri, Citra\" <citra@example.org>")   // a list is fine
+m.setFrom("Alice <alice@example.com>")
+m.addTo("bob@example.org, \"Smith, Carol\" <carol@example.org>")   // a list is fine
 m.addBcc("audit@example.com")                                       // in the envelope, not in the message
 m.addReplyTo("support@example.com")
-m.subject = "Laporan \u{2013} Desember"                             // sent as an encoded word
-m.text = "Laporan ada di lampiran."
-m.html = "<h1>Laporan</h1><img src=\"cid:chart\">"                  // text + html: multipart/alternative
+m.subject = "Report \u{2013} December"                             // sent as an encoded word
+m.text = "The report is attached."
+m.html = "<h1>Report</h1><img src=\"cid:chart\">"                  // text + html: multipart/alternative
 m.attachInline("chart", "chart.png", pngBytes)                      // multipart/related
-m.attach("ringkasan Desember.csv", csvBytes)                        // multipart/mixed
+m.attach("summary December.csv", csvBytes)                        // multipart/mixed
 m.addHeader("List-Unsubscribe", "<mailto:unsubscribe@example.com>")
 ```
 

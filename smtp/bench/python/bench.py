@@ -3,7 +3,7 @@ ONLY= picks a workload, ROUNDS= the rounds (best of)."""
 import os, queue, smtplib, sys, threading, time
 from email.message import EmailMessage
 
-BODY_1K = "Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan. Pesan ini diulang beberapa kali. Halo Budi, ini adalah pesan percobaan untuk mengukur kecepatan pengiriman surel. Isinya sengaja dibuat kira-kira seribu karakter agar sama untuk setiap klien yang diukur. Baris kedua berisi kalimat yang lain lagi supaya tidak terlalu seragam, tetapi tetap hanya huruf ASCII biasa tanpa tanda baca yang aneh. Terima kasih sudah membaca sampai di sini, semoga harimu menyenangkan dan lancar dalam segala urusan."
+BODY_1K = "Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation. Thank you for reading this far, and have a pleasant day with everything going smoothly. This message is repeated a few times. Hello Bob, this is a test message for measuring how fast mail is sent. Its text is made about a thousand characters long on purpose, so that it is the same for every client being measured. The second sentence says something else again so that it is not too uniform, but it still uses only plain ASCII letters without odd punctuation."
 HOST, PORT = os.environ.get("SINK", "127.0.0.1:12525").rsplit(":", 1)
 PORT = int(PORT)
 ROUNDS = int(os.environ.get("ROUNDS", "3"))
@@ -20,8 +20,8 @@ def blob(n):
 
 def small(i):
     m = EmailMessage()
-    m["From"] = "Ani <ani@example.com>"
-    m["To"] = "Budi <budi@example.org>"
+    m["From"] = "Alice <alice@example.com>"
+    m["To"] = "Bob <bob@example.org>"
     m["Subject"] = f"Message {i}"
     m.set_content(BODY_1K)
     return m
@@ -29,13 +29,13 @@ def small(i):
 
 def rich(i, att):
     m = EmailMessage()
-    m["From"] = "Ani Putri <ani@example.com>"
-    m["To"] = "Budi <budi@example.org>, Citra <citra@example.org>"
-    m["Cc"] = "dewi@example.org"
-    m["Subject"] = f"Laporan bulan Desember \u2013 r\u00e9sum\u00e9 {i}"
-    m.set_content("Halo Budi,\n\nLaporan bulan ini ada di lampiran. Caf\u00e9 \u2615 dan teh \u2013 semuanya aman.\n" + BODY_1K)
-    m.add_alternative("<html><body><p>Halo <b>Budi</b>,</p><p>Laporan bulan ini ada di lampiran. Caf\u00e9 \u2615 dan teh \u2013 semuanya aman.</p><p>" + BODY_1K + "</p></body></html>", subtype="html")
-    m.add_attachment(att, maintype="application", subtype="pdf", filename="laporan.pdf")
+    m["From"] = "Alice Smith <alice@example.com>"
+    m["To"] = "Bob <bob@example.org>, Carol <carol@example.org>"
+    m["Cc"] = "dave@example.org"
+    m["Subject"] = f"December report \u2013 r\u00e9sum\u00e9 {i}"
+    m.set_content("Hello Bob,\n\nThis month's report is attached. Caf\u00e9 \u2615 and tea \u2013 all safe.\n" + BODY_1K)
+    m.add_alternative("<html><body><p>Hello <b>Bob</b>,</p><p>This month's report is attached. Caf\u00e9 \u2615 and tea \u2013 all safe.</p><p>" + BODY_1K + "</p></body></html>", subtype="html")
+    m.add_attachment(att, maintype="application", subtype="pdf", filename="report.pdf")
     return m
 
 
@@ -101,8 +101,8 @@ def main():
     def large():
         c = client()
         m = EmailMessage()
-        m["From"] = "ani@example.com"
-        m["To"] = "budi@example.org"
+        m["From"] = "alice@example.com"
+        m["To"] = "bob@example.org"
         m["Subject"] = "10 MB"
         m.set_content("attached")
         m.add_attachment(big, maintype="application", subtype="octet-stream", filename="big.bin")
