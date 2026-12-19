@@ -10,10 +10,10 @@ seperlunya.
 | 2 | [notes-service](notes-service) | API lengkap: akun, JWT, SQLite/PostgreSQL, cache Redis, idempotency key, tes, struktur proyek |
 | 3 | [tanya-dokumen](tanya-dokumen) | Tanya-jawab dokumen (RAG): pgvector, pencarian hibrida, jawaban di-stream lewat SSE, eval set, mode LLM palsu tanpa API key |
 | 3 | [toko-mcp](toko-mcp) | Server MCP untuk toko online: tool, resource, prompt, lewat stdio (Claude Code) dan HTTP |
-| 4 | [helpdesk](helpdesk) | Proyek nyata: helpdesk multi-tenant dengan draf balasan AI. Modular monolith, row-level security, JWT dengan peran, WebSocket live, Redis untuk beberapa instance, basis pengetahuan per tenant (pgvector + pencarian hibrida), draf AI di-stream lewat SSE dengan manusia yang mengirim, eval set, subcommand migrate/seed |
+| 4 | [helpdesk](helpdesk) | Proyek nyata: helpdesk multi-tenant dengan draf balasan AI. Modular monolith, row-level security, JWT dengan peran, WebSocket live, Redis untuk beberapa instance, basis pengetahuan per tenant (pgvector + pencarian hibrida), draf AI di-stream lewat SSE dengan manusia yang mengirim, eval set, antrean job di PostgreSQL (outbox, retry, lease) dengan worker, email lewat SMTP, lampiran gambar di folder atau S3 dengan thumbnail, subcommand serve/worker/migrate/seed |
 
-Yang akan menyusul: CLI, webhook pembayaran, dan versi berikutnya dari helpdesk (antrean kerja,
-email, lampiran, server MCP). Rencananya ada di repositori suraes.
+Yang akan menyusul: CLI, webhook pembayaran, dan versi berikutnya dari helpdesk (server MCP,
+compose + Caddy, load generator). Rencananya ada di repositori suraes.
 
 Setiap proyek di folder ini dicek CI pada setiap perubahan: terformat, terkompilasi, tesnya
 lulus, dan `smoke.sh` menjalankannya seperti pengguna sungguhan (lihat

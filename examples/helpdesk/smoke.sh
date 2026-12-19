@@ -5,7 +5,8 @@
 #     sh smoke.sh services          # EXAMPLE_PG_URL and EXAMPLE_REDIS_URL from .ci/examples.sh
 #
 # The helpdesk needs PostgreSQL: without a database URL this prints a note and does
-# nothing. With `services` the events go through Redis, as with several instances.
+# nothing. With `services` the events go through Redis and the jobs run in a worker
+# process of their own (`helpdesk worker`), as with several instances.
 # SURAES picks the compiler (default: `suraes` on PATH). Exits non-zero on the first
 # answer that is not the one expected, and prints the server's log.
 set -eu
@@ -21,8 +22,11 @@ fi
 WORK=$(mktemp -d)
 export HELPDESK_ADDR="${HELPDESK_ADDR:-127.0.0.1:18090}"
 export HELPDESK_JWT_SECRET="${HELPDESK_JWT_SECRET:-smoke-secret-smoke-secret-smoke-secret}"
+# attachments in a folder of its own; e-mails printed to the log, at once
+export HELPDESK_FILES="$WORK/files" HELPDESK_EMAIL_DELAY=0
 PID=
-trap '[ -n "$PID" ] && kill $PID 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
+WPID=
+trap '[ -n "$PID" ] && kill $PID 2>/dev/null; [ -n "$WPID" ] && kill $WPID 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
 fail() {
     echo "smoke: $*" >&2
     echo "--- server log" >&2
@@ -35,8 +39,15 @@ fail() {
 ./build/helpdesk migrate >"$WORK/log" 2>&1 || fail "migrate"
 ./build/helpdesk migrate >>"$WORK/log" 2>&1 || fail "migrate again"
 ./build/helpdesk seed >>"$WORK/log" 2>&1 || fail "seed"
-./build/helpdesk >>"$WORK/log" 2>&1 &
-PID=$!
+if [ "${1:-}" = services ]; then
+    HELPDESK_WORKER=off ./build/helpdesk >>"$WORK/log" 2>&1 &
+    PID=$!
+    ./build/helpdesk worker >>"$WORK/log" 2>&1 &
+    WPID=$!
+else
+    ./build/helpdesk >>"$WORK/log" 2>&1 &
+    PID=$!
+fi
 BASE="http://$HELPDESK_ADDR"
 API="$BASE/api"
 
@@ -74,6 +85,16 @@ done
 curl -sf "$BASE/" | grep -q 'Helpdesk' || fail "no inbox page"
 curl -sf "$BASE/widget.html" | grep -q 'widget' || fail "no widget page"
 
+# wait_for PATH TEXT: until the answer to GET PATH contains TEXT (5 s at most)
+wait_for() {
+    i=0
+    until call GET "$1" 200 && case $OUT in *"$2"*) true ;; *) false ;; esac; do
+        i=$((i + 1))
+        [ $i -lt 50 ] || fail "GET $1: no $2 in: $OUT"
+        sleep 0.1
+    done
+}
+
 # a customer writes from the shop's site (widget key `demo`, from seed)
 TOKEN=
 call POST /widget/demo/conversations 201 '{"name": "Citra", "email": "citra@contoh.id", "message": "Paket saya belum sampai"}'
@@ -96,6 +117,28 @@ call POST "/conversations/$ID/messages" 201 '{"body": "Kami cek dulu ya, Kak"}'
 call GET "/conversations/$ID" 200
 has '"status":"pending"'
 has '"assigneeName":"Ana"'
+
+# the worker (inline) e-mails the reply, with a link back into the conversation
+i=0
+until grep -q "mail to Citra <citra@contoh.id>: Re: Paket saya belum sampai" "$WORK/log"; do
+    i=$((i + 1))
+    [ $i -lt 50 ] || fail "the reply was not e-mailed"
+    sleep 0.1
+done
+grep -q "widget.html?key=demo#token=" "$WORK/log" || fail "no link in the e-mail"
+
+# the customer sends a photo (a PNG of 2×2): stored, then a thumbnail made by the worker
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGNgYGioYGhgYKhoqKhoAAAVbgPhks7gqQAAAABJRU5ErkJggg==' | base64 -d >"$WORK/photo.png" 2>/dev/null ||
+    printf 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGNgYGioYGhgYKhoqKhoAAAVbgPhks7gqQAAAABJRU5ErkJggg==' | base64 -D >"$WORK/photo.png"
+code=$(curl -s -o "$WORK/out" -w '%{http_code}' -X POST "$API/attachments" -H "authorization: Bearer $CUSTOMER" -F "file=@$WORK/photo.png;type=image/png")
+[ "$code" = 201 ] || fail "upload: status $code: $(cat "$WORK/out")"
+grep -q '"width":2' "$WORK/out" || fail "upload: $(cat "$WORK/out")"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/attachments" -H "authorization: Bearer $CUSTOMER" -F "file=@smoke.sh;type=image/png")
+[ "$code" = 422 ] || fail "a script sent as an image: status $code"
+TOKEN=$AGENT
+wait_for "/attachments?conversation=$ID" '"ready":true'
+curl -sf "$API/attachments/$(printf '%s' "$OUT" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)/thumb?token=$AGENT" -o "$WORK/thumb" || fail "no thumbnail"
+[ "$(head -c 3 "$WORK/thumb" | od -An -tx1 | tr -d ' ')" = ffd8ff ] || fail "the thumbnail is not a JPEG"
 
 # the customer reads the answer and replies: open again
 TOKEN=$CUSTOMER
@@ -143,4 +186,6 @@ call GET "/conversations/$ID" 404
 TOKEN=$AGENT
 call POST /agents 403 '{"name": "Eka", "email": "eka@toko.test", "password": "rahasia123"}'
 
+call GET /health 200
+has '"jobsFailed":"0"'
 echo "smoke: ok (helpdesk on $HELPDESK_ADDR${HELPDESK_REDIS_URL:+, events through Redis})"

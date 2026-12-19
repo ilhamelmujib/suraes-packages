@@ -11,20 +11,24 @@ struktur, pola, dan tes yang kami sarankan untuk layanan produksi.
 - Tiap tenant punya basis pengetahuan (artikel). Dari artikel itu, AI menyusun **draf**
   balasan yang di-stream ke agen. Agen membaca dan mengubahnya sebelum mengirim. Widget
   juga menampilkan artikel yang relevan sebelum pelanggan mulai chat.
+- Balasan agen dikirim ke email pelanggan yang sudah meninggalkan halaman, lengkap dengan
+  tautan kembali ke percakapan. Pelanggan dan agen bisa mengirim gambar, dan thumbnail-nya
+  dibuat di latar belakang oleh *worker*.
 - Data satu tenant tidak pernah terlihat oleh tenant lain. Ini dijaga dua lapis: filter di
   query dan *row-level security* PostgreSQL.
 
 Package yang dipakai: [`web`](../../web), [`websocket`](../../websocket),
-[`postgres`](../../postgres) dengan pgvector, [`redis`](../../redis), [`jwt`](../../jwt), dan
-[`openai`](../../openai).
+[`postgres`](../../postgres) dengan pgvector, [`redis`](../../redis), [`jwt`](../../jwt),
+[`openai`](../../openai), [`smtp`](../../smtp), [`s3`](../../s3), dan [`image`](../../image).
 
 - Butuh **suraes 0.4 atau lebih baru** dan **PostgreSQL dengan pgvector**. Redis opsional.
 - **Jalan tanpa API key.** Mode bawaannya memakai model palsu yang deterministik.
-- Ini **v1 + v2** dari rencana flagship:
+- Ini **v1–v3** dari rencana flagship:
   - v1: akun, percakapan, live;
-  - v2: basis pengetahuan dan draf AI.
+  - v2: basis pengetahuan dan draf AI;
+  - v3: worker, email, lampiran.
 
-  Antrean kerja, email, dan lampiran (v3), serta server MCP dan load generator (v4), menyusul.
+  Server MCP dan load generator (v4) menyusul.
 - Untuk belajar dan demo. Sebelum dipakai untuk data sungguhan, baca
   [Batasan yang disengaja](#batasan-yang-disengaja).
 
@@ -37,7 +41,7 @@ export HELPDESK_JWT_SECRET=ganti-dengan-rahasia-minimal-32-karakter
 
 suraes run -- migrate     # tabel dan policy; aman dijalankan berkali-kali
 suraes run -- seed        # tenant demo "Toko Contoh" + 4 artikel dari seed/articles
-suraes run                # = serve
+suraes run                # = serve (dengan worker di dalamnya)
 ```
 
 - Kotak masuk agen: http://127.0.0.1:8080. Masuk sebagai `ana@toko.test` dengan kata sandi
@@ -58,12 +62,28 @@ mulai dari database kosong, atau tulis ulang artikelnya. Server lain yang memaka
 juga bisa (Ollama, vLLM, `suraes serve`): set `OPENAI_BASE_URL`, `HELPDESK_CHAT_MODEL`, dan
 `HELPDESK_EMBED_MODEL`. Model embedding-nya harus mendukung `dimensions=256`.
 
-Untuk beberapa instance di belakang load balancer, set `HELPDESK_REDIS_URL`. Event lalu
-lewat Redis, sehingga agen di instance A melihat pesan yang masuk ke instance B:
+Tanpa server email, email dicetak ke log. Untuk melihatnya seperti di kotak masuk sungguhan,
+pakai Mailpit:
 
 ```sh
-HELPDESK_REDIS_URL=redis://127.0.0.1:6379 HELPDESK_ADDR=127.0.0.1:8081 suraes run &
-HELPDESK_REDIS_URL=redis://127.0.0.1:6379 HELPDESK_ADDR=127.0.0.1:8082 suraes run &
+docker compose -f ../compose.yaml up -d mailpit
+HELPDESK_SMTP_URL='smtp://127.0.0.1:1025?starttls=none' HELPDESK_EMAIL_DELAY=5 suraes run
+# email terlihat di http://127.0.0.1:8025
+```
+
+Untuk beberapa instance di belakang load balancer:
+- Set `HELPDESK_REDIS_URL`. Event lalu lewat Redis, sehingga agen di instance A melihat pesan
+  yang masuk ke instance B.
+- Simpan lampiran di S3 (`HELPDESK_S3_BUCKET`), bukan di folder lokal.
+- Jalankan worker sebagai proses tersendiri:
+
+```sh
+docker compose -f ../compose.yaml up -d s3
+export HELPDESK_REDIS_URL=redis://127.0.0.1:6379 HELPDESK_S3_BUCKET=helpdesk HELPDESK_WORKER=off
+export S3_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio123
+HELPDESK_ADDR=127.0.0.1:8081 suraes run &
+HELPDESK_ADDR=127.0.0.1:8082 suraes run &
+suraes run -- worker &       # boleh lebih dari satu: job yang sama tidak pernah diambil dua kali
 ```
 
 | Env | Bawaan | |
@@ -77,6 +97,13 @@ HELPDESK_REDIS_URL=redis://127.0.0.1:6379 HELPDESK_ADDR=127.0.0.1:8082 suraes ru
 | `HELPDESK_LLM` | `fake` | `fake` atau `openai` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`) |
 | `HELPDESK_CHAT_MODEL`, `HELPDESK_EMBED_MODEL` | `gpt-4o-mini`, `text-embedding-3-small` | |
 | `HELPDESK_MIN_SCORE` | `0.15` (palsu), `0.3` (openai) | Kemiripan minimum agar pesan dianggap bisa dijawab |
+| `HELPDESK_WORKER` | `inline` | `inline`: `serve` juga menjalankan worker; `off`: hanya `helpdesk worker` |
+| `HELPDESK_SMTP_URL` | kosong: dicetak ke log | `smtp://user:pass@host:587` |
+| `HELPDESK_MAIL_FROM` | `Helpdesk <helpdesk@localhost>` | |
+| `HELPDESK_EMAIL_DELAY` | `60` | Detik sebelum balasan agen diemail |
+| `HELPDESK_PUBLIC_URL` | `http://` + `HELPDESK_ADDR` | Alamat tautan di email |
+| `HELPDESK_FILES` | `files` | Folder lampiran bila tanpa bucket |
+| `HELPDESK_S3_BUCKET` | kosong: folder | Bucket lampiran; plus `S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 
 Semua pengaturan datang dari environment, tidak ada file konfigurasi. Build yang sama
 dipakai di laptop dan di produksi, dan rahasia tidak pernah tersimpan di repo.
@@ -104,6 +131,9 @@ Semua di bawah `/api`. Body dan jawaban berupa JSON, dan error berbentuk `{"erro
 | `GET` | `/articles/search?q=` | agen | `{sources, nearest, answerable}` |
 | `GET` | `/drafts/:conversation?token=` | agen | Server-sent events: `sources`, `piece`…, lalu `done` (`true`/`false`) atau `error` |
 | `GET` | `/help/:key?q=` | publik (kunci widget) | Artikel yang cukup dekat dengan pertanyaan, atau `[]` |
+| `GET` | `/attachments?conversation=` | agen, pelanggan | Lampiran percakapan; pelanggan selalu mendapat percakapannya sendiri |
+| `POST` | `/attachments?conversation=` | agen, pelanggan | `multipart/form-data`, field `file`: PNG, JPEG, atau GIF, maks. 5 MB |
+| `GET` | `/attachments/:id`, `/attachments/:id/thumb` | agen, pelanggan (`?token=` untuk `<img>`) | Byte gambar; thumbnail JPEG 320 px setelah worker selesai, sebelumnya aslinya |
 | `GET` | `/health` | publik | |
 
 Status percakapan dihitung dari siapa yang terakhir menulis:
@@ -123,13 +153,15 @@ helpdesk/
 │   ├── 001_accounts.up.sql      tenants, agents
 │   ├── 002_conversations.up.sql customers, conversations, messages
 │   ├── 003_row_level_security.up.sql
-│   └── 004_knowledge.up.sql     articles, chunks (vector + tsvector), RLS
+│   ├── 004_knowledge.up.sql     articles, chunks (vector + tsvector), RLS
+│   └── 005_jobs_and_attachments.up.sql
 ├── seed/articles/               artikel demo (Markdown)
 ├── eval/questions.tsv           eval set: pesan pelanggan → artikel yang seharusnya ditemukan
 ├── public/                      kotak masuk, artikel, demo widget (HTML + JS biasa)
 ├── src/
-│   ├── main.sur                 composition root + subcommand serve | migrate | seed
-│   ├── app.sur                  merakit semua route menjadi satu web.App
+│   ├── main.sur                 composition root + subcommand serve | worker | migrate | seed
+│   ├── app.sur                  merakit semua service dan route menjadi satu web.App
+│   ├── worker.sur               menjalankan job: klaim, jalankan, ulangi bila gagal
 │   ├── seed.sur                 data demo
 │   ├── platform/                hal teknis yang dipakai semua modul
 │   │   ├── config.sur           env → Config
@@ -140,11 +172,17 @@ helpdesk/
 │   │   ├── redis_bus.sur        Bus lewat Redis pub/sub
 │   │   ├── llm.sur              port Llm (embed, answer) + FakeLlm
 │   │   ├── openai_llm.sur       Llm lewat pkg.openai
-│   │   └── text.sur             kata dan vektor
+│   │   ├── text.sur             kata dan vektor
+│   │   ├── jobs.sur             antrean job di PostgreSQL (outbox)
+│   │   ├── mail.sur             port Mailer + LogMailer, MemoryMailer
+│   │   ├── smtp_mailer.sur      Mailer lewat pkg.smtp
+│   │   ├── files.sur            port Files + DiskFiles, MemoryFiles
+│   │   └── s3_files.sur         Files lewat pkg.s3
 │   └── modules/                 satu folder per bagian bisnis
 │       ├── accounts/            model · store · service · routes
-│       ├── conversations/       model · store · service · routes
+│       ├── conversations/       model · store · service · routes · jobs (email balasan)
 │       ├── knowledge/           model · chunk · store · service · routes
+│       ├── attachments/         model · store · service · routes · jobs (thumbnail)
 │       └── live/                routes (WebSocket)
 ├── tests/
 │   ├── rules_test.sur           aturan bisnis murni
@@ -152,7 +190,9 @@ helpdesk/
 │   ├── tenancy_test.sur         isolasi tenant, termasuk RLS
 │   ├── live_test.sur            WebSocket ujung ke ujung, Redis antar instance
 │   ├── knowledge_test.sur       eval set, draf, widget, isolasi artikel
-│   └── openai_test.sur          adapter OpenAI terhadap mock pkg.openai
+│   ├── openai_test.sur          adapter OpenAI terhadap mock pkg.openai
+│   ├── jobs_test.sur            email, retry, lease, lampiran + thumbnail
+│   └── adapters_test.sur        satu kontrak Files (memori, folder, S3) + SMTP
 └── smoke.sh
 ```
 
@@ -216,7 +256,8 @@ browser, dan browser lalu memuat ulang yang perlu. Ini lebih sederhana daripada 
 dua arah, dan reconnect cukup dengan membuka socket lagi.
 
 **Satu binary, beberapa perintah.** `helpdesk migrate` dipakai di langkah deploy,
-`helpdesk seed` untuk demo, dan `helpdesk` (serve) untuk server. Migrasi juga jalan saat
+`helpdesk seed` untuk demo, `helpdesk worker` untuk job, dan `helpdesk` (serve) untuk server.
+Image dan konfigurasinya sama; yang berbeda hanya perintahnya. Migrasi juga jalan saat
 start, di bawah advisory lock, sehingga beberapa instance boleh start bersamaan.
 
 **AI menyusun draf, manusia yang mengirim.** Model tidak pernah menulis langsung ke
@@ -250,6 +291,47 @@ menjalankan `set local hnsw.iterative_scan = strict_order` (pgvector 0.8+).
   bisa dijawab adalah 0,11, dan skor terendah untuk yang bisa dijawab adalah 0,19.
 - Ukur ulang dengan model sungguhan sebelum mengubah `HELPDESK_MIN_SCORE`.
 
+**Antrean di PostgreSQL, bukan broker.** Pekerjaan lambat (email, thumbnail) ditulis
+sebagai baris `jobs`, **di transaksi yang sama** dengan perubahan yang memicunya (pola
+*transactional outbox*):
+- balasan yang batal (rollback) tidak pernah mengirim email;
+- balasan yang tersimpan tidak pernah kehilangan email-nya.
+
+Worker mengambil job dengan `for update skip locked` dan sebuah *lease*. Beberapa worker
+tidak pernah mengambil job yang sama, dan job milik worker yang mati diambil lagi setelah
+lease-nya habis. Kalau job gagal, ia dicoba lagi setelah 2, 4, 8, … detik, sampai 6 kali.
+Setelah itu job disimpan dengan `failed_at` dan `last_error`, dan `/api/health`
+melaporkannya.
+
+Kenapa tidak NATS atau RabbitMQ? Job tetap harus ditulis di transaksi database (outbox).
+Broker hanya menambah satu server dan satu proses pemindah dari outbox ke broker. Pada skala
+ini, PostgreSQL sudah cukup. Broker baru layak dipakai saat banyak layanan lain perlu
+mendengar event yang sama (lihat cookbook [nats](../../nats) dan [amqp](../../amqp)).
+
+**Job harus aman dijalankan dua kali.** Lease bisa habis di tengah pekerjaan, jadi setiap
+handler memeriksa dulu apakah pekerjaannya masih perlu: thumbnail yang sudah ada dilewati.
+Email balasan ditunda (`HELPDESK_EMAIL_DELAY`) dan dibatalkan kalau sudah ada pesan
+sesudahnya. Pelanggan yang membalas berarti sudah membaca, dan rentetan balasan agen hanya
+menghasilkan satu email.
+
+**Gagal sementara vs gagal permanen.** Server email atau S3 yang mati layak dicoba lagi.
+Gambar yang rusak tidak akan pulih, jadi job thumbnail mencatatnya lalu selesai, dan
+gambar asli tetap ditampilkan. `smoke.sh` menemukan kasus ini: PNG dengan checksum salah
+lolos dari `sniff` (yang hanya membaca header), lalu dicoba ulang tanpa henti.
+
+**File yang tidak dipercaya.**
+- Jenis file ditentukan dari isinya (`image.sniff`), bukan dari nama atau content-type
+  kiriman browser.
+- Jumlah piksel dibatasi, untuk menahan *decompression bomb*.
+- Nama file dibersihkan dari path.
+- Key penyimpanan acak.
+- File disajikan dengan `x-content-type-options: nosniff`.
+- Akses selalu lewat aplikasi, dengan izin yang sama seperti membaca percakapan.
+
+**Token di fragment URL.** Tautan di email berbentuk `…/widget.html?key=demo#token=…`.
+Bagian setelah `#` tidak pernah dikirim browser ke server, jadi token tidak tercatat di log
+server atau proxy.
+
 **Error terpusat.** Service mengembalikan `AppError` (`notFound`, `forbidden`, `invalid`, …).
 Hanya `errors.sur` yang tahu status HTTP-nya. Error database menjadi 500 tanpa teksnya,
 dan teks itu hanya masuk ke log.
@@ -266,12 +348,18 @@ Agar tetap terbaca, v1 belum memiliki:
   lambat bisa menumpuk pesan di memori server.
 - **Event yang hilang saat koneksi putus.** Browser memuat ulang daftar setelah reconnect,
   jadi tampilan tetap benar, tapi event di antaranya tidak diputar ulang.
+- **Pemberitahuan ke agen, unsubscribe, dan bounce email.** Hanya pelanggan yang menerima
+  email balasan.
+- **Pemindaian virus dan format lain selain gambar.**
+- **Worker terpisah tanpa Redis.** Event `attachment.ready` dari worker yang berjalan
+  sebagai proses lain hanya sampai ke browser lewat Redis. Tanpa Redis, thumbnail baru
+  muncul saat halaman dimuat ulang.
 - **Embedding di dalam request.** Menambah artikel memanggil model embedding saat itu juga.
   Untuk artikel panjang atau impor massal, pekerjaan ini sebaiknya pindah ke antrean (v3).
 - **Prompt injection.** Isi artikel dan pesan pelanggan masuk ke prompt model sungguhan.
   Draf tetap dibaca agen sebelum dikirim, tapi jangan beri model alat (*tool*) yang bisa
   mengubah data tanpa pengawasan.
-- **Lampiran, email masuk, dan SLA.** Ini kandidat untuk v3 sampai v4.
+- **Email masuk (membalas lewat email) dan SLA.**
 
 ## Tes
 
@@ -279,6 +367,8 @@ Agar tetap terbaca, v1 belum memiliki:
 suraes test                                                      # aturan murni saja
 PG_URL=postgres://postgres@127.0.0.1:5432/postgres suraes test   # + alur, tenant, live
 PG_URL=… REDIS_ADDR=127.0.0.1:6379 suraes test                   # + Redis antar instance
+S3_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio123 \
+SMTP_URL='smtp://127.0.0.1:1025?starttls=none' suraes test        # + S3 dan SMTP sungguhan
 HELPDESK_DATABASE_URL=… sh smoke.sh                              # binary sungguhan + curl
 ```
 

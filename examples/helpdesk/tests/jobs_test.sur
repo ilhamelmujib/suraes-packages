@@ -1,0 +1,225 @@
+// The worker on PostgreSQL: the e-mail of a reply (and when it is not sent), retries,
+// leases, and attachments with their thumbnails. Without PG_URL these tests do nothing.
+import std.env
+import std.json as js
+import pkg.web
+import pkg.postgres
+import pkg.image
+import pkg.image.{Image}
+import platform.db
+import platform.db.{Db}
+import platform.auth.{makeTokens, Caller}
+import platform.events.{Hub, MemoryBus}
+import platform.llm.{FakeLlm}
+import platform.files.{MemoryFiles}
+import platform.mail.{MemoryMailer}
+import platform.jobs
+import app.{Services}
+import app
+import worker.{Worker, MAX_ATTEMPTS}
+
+@derive(Json)
+struct TenantOf {
+    widgetKey: String
+}
+
+@derive(Json)
+struct SessionOf {
+    token: String
+    tenant: TenantOf
+}
+
+@derive(Json)
+struct ConvOf {
+    id: Int
+}
+
+@derive(Json)
+struct ThreadOf {
+    conversation: ConvOf
+}
+
+@derive(Json)
+struct Started {
+    token: String
+    thread: ThreadOf
+}
+
+struct World {
+    a: web.App
+    s: Services
+    db: Db
+    mailer: MemoryMailer
+    w: Worker
+    shop: SessionOf
+}
+
+/// The app on a new schema `name`, with e-mails at once (no delay), or nil without PG_URL.
+fun fresh(name: String) -> Result[World?, Error] {
+    let some(url) = env.var("PG_URL") else { return ok(nil) }
+    let admin = postgres.connectUrl(url)?
+    admin.batch("drop schema if exists {name} cascade; create schema {name}")?
+    let sep = if url.contains("?") { "&" } else { "?" }
+    let database = db.open("{url}{sep}search_path={name},public", 4, "migrations", log=false)?
+    let hub = Hub()
+    let bus = MemoryBus(hub=hub)
+    let tokens = makeTokens("test-secret-test-secret-test-secret!", 600)
+    let files = MemoryFiles()
+    let s = app.services(database, bus, hub, tokens, FakeLlm(), files, emailDelay=0)
+    let a = app.build(s, log=false)
+    let mailer = MemoryMailer()
+    let w = Worker(db=database, mailer=mailer, files=files, bus=bus, tokens=tokens, publicUrl="https://help.test", log=false)
+    let r = call(a, "POST", "/api/auth/signup", "{{\"company\": \"Toko\", \"name\": \"Ana\", \"email\": \"ana@{name}.test\", \"password\": \"rahasia123\"}}")
+    assert(r.status == 201, r.text())
+    ok(some(World(a=a, s=s, db=database, mailer=mailer, w=w, shop=js.decode[SessionOf](r.text())?)))
+}
+
+fun call(a: web.App, method: String, path: String, body: String = "", token: String = "") -> web.Response {
+    var h = ["content-type": "application/json"]
+    if !token.isEmpty {
+        h["authorization"] = "Bearer {token}"
+    }
+    a.handle(web.request(method, path, body=body, headers=h))
+}
+
+fun start(w: World, email: String) -> Result[Started, Error] =
+    ok(js.decode[Started](call(w.a, "POST", "/api/widget/{w.shop.tenant.widgetKey}/conversations",
+        "{{\"name\": \"Citra\", \"email\": \"{email}\", \"message\": \"Halo, paket saya belum sampai\"}}").text())?)
+
+fun reply(w: World, id: Int, body: String) {
+    assertEq(call(w.a, "POST", "/api/conversations/{id}/messages", "{{\"body\": \"{body}\"}}", token=w.shop.token).status, 201)
+}
+
+fun waiting(w: World) -> Result[Int, Error] = ok((w.db.system { c -> jobs.counts(c) }?).waiting)
+
+@test
+fun anAgentsReplyIsEmailed() -> Result[(), Error] {
+    let some(w) = fresh("hd_mail")? else { return ok(()) }
+    let started = start(w, "citra@mail.test")?
+    reply(w, started.thread.conversation.id, "Paketnya sampai besok, Kak")
+    assertEq(waiting(w)?, 1)
+    assertEq(w.w.runOnce()?, 1)
+    let sent = w.mailer.all()
+    assertEq(sent.count, 1)
+    assertEq(sent[0].to, "Citra <citra@mail.test>")
+    assertEq(sent[0].subject, "Re: Halo, paket saya belum sampai")
+    assert(sent[0].text.contains("Paketnya sampai besok, Kak"), sent[0].text)
+    // the link carries a token for this conversation, after `#` (not sent to servers)
+    let some((_, token)) = sent[0].text.splitOnce("#token=") else { return err(Error.msg("no link: {sent[0].text}")) }
+    let who = w.s.tokens.check(token.trim())?
+    assertEq(who.conversation, started.thread.conversation.id)
+    assertEq(waiting(w)?, 0)
+    assertEq(w.w.runOnce()?, 0)
+    ok(())
+}
+
+@test
+fun aReplyAlreadySeenIsNotEmailed() -> Result[(), Error] {
+    let some(w) = fresh("hd_seen")? else { return ok(()) }
+    let started = start(w, "citra@mail.test")?
+    let id = started.thread.conversation.id
+    // the customer answers before the worker runs: they have seen it
+    reply(w, id, "Sudah kami cek")
+    assertEq(call(w.a, "POST", "/api/widget/conversation/messages", "{{\"body\": \"Terima kasih\"}}", token=started.token).status, 201)
+    // two replies in a row: one e-mail, of the last
+    reply(w, id, "Satu lagi")
+    reply(w, id, "Dan yang terakhir")
+    assertEq(w.w.runOnce()?, 3)
+    let sent = w.mailer.all()
+    assertEq(sent.count, 1)
+    assert(sent[0].text.contains("Dan yang terakhir"), sent[0].text)
+    ok(())
+}
+
+@test
+fun aFailedJobRunsAgainAndThenGivesUp() -> Result[(), Error] {
+    let some(w) = fresh("hd_retry")? else { return ok(()) }
+    let started = start(w, "citra@mail.test")?
+    reply(w, started.thread.conversation.id, "Halo")
+    w.mailer.failNext(1)
+    assertEq(w.w.runOnce()?, 1)
+    assertEq(w.mailer.all().count, 0)
+    // it waits (2 s after the first failure) ...
+    assertEq(w.w.runOnce()?, 0)
+    let _ = w.db.system { c -> c.execute("update jobs set run_at = now()", []) }?
+    // ... then runs again
+    assertEq(w.w.runOnce()?, 1)
+    assertEq(w.mailer.all().count, 1)
+
+    // a job that fails every time stops after MAX_ATTEMPTS, and stays to be looked at
+    let _ = w.db.system { c ->
+        jobs.enqueue(c, 1, "nonsense", "{{}}")?
+        c.execute("update jobs set attempts = {MAX_ATTEMPTS - 1} where kind = 'nonsense'", [])
+    }?
+    assertEq(w.w.runOnce()?, 1)
+    let counts = w.db.system { c -> jobs.counts(c) }?
+    assertEq(counts.failed, 1)
+    assertEq(counts.waiting, 0)
+    ok(())
+}
+
+@test
+fun aClaimedJobIsNotTakenTwice() -> Result[(), Error] {
+    let some(w) = fresh("hd_lease")? else { return ok(()) }
+    let _ = w.db.system { c -> jobs.enqueue(c, 1, "nonsense", "{{}}") }?
+    let first = w.db.system { c -> jobs.claim(c, 10, 60) }?
+    let second = w.db.system { c -> jobs.claim(c, 10, 60) }?
+    assertEq(first.count, 1)
+    assertEq(second.count, 0)
+    // a worker that died: its lease ends, and another takes the job
+    let _ = w.db.system { c -> c.execute("update jobs set locked_until = now() - interval '1 second'", []) }?
+    assertEq((w.db.system { c -> jobs.claim(c, 10, 60) }?).count, 1)
+    ok(())
+}
+
+fun png(width: Int, height: Int) -> Result[[UInt8], Error] {
+    var img = Image.blank(width, height, 3)?
+    for y in 0..<height {
+        for x in 0..<width {
+            img.setPixel(x, y, [x % 256, y % 256, 128])
+        }
+    }
+    ok(img.toPng()?)
+}
+
+@test
+fun anImageGetsAThumbnail() -> Result[(), Error] {
+    let some(w) = fresh("hd_files")? else { return ok(()) }
+    let started = start(w, "citra@mail.test")?
+    let id = started.thread.conversation.id
+    let customer = w.s.tokens.check(started.token)?
+    let a = w.s.attachments.send(customer, id, "../../foto paket.png", png(800, 600)?)?
+    assertEq(a.filename, "foto paket.png")
+    assertEq((a.width, a.height, a.contentType, a.ready), (800, 600, "image/png", false))
+
+    // until the worker has run, the thumbnail is the original
+    let agent = w.s.tokens.check(w.shop.token)?
+    let (_, ct0) = w.s.attachments.open(agent, a.id, true)?
+    assertEq(ct0, "image/png")
+    assertEq(w.w.runOnce()?, 1)
+    let (thumb, ct) = w.s.attachments.open(agent, a.id, true)?
+    assertEq(ct, "image/jpeg")
+    let info = image.sniff(thumb)?
+    assertEq((info.width, info.height), (320, 240))
+    assert((w.s.attachments.list(agent, id)?)[0].ready)
+
+    // looks like a PNG but does not decode: the job ends (no retries), no thumbnail
+    var broken = png(4, 4)?
+    broken[broken.count - 20] = broken[broken.count - 20] ^ 255
+    let b = w.s.attachments.send(customer, id, "rusak.png", broken)?
+    assertEq(w.w.runOnce()?, 1)
+    assertEq((w.db.system { c -> jobs.counts(c) }?).waiting, 0)
+    assert(!(w.s.attachments.list(agent, id)?).filter { x -> x.id == b.id }[0].ready)
+
+    // not an image; another conversation's customer; another tenant
+    assert(w.s.attachments.send(customer, id, "x.png", "not a png".bytes()).isErr())
+    let other = start(w, "dewi@mail.test")?
+    assert(w.s.attachments.open(w.s.tokens.check(other.token)?, a.id, false).isErr())
+    let stranger = Caller(id=1, tenant=999, role="admin", name="X")
+    assert(w.s.attachments.open(stranger, a.id, false).isErr())
+    // over HTTP, with ?token= as an <img> sends it
+    let r = w.a.handle(web.request("GET", "/api/attachments/{a.id}/thumb?token={started.token}"))
+    assertEq(r.status, 200)
+    assertEq(w.a.handle(web.request("GET", "/api/attachments/{a.id}/thumb?token={other.token}")).status, 404)
+    ok(())
+}
