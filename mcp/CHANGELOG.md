@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - **Fixed: calls sent right after `initialize` on stdio.** `serveStdio` gave `initialize`
   to a worker like any request, so the calls read after it could reach other workers first

@@ -81,11 +81,10 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 ## Install
 
 ```sh
-suraes add web               # or web@0.3.0
+suraes add web               # or web@0.4.0
 ```
 
-web 0.2 needs suraes 0.4. With suraes 0.3, use web 0.1.0:
-`suraes add web --git https://github.com/ilhamelmujib/suraes-packages.git --tag web-v0.1.0 --dir web`.
+web 0.4 needs suraes 0.6. With suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
 
 ## Quick start
 

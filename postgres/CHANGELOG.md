@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 Needs suraes 0.6 (`RecordReader.hasField`).
 

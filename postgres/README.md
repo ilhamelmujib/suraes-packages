@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.4.0" src="https://img.shields.io/badge/postgres-v0.4.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.5.0" src="https://img.shields.io/badge/postgres-v0.5.0-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
@@ -180,11 +180,10 @@ libpq (with `?sslmode=disable`).
 ## Install
 
 ```sh
-suraes add postgres            # or postgres@0.4.0
+suraes add postgres            # or postgres@0.5.0
 ```
 
-postgres 0.3 needs suraes 0.4. With suraes 0.3, use postgres 0.2.0:
-`suraes add postgres --git https://github.com/ilhamelmujib/suraes-packages.git --tag postgres-v0.2.0 --dir postgres`.
+postgres 0.5 needs suraes 0.6. With suraes 0.5, use postgres 0.4.0: `suraes add postgres@0.4.0`.
 
 ## Quick start
 

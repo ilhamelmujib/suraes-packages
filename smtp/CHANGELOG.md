@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code. The examples are in English.
+
 ## 0.2.1
 
 - Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.

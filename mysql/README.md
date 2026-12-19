@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.4.0" src="https://img.shields.io/badge/mysql-v0.4.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.5.0" src="https://img.shields.io/badge/mysql-v0.5.0-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.2%20%2B%201.3-0e1512?style=flat-square">
@@ -139,11 +139,10 @@ against a server of your own; see [bench/README.md](bench/README.md).
 ## Install
 
 ```sh
-suraes add mysql               # or mysql@0.4.0
+suraes add mysql               # or mysql@0.5.0
 ```
 
-mysql 0.3 needs suraes 0.4. With suraes 0.3, use mysql 0.2.0:
-`suraes add mysql --git https://github.com/ilhamelmujib/suraes-packages.git --tag mysql-v0.2.0 --dir mysql`.
+mysql 0.5 needs suraes 0.6. With suraes 0.5, use mysql 0.4.0: `suraes add mysql@0.4.0`.
 
 ## Quick start
 

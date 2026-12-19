@@ -1,7 +1,7 @@
 # s3
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.2.1" src="https://img.shields.io/badge/s3-v0.2.1-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.2" src="https://img.shields.io/badge/s3-v0.2.2-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3%20%C2%B7%201.2-0e1512?style=flat-square">
@@ -16,7 +16,7 @@ presigned URLs, conditional requests, retries and a pool of keep-alive connectio
 ## Install
 
 ```sh
-suraes add s3                  # or s3@0.2.1
+suraes add s3                  # or s3@0.2.2
 ```
 
 s3 0.2 needs suraes 0.4. With suraes 0.3, use s3 0.1.0:

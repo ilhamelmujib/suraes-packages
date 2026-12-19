@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 Needs suraes 0.6 (`Conn.peerAddress()`).
 
