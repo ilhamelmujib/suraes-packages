@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The URL's `%xx` decoding is `std.url`'s now, not a copy (`setup.unescape` stays). Needs suraes 0.4.
+  No behaviour change.
+
 ## 0.2.0
 
 - Prepared statements in the binary protocol (`COM_STMT_PREPARE`/`EXECUTE`) with a

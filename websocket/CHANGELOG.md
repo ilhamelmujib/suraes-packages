@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `b64.encode` and `isKey` now run on `std.base64` (the hand-written codec is gone). Needs suraes 0.4. No behaviour difference.
+
 ## 0.1.0
 
 - WebSocket (RFC 6455): a client, `websocket.connect("ws://…")` and `wss://` (TLS 1.3 and 1.2

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The URL's `%xx` decoding is `std.url`'s now, not a copy. Needs suraes 0.4. No behaviour change.
+
 ## 0.2.1
 
 - **TLS 1.2 servers**: with suraes 0.3.0, whose `std.tls` speaks TLS 1.2 as well as 1.3,

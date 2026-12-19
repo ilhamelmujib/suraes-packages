@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Base64 (`encode.base64`, `base64Into`, `unbase64`) is `std.base64`'s now, and the URL's `%xx`
+  decoding is `std.url`'s, not copies. `unbase64` still reads sloppy mail (missing or extra
+  `=`, stray bits) by falling back to the old lenient loop. Needs suraes 0.4. No behaviour change.
+
 ## 0.1.0
 
 The first release: an SMTP client in pure suraes, on `std.net` and `std.tls`, with no C

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `b64.sur` encoders and decoders now run on `std.base64` (strict decoder first, with the old lenient forms kept as a fallback); the embedding float helpers stay. Needs suraes 0.4. No behaviour difference for valid input.
+
 ## 0.1.0
 
 First release.

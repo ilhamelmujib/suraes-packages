@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `quote` now calls `std.url.percentEncode`. Needs suraes 0.4. No behaviour difference.
+
 ## 0.1.0
 
 The first release.

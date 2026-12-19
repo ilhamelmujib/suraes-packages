@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `codec.percentEncode` and `codec.percentDecode` now call `std.url` (`lenient=true`, so a `%` without two hex digits is still kept as is); about 1.6x faster on typical path and query values. Needs suraes 0.4. One difference: an escape at the very end of the text (`a%41`) is now decoded; before, it was left as `%41`.
+
 ## 0.1.0
 
 - The first version: an `App` with routes (`:params`, `*rest`), middleware (`logger`,

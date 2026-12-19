@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- BSON's base64 (`bson.base64`/`unbase64`) and the URI's `%xx` decoding (`uri.unescape`) are
+  `std.base64` and `std.url`'s now, not copies. Needs suraes 0.4. No behaviour change.
+
 ## 0.1.0
 
 The first release.
