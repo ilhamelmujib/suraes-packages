@@ -58,6 +58,9 @@ GLYPHS = {
     # the columns of a table, the middle one read value by value: a column store
     "clickhouse": '<path d="M8 16H28V84H8ZM72 16H92V84H72Z" stroke-opacity="0.55"/>'
                   '<path d="M40 16H60V84H40Z"/><path d="M48 34H52M48 50H52M48 66H52"/>',
+    # a question and a longer answer: a conversation with a model
+    "anthropic": '<path d="M10 12H54V40H28L18 50V40H10Z" stroke-opacity="0.55"/>'
+                 '<path d="M30 48H90V84H82V94L70 84H30Z"/><path d="M44 62H76M44 72H64"/>',
 }
 
 
