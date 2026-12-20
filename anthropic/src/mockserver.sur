@@ -1,0 +1,733 @@
+// A small Claude API server on the loopback, for the tests of this package and of programs
+// that use it: messages (one answer, or a stream of events, with tool calls and thinking),
+// token counts, models (in pages) and Message Batches; failures that are scripted (a status,
+// a number of times, with `retry-after` and `x-should-retry`), error events in a stream,
+// slow streams, and a log of what was asked. It answers from the requests alone: the text of
+// an answer is "echo: " and the last user text, a message about the weather makes it call
+// the first tool, and a tool result makes it say what the tool said.
+import std.json
+import std.net
+import std.task
+import std.time
+import wire.{quoted}
+
+/// A request the mock saw.
+public struct Seen {
+    /// The method.
+    public method: String
+    /// The target, with its query.
+    public path: String
+    /// The headers (names in lowercase).
+    public headers: [String: String]
+    /// The body.
+    public body: String
+}
+
+/// A failure to give instead of the answer.
+struct Fail {
+    prefix: String
+    status: Int
+    retryAfter: String
+    shouldRetry: String
+    left: Int
+}
+
+/// A block of an answer, as the mock builds it.
+struct Out {
+    kind: String
+    text: String = ""
+    id: String = ""
+    name: String = ""
+    input: String = ""
+}
+
+/// A batch the mock keeps.
+struct MockBatch {
+    id: String
+    ids: [String]
+    texts: [String]
+    status: String
+    looked: Int = 0
+}
+
+/// The mock server.
+public class Mock {
+    /// The port it listens on.
+    public let port: Int
+    /// When not empty, requests must carry this key (`x-api-key` or `Authorization: Bearer`).
+    public let apiKey: String
+    let listener: net.Listener
+    let stopping: Atomic[Bool] = Atomic(false)
+    let log: Mutex[[Seen]] = Mutex([])
+    let fails: Mutex[[Fail]] = Mutex([])
+    let cached: Mutex[Set[String]] = Mutex(Set())
+    let kept: Mutex[[MockBatch]] = Mutex([])
+    /// How many connections were accepted.
+    public let accepted: Atomic[Int] = Atomic(0)
+    /// Milliseconds between the events of a stream.
+    public let tokenMs: Atomic[Int] = Atomic(0)
+    /// A stream sends an `overloaded_error` event after this many deltas (-1: never).
+    public let errorAfter: Atomic[Int] = Atomic(-1)
+    /// A stream stops after this many deltas and goes quiet for `stallMs` (-1: never).
+    public let stallAfter: Atomic[Int] = Atomic(-1)
+    /// How long a stalled stream stays quiet.
+    public let stallMs: Atomic[Int] = Atomic(3000)
+    /// How the stream's events are written: 0, each in one write; 2, in pieces of 5 bytes.
+    public let splitWrites: Atomic[Int] = Atomic(0)
+    /// The text of an answer to a request for structured output.
+    public let jsonReply: Mutex[String] = Mutex("{{\"city\":\"Paris\",\"temp\":21}}")
+
+    /// The base URL to give a client: `http://127.0.0.1:<port>`.
+    public fun base() -> String = "http://127.0.0.1:{port}"
+
+    /// The requests seen so far.
+    public fun requests() -> [Seen] = log.get()
+
+    /// How many requests were for a path that starts with `prefix` (`POST /v1/messages`).
+    public fun count(prefix: String) -> Int {
+        var n = 0
+        for r in log.get() {
+            if "{r.method} {r.path}".startsWith(prefix) {
+                n += 1
+            }
+        }
+        n
+    }
+
+    /// The last request.
+    public fun last() -> Seen? = log.get().last()
+
+    /// Forgets the requests seen and the scripted failures.
+    public fun reset() {
+        log.with { inout l -> l.clear() }
+        fails.with { inout f -> f.clear() }
+    }
+
+    /// The next `times` requests whose path starts with `prefix` (such as `/v1/messages`)
+    /// get the error `status`; `retryAfter` and `shouldRetry` (not empty) are sent as the
+    /// `retry-after` and `x-should-retry` headers.
+    public fun fail(prefix: String, status: Int, times: Int = 1, retryAfter: String = "", shouldRetry: String = "") {
+        fails.with { inout f -> f.append(Fail(prefix=prefix, status=status, retryAfter=retryAfter, shouldRetry=shouldRetry, left=times)) }
+    }
+
+    /// Stops accepting. (A connection to itself wakes the task that waits in `accept`.)
+    public fun stop() {
+        stopping.store(true)
+        if let ok(x) = net.connect("127.0.0.1:{port}", timeout=2.0) {
+            x.close()
+        }
+    }
+
+    /// Accepts connections until `stop()` is called.
+    public fun run() {
+        scope {
+            loop {
+                let c = when listener.accept() {
+                    ok(c) -> c
+                    err(_) -> break
+                }
+                if stopping.load() {
+                    c.close()
+                    break
+                }
+                let _ = accepted.add(1)
+                spawn serve(c)
+            }
+        }
+        listener.close()
+    }
+
+    fun takeFail(path: String) -> Fail? {
+        var found: Fail? = nil
+        fails.with { inout f ->
+            var i = 0
+            while i < f.count {
+                if path.startsWith(f[i].prefix) && f[i].left > 0 {
+                    f[i].left -= 1
+                    found = some(f[i])
+                    break
+                }
+                i += 1
+            }
+        }
+        found
+    }
+
+    fun serve(c: net.Conn) {
+        c.setTimeout(20.0)
+        var buf: [UInt8] = []
+        loop {
+            var end = -1
+            while end < 0 {
+                var i = 3
+                while i < buf.count {
+                    if buf[i] == 10 && buf[i - 1] == 13 && buf[i - 2] == 10 && buf[i - 3] == 13 {
+                        end = i + 1
+                        break
+                    }
+                    i += 1
+                }
+                if end < 0 {
+                    let n = c.readInto(&buf).unwrapOr(0)
+                    if n == 0 {
+                        c.close()
+                        return
+                    }
+                }
+            }
+            let headText = net.text(buf, from=0, to=end) ?? ""
+            buf = buf[end:]
+            let lines = headText.split("\r\n")
+            let first = lines[0].splitWhitespace()
+            if first.count < 2 {
+                c.close()
+                return
+            }
+            var headers: [String: String] = [:]
+            for k in 1..<lines.count {
+                if let some(p) = lines[k].find(":") {
+                    headers[lines[k][:p].lowercased()] = lines[k][p + 1:].trim()
+                }
+            }
+            let want = (headers.get("content-length") ?? "0").parseInt().ok() ?? 0
+            while buf.count < want {
+                let n = c.readInto(&buf).unwrapOr(0)
+                if n == 0 {
+                    c.close()
+                    return
+                }
+            }
+            let body = net.text(buf, from=0, to=want) ?? ""
+            buf = buf[want:]
+            let seen = Seen(method=first[0], path=first[1], headers=headers, body=body)
+            log.with { inout l -> l.append(seen) }
+            if !route(c, seen) {
+                c.close()
+                return
+            }
+        }
+    }
+
+    fun reply(c: net.Conn, status: Int, body: String, extra: [String: String] = [:], kind: String = "application/json") -> Bool {
+        var head = "HTTP/1.1 {status} {reason(status)}\r\nContent-Type: {kind}\r\nContent-Length: {body.byteCount()}\r\nrequest-id: req_mock{status}\r\nanthropic-ratelimit-requests-limit: 50\r\nanthropic-ratelimit-requests-remaining: 49\r\nanthropic-ratelimit-requests-reset: 2026-12-20T10:00:01Z\r\nanthropic-ratelimit-input-tokens-limit: 30000\r\nanthropic-ratelimit-input-tokens-remaining: 29000\r\nanthropic-ratelimit-output-tokens-limit: 8000\r\nanthropic-ratelimit-output-tokens-remaining: 7900\r\n"
+        for (k, v) in extra {
+            head += "{k}: {v}\r\n"
+        }
+        head += "\r\n"
+        c.writeText(head + body).isOk()
+    }
+
+    fun errorBody(kind: String, message: String) -> String = "{{\"type\":\"error\",\"error\":{{\"type\":{quoted(kind)},\"message\":{quoted(message)}}},\"request_id\":\"req_mockerr\"}}"
+
+    fun route(c: net.Conn, r: Seen) -> Bool {
+        var path = r.path
+        var query = ""
+        if let some(q) = path.find("?") {
+            query = path[q + 1:]
+            path = path[:q]
+        }
+        if let some(f) = takeFail(path) {
+            var extra: [String: String] = [:]
+            if !f.retryAfter.isEmpty {
+                extra["retry-after"] = f.retryAfter
+            }
+            if !f.shouldRetry.isEmpty {
+                extra["x-should-retry"] = f.shouldRetry
+            }
+            return reply(c, f.status, errorBody(kindOf(f.status), "scripted failure {f.status}"), extra)
+        }
+        if !apiKey.isEmpty {
+            let key = r.headers.get("x-api-key") ?? ""
+            let bearer = r.headers.get("authorization") ?? ""
+            if key != apiKey && bearer != "Bearer {apiKey}" {
+                return reply(c, 401, errorBody("authentication_error", "invalid x-api-key"))
+            }
+        }
+        if (r.headers.get("anthropic-version") ?? "").isEmpty {
+            return reply(c, 400, errorBody("invalid_request_error", "anthropic-version: header is required"))
+        }
+        let v = json.decode[json.Value](if r.body.isEmpty { "{{}}" } else { r.body }).ok() ?? json.Value.null
+        if path == "/v1/messages" && r.method == "POST" {
+            return messages(c, v)
+        }
+        if path == "/v1/messages/count_tokens" && r.method == "POST" {
+            return reply(c, 200, "{{\"input_tokens\":{inputTokens(v)}}}")
+        }
+        if path == "/v1/models" && r.method == "GET" {
+            return models(c, query)
+        }
+        if path.startsWith("/v1/models/") && r.method == "GET" {
+            let id = path[11:]
+            for m in MODELS {
+                if m == id {
+                    return reply(c, 200, modelJson(id))
+                }
+            }
+            return reply(c, 404, errorBody("not_found_error", "model: {id}"))
+        }
+        if path.startsWith("/v1/messages/batches") {
+            return batches(c, r.method, path, v)
+        }
+        reply(c, 404, errorBody("not_found_error", "no route {r.method} {path}"))
+    }
+
+    // ------------------------------------------------------------ messages
+
+    /// The blocks of the answer, and its stop reason.
+    fun answer(v: json.Value) -> ([Out], String) {
+        let model = v.get("model")?.asStr() ?? ""
+        let msgs = v.get("messages")?.asList() ?? []
+        var lastText = ""
+        var toolSaid = ""
+        var sawResult = false
+        if let some(m) = msgs.last() {
+            if let some(s) = m.get("content")?.asStr() {
+                lastText = s
+            } else {
+                for b in m.get("content")?.asList() ?? [] {
+                    let kind = b.get("type")?.asStr() ?? ""
+                    if kind == "text" {
+                        lastText = b.get("text")?.asStr() ?? ""
+                    } else if kind == "tool_result" {
+                        sawResult = true
+                        toolSaid = contentText(b.get("content"))
+                    }
+                }
+            }
+        }
+        var out: [Out] = []
+        let thinking = v.get("thinking")
+        if (thinking?.get("type")?.asStr() ?? "") == "adaptive" {
+            let shown = (thinking?.get("display")?.asStr() ?? "") == "summarized"
+            out.append(Out(kind="thinking", text=if shown { "thinking about: {lastText}" } else { "" }))
+        }
+        if model.contains("refuse") {
+            return (out, "refusal")
+        }
+        if sawResult {
+            out.append(Out(kind="text", text="the tool said: {toolSaid}"))
+            return (out, "end_turn")
+        }
+        if v.get("output_config")?.get("format") != nil {
+            out.append(Out(kind="text", text=jsonReply.get()))
+            return (out, "end_turn")
+        }
+        let tools = v.get("tools")?.asList() ?? []
+        if !tools.isEmpty && lastText.lowercased().contains("weather") {
+            let name = tools[0].get("name")?.asStr() ?? "tool"
+            out.append(Out(kind="text", text="Let me check."))
+            out.append(Out(kind="tool_use", id="toolu_mock1", name=name, input="{{\"city\":\"Paris\"}}"))
+            return (out, "tool_use")
+        }
+        out.append(Out(kind="text", text="echo: {lastText}"))
+        (out, "end_turn")
+    }
+
+    /// Cache usage: a system prompt with a breakpoint is written the first time, read after.
+    fun cacheUsage(v: json.Value) -> (Int, Int) {
+        var written = 0
+        var read = 0
+        for b in v.get("system")?.asList() ?? [] {
+            if b.get("cache_control") != nil {
+                let t = b.get("text")?.asStr() ?? ""
+                let n = words(t)
+                var fresh = false
+                cached.with { inout s -> fresh = s.insert(t) }
+                if fresh {
+                    written += n
+                } else {
+                    read += n
+                }
+            }
+        }
+        (written, read)
+    }
+
+    fun usageJson(v: json.Value, outTokens: Int) -> String {
+        let (written, read) = cacheUsage(v)
+        "{{\"input_tokens\":{inputTokens(v) - written - read},\"cache_creation_input_tokens\":{written},\"cache_read_input_tokens\":{read},\"output_tokens\":{outTokens},\"service_tier\":\"standard\"}}"
+    }
+
+    fun blockJson(b: Out, whole: Bool) -> String {
+        if b.kind == "text" {
+            return "{{\"type\":\"text\",\"text\":{quoted(if whole { b.text } else { "" })}}}"
+        }
+        if b.kind == "thinking" {
+            return "{{\"type\":\"thinking\",\"thinking\":{quoted(if whole { b.text } else { "" })},\"signature\":{quoted(if whole { "sig-mock" } else { "" })}}}"
+        }
+        "{{\"type\":\"tool_use\",\"id\":{quoted(b.id)},\"name\":{quoted(b.name)},\"input\":{if whole { b.input } else { "{{}}" }}}}"
+    }
+
+    fun messages(c: net.Conn, v: json.Value) -> Bool {
+        let model = v.get("model")?.asStr() ?? ""
+        if model.isEmpty || v.get("max_tokens") == nil {
+            return reply(c, 400, errorBody("invalid_request_error", "model and max_tokens: field required"))
+        }
+        for k in ["temperature", "top_p", "top_k"] {
+            if v.get(k) != nil {
+                return reply(c, 400, errorBody("invalid_request_error", "{k}: is not supported on API version 2026-10-21"))
+            }
+        }
+        let (blocks, stop) = answer(v)
+        var outTokens = 0
+        for b in blocks {
+            outTokens += words(b.text) + words(b.input)
+        }
+        if v.get("stream")?.asBool() ?? false {
+            return streamAnswer(c, model, blocks, stop, v, outTokens)
+        }
+        var parts: [String] = []
+        for b in blocks {
+            parts.append(blockJson(b, true))
+        }
+        let details = if stop == "refusal" { ",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"mock refusal\"}}" } else { "" }
+        reply(c, 200, "{{\"id\":\"msg_mock\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{quoted(model)},\"content\":[{parts.join(",")}],\"stop_reason\":{quoted(stop)},\"stop_sequence\":null{details},\"usage\":{usageJson(v, outTokens)}}}")
+    }
+
+    fun send(c: net.Conn, event: String, data: String) -> Bool {
+        let text = "event: {event}\ndata: {data}\n\n"
+        if splitWrites.load() == 2 {
+            let b = text.bytes()
+            var i = 0
+            while i < b.count {
+                let j = (i + 5).min(b.count)
+                if c.write(b[i:j]).isErr() {
+                    return false
+                }
+                i = j
+            }
+            return true
+        }
+        c.writeText(text).isOk()
+    }
+
+    fun pause() {
+        let ms = tokenMs.load()
+        if ms > 0 {
+            time.sleep(Double(ms) / 1000.0)
+        }
+    }
+
+    fun streamAnswer(c: net.Conn, model: String, blocks: [Out], stop: String, v: json.Value, outTokens: Int) -> Bool {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nrequest-id: req_mockstream\r\nanthropic-ratelimit-requests-remaining: 48\r\n\r\n"
+        if c.writeText(head).isErr() {
+            return false
+        }
+        // the events go in one chunk each
+        let w = ChunkWriter(conn=c, mock=self)
+        let usage = usageJson(v, 1)
+        if !w.event("message_start", "{{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_mock\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{quoted(model)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{usage}}}}}") {
+            return false
+        }
+        if !w.event("ping", "{{\"type\":\"ping\"}}") {
+            return false
+        }
+        var deltas = 0
+        var i = 0
+        for b in blocks {
+            if !w.event("content_block_start", "{{\"type\":\"content_block_start\",\"index\":{i},\"content_block\":{blockJson(b, false)}}}") {
+                return false
+            }
+            var pieces: [String] = []
+            var dkind = "text_delta"
+            var field = "text"
+            if b.kind == "tool_use" {
+                dkind = "input_json_delta"
+                field = "partial_json"
+                let s = b.input
+                var k = 0
+                while k < s.count {
+                    let e = (k + 4).min(s.count)
+                    pieces.append(s[k:e])
+                    k = e
+                }
+            } else {
+                if b.kind == "thinking" {
+                    dkind = "thinking_delta"
+                    field = "thinking"
+                }
+                let ws = b.text.split(" ")
+                for n in 0..<ws.count {
+                    pieces.append(if n == 0 { ws[n] } else { " " + ws[n] })
+                }
+            }
+            for p in pieces {
+                if p.isEmpty {
+                    continue
+                }
+                if deltas == errorAfter.load() {
+                    let _ = w.event("error", "{{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}}}")
+                    return w.end()
+                }
+                if deltas == stallAfter.load() {
+                    time.sleep(Double(stallMs.load()) / 1000.0)
+                }
+                pause()
+                if !w.event("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":{i},\"delta\":{{\"type\":\"{dkind}\",\"{field}\":{quoted(p)}}}}}") {
+                    return false
+                }
+                deltas += 1
+            }
+            if b.kind == "thinking" {
+                if !w.event("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":{i},\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"sig-mock\"}}}}") {
+                    return false
+                }
+            }
+            if !w.event("content_block_stop", "{{\"type\":\"content_block_stop\",\"index\":{i}}}") {
+                return false
+            }
+            i += 1
+        }
+        let details = if stop == "refusal" { ",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"mock refusal\"}}" } else { "" }
+        if !w.event("message_delta", "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{quoted(stop)},\"stop_sequence\":null{details}}},\"usage\":{{\"output_tokens\":{outTokens}}}}}") {
+            return false
+        }
+        if !w.event("message_stop", "{{\"type\":\"message_stop\"}}") {
+            return false
+        }
+        w.end()
+    }
+
+    // ------------------------------------------------------------ models
+
+    fun modelJson(id: String) -> String {
+        let name = if id == "claude-opus-5-5" { "Claude Opus 5.5" } else if id == "claude-sonnet-5-5" { "Claude Sonnet 5.5" } else { "Claude Haiku 5.5" }
+        "{{\"type\":\"model\",\"id\":{quoted(id)},\"display_name\":{quoted(name)},\"created_at\":\"2026-11-03T00:00:00Z\",\"max_input_tokens\":1000000,\"max_tokens\":128000,\"capabilities\":{{\"image_input\":{{\"supported\":true}},\"thinking\":{{\"supported\":true,\"types\":{{\"adaptive\":{{\"supported\":true}},\"enabled\":{{\"supported\":false}}}}}},\"effort\":{{\"supported\":true,\"max\":{{\"supported\":true}}}}}}}}"
+    }
+
+    fun models(c: net.Conn, query: String) -> Bool {
+        var limit = 20
+        var after = ""
+        for kv in query.split("&") {
+            if kv.startsWith("limit=") {
+                limit = kv[6:].parseInt().ok() ?? 20
+            } else if kv.startsWith("after_id=") {
+                after = kv[9:]
+            }
+        }
+        var start = 0
+        if !after.isEmpty {
+            for i in 0..<MODELS.count {
+                if MODELS[i] == after {
+                    start = i + 1
+                }
+            }
+        }
+        let end = (start + limit).min(MODELS.count)
+        var items: [String] = []
+        for i in start..<end {
+            items.append(modelJson(MODELS[i]))
+        }
+        let first = if start < end { quoted(MODELS[start]) } else { "null" }
+        let lastId = if start < end { quoted(MODELS[end - 1]) } else { "null" }
+        reply(c, 200, "{{\"data\":[{items.join(",")}],\"has_more\":{end < MODELS.count},\"first_id\":{first},\"last_id\":{lastId}}}")
+    }
+
+    // ------------------------------------------------------------ batches
+
+    fun batchJson(b: MockBatch) -> String {
+        let ended = b.status == "ended"
+        let n = b.ids.count
+        var bad = 0
+        for id in b.ids {
+            if id.contains("bad") {
+                bad += 1
+            }
+        }
+        let counts = if ended { "{{\"processing\":0,\"succeeded\":{n - bad},\"errored\":{bad},\"canceled\":0,\"expired\":0}}" } else { "{{\"processing\":{n},\"succeeded\":0,\"errored\":0,\"canceled\":0,\"expired\":0}}" }
+        let results = if ended { quoted("{base()}/v1/messages/batches/{b.id}/results") } else { "null" }
+        "{{\"id\":{quoted(b.id)},\"type\":\"message_batch\",\"processing_status\":{quoted(b.status)},\"request_counts\":{counts},\"created_at\":\"2026-12-20T10:00:00Z\",\"ended_at\":{if ended { "\"2026-12-20T10:05:00Z\"" } else { "null" }},\"expires_at\":\"2026-12-21T10:00:00Z\",\"archived_at\":null,\"cancel_initiated_at\":null,\"results_url\":{results}}}"
+    }
+
+    fun batches(c: net.Conn, method: String, path: String, v: json.Value) -> Bool {
+        if path == "/v1/messages/batches" && method == "POST" {
+            var ids: [String] = []
+            var texts: [String] = []
+            for q in v.get("requests")?.asList() ?? [] {
+                ids.append(q.get("custom_id")?.asStr() ?? "")
+                var t = ""
+                if let some(m) = q.get("params")?.get("messages")?.asList()?.last() {
+                    t = m.get("content")?.asStr() ?? contentText(m.get("content"))
+                }
+                texts.append(t)
+            }
+            var b = MockBatch(id="", ids=ids, texts=texts, status="in_progress")
+            kept.with { inout k ->
+                b.id = "msgbatch_mock{k.count + 1}"
+                k.append(b)
+            }
+            return reply(c, 200, batchJson(b))
+        }
+        if path == "/v1/messages/batches" && method == "GET" {
+            var items: [String] = []
+            for b in kept.get().reversed() {
+                items.append(batchJson(b))
+            }
+            return reply(c, 200, "{{\"data\":[{items.join(",")}],\"has_more\":false,\"first_id\":null,\"last_id\":null}}")
+        }
+        let rest = path[21:]
+        let id = rest.split("/")[0]
+        var found: MockBatch? = nil
+        kept.with { inout k ->
+            for i in 0..<k.count {
+                if k[i].id == id {
+                    if method == "GET" && !rest.endsWith("/results") {
+                        // the second look finds it ended
+                        k[i].looked += 1
+                        if k[i].looked >= 2 && k[i].status == "in_progress" {
+                            k[i].status = "ended"
+                        }
+                    }
+                    if method == "POST" && rest.endsWith("/cancel") {
+                        k[i].status = "canceling"
+                    }
+                    found = some(k[i])
+                }
+            }
+        }
+        let b = found else { return reply(c, 404, errorBody("not_found_error", "batch {id}")) }
+        if method == "DELETE" {
+            return reply(c, 200, "{{\"id\":{quoted(b.id)},\"type\":\"message_batch_deleted\"}}")
+        }
+        if rest.endsWith("/results") {
+            var lines = ""
+            for i in 0..<b.ids.count {
+                let cid = b.ids[i]
+                if cid.contains("bad") {
+                    lines += "{{\"custom_id\":{quoted(cid)},\"result\":{{\"type\":\"errored\",\"error\":{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"bad request\"}}}}}}}}\n"
+                } else {
+                    lines += "{{\"custom_id\":{quoted(cid)},\"result\":{{\"type\":\"succeeded\",\"message\":{{\"id\":\"msg_b{i}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[{{\"type\":\"text\",\"text\":{quoted("echo: " + b.texts[i])}}}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}}}}}\n"
+                }
+            }
+            return reply(c, 200, lines, kind="application/binary")
+        }
+        reply(c, 200, batchJson(b))
+    }
+}
+
+/// Writes the events of a stream, one chunk each.
+class ChunkWriter {
+    let conn: net.Conn
+    let mock: Mock
+
+    fun event(name: String, data: String) -> Bool {
+        let text = "event: {name}\ndata: {data}\n\n"
+        let size = text.byteCount()
+        if conn.writeText("{hexOf(size)}\r\n").isErr() {
+            return false
+        }
+        if !mock.send(conn, name, data) {
+            return false
+        }
+        conn.writeText("\r\n").isOk()
+    }
+
+    fun end() -> Bool = conn.writeText("0\r\n\r\n").isOk()
+}
+
+/// The models the mock knows, newest first.
+const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+
+fun words(s: String) -> Int {
+    var n = 0
+    for w in s.splitWhitespace() {
+        if !w.isEmpty {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A token count of the request: one for each word of its text, at least one.
+fun inputTokens(v: json.Value) -> Int {
+    var n = 0
+    if let some(s) = v.get("system")?.asStr() {
+        n += words(s)
+    }
+    for b in v.get("system")?.asList() ?? [] {
+        n += words(b.get("text")?.asStr() ?? "")
+    }
+    for m in v.get("messages")?.asList() ?? [] {
+        if let some(s) = m.get("content")?.asStr() {
+            n += words(s)
+        } else {
+            n += words(contentText(m.get("content")))
+        }
+    }
+    n.max(1)
+}
+
+fun contentText(v: json.Value?) -> String {
+    let x = v else { return "" }
+    if let some(s) = x.asStr() {
+        return s
+    }
+    var parts: [String] = []
+    for b in x.asList() ?? [] {
+        if let some(t) = b.get("text")?.asStr() {
+            parts.append(t)
+        } else if let some(t) = b.get("content")?.asStr() {
+            parts.append(t)
+        }
+    }
+    parts.join(" ")
+}
+
+fun kindOf(status: Int) -> String = when {
+    status == 400 -> "invalid_request_error"
+    status == 401 -> "authentication_error"
+    status == 403 -> "permission_error"
+    status == 404 -> "not_found_error"
+    status == 413 -> "request_too_large"
+    status == 429 -> "rate_limit_error"
+    status == 529 -> "overloaded_error"
+    status >= 500 -> "api_error"
+    else -> "invalid_request_error"
+}
+
+fun hexOf(n: Int) -> String {
+    let digits = "0123456789abcdef".bytes()
+    if n == 0 {
+        return "0"
+    }
+    var rev: [UInt8] = []
+    var x = n
+    while x > 0 {
+        rev.append(digits[x & 15])
+        x = x >> 4
+    }
+    var out: [UInt8] = []
+    var i = rev.count - 1
+    while i >= 0 {
+        out.append(rev[i])
+        i -= 1
+    }
+    net.text(out) ?? "0"
+}
+
+fun reason(status: Int) -> String = when {
+    status == 200 -> "OK"
+    status == 400 -> "Bad Request"
+    status == 401 -> "Unauthorized"
+    status == 404 -> "Not Found"
+    status == 408 -> "Request Timeout"
+    status == 429 -> "Too Many Requests"
+    status == 500 -> "Internal Server Error"
+    status == 529 -> "Overloaded"
+    else -> "Error"
+}
+
+/// Runs `body` with a mock server (and `apiKey` required, when not empty); the server stops
+/// when `body` returns, so close every client the body made before that.
+public fun withMock(apiKey: String, body: (Mock) -> Result[(), Error]) -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    let port = (l.address.split(":").last() ?? "0").parseInt().ok() ?? 0
+    let m = Mock(port=port, apiKey=apiKey, listener=l)
+    var out: Result[(), Error] = ok(())
+    scope {
+        spawn m.run()
+        out = body(m)
+        m.stop()
+    }
+    out
+}

@@ -1,0 +1,338 @@
+// Streamed messages: the server-sent events of a `stream: true` request decoded one by one
+// as they arrive, and an accumulator that puts the pieces back together into the message
+// (text, thinking and its signature, tool inputs that come in fragments, citations).
+import std.net
+import errors.{AnthropicError, ApiError, RateLimit}
+import http.{Response, Wire}
+import sse.{SseParser, SseEvent}
+import cur.{Cur, cursor}
+import decode.{readEvent, apiErrorOf}
+import types.{Block, Message, Usage, StreamEvent}
+
+/// A block being put together from its events.
+class PartialBlock {
+    block: Block
+    /// The pieces of the text, joined at the end (adding to one string would copy it each
+    /// time).
+    texts: [String] = []
+    inputs: [String] = []
+    hasInput: Bool = false
+    thinks: [String] = []
+    sigs: [String] = []
+    cites: [String] = []
+}
+
+/// Puts the events of a stream back together into the message: each block's text, its
+/// thinking and signature, the fragments of a tool's input joined in order, citations, the
+/// stop reason and the usage.
+public class Accumulator {
+    msg: Message = Message()
+    parts: [PartialBlock] = []
+    /// How many events were added.
+    public events: Int = 0
+
+    fun at(index: Int) -> PartialBlock {
+        while parts.count <= index {
+            parts.append(PartialBlock(block=Block(kind="")))
+        }
+        parts[index]
+    }
+
+    /// Adds an event.
+    public fun add(ev: StreamEvent) {
+        events += 1
+        let k = ev.kind
+        if k == "content_block_delta" {
+            let p = at(ev.index)
+            let d = ev.deltaKind
+            if d == "text_delta" {
+                p.texts.append(ev.delta)
+            } else if d == "input_json_delta" {
+                p.inputs.append(ev.delta)
+                p.hasInput = true
+            } else if d == "thinking_delta" {
+                p.thinks.append(ev.delta)
+            } else if d == "signature_delta" {
+                p.sigs.append(ev.delta)
+            } else if d == "citations_delta" {
+                p.cites.append(ev.delta)
+            }
+        } else if k == "content_block_start" {
+            let p = at(ev.index)
+            if let some(b) = ev.block {
+                p.block = b
+            }
+        } else if k == "message_start" {
+            if let some(m) = ev.message {
+                let content = msg.content
+                msg = m
+                msg.content = content
+            }
+        } else if k == "message_delta" {
+            if !ev.stopReason.isEmpty {
+                msg.stopReason = ev.stopReason
+            }
+            if !ev.stopSequence.isEmpty {
+                msg.stopSequence = ev.stopSequence
+            }
+            if let some(d) = ev.stopDetails {
+                msg.stopDetails = some(d)
+            }
+            if let some(u) = ev.usage {
+                merge(u)
+            }
+        }
+    }
+
+    fun merge(u: Usage) {
+        if u.inputTokens > 0 {
+            msg.usage.inputTokens = u.inputTokens
+        }
+        if u.outputTokens > 0 {
+            msg.usage.outputTokens = u.outputTokens
+        }
+        if u.cacheCreationInputTokens > 0 {
+            msg.usage.cacheCreationInputTokens = u.cacheCreationInputTokens
+        }
+        if u.cacheReadInputTokens > 0 {
+            msg.usage.cacheReadInputTokens = u.cacheReadInputTokens
+        }
+        if u.cacheCreation5m > 0 {
+            msg.usage.cacheCreation5m = u.cacheCreation5m
+        }
+        if u.cacheCreation1h > 0 {
+            msg.usage.cacheCreation1h = u.cacheCreation1h
+        }
+        if u.webSearchRequests > 0 {
+            msg.usage.webSearchRequests = u.webSearchRequests
+        }
+        if !u.serviceTier.isEmpty {
+            msg.usage.serviceTier = u.serviceTier
+        }
+        if !u.speed.isEmpty {
+            msg.usage.speed = u.speed
+        }
+        if !u.inferenceGeo.isEmpty {
+            msg.usage.inferenceGeo = u.inferenceGeo
+        }
+    }
+
+    /// The text of the `text` blocks so far.
+    public fun text() -> String {
+        var out: [String] = []
+        for p in parts {
+            if p.block.kind == "text" {
+                out.append(p.block.text)
+                out.addAll(p.texts)
+            }
+        }
+        out.join("")
+    }
+
+    /// The message as far as the events go.
+    public fun build() -> Message {
+        var m = msg
+        var content: [Block] = []
+        for p in parts {
+            var b = p.block
+            if !p.texts.isEmpty {
+                b.text = b.text + p.texts.join("")
+            }
+            if !p.thinks.isEmpty {
+                b.thinking = b.thinking + p.thinks.join("")
+            }
+            if !p.sigs.isEmpty {
+                b.signature = b.signature + p.sigs.join("")
+            }
+            if !p.cites.isEmpty {
+                b.citations = "[" + p.cites.join(",") + "]"
+            }
+            if p.hasInput {
+                let joined = p.inputs.join("")
+                let input = if joined.trim().isEmpty { "{{}}" } else { joined }
+                if !b.raw.isEmpty {
+                    b.raw = b.raw.replace("\"input\":{{}}", "\"input\":" + input)
+                }
+                b.input = input
+            } else if b.input.isEmpty && (b.kind == "tool_use" || b.kind == "server_tool_use") {
+                b.input = "{{}}"
+            }
+            content.append(b)
+        }
+        m.content = content
+        m
+    }
+}
+
+/// A handle that stops a stream from another task: unlike the stream, which only the task
+/// that reads it may use, a `Canceller` can be shared.
+public class Canceller {
+    let stopped: Atomic[Bool] = Atomic(false)
+    let wire: Wire
+
+    /// Stops the stream: the task that waits for its next event wakes up with `cancelled`
+    /// (at the latest when the read timeout ends).
+    public fun cancel() {
+        stopped.store(true)
+        wire.shutdown()
+    }
+
+    /// Whether [Canceller.cancel] was called.
+    public fun isCancelled() -> Bool = stopped.load()
+}
+
+/// A streamed message: its events as they arrive, and the message they add up to. Read it
+/// with [MessageStream.next] (every event) or [MessageStream.nextText] (the text only)
+/// until it gives `nil`, or call [MessageStream.collect] for the whole message. `ping`
+/// events are skipped; an `error` event ends the stream with an error (it is not tried
+/// again: part of the answer was already read).
+public class MessageStream {
+    let resp: Response
+    let parser: SseParser = SseParser()
+    /// The `request-id` of the answer.
+    public let requestId: String
+    /// The rate limit headers of the answer.
+    public let rateLimit: RateLimit
+    let stopper: Canceller
+    let template: Cur
+    /// The pieces put together so far.
+    public let acc: Accumulator = Accumulator()
+    done: Bool = false
+    sawStop: Bool = false
+
+    /// The next event, or `nil` at the end of the stream.
+    public fun next() -> Result[StreamEvent?, AnthropicError] {
+        loop {
+            if stopper.isCancelled() {
+                done = true
+                return err(AnthropicError.cancelled)
+            }
+            if done {
+                return ok(nil)
+            }
+            if let some(ev) = parser.pull(true) {
+                var got: StreamEvent? = nil
+                if parser.lastRange {
+                    got = decodeAt(parser.bytes(), parser.lastFrom, parser.lastTo)?
+                } else {
+                    let b = ev.data.bytes()
+                    got = decodeAt(b, 0, b.count)?
+                }
+                if let some(e) = got {
+                    return ok(some(e))
+                }
+                continue
+            }
+            let more = when parser.fill(resp) {
+                ok(m) -> m
+                err(e) -> {
+                    done = true
+                    if stopper.isCancelled() {
+                        return err(AnthropicError.cancelled)
+                    }
+                    return err(e)
+                }
+            }
+            if !more {
+                if let some(ev) = parser.finish() {
+                    let b = ev.data.bytes()
+                    if let some(e) = decodeAt(b, 0, b.count)? {
+                        done = true
+                        return ok(some(e))
+                    }
+                }
+                done = true
+                if !resp.finished() {
+                    resp.abandon()
+                }
+                return ok(nil)
+            }
+        }
+    }
+
+    /// Decodes the event at `b[from..<to]`: `nil` for one that is skipped.
+    fun decodeAt(b: [UInt8], from: Int, to: Int) -> Result[StreamEvent?, AnthropicError] {
+        if to <= from {
+            return ok(nil)
+        }
+        var c = template
+        c.b = b
+        c.i = from
+        c.end = to
+        c.ok = true
+        let ev = when readEvent(&c) {
+            some(e) -> e
+            none -> {
+                done = true
+                resp.abandon()
+                return err(AnthropicError.decode("an event of the stream: {net.text(b, from=from, to=to.min(from + 200)) ?? ""}"))
+            }
+        }
+        if ev.kind == "ping" {
+            return ok(nil)
+        }
+        if ev.kind == "error" {
+            done = true
+            resp.abandon()
+            let e = apiErrorOf(200, ev.raw.bytes(), requestId=requestId, rate=rateLimit)
+            return err(AnthropicError.api(e))
+        }
+        acc.add(ev)
+        if ev.kind == "message_stop" {
+            sawStop = true
+            done = true
+            resp.drain(0.1)
+        }
+        ok(some(ev))
+    }
+
+    /// The next piece of text (from `text_delta` events), or `nil` at the end.
+    public fun nextText() -> Result[String?, AnthropicError] {
+        loop {
+            let ev = next()? else { return ok(nil) }
+            if ev.deltaKind == "text_delta" {
+                return ok(some(ev.delta))
+            }
+        }
+    }
+
+    /// Reads the rest of the stream and gives the message it adds up to.
+    public fun collect() -> Result[Message, AnthropicError] {
+        loop {
+            let e = next()?
+            if e == nil {
+                break
+            }
+        }
+        if !sawStop {
+            return err(AnthropicError.network("the stream ended before message_stop"))
+        }
+        ok(message())
+    }
+
+    /// The message as far as the events go.
+    public fun message() -> Message {
+        var m = acc.build()
+        m.requestId = requestId
+        m.rateLimit = rateLimit
+        m
+    }
+
+    /// Whether the stream ended with `message_stop`.
+    public fun completed() -> Bool = sawStop
+
+    /// Stops the stream and closes its connection (from the task that reads it; another
+    /// task uses [MessageStream.canceller]).
+    public fun cancel() {
+        stopper.cancel()
+    }
+
+    /// The handle that stops this stream from another task.
+    public fun canceller() -> Canceller = stopper
+
+    /// Closes the connection, without waiting for the end of the stream.
+    public fun close() {
+        done = true
+        resp.abandon()
+    }
+}

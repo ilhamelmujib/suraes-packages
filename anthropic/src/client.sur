@@ -1,0 +1,491 @@
+// The client: settings, requests with retries, and the calls of the API.
+import std.env
+import std.fs
+import std.json
+import std.net
+import std.random
+import std.time
+import std.x509
+import errors.{AnthropicError, ApiError, RateLimit}
+import http.{Transport, Settings, Url, Response, parseUrl}
+import retry.{retryable, backoffDelay, rateLimitOf, rateLimitOfResponse}
+import stream.{Canceller, MessageStream}
+import tools.{ToolSet, ToolRun, runLoop}
+import batches.{BatchResults}
+import cur.{Cur, cursor, cursorFor}
+import decode.{decodeMessage, apiErrorOf, readPage, modelItem, batchItem, readModel, readBatch, readCount}
+import types.{Request, Message, Parsed, ModelInfo, Page, Batch, BatchRequest, Turn, FALLBACK_BETA}
+import wire.{requestBody, batchBody, quoted}
+
+/// The API version this package speaks (the `anthropic-version` header).
+public const API_VERSION = "2026-10-21"
+
+/// The settings of a client.
+public struct Config {
+    /// The API's address, without `/v1`: `https://api.anthropic.com`.
+    public baseUrl: String = "https://api.anthropic.com"
+    /// The API key, sent as `x-api-key`.
+    public apiKey: String = ""
+    /// An OAuth access token, sent as `Authorization: Bearer …` (used when `apiKey` is
+    /// empty).
+    public authToken: String = ""
+    /// The `anthropic-version` header.
+    public version: String = API_VERSION
+    /// Beta features for every request (the `anthropic-beta` header).
+    public betas: [String] = []
+    /// More headers for every request.
+    public headers: [String: String] = [:]
+    /// Seconds to wait for the connection.
+    public connectTimeout: Double = 10.0
+    /// Seconds to wait for each read: the longest quiet time of an answer (a stream sends
+    /// `ping` events, so a long answer is not quiet).
+    public readTimeout: Double = 600.0
+    /// Seconds for a whole request, retries included (0: no limit).
+    public totalTimeout: Double = 0.0
+    /// How many times to try again after a connection error, a 408, 409, 429 or 5xx
+    /// (529 included), or when the server says `x-should-retry: true`.
+    public maxRetries: Int = 2
+    /// The first wait between tries, in seconds (doubled each time).
+    public retryInitialDelay: Double = 0.5
+    /// The longest wait between tries.
+    public retryMaxDelay: Double = 8.0
+    /// A file of PEM certificates to trust instead of the system's (empty: the system's).
+    public caFile: String = ""
+    /// Skips the check of the server's certificate. Only for a server of your own.
+    public insecure: Bool = false
+    /// The `User-Agent`.
+    public userAgent: String = "suraes-anthropic/0.1.0"
+    /// How many idle connections to keep for the server.
+    public maxIdleConnections: Int = 64
+}
+
+/// The settings that the environment gives: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
+/// and `ANTHROPIC_BASE_URL`.
+public fun configFromEnv() -> Config {
+    var c = Config()
+    if let some(k) = env.var("ANTHROPIC_API_KEY") {
+        c.apiKey = k.trim()
+    }
+    if let some(t) = env.var("ANTHROPIC_AUTH_TOKEN") {
+        c.authToken = t.trim()
+    }
+    if let some(u) = env.var("ANTHROPIC_BASE_URL") {
+        if !u.trim().isEmpty {
+            c.baseUrl = u.trim()
+        }
+    }
+    c
+}
+
+/// What an exchange gave.
+struct Exec {
+    body: [UInt8]
+    /// The answer: its head (for a stream, also what is left to read).
+    response: Response
+}
+
+/// A client of the Claude API. Tasks may share it: each request takes a connection of the
+/// pool for itself.
+public class Client {
+    /// The settings.
+    public let config: Config
+    /// The connections.
+    public let transport: Transport
+    let base: Url
+    let basePath: String
+    let fixed: [String: String]
+    let template: Cur
+
+    /// Sends `method path` with `body`, trying again as the settings say. With `stream`,
+    /// the answer's body is left to read on the response.
+    fun execute(method: String, path: String, body: [UInt8], stream: Bool, betas: [String]) -> Result[Exec, AnthropicError] {
+        let url = Url(secure=base.secure, host=base.host, port=base.port, target=basePath + path)
+        var h = fixed
+        if method == "POST" {
+            h["content-type"] = "application/json"
+        }
+        h["accept"] = if stream { "text/event-stream" } else { "application/json" }
+        if !betas.isEmpty {
+            h["anthropic-beta"] = mergeBetas(config.betas, betas).join(",")
+        }
+        let startedAt = time.now()
+        let deadline = if config.totalTimeout > 0.0 { startedAt + config.totalTimeout } else { 0.0 }
+        var attempt = 0
+        loop {
+            when once(method, url, h, body, stream, startedAt) {
+                ok(x) -> return ok(x)
+                err(e) -> {
+                    if attempt >= config.maxRetries || !retryable(e) {
+                        return err(e)
+                    }
+                    var rate = RateLimit()
+                    if let some(a) = e.apiError() {
+                        rate = a.rateLimit
+                    }
+                    var rng = random.Rng()
+                    let wait = backoffDelay(attempt, config.retryInitialDelay, config.retryMaxDelay, rng.next(), rate)
+                    if deadline > 0.0 && time.now() + wait >= deadline {
+                        return err(e)
+                    }
+                    time.sleep(wait)
+                    attempt += 1
+                }
+            }
+        }
+    }
+
+    fun once(method: String, url: Url, h: [String: String], body: [UInt8], stream: Bool, startedAt: Double) -> Result[Exec, AnthropicError] {
+        let resp = transport.send(method, url, h, body, startedAt)?
+        if resp.isSuccess() {
+            if stream {
+                return ok(Exec(body=[], response=resp))
+            }
+            let b = resp.readAll()?
+            return ok(Exec(body=b, response=resp))
+        }
+        var b: [UInt8] = []
+        if let ok(x) = resp.readAll() {
+            b = x
+        } else {
+            resp.abandon()
+        }
+        let headers = resp.headers()
+        err(AnthropicError.api(apiErrorOf(resp.status, b, requestId=headers.get("request-id") ?? "", rate=rateLimitOf(headers))))
+    }
+
+    fun betasOf(r: Request) -> [String] {
+        if r.fallbacks.isEmpty || r.betas.contains(FALLBACK_BETA) {
+            return r.betas
+        }
+        var b = r.betas
+        b.append(FALLBACK_BETA)
+        b
+    }
+
+    /// Sends `body` (JSON text) to `path` (`/v1/…`) and gives the answer's JSON text. For
+    /// endpoints this package does not wrap.
+    public fun post(path: String, body: String, betas: [String] = []) -> Result[String, AnthropicError] {
+        let x = execute("POST", path, body.bytes(), false, betas)?
+        textOf(x.body)
+    }
+
+    /// Gets `path` (`/v1/…`) and gives the answer's JSON text.
+    public fun get(path: String, betas: [String] = []) -> Result[String, AnthropicError] {
+        let x = execute("GET", path, [], false, betas)?
+        textOf(x.body)
+    }
+
+    /// Closes the idle connections.
+    public fun close() {
+        transport.close()
+    }
+
+    // ------------------------------------------------------------ messages
+
+    /// A message: sends the request and gives the model's answer.
+    public fun message(req: Request) -> Result[Message, AnthropicError] {
+        let x = execute("POST", "/v1/messages", requestBody(req).bytes(), false, betasOf(req))?
+        var m = decodeMessage(x.body, template)?
+        m.requestId = x.response.header("request-id") ?? ""
+        m.rateLimit = rateLimitOfResponse(x.response)
+        ok(m)
+    }
+
+    /// A message as a stream: its events arrive as the model writes it. Use this for long
+    /// answers (a large `maxTokens`, long thinking): nothing waits for the whole answer.
+    ///
+    /// ```
+    /// let s = c.stream(req)?
+    /// while let some(t) = s.nextText()? { print(t, terminator="") }
+    /// let m = s.message()
+    /// ```
+    public fun stream(req: Request) -> Result[MessageStream, AnthropicError] {
+        let x = execute("POST", "/v1/messages", requestBody(req, stream=true).bytes(), true, betasOf(req))?
+        let resp = x.response
+        ok(MessageStream(resp=resp, requestId=resp.header("request-id") ?? "", rateLimit=rateLimitOfResponse(resp), stopper=Canceller(wire=resp.connection()), template=template))
+    }
+
+    /// A message whose text is JSON that fits `T` (a `@derive(Json)` type): the request
+    /// asks for structured output (`output_config.format`) with the schema of `T`, and the
+    /// text of the answer is decoded into a `T`.
+    public fun messageJson[T: Json](req: Request) -> Result[Parsed[T], AnthropicError] {
+        var r = req
+        r.outputSchema = strictSchema(json.schema[T]())
+        let done = message(r)?
+        if done.refused() {
+            return err(AnthropicError.decode("the model declined (refusal){if let some(d) = done.stopDetails { ": " + d.category } else { "" }}"))
+        }
+        let text = done.text()
+        when json.decode[T](text) {
+            ok(v) -> ok(Parsed(value=v, message=done))
+            err(e) -> err(AnthropicError.decode("the answer does not fit the schema ({done.stopReason}): {e.message()}"))
+        }
+    }
+
+    /// Runs the tool loop: asks the model, runs the tools it calls, sends the results back,
+    /// and repeats until it stops asking, or `maxSteps` questions were asked.
+    public fun runTools(req: Request, tools: ToolSet, maxSteps: Int = 10) -> Result[ToolRun, AnthropicError] {
+        runLoop(req, tools, maxSteps, { r -> self.message(r) })
+    }
+
+    /// The text of the model's answer to one user message: a short way to ask.
+    public fun ask(model: String, prompt: String, system: String = "", maxTokens: Int = 16000) -> Result[String, AnthropicError] {
+        let done = message(Request(model=model, messages=[Turn(role="user", text=prompt)], maxTokens=maxTokens, system=system))?
+        ok(done.text())
+    }
+
+    /// How many input tokens the request would use (`/v1/messages/count_tokens`), for the
+    /// model it names.
+    public fun countTokens(req: Request) -> Result[Int, AnthropicError] {
+        let x = execute("POST", "/v1/messages/count_tokens", requestBody(req, count=true).bytes(), false, req.betas)?
+        var c = cursorFor(template, x.body)
+        when readCount(&c) {
+            some(n) -> ok(n)
+            none -> err(AnthropicError.decode("the answer is not a token count"))
+        }
+    }
+
+    // ------------------------------------------------------------ models
+
+    /// A page of the models your key can use, newest first. `afterId` / `beforeId` (the
+    /// `lastId` / `firstId` of a page) give the next or the previous page.
+    public fun models(limit: Int = 20, afterId: String = "", beforeId: String = "") -> Result[Page[ModelInfo], AnthropicError] {
+        let x = execute("GET", "/v1/models{pageQuery(limit, afterId, beforeId)}", [], false, [])?
+        var c = cursorFor(template, x.body)
+        when readPage(&c, modelItem) {
+            some(p) -> ok(p)
+            none -> err(AnthropicError.decode("the answer is not a list of models"))
+        }
+    }
+
+    /// All the models your key can use (every page).
+    public fun allModels() -> Result[[ModelInfo], AnthropicError] {
+        var out: [ModelInfo] = []
+        var after = ""
+        loop {
+            let p = models(limit=1000, afterId=after)?
+            out.addAll(p.data)
+            if !p.hasMore || p.lastId.isEmpty {
+                break
+            }
+            after = p.lastId
+        }
+        ok(out)
+    }
+
+    /// One model: its context window, its output limit and its capabilities.
+    public fun model(id: String) -> Result[ModelInfo, AnthropicError] {
+        let x = execute("GET", "/v1/models/{escape(id)}", [], false, [])?
+        var c = cursorFor(template, x.body)
+        when readModel(&c) {
+            some(m) -> ok(m)
+            none -> err(AnthropicError.decode("the answer is not a model"))
+        }
+    }
+
+    // ------------------------------------------------------------ batches
+
+    fun batchOf(x: Exec) -> Result[Batch, AnthropicError] {
+        var c = cursorFor(template, x.body)
+        when readBatch(&c) {
+            some(b) -> ok(b)
+            none -> err(AnthropicError.decode("the answer is not a batch"))
+        }
+    }
+
+    /// Creates a Message Batch: the requests run within 24 hours, at half the price.
+    public fun createBatch(requests: [BatchRequest]) -> Result[Batch, AnthropicError] {
+        if requests.isEmpty {
+            return err(AnthropicError.invalid("a batch needs at least one request"))
+        }
+        var betas: [String] = []
+        for q in requests {
+            betas = mergeBetas(betas, q.params.betas)
+        }
+        let x = execute("POST", "/v1/messages/batches", batchBody(requests).bytes(), false, betas)?
+        batchOf(x)
+    }
+
+    /// A batch, to see whether it ended.
+    public fun batch(id: String) -> Result[Batch, AnthropicError] {
+        let x = execute("GET", "/v1/messages/batches/{escape(id)}", [], false, [])?
+        batchOf(x)
+    }
+
+    /// A page of your batches, newest first.
+    public fun batches(limit: Int = 20, afterId: String = "", beforeId: String = "") -> Result[Page[Batch], AnthropicError] {
+        let x = execute("GET", "/v1/messages/batches{pageQuery(limit, afterId, beforeId)}", [], false, [])?
+        var c = cursorFor(template, x.body)
+        when readPage(&c, batchItem) {
+            some(p) -> ok(p)
+            none -> err(AnthropicError.decode("the answer is not a list of batches"))
+        }
+    }
+
+    /// Cancels a batch: the requests that did not run yet are not run.
+    public fun cancelBatch(id: String) -> Result[Batch, AnthropicError] {
+        let x = execute("POST", "/v1/messages/batches/{escape(id)}/cancel", [], false, [])?
+        batchOf(x)
+    }
+
+    /// Deletes a batch that ended.
+    public fun deleteBatch(id: String) -> Result[(), AnthropicError] {
+        let _ = execute("DELETE", "/v1/messages/batches/{escape(id)}", [], false, [])?
+        ok(())
+    }
+
+    /// The results of a batch that ended, read one at a time.
+    public fun batchResults(id: String) -> Result[BatchResults, AnthropicError] {
+        let x = execute("GET", "/v1/messages/batches/{escape(id)}/results", [], true, [])?
+        ok(BatchResults(resp=x.response, template=template))
+    }
+
+    /// Waits until a batch ended, asking every `every` seconds, for at most `timeout`
+    /// seconds (0: no limit).
+    public fun waitBatch(id: String, every: Double = 30.0, timeout: Double = 0.0) -> Result[Batch, AnthropicError] {
+        let start = time.now()
+        loop {
+            let b = batch(id)?
+            if b.ended() {
+                return ok(b)
+            }
+            if timeout > 0.0 && time.now() - start + every > timeout {
+                return err(AnthropicError.timeout("batch {id} did not end in {timeout} s"))
+            }
+            time.sleep(every)
+        }
+    }
+}
+
+/// The names of `a`, then those of `b` that `a` does not have, in their order.
+fun mergeBetas(a: [String], b: [String]) -> [String] {
+    var seen: Set[String] = Set()
+    var out: [String] = []
+    for x in a {
+        if seen.insert(x) {
+            out.append(x)
+        }
+    }
+    for x in b {
+        if seen.insert(x) {
+            out.append(x)
+        }
+    }
+    out
+}
+
+fun textOf(b: [UInt8]) -> Result[String, AnthropicError] = when net.text(b) {
+    some(s) -> ok(s)
+    none -> err(AnthropicError.decode("the answer is not UTF-8 text"))
+}
+
+/// `?limit=…&after_id=…&before_id=…`.
+fun pageQuery(limit: Int, afterId: String, beforeId: String) -> String {
+    var q = "?limit={limit}"
+    if !afterId.isEmpty {
+        q += "&after_id={escape(afterId)}"
+    }
+    if !beforeId.isEmpty {
+        q += "&before_id={escape(beforeId)}"
+    }
+    q
+}
+
+/// An id made safe for a path: what is not a letter, a digit or one of `-._~` is
+/// percent-encoded.
+fun escape(s: String) -> String {
+    let hex = "0123456789ABCDEF".bytes()
+    var out: [UInt8] = []
+    for c in s.bytes() {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126 {
+            out.append(c)
+        } else {
+            out.append(37)
+            out.append(hex[Int(c) >> 4])
+            out.append(hex[Int(c) & 15])
+        }
+    }
+    net.text(out) ?? ""
+}
+
+/// The schema of a type as structured outputs want it: every object closed
+/// (`"additionalProperties": false`).
+public fun strictSchema(schema: String) -> String {
+    let v = json.decode[json.Value](schema).ok() else { return schema }
+    json.encode(closeObjects(v))
+}
+
+fun closeObjects(v: json.Value) -> json.Value {
+    if let some(list) = v.asList() {
+        var out: [json.Value] = []
+        for x in list {
+            out.append(closeObjects(x))
+        }
+        return json.Value.arr(out)
+    }
+    let m = v.asMap() else { return v }
+    var out: [String: json.Value] = [:]
+    for (k, x) in m {
+        out[k] = closeObjects(x)
+    }
+    if (m.get("type")?.asStr() ?? "") == "object" && !out.containsKey("additionalProperties") {
+        out["additionalProperties"] = json.Value.bool(false)
+    }
+    json.Value.obj(out)
+}
+
+fun hasLineBreak(s: String) -> Bool = s.contains("\r") || s.contains("\n")
+
+/// A client with these settings. Fails when the base URL is not an `http://` or
+/// `https://` address, or the `caFile` cannot be read.
+public fun newClient(config: Config) -> Result[Client, AnthropicError] {
+    var url = config.baseUrl
+    while url.endsWith("/") {
+        url = url[:url.count - 1]
+    }
+    let base = when parseUrl(url) {
+        some(b) -> b
+        none -> return err(AnthropicError.invalid("not an http(s) URL: {config.baseUrl}"))
+    }
+    var roots: [x509.Cert] = []
+    if !config.caFile.isEmpty {
+        let pem = when fs.readText(config.caFile) {
+            ok(t) -> t
+            err(e) -> return err(AnthropicError.invalid("cannot read {config.caFile}: {e.message()}"))
+        }
+        roots = x509.parsePem(pem)
+        if roots.isEmpty {
+            return err(AnthropicError.invalid("{config.caFile} holds no certificate"))
+        }
+    }
+    let settings = Settings(connectTimeout=config.connectTimeout, readTimeout=config.readTimeout, totalTimeout=config.totalTimeout, roots=roots, insecure=config.insecure, userAgent=config.userAgent, maxIdle=config.maxIdleConnections)
+    var fixed: [String: String] = [:]
+    for (k, v) in config.headers {
+        if k.isEmpty || hasLineBreak(k) || hasLineBreak(v) || k.contains(":") {
+            return err(AnthropicError.invalid("a header with a line break or a colon in its name: {k}"))
+        }
+        fixed[k] = v
+    }
+    if hasLineBreak(config.apiKey) || hasLineBreak(config.authToken) || hasLineBreak(config.version) {
+        return err(AnthropicError.invalid("the key, the token and the version cannot have line breaks"))
+    }
+    for b in config.betas {
+        if hasLineBreak(b) || b.contains(",") {
+            return err(AnthropicError.invalid("a beta name cannot have a comma or a line break: {b}"))
+        }
+    }
+    if !config.apiKey.isEmpty {
+        fixed["x-api-key"] = config.apiKey
+    } else if !config.authToken.isEmpty {
+        fixed["authorization"] = "Bearer {config.authToken}"
+    }
+    fixed["anthropic-version"] = config.version
+    if !config.betas.isEmpty {
+        fixed["anthropic-beta"] = config.betas.join(",")
+    }
+    var basePath = base.target
+    if basePath == "/" {
+        basePath = ""
+    }
+    ok(Client(config=config, transport=Transport(settings=settings), base=base, basePath=basePath, fixed=fixed, template=cursor([], 0, 0)))
+}

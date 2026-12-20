@@ -1,0 +1,893 @@
+// An HTTP/1.1 client over `std.net` and `std.tls`, made for an API that answers with one
+// JSON document or with a stream of server-sent events: keep-alive connections kept in
+// a pool that tasks share, bodies with a length, in chunks or up to the end of the
+// connection, timeouts for the connect, for each read and for the whole request.
+// (`std.http` reads a whole answer into memory, which a stream cannot wait for.)
+import std.net
+import std.task
+import std.time
+import std.tls
+import std.x509
+import errors.{AnthropicError}
+
+/// A connection: TCP, or TLS over TCP.
+public enum Wire {
+    /// TCP (`http://`: a local server).
+    plain(net.Conn)
+    /// TLS over TCP.
+    secure(tls.TlsConn)
+
+    /// Adds the bytes that arrive to `buf`; 0 when the other side closed.
+    public fun readInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self {
+        .plain(c) -> c.readInto(&buf, max=max)
+        .secure(c) -> c.readInto(&buf, max=max)
+    }
+
+    /// Sends all the bytes.
+    public fun write(bytes: [UInt8]) -> Result[(), Error] = when self {
+        .plain(c) -> c.write(bytes)
+        .secure(c) -> c.write(bytes)
+    }
+
+    /// Limits how long a read or a write waits.
+    public fun setTimeout(seconds: Double) {
+        when self {
+            .plain(c) -> c.setTimeout(seconds)
+            .secure(c) -> c.setTimeout(seconds)
+        }
+    }
+
+    /// Ends both directions, which wakes a task that waits in a read.
+    public fun shutdown() {
+        when self {
+            .plain(c) -> c.shutdown()
+            .secure(c) -> c.shutdown()
+        }
+    }
+
+    /// Closes the connection.
+    public fun close() {
+        when self {
+            .plain(c) -> c.close()
+            .secure(c) -> c.close()
+        }
+    }
+}
+
+/// A URL split in its parts.
+public struct Url {
+    /// `https` (true) or `http`.
+    public secure: Bool
+    /// The host name or address.
+    public host: String
+    /// The port.
+    public port: Int
+    /// The path and the query: `/v1/chat/completions`.
+    public target: String
+
+    /// `host:port`, to connect to.
+    public fun address() -> String = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+
+    /// The value of the `Host` header.
+    public fun hostHeader() -> String {
+        let h = if host.contains(":") { "[{host}]" } else { host }
+        if (secure && port == 443) || (!secure && port == 80) {
+            return h
+        }
+        "{h}:{port}"
+    }
+
+    /// Where connections to this host are kept for the next request.
+    public fun key() -> String = "{secure}:{host}:{port}"
+}
+
+/// Splits `http://host:port/path?query` or `https://…`; `nil` for anything else.
+public fun parseUrl(url: String) -> Url? {
+    var rest = ""
+    var secure = false
+    if url.startsWith("http://") {
+        rest = url[7:]
+    } else if url.startsWith("https://") {
+        rest = url[8:]
+        secure = true
+    } else {
+        return nil
+    }
+    var hostPort = rest
+    var target = "/"
+    if let some(i) = rest.find("/") {
+        hostPort = rest[:i]
+        target = rest[i:]
+    } else if let some(i) = rest.find("?") {
+        hostPort = rest[:i]
+        target = "/" + rest[i:]
+    }
+    if let some(i) = target.find("#") {
+        target = target[:i]
+    }
+    var host = hostPort
+    var port = if secure { 443 } else { 80 }
+    if hostPort.startsWith("[") {
+        let close = hostPort.find("]") else { return nil }
+        host = hostPort[1:close]
+        let after = hostPort[close + 1:]
+        if after.startsWith(":") {
+            port = after[1:].parseInt().ok() ?? -1
+        }
+    } else if let some(i) = hostPort.find(":") {
+        host = hostPort[:i]
+        port = hostPort[i + 1:].parseInt().ok() ?? -1
+    }
+    if host.isEmpty || port <= 0 || port > 65535 || host.contains("@") {
+        return nil
+    }
+    some(Url(secure=secure, host=host.lowercased(), port=port, target=target))
+}
+
+/// How a transport reaches the server.
+public struct Settings {
+    /// Seconds to wait for the connection (TCP and TLS handshake).
+    public connectTimeout: Double = 10.0
+    /// Seconds to wait for each read: the longest quiet time of an answer.
+    public readTimeout: Double = 600.0
+    /// Seconds for the whole request, from sending it to the last byte of the answer
+    /// (0: no limit).
+    public totalTimeout: Double = 0.0
+    /// The trusted certificates (empty: the system's).
+    public roots: [x509.Cert] = []
+    /// Skips the check of the server's certificate (for a server with its own).
+    public insecure: Bool = false
+    /// The `User-Agent`.
+    public userAgent: String = "suraes-anthropic/0.1.0"
+    /// How many idle connections are kept for each host.
+    public maxIdle: Int = 64
+    /// Seconds after which an idle connection is not used again.
+    public idleTimeout: Double = 30.0
+}
+
+/// A connection in the pool, and when it was put there.
+struct Idle {
+    wire: Wire
+    since: Double
+}
+
+/// Makes the connections and keeps the idle ones for the next request. Tasks share it
+/// (each request takes a connection for itself).
+public class Transport {
+    /// How it reaches the server.
+    public let settings: Settings
+    let idle: Mutex[[String: [Idle]]] = Mutex([:])
+    let lenLit: [UInt8] = "content-length".bytes()
+    let teLit: [UInt8] = "transfer-encoding".bytes()
+    let connLit: [UInt8] = "connection".bytes()
+    let chunkedLit: [UInt8] = "chunked".bytes()
+    let closeLit: [UInt8] = "close".bytes()
+    /// How many connections were opened, for tests.
+    public let opened: Atomic[Int] = Atomic(0)
+
+    fun grab(key: String) -> Wire? {
+        var found: Wire? = nil
+        let limit = time.now() - settings.idleTimeout
+        var stale: [Wire] = []
+        idle.with { inout m ->
+            var list = m.get(key) ?? []
+            while !list.isEmpty {
+                let some(it) = list.removeLast() else { break }
+                if it.since < limit {
+                    stale.append(it.wire)
+                } else {
+                    found = some(it.wire)
+                    break
+                }
+            }
+            m[key] = list
+        }
+        for w in stale {
+            w.close()
+        }
+        found
+    }
+
+    fun give(key: String, w: Wire) {
+        var keep = true
+        let now = time.now()
+        idle.with { inout m ->
+            var list = m.get(key) ?? []
+            if list.count >= settings.maxIdle {
+                keep = false
+            } else {
+                list.append(Idle(wire=w, since=now))
+                m[key] = list
+            }
+        }
+        if !keep {
+            w.close()
+        }
+    }
+
+    /// How many idle connections are kept.
+    public fun idleCount() -> Int {
+        var n = 0
+        idle.with { inout m ->
+            for (_, list) in m {
+                n += list.count
+            }
+        }
+        n
+    }
+
+    /// Closes the connections kept open.
+    public fun close() {
+        var all: [Wire] = []
+        idle.with { inout m ->
+            for (_, list) in m {
+                for it in list {
+                    all.append(it.wire)
+                }
+            }
+            m.clear()
+        }
+        for w in all {
+            w.close()
+        }
+    }
+
+    fun open(u: Url) -> Result[Wire, AnthropicError] {
+        opened.add(1)
+        if u.secure {
+            let cfg = tls.Config(serverName=u.host, verifyChain=!settings.insecure, verifyName=!settings.insecure, roots=settings.roots)
+            let c = when tls.connect(u.address(), cfg) {
+                ok(c) -> c
+                err(e) -> return err(failure("{u.host}: {e.message()}"))
+            }
+            c.setTimeout(settings.readTimeout)
+            return ok(Wire.secure(c))
+        }
+        let c = when net.connect(u.address(), timeout=settings.connectTimeout) {
+            ok(c) -> c
+            err(e) -> return err(failure("{u.host}: {e.message()}"))
+        }
+        c.setTimeout(settings.readTimeout)
+        ok(Wire.plain(c))
+    }
+
+    /// Sends one request and reads the head of the answer (no redirects followed). The
+    /// body is read from the [Response].
+    ///
+    /// A connection kept from an earlier request that turns out to be closed by the
+    /// server is replaced by a new one, once, without telling.
+    public fun send(method: String, url: Url, headers: [String: String], body: [UInt8], startedAt: Double) -> Result[Response, AnthropicError] {
+        var head = "{method} {url.target} HTTP/1.1\r\nHost: {url.hostHeader()}\r\nUser-Agent: {settings.userAgent}\r\nAccept-Encoding: identity\r\n"
+        for (k, v) in headers {
+            head += "{k}: {v}\r\n"
+        }
+        if !body.isEmpty || method == "POST" || method == "PUT" {
+            head += "Content-Length: {body.count}\r\n"
+        }
+        head += "\r\n"
+        var request = head.bytes()
+        request.addAll(body)
+        let key = url.key()
+        let deadline = if settings.totalTimeout > 0.0 { startedAt + settings.totalTimeout } else { 0.0 }
+        var attempt = 0
+        loop {
+            let kept = if attempt == 0 { grab(key) } else { nil }
+            let reused = kept != nil
+            let wire = when kept {
+                some(w) -> w
+                none -> open(url)?
+            }
+            when exchange(wire, url, method, request, deadline) {
+                ok(r) -> return ok(r)
+                err(e) -> {
+                    wire.close()
+                    // a connection kept open may have been closed by the server meanwhile
+                    if reused && attempt == 0 && isStale(e) {
+                        attempt = 1
+                        continue
+                    }
+                    return err(e.error)
+                }
+            }
+        }
+    }
+
+    fun exchange(wire: Wire, u: Url, method: String, request: [UInt8], deadline: Double) -> Result[Response, Exchange] {
+        if deadline > 0.0 {
+            wire.setTimeout(slice(settings.readTimeout, deadline))
+        }
+        if let err(e) = wire.write(request) {
+            return err(Exchange(error=failure(e.message()), early=true))
+        }
+        var buf: [UInt8] = []
+        var scan = 0
+        loop {
+            var end = -1
+            var i = scan.max(3)
+            while i < buf.count {
+                if buf[i] == 10 && buf[i - 1] == 13 && buf[i - 2] == 10 && buf[i - 3] == 13 {
+                    end = i + 1
+                    break
+                }
+                i += 1
+            }
+            if end < 0 {
+                scan = (buf.count - 3).max(0)
+                if buf.count > 262144 {
+                    return err(Exchange(error=AnthropicError.network("the head of the answer is too long"), early=false))
+                }
+                if deadline > 0.0 {
+                    let left = deadline - time.now()
+                    if left <= 0.0 {
+                        return err(Exchange(error=AnthropicError.timeout("the request took longer than the total timeout"), early=false))
+                    }
+                    wire.setTimeout(slice(settings.readTimeout, deadline))
+                }
+                let n = when wire.readInto(&buf, max=65536) {
+                    ok(k) -> k
+                    err(e) -> return err(Exchange(error=failure(e.message()), early=buf.isEmpty && !e.message().endsWith("timed out")))
+                }
+                if n == 0 {
+                    return err(Exchange(error=AnthropicError.network("the connection closed before an answer"), early=buf.isEmpty))
+                }
+                continue
+            }
+            // the status line: `HTTP/1.1 200 OK`
+            if end < 14 || buf[0] != 72 || buf[1] != 84 || buf[2] != 84 || buf[3] != 80 || buf[4] != 47 || buf[5] != 49 || buf[6] != 46 || buf[8] != 32 {
+                return err(Exchange(error=AnthropicError.network("not an HTTP answer"), early=false))
+            }
+            let http10 = buf[7] == 48
+            var status = 0
+            for k in 9..<12 {
+                let d = Int(buf[k]) - 48
+                if d < 0 || d > 9 {
+                    return err(Exchange(error=AnthropicError.network("not an HTTP answer"), early=false))
+                }
+                status = status * 10 + d
+            }
+            if status < 100 {
+                return err(Exchange(error=AnthropicError.network("not an HTTP answer"), early=false))
+            }
+            // the header lines: where each name and value is; the three that frame the body are read here
+            var spans: [Int] = []
+            spans.reserveCapacity(64)
+            var closes = http10
+            var chunked = false
+            var length = -1
+            var badLength = false
+            var p = 0
+            while p + 1 < end && !(buf[p] == 13 && buf[p + 1] == 10) {
+                p += 1
+            }
+            p += 2
+            while p + 1 < end {
+                var le = p
+                while le + 1 < end && !(buf[le] == 13 && buf[le + 1] == 10) {
+                    le += 1
+                }
+                if le == p {
+                    break
+                }
+                var colon = p
+                while colon < le && buf[colon] != 58 {
+                    colon += 1
+                }
+                if colon < le {
+                    var vs = colon + 1
+                    while vs < le && (buf[vs] == 32 || buf[vs] == 9) {
+                        vs += 1
+                    }
+                    var ve = le
+                    while ve > vs && (buf[ve - 1] == 32 || buf[ve - 1] == 9) {
+                        ve -= 1
+                    }
+                    spans.append(p)
+                    spans.append(colon)
+                    spans.append(vs)
+                    spans.append(ve)
+                    let nl = colon - p
+                    if nl == 14 && lowerEq(buf, p, colon, lenLit) {
+                        var v = 0
+                        var k = vs
+                        if k >= ve {
+                            badLength = true
+                        }
+                        while k < ve {
+                            let d = Int(buf[k]) - 48
+                            if d < 0 || d > 9 || v > 100000000000000 {
+                                badLength = true
+                                break
+                            }
+                            v = v * 10 + d
+                            k += 1
+                        }
+                        length = v
+                    } else if nl == 17 && lowerEq(buf, p, colon, teLit) {
+                        if hasWord(buf, vs, ve, chunkedLit) {
+                            chunked = true
+                        }
+                    } else if nl == 10 && lowerEq(buf, p, colon, connLit) {
+                        if hasWord(buf, vs, ve, closeLit) {
+                            closes = true
+                        }
+                    }
+                }
+                p = le + 2
+            }
+            if status >= 100 && status < 200 && status != 101 {
+                // an interim answer (100 Continue): the real one follows
+                buf = buf[end:]
+                scan = 0
+                continue
+            }
+            if badLength && !chunked {
+                return err(Exchange(error=AnthropicError.network("bad Content-Length"), early=false))
+            }
+            let rest = buf[end:]
+            var mode = 2
+            var left = 0
+            let noBody = method == "HEAD" || status == 204 || status == 304 || status == 101
+            if noBody {
+                mode = 0
+            } else if chunked {
+                mode = 1
+            } else if length >= 0 {
+                mode = 0
+                left = length
+            }
+            let r = Response(status=status, head=buf[:end], spans=spans, url=u, wire=wire, transport=self, buf=rest, pos=0, left=left, mode=mode, reusable=!closes && mode != 2, deadline=deadline, dirty=deadline > 0.0)
+            if mode == 0 && left == 0 {
+                r.over = true
+                r.finish()
+            }
+            return ok(r)
+        }
+    }
+}
+
+/// Whether `b[s..<e]` is `lit` (lowercase), whatever the case of the bytes.
+fun lowerEq(b: [UInt8], s: Int, e: Int, lit: [UInt8]) -> Bool {
+    if e - s != lit.count {
+        return false
+    }
+    var k = 0
+    while k < lit.count {
+        var c = b[s + k]
+        if c >= 65 && c <= 90 {
+            c += 32
+        }
+        if c != lit[k] {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+/// Whether `lit` (lowercase) is in `b[s..<e]`, whatever the case of the bytes.
+fun hasWord(b: [UInt8], s: Int, e: Int, lit: [UInt8]) -> Bool {
+    var i = s
+    while i + lit.count <= e {
+        var k = 0
+        while k < lit.count {
+            var c = b[i + k]
+            if c >= 65 && c <= 90 {
+                c += 32
+            }
+            if c != lit[k] {
+                break
+            }
+            k += 1
+        }
+        if k == lit.count {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// How an exchange failed: the error, and whether nothing of the answer had come yet
+/// (a kept connection that the server closed fails like this).
+struct Exchange {
+    error: AnthropicError
+    early: Bool
+}
+
+fun isStale(e: Exchange) -> Bool = e.early
+
+/// The error for a failed read or write: a timeout or a network error.
+public fun failure(message: String) -> AnthropicError {
+    if message.endsWith("timed out") {
+        return AnthropicError.timeout(message)
+    }
+    AnthropicError.network(message)
+}
+
+/// The time to wait for the next read: `read` seconds, or what is left until the
+/// deadline when that is less (at least a few milliseconds).
+fun slice(read: Double, deadline: Double) -> Double {
+    let left = deadline - time.now()
+    if left < 0.005 {
+        return 0.005
+    }
+    read.min(left)
+}
+
+/// An answer to a request: its head, and the body still on the connection, read with
+/// [Response.next] or [Response.readAll]. The connection goes back to the pool when the
+/// body was read to its end.
+public class Response {
+    /// The status code.
+    public let status: Int
+    /// The head of the answer: the status line and the header lines.
+    let head: [UInt8]
+    /// Where the header lines' names and values are in `head`: four numbers for each (the
+    /// start and the end of the name, the start and the end of the value).
+    let spans: [Int]
+    cache: [String: String]? = nil
+    /// The URL that was asked.
+    public let url: Url
+    let wire: Wire
+    let transport: Transport
+    buf: [UInt8]
+    pos: Int
+    /// Bytes of the body not yet read, for a body with a length.
+    left: Int
+    /// 0: a length (`left`); 1: chunked; 2: up to the end of the connection.
+    let mode: Int
+    /// In chunked mode: bytes of the current chunk left, -1 when a size is next,
+    /// -2 when the chunk's closing CRLF is next.
+    chunk: Int = -1
+    over: Bool = false
+    reusable: Bool
+    let deadline: Double
+    /// The timeout of the connection was changed from the pool's.
+    dirty: Bool = false
+
+    /// The value of a header (the name in lowercase; several of the same name are joined with
+    /// `, `), found in the head without making a table of them.
+    public fun header(name: String) -> String? {
+        let want = name.bytes()
+        var found: String? = nil
+        var k = 0
+        while k + 3 < spans.count {
+            let ns = spans[k]
+            let ne = spans[k + 1]
+            if ne - ns == want.count && lowerEq(head, ns, ne, want) {
+                let v = net.text(head, from=spans[k + 2], to=spans[k + 3]) ?? ""
+                if let some(old) = found {
+                    found = some(old + ", " + v)
+                } else {
+                    found = some(v)
+                }
+            }
+            k += 4
+        }
+        found
+    }
+
+    /// All the headers: names in lowercase, several of the same name joined with `, `.
+    public fun headers() -> [String: String] {
+        if let some(c) = cache {
+            return c
+        }
+        var out: [String: String] = [:]
+        var k = 0
+        while k + 3 < spans.count {
+            var name: [UInt8] = []
+            for j in spans[k]..<spans[k + 1] {
+                let c = head[j]
+                name.append(if c >= 65 && c <= 90 { c + 32 } else { c })
+            }
+            let key = net.text(name) ?? ""
+            let v = net.text(head, from=spans[k + 2], to=spans[k + 3]) ?? ""
+            if let some(old) = out.get(key) {
+                out[key] = old + ", " + v
+            } else {
+                out[key] = v
+            }
+            k += 4
+        }
+        cache = some(out)
+        out
+    }
+
+    /// Whether the status is 2xx.
+    public fun isSuccess() -> Bool = status >= 200 && status < 300
+
+    /// Whether the body was read to its end (or abandoned).
+    public fun finished() -> Bool = over
+
+    fun arm() -> Result[(), AnthropicError] {
+        if deadline > 0.0 {
+            if deadline - time.now() <= 0.0 {
+                return err(AnthropicError.timeout("the request took longer than the total timeout"))
+            }
+            wire.setTimeout(slice(transport.settings.readTimeout, deadline))
+            dirty = true
+        }
+        ok(())
+    }
+
+    /// Adds the next part of the body to `out`.
+    ///
+    /// @return how many bytes were added; 0 at the end of the body.
+    public fun next(inout out: [UInt8], max: Int = 262144) -> Result[Int, AnthropicError] {
+        if over {
+            return ok(0)
+        }
+        let r = if mode == 0 {
+            nextLength(&out, max)
+        } else if mode == 2 {
+            nextToClose(&out, max)
+        } else {
+            nextChunked(&out, max)
+        }
+        if let err(_) = r {
+            over = true
+            wire.close()
+        }
+        r
+    }
+
+    fun nextLength(inout out: [UInt8], max: Int) -> Result[Int, AnthropicError] {
+        var n = 0
+        if pos < buf.count {
+            let amount = (buf.count - pos).min(left)
+            out.addAll(buf[pos:pos + amount])
+            pos += amount
+            n = amount
+            if pos >= buf.count {
+                buf = []
+                pos = 0
+            }
+        } else {
+            arm()?
+            let want = max.min(left)
+            n = when wire.readInto(&out, max=want) {
+                ok(k) -> k
+                err(e) -> return err(failure(e.message()))
+            }
+            if n == 0 {
+                return err(AnthropicError.network("the connection closed with {left} bytes of the body to come"))
+            }
+        }
+        left -= n
+        if left == 0 {
+            over = true
+            finish()
+        }
+        ok(n)
+    }
+
+    fun nextToClose(inout out: [UInt8], max: Int) -> Result[Int, AnthropicError] {
+        if pos < buf.count {
+            let n = buf.count - pos
+            out.addAll(buf[pos:])
+            buf = []
+            pos = 0
+            return ok(n)
+        }
+        arm()?
+        let n = when wire.readInto(&out, max=max) {
+            ok(k) -> k
+            err(e) -> return err(failure(e.message()))
+        }
+        if n == 0 {
+            over = true
+            reusable = false
+            finish()
+        }
+        ok(n)
+    }
+
+    /// Reads more of the connection into `buf`; false at its end.
+    fun more() -> Result[Bool, AnthropicError] {
+        arm()?
+        let n = when wire.readInto(&buf, max=65536) {
+            ok(k) -> k
+            err(e) -> return err(failure(e.message()))
+        }
+        ok(n > 0)
+    }
+
+    fun nextChunked(inout out: [UInt8], max: Int) -> Result[Int, AnthropicError] {
+        if pos > 0 && pos >= buf.count {
+            buf = []
+            pos = 0
+        }
+        loop {
+            if chunk == -2 {
+                while buf.count - pos < 2 {
+                    if !more()? {
+                        return err(AnthropicError.network("a chunked body ended in the middle of a chunk"))
+                    }
+                }
+                pos += 2
+                chunk = -1
+            }
+            if chunk == -1 {
+                // the size line
+                var eol = -1
+                var scan = pos
+                while eol < 0 {
+                    var i = scan
+                    while i + 1 < buf.count {
+                        if buf[i] == 13 && buf[i + 1] == 10 {
+                            eol = i
+                            break
+                        }
+                        i += 1
+                    }
+                    if eol < 0 {
+                        scan = (buf.count - 1).max(pos)
+                        if !more()? {
+                            return err(AnthropicError.network("a chunked body ended in the middle of a chunk"))
+                        }
+                    }
+                }
+                var size = 0
+                var i = pos
+                while i < eol {
+                    let c = Int(buf[i])
+                    var d = -1
+                    if c >= 48 && c <= 57 {
+                        d = c - 48
+                    } else if c >= 97 && c <= 102 {
+                        d = c - 87
+                    } else if c >= 65 && c <= 70 {
+                        d = c - 55
+                    }
+                    if d < 0 {
+                        break
+                    }
+                    size = size * 16 + d
+                    i += 1
+                }
+                if i == pos {
+                    return err(AnthropicError.network("a chunk size is not a number"))
+                }
+                pos = eol + 2
+                if size == 0 {
+                    // trailers, up to an empty line
+                    loop {
+                        var e2 = -1
+                        var j = pos
+                        while j + 1 < buf.count {
+                            if buf[j] == 13 && buf[j + 1] == 10 {
+                                e2 = j
+                                break
+                            }
+                            j += 1
+                        }
+                        if e2 < 0 {
+                            if !more()? {
+                                break
+                            }
+                            continue
+                        }
+                        let empty = e2 == pos
+                        pos = e2 + 2
+                        if empty {
+                            break
+                        }
+                    }
+                    over = true
+                    finish()
+                    return ok(0)
+                }
+                chunk = size
+            }
+            // the data of the chunk: what is in the buffer, else straight from the connection
+            // into `out` (no second copy for a big chunk)
+            if pos >= buf.count {
+                if chunk >= 16384 {
+                    arm()?
+                    let n = when wire.readInto(&out, max=chunk.min(max)) {
+                        ok(k) -> k
+                        err(e) -> return err(failure(e.message()))
+                    }
+                    if n == 0 {
+                        return err(AnthropicError.network("a chunked body ended in the middle of a chunk"))
+                    }
+                    chunk -= n
+                    if chunk == 0 {
+                        chunk = -2
+                    }
+                    return ok(n)
+                }
+                if !more()? {
+                    return err(AnthropicError.network("a chunked body ended in the middle of a chunk"))
+                }
+            }
+            let amount = (buf.count - pos).min(chunk).min(max)
+            out.addAll(buf[pos:pos + amount])
+            pos += amount
+            chunk -= amount
+            if chunk == 0 {
+                chunk = -2
+            }
+            return ok(amount)
+        }
+    }
+
+    /// Reads the rest of the body.
+    public fun readAll() -> Result[[UInt8], AnthropicError] {
+        var out: [UInt8] = []
+        if mode == 0 && left > 0 {
+            out.reserveCapacity(left)
+        }
+        loop {
+            let n = next(&out, max=1048576)?
+            if n == 0 {
+                break
+            }
+        }
+        ok(out)
+    }
+
+    /// The body as text.
+    public fun text() -> Result[String, AnthropicError] {
+        let b = readAll()?
+        when net.text(b) {
+            some(s) -> ok(s)
+            none -> err(AnthropicError.decode("the answer of {url.host} is not UTF-8 text"))
+        }
+    }
+
+    /// Gives the connection back when the body was read to its end, or closes it.
+    fun finish() {
+        if over && reusable && buf.count == pos {
+            if dirty {
+                wire.setTimeout(transport.settings.readTimeout)
+            }
+            transport.give(url.key(), wire)
+        } else {
+            wire.close()
+        }
+    }
+
+    /// Reads what is left of the body, waiting at most `seconds` for each read, so that
+    /// the connection can go back to the pool; closes it when that fails.
+    public fun drain(seconds: Double) {
+        if over {
+            return
+        }
+        wire.setTimeout(seconds)
+        dirty = true
+        var sink: [UInt8] = []
+        loop {
+            sink.clear()
+            let r = next(&sink)
+            when r {
+                ok(n) -> {
+                    if n == 0 {
+                        break
+                    }
+                }
+                err(_) -> break
+            }
+        }
+        if !over {
+            abandon()
+        }
+    }
+
+    /// Stops reading the body: the connection is closed, as it cannot be used again.
+    public fun abandon() {
+        if !over {
+            over = true
+            wire.close()
+        }
+    }
+
+    /// The connection, for a handle that ends it from another task.
+    public fun connection() -> Wire = wire
+
+    /// Ends the connection from another task: a task that waits in [Response.next]
+    /// wakes up with an error.
+    public fun interrupt() {
+        wire.shutdown()
+    }
+}
