@@ -55,6 +55,9 @@ GLYPHS = {
              '<path d="M34 50L46 62L68 36" stroke-opacity="0.55"/>',
     # the bars of a trace, each span starting inside its parent: telemetry
     "otel": '<path d="M10 22H66M26 42H78M42 62H90"/><path d="M10 82H90" stroke-opacity="0.55"/>',
+    # the columns of a table, the middle one read value by value: a column store
+    "clickhouse": '<path d="M8 16H28V84H8ZM72 16H92V84H72Z" stroke-opacity="0.55"/>'
+                  '<path d="M40 16H60V84H40Z"/><path d="M48 34H52M48 50H52M48 66H52"/>',
 }
 
 

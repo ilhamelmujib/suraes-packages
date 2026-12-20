@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The twenty-two official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The twenty-three official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web and AI, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -259,6 +259,19 @@
       <b>Faster than the Go SDK</b> at an unsampled span (3×), counters, histograms and OTLP export, and level with the Rust SDK at an unsampled span; the Rust SDK is faster at everything else.
       <br><br>
       <code>v0.1.0</code> · <a href="otel/#benchmarks">benchmarks</a> · <a href="otel/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-clickhouse.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="clickhouse/">clickhouse</a></h3>
+      ClickHouse over the native TCP protocol: columnar blocks in and out, every common type from <code>Int256</code> to nested <code>Map</code> and <code>Tuple</code>, LZ4 with CityHash checksums, query parameters, a pool for tasks, TLS.
+      <br><br>
+      <b>Faster than ch-go at round trips and at two of four scans</b>, with 30–40% of its memory on every scan; ch-go inserts 3–27% faster, and klickhouse answers <code>SELECT 1</code> 6% faster.
+      <br><br>
+      <code>v0.1.0</code> · <a href="clickhouse/#benchmarks">benchmarks</a> · <a href="clickhouse/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
     </td>
   </tr>
 </table>
