@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+- **Gestures**:
+  - `pressable(child, onTap:, onLongPress:, onDoubleTap:)` makes any view take taps. It
+    shades while held, and screen readers read it as one button labelled by its texts. A long
+    press (half a second held still) is not followed by a tap. With a double tap handler, a
+    single tap waits 0.3 s.
+  - `swipeable(row) { … }` slides a row sideways over a red `Delete` background (or your own
+    `behind`). Let go past 40% of its width, or flung, it slides out and the handler removes it;
+    otherwise it slides back.
+  - `draggable(child) { d -> … }` reports `Drag` steps (start, move, end; distance and speed).
+  - `hscroll(children)` is a row that scrolls sideways, with fling, and with a trackpad on
+    macOS (`Ui.wheel` takes `dx`).
+  - The innermost view that takes the direction the finger first moves in gets the touch, so a
+    carousel inside a page scrolls sideways while the page scrolls up and down.
+  - `column` and `row` take a `width`. `Ui.swipeOf(path)` is for tests. The macOS test
+    script has `down:`, `move:` and `up:`.
+- **Animations**: `ui.animated(v)` makes a number that eases to a new value with `to(v,
+  duration:, curve:)` (curves `easeOut`, `easeIn`, `easeInOut`, `linear`, `spring`). The screen
+  is drawn every frame while something moves and not after; it also works in a hot-reloaded
+  library. `ui.mixColor(a, b, k)` gives the colour in between, and colours may be `#rrggbbaa`.
+  Switches slide and checkboxes fill when flipped. Dialogs fade in and rise; sheets slide up.
+  Both leave the same way: a closed one stays over the screen for 0.16 s, taking no taps.
+  `Canvas.fade`/`unfade` paint at an opacity, images included. `Ui.motionOf(path)` tells
+  how far a transition is. Tests use `anim.useTestClock()`, which `Ui.tick` moves on.
+- **Needs suraes 0.7** (`>=0.7, <0.8`), for keeping signals across reloads.
+- **Edge to edge and the keyboard**: the field being typed in stays in view. When the soft
+  keyboard comes up (or the screen gets shorter under a focused field), the scroll views
+  around the field scroll just enough to show it. On Android 11 and later the app is drawn
+  edge to edge, which Android 15 forces and Android 16 no longer lets an app turn off. The
+  bars are see-through with dark icons over the app's background. The bars, the camera cutout
+  and the keyboard come from the window's insets (`WindowInsets`, through JNI), so the UI
+  stays clear of them on every version. On Android, a tap on a focused field brings back a
+  keyboard put away with the back key. iOS keeps out of the left and right safe areas too (the
+  notch in landscape). The strips outside the UI are painted in its background on both
+  platforms.
+- `suraes app`: Android apps target SDK 36 by default (`app.android.target-sdk`). Google Play
+  has asked this of new apps and updates since 31 August 2026.
+
+- **Named screens**: `Navigator.route(name) { arg -> screen }` and `go(name, arg, replace:)`.
+  After a hot reload the new code opens the same named screens again, so the app stays on the
+  screen it was on (it used to go back to the first one).
+  `restore(old)` does this. examples/helpdesk-mobile opens its screens by name.
+- **Signals keep their values across hot reloads.** A signal made while the app sets
+  itself up, or while a named screen is built, gets back the one the code before made at
+  the same place, as long as its type (down to its fields, `mem.type_key`) is the same. From
+  the first signal that changed, that screen's signals start again. Outside a dev host
+  `signal` costs one lookup at the first call. The dev host's entry (`suraes_ui_dev_host`)
+  now answers with a number. This needs suraes 0.7 (generic `mem.transmute`).
 - **Widgets**: `checkbox(checked, label)` and `toggle(on, label)` (a switch), both drawn
   here, flipped by a tap anywhere on them, read by screen readers with their state
   (VoiceOver and macOS as checkboxes, TalkBack with the state after the label); `spinner()`,

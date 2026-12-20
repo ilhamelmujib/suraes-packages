@@ -1,0 +1,272 @@
+# ui roadmap
+
+Where the ui package goes next, and why. It is based on what Flutter, Compose Multiplatform
+(Kotlin Multiplatform), React Native, Jetpack Compose and SwiftUI offer today (December
+2026), and on where suraes can be ahead of them. The sources are at the end.
+
+## Where the others are
+
+| | How it draws | Language | Hot reload | Platform APIs | Notes |
+|---|---|---|---|---|---|
+| Flutter | its own pixels (Impeller) | Dart | stateful; on devices | plugins with Kotlin/Swift code inside | 2026 priorities: finish Impeller on Android, Wasm on the web, full-stack Dart, AI agents driving hot reload |
+| Compose Multiplatform | its own pixels (Skia) on iOS, Jetpack Compose on Android | Kotlin | Compose Hot Reload 1.0 (bundled since 1.10); on iOS only on the simulator | `expect`/`actual` in Kotlin, Swift for what Kotlin cannot reach | iOS stable since 1.8.0 (May 2025); Compose UI adds about 23 MB to an iOS app |
+| React Native | the platform's own views | JavaScript/TypeScript | Fast Refresh | native modules (Kotlin/Swift), Expo modules | New Architecture is the only one since 0.82; Hermes; upgrades are a known pain |
+| Jetpack Compose | Android's own toolkit | Kotlin | Live Edit | direct | Android only |
+| SwiftUI | Apple's own toolkit | Swift | previews; no hot reload on devices | direct | Apple only |
+
+What every one of them gives an app developer as standard, and suraes does not have yet:
+
+- Animations: values that animate when they change, enter and leave transitions, shared
+  elements.
+- Gestures: long press, swipe to dismiss, drag, horizontal scrolling, pinch and zoom.
+- Theming: light and dark mode, the system's text size (Dynamic Type, Android font scale).
+- Safe areas: the notch and the home indicator, the keyboard pushing content up, Android 15's
+  edge-to-edge.
+- More input: date and time pickers, slider, radio buttons, segmented control, selects.
+- Text: styled spans, links, selectable text.
+- Grids, horizontal lists, sticky headers.
+- Navigation: deep links, tabs with stacks in them, state restored after the system kills the app.
+- Platform APIs, through plugins or modules: notifications (local and push), permissions at
+  run time, camera and photo picker, share sheet, open a URL, clipboard, haptics, location,
+  biometrics, secure storage (Keychain, Keystore).
+- Tooling: an inspector, a performance overlay, widget and screenshot tests, an AI agent
+  driving the running app (Flutter and Compose both ship an MCP server for this in 2026).
+
+## Where suraes can be ahead
+
+1. **No second language, ever.** Flutter needs Kotlin/Swift inside plugins; Compose
+   Multiplatform and React Native need them for platform APIs. suraes calls the OS
+   directly (C, Objective-C runtime, JNI) from suraes code, so a platform API is a suraes
+   function with no bridge, no plugin package and no build step in another toolchain.
+2. **Small and fast to start.** No VM and no JavaScript engine: the showcase app is a 2.8 MB
+   APK and a 1.3 MB macOS binary today, unoptimised (debug, one ABI). Flutter and React Native
+   apps start at several MB, and Compose adds about 23 MB on iOS. This has to be measured
+   properly before it is claimed (see phase 3).
+3. **Hot reload on real Android devices and the iOS simulator**, with state kept (phase 1).
+   Compose Hot Reload on iOS runs only on the simulator; SwiftUI has none on devices.
+4. **One language from the database to the screen.** suraes already has the backend packages
+   (web, postgres, redis, jobs, auth), and Flutter only lists full-stack Dart as a 2026
+   priority. One typed API shared by the server and the app is something none of the four
+   others has today.
+5. **Made to be driven by AI agents.** The UI can already be scripted (`SURAES_UI_SCRIPT`)
+   and read as a screen reader sees it (`SURAES_UI_AXDUMP`). An MCP server on top of those would
+   let an agent run the app, tap, type, take screenshots and hot reload.
+
+What suraes will not do: copy every Material and Cupertino widget twice. One design, with
+the platform's habits where they matter (back gesture, keyboard, text selection).
+
+## Widgets
+
+The catalog the others ship, widget by widget, with what suraes has. Names in the other
+columns are Flutter / Compose (Material 3) / SwiftUI. **Wave** says when it comes (see the
+plan below): done, W1 to W4.
+
+### Layout
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| `column`, `row`, `spacer`, flex, gap, padding | one above the other, side by side | Column, Row / Column, Row / VStack, HStack | done |
+| `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
+| `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | W1 |
+| `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | W1 |
+| row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | W1 |
+| `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | W1 |
+| `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | W1 |
+| horizontal `list` | sideways scrolling rows (carousels of cards); `hscroll` is done, a lazy one is still to come | ListView horizontal / LazyRow / ScrollView(.horizontal) | W1 |
+| `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | W1 |
+| sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | W3 |
+| `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | W3 |
+| `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | W3 |
+
+### Look
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| `bg`, `radius` | background and round corners | Container, ClipRRect / background, clip / background, clipShape | done |
+| `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | W1 |
+| `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | W1 |
+| `icon` | an icon from a bundled icon font (Material Symbols, Apache 2.0) | Icon / Icon / Image(systemName:) | W1 |
+| `divider` | a thin line | Divider / HorizontalDivider / Divider | W1 |
+| `card` | a raised, rounded panel | Card / Card / GroupBox | W1 |
+| `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | W1 |
+| `badge` | a count or dot on an icon | Badge / Badge / badge() | W1 |
+| theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | W1 |
+| `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | W4 |
+
+### Buttons and actions
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| `button` | text button, filled with `bg` | TextButton, FilledButton / Button / Button | done |
+| button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | W1 |
+| `iconButton` | a tappable icon | IconButton / IconButton / Button(Image) | W1 |
+| `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | W1 |
+| `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | W2 |
+| context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | W2 |
+| swipe actions | actions behind a row, swipe to dismiss (`swipeable` dismisses; buttons to tap behind a row are still to come) | Dismissible / SwipeToDismissBox / swipeActions | W1 |
+| `link` | text that opens a URL | (Text + url_launcher) / LinkAnnotation / Link | W2 |
+| share button | opens the system share sheet | (share_plus) / (Intent) / ShareLink | phase 2 |
+
+### Input
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| `field` (one line, many lines, password, keyboards) | text input | TextField / TextField / TextField, SecureField, TextEditor | done |
+| `checkbox` | tick box | Checkbox / Checkbox / Toggle(.checkbox) | done |
+| `toggle` | switch | Switch / Switch / Toggle | done |
+| `radio` | one of several | Radio / RadioButton / Picker(.radioGroup) | W2 |
+| `segmented` | one of a few, side by side | SegmentedButton / SegmentedButton / Picker(.segmented) | W2 |
+| `slider`, range slider | a value on a track | Slider, RangeSlider / Slider, RangeSlider / Slider | W2 |
+| `stepper` | minus and plus around a number | (custom) / (custom) / Stepper | W2 |
+| `select` | pick one from a list that drops down | DropdownButton, DropdownMenu / ExposedDropdownMenuBox / Picker(.menu) | W2 |
+| `datePicker`, `timePicker` | calendar and clock | showDatePicker, showTimePicker / DatePicker, TimePicker / DatePicker | W2 |
+| `searchBar` | a search field with suggestions | SearchBar, SearchAnchor / SearchBar / searchable | W2 |
+| `autocomplete` | a field that suggests as you type | Autocomplete / (ExposedDropdownMenu) / searchSuggestions | W2 |
+| `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | W2 |
+| `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | W2 |
+| validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | W2 |
+| `colorPicker` | pick a color | (package) / (custom) / ColorPicker | W4 |
+
+### Showing state
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| `spinner` | indeterminate progress | CircularProgressIndicator / CircularProgressIndicator / ProgressView | done |
+| `progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | W1 |
+| `toast` | a short message | SnackBar / Snackbar / (custom) | done |
+| snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | W2 |
+| `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | W2 |
+| `tooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | W2 |
+| `gauge` | a value on a dial | (package) / (custom) / Gauge | W4 |
+| empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | W2 |
+
+### Navigation
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| `navigator`, `appBar` | a stack of screens, slide, edge swipe, back | Navigator / NavHost / NavigationStack | done |
+| `tabs`, `tabBar` | bottom navigation, top tabs | NavigationBar, TabBar / NavigationBar, TabRow / TabView | done |
+| `dialog`, `sheet` | over the screen | AlertDialog, showModalBottomSheet / AlertDialog, ModalBottomSheet / alert, sheet | done |
+| tabs with a stack each | each tab its own navigator | (nested Navigator) / (nested NavHost) / TabView + NavigationStack | W1 |
+| large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | W3 |
+| `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | W3 |
+| `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | W3 |
+| full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | W3 |
+| confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | W2 |
+| `expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | W2 |
+| `wizard` | numbered steps | Stepper / (custom) / (custom) | W3 |
+| deep links, state restoration | open a screen from a link; come back after the app was killed | go_router, RestorationMixin / deepLinks, rememberSaveable / onOpenURL, SceneStorage | phase 2 |
+
+### Lists and content
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| pull to refresh | `onRefresh` on `scroll` and `list` | RefreshIndicator / PullToRefreshBox / refreshable | done |
+| `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | W1 |
+| reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | W3 |
+| infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | W1 |
+| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | W4 |
+| `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | W4 |
+| `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | W4 |
+| `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | W4 |
+| `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | W3 |
+| `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | W3 |
+
+### Motion and gestures
+
+| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| animated values | a size, color or position that eases to its new value (`animated`, `mixColor`) | AnimatedContainer, TweenAnimationBuilder / animate*AsState / withAnimation | done |
+| enter and leave | fade and slide in and out (done for dialogs and sheets; still to come for any view) | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | W1 |
+| shared element | a picture that flies from a list to its detail | Hero / SharedTransitionLayout / matchedGeometryEffect | W3 |
+| long press, double tap | more gestures (`pressable`) | GestureDetector / combinedClickable / onLongPressGesture | done |
+| drag | move things with a finger (`draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
+| pinch, rotate | two fingers | ScaleGestureDetector / transformable / MagnifyGesture, RotateGesture | W3 |
+| haptics | a tap felt | HapticFeedback / HapticFeedback / sensoryFeedback | phase 2 |
+
+### Out of scope
+
+Platform views are against how suraes draws. These stay out: a web view, a map view, a video
+player, and an embedded Apple or Google widget. Maps, video and web content would come
+later as suraes-drawn widgets, if at all.
+
+### What "done" means for a widget
+
+Every widget, before it is ticked:
+
+- drawn by suraes, in light and dark mode, at the system's text size;
+- read by VoiceOver, TalkBack and macOS with its role, state and actions;
+- works with touch, mouse and keyboard (focus, Tab, Enter, Escape) where that makes sense;
+- repaints only itself when it changes (the damage tests);
+- has tests (layout, taps, pixels) and a short example in its documentation;
+- tried on macOS, the iOS simulator and the Android emulator; on real phones from phase 1 on.
+
+## The plan
+
+### Phase 1: a real app can ship
+
+The things whose absence a user notices in the first minute, and the hot reload promise.
+
+1. Keep the app's state across hot reloads (done): the screens opened by name come back, and
+   their signals and the app's keep their values while their types stay the same.
+2. Safe areas, the keyboard pushing content up, edge-to-edge on Android 15 and 16 (done: the
+   insets come from the window, the focused field scrolls into view, target SDK 36).
+3. Animations: animated values, enter and leave transitions (dialogs, sheets, the switch) (done;
+   enter and leave for any view is in W1).
+4. Gestures: long press, swipe to dismiss, horizontal drag and scrolling (done; a lazy sideways
+   list and buttons behind a swiped row are in W1).
+5. Theming: light and dark mode, the system's text size.
+6. Network images with a cache (`image(url)`).
+7. Secure storage (Keychain, Keystore) for tokens; helpdesk-mobile moves its token there.
+8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
+   first: tabs, buttons and list rows all need them).
+9. Run on a real iPhone and a real Android phone; release builds for both stores.
+
+### Phase 2: the platform, without plugins, and forms
+
+Each platform API is a suraes function calling the OS, tested on both phones.
+
+1. Open a URL, share sheet, clipboard on the phones, haptics.
+2. Permissions at run time.
+3. Local notifications, then push (APNs, FCM).
+4. Photo picker and camera.
+5. Deep links (universal links, app links), state restoration.
+6. Biometrics, location.
+7. Widgets W2: every input a form needs, menus, and the ways to show state.
+
+### Phase 3: show that suraes is ahead
+
+1. A benchmark repository: the same app in suraes, Flutter, Compose Multiplatform and React
+   Native, measured on the same phones: download size per device, cold start, memory, frame
+   times while scrolling, hot reload time. Published with the method, the numbers as they are.
+2. An MCP server for the running app: run, tap, type, screenshot, read the accessibility tree,
+   hot reload.
+3. One typed API from a suraes server to a suraes app: helpdesk and helpdesk-mobile sharing
+   their types.
+4. Widgets W3: navigation for tablets and desktops, pages, carousels, shared elements.
+
+### Phase 4: breadth
+
+1. Widgets W4: rich and selectable text, Markdown, tables, charts, free drawing.
+2. Right-to-left and complex scripts (Arabic, Indic).
+3. Windows and Linux windows; then the web.
+
+## Counts
+
+Rows of the catalog (a row may hold several related widgets):
+
+| Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
+|---|---|---|---|---|---|
+| 13 | 27 | 20 | 13 | 7 | 3 |
+
+## Sources
+
+- [Flutter & Dart's 2026 roadmap](https://flutter.dev/blog/flutter-darts-2026-roadmap) (February 2026)
+- [What's new in Compose Multiplatform, droidcon USA 2026](https://speakerdeck.com/zsmb/whats-new-in-compose-multiplatform-droidcon-usa-2026)
+- [Compose Hot Reload 1.0](https://lauraesteves.com/programming/compose-hot-reload-1-0/)
+- [Is Kotlin Multiplatform production-ready? Every status, dated](https://abd3lraouf.dev/writing/is-kotlin-multiplatform-production-ready/)
+- [Android and iOS native vs. Flutter vs. Compose Multiplatform](https://www.jacobras.nl/2023/09/android-ios-native-flutter-compose-kmp/) (app sizes, 2023)
+- [React Native in 2026: what's actually changed](https://apptitude.io/blog/react-native-2026-whats-actually-changed/)
+- [React Native + Expo 2026](https://farooxium.dev/blog/react-native-expo-2026-guide)
+- [Cross-platform mobile development, The Pragmatic Engineer](https://newsletter.pragmaticengineer.com/p/cross-platform-mobile-development)
+- [State-of-the-art cross-platform mobile frameworks, MDPI 2025](https://www.mdpi.com/2227-9709/12/2/45)

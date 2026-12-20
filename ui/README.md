@@ -54,8 +54,9 @@ A component sets up its state once (`signal`) and returns a render function. Aft
 edit or a scroll, the render function runs again; the tree is laid out, and only the parts
 that changed are painted.
 
-Build and run it with the app packager in [`tools/app`](tools/app/README.md), which the
-compiler after 0.6 runs as `suraes app` (with 0.6, build `tools/app` and run it as `app`):
+This version of `ui` needs suraes 0.7 (it was checked with suraes main; ui 0.1.0 works with
+0.6). Build and run an app with the app packager in [`tools/app`](tools/app/README.md), which
+the compiler runs as `suraes app`:
 
 ```sh
 suraes app ios run          # build the .app, boot a simulator, install, launch
@@ -66,8 +67,13 @@ suraes app android dev      # the same on an Android device or emulator
 ```
 
 With `dev`, each save builds only the app's own code (well under a second) and the running
-app loads it, on the iOS simulator, an Android device or emulator, or in a macOS window. The app's state starts again from
-what its code sets up, as with Flutter's hot restart, but without starting the app again.
+app loads it, on the iOS simulator, an Android device or emulator, or in a macOS window. The
+screens the app opened by name (`nav.route`, `nav.go`) are opened again by the new code, so it
+stays on the screen it was on, and the signals keep their values. A signal made where the
+app sets itself up, or where a named screen is built, is matched with the one the code before
+made at the same place (the same screen, the same position, the same type down to its
+fields). From the first one that changed, that screen's signals start again from what the
+new code sets up, as with React Native's Fast Refresh and Flutter's stateful hot reload.
 
 ## Examples
 
@@ -87,10 +93,13 @@ what its code sets up, as with Flutter's hot restart, but without starting the a
 | Widgets | `text`, `button`, `field`, `image`, `appBar`, `checkbox`, `toggle` (a switch), `spinner` |
 | Over the screen | `dialog(title, message, actions)` and `sheet(content)` (in the tree while open, wherever; a tap outside or back closes them, screen readers see only them); `toast(message)` for a few seconds |
 | Tabs | `tabs([(title, screen)])`: a bottom bar (or `top=true`), each tab keeps its state; `tabBar` alone |
+| Gestures | `pressable(child, onTap:, onLongPress:, onDoubleTap:)`; `swipeable(row) { dismissed }` slides a row away; `draggable(child) { drag -> … }`; `hscroll(children)` scrolls sideways (trackpad too). The innermost view that takes the direction a finger first moves in gets the touch |
 | Input | tap, press feedback, drag-to-scroll with fling; text fields with caret, selection and IME composition (CJK), one line or many (`maxLines`: wraps, grows, return starts a new line); e-mail, URL, number, phone and password keyboards |
+| Screen edges | the UI stays inside the safe area: clear of the status bar, the notch or camera cutout (also beside it in landscape), the home indicator and the navigation bar, whose strips show the app's background. On Android 11 and later the app is drawn edge to edge, as Android 15 and 16 require, with dark bar icons. The soft keyboard shortens the UI, and the scroll views around the field being typed in scroll to keep it in view; on Android a tap on the field brings back a keyboard put away with the back key |
 | Storage | `storage()`: text values by key kept on the device between runs (settings, a sign-in token), written so a crash never leaves half of them |
 | Work off the UI thread | `background(work) { result -> … }`: `work` runs on a task of its own (a network call, a file), `done` gets its result on the UI thread and the screen is drawn again |
-| Navigation | `navigator(root)`: `push`, `pop`, `replace`; slide transition; iOS edge swipe; Android back |
+| Animation | `animated(v)`: a number that eases to a new value (`to(v, duration:, curve:)`, curves `easeOut`, `easeIn`, `easeInOut`, `linear`, `spring`), the screen drawn each frame only while it moves; `mixColor` for colours between two; switches and checkboxes slide, dialogs fade in and out, sheets slide up and down, screens slide |
+| Navigation | `navigator(root)`: `push`, `pop`, `replace`; named screens (`route`, `go("note", "7")`), which come back after a hot reload; slide transition; iOS edge swipe; Android back |
 | Images | PNG (every type, interlaced) and JPEG (baseline and progressive); `contain`, `cover`, `fill`; rounded corners; bundled assets via `asset(name)`; LRU cache |
 | Text | the system font (SF, Roboto) read by suraes: kerning, variable weights, wrapping, sub-pixel positioning |
 | Accessibility | VoiceOver and the macOS accessibility tree; on Android a tree of invisible proxy views, built only while a screen reader runs |
@@ -122,8 +131,7 @@ step.
 - GPU rendering; SIMD in the rasterizer.
 - Right-to-left text and complex scripts (Arabic, Indic), ligatures, colour emoji, CFF (`.otf`) fonts.
 - GIF, WebP, SVG; EXIF rotation.
-- Hot reload on an iPhone (iOS runs only signed code), and keeping the app's state across a
-  reload.
+- Hot reload on an iPhone (iOS runs only signed code).
 - Windows and Linux windows.
 
 ## Fonts
