@@ -15,7 +15,7 @@ entries read again over ones read once, so a scan of new keys does not push out 
 use. Entries can expire after a time.
 
 ```sh
-suraes add cache
+suraes add cache                # or cache@0.1.0
 ```
 
 ## Quick start
