@@ -2,11 +2,14 @@
 
 ## Unreleased
 
-- **Hot reload**: `suraes app ios dev` and `suraes app dev` build the app's own code into a
-  library that a running dev host loads after each save (under a second for the todo
-  example), on the iOS simulator and the macOS desktop. `ui.run` and `runNavigator` hand
+- **Hot reload**: `suraes app ios dev`, `suraes app android dev` and `suraes app dev` build
+  the app's own code into a library that a running dev host loads after each save (under a
+  second for the todo example), on the iOS simulator, Android (a debuggable `<id>.dev` APK;
+  the libraries are copied into the app with `run-as`) and the macOS desktop. `ui.run` and `runNavigator` hand
   the screen to the host when they run inside one; `ui.runDev` and `Ui.reload` are new. The
   app's state starts again on each reload.
+- Android: a tick hook (`Ui.onTick`) gets frames from the start, not only after the first
+  input.
 - A list element read from an unnamed list is bound to a name first in the platform layers
   (a compiler bug lost it).
 

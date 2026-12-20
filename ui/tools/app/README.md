@@ -24,6 +24,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app android run [--emulator suraes-NAME] [--port 5590] [--serial ID] [--detach]
     app run | app build                         the normal desktop `suraes run` / `suraes build`
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
+    app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
     app dev                                     hot reload in a desktop window
 
 Output goes to `<project>/build/app/{ios-sim,ios-device,android}`.
@@ -37,7 +38,10 @@ Output goes to `<project>/build/app/{ios-sim,ios-device,android}`.
   builds the code again (well under a second for the todo example) and the running app takes
   it. A save that does not compile prints the errors and leaves the app as it was. The app's
   state starts again from what its code sets up (as Flutter's hot restart, without starting
-  the app again). The iOS simulator and the macOS desktop only; not on a device or Android yet.
+  the app again). On Android the host is a debug APK (`<id>.dev`) whose library holds the
+  runtime; each build of the app's code is an `.so` linked against it with the NDK's clang
+  and copied into the app's files with `adb exec-in run-as` (so only a debuggable app). The
+  iOS simulator, Android and the macOS desktop; not on an iPhone, which runs only signed code.
 * **iOS device** (`--device`): `aarch64-ios`, signed with an identity from
   `security find-identity -v -p codesigning` (or `app.ios.identity` / `SURAES_IOS_IDENTITY`) and
   the provisioning profile in `app.ios.profile` (or `SURAES_IOS_PROFILE`). It checks the
