@@ -74,6 +74,9 @@ what its code sets up, as with Flutter's hot restart, but without starting the a
 - [`examples/counter.sur`](examples/counter.sur): a signal and two buttons.
 - [`examples/todo.sur`](examples/todo.sur): a text field and a `list` of todos.
 - [`examples/gallery.sur`](examples/gallery.sur): screens with `navigator` and pictures from the app's assets.
+- [`examples/helpdesk-mobile`](../examples/helpdesk-mobile): a whole app, the agent inbox of the
+  helpdesk example. It signs in with a password field, talks to a server with `background`, and
+  uses three screens.
 
 ## What it does
 
@@ -82,7 +85,8 @@ what its code sets up, as with Flutter's hot restart, but without starting the a
 | Layout | `column`, `row`, `scroll`, `spacer`, flex, gap, padding, alignment |
 | Lists | `list(count, itemHeight) { i -> … }` builds, lays out, paints and hit-tests only the rows in view |
 | Widgets | `text`, `button`, `field`, `image`, `appBar` |
-| Input | tap, press feedback, drag-to-scroll with fling; text fields with caret, selection and IME composition (CJK) |
+| Input | tap, press feedback, drag-to-scroll with fling; text fields with caret, selection and IME composition (CJK); e-mail, URL, number, phone and password keyboards |
+| Work off the UI thread | `background(work) { result -> … }`: `work` runs on a task of its own (a network call, a file), `done` gets its result on the UI thread and the screen is drawn again |
 | Navigation | `navigator(root)`: `push`, `pop`, `replace`; slide transition; iOS edge swipe; Android back |
 | Images | PNG (every type, interlaced) and JPEG (baseline and progressive); `contain`, `cover`, `fill`; rounded corners; bundled assets via `asset(name)`; LRU cache |
 | Text | the system font (SF, Roboto) read by suraes: kerning, variable weights, wrapping, sub-pixel positioning |

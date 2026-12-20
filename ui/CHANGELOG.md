@@ -2,14 +2,23 @@
 
 ## Unreleased
 
+- **`ui.background(work, done)`**: runs `work` on a task of its own and then `done(result)`
+  on the UI thread before the next frame; the screen is built again after it. Frames keep
+  coming only while work waits. In a hot-reloaded library the work goes to the dev host's
+  queue.
+- **Password fields**: `field(…, keyboard="password")` draws a dot for each character, asks
+  the keyboard for no suggestions (iOS `secureTextEntry`, Android
+  `TYPE_TEXT_VARIATION_PASSWORD`), copies nothing and gives screen readers only the dots.
+- **`app.android.permissions`** in `suraes.toml` (for example `["INTERNET"]`) puts
+  `uses-permission` entries in the Android manifest.
 - **Hot reload**: `suraes app ios dev`, `suraes app android dev` and `suraes app dev` build
   the app's own code into a library that a running dev host loads after each save (under a
   second for the todo example), on the iOS simulator, Android (a debuggable `<id>.dev` APK;
   the libraries are copied into the app with `run-as`) and the macOS desktop. `ui.run` and `runNavigator` hand
   the screen to the host when they run inside one; `ui.runDev` and `Ui.reload` are new. The
   app's state starts again on each reload.
-- Android: a tick hook (`Ui.onTick`) gets frames from the start, not only after the first
-  input.
+- Android: a tick hook (`Ui.onTick`), or work started with the app, gets frames from the
+  start, not only after the first input.
 - A list element read from an unnamed list is bound to a name first in the platform layers
   (a compiler bug lost it).
 

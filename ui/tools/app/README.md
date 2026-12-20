@@ -92,6 +92,7 @@ Everything is optional; defaults come from `[package]`.
     min-sdk = 28
     target-sdk = 34
     abis = ["arm64-v8a"]          # or "x86_64" for an emulator on an Intel Mac
+    permissions = ["INTERNET"]    # what the app asks for: INTERNET to use the network
     keystore = "release.jks"      # release builds
     key-alias = "upload"
     store-pass-env = "SURAES_KEYSTORE_PASS"

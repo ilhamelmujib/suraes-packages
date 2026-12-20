@@ -200,6 +200,7 @@ EXAMPLES = [
     ("payments-webhook", "webhook + outbox", ["web", "postgres", "nats"]),
     ("shop-mcp", "MCP server", ["mcp", "sqlite"]),
     ("helpdesk", "flagship", ["web", "websocket", "postgres", "redis", "openai", "s3"]),
+    ("helpdesk-mobile", "its iOS + Android app", ["ui"]),
 ]
 
 
@@ -218,10 +219,10 @@ def examples_banner(dark):
                f'From a first web app to a multi-tenant AI helpdesk.</text>')
     out.append(f'<text x="80" y="{y + 40}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Every one tested and run by CI.</text>')
-    x0, y0, rh, rw = 700, 40, 57, 540
+    x0, y0, rh, rw = 700, 32, 52, 540
     for i, (name, what, pkgs) in enumerate(EXAMPLES):
         yy = y0 + i * rh
-        flagship = i == len(EXAMPLES) - 1
+        flagship = name == "helpdesk"
         out.append(f'<rect x="{x0}" y="{yy}" width="{rw}" height="{rh - 9}" rx="12" fill="{t["tile"]}" '
                    f'fill-opacity="{t["tile_op"]}" stroke="{t["accent"] if flagship else "url(#edge)"}" '
                    f'stroke-opacity="{0.7 if flagship else 1}" stroke-width="1.2"/>')

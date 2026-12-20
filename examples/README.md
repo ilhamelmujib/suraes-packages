@@ -15,7 +15,7 @@
 <h3 align="center">Real projects, not snippets.</h3>
 
 <p align="center">
-  Seven projects, from a first web app to a multi-tenant AI helpdesk, and a cookbook with a<br>
+  Eight projects, from a first web app to a multi-tenant AI helpdesk, and a cookbook with a<br>
   short recipe for every common task. Each one is formatted, compiled, tested and run by CI.
 </p>
 
@@ -41,6 +41,7 @@ a few ideas to the one before.
 | 3 | [**payments-webhook**](payments-webhook) | A payment webhook receiver | Standard Webhooks signatures, idempotent against retries and concurrent deliveries, an order state machine, a transactional outbox to NATS JetStream, retries and dead letters | web, postgres, nats |
 | 3 | [**shop-mcp**](shop-mcp) | An MCP server for an online shop | Tools, resources and prompts, over stdio (Claude Code) and HTTP | mcp, sqlite |
 | 4 | [**helpdesk**](helpdesk) | **The flagship:** a multi-tenant helpdesk with AI reply drafts | A modular monolith with everything below | web, websocket, postgres, redis, jwt, openai, smtp, s3, image, mcp |
+| 4 | [**helpdesk-mobile**](helpdesk-mobile) | The helpdesk's agent inbox as an iOS and Android app | Screens and a navigator, network calls off the UI thread, a password field, one codebase for iOS, Android and macOS | ui |
 
 What **helpdesk** puts together:
 
