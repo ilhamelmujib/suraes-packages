@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Faster responses: each connection keeps the bytes of its response head (the status line,
+  `Date`, `Content-Length` and repeated headers) and reuses them instead of rebuilding them
+  for each response, and the query string is parsed in one pass, with no decoding for a
+  pair that has no `%` or `+`.
+
 ## 0.4.0
 
 Needs suraes 0.6 (`Conn.peerAddress()`).
