@@ -11,7 +11,10 @@ resolve. The same code also runs in a macOS window.
   request happens on a task of its own; its answer is set into signals on the UI thread,
   and the screen is drawn again.
 - **Forms:** a password field (`keyboard="password"`: dots, no suggestions, nothing to copy),
-  e-mail and URL keyboards, return keys that submit.
+  e-mail and URL keyboards, return keys that submit, and a reply box that grows to five
+  lines as you write (`maxLines=5`; return starts a new line there).
+- **Kept between runs:** the server, the e-mail and the session go in `ui.storage()`, so the
+  next start opens the inbox; **Sign out** forgets the session.
 - **The API client** (`src/api.sur`) is plain `std.http` and `std.json`, with the server's
   `{"error": …}` turned into a sentence for the person.
 
@@ -50,6 +53,7 @@ tests/api_test.sur reading the server's answers
 
 - Plain `http://` is for a server on your own computer. For a real deployment, use the
   helpdesk's HTTPS address.
-- The token lives only in memory. The app asks you to sign in again each time it starts.
+- The session token is kept in the app's storage as plain text. The app's data folder is
+  private to the app, but it is not the iOS Keychain or the Android Keystore.
 - No live updates: the inbox refreshes when you return to it or press **Refresh**. The
   helpdesk's WebSocket feed would need a websocket client running in `ui.background`.

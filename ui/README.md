@@ -83,9 +83,12 @@ what its code sets up, as with Flutter's hot restart, but without starting the a
 | | |
 |---|---|
 | Layout | `column`, `row`, `scroll`, `spacer`, flex, gap, padding, alignment |
-| Lists | `list(count, itemHeight) { i -> … }` builds, lays out, paints and hit-tests only the rows in view |
-| Widgets | `text`, `button`, `field`, `image`, `appBar` |
-| Input | tap, press feedback, drag-to-scroll with fling; text fields with caret, selection and IME composition (CJK); e-mail, URL, number, phone and password keyboards |
+| Lists | `list(count) { i -> … }` builds, lays out, paints and hit-tests only the rows in view; each row is as tall as its content (or all `itemHeight` tall, faster still); `scroll` and `list` refresh when pulled down (`onRefresh`, `refreshing`) |
+| Widgets | `text`, `button`, `field`, `image`, `appBar`, `checkbox`, `toggle` (a switch), `spinner` |
+| Over the screen | `dialog(title, message, actions)` and `sheet(content)` (in the tree while open, wherever; a tap outside or back closes them, screen readers see only them); `toast(message)` for a few seconds |
+| Tabs | `tabs([(title, screen)])`: a bottom bar (or `top=true`), each tab keeps its state; `tabBar` alone |
+| Input | tap, press feedback, drag-to-scroll with fling; text fields with caret, selection and IME composition (CJK), one line or many (`maxLines`: wraps, grows, return starts a new line); e-mail, URL, number, phone and password keyboards |
+| Storage | `storage()`: text values by key kept on the device between runs (settings, a sign-in token), written so a crash never leaves half of them |
 | Work off the UI thread | `background(work) { result -> … }`: `work` runs on a task of its own (a network call, a file), `done` gets its result on the UI thread and the screen is drawn again |
 | Navigation | `navigator(root)`: `push`, `pop`, `replace`; slide transition; iOS edge swipe; Android back |
 | Images | PNG (every type, interlaced) and JPEG (baseline and progressive); `contain`, `cover`, `fill`; rounded corners; bundled assets via `asset(name)`; LRU cache |
@@ -119,7 +122,6 @@ step.
 - GPU rendering; SIMD in the rasterizer.
 - Right-to-left text and complex scripts (Arabic, Indic), ligatures, colour emoji, CFF (`.otf`) fonts.
 - GIF, WebP, SVG; EXIF rotation.
-- Variable-height rows in `list`.
 - Hot reload on an iPhone (iOS runs only signed code), and keeping the app's state across a
   reload.
 - Windows and Linux windows.

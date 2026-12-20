@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- **Widgets**: `checkbox(checked, label)` and `toggle(on, label)` (a switch), both drawn
+  here, flipped by a tap anywhere on them, read by screen readers with their state
+  (VoiceOver and macOS as checkboxes, TalkBack with the state after the label); `spinner()`,
+  which keeps frames coming only while it is on screen and repaints only itself.
+- **Tabs**: `tabs([(title, screen)])` puts screens under a bottom navigation bar (or tabs at
+  the top with `top=true`); each tab's state and scroll positions stay while another shows.
+  `tabBar(titles, selected, onSelect)` is the bar alone.
+- **Dialogs and sheets**: `dialog(title, message:, content:, actions:, onDismiss)` and
+  `sheet(content, onDismiss)` go over everything, on a dimmed backdrop, from wherever they are
+  in the tree. A tap outside, or the back button (Android, Escape), calls `onDismiss`; what
+  is under them takes no taps and no typing, and screen readers see only them.
+- **Toasts**: `ui.toast(message)` shows a message near the bottom for 2.5 to 5 seconds, fading
+  in and out; several come one after the other. Works from a hot-reloaded library too (the dev
+  host shows it).
+- **Pull to refresh**: `scroll(…, refreshing:, onRefresh:)` and the same on `list`: pulled
+  down 64 points past its top and let go, `onRefresh` runs; a spinner shows at the top while
+  `refreshing`.
+- `Canvas.line` (anti-aliased, round ends) and `Ui.originOf(path)`.
+- **Multi-line fields**: `field(…, minLines:, maxLines:)`. With `maxLines` other than 1 the
+  text wraps to the field's width, the field is at least `minLines` lines tall and grows
+  with the text up to `maxLines` (0: no limit), past which the text scrolls to keep the
+  caret in view. Return starts a new line (`onSubmit` is not called); taps, the selection,
+  up and down arrows, line start and end, and the input method's caret rectangle all work
+  across lines. Android gets `TYPE_TEXT_FLAG_MULTI_LINE`. New `Ui.moveLine`,
+  `Ui.moveToLineEdge`, `Ui.fieldMultiline`. A password field is always one line.
+- **Rows of any height in `list`**: each row is measured when it is built, and rows not
+  built yet count as the average of the measured ones. When rows turn out taller or shorter
+  than estimated, one row that was already showing is held still, so the view does not
+  jump. `itemHeight` (all rows the same height, nothing measured) is still there, but is
+  no longer the default. **Changed:** a `list` without `itemHeight` used to make every row
+  48 points tall.
+- `Ui.scrollOf(path)`: how far a scroll view or list is scrolled.
+- **`ui.storage()`**: text values by key that stay on the device between runs, in the app's
+  own data folder (iOS `Library/Application Support`, Android the files folder, macOS
+  `~/Library/Application Support/<name>`). Each change writes a new file, syncs it and
+  renames it over the old one; a damaged file is an error, never silently replaced.
 - **`ui.background(work, done)`**: runs `work` on a task of its own and then `done(result)`
   on the UI thread before the next frame; the screen is built again after it. Frames keep
   coming only while work waits. In a hot-reloaded library the work goes to the dev host's
