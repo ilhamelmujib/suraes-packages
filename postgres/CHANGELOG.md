@@ -4,6 +4,12 @@
 
 - `Pool.connect()` opens a connection of its own with the pool's settings, outside the pool,
   for a task that keeps one for a long time (a `LISTEN` loop).
+- Types of extensions (pgvector's `vector`, …), for packages that decode them:
+  `Value.typed(oid, bytes)` sends a parameter in a type's binary form (OID 0: the type the
+  statement needs there); `readInBinary(oids)` on a client or a pool asks for those types'
+  values in binary, and `copyRows` then writes them in binary (`CopyWriter.binaryValue`,
+  `isBinary`); `Row.rawAt(k)` / `raw(column)` give a value's bytes without a copy
+  (`RawValue`).
 
 ## 0.5.0
 

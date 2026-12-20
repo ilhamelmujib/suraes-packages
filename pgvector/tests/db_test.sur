@@ -1,0 +1,138 @@
+// Against the server in PG_URL, with pgvector installed (skipped without it).
+import std.env
+import pkg.postgres
+import pkg.postgres.{Client, Value}
+import lib as pgvector
+import vector.{Vector}
+import halfvec.{HalfVector}
+import sparsevec.{SparseVector}
+import bit.{Bit}
+import search.{Distance, hnsw, tune, createIndex, fuse}
+
+fun open() -> Client? {
+    let url = env.var("PG_URL") else {
+        return nil
+    }
+    let c = postgres.connectUrl(url).unwrap()
+    pgvector.createExtension(c).unwrap()
+    c.batch("DROP TABLE IF EXISTS pgv_items; CREATE TABLE pgv_items (id bigserial PRIMARY KEY, embedding vector(3), half halfvec(3), sparse sparsevec(5), bits bit(4))").unwrap()
+    some(c)
+}
+
+/// Inserts one row and reads it back: as text the first time a statement runs, in
+/// binary once it is prepared (and registered).
+fun roundTrip(c: Client) {
+    let v = Vector.of([1.0, -2.5, 0.1])
+    let h = HalfVector.of([0.5, 1.0, -3.0])
+    let s = SparseVector.of(5, [0, 4], [1.5, -2.0])
+    let b = Bit.parse("1010").unwrap()
+    c.execute("TRUNCATE pgv_items").unwrap()
+    c.execute("INSERT INTO pgv_items (embedding, half, sparse, bits) VALUES ($1, $2, $3, $4::bit(4))",
+        [v.value(), h.value(), s.value(), b.value()]).unwrap()
+    for _ in 0..<3 {
+        let rows = c.query("SELECT embedding, half, sparse, bits FROM pgv_items").unwrap()
+        let r = rows.row(0)
+        assertEq(pgvector.vectorAt(r, 0).unwrap().toList(), [1.0, -2.5, 0.10000000149011612])
+        assertEq(pgvector.halfVectorAt(r, 1).unwrap().toList(), [0.5, 1.0, -3.0])
+        let s2 = pgvector.sparseVectorAt(r, 2).unwrap()
+        assertEq(s2.dimensions(), 5)
+        assertEq(s2.indices(), [0, 4])
+        assertEq(s2.values(), [1.5, -2.0])
+        assertEq(pgvector.bitAt(r, 3).unwrap().text(), "1010")
+        assertEq(pgvector.vector(r, "embedding").unwrap().dimensions(), 3)
+    }
+}
+
+@test
+fun textAndBinary() {
+    let c = open() else {
+        return
+    }
+    roundTrip(c)
+    let t = pgvector.registerClient(c).unwrap()
+    assert(t.vector > 0 && t.halfvec > 0 && t.sparsevec > 0)
+    assert(c.binaryReadTypes().contains(t.vector))
+    roundTrip(c)
+    // the server computes the same distance
+    let d = c.query("SELECT ($1::vector <=> $2::vector)::float8", [Vector.of([1.0, 0.0]).value(), Vector.of([1.0, 1.0]).value()]).unwrap()
+    let want = Vector.of([1.0, 0.0]).cosineDistance(Vector.of([1.0, 1.0]))
+    assert((d.row(0).doubleAt(0).unwrap() - want).abs() < 1e-6)
+    c.close()
+}
+
+@test
+fun nullsAndErrors() {
+    let c = open() else {
+        return
+    }
+    pgvector.registerClient(c).unwrap()
+    c.execute("INSERT INTO pgv_items (embedding) VALUES (NULL)").unwrap()
+    let r = c.query("SELECT embedding FROM pgv_items").unwrap().row(0)
+    assert(pgvector.vectorAt(r, 0).isErr())
+    assertEq(pgvector.optionalVectorAt(r, 0).unwrap(), nil)
+    // the server checks the dimensions
+    assert(c.execute("INSERT INTO pgv_items (embedding) VALUES ($1)", [Vector.of([1.0, 2.0]).value()]).isErr())
+    c.close()
+}
+
+@test
+fun copyAndSearch() {
+    let c = open() else {
+        return
+    }
+    c.batch("DROP TABLE IF EXISTS pgv_search; CREATE TABLE pgv_search (id bigint PRIMARY KEY, embedding vector(3))").unwrap()
+    // in text before register, in binary after
+    for round in 0..<2 {
+        if round == 1 {
+            pgvector.registerClient(c).unwrap()
+            c.execute("TRUNCATE pgv_search").unwrap()
+        }
+        let n = c.copyRows("pgv_search", ["id", "embedding"]) { w ->
+            for i in 0..<1000 {
+                w.int(i)
+                pgvector.write(w, Vector.of([Double(i), Double(i % 7), 1.0]))
+                w.endRow()
+            }
+            ok(())
+        }.unwrap()
+        assertEq(n, 1000)
+    }
+    createIndex(c, "pgv_search", "embedding", Distance.l2, index=hnsw(m=8, efConstruction=32)).unwrap()
+    let q = Vector.of([500.0, 3.0, 1.0])
+    c.batch("BEGIN").unwrap()
+    tune(c, efSearch=100, iterative="strict_order").unwrap()
+    let rows = c.query("SELECT id, embedding FROM pgv_search ORDER BY embedding {Distance.l2.operator()} $1 LIMIT 3", [q.value()]).unwrap()
+    c.batch("COMMIT").unwrap()
+    assertEq(rows.row(0).intAt(0).unwrap(), 500)
+    assertEq(pgvector.vectorAt(rows.row(0), 1).unwrap().toList(), [500.0, 3.0, 1.0])
+    assert(tune(c, iterative="sideways").isErr())
+    // a keyword list and a vector list together
+    let f = fuse([[500, 499, 501], [7, 500]])
+    assertEq(f[0].id, 500)
+    c.close()
+}
+
+@test
+fun poolRegistersEveryConnection() {
+    let url = env.var("PG_URL") else {
+        return
+    }
+    let pool = postgres.poolUrl(url, size=4).unwrap()
+    let t = pgvector.register(pool).unwrap()
+    assert(t.vector > 0)
+    let v = Vector.of([3.0, 4.0])
+    for _ in 0..<12 {
+        let got = pool.with { c ->
+            // prepared the second time round on each connection: binary then
+            let a = c.query("SELECT $1::vector", [v.value()])?
+            let b = c.query("SELECT $1::vector", [v.value()])?
+            ok((pgvector.vectorAt(a.row(0), 0)?, b.row(0).rawAt(0)?))
+        }.unwrap()
+        assertEq(got.0.toList(), [3.0, 4.0])
+        assert(got.1.unwrap().binary)
+    }
+    let own = pool.connect().unwrap()
+    assert(own.binaryReadTypes().contains(t.vector))
+    own.close()
+    pool.close()
+}

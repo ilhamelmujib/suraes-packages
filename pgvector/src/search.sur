@@ -1,0 +1,155 @@
+// The SQL of pgvector's operators and indexes, and reciprocal rank fusion of several
+// result lists (hybrid search: a vector search and a keyword search together).
+import pkg.postgres.{Client, PgError}
+
+/// How two vectors are compared: each has an operator and index operator classes.
+public enum Distance {
+    /// Euclidean distance, `<->`.
+    l2
+    /// Cosine distance, `<=>`.
+    cosine
+    /// Negative inner product, `<#>` (smaller is closer).
+    innerProduct
+    /// Taxicab distance, `<+>`.
+    l1
+    /// Hamming distance of bit vectors, `<~>`.
+    hamming
+    /// Jaccard distance of bit vectors, `<%>`.
+    jaccard
+
+    /// The operator, as `ORDER BY embedding <=> $1` uses it.
+    public fun operator() -> String = when self {
+        .l2 -> "<->"
+        .cosine -> "<=>"
+        .innerProduct -> "<#>"
+        .l1 -> "<+>"
+        .hamming -> "<~>"
+        .jaccard -> "<%>"
+    }
+
+    /// The operator class of an index on a column of `type` (`vector`, `halfvec`,
+    /// `sparsevec`, `bit`) for this distance, as `vector_cosine_ops`.
+    public fun ops(type: String = "vector") -> String = when self {
+        .l2 -> "{type}_l2_ops"
+        .cosine -> "{type}_cosine_ops"
+        .innerProduct -> "{type}_ip_ops"
+        .l1 -> "{type}_l1_ops"
+        .hamming -> "bit_hamming_ops"
+        .jaccard -> "bit_jaccard_ops"
+    }
+}
+
+/// An approximate index: HNSW (better recall for its speed, slower to build) or
+/// IVFFlat (fast to build, made after the rows are in).
+public enum Index {
+    /// `m` links per node (16), `efConstruction` candidates while building (64).
+    hnsw(Int, Int)
+    /// `lists` lists (rows / 1000 up to a million rows, then sqrt(rows)).
+    ivfflat(Int)
+}
+
+/// HNSW with pgvector's defaults.
+public fun hnsw(m: Int = 16, efConstruction: Int = 64) -> Index = Index.hnsw(m, efConstruction)
+
+/// IVFFlat with `lists` lists.
+public fun ivfflat(lists: Int = 100) -> Index = Index.ivfflat(lists)
+
+/// The statement that makes an index on `column` of `table` for `distance`:
+/// `CREATE INDEX IF NOT EXISTS name ON table USING hnsw (column vector_cosine_ops)`.
+///
+/// @param type the column's type: `vector`, `halfvec`, `sparsevec` or `bit`.
+/// @param name the index's name; empty: `<table>_<column>_<method>`.
+public fun indexSql(table: String, column: String, distance: Distance, index: Index = hnsw(), type: String = "vector",
+    name: String = "") -> String {
+    let (method, with) = when index {
+        .hnsw(m, ef) -> ("hnsw", "m = {m}, ef_construction = {ef}")
+        .ivfflat(lists) -> ("ivfflat", "lists = {lists}")
+    }
+    let bare = table.split(".").last ?? table
+    let n = if name == "" { "{bare}_{column}_{method}" } else { name }
+    "CREATE INDEX IF NOT EXISTS {quote(n)} ON {table} USING {method} ({quote(column)} {distance.ops(type)}) WITH ({with})"
+}
+
+/// Makes the index of [indexSql].
+public fun createIndex(c: Client, table: String, column: String, distance: Distance, index: Index = hnsw(),
+    type: String = "vector", name: String = "") -> Result[(), PgError] =
+        c.batch(indexSql(table, column, distance, index=index, type=type, name=name))
+
+/// Sets how the next searches of this transaction use the indexes (`SET LOCAL`; inside
+/// a transaction, so a pool's connection goes back as it was taken).
+///
+/// @param efSearch HNSW candidates per search (40 by default): more is better recall,
+///   slower. 0 leaves it.
+/// @param probes IVFFlat lists looked into (1 by default). 0 leaves it.
+/// @param iterative `strict_order`, `relaxed_order` or `off`: an index scan that a
+///   `WHERE` filters keeps going until it has `LIMIT` rows (pgvector 0.8+). Empty
+///   leaves it.
+public fun tune(c: Client, efSearch: Int = 0, probes: Int = 0, iterative: String = "") -> Result[(), PgError] {
+    var parts: [String] = []
+    if efSearch > 0 {
+        parts.append("SET LOCAL hnsw.ef_search = {efSearch}")
+    }
+    if probes > 0 {
+        parts.append("SET LOCAL ivfflat.probes = {probes}")
+    }
+    if iterative != "" {
+        if iterative != "strict_order" && iterative != "relaxed_order" && iterative != "off" {
+            return err(PgError.decode("iterative must be strict_order, relaxed_order or off: {iterative}"))
+        }
+        parts.append("SET LOCAL hnsw.iterative_scan = {iterative}")
+        parts.append("SET LOCAL ivfflat.iterative_scan = {if iterative == "strict_order" { "relaxed_order" } else { iterative }}")
+    }
+    if parts.isEmpty {
+        return ok(())
+    }
+    c.batch(parts.join("; "))
+}
+
+/// An identifier quoted when it needs to be.
+fun quote(name: String) -> String {
+    var plain = name != ""
+    for c in name.bytes() {
+        if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95) {
+            plain = false
+        }
+    }
+    if plain { name } else { "\"" + name.replace("\"", "\"\"") + "\"" }
+}
+
+/// A result of [fuse]: an id and its fused score (higher is better).
+public struct Fused {
+    public id: Int
+    public score: Double
+}
+
+/// Reciprocal rank fusion: merges result lists (each an id list, best first, as a
+/// vector search and a keyword search give them) into one. An id scores
+/// `1 / (k + rank)` in each list it is in (rank from 1), summed; the best `limit` come
+/// back, best first (ties by id).
+public fun fuse(lists: [[Int]], k: Int = 60, limit: Int = 10) -> [Fused] {
+    var scores: [Int: Double] = [:]
+    for list in lists {
+        for r in 0..<list.count {
+            let id = list[r]
+            scores[id] = (scores.get(id) ?? 0.0) + 1.0 / Double(k + r + 1)
+        }
+    }
+    // the best `limit`, kept in order as they come
+    var out: [Fused] = []
+    for (id, s) in scores {
+        let f = Fused(id=id, score=s)
+        var at = out.count
+        while at > 0 && better(f, out[at - 1]) {
+            at -= 1
+        }
+        if at < limit {
+            out.insert(at, f)
+            if out.count > limit {
+                let _ = out.removeLast()
+            }
+        }
+    }
+    out
+}
+
+fun better(a: Fused, b: Fused) -> Bool = a.score > b.score || a.score == b.score && a.id < b.id

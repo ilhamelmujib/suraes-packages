@@ -65,6 +65,9 @@ GLYPHS = {
     "jobs": '<path d="M10 14H26V30H10ZM10 42H26V58H10ZM10 70H26V86H10Z" stroke-opacity="0.55"/>'
             '<path d="M14 22L18 26L23 18M14 50L18 54L23 46"/><path d="M36 22H66M36 50H58M36 78H50"/>'
             '<circle cx="76" cy="72" r="16"/><path d="M76 63V72L83 77"/>',
+    # vectors from one point, and the one nearest to a question: a vector search
+    "pgvector": '<path d="M14 86L30 14M14 86L90 74" stroke-opacity="0.55"/>'
+                '<path d="M14 86L64 36M48 36H64V52"/><circle cx="80" cy="20" r="7"/>',
 }
 
 

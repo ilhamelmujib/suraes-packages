@@ -107,6 +107,10 @@ public enum Value {
     text(String)
     /// A `bytea`.
     bytes([UInt8])
+    /// A value in the binary form of the type with OID `oid` (0: whichever type the
+    /// statement needs there, like `$1::vector`), for a type this package does not
+    /// know: an extension's, such as pgvector's `vector`.
+    typed(Int, [UInt8])
 }
 
 /// 10^k.
@@ -146,6 +150,7 @@ fun typeOf(v: Value) -> Int = when v {
     .bool(_) -> BOOL
     .double(_) -> FLOAT8
     .bytes(_) -> BYTEA
+    .typed(oid, _) -> oid
     else -> 0
 }
 
@@ -154,7 +159,7 @@ fun typeOf(v: Value) -> Int = when v {
 /// refuses, as out of range or invalid, when it must).
 fun binaryParam(v: Value, oid: Int) -> Bool = when v {
     .null | .text(_) -> false
-    .bytes(_) -> true
+    .bytes(_) | .typed(_, _) -> true
     .int(n) -> intBinary(n, oid)
     .double(_) -> oid == FLOAT8
     .bool(_) -> oid == BOOL
@@ -183,7 +188,7 @@ fun writeParam(inout w: Writer, v: Value, oid: Int) {
             w.int32(b.count)
             w.bytes(b)
         }
-        .bytes(b) -> {
+        .bytes(b) | .typed(_, b) -> {
             w.int32(b.count)
             w.bytes(b)
         }
@@ -1060,6 +1065,33 @@ public struct Row {
         err(self.typeError(k, "a boolean"))
     }
 
+    /// The bytes of the value at position `k` as they came, without a copy, or `nil`
+    /// for `NULL`: in its type's binary form when [RawValue.binary] (a type read in
+    /// binary, [Client.readInBinary]), else as text. For decoders of types this
+    /// package does not know, such as pgvector's.
+    public fun rawAt(k: Int) -> Result[RawValue?, PgError] {
+        let n = self.t.lay.columns.count
+        if k < 0 || k >= n {
+            return err(PgError.decode("no column {k}"))
+        }
+        let at = (self.i * n + k) * 2
+        let s = self.t.cells[at]
+        let e = self.t.cells[at + 1]
+        if s < 0 {
+            return ok(nil)
+        }
+        let j = self.t.lay.textOrd[k]
+        if self.t.lay.widths[k] > 0 || j >= 0 && !self.t.badText {
+            // kept as a number or a string already: its text
+            let b = (self.textAt(k)?).bytes()
+            return ok(some(RawValue(data=b, from=0, to=b.count, binary=false, type=self.t.lay.types[k])))
+        }
+        ok(some(RawValue(data=self.t.data, from=s, to=e, binary=self.binary(k), type=self.t.lay.types[k])))
+    }
+
+    /// [Row.rawAt] by column name.
+    public fun raw(column: String) -> Result[RawValue?, PgError] = self.rawAt(self.index(column)?)
+
     /// [Row.bytes] by position.
     public fun bytesAt(k: Int) -> Result[[UInt8], PgError] {
         let n = self.t.lay.columns.count
@@ -1336,8 +1368,8 @@ class Stmt {
     ntext: Int = 0
 }
 
-fun stmt(sql: String, name: String, sig: Int, columns: [String], types: [Int], params: [Int]) -> Stmt {
-    let formats = binaryFormats(types)
+fun stmt(sql: String, name: String, sig: Int, columns: [String], types: [Int], params: [Int], extra: [Int]) -> Stmt {
+    let formats = binaryFormats(types, extra)
     let (ord, ntext) = textOrdOf(types, formats)
     var nameZ = name.bytes()
     nameZ.append(0)
@@ -1377,11 +1409,11 @@ fun binaryType(oid: Int) -> Bool =
 
 /// The result format of each column of a statement: 1 (binary) or 0 (text); empty
 /// when all are text.
-fun binaryFormats(types: [Int]) -> [Int] {
+fun binaryFormats(types: [Int], extra: [Int]) -> [Int] {
     var out: [Int] = []
     var any = false
     for t in types {
-        let b = binaryType(t)
+        let b = binaryType(t) || !extra.isEmpty && extra.contains(t)
         any = any || b
         out.append(if b { 1 } else { 0 })
     }
@@ -1429,6 +1461,7 @@ fun signature(params: [Value]) -> Int {
             .bool(_) -> 2
             .double(_) -> 3
             .bytes(_) -> 4
+            .typed(oid, _) -> 5 + oid
             else -> 1
         }
         s = s.wrappingMul(5) + k
@@ -1905,7 +1938,26 @@ public class CopyWriter {
             .double(d) -> self.double(d)
             .text(s) -> self.text(s)
             .bytes(b) -> self.bytes(b)
+            .typed(_, b) -> self.binaryValue(b)
         }
+    }
+
+    /// Whether the rows go in PostgreSQL's binary format ([Client.copyRows]), where
+    /// each value is in its column type's binary form; else they go as text.
+    public fun isBinary() -> Bool = self.binary
+
+    /// In the binary format: the next value, `bs` being its column type's binary form
+    /// (an extension's type, such as pgvector's `vector`, read in binary
+    /// ([Client.readInBinary])).
+    public fun binaryValue(bs: [UInt8]) {
+        if !self.binary {
+            self.fail("a binary value in a COPY in text")
+            return
+        }
+        if !self.next() {
+            return
+        }
+        self.raw(bs, -1)
     }
 
     /// Ends the row.
@@ -1983,6 +2035,10 @@ public class Client: Drop {
     pending: [Notification] = []
     logger: ((QueryEvent) -> ())? = nil
     noticer: ((String) -> ())? = nil
+    /// Types besides the built-in ones whose values come in binary ([readInBinary]).
+    binaryTypes: [Int] = []
+    /// The [Pool.readInBinary] call these follow.
+    binaryRound: Int = 0
 
     fun drop() {
         self.close()
@@ -2031,6 +2087,25 @@ public class Client: Drop {
 
     /// Whether the connection is encrypted (TLS).
     public fun encrypted() -> Bool = self.sec != nil
+
+    /// Asks for the values of the types with these OIDs in binary, besides the
+    /// built-in ones ([Row.rawAt] gives their bytes), and makes [Client.copyRows] send
+    /// them in binary ([CopyWriter.binaryValue]). For an extension's types: pgvector's
+    /// package calls it with the OIDs of `vector`, `halfvec`, … in this database.
+    public fun readInBinary(types: [Int]) {
+        self.binaryTypes = types
+        // the statements prepared already ask for the new formats from now on
+        var again: [String: Stmt] = [:]
+        for (sql, st) in self.stmts {
+            again[sql] = stmt(st.sql, st.name, st.sig, st.columns, st.types, st.params, types)
+        }
+        self.stmts = again
+        self.lastSql = ""
+        self.lastSt = nil
+    }
+
+    /// The OIDs [readInBinary] was given.
+    public fun binaryReadTypes() -> [Int] = self.binaryTypes
 
     fun send(out: [UInt8]) -> Result[(), PgError] {
         if self.broken != "" {
@@ -2552,7 +2627,8 @@ public class Client: Drop {
                     }
                     if let some(p) = fresh {
                         if !p.again && p.name != "" {
-                            self.stmts[p.sql] = stmt(p.sql, p.name, p.sig, cur.lay.columns, cur.lay.types, cur.params)
+                            self.stmts[p.sql] = stmt(p.sql, p.name, p.sig, cur.lay.columns, cur.lay.types, cur.params,
+                                self.binaryTypes)
                             self.lastSql = ""
                         }
                     }
@@ -3056,7 +3132,8 @@ public class Client: Drop {
                     }
                     self.compact()
                     if !plan.cached && plan.name != "" && failure == nil {
-                        self.stmts[sql] = stmt(sql, plan.name, plan.sig, cur.lay.columns, cur.lay.types, cur.params)
+                        self.stmts[sql] = stmt(sql, plan.name, plan.sig, cur.lay.columns, cur.lay.types, cur.params,
+                            self.binaryTypes)
                         self.lastSql = ""
                     }
                     if let some(f) = failure {
@@ -3264,7 +3341,7 @@ public class Client: Drop {
         let cols = columns.map { quoteIdent(it) }.join(", ")
         let shape = self.query("select {cols} from {table} limit 0")?
         let w = CopyWriter(db=self)
-        let binary = shape.types.all { binaryCopyType(it) }
+        let binary = shape.types.all { binaryCopyType(it) || self.binaryTypes.contains(it) }
         if binary {
             w.binary = true
             w.types = shape.types
@@ -3786,6 +3863,18 @@ class Slot {
 }
 
 /// What a [Pool] holds at one moment ([Pool.stats]).
+/// The bytes of a value as the server sent it ([Row.rawAt]): `data[from..<to]`.
+public struct RawValue {
+    /// The bytes of the result the value is in (shared, not copied).
+    public data: [UInt8]
+    public from: Int
+    public to: Int
+    /// In its type's binary form; else as text.
+    public binary: Bool
+    /// The OID of its type.
+    public type: Int
+}
+
 public struct PoolStats {
     /// The most connections (the pool's `size`).
     size: Int
@@ -3849,6 +3938,10 @@ public class Pool {
     let nOpen: Atomic[Int] = Atomic(0)
     let nOpened: Atomic[Int] = Atomic(0)
     let nWaited: Atomic[Int] = Atomic(0)
+    /// [readInBinary]'s types, and how many times it was called: a connection that
+    /// has seen fewer calls takes them when it is next lent.
+    let binaryTypes: Mutex[[Int]] = Mutex([])
+    let binaryRound: Atomic[Int] = Atomic(0)
 
     /// Takes a slot not in use, the first one free, so that a quiet program keeps using
     /// few connections; -1 when all are in use.
@@ -3986,6 +4079,11 @@ public class Pool {
                 let _ = self.nOpened.add(1)
             }
             let c = s.client ?? panic("pool: no connection")
+            let round = self.binaryRound.load()
+            if c.binaryRound != round {
+                c.readInBinary(self.binaryTypes.with { inout t -> t })
+                c.binaryRound = round
+            }
             var r = body(c)
             c.logger = nil
             c.noticer = nil
@@ -4019,6 +4117,14 @@ public class Pool {
     public fun queryAs[T: record.Record](sql: String, params: [Value] = []) -> Result[[T], PgError] =
         self.with { db -> db.queryAs(sql, params) }
 
+    /// [Client.readInBinary] for every connection of the pool, now and later.
+    public fun readInBinary(types: [Int]) {
+        self.binaryTypes.with { inout t ->
+            t = types
+        }
+        let _ = self.binaryRound.add(1)
+    }
+
     /// A connection of its own with the pool's settings, outside the pool: for a task
     /// that keeps one connection for a long time, such as one that waits for
     /// notifications ([Client.listen]). Close it when done.
@@ -4026,7 +4132,12 @@ public class Pool {
         if self.closed.load() {
             return err(PgError.pool("the pool is closed"))
         }
-        open(self.settings)
+        let c = open(self.settings)?
+        let types = self.binaryTypes.with { inout t -> t }
+        if !types.isEmpty {
+            c.readInBinary(types)
+        }
+        ok(c)
     }
 
     /// How many connections are open, in use, and were opened, and how often a caller
