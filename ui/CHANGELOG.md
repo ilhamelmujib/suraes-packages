@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Icons**: `ui.icon(name, size:, color:, label:)` draws one of 126 Material Symbols
+  (outlined, weight 400; Apache 2.0), from a 19 KB subset of the font kept in the program, in
+  a square as large as the text of its size. A role or a colour gives its colour, and an
+  unknown name shows an empty square. With a `label` a screen reader says it as a picture
+  (AXImage on macOS, the image trait on iOS), and without one it is decoration.
+  `ui.iconButton(name, label) { … }` is a round target 44 points across (it grows with the
+  system's text size), and `ui.iconNames()` lists the names. `tools/icons/make.py` makes the
+  subset from `tools/icons/names.txt`.
 - **Secure storage**: `ui.secureStorage()` keeps secrets by key (`get`, `set`, `remove`). On
   iOS and macOS they are Keychain generic passwords of the app's bundle id
   (`AfterFirstUnlockThisDeviceOnly`). On Android each value is encrypted with AES-GCM under a

@@ -85,7 +85,7 @@ plan below): done, W1 to W4.
 | `bg`, `radius` | background and round corners | Container, ClipRRect / background, clip / background, clipShape | done |
 | `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | W1 |
 | `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | W1 |
-| `icon` | an icon from a bundled icon font (Material Symbols, Apache 2.0) | Icon / Icon / Image(systemName:) | W1 |
+| `icon` | an icon from a bundled icon font (Material Symbols, Apache 2.0) | Icon / Icon / Image(systemName:) | done: 126 icons; `tools/icons/make.py` adds more |
 | `divider` | a thin line | Divider / HorizontalDivider / Divider | W1 |
 | `card` | a raised, rounded panel | Card / Card / GroupBox | W1 |
 | `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | W1 |
@@ -99,7 +99,7 @@ plan below): done, W1 to W4.
 |---|---|---|---|
 | `button` | text button, filled with `bg` | TextButton, FilledButton / Button / Button | done |
 | button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | W1 |
-| `iconButton` | a tappable icon | IconButton / IconButton / Button(Image) | W1 |
+| `iconButton` | a tappable icon | IconButton / IconButton / Button(Image) | done |
 | `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | W1 |
 | `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | W2 |
 | context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | W2 |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them).
+   first: tabs, buttons and list rows all need them; `icon` and `iconButton` are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms
