@@ -101,12 +101,28 @@ The same Markdown with [goldmark](https://github.com/yuin/goldmark) v1.8.8 (Go),
 machine (Apple M5, macOS, best of 5 runs, each in a process of its own, one thread). A
 render takes the text and returns the HTML as a string. suraes and comrak made the same
 bytes; the other two differ a little (how they align table cells, whether `"` is escaped).
-[bench/](bench/) has the programs and how to run them.
+[bench/](bench/) has the programs and how to run them;
+[bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-Not measured yet: the official run (best of 5 on a quiet machine) is still to come, and its
-tables will be here. Early runs on a busy machine put it level with goldmark on the docs
-and ahead of it on inline-heavy text and small documents. pulldown-cmark was 3 to 6 times
-as fast, and comrak 1.5 to 2 times.
+| Time per render (lower is better) | suraes | goldmark (Go) | pulldown-cmark (Rust) | comrak (Rust) |
+|---|---:|---:|---:|---:|
+| docs: twelve READMEs, 130 KB | 1,506 µs | 1,557 µs | **287 µs** | 776 µs |
+| inline: emphasis, links, code, 146 KB | 3,151 µs | 2,765 µs | **624 µs** | 1,268 µs |
+| small: release notes, 174 B | 3.9 µs | 5.2 µs | **1.0 µs** | 2.7 µs |
+| CPU per render, inline | 3,135 µs | 4,055 µs | **620 µs** | 1,260 µs |
+| peak memory (MB) | 6.3 | 17.7 | **5.4** | 16.6 |
+| binary size (MB) | **0.6** | 3.9 | 1.2 | 1.2 |
+
+Where it is behind: both Rust libraries. pulldown-cmark is 4 to 5 times as fast on every
+workload, and comrak about twice as fast on the large documents and 1.5 times on the small
+one. goldmark is 14% faster on inline-heavy text by the clock (its collector runs on other
+threads; counted in CPU time, suraes is a quarter cheaper). suraes is ahead of goldmark on
+the docs (3%) and small documents (1.3×), with a third of its memory, and has the smallest
+binary. This package already uses pulldown-cmark's layout (nodes in parallel lists, text as
+ranges of one buffer, runs copied whole, escaping eight bytes at a time); the rest of the
+gap is per-byte cost in the generated code (bounds and overflow checks in the scanning
+loops, small helpers called instead of inlined) and sixteen list appends per node, which
+pulldown-cmark avoids with one struct per node.
 
 ## Not in 0.1
 
