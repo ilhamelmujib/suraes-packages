@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Hot reload**: `suraes app ios dev` and `suraes app dev` build the app's own code into a
+  library that a running dev host loads after each save (under a second for the todo
+  example), on the iOS simulator and the macOS desktop. `ui.run` and `runNavigator` hand
+  the screen to the host when they run inside one; `ui.runDev` and `Ui.reload` are new. The
+  app's state starts again on each reload.
+- A list element read from an unnamed list is bound to a name first in the platform layers
+  (a compiler bug lost it).
+
 ## 0.1.0
 
 First version. Needs suraes 0.6.

@@ -61,7 +61,12 @@ compiler after 0.6 runs as `suraes app` (with 0.6, build `tools/app` and run it 
 suraes app ios run          # build the .app, boot a simulator, install, launch
 suraes app android run      # build the APK, start an emulator, install, launch
 suraes app run              # macOS window
+suraes app ios dev          # hot reload: save a file, the running app updates
 ```
+
+With `dev`, each save builds only the app's own code (well under a second) and the running
+app loads it, on the iOS simulator or in a macOS window. The app's state starts again from
+what its code sets up, as with Flutter's hot restart, but without starting the app again.
 
 ## Examples
 
@@ -110,6 +115,7 @@ step.
 - Right-to-left text and complex scripts (Arabic, Indic), ligatures, colour emoji, CFF (`.otf`) fonts.
 - GIF, WebP, SVG; EXIF rotation.
 - Variable-height rows in `list`.
+- Hot reload on a phone and on Android, and keeping the app's state across a reload.
 - Windows and Linux windows.
 
 ## Fonts
