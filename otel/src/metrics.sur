@@ -1,0 +1,636 @@
+//! Metrics: counters, up-down counters, histograms and gauges (cumulative), observable
+//! instruments read at each collection, and a reader that exports on a timer.
+
+import std.log
+import std.task
+import std.task.{Mutex, RwLock, Channel, Atomic}
+import std.time
+import std.unsafe as mem
+import model.{NO_ATTRS, Attr, AttrValue, Resource, Scope, flag}
+import trace.{nowNs}
+
+/// What an instrument measures, and so how it is sent.
+public enum MetricKind {
+    /// A sum that only goes up (requests served).
+    counter
+    /// A sum that goes up and down (items in a queue).
+    upDownCounter
+    /// A value as of now (a temperature, a memory size).
+    gauge
+    /// A distribution in explicit buckets (request durations).
+    histogram
+}
+
+/// One series of a metric: the values for one set of attributes.
+public struct Point {
+    public attrs: [Attr] = NO_ATTRS
+    /// Nanoseconds since 1970 of the first measurement of the series.
+    public startNs: Int = 0
+    /// Nanoseconds since 1970 of the collection.
+    public timeNs: Int = 0
+    /// The sum or value, for an integer instrument.
+    public intValue: Int = 0
+    /// The sum or value, for a number instrument.
+    public doubleValue: Double = 0.0
+    /// A histogram's number of measurements.
+    public count: Int = 0
+    /// A histogram's sum.
+    public sum: Double = 0.0
+    public min: Double = 0.0
+    public max: Double = 0.0
+    /// Whether `min` and `max` are set (a histogram that has measurements).
+    public hasMinMax: Bool = false
+    /// A histogram's counts: `bounds.count + 1` of them, the last for what is above the last bound.
+    public buckets: [Int] = []
+}
+
+/// The values of one instrument, as they go to an exporter.
+public struct MetricData {
+    public name: String
+    public description: String = ""
+    public unit: String = ""
+    public kind: MetricKind
+    /// Whether the values are numbers (`doubleValue`) rather than integers (`intValue`).
+    public isDouble: Bool = false
+    /// A histogram's bucket bounds, from the lowest.
+    public bounds: [Double] = []
+    public points: [Point] = []
+    public lib: Scope = Scope()
+}
+
+/// One value from an observable instrument's callback.
+public struct Observation {
+    public value: Double
+    public attrs: [Attr] = NO_ATTRS
+}
+
+/// The default bucket bounds of a histogram (the same as the other SDKs).
+public const DEFAULT_BOUNDS: [Double] = [0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0]
+
+/// The most series one instrument keeps; later sets of attributes add to one series with
+/// the attribute `otel.metric.overflow`.
+public const CARDINALITY_LIMIT = 2000
+
+struct Hist {
+    count: Int = 0
+    sum: Double = 0.0
+    min: Double = 0.0
+    max: Double = 0.0
+    buckets: [Int] = []
+}
+
+class Cell {
+    let attrs: [Attr]
+    let startNs: Int
+    v: Atomic[Int] = Atomic(0)
+    h: Mutex[Hist]
+}
+
+struct Index {
+    map: [Int: [Cell]] = [:]
+    count: Int = 0
+    overflow: Cell? = nil
+}
+
+fun toBits(x: Double) -> Int = unsafe { mem.transmute[Int](x) }
+
+fun fromBits(b: Int) -> Double = unsafe { mem.transmute[Double](b) }
+
+fun hashValue(v: AttrValue) -> Int = when v {
+    .str(s) -> s.hash()
+    .int(i) -> i.wrappingMul(-7046029254386353131)
+    .double(d) -> toBits(d).wrappingMul(-4658895280553007687)
+    .bool(b) -> if b { 1231 } else { 1237 }
+    .list(l) -> {
+        var h = 17
+        for x in l {
+            h = h.wrappingMul(31).wrappingAdd(hashValue(x))
+        }
+        h
+    }
+}
+
+/// A hash of a set of attributes that does not depend on their order.
+fun hashAttrs(attrs: [Attr]) -> Int {
+    var h = 0
+    for a in attrs {
+        h = h.wrappingAdd((a.key.hash().wrappingMul(31).wrappingAdd(hashValue(a.value))).wrappingMul(-7723592293110705685))
+    }
+    h
+}
+
+fun sameAttrs(a: [Attr], b: [Attr]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+    for x in a {
+        var found = false
+        for y in b {
+            if x.key == y.key && x.value == y.value {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// The engine behind every instrument: the series, found by their attributes.
+public class Instrument {
+    let name: String
+    let description: String
+    let unit: String
+    let kind: MetricKind
+    let isDouble: Bool
+    let bounds: [Double]
+    let lib: Scope
+    let startNs: Int
+    let plain: Cell
+    let observe: (() -> [Observation])?
+    plainUsed: Atomic[Bool] = Atomic(false)
+    index: RwLock[Index] = RwLock(Index())
+
+    fun newCell(attrs: [Attr]) -> Cell = Cell(attrs=attrs, startNs=nowNs(), h=Mutex(Hist(buckets=List.filled(bounds.count + 1, 0))))
+
+    fun cell(attrs: [Attr]) -> Cell {
+        if attrs.isEmpty {
+            if !plainUsed.load() {
+                plainUsed.store(true)
+            }
+            return plain
+        }
+        let h = hashAttrs(attrs)
+        let found: Cell? = index.read { m ->
+            if let l = m.map.get(h) {
+                for c in l {
+                    if sameAttrs(c.attrs, attrs) {
+                        return some(c)
+                    }
+                }
+            }
+            nil
+        }
+        if let c = found {
+            return c
+        }
+        index.write { inout m ->
+            if let l = m.map.get(h) {
+                for c in l {
+                    if sameAttrs(c.attrs, attrs) {
+                        return c
+                    }
+                }
+            }
+            if m.count >= CARDINALITY_LIMIT {
+                if let o = m.overflow {
+                    return o
+                }
+                let o = newCell([flag("otel.metric.overflow", true)])
+                m.overflow = some(o)
+                return o
+            }
+            let c = newCell(attrs)
+            var l = m.map.get(h) ?? []
+            l.append(c)
+            m.map[h] = l
+            m.count += 1
+            c
+        }
+    }
+
+    fun addInt(n: Int, attrs: [Attr]) {
+        let c = cell(attrs)
+        if isDouble {
+            addBits(c, Double(n))
+        } else {
+            c.v.add(n)
+        }
+    }
+
+    fun addDouble(x: Double, attrs: [Attr]) {
+        let c = cell(attrs)
+        if isDouble {
+            addBits(c, x)
+        } else {
+            c.v.add(Int(x))
+        }
+    }
+
+    fun addBits(c: Cell, x: Double) {
+        loop {
+            let old = c.v.load()
+            if c.v.compareSwap(old, toBits(fromBits(old) + x)) {
+                return
+            }
+        }
+    }
+
+    fun setValue(x: Double, attrs: [Attr]) {
+        let c = cell(attrs)
+        if isDouble {
+            c.v.store(toBits(x))
+        } else {
+            c.v.store(Int(x))
+        }
+    }
+
+    fun record(x: Double, attrs: [Attr]) {
+        if x != x {
+            return
+        }
+        let c = cell(attrs)
+        let b = bucketOf(x)
+        c.h.with { inout h ->
+            if h.count == 0 {
+                h.min = x
+                h.max = x
+            } else {
+                if x < h.min {
+                    h.min = x
+                }
+                if x > h.max {
+                    h.max = x
+                }
+            }
+            h.count += 1
+            h.sum += x
+            h.buckets[b] += 1
+        }
+    }
+
+    /// The bucket of a value: the first bound that is not below it (a bound belongs to the
+    /// bucket it ends); past the last bound, the last bucket.
+    fun bucketOf(x: Double) -> Int {
+        var lo = 0
+        var hi = bounds.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if bounds[mid] < x {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+
+    fun point(c: Cell, now: Int) -> Point {
+        if kind == MetricKind.histogram {
+            let h = c.h.with { inout h -> h }
+            return Point(attrs=c.attrs, startNs=c.startNs, timeNs=now, count=h.count, sum=h.sum, min=h.min, max=h.max,
+                hasMinMax=h.count > 0, buckets=h.buckets)
+        }
+        let raw = c.v.load()
+        if isDouble {
+            return Point(attrs=c.attrs, startNs=c.startNs, timeNs=now, doubleValue=if kind == MetricKind.gauge || true { fromBits(raw) } else { 0.0 })
+        }
+        Point(attrs=c.attrs, startNs=c.startNs, timeNs=now, intValue=raw)
+    }
+
+    /// The values of every series now.
+    public fun collect() -> MetricData {
+        let now = nowNs()
+        var pts: [Point] = []
+        if let cb = observe {
+            for o in cb() {
+                pts.append(Point(attrs=o.attrs, startNs=startNs, timeNs=now, doubleValue=o.value, intValue=Int(o.value)))
+            }
+        } else {
+            if plainUsed.load() {
+                pts.append(point(plain, now))
+            }
+            let cells: [Cell] = index.read { m ->
+                var all: [Cell] = []
+                for (_, l) in m.map {
+                    all.extend(l)
+                }
+                if let o = m.overflow {
+                    all.append(o)
+                }
+                all
+            }
+            for c in cells {
+                pts.append(point(c, now))
+            }
+        }
+        MetricData(name=name, description=description, unit=unit, kind=kind, isDouble=isDouble, bounds=bounds, points=pts, lib=lib)
+    }
+}
+
+/// A sum that goes up: requests, bytes, errors.
+public struct Counter {
+    inst: Instrument
+
+    /// Adds `n` (a negative `n` is ignored: a counter only goes up).
+    public fun add(n: Int, attrs: [Attr] = NO_ATTRS) {
+        if n >= 0 {
+            inst.addInt(n, attrs)
+        }
+    }
+
+    /// Adds a number (for a counter made with `double=true`; on an integer counter the
+    /// fraction is dropped).
+    public fun addDouble(x: Double, attrs: [Attr] = NO_ATTRS) {
+        if x >= 0.0 {
+            inst.addDouble(x, attrs)
+        }
+    }
+}
+
+/// A sum that goes up and down: connections open, items waiting.
+public struct UpDownCounter {
+    inst: Instrument
+
+    /// Adds `n`, which may be negative.
+    public fun add(n: Int, attrs: [Attr] = NO_ATTRS) {
+        inst.addInt(n, attrs)
+    }
+
+    /// Adds a number.
+    public fun addDouble(x: Double, attrs: [Attr] = NO_ATTRS) {
+        inst.addDouble(x, attrs)
+    }
+}
+
+/// A value as of now; the last one set is what is sent.
+public struct Gauge {
+    inst: Instrument
+
+    /// Sets the value.
+    public fun set(x: Double, attrs: [Attr] = NO_ATTRS) {
+        inst.setValue(x, attrs)
+    }
+}
+
+/// A distribution of measurements in buckets, with their count, sum, minimum and maximum.
+public struct Histogram {
+    inst: Instrument
+
+    /// Records a measurement (NaN is ignored).
+    public fun record(x: Double, attrs: [Attr] = NO_ATTRS) {
+        inst.record(x, attrs)
+    }
+}
+
+/// The instruments of a provider, and the reading of them (what the readers hold).
+class Registry {
+    instruments: Mutex[[Instrument]] = Mutex([])
+
+    fun register(inst: Instrument) -> Instrument {
+        instruments.with { inout l ->
+            for i in l {
+                if i.name == inst.name && i.kind == inst.kind && i.isDouble == inst.isDouble && i.lib.name == inst.lib.name {
+                    return i
+                }
+            }
+            l.append(inst)
+            inst
+        }
+    }
+
+    fun collect() -> [MetricData] {
+        let all: [Instrument] = instruments.with { l -> l }
+        var out: [MetricData] = []
+        for i in all {
+            let d = i.collect()
+            if !d.points.isEmpty {
+                out.append(d)
+            }
+        }
+        out
+    }
+}
+
+/// The factory of instruments and the place their values are read from: [collect] gives
+/// every instrument's current values (what a reader exports, and what `/metrics` shows).
+public class MeterProvider {
+    public let resource: Resource
+    let registry: Registry
+    readers: Mutex[[PeriodicReader]] = Mutex([])
+    off: Atomic[Bool] = Atomic(false)
+
+    /// A provider with no reader: read it with [collect] (a Prometheus endpoint does).
+    public static fun make(resource: Resource) -> MeterProvider = MeterProvider(resource=resource, registry=Registry())
+
+    /// A meter for the library or program `name`.
+    public fun meter(name: String = "suraes", version: String = "") -> Meter = Meter(provider=self, lib=Scope(name, version))
+
+    fun register(inst: Instrument) -> Instrument = registry.register(inst)
+
+    /// The values of every instrument (those without a series yet give none).
+    public fun collect() -> [MetricData] = registry.collect()
+
+    /// Adds a reader that exports every `interval` seconds ([PeriodicReader]).
+    public fun addReader(exporter: MetricExporter, interval: Double = 60.0, timeout: Double = 30.0) -> PeriodicReader {
+        let r = PeriodicReader.start(self, exporter, interval, timeout)
+        readers.with { inout l -> l.append(r) }
+        r
+    }
+
+    /// Exports now through every reader; false if one did not finish in `timeout` seconds.
+    public fun forceFlush(timeout: Double = 30.0) -> Bool {
+        let rs: [PeriodicReader] = readers.with { l -> l }
+        var all = true
+        for r in rs {
+            if !r.flush(timeout) {
+                all = false
+            }
+        }
+        all
+    }
+
+    /// Exports a last time, stops the readers and closes the exporters. (A provider that
+    /// goes away without it does the same.)
+    public fun shutdown(timeout: Double = 30.0) -> Bool {
+        if !off.compareSwap(false, true) {
+            return true
+        }
+        let rs: [PeriodicReader] = readers.with { l -> l }
+        var all = true
+        for r in rs {
+            if !r.shutdown(timeout) {
+                all = false
+            }
+        }
+        all
+    }
+}
+
+/// Makes the instruments of one library. Asking for a name again gives the same series.
+public struct Meter {
+    provider: MeterProvider
+    lib: Scope
+
+    fun make(name: String, description: String, unit: String, kind: MetricKind, isDouble: Bool, bounds: [Double], observe: (() -> [Observation])?) -> Instrument {
+        let now = nowNs()
+        let i = Instrument(name=name, description=description, unit=unit, kind=kind, isDouble=isDouble, bounds=bounds, lib=lib,
+            startNs=now, plain=Cell(attrs=[], startNs=now, h=Mutex(Hist(buckets=List.filled(bounds.count + 1, 0)))), observe=observe)
+        provider.register(i)
+    }
+
+    /// A counter. `double=true` for fractional amounts.
+    public fun counter(name: String, description: String = "", unit: String = "", double: Bool = false) -> Counter =
+        Counter(inst=make(name, description, unit, MetricKind.counter, double, [], nil))
+
+    /// An up-down counter.
+    public fun upDownCounter(name: String, description: String = "", unit: String = "", double: Bool = false) -> UpDownCounter =
+        UpDownCounter(inst=make(name, description, unit, MetricKind.upDownCounter, double, [], nil))
+
+    /// A gauge you set.
+    public fun gauge(name: String, description: String = "", unit: String = "") -> Gauge =
+        Gauge(inst=make(name, description, unit, MetricKind.gauge, true, [], nil))
+
+    /// A histogram with the given bucket bounds (ascending; the default is
+    /// [DEFAULT_BOUNDS], which suits milliseconds: pass seconds-sized bounds for seconds).
+    public fun histogram(name: String, description: String = "", unit: String = "", bounds: [Double] = DEFAULT_BOUNDS) -> Histogram =
+        Histogram(inst=make(name, description, unit, MetricKind.histogram, true, bounds, nil))
+
+    /// A gauge read by calling `read` at each collection (memory in use, a queue's length).
+    public fun observableGauge(name: String, description: String = "", unit: String = "", take read: () -> [Observation]) {
+        let _ = make(name, description, unit, MetricKind.gauge, true, [], some(read))
+    }
+
+    /// A counter read by calling `read` at each collection: it gives the total so far
+    /// (CPU seconds used, bytes read), not the change.
+    public fun observableCounter(name: String, description: String = "", unit: String = "", take read: () -> [Observation]) {
+        let _ = make(name, description, unit, MetricKind.counter, true, [], some(read))
+    }
+
+    /// An up-down counter read at each collection.
+    public fun observableUpDownCounter(name: String, description: String = "", unit: String = "", take read: () -> [Observation]) {
+        let _ = make(name, description, unit, MetricKind.upDownCounter, true, [], some(read))
+    }
+}
+
+/// Sends metrics somewhere: OTLP ([otlpMetrics]) or your own.
+public struct MetricExporter {
+    /// Sends the metrics; it must give up when `time.now()` passes the third argument.
+    public export: (Resource, [MetricData], Double) -> Result[(), Error]
+    public close: () -> ()
+}
+
+/// The state and the task of a [PeriodicReader].
+class ReaderCore {
+    let registry: Registry
+    let resource: Resource
+    let exporter: MetricExporter
+    let interval: Double
+    let timeout: Double
+    wake: Channel[Int] = Channel()
+    waiters: Mutex[[Channel[Bool]]] = Mutex([])
+    done: Channel[Bool] = Channel()
+    stopped: Atomic[Bool] = Atomic(false)
+    finalDeadline: Atomic[Int] = Atomic(0)
+    exportedCount: Atomic[Int] = Atomic(0)
+    failedCount: Atomic[Int] = Atomic(0)
+
+    static fun start(registry: Registry, resource: Resource, exporter: MetricExporter, interval: Double, timeout: Double) -> ReaderCore {
+        let r = ReaderCore(registry=registry, resource=resource, exporter=exporter, interval=interval, timeout=timeout)
+        task.spawnDetached { r.run() }
+        r
+    }
+
+    /// How many exports were accepted.
+    fun exports() -> Int = exportedCount.load()
+
+    /// How many exports failed.
+    fun failures() -> Int = failedCount.load()
+
+    fun exportNow(deadline: Double) {
+        let data = registry.collect()
+        if data.isEmpty {
+            return
+        }
+        when exporter.export(resource, data, deadline) {
+            ok(_) -> {
+                exportedCount.add(1)
+            }
+            err(e) -> {
+                failedCount.add(1)
+                log.warn().str("error", e.message()).msg("otel: metric export failed")
+            }
+        }
+    }
+
+    fun run() {
+        loop {
+            let cmd = wake.receive(timeout=interval)
+            if let c = cmd {
+                if c == 2 {
+                    exportNow(Double(finalDeadline.load()) / 1000000.0)
+                    answer()
+                    done.send(true)
+                    return
+                }
+                exportNow(time.now() + timeout)
+                answer()
+            } else {
+                exportNow(time.now() + timeout)
+            }
+        }
+    }
+
+    fun answer() {
+        let ws = waiters.with { inout w ->
+            let l = w
+            w = []
+            l
+        }
+        for c in ws {
+            c.send(true)
+        }
+    }
+
+    /// Exports now; false if it did not finish in `timeout` seconds.
+    fun flush(timeout: Double = 30.0) -> Bool {
+        if stopped.load() {
+            return true
+        }
+        let reply: Channel[Bool] = Channel()
+        waiters.with { inout w -> w.append(reply) }
+        wake.send(1)
+        let r = reply.receive(timeout=timeout)
+        r != nil
+    }
+
+    /// Exports a last time (for at most `timeout` seconds), stops the task, closes the exporter.
+    fun shutdown(timeout: Double = 30.0) -> Bool {
+        if !stopped.compareSwap(false, true) {
+            return true
+        }
+        finalDeadline.store(Int((time.now() + timeout) * 1000000.0))
+        wake.send(2)
+        let r = done.receive(timeout=timeout + 1.0)
+        exporter.close()
+        r != nil
+    }
+}
+
+/// Exports the metrics of a provider every `interval` seconds, from a task of its own.
+/// When the last reference goes away it shuts down by itself, with a last export.
+public class PeriodicReader: Drop {
+    let core: ReaderCore
+
+    /// Starts a reader of the provider's instruments.
+    public static fun start(provider: MeterProvider, exporter: MetricExporter, interval: Double = 60.0, timeout: Double = 30.0) -> PeriodicReader =
+        PeriodicReader(core=ReaderCore.start(provider.registry, provider.resource, exporter, interval, timeout))
+
+    /// How many exports were accepted.
+    public fun exports() -> Int = core.exports()
+
+    /// How many exports failed.
+    public fun failures() -> Int = core.failures()
+
+    /// Exports now; false if it did not finish in `timeout` seconds.
+    public fun flush(timeout: Double = 30.0) -> Bool = core.flush(timeout)
+
+    /// Exports a last time (for at most `timeout` seconds), stops the task, closes the exporter.
+    public fun shutdown(timeout: Double = 30.0) -> Bool = core.shutdown(timeout)
+
+    fun drop() {
+        let _ = core.shutdown(5.0)
+    }
+}

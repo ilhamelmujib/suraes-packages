@@ -1,0 +1,208 @@
+//! A small HTTP/1.1 client for the exporters: one POST of a binary body, `Connection:
+//! close`, over TCP or TLS. (`std.http` takes a text body, and OTLP's protobuf is bytes.)
+
+import std.fs
+import std.net
+import std.time
+import std.tls
+import std.url as urls
+import std.x509
+
+/// The answer to a [post].
+public struct HttpResponse {
+    public status: Int
+    /// Header names in lower case.
+    public headers: [String: String]
+    public body: [UInt8]
+}
+
+enum Wire {
+    plain(net.Conn)
+    secure(tls.TlsConn)
+}
+
+fun wireWrite(w: Wire, b: [UInt8]) -> Result[(), Error] = when w {
+    .plain(c) -> c.write(b)
+    .secure(c) -> c.write(b)
+}
+
+fun wireRead(w: Wire, inout buf: [UInt8]) -> Result[Int, Error] = when w {
+    .plain(c) -> c.readInto(&buf)
+    .secure(c) -> c.readInto(&buf)
+}
+
+fun wireTimeout(w: Wire, t: Double) {
+    when w {
+        .plain(c) -> c.setTimeout(t)
+        .secure(c) -> c.setTimeout(t)
+    }
+}
+
+fun wireClose(w: Wire) {
+    when w {
+        .plain(c) -> c.close()
+        .secure(c) -> c.close()
+    }
+}
+
+fun find(b: [UInt8], from: Int, a: UInt8, c: UInt8, d: UInt8, e: UInt8) -> Int {
+    var i = from
+    let n = b.count - 3
+    while i < n {
+        if b[i] == a && b[i + 1] == c && b[i + 2] == d && b[i + 3] == e {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fun decodeChunked(b: [UInt8]) -> [UInt8]? {
+    var out: [UInt8] = []
+    var i = 0
+    loop {
+        var j = i
+        while j + 1 < b.count && !(b[j] == 13 && b[j + 1] == 10) {
+            j += 1
+        }
+        if j + 1 >= b.count {
+            return nil
+        }
+        let line = net.text(b, i, j) ?? ""
+        let hex = (line.split(";")[0]).trim()
+        var n = 0
+        for ch in hex.bytes() {
+            let x = Int(ch)
+            let d = if x >= 48 && x <= 57 { x - 48 } else if x >= 97 && x <= 102 { x - 87 } else if x >= 65 && x <= 70 { x - 55 } else { -1 }
+            if d < 0 {
+                return nil
+            }
+            n = n * 16 + d
+        }
+        i = j + 2
+        if n == 0 {
+            return some(out)
+        }
+        if i + n > b.count {
+            return nil
+        }
+        out.extend(b[i:i + n])
+        i += n + 2
+    }
+}
+
+/// POSTs `body` to `url` (`http://` or `https://`) and reads the whole answer (at most
+/// 4 MB). Gives up after `timeout` seconds, counting the connection, the TLS handshake,
+/// the request and the answer together (checked between reads: a server that answers one
+/// byte at a time can take a little longer). `insecure` skips the certificate checks;
+/// `roots` is a PEM file of trusted certificates (empty: the system's).
+public fun post(url: String, body: [UInt8], headers: [String: String] = [:], timeout: Double = 10.0, insecure: Bool = false, roots: String = "") -> Result[HttpResponse, String] {
+    let u = urls.parse(url)?
+    let secure = u.scheme() == "https"
+    if !secure && u.scheme() != "http" {
+        return err("unsupported scheme in {url}: only http and https")
+    }
+    let host = u.host()
+    let port = u.port() ?? (if secure { 443 } else { 80 })
+    var target = u.rawPath()
+    if target.isEmpty {
+        target = u.path()
+    }
+    if target.isEmpty {
+        target = "/"
+    }
+    if let q = u.query() {
+        if !q.isEmpty {
+            target = "{target}?{q}"
+        }
+    }
+    let hostPort = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+    let deadline = time.now() + timeout
+    let conn = when net.connect(hostPort, timeout=timeout) {
+        ok(c) -> c
+        err(e) -> return err("cannot connect to {hostPort}: {e.message()}")
+    }
+    conn.setTimeout(timeout)
+    var wire = Wire.plain(conn)
+    if secure {
+        var cfg = tls.Config(serverName=host, verifyChain=!insecure, verifyName=!insecure)
+        if !roots.isEmpty {
+            cfg = tls.Config(serverName=host, verifyChain=!insecure, verifyName=!insecure, roots=loadRoots(roots))
+        }
+        when tls.client(conn, cfg) {
+            ok(t) -> {
+                wire = Wire.secure(t)
+            }
+            err(e) -> {
+                conn.close()
+                return err("TLS to {hostPort}: {e.message()}")
+            }
+        }
+    }
+    var req = "POST {target} HTTP/1.1\r\nHost: {hostPort}\r\nConnection: close\r\nContent-Length: {body.count}\r\n"
+    var hasType = false
+    for (k, v) in headers {
+        if k.lowercased() == "content-type" {
+            hasType = true
+        }
+        req += "{k}: {v}\r\n"
+    }
+    if !hasType {
+        req += "Content-Type: application/x-protobuf\r\n"
+    }
+    req += "\r\n"
+    var msg = req.bytes()
+    msg.extend(body)
+    if let err(e) = wireWrite(wire, msg) {
+        wireClose(wire)
+        return err("write: {e.message()}")
+    }
+    var buf: [UInt8] = []
+    loop {
+        let left = deadline - time.now()
+        if left <= 0.0 {
+            wireClose(wire)
+            return err("timed out")
+        }
+        wireTimeout(wire, left)
+        let n = when wireRead(wire, &buf) {
+            ok(n) -> n
+            err(e) -> {
+                wireClose(wire)
+                return err("read: {e.message()}")
+            }
+        }
+        if n == 0 || buf.count > 4194304 {
+            break
+        }
+    }
+    wireClose(wire)
+    let end = find(buf, 0, 13, 10, 13, 10)
+    if end < 0 {
+        return err("the connection closed before a full response")
+    }
+    let head = net.text(buf, 0, end) ?? ""
+    let lines = head.split("\r\n")
+    let status = (lines[0].split(" ").get(1) ?? "").parseInt().ok() ?? 0
+    if status == 0 {
+        return err("not an HTTP response: {lines[0]}")
+    }
+    var hs: [String: String] = [:]
+    var i = 1
+    while i < lines.count {
+        if let kv = lines[i].splitOnce(":") {
+            hs[kv.0.trim().lowercased()] = kv.1.trim()
+        }
+        i += 1
+    }
+    var payload = buf[end + 4:]
+    if (hs.get("transfer-encoding") ?? "").lowercased().contains("chunked") {
+        payload = decodeChunked(payload) ?? payload
+    }
+    ok(HttpResponse(status, hs, payload))
+}
+
+fun loadRoots(path: String) -> [x509.Cert] {
+    let text = fs.readText(path).ok() ?? ""
+    x509.parsePem(text)
+}

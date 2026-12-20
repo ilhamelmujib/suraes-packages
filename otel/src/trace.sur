@@ -1,0 +1,705 @@
+//! Tracing: samplers, spans, tracers, and the processors that hand finished spans to an
+//! exporter.
+
+import std.env
+import std.log
+import std.task
+import std.task.{Mutex, Channel, Atomic}
+import std.time
+import model.{idHex, valueText, NO_ATTRS, NO_EVENTS, NO_LINKS, Attr, AttrValue, Event, IdGen, Link, Resource, Scope, SpanContext, SpanData, SpanKind, StatusCode, text, integer, number, flag}
+
+/// Decides which traces are recorded. A decision is made once, when a trace starts (at its
+/// root span); with [parentBased] the spans below it follow the root's decision.
+public enum Sampler {
+    /// Every trace.
+    alwaysOn
+    /// No trace. The spans are not recorded (they still have ids, which travel on).
+    alwaysOff
+    /// A fraction of the traces (0.0 to 1.0), chosen by the trace id: a given trace id is
+    /// either always in or always out, whoever decides, as in the other SDKs.
+    ratio(Double)
+    /// What the parent decided: a root span uses `root`; a span with a parent uses the
+    /// sampler for its case (a parent from another process is "remote").
+    parentBased(root: Sampler, remoteSampled: Sampler, remoteNotSampled: Sampler, localSampled: Sampler, localNotSampled: Sampler)
+
+    /// The usual `parentBased`: follow the parent, and `root` decides for a root span.
+    public static fun following(root: Sampler) -> Sampler =
+        Sampler.parentBased(root, Sampler.alwaysOn, Sampler.alwaysOff, Sampler.alwaysOn, Sampler.alwaysOff)
+
+    /// The sampler of `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` (`always_on`,
+    /// `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`,
+    /// `parentbased_traceidratio`); `parentbased_always_on` when it is not set.
+    public static fun fromEnv() -> Sampler {
+        let name = env.var("OTEL_TRACES_SAMPLER") ?? "parentbased_always_on"
+        let arg = (env.var("OTEL_TRACES_SAMPLER_ARG") ?? "").parseDouble().ok() ?? 1.0
+        when name {
+            "always_on" -> Sampler.alwaysOn
+            "always_off" -> Sampler.alwaysOff
+            "traceidratio" -> Sampler.ratio(arg)
+            "parentbased_always_off" -> Sampler.following(Sampler.alwaysOff)
+            "parentbased_traceidratio" -> Sampler.following(Sampler.ratio(arg))
+            else -> Sampler.following(Sampler.alwaysOn)
+        }
+    }
+
+    /// Whether the span being started is recorded and exported. `parent` is the context of
+    /// its parent (or `nil`), `traceLo` the last 8 bytes of its trace id.
+    public fun shouldSample(parent: SpanContext?, traceLo: Int) -> Bool = when self {
+        .alwaysOn -> true
+        .alwaysOff -> false
+        .ratio(f) -> ratioDecision(f, traceLo)
+        .parentBased(root, rs, rn, ls, ln) -> {
+            if let p = parent {
+                if p.isValid() {
+                    if p.remote {
+                        if p.isSampled() { rs.shouldSample(parent, traceLo) } else { rn.shouldSample(parent, traceLo) }
+                    } else {
+                        if p.isSampled() { ls.shouldSample(parent, traceLo) } else { ln.shouldSample(parent, traceLo) }
+                    }
+                } else {
+                    root.shouldSample(nil, traceLo)
+                }
+            } else {
+                root.shouldSample(nil, traceLo)
+            }
+        }
+    }
+}
+
+/// The ratio rule of the specification (and of the Go and Rust SDKs): the trace is in when
+/// the last 8 bytes of its id, without the lowest bit, are below `fraction * 2^63`.
+fun ratioDecision(fraction: Double, traceLo: Int) -> Bool {
+    if fraction >= 1.0 {
+        return true
+    }
+    if fraction <= 0.0 {
+        return false
+    }
+    let bound = Int(fraction * 9223372036854775808.0)
+    traceLo.shr_u(1) < bound
+}
+
+/// The most attributes, events and links a span keeps; more are counted as dropped.
+public const SPAN_LIMIT = 128
+
+struct SpanState {
+    name: String
+    attrs: [Attr] = NO_ATTRS
+    events: [Event] = NO_EVENTS
+    links: [Link] = NO_LINKS
+    status: StatusCode = StatusCode.unset
+    statusMessage: String = ""
+    droppedAttrs: Int = 0
+    droppedEvents: Int = 0
+    droppedLinks: Int = 0
+    ended: Bool = false
+
+    mutating fun add(a: Attr) {
+        var i = 0
+        while i < attrs.count {
+            if attrs[i].key == a.key {
+                attrs[i] = a
+                return
+            }
+            i += 1
+        }
+        if attrs.count >= SPAN_LIMIT {
+            droppedAttrs += 1
+        } else {
+            attrs.append(a)
+        }
+    }
+}
+
+/// What a recording span keeps, behind the lock that lets tasks share it.
+class SpanRec {
+    let ctx: SpanContext
+    let parentId: Int
+    let kind: SpanKind
+    let startNs: Int
+    let provider: TracerProvider
+    let lib: Scope
+    st: Mutex[SpanState]
+}
+
+/// The nanoseconds since 1970, from the clock of `std.time` (a `Double` of seconds, so the
+/// last 200 ns or so are rounding).
+public fun nowNs() -> Int = Int(time.now() * 1000000000.0)
+
+/// One unit of work in a trace. A `Span` is a small value: copies share the same record,
+/// so it can be passed to other tasks and ended from any of them (the first [end] counts).
+/// A span that is not recording (not sampled) holds nothing, and its methods return at
+/// once.
+public struct Span {
+    /// The ids of the span: what a child needs as its parent, and what travels in headers.
+    public ctx: SpanContext
+    rec: SpanRec?
+
+    /// Whether the span records what is set on it (it is sampled).
+    public fun isRecording() -> Bool = rec != nil
+
+    /// Sets a text attribute (the same key again replaces the value).
+    public fun setText(key: String, value: String) {
+        if let r = rec {
+            r.st.with { inout s -> s.add(Attr(key, AttrValue.str(value))) }
+        }
+    }
+
+    /// Sets an integer attribute.
+    public fun setInt(key: String, value: Int) {
+        if let r = rec {
+            r.st.with { inout s -> s.add(Attr(key, AttrValue.int(value))) }
+        }
+    }
+
+    /// Sets a number attribute.
+    public fun setDouble(key: String, value: Double) {
+        if let r = rec {
+            r.st.with { inout s -> s.add(Attr(key, AttrValue.double(value))) }
+        }
+    }
+
+    /// Sets a true or false attribute.
+    public fun setBool(key: String, value: Bool) {
+        if let r = rec {
+            r.st.with { inout s -> s.add(Attr(key, AttrValue.bool(value))) }
+        }
+    }
+
+    /// Sets an attribute made with [text], [integer], [number], [flag].
+    public fun setAttr(a: Attr) {
+        if let r = rec {
+            r.st.with { inout s -> s.add(a) }
+        }
+    }
+
+    /// Sets several attributes under one lock. The list is built by the caller even when
+    /// the span is not recording: guard it with [isRecording] when it is costly.
+    public fun setAttrs(attrs: [Attr]) {
+        if let r = rec {
+            r.st.with { inout s ->
+                for a in attrs {
+                    s.add(a)
+                }
+            }
+        }
+    }
+
+    /// Adds an event, stamped now.
+    public fun addEvent(name: String, attrs: [Attr] = NO_ATTRS) {
+        if let r = rec {
+            let t = nowNs()
+            r.st.with { inout s ->
+                if s.events.count >= SPAN_LIMIT {
+                    s.droppedEvents += 1
+                } else {
+                    s.events.append(Event(t, name, attrs))
+                }
+            }
+        }
+    }
+
+    /// Records an error as an event `exception` with `exception.type` and
+    /// `exception.message`. It does not change the status: see [setStatus].
+    public fun recordError(message: String, kind: String = "error") {
+        addEvent("exception", [text("exception.type", kind), text("exception.message", message)])
+    }
+
+    /// Sets the status. `ok` is final (later calls are ignored); `error` can be replaced by
+    /// `ok`; `unset` is ignored. The message is kept only with `error`.
+    public fun setStatus(code: StatusCode, message: String = "") {
+        if let r = rec {
+            r.st.with { inout s ->
+                if s.status == StatusCode.ok {
+                    return
+                }
+                if code == StatusCode.error {
+                    s.status = code
+                    s.statusMessage = message
+                } else if code == StatusCode.ok {
+                    s.status = code
+                    s.statusMessage = ""
+                }
+            }
+        }
+    }
+
+    /// Renames the span (a route is often known only after the request is routed).
+    public fun updateName(name: String) {
+        if let r = rec {
+            r.st.with { inout s -> s.name = name }
+        }
+    }
+
+    /// Adds a link to another span.
+    public fun addLink(link: Link) {
+        if let r = rec {
+            r.st.with { inout s ->
+                if s.links.count >= SPAN_LIMIT {
+                    s.droppedLinks += 1
+                } else {
+                    s.links.append(link)
+                }
+            }
+        }
+    }
+
+    /// Ends the span now and hands it to the processors. Ending twice does nothing.
+    public fun end() {
+        if let r = rec {
+            finish(r, nowNs())
+        }
+    }
+
+    /// Ends the span at a time (nanoseconds since 1970).
+    public fun endAt(ns: Int) {
+        if let r = rec {
+            finish(r, ns)
+        }
+    }
+
+    /// The `traceparent` header value for a request made from inside this span.
+    public fun traceparent() -> String = ctx.traceparent()
+}
+
+fun finish(r: SpanRec, endNs: Int) {
+    let d: SpanData? = r.st.with { inout s ->
+        if s.ended {
+            nil
+        } else {
+            s.ended = true
+            some(SpanData(name=s.name, context=r.ctx, parentSpanId=r.parentId, kind=r.kind, startNs=r.startNs, endNs=endNs,
+                attrs=s.attrs, events=s.events, links=s.links, status=s.status, statusMessage=s.statusMessage,
+                droppedAttrs=s.droppedAttrs, droppedEvents=s.droppedEvents, droppedLinks=s.droppedLinks, lib=r.lib))
+        }
+    }
+    if let data = d {
+        r.provider.deliver(data)
+    }
+}
+
+/// Takes finished spans: hands them to an exporter at once ([simpleProcessor]) or in
+/// batches from a task of its own ([BatchProcessor]).
+public struct SpanProcessor {
+    public onEnd: (SpanData) -> ()
+    /// Exports what is waiting; false if it did not finish in the time (seconds).
+    public flush: (Double) -> Bool
+    /// Flushes, stops, and closes the exporter; false if it did not finish in the time.
+    public shutdown: (Double) -> Bool
+}
+
+/// Sends spans to somewhere: OTLP ([otlpTraces]), memory ([InMemoryExporter]), or your own.
+public struct SpanExporter {
+    /// Sends one batch; it must give up when `time.now()` passes the third argument.
+    public export: (Resource, [SpanData], Double) -> Result[(), Error]
+    public close: () -> ()
+}
+
+/// The settings of a [BatchProcessor]; the defaults are those of the OpenTelemetry SDKs.
+public struct BatchConfig {
+    /// Spans waiting for export; a span that ends when the queue is full is dropped (and
+    /// counted).
+    public maxQueue: Int = 2048
+    /// The most spans in one export.
+    public maxBatch: Int = 512
+    /// Seconds between exports when the queue does not fill up.
+    public delay: Double = 5.0
+    /// Seconds one export may take.
+    public exportTimeout: Double = 30.0
+}
+
+class Queue {
+    items: [SpanData] = []
+    head: Int = 0
+    dropped: Int = 0
+
+    fun count() -> Int = items.count - head
+}
+
+/// The state and the task of a [BatchProcessor].
+class BatchCore {
+    let cfg: BatchConfig
+    let resource: Resource
+    let exporter: SpanExporter
+    queue: Mutex[Queue] = Mutex(Queue())
+    wake: Channel[Int] = Channel()
+    waiters: Mutex[[Channel[Bool]]] = Mutex([])
+    done: Channel[Bool] = Channel()
+    stopped: Atomic[Bool] = Atomic(false)
+    finalDeadline: Atomic[Int] = Atomic(0)
+    droppedCount: Atomic[Int] = Atomic(0)
+    exportedCount: Atomic[Int] = Atomic(0)
+    failedCount: Atomic[Int] = Atomic(0)
+
+    static fun start(exporter: SpanExporter, resource: Resource, cfg: BatchConfig) -> BatchCore {
+        let p = BatchCore(cfg=cfg, resource=resource, exporter=exporter)
+        task.spawnDetached { p.run() }
+        p
+    }
+
+    /// The spans dropped because the queue was full.
+    fun dropped() -> Int = droppedCount.load()
+
+    /// The spans handed to the exporter and accepted.
+    fun exported() -> Int = exportedCount.load()
+
+    /// The spans whose export failed (after the exporter's retries).
+    fun failed() -> Int = failedCount.load()
+
+    /// Queues a finished span.
+    fun onEnd(d: SpanData) {
+        if stopped.load() {
+            droppedCount.add(1)
+            return
+        }
+        let n = queue.with { inout q ->
+            if q.count() >= cfg.maxQueue {
+                q.dropped += 1
+                -1
+            } else {
+                q.items.append(d)
+                q.count()
+            }
+        }
+        if n < 0 {
+            droppedCount.add(1)
+        } else if n == cfg.maxBatch {
+            wake.send(0)
+        }
+    }
+
+    fun pull(max: Int) -> [SpanData] = queue.with { inout q ->
+        let n = q.count()
+        if q.head == 0 && n <= max {
+            let all = q.items
+            q.items = []
+            all
+        } else {
+            let k = if n < max { n } else { max }
+            let part = q.items[q.head:q.head + k]
+            q.head += k
+            if q.head >= q.items.count {
+                q.items = []
+                q.head = 0
+            } else if q.head >= 8192 && q.head * 2 >= q.items.count {
+                q.items = q.items[q.head:]
+                q.head = 0
+            }
+            part
+        }
+    }
+
+    fun waiting() -> Int = queue.with { inout q -> q.count() }
+
+    fun exportOne(deadline: Double) {
+        let batch = pull(cfg.maxBatch)
+        if batch.isEmpty {
+            return
+        }
+        when exporter.export(resource, batch, deadline) {
+            ok(_) -> {
+                exportedCount.add(batch.count)
+            }
+            err(e) -> {
+                failedCount.add(batch.count)
+                log.warn().str("error", e.message()).int("spans", batch.count).msg("otel: span export failed")
+            }
+        }
+    }
+
+    fun drainAll(deadline: Double) {
+        while waiting() > 0 && time.now() < deadline {
+            exportOne(deadline)
+        }
+    }
+
+    fun answer() {
+        let ws = waiters.with { inout w ->
+            let l = w
+            w = []
+            l
+        }
+        for c in ws {
+            c.send(true)
+        }
+    }
+
+    fun run() {
+        var next = time.now() + cfg.delay
+        loop {
+            let wait = (next - time.now()).max(0.0)
+            let cmd = wake.receive(timeout=wait)
+            if let c = cmd {
+                if c == 2 {
+                    let dl = Double(finalDeadline.load()) / 1000000.0
+                    drainAll(dl)
+                    answer()
+                    done.send(true)
+                    return
+                } else if c == 1 {
+                    drainAll(time.now() + cfg.exportTimeout)
+                    answer()
+                    next = time.now() + cfg.delay
+                } else {
+                    while waiting() >= cfg.maxBatch {
+                        exportOne(time.now() + cfg.exportTimeout)
+                    }
+                    next = time.now() + cfg.delay
+                }
+            } else {
+                drainAll(time.now() + cfg.exportTimeout)
+                next = time.now() + cfg.delay
+            }
+        }
+    }
+
+    /// Exports every span queued so far; false if it was not finished within `timeout`.
+    fun flush(timeout: Double = 30.0) -> Bool {
+        if stopped.load() {
+            return true
+        }
+        let reply: Channel[Bool] = Channel()
+        waiters.with { inout w -> w.append(reply) }
+        wake.send(1)
+        let r = reply.receive(timeout=timeout)
+        r != nil
+    }
+
+    /// Exports the rest (for at most `timeout` seconds), stops the task and closes the
+    /// exporter. Calling it again does nothing. False if the export did not finish.
+    fun shutdown(timeout: Double = 30.0) -> Bool {
+        if !stopped.compareSwap(false, true) {
+            return true
+        }
+        finalDeadline.store(Int((time.now() + timeout) * 1000000.0))
+        wake.send(2)
+        let r = done.receive(timeout=timeout + 1.0)
+        exporter.close()
+        r != nil
+    }
+
+}
+
+/// A processor that collects spans in a bounded queue and exports them in batches from a
+/// task of its own: when `maxBatch` spans are waiting, or every `delay` seconds. The
+/// queue never blocks the program: a full queue drops the span. [flush] and [shutdown]
+/// wake the task at once. When the last reference to the processor goes away (the provider
+/// is gone, and so is your variable) it shuts down by itself, so the spans still waiting
+/// are exported and the task ends.
+public class BatchProcessor: Drop {
+    let core: BatchCore
+
+    /// Starts a processor and its task.
+    public static fun start(exporter: SpanExporter, resource: Resource, cfg: BatchConfig = BatchConfig()) -> BatchProcessor =
+        BatchProcessor(core=BatchCore.start(exporter, resource, cfg))
+
+    /// The spans dropped because the queue was full.
+    public fun dropped() -> Int = core.dropped()
+
+    /// The spans handed to the exporter and accepted.
+    public fun exported() -> Int = core.exported()
+
+    /// The spans whose export failed (after the exporter's retries).
+    public fun failed() -> Int = core.failed()
+
+    /// Queues a finished span.
+    public fun onEnd(d: SpanData) {
+        core.onEnd(d)
+    }
+
+    /// Exports every span queued so far; false if it was not finished within `timeout` seconds.
+    public fun flush(timeout: Double = 30.0) -> Bool = core.flush(timeout)
+
+    /// Exports the rest (for at most `timeout` seconds), stops the task and closes the
+    /// exporter. Calling it again does nothing. False if the export did not finish.
+    public fun shutdown(timeout: Double = 30.0) -> Bool = core.shutdown(timeout)
+
+    /// The processor as a [SpanProcessor] (for [TracerProvider.make]).
+    public fun asProcessor() -> SpanProcessor {
+        let me = self
+        SpanProcessor(onEnd={ d -> me.onEnd(d) }, flush={ t -> me.flush(t) }, shutdown={ t -> me.shutdown(t) })
+    }
+
+    fun drop() {
+        let _ = core.shutdown(5.0)
+    }
+}
+
+/// A processor that exports each span as it ends, in the task that ended it. Simple, and
+/// slow when the exporter is: for tests and tools that end few spans.
+public fun simpleProcessor(exporter: SpanExporter, resource: Resource) -> SpanProcessor {
+    SpanProcessor(onEnd={ d ->
+        let r = exporter.export(resource, [d], time.now() + 30.0)
+        if let err(e) = r {
+            log.warn().str("error", e.message()).msg("otel: span export failed")
+        }
+    }, flush={ t -> true }, shutdown={ t ->
+        exporter.close()
+        true
+    })
+}
+
+/// A processor that does nothing with the spans (the default of a provider without
+/// exporters).
+public fun noProcessor() -> SpanProcessor {
+    SpanProcessor(onEnd={ d -> () }, flush={ t -> true }, shutdown={ t -> true })
+}
+
+/// An exporter that keeps the spans in memory, for tests: read them with [spans].
+public class InMemoryExporter {
+    items: Mutex[[SpanData]] = Mutex([])
+    calls: Atomic[Int] = Atomic(0)
+    closed: Atomic[Bool] = Atomic(false)
+
+    /// The spans exported so far.
+    public fun spans() -> [SpanData] = items.with { l -> l }
+
+    /// How many batches were exported.
+    public fun batches() -> Int = calls.load()
+
+    /// Whether the exporter was closed.
+    public fun isClosed() -> Bool = closed.load()
+
+    /// Forgets the spans.
+    public fun clear() {
+        items.with { inout l -> l = [] }
+    }
+
+    /// As a [SpanExporter].
+    public fun exporter() -> SpanExporter {
+        let me = self
+        SpanExporter(export={ res, batch, deadline ->
+            me.items.with { inout l -> l.extend(batch) }
+            me.calls.add(1)
+            ok(())
+        }, close={ me.closed.store(true) })
+    }
+}
+
+/// The factory of tracers: it holds the resource, the sampler and the processors that
+/// every tracer made from it shares. Make one at the start of the program and call
+/// [shutdown] before it ends, so that the spans still waiting are exported.
+public class TracerProvider {
+    public let resource: Resource
+    public let sampler: Sampler
+    let ids: IdGen
+    let processors: [SpanProcessor]
+    off: Atomic[Bool] = Atomic(false)
+
+    /// A provider with the given processors (see [BatchProcessor], [simpleProcessor]).
+    public static fun make(resource: Resource, processors: [SpanProcessor], sampler: Sampler = Sampler.following(Sampler.alwaysOn), ids: IdGen = IdGen.random()) -> TracerProvider =
+        TracerProvider(resource=resource, sampler=sampler, ids=ids, processors=processors)
+
+    /// A tracer for the library or program `name`.
+    public fun tracer(name: String = "suraes", version: String = "") -> Tracer = Tracer(provider=self, lib=Scope(name, version))
+
+    fun deliver(d: SpanData) {
+        if processors.count == 1 {
+            processors[0].onEnd(d)
+            return
+        }
+        for p in processors {
+            p.onEnd(d)
+        }
+    }
+
+    /// Exports what the processors hold; false if one did not finish in `timeout` seconds.
+    public fun forceFlush(timeout: Double = 30.0) -> Bool {
+        var all = true
+        for p in processors {
+            if !p.flush(timeout) {
+                all = false
+            }
+        }
+        all
+    }
+
+    /// Flushes, stops the processors and closes the exporters. Spans started after it are
+    /// not recorded. Calling it again does nothing.
+    public fun shutdown(timeout: Double = 30.0) -> Bool {
+        if !off.compareSwap(false, true) {
+            return true
+        }
+        var all = true
+        for p in processors {
+            if !p.shutdown(timeout) {
+                all = false
+            }
+        }
+        all
+    }
+}
+
+/// Starts spans. Cheap to copy; made by [TracerProvider.tracer].
+public struct Tracer {
+    provider: TracerProvider
+    lib: Scope
+
+    /// Starts a span.
+    ///
+    /// @param parent the context of the parent span (`span.ctx`, or what [extract] read from
+    ///   a request); `nil`, or an invalid context, starts a new trace.
+    /// @param startNs the start time in nanoseconds since 1970; 0 is now.
+    public fun start(name: String, parent: SpanContext? = nil, kind: SpanKind = SpanKind.internal, attrs: [Attr]? = nil, links: [Link]? = nil, startNs: Int = 0) -> Span {
+        let p = provider
+        var hi = 0
+        var lo = 0
+        var pid = 0
+        var ts = ""
+        if let pc = parent {
+            if pc.isValid() {
+                hi = pc.traceHi
+                lo = pc.traceLo
+                pid = pc.spanId
+                ts = pc.traceState
+            }
+        }
+        if pid == 0 {
+            hi = p.ids.next()
+            lo = p.ids.next()
+        }
+        let sid = p.ids.next()
+        let sampled = p.sampler.shouldSample(parent, lo)
+        let ctx = SpanContext(traceHi=hi, traceLo=lo, spanId=sid, flags=if sampled { 1 } else { 0 }, traceState=ts, remote=false)
+        if !sampled || p.processors.isEmpty || p.off.load() {
+            return Span(ctx=ctx, rec=nil)
+        }
+        var st = SpanState(name=name)
+        if let l = links {
+            st.links = l
+        }
+        if let al = attrs {
+            for a in al {
+                st.add(a)
+            }
+        }
+        let t = if startNs == 0 { nowNs() } else { startNs }
+        let rec = SpanRec(ctx=ctx, parentId=pid, kind=kind, startNs=t, provider=p, lib=lib, st=Mutex(st))
+        Span(ctx=ctx, rec=rec)
+    }
+}
+
+/// An exporter that prints each span as a line on standard output, for a first look at what
+/// a program traces (`name`, ids, duration, status, attributes).
+public fun consoleExporter() -> SpanExporter {
+    SpanExporter(export={ res, batch, deadline ->
+        for d in batch {
+            var line = "span {d.name} trace={d.context.traceId()} id={d.context.spanIdHex()}"
+            if d.parentSpanId != 0 {
+                line += " parent={idHex(d.parentSpanId)}"
+            }
+            line += " dur={Double(d.endNs - d.startNs) / 1000000.0}ms"
+            if d.status != StatusCode.unset {
+                line += " status={if d.status == StatusCode.ok { "ok" } else { "error: " + d.statusMessage }}"
+            }
+            for a in d.attrs {
+                line += " {a.key}={valueText(a.value)}"
+            }
+            for e in d.events {
+                line += " event={e.name}"
+            }
+            print(line)
+        }
+        ok(())
+    }, close={ () })
+}

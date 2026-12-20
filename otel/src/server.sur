@@ -1,0 +1,135 @@
+//! Instrumentation for HTTP servers: a server span per request from the incoming
+//! `traceparent`, the standard request metrics, and the `/metrics` answer. Independent of
+//! any web framework (it takes the method, route and headers), with a wrapper for the
+//! handlers of `std.http`.
+
+import std.http
+import std.time
+import metrics.{Histogram, UpDownCounter, MeterProvider}
+import model.{Attr, SpanContext, SpanKind, StatusCode, text, integer, parseTraceparent}
+import prom
+import trace.{Span, Tracer}
+
+/// Bucket bounds for request durations in seconds (the semantic conventions' advice).
+public const DURATION_BOUNDS: [Double] = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0]
+
+/// The context in a request's headers: `traceparent` and `tracestate`, with the names in
+/// any case. `nil` when there is none, or it is not valid.
+public fun extract(headers: [String: String]) -> SpanContext? {
+    var tp: String? = headers.get("traceparent")
+    var ts: String? = headers.get("tracestate")
+    if tp == nil || ts == nil {
+        for (k, v) in headers {
+            let l = k.lowercased()
+            if tp == nil && l == "traceparent" {
+                tp = some(v)
+            } else if ts == nil && l == "tracestate" {
+                ts = some(v)
+            }
+        }
+    }
+    let t = tp else { return nil }
+    parseTraceparent(t, ts ?? "")
+}
+
+/// Puts `ctx` into the headers of a request to another service: `traceparent`, and
+/// `tracestate` when there is one. Does nothing for an invalid context.
+public fun inject(ctx: SpanContext, inout headers: [String: String]) {
+    if !ctx.isValid() {
+        return
+    }
+    headers["traceparent"] = ctx.traceparent()
+    if !ctx.traceState.isEmpty {
+        headers["tracestate"] = ctx.traceState
+    }
+}
+
+/// A request being served: the span, the start time and what to record at the end.
+public struct ServerCall {
+    public span: Span
+    started: Double
+    method: String
+    route: String
+    inst: ServerInstruments
+
+    /// Ends the call: the response status goes on the span (a status of 500 or more is an
+    /// error), the span ends, and the duration is recorded. `route` is the route pattern
+    /// when it became known only after the request was routed (a framework matches the
+    /// route after the middleware starts): it names the span and labels the metrics.
+    public fun finish(status: Int, error: String = "", route: String = "") {
+        let r = if route.isEmpty { self.route } else { route }
+        if !route.isEmpty && span.isRecording() {
+            span.updateName("{method} {route}")
+            span.setText("http.route", route)
+        }
+        span.setInt("http.response.status_code", status)
+        if status >= 500 {
+            span.setStatus(StatusCode.error, if error.isEmpty { "HTTP {status}" } else { error })
+        } else if !error.isEmpty {
+            span.setStatus(StatusCode.error, error)
+        }
+        span.end()
+        inst.active.add(-1, [text("http.request.method", method)])
+        var labels = [text("http.request.method", method), integer("http.response.status_code", status)]
+        if !r.isEmpty {
+            labels.append(text("http.route", r))
+        }
+        inst.duration.record(time.now() - started, labels)
+    }
+}
+
+/// The tracer and metrics a server uses for each request.
+public struct ServerInstruments {
+    tracer: Tracer
+    duration: Histogram
+    active: UpDownCounter
+
+    /// Instruments for a server: `http.server.request.duration` (seconds) and
+    /// `http.server.active_requests`.
+    public static fun make(tracer: Tracer, metrics: MeterProvider) -> ServerInstruments {
+        let m = metrics.meter("suraes.otel.http")
+        ServerInstruments(tracer=tracer,
+            duration=m.histogram("http.server.request.duration", description="Duration of HTTP server requests", unit="s", bounds=DURATION_BOUNDS),
+            active=m.upDownCounter("http.server.active_requests", description="Requests in progress", unit="{{request}}"))
+    }
+
+    /// Starts the span of a request: a child of the context in `headers` (a new trace when
+    /// there is none), named `METHOD route`, kind server. Call [ServerCall.finish] when
+    /// the response is ready. Use the route pattern (`/orders/:id`), not the path, as
+    /// `route`, so that the metrics do not get one series per id; `""` when it is not known
+    /// yet (pass it to [ServerCall.finish] then).
+    public fun begin(method: String, route: String, headers: [String: String], path: String = "") -> ServerCall {
+        let parent = extract(headers)
+        let span = tracer.start(if route.isEmpty { method } else { "{method} {route}" }, parent=parent, kind=SpanKind.server)
+        if span.isRecording() {
+            span.setText("http.request.method", method)
+            if !route.isEmpty {
+                span.setText("http.route", route)
+            }
+            if !path.isEmpty {
+                span.setText("url.path", path)
+            }
+        }
+        active.add(1, [text("http.request.method", method)])
+        ServerCall(span=span, started=time.now(), method=method, route=route, inst=self)
+    }
+}
+
+/// Wraps a handler of `std.http`: each request gets a server span (from its `traceparent`),
+/// the metrics are recorded, and the response carries nothing extra. The route is the
+/// request's path, so give `route` a function that maps paths to patterns when they have
+/// ids in them (or pass `nil` to use the path as it is).
+public fun traced(inst: ServerInstruments, take handler: (http.Request) -> http.Response, take route: ((String) -> String)? = nil) -> (http.Request) -> http.Response {
+    { req ->
+        let r = if let f = route { f(req.path) } else { req.path }
+        let call = inst.begin(req.method, r, req.headers, path=req.path)
+        let resp = handler(req)
+        call.finish(resp.status)
+        resp
+    }
+}
+
+/// The answer of a `/metrics` endpoint, for the std.http handler: Prometheus text.
+public fun metricsResponse(provider: MeterProvider) -> http.Response {
+    http.reply(prom.exposition(provider.resource, provider.collect()), content_type=prom.CONTENT_TYPE)
+}

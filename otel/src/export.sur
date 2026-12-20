@@ -1,0 +1,203 @@
+//! The OTLP/HTTP exporters: protobuf bodies POSTed to `/v1/traces` and `/v1/metrics`, with
+//! retries and backoff on 429, 502, 503 and 504 (and on network errors).
+
+import std.compress
+import std.env
+import std.random.{Rng}
+import std.task.{Channel, Atomic, Mutex}
+import std.time
+import http
+import model.{Resource, SpanData}
+import metrics.{MetricData, MetricExporter}
+import otlp
+import trace.{SpanExporter}
+
+/// How an exporter tries again after a failure that may pass (429, 502, 503, 504, or the
+/// network). The wait grows from `initial` by doubling up to `max` seconds, with a random
+/// spread, or is what the server's `Retry-After` says; it stops after `maxElapsed` seconds
+/// from the first attempt (or the deadline of the export, whichever is first).
+public struct Retry {
+    public initial: Double = 1.0
+    public max: Double = 30.0
+    public maxElapsed: Double = 60.0
+}
+
+/// The settings of an OTLP/HTTP exporter. Each empty or default value can come from the
+/// environment (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` as
+/// `key=value,key=value`, `OTEL_EXPORTER_OTLP_TIMEOUT` in milliseconds, and the
+/// `…_TRACES_ENDPOINT` / `…_METRICS_ENDPOINT` forms, which are used as they are).
+public struct OtlpConfig {
+    /// The base URL: `/v1/traces` or `/v1/metrics` is added. Empty: the environment, or
+    /// `http://localhost:4318`.
+    public endpoint: String = ""
+    /// Extra request headers (an API key, for example).
+    public headers: [String: String] = [:]
+    /// Seconds for one request.
+    public timeout: Double = 10.0
+    /// Compress the body with gzip (`Content-Encoding: gzip`).
+    public gzip: Bool = false
+    /// Accept any certificate of an `https` endpoint (never in production).
+    public insecure: Bool = false
+    /// A PEM file of trusted certificates for an `https` endpoint; empty: the system's.
+    public roots: String = ""
+    public retry: Retry = Retry()
+}
+
+fun parseHeaders(raw: String) -> [String: String] {
+    var h: [String: String] = [:]
+    for part in raw.split(",") {
+        if let kv = part.splitOnce("=") {
+            let k = kv.0.trim()
+            if !k.isEmpty {
+                h[k] = kv.1.trim()
+            }
+        }
+    }
+    h
+}
+
+/// The URL to POST to: a signal's own endpoint from the environment is used as it is; a
+/// base endpoint gets the path.
+fun resolveUrl(cfg: OtlpConfig, path: String, signalEnv: String) -> String {
+    if !cfg.endpoint.isEmpty {
+        return join(cfg.endpoint, path)
+    }
+    if let e = env.var(signalEnv) {
+        if !e.isEmpty {
+            return e
+        }
+    }
+    if let e = env.var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        if !e.isEmpty {
+            return join(e, path)
+        }
+    }
+    join("http://localhost:4318", path)
+}
+
+fun join(base: String, path: String) -> String {
+    var b = base
+    while b.endsWith("/") {
+        b = b[0:b.count - 1]
+    }
+    "{b}{path}"
+}
+
+/// A client for one endpoint: the retry loop and the way to stop it.
+public class OtlpClient {
+    let url: String
+    let headers: [String: String]
+    let cfg: OtlpConfig
+    let timeout: Double
+    closing: Channel[Bool] = Channel()
+    closed: Atomic[Bool] = Atomic(false)
+    attempts: Atomic[Int] = Atomic(0)
+    rng: Mutex[Rng] = Mutex(Rng())
+
+    /// A client for `path` (`/v1/traces`).
+    public static fun make(cfg: OtlpConfig, path: String, signalEnv: String) -> OtlpClient {
+        var h = parseHeaders(env.var("OTEL_EXPORTER_OTLP_HEADERS") ?? "")
+        for (k, v) in cfg.headers {
+            h[k] = v
+        }
+        var t = cfg.timeout
+        if let ms = (env.var("OTEL_EXPORTER_OTLP_TIMEOUT") ?? "").parseDouble().ok() {
+            if cfg.timeout == 10.0 && ms > 0.0 {
+                t = ms / 1000.0
+            }
+        }
+        OtlpClient(url=resolveUrl(cfg, path, signalEnv), headers=h, cfg=cfg, timeout=t)
+    }
+
+    /// The URL that is POSTed to.
+    public fun target() -> String = url
+
+    /// How many requests were made (retries included).
+    public fun requests() -> Int = attempts.load()
+
+    /// Stops waiting between attempts at once; later sends fail right away.
+    public fun close() {
+        if closed.compareSwap(false, true) {
+            closing.close()
+        }
+    }
+
+    fun pause(seconds: Double) {
+        if seconds > 0.0 && !closed.load() {
+            let _ = closing.receive(timeout=seconds)
+        }
+    }
+
+    /// POSTs `body`; tries again as [Retry] says until `deadline` (a `time.now()` value).
+    public fun send(body: [UInt8], deadline: Double) -> Result[(), Error] {
+        var payload = body
+        var hs = headers
+        if cfg.gzip {
+            payload = compress.gzip(body, level=1)
+            hs["Content-Encoding"] = "gzip"
+        }
+        let first = time.now()
+        let stop = (first + cfg.retry.maxElapsed).min(deadline)
+        var wait = cfg.retry.initial
+        var last = "no attempt"
+        loop {
+            if closed.load() {
+                return err(Error.msg("exporter is closed ({last})"))
+            }
+            let left = stop - time.now()
+            if left <= 0.0 && attempts.load() > 0 && last != "no attempt" {
+                return err(Error.msg("gave up: {last}"))
+            }
+            attempts.add(1)
+            let r = http.post(url, payload, hs, timeout=(if left > 0.0 { left.min(timeout) } else { 0.05 }), insecure=cfg.insecure, roots=cfg.roots)
+            var pauseFor = -1.0
+            when r {
+                ok(resp) -> {
+                    let s = resp.status
+                    if s >= 200 && s < 300 {
+                        return ok(())
+                    }
+                    last = "HTTP {s} from {url}"
+                    if s == 429 || s == 502 || s == 503 || s == 504 {
+                        pauseFor = retryAfter(resp.headers.get("retry-after")) ?? -1.0
+                        pauseFor = if pauseFor >= 0.0 { pauseFor } else { spread(wait) }
+                    } else {
+                        return err(Error.msg(last))
+                    }
+                }
+                err(e) -> {
+                    last = e
+                    pauseFor = spread(wait)
+                }
+            }
+            wait = (wait * 2.0).min(cfg.retry.max)
+            if time.now() + pauseFor >= stop {
+                return err(Error.msg("gave up: {last}"))
+            }
+            pause(pauseFor)
+        }
+    }
+
+    fun spread(w: Double) -> Double {
+        let f = rng.with { inout r -> r.uniform(0.5, 1.5) }
+        w * f
+    }
+}
+
+/// A `Retry-After` value in seconds (the date form is not read).
+fun retryAfter(v: String?) -> Double? {
+    let s = v else { return nil }
+    s.trim().parseDouble().ok()
+}
+
+/// An exporter of spans to an OTLP/HTTP endpoint.
+public fun otlpTraces(cfg: OtlpConfig = OtlpConfig()) -> SpanExporter {
+    let c = OtlpClient.make(cfg, "/v1/traces", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    SpanExporter(export={ res, spans, deadline -> c.send(otlp.encodeTraces(res, spans), deadline) }, close={ c.close() })
+}
+
+/// An exporter of metrics to an OTLP/HTTP endpoint (cumulative temporality).
+public fun otlpMetrics(cfg: OtlpConfig = OtlpConfig()) -> MetricExporter {
+    let c = OtlpClient.make(cfg, "/v1/metrics", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+    MetricExporter(export={ res, data, deadline -> c.send(otlp.encodeMetrics(res, data), deadline) }, close={ c.close() })
+}
