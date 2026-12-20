@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Pictures from the web**: `ui.image(ui.imageUrl("https://…"))`. The picture is fetched on a
+  task of its own the first time it is shown, while the image shows its `bg` or the grey
+  placeholder; the screen is built again when it arrives. It is kept in memory (the LRU cache)
+  and in the app's cache folder (`Library/Caches` on iOS and macOS, the cache folder on
+  Android), so it shows at once the next time the app runs, also offline; the oldest files go
+  past 500 (`ImageCache.maxFiles`). A fetch that fails is tried again 15 seconds later.
+  `ImageSource.url`; `ImageCache.dir`, `fetches`, `fetched`, `fetching()`.
+- **HTTPS on Android**: Android's root certificates are put together in one file in the app's
+  cache folder at start, and `SSL_CERT_FILE` names it, so `std.http` can check servers (the
+  app's own `SSL_CERT_FILE` is kept).
+- **Rows**: a child with its own height, and any image or spinner, keeps its height and is
+  centred in the row instead of being stretched to it.
 - **Light and dark, and the system's text size**:
   - The app follows the system's appearance, also when it changes while the app runs:
     macOS's appearance, iOS's, and Android's dark mode. `ui.theme("light" | "dark" |

@@ -218,7 +218,8 @@ The things whose absence a user notices in the first minute, and the hot reload 
 5. Theming: light and dark mode, the system's text size (done: colour roles and light/dark
    pairs, `ui.theme`, `ui.accentColor`, live changes on all three platforms; text styles are in
    W1).
-6. Network images with a cache (`image(url)`).
+6. Network images with a cache (done: `imageUrl`, a disk cache in the app's cache folder;
+   https on a real iPhone waits on how `std.tls` finds roots on iOS).
 7. Secure storage (Keychain, Keystore) for tokens; helpdesk-mobile moves its token there.
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
    first: tabs, buttons and list rows all need them).

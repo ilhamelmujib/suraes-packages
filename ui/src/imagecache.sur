@@ -1,11 +1,20 @@
 //! Loading images and keeping the decoded ones: a cache with a cap on the memory it holds,
 //! which drops the image that was used longest ago first (LRU).
+//!
+//! Images on the web (`ImageSource.url`) are fetched on a task of their own (`ui.background`)
+//! while the node shows its placeholder, and the screen is built again when they arrive. The
+//! files are kept in a folder on disk (`dir`, the app's cache folder), so the next time the
+//! app runs they show at once; the oldest are deleted when there are more than `maxFiles`.
+//! A fetch that fails is tried again after `RETRY_SECONDS`.
 import assets
 import image
 import image.{Image, ImageSource, ImageError, imageError}
 import jpeg
 import png
+import host
+import work
 import std.fs
+import std.http
 
 /// The image in PNG or JPEG file `data` (found out from its first bytes).
 public fun decode(data: [UInt8], checkCrc: Bool = true) -> Result[Image, ImageError] {
@@ -35,7 +44,57 @@ public fun load(source: ImageSource) -> Result[Image, ImageError] {
             }
             err(imageError("image: no asset {name}"))
         }
+        .url(u) -> {
+            // fetched now, waiting for it (the cache fetches in the background instead)
+            let b = download(u, "")
+            if b.isEmpty {
+                return err(imageError("image: cannot fetch {u}"))
+            }
+            decode(b)
+        }
     }
+}
+
+/// Seconds before a fetch that failed is tried again.
+public const RETRY_SECONDS = 15
+
+/// The bytes at `u` (empty if they cannot be had: no network, an error status). When `path`
+/// is given they are written there too, whole or not at all.
+public fun download(u: String, path: String) -> [UInt8] {
+    let r = http.get(u, headers=["Accept": "image/*"], timeout=20.0)
+    if let .ok(resp) = r {
+        if resp.isSuccess() && !resp.body.isEmpty {
+            if path != "" {
+                let tmp = "{path}.part"
+                if let .ok(_) = fs.writeBytes(tmp, resp.body) {
+                    let _ = fs.rename(tmp, path)
+                }
+            }
+            return resp.body
+        }
+    }
+    []
+}
+
+/// The name of the file that keeps the image at `u`: two 32-bit FNV-1a hashes of it (from
+/// two starting values), in hex.
+public fun fileName(u: String) -> String {
+    var h1 = 2166136261
+    var h2 = 84696351
+    for b in u.bytes() {
+        h1 = ((h1 ^ Int(b)) * 16777619) & 0xffffffff
+        h2 = ((h2 ^ Int(b)) * 16777619) & 0xffffffff
+    }
+    let digits = "0123456789abcdef".chars()
+    var s = ""
+    for h in [h1, h2] {
+        var i = 28
+        while i >= 0 {
+            s += digits[(h >> i) & 15].toString()
+            i -= 4
+        }
+    }
+    s
 }
 
 /// What names a source in the cache (nil for an image that is decoded already). Bytes are
@@ -45,6 +104,7 @@ fun keyOf(source: ImageSource) -> String? {
         .decoded(_) -> nil
         .file(p) -> some("f:{p}")
         .asset(name) -> some("a:{name}")
+        .url(u) -> some("u:{u}")
         .bytes(b) -> {
             var h = b.count
             let n = b.count
@@ -61,6 +121,9 @@ fun keyOf(source: ImageSource) -> String? {
 class Entry {
     image: Image?
     used: Int
+    // being fetched; or failed, and tried again after this time (host.nanos), 0 for never
+    pending: Bool = false
+    retryAt: Int = 0
 }
 
 /// Decoded images by what they came from. Over `maxBytes` of pixels the least recently
@@ -72,6 +135,13 @@ public class ImageCache {
     public maxBytes: Int
     /// Source reads and decodes done so far (a hit is not counted).
     public loads: Int = 0
+    /// The folder that keeps the images fetched from the web ("" keeps them in memory only).
+    public dir: String = ""
+    /// At most this many files in `dir`.
+    public maxFiles: Int = 500
+    /// Fetches started so far, and those that brought an image.
+    public fetches: Int = 0
+    public fetched: Int = 0
 
     /// A cache that holds at most `maxBytes` (64 MB by default) of pixels.
     public static fun make(maxBytes: Int = 67108864) -> ImageCache = ImageCache(maxBytes=maxBytes)
@@ -81,6 +151,9 @@ public class ImageCache {
     public fun get(source: ImageSource) -> Image? {
         if let .decoded(img) = source {
             return some(img)
+        }
+        if let .url(u) = source {
+            return self.fromWeb(u)
         }
         let key = keyOf(source) else { return nil }
         clock += 1
@@ -96,6 +169,93 @@ public class ImageCache {
         entries[key] = Entry(image=img, used=clock)
         trim(key)
         img
+    }
+
+    /// The image at `u`: from memory, from the folder on disk, or nil while it is fetched
+    /// (the fetch is started here, once).
+    fun fromWeb(u: String) -> Image? {
+        let key = "u:{u}"
+        clock += 1
+        if let some(e) = entries.get(key) {
+            e.used = clock
+            let again = e.image == nil && !e.pending && e.retryAt > 0 && unsafe { host.nanos() } >= e.retryAt
+            if !again {
+                return e.image
+            }
+            entries.remove(key)
+        }
+        let path = if dir == "" { "" } else { "{dir}/{fileName(u)}" }
+        if path != "" && fs.exists(path) {
+            loads += 1
+            if let .ok(b) = fs.readBytes(path) {
+                if let .ok(img) = decode(b) {
+                    entries[key] = Entry(image=some(img), used=clock)
+                    trim(key)
+                    return some(img)
+                }
+            }
+            // a broken file: fetched again
+            let _ = fs.remove(path)
+        }
+        entries[key] = Entry(image=nil, used=clock, pending=true)
+        fetches += 1
+        if path != "" {
+            self.noteFile(fileName(u))
+        }
+        let me = self
+        work.background({ download(u, path) }) { b -> me.arrived(key, b) }
+        nil
+    }
+
+    /// The bytes of a fetch came (empty when it failed).
+    fun arrived(key: String, b: [UInt8]) {
+        let e = entries.get(key) else { return }
+        e.pending = false
+        if let .ok(img) = decode(b) {
+            e.image = some(img)
+            fetched += 1
+            trim(key)
+        } else {
+            e.retryAt = unsafe { host.nanos() } + RETRY_SECONDS * 1000000000
+        }
+    }
+
+    /// Remembers that `name` was written in `dir` (the list of them, oldest first, is the
+    /// file `order`), and deletes the oldest when there are more than `maxFiles`.
+    fun noteFile(name: String) {
+        let _ = fs.mkdir(dir)
+        let list = "{dir}/order"
+        var names: [String] = []
+        if let .ok(t) = fs.readText(list) {
+            for n in t.split("\n") {
+                if n != "" && n != name {
+                    names.push(n)
+                }
+            }
+        }
+        names.push(name)
+        if names.count > maxFiles {
+            let drop = names.count - maxFiles
+            for n in names[0:drop] {
+                let _ = fs.remove("{dir}/{n}")
+            }
+            names = names[drop:names.count]
+        }
+        var t = ""
+        for n in names {
+            t += n + "\n"
+        }
+        let _ = fs.writeText(list, t)
+    }
+
+    /// Whether a fetch is still going.
+    public fun fetching() -> Bool {
+        for (_, e) in entries {
+            if e.pending {
+                return true
+            }
+        }
+        false
     }
 
     /// The pixels held now, in bytes.
