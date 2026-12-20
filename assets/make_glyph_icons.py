@@ -61,6 +61,10 @@ GLYPHS = {
     # a question and a longer answer: a conversation with a model
     "anthropic": '<path d="M10 12H54V40H28L18 50V40H10Z" stroke-opacity="0.55"/>'
                  '<path d="M30 48H90V84H82V94L70 84H30Z"/><path d="M44 62H76M44 72H64"/>',
+    # a list of tasks, two done, and a clock for the ones that wait: background jobs
+    "jobs": '<path d="M10 14H26V30H10ZM10 42H26V58H10ZM10 70H26V86H10Z" stroke-opacity="0.55"/>'
+            '<path d="M14 22L18 26L23 18M14 50L18 54L23 46"/><path d="M36 22H66M36 50H58M36 78H50"/>'
+            '<circle cx="76" cy="72" r="16"/><path d="M76 63V72L83 77"/>',
 }
 
 

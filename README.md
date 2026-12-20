@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=6">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=6" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=7">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=7" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The twenty-four official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The twenty-five official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web and AI, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -280,6 +280,18 @@
       <br><br>
       <code>v0.1.0</code> · <a href="anthropic/#benchmarks">benchmarks</a> · <a href="anthropic/CHANGELOG.md">changes</a>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jobs.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="jobs/">jobs</a></h3>
+      Background jobs in PostgreSQL: retries with backoff, delays and priorities, unique jobs, periodic jobs with cron schedules, and jobs inserted inside your own transaction; LISTEN/NOTIFY wakes an idle runner at once.
+      <br><br>
+      <b>Faster than River and apalis-postgres on every workload</b>: 1.2–3× River's throughput and a third of its start latency; apalis uses half the memory and less CPU on bulk inserts.
+      <br><br>
+      <code>v0.1.0</code> · <a href="jobs/#benchmarks">benchmarks</a> · <a href="jobs/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
   </tr>
 </table>
 
