@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Secure storage**: `ui.secureStorage()` keeps secrets by key (`get`, `set`, `remove`). On
+  iOS and macOS they are Keychain generic passwords of the app's bundle id
+  (`AfterFirstUnlockThisDeviceOnly`). On Android each value is encrypted with AES-GCM under a
+  key that the Android Keystore makes and never lets out, and kept in the app's `no_backup`
+  folder; use it on the UI thread there. Tests use `secure.useMemory()`.
+- **Simulator builds carry Keychain entitlements** (an application identifier and access group
+  in the program's `__TEXT,__entitlements` section, as Xcode does), for `app ios run --sim`
+  and the iOS dev host; without them the simulator's Keychain refuses the app.
 - **Pictures from the web**: `ui.image(ui.imageUrl("https://…"))`. The picture is fetched on a
   task of its own the first time it is shown, while the image shows its `bg` or the grey
   placeholder; the screen is built again when it arrives. It is kept in memory (the LRU cache)
