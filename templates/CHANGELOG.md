@@ -5,6 +5,9 @@
 - **Faster literal pieces**: writing a short piece of a template (`putWord`) is now small
   enough for the compiler to inline; the rare case of a buffer without room goes through
   a separate function. The bigtable benchmark renders about 12% faster.
+- **Inlined fast paths**: `putWord` and the digits of a number below 10000 are marked
+  `@inline` (suraes 0.7 inlines them at every call; 0.6 ignores the mark), and a number's
+  digits are written without a loop. bigtable: about 70 µs a render down to 53 µs.
 
 ## 0.1.0
 
