@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=7">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=7" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=8">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=8" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The twenty-five official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The twenty-six official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web and AI, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -291,7 +291,15 @@
       <br><br>
       <code>v0.1.0</code> · <a href="jobs/#benchmarks">benchmarks</a> · <a href="jobs/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pgvector.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="pgvector/">pgvector</a></h3>
+      Vector search in PostgreSQL: vector, halfvec, sparsevec and bit types in pgvector's binary form, distance helpers, HNSW and IVFFlat indexes, binary COPY for bulk loads, and reciprocal rank fusion for hybrid search.
+      <br><br>
+      <b>Ahead of pgvector-go and pgvector-rust on COPY, reads and nearest-neighbor search</b>, with the lowest search latency and memory on one connection; their vector codecs are 2.6–5× faster.
+      <br><br>
+      <code>v0.1.0</code> · <a href="pgvector/#benchmarks">benchmarks</a> · <a href="pgvector/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
