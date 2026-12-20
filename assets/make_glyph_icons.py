@@ -71,6 +71,10 @@ GLYPHS = {
     # slots of memory, and a bolt: what is kept comes back at once
     "cache": '<path d="M10 14H54V34H10ZM10 42H54V62H10ZM10 70H54V90H10Z" stroke-opacity="0.55"/>'
              '<path d="M82 10L64 50H84L66 90"/>',
+    # a page with a hole in it, and the braces that fill it: a template
+    "templates": '<path d="M14 10H62L78 26V90H14Z" stroke-opacity="0.55"/>'
+                 '<path d="M26 30H50M26 76H54"/><path d="M36 44Q30 44 30 50Q30 54 26 54Q30 54 30 58Q30 64 36 64"/>'
+                 '<path d="M56 44Q62 44 62 50Q62 54 66 54Q62 54 62 58Q62 64 56 64"/>',
 }
 
 
