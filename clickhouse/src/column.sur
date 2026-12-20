@@ -1,0 +1,1642 @@
+//! Columns: the values of one column of a block, kept as ClickHouse sends them (one list
+//! per column, not one object per value), read from and written to the native format.
+//!
+//! The layout follows ch-go's: numbers of up to 64 bits in one list of `Int` (copied from
+//! the wire with one memory copy when they are 8 bytes wide), floats in a list of
+//! `Double`, strings as one list of bytes with the end of each value, and wider values
+//! (UUID, `Int128`, `FixedString(N)`, big decimals) as their bytes.
+
+import std.date
+import std.uuid
+import errors.{ChError}
+import types
+import types.{ColType, Kind}
+import wire
+import wire.{In, putUvarint, putI64, putRaw, byteCount, textAt}
+import raw
+import raw.{bytesAt, wordsAt, doublesAt, ld8, ld16, ld32, ld64, ldf32, ldf64, st8, st16, st32, st64, stf32, stf64, grow}
+
+/// The most rows (and dictionary entries) a block may claim (ch-go's limit: a broken
+/// size cannot make the client allocate terabytes).
+const MAX_ROWS = 100000000
+
+/// The values of one column.
+///
+/// Which lists hold the values depends on the type (see [Column.valueType]):
+/// - integers of up to 64 bits, `Bool` (0, 1), `Date` and `Date32` (days since
+///   1970-01-01), `DateTime` (seconds), `DateTime64` (ticks of `10^-precision` s), `Enum8` and
+///   `Enum16` (the values), `Decimal32`/`Decimal64` (the unscaled numbers), `IPv4`: [ints].
+///   A `UInt64` above `Int.MAX` is kept as its bits (a negative `Int`; [text] and [value] show it
+///   as unsigned).
+/// - `Float32`, `Float64`: [floats].
+/// - `String`: [data] holds the bytes of all values one after another, and [ends] where each
+///   ends.
+/// - `FixedString(N)`, `UUID`, `IPv6`, `Int128`/`UInt128`/`Int256`/`UInt256`, `Decimal128`/`Decimal256`:
+///   [data], the bytes of each value one after another (as on the wire: little-endian
+///   numbers; a UUID as two little-endian halves).
+/// - `Nullable(T)`: the values as for `T` (a null holds a default value), and [nulls] (1: null).
+/// - `Array(T)`: [ends] (where each row's elements end) and the elements in `inner[0]`.
+/// - `Map(K, V)`: [ends], the keys in `inner[0]` and the values in `inner[1]`.
+/// - `Tuple(…)`: one column per element in [inner].
+/// - `LowCardinality(T)`: the dictionary in `inner[0]` and each row's index in [ints]
+///   (for `LowCardinality(Nullable(T))`, index 0 is null).
+public struct Column {
+    public name: String = ""
+    public type: ColType = ColType(kind=Kind.nothing, name="Nothing")
+    public rows: Int = 0
+    public ints: [Int] = []
+    public floats: [Double] = []
+    public data: [UInt8] = []
+    public ends: [Int] = []
+    public nulls: [UInt8] = []
+    public inner: [Column] = []
+
+    // ---------- making columns to insert ----------
+
+    /// A column of integers (for any integer type, `Bool`, `Date`, `DateTime`,
+    /// `DateTime64`, `Enum`, `Decimal` as unscaled numbers, `IPv4`).
+    public static fun ofInts(name: String, values: [Int]) -> Column =
+        Column(name=name, type=ColType(kind=Kind.int64, name="Int64"), rows=values.count, ints=values)
+
+    /// A column of floats (for `Float32`, `Float64`, and decimals, which are rounded to
+    /// their scale).
+    public static fun ofFloats(name: String, values: [Double]) -> Column =
+        Column(name=name, type=ColType(kind=Kind.float64, name="Float64"), rows=values.count, floats=values)
+
+    /// A column of booleans.
+    public static fun ofBools(name: String, values: [Bool]) -> Column {
+        var xs = List.filled(values.count, 0)
+        for i in 0..<values.count {
+            if values[i] {
+                xs[i] = 1
+            }
+        }
+        Column(name=name, type=ColType(kind=Kind.bool, name="Bool"), rows=values.count, ints=xs)
+    }
+
+    /// A column of strings (for `String`, `FixedString`, `LowCardinality(String)`, `Enum` by
+    /// name, `UUID`, `IPv4`, `IPv6` and decimals as text).
+    public static fun ofStrings(name: String, values: [String]) -> Column {
+        var total = 0
+        for s in values {
+            total += byteCount(s)
+        }
+        var data = List.filled(total, UInt8(0))
+        var ends = List.filled(values.count, 0)
+        let dp = unsafe { bytesAt(data) }
+        var at = 0
+        for i in 0..<values.count {
+            let n = byteCount(values[i])
+            if n > 0 {
+                unsafe { raw.copy(dp + at, wire.strAddrOf(values[i]) + 8, n) }
+            }
+            at += n
+            ends[i] = at
+        }
+        Column(name=name, type=ColType(kind=Kind.string, name="String"), rows=values.count, data=data, ends=ends)
+    }
+
+    /// A column of byte strings (for `String` and `FixedString` holding bytes that are not text).
+    public static fun ofBytes(name: String, values: [[UInt8]]) -> Column {
+        var data: [UInt8] = []
+        var ends = List.filled(values.count, 0)
+        for i in 0..<values.count {
+            data.addAll(values[i])
+            ends[i] = data.count
+        }
+        Column(name=name, type=ColType(kind=Kind.string, name="String"), rows=values.count, data=data, ends=ends)
+    }
+
+    /// `values` with the rows where `isNull[i]` is true null (for a `Nullable` column).
+    public static fun nullable(values: Column, isNull: [Bool]) -> Column {
+        assert(isNull.count == values.rows, "Column.nullable: {isNull.count} flags for {values.rows} rows")
+        var c = values
+        c.nulls = List.filled(isNull.count, UInt8(0))
+        for i in 0..<isNull.count {
+            if isNull[i] {
+                c.nulls[i] = 1
+            }
+        }
+        c.type = ColType(kind=Kind.nullable, name="Nullable({values.type.name})", elems=[values.type])
+        c
+    }
+
+    /// An array column: row `i` holds `counts[i]` elements, taken in order from `elements`.
+    public static fun array(name: String, elements: Column, counts: [Int]) -> Column {
+        var ends = List.filled(counts.count, 0)
+        var at = 0
+        for i in 0..<counts.count {
+            at += counts[i]
+            ends[i] = at
+        }
+        assert(at == elements.rows, "Column.array: the counts add up to {at}, the elements are {elements.rows}")
+        Column(name=name, type=ColType(kind=Kind.array, name="Array({elements.type.name})", elems=[elements.type]),
+            rows=counts.count, ends=ends, inner=[elements])
+    }
+
+    /// A map column: row `i` holds `counts[i]` pairs, taken in order from `keys` and `values`.
+    public static fun map(name: String, keys: Column, values: Column, counts: [Int]) -> Column {
+        var ends = List.filled(counts.count, 0)
+        var at = 0
+        for i in 0..<counts.count {
+            at += counts[i]
+            ends[i] = at
+        }
+        assert(at == keys.rows && at == values.rows, "Column.map: the counts add up to {at}, the keys are {keys.rows}, the values {values.rows}")
+        Column(name=name, type=ColType(kind=Kind.map, name="Map({keys.type.name}, {values.type.name})",
+            elems=[keys.type, values.type]), rows=counts.count, ends=ends, inner=[keys, values])
+    }
+
+    /// A tuple column made of one column per element (all with the same number of rows).
+    public static fun tuple(name: String, elements: [Column]) -> Column {
+        let n = if elements.isEmpty { 0 } else { elements[0].rows }
+        for e in elements {
+            assert(e.rows == n, "Column.tuple: elements of {e.rows} and {n} rows")
+        }
+        let names = elements.map { it.type.name }.join(", ")
+        Column(name=name, type=ColType(kind=Kind.tuple, name="Tuple({names})", elems=elements.map { it.type }),
+            rows=n, inner=elements)
+    }
+
+    // ---------- reading values ----------
+
+    /// The type of the values, without `Nullable`.
+    public var valueType: ColType {
+        if type.kind == Kind.nullable { type.elems[0] } else { type }
+    }
+
+    /// Whether row `i` is null.
+    public fun isNull(i: Int) -> Bool {
+        if type.kind == Kind.nullable {
+            return nulls[i] != 0
+        }
+        if type.kind == Kind.lowCardinality && type.elems[0].kind == Kind.nullable {
+            return ints[i] == 0
+        }
+        false
+    }
+
+    /// The integer of row `i` (integers, `Bool`, dates and times, enums, small decimals as
+    /// unscaled numbers, `IPv4`); a float is truncated.
+    public fun intAt(i: Int) -> Int {
+        let k = valueType.kind
+        if k == Kind.lowCardinality {
+            return inner[0].intAt(ints[i])
+        }
+        if k == Kind.float32 || k == Kind.float64 {
+            return Int(floats[i])
+        }
+        if ints.count > i {
+            return ints[i]
+        }
+        0
+    }
+
+    /// The float of row `i` (floats; integers and decimals converted).
+    public fun doubleAt(i: Int) -> Double {
+        let t = valueType
+        when t.kind {
+            .float32 | .float64 -> floats[i]
+            .lowCardinality -> inner[0].doubleAt(ints[i])
+            .decimal -> {
+                if t.width <= 8 {
+                    Double(ints[i]) / pow10(t.scale)
+                } else {
+                    text(i).parseDouble().ok() ?? 0.0
+                }
+            }
+            .uint64 -> if ints[i] < 0 { Double(ints[i]) + 18446744073709551616.0 } else { Double(ints[i]) }
+            else -> Double(intAt(i))
+        }
+    }
+
+    /// The bool of row `i`.
+    public fun boolAt(i: Int) -> Bool = intAt(i) != 0
+
+    /// The bytes of row `i` of a `String` or `FixedString` column (or of any value kept as
+    /// bytes).
+    public fun bytesOf(i: Int) -> [UInt8] {
+        let t = valueType
+        if t.kind == Kind.lowCardinality {
+            return inner[0].bytesOf(ints[i])
+        }
+        if t.kind == Kind.string {
+            let start = if i == 0 { 0 } else { ends[i - 1] }
+            return data[start:ends[i]]
+        }
+        let w = t.fixedWidth
+        if w > 0 && data.count >= (i + 1) * w {
+            return data[i * w:(i + 1) * w]
+        }
+        []
+    }
+
+    /// The string of row `i` of a `String`, `FixedString`, `LowCardinality(String)` or `Enum`
+    /// column (an enum gives its name). `""` for bytes that are not UTF-8 (read those with
+    /// [bytes]). Other types give their text, as [text].
+    public fun stringAt(i: Int) -> String {
+        let t = valueType
+        when t.kind {
+            .string -> {
+                let start = if i == 0 { 0 } else { ends[i - 1] }
+                let n = ends[i] - start
+                if n == 0 {
+                    return ""
+                }
+                unsafe { textAt(bytesAt(data) + start, n) } ?? ""
+            }
+            .fixedString -> {
+                // without the zero bytes that pad it (as the server's `toString`)
+                var n = t.width
+                while n > 0 && data[i * t.width + n - 1] == 0 {
+                    n -= 1
+                }
+                if n == 0 {
+                    return ""
+                }
+                unsafe { textAt(bytesAt(data) + i * t.width, n) } ?? ""
+            }
+            .lowCardinality -> inner[0].stringAt(ints[i])
+            .enum8 | .enum16 -> t.enumName(ints[i])
+            else -> text(i)
+        }
+    }
+
+    /// The range of elements of row `i` in `inner[0]` (and `inner[1]` for a map), for an
+    /// `Array` or `Map` column.
+    public fun range(i: Int) -> (Int, Int) {
+        let start = if i == 0 { 0 } else { ends[i - 1] }
+        (start, ends[i])
+    }
+
+    /// The elements of row `i` of an array column, as a column.
+    public fun arrayAt(i: Int) -> Column {
+        let (a, b) = range(i)
+        inner[0].slice(a, b)
+    }
+
+    /// The rows `from..<to` as a column of their own.
+    public fun slice(from: Int, to: Int) -> Column {
+        assert(from >= 0 && from <= to && to <= rows, "Column.slice: {from}..<{to} of {rows} rows")
+        var c = Column(name=name, type=type, rows=to - from)
+        let t = valueType
+        if !nulls.isEmpty {
+            c.nulls = nulls[from:to]
+        }
+        when t.kind {
+            .string -> {
+                let start = if from == 0 { 0 } else { ends[from - 1] }
+                let stop = if to == 0 { 0 } else { ends[to - 1] }
+                c.data = data[start:stop]
+                c.ends = List.filled(to - from, 0)
+                for k in from..<to {
+                    c.ends[k - from] = ends[k] - start
+                }
+            }
+            .float32 | .float64 -> c.floats = floats[from:to]
+            .array | .map -> {
+                let start = if from == 0 { 0 } else { ends[from - 1] }
+                let stop = if to == 0 { 0 } else { ends[to - 1] }
+                c.ends = List.filled(to - from, 0)
+                for k in from..<to {
+                    c.ends[k - from] = ends[k] - start
+                }
+                c.inner = inner.map { it.slice(start, stop) }
+            }
+            .tuple -> c.inner = inner.map { it.slice(from, to) }
+            .lowCardinality -> {
+                c.ints = ints[from:to]
+                c.inner = inner
+            }
+            else -> {
+                let w = t.fixedWidth
+                if !ints.isEmpty {
+                    c.ints = ints[from:to]
+                } else if w > 0 {
+                    c.data = data[from * w:to * w]
+                }
+            }
+        }
+        c
+    }
+
+    /// The value of row `i`, whatever the type.
+    public fun value(i: Int) -> Value {
+        if isNull(i) {
+            return Value.null
+        }
+        let t = valueType
+        when t.kind {
+            .int8 | .int16 | .int32 | .int64 | .uint8 | .uint16 | .uint32 | .enum8 | .enum16 -> Value.int(ints[i])
+            .uint64 -> Value.uint(ints[i])
+            .bool -> Value.bool(ints[i] != 0)
+            .float32 | .float64 -> Value.float(floats[i])
+            .string | .fixedString -> {
+                let s = stringAt(i)
+                if s == "" && !bytesOf(i).isEmpty { Value.bytes(bytesOf(i)) } else { Value.string(s) }
+            }
+            .date | .date32 -> Value.date(ints[i])
+            .dateTime -> Value.dateTime(ints[i])
+            .dateTime64 -> Value.dateTime64(ints[i], t.scale)
+            .decimal -> if t.width <= 8 { Value.decimal(ints[i], t.scale) } else { Value.string(text(i)) }
+            .lowCardinality -> inner[0].value(ints[i])
+            .array -> {
+                let (a, b) = range(i)
+                var xs: [Value] = []
+                for k in a..<b {
+                    xs.append(inner[0].value(k))
+                }
+                Value.array(xs)
+            }
+            .map -> {
+                let (a, b) = range(i)
+                var xs: [Value] = []
+                for k in a..<b {
+                    xs.append(Value.tuple([inner[0].value(k), inner[1].value(k)]))
+                }
+                Value.map(xs)
+            }
+            .tuple -> Value.tuple(inner.map { it.value(i) })
+            .nothing -> Value.null
+            else -> Value.string(text(i))
+        }
+    }
+
+    /// Row `i` as text, the way ClickHouse writes it in its `TabSeparated` format (dates and
+    /// times in UTC; a null is `\N`).
+    public fun text(i: Int) -> String {
+        if isNull(i) {
+            return "\\N"
+        }
+        let t = valueType
+        when t.kind {
+            .int8 | .int16 | .int32 | .int64 | .uint8 | .uint16 | .uint32 -> "{ints[i]}"
+            .uint64 -> unsignedText(ints[i])
+            .bool -> if ints[i] != 0 { "true" } else { "false" }
+            .float32 | .float64 -> "{floats[i]}"
+            .string | .fixedString | .enum8 | .enum16 -> stringAt(i)
+            .date | .date32 -> dayText(ints[i])
+            .dateTime -> timeText(ints[i])
+            .dateTime64 -> {
+                let p = t.scale
+                let unit = Int(pow10(p))
+                let secs = floorDiv(ints[i], unit)
+                let frac = ints[i] - secs * unit
+                if p == 0 { timeText(secs) } else { "{timeText(secs)}.{pad(frac, p)}" }
+            }
+            .decimal -> {
+                if t.width <= 8 {
+                    decimalText("{ints[i]}", t.scale)
+                } else {
+                    decimalText(wideText(data, i * t.width, t.width, true), t.scale)
+                }
+            }
+            .int128 | .int256 -> wideText(data, i * t.width, t.width, true)
+            .uint128 | .uint256 -> wideText(data, i * t.width, t.width, false)
+            .uuid -> uuidText(data, i * 16)
+            .ipv4 -> {
+                let v = ints[i]
+                "{(v >> 24) & 255}.{(v >> 16) & 255}.{(v >> 8) & 255}.{v & 255}"
+            }
+            .ipv6 -> ipv6Text(data, i * 16)
+            .lowCardinality -> inner[0].text(ints[i])
+            .array -> {
+                let (a, b) = range(i)
+                var parts: [String] = []
+                for k in a..<b {
+                    parts.append(inner[0].quoted(k))
+                }
+                "[{parts.join(",")}]"
+            }
+            .map -> {
+                let (a, b) = range(i)
+                var parts: [String] = []
+                for k in a..<b {
+                    parts.append("{inner[0].quoted(k)}:{inner[1].quoted(k)}")
+                }
+                "\{{parts.join(",")}\}"
+            }
+            .tuple -> "({inner.map { it.quoted(i) }.join(",")})"
+            else -> ""
+        }
+    }
+
+    /// [text] with strings, dates and other text-like values in quotes (an element of an
+    /// array, map or tuple).
+    fun quoted(i: Int) -> String {
+        if isNull(i) {
+            return "NULL"
+        }
+        let k = valueType.kind
+        let kk = if k == Kind.lowCardinality { inner[0].valueType.kind } else { k }
+        when kk {
+            .string | .fixedString | .enum8 | .enum16 | .date | .date32 | .dateTime | .dateTime64 | .uuid | .ipv4 | .ipv6 ->
+                "'{text(i).replace("\\", "\\\\").replace("'", "\\'")}'"
+            else -> text(i)
+        }
+    }
+}
+
+/// A value of any type, from [Column.value].
+public enum Value {
+    null
+    bool(Bool)
+    int(Int)
+    /// a `UInt64`: its 64 bits (negative above `Int.MAX`)
+    uint(Int)
+    float(Double)
+    string(String)
+    /// a `String` or `FixedString` that is not UTF-8
+    bytes([UInt8])
+    /// days since 1970-01-01
+    date(Int)
+    /// seconds since 1970-01-01 00:00:00 UTC
+    dateTime(Int)
+    /// ticks of `10^-precision` seconds since 1970, and the precision
+    dateTime64(ticks: Int, precision: Int)
+    /// an unscaled number and its scale (`decimal(12345, 2)` is 123.45)
+    decimal(unscaled: Int, scale: Int)
+    array([Value])
+    tuple([Value])
+    /// key-value pairs, each a two-element tuple
+    map([Value])
+
+    public fun isNull() -> Bool = when self {
+        .null -> true
+        else -> false
+    }
+
+    public fun toString() -> String = when self {
+        .null -> "NULL"
+        .bool(b) -> if b { "true" } else { "false" }
+        .int(v) -> "{v}"
+        .uint(v) -> unsignedText(v)
+        .float(v) -> "{v}"
+        .string(s) -> s
+        .bytes(b) -> "{b}"
+        .date(d) -> dayText(d)
+        .dateTime(s) -> timeText(s)
+        .dateTime64(t, p) -> {
+            let unit = Int(pow10(p))
+            let secs = floorDiv(t, unit)
+            if p == 0 { timeText(secs) } else { "{timeText(secs)}.{pad(t - secs * unit, p)}" }
+        }
+        .decimal(u, s) -> decimalText("{u}", s)
+        .array(xs) -> "[{xs.map { it.toString() }.join(", ")}]"
+        .tuple(xs) -> "({xs.map { it.toString() }.join(", ")})"
+        .map(xs) -> "\{{xs.map { it.toString() }.join(", ")}\}"
+    }
+}
+
+// ---------- text ----------
+
+public fun pow10(n: Int) -> Double {
+    var v = 1.0
+    for _ in 0..<n {
+        v *= 10.0
+    }
+    v
+}
+
+fun pad(v: Int, width: Int) -> String {
+    var s = "{v}"
+    while s.count < width {
+        s = "0" + s
+    }
+    s
+}
+
+/// The digits of the unsigned 64-bit number whose bits are `v`.
+public fun unsignedText(v: Int) -> String {
+    if v >= 0 {
+        return "{v}"
+    }
+    // v as unsigned = 2 * (v >>> 1) + (v & 1)
+    let half = (v >> 1) & Int.MAX
+    let q = half / 5
+    let r = v.wrappingSub(q.wrappingMul(10))
+    "{q}{r}"
+}
+
+/// `YYYY-MM-DD` of a day number.
+public fun dayText(days: Int) -> String {
+    let (y, m, d) = date.civilFromDays(days)
+    "{pad(y, 4)}-{pad(m, 2)}-{pad(d, 2)}"
+}
+
+/// `YYYY-MM-DD hh:mm:ss` of a time in seconds since 1970 (UTC).
+public fun timeText(secs: Int) -> String {
+    let days = floorDiv(secs, 86400)
+    let s = secs - days * 86400
+    "{dayText(days)} {pad(s / 3600, 2)}:{pad(s / 60 % 60, 2)}:{pad(s % 60, 2)}"
+}
+
+/// `digits` (an integer, maybe negative) with a decimal point `scale` digits from the end.
+fun decimalText(digits: String, scale: Int) -> String {
+    if scale == 0 {
+        return digits
+    }
+    let neg = digits.startsWith("-")
+    var d = if neg { digits[1:digits.count] } else { digits }
+    while d.count <= scale {
+        d = "0" + d
+    }
+    // without trailing zeros, as the server writes decimals by default
+    // (`output_format_decimal_trailing_zeros = 0`)
+    var frac = d[d.count - scale:d.count]
+    while frac.endsWith("0") {
+        frac = frac[0:frac.count - 1]
+    }
+    let whole = d[0:d.count - scale]
+    let s = if frac.isEmpty { whole } else { "{whole}.{frac}" }
+    if neg && s != "0" { "-" + s } else { s }
+}
+
+/// The digits of the little-endian number of `w` bytes at `b[at..]`.
+fun wideText(b: [UInt8], at: Int, w: Int, signed: Bool) -> String {
+    // 32-bit limbs, most significant first
+    var limbs: [Int] = []
+    var k = w - 4
+    while k >= 0 {
+        limbs.append(Int(b[at + k]) | (Int(b[at + k + 1]) << 8) | (Int(b[at + k + 2]) << 16) | (Int(b[at + k + 3]) << 24))
+        k -= 4
+    }
+    let neg = signed && b[at + w - 1] >= 128
+    if neg {
+        // two's complement: invert and add one
+        var carry = 1
+        var j = limbs.count - 1
+        while j >= 0 {
+            let v = (limbs[j] ^ 0xffffffff) + carry
+            limbs[j] = v & 0xffffffff
+            carry = v >> 32
+            j -= 1
+        }
+    }
+    var digits: [Int] = []
+    while limbs.any { it != 0 } {
+        var rem = 0
+        for j in 0..<limbs.count {
+            let cur = (rem << 32) | limbs[j]
+            limbs[j] = cur / 10
+            rem = cur % 10
+        }
+        digits.append(rem)
+    }
+    if digits.isEmpty {
+        return "0"
+    }
+    var s = if neg { "-" } else { "" }
+    var j = digits.count - 1
+    while j >= 0 {
+        s = s + "{digits[j]}"
+        j -= 1
+    }
+    s
+}
+
+/// The canonical bytes of the UUID at `b[at..]` (ClickHouse sends two little-endian halves).
+fun uuidBytes(b: [UInt8], at: Int) -> [UInt8] {
+    var u = List.filled(16, UInt8(0))
+    for k in 0..<8 {
+        u[k] = b[at + 7 - k]
+        u[8 + k] = b[at + 15 - k]
+    }
+    u
+}
+
+fun uuidText(b: [UInt8], at: Int) -> String {
+    if let some(u) = uuid.fromBytes(uuidBytes(b, at)) {
+        return u.toString()
+    }
+    ""
+}
+
+fun hex4(v: Int) -> String {
+    let digits = "0123456789abcdef".chars()
+    var s = ""
+    var started = false
+    var sh = 12
+    while sh >= 0 {
+        let d = (v >> sh) & 15
+        if d != 0 || started || sh == 0 {
+            s = s + digits[d].toString()
+            started = true
+        }
+        sh -= 4
+    }
+    s
+}
+
+/// An IPv6 address as RFC 5952 writes it (the longest run of zero groups as `::`).
+fun ipv6Text(b: [UInt8], at: Int) -> String {
+    var g = List.filled(8, 0)
+    for k in 0..<8 {
+        g[k] = (Int(b[at + 2 * k]) << 8) | Int(b[at + 2 * k + 1])
+    }
+    // an IPv4-mapped address
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xffff {
+        return "::ffff:{b[at + 12]}.{b[at + 13]}.{b[at + 14]}.{b[at + 15]}"
+    }
+    var bestAt = -1
+    var bestLen = 0
+    var k = 0
+    while k < 8 {
+        if g[k] == 0 {
+            var e = k
+            while e < 8 && g[e] == 0 {
+                e += 1
+            }
+            if e - k > bestLen && e - k >= 2 {
+                bestAt = k
+                bestLen = e - k
+            }
+            k = e
+        } else {
+            k += 1
+        }
+    }
+    var parts: [String] = []
+    k = 0
+    var s = ""
+    while k < 8 {
+        if k == bestAt {
+            s = s + "::"
+            k += bestLen
+            continue
+        }
+        if !s.isEmpty && !s.endsWith(":") {
+            s = s + ":"
+        }
+        s = s + hex4(g[k])
+        k += 1
+    }
+    parts.append(s)
+    parts.join("")
+}
+
+// ---------- reading the wire ----------
+
+fun bad(r: In, m: String) -> ChError {
+    r.broken = m
+    r.io.close()
+    ChError.protocol(m)
+}
+
+/// Whether integers of kind `k` are signed (they are widened with their sign).
+fun signedKind(k: Kind) -> Bool = when k {
+    .int8 | .int16 | .int32 | .int64 | .date32 | .dateTime64 | .enum8 | .enum16 | .decimal -> true
+    else -> false
+}
+
+/// Whether a column of kind `k` keeps its values in [Column.ints].
+fun intKind(k: Kind) -> Bool = when k {
+    .int8 | .int16 | .int32 | .int64 | .uint8 | .uint16 | .uint32 | .uint64 | .bool | .date | .date32 | .dateTime | .dateTime64 | .enum8 | .enum16 | .ipv4 -> true
+    else -> false
+}
+
+/// Reads the state prefix of a column of type `t` (written once, before its data).
+public fun readPrefix(r: In, t: ColType) -> Result[(), ChError] {
+    when t.kind {
+        .lowCardinality -> {
+            let v = r.i64()?
+            if v != 1 {
+                return err(bad(r, "LowCardinality serialization version {v}"))
+            }
+        }
+        .nullable | .array -> readPrefix(r, t.elems[0])?
+        .map | .tuple -> {
+            for e in t.elems {
+                readPrefix(r, e)?
+            }
+        }
+        else -> {}
+    }
+    ok(())
+}
+
+/// Reads `n` values of type `t` into `c`.
+public fun readData(r: In, t: ColType, n: Int, inout c: Column) -> Result[(), ChError] {
+    if n < 0 || n > MAX_ROWS {
+        return err(bad(r, "a column of {n} rows"))
+    }
+    c.rows = n
+    let k = t.kind
+    if k == Kind.nullable {
+        r.need(n)?
+        c.nulls = List.filled(n, UInt8(0))
+        if n > 0 {
+            let p = unsafe { bytesAt(r.buf) } + r.pos
+            unsafe { raw.copy(bytesAt(c.nulls), p, n) }
+        }
+        r.pos += n
+        readData(r, t.elems[0], n, &c)?
+        c.type = t
+        return ok(())
+    }
+    c.type = t
+    if intKind(k) || (k == Kind.decimal && t.width <= 8) {
+        let w = t.fixedWidth
+        r.need(n * w)?
+        c.ints = List.filled(n, 0)
+        if n == 0 {
+            return ok(())
+        }
+        let p = unsafe { bytesAt(r.buf) } + r.pos
+        let d = unsafe { wordsAt(c.ints) }
+        let signed = signedKind(k)
+        unsafe {
+            if w == 8 {
+                raw.copy(d, p, n * 8)
+            } else if w == 4 {
+                var i = 0
+                if signed {
+                    while i < n {
+                        st64(d + 8 * i, (ld32(p + 4 * i) << 32) >> 32)
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        st64(d + 8 * i, ld32(p + 4 * i))
+                        i += 1
+                    }
+                }
+            } else if w == 2 {
+                var i = 0
+                if signed {
+                    while i < n {
+                        st64(d + 8 * i, (ld16(p + 2 * i) << 48) >> 48)
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        st64(d + 8 * i, ld16(p + 2 * i))
+                        i += 1
+                    }
+                }
+            } else {
+                var i = 0
+                if signed {
+                    while i < n {
+                        st64(d + 8 * i, (ld8(p + i) << 56) >> 56)
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        st64(d + 8 * i, ld8(p + i))
+                        i += 1
+                    }
+                }
+            }
+        }
+        r.pos += n * w
+        return ok(())
+    }
+    when k {
+        .float32 | .float64 -> {
+            let w = if k == Kind.float32 { 4 } else { 8 }
+            r.need(n * w)?
+            c.floats = List.filled(n, 0.0)
+            if n > 0 {
+                let p = unsafe { bytesAt(r.buf) } + r.pos
+                let d = unsafe { doublesAt(c.floats) }
+                unsafe {
+                    if w == 8 {
+                        raw.copy(d, p, n * 8)
+                    } else {
+                        var i = 0
+                        while i < n {
+                            stf64(d + 8 * i, ldf32(p + 4 * i))
+                            i += 1
+                        }
+                    }
+                }
+            }
+            r.pos += n * w
+        }
+        .string -> readStrings(r, n, &c)?
+        .fixedString | .uuid | .ipv6 | .int128 | .int256 | .uint128 | .uint256 | .decimal -> {
+            let w = t.fixedWidth
+            r.need(n * w)?
+            c.data = List.filled(n * w, UInt8(0))
+            if n > 0 {
+                let p = unsafe { bytesAt(r.buf) } + r.pos
+                unsafe { raw.copy(bytesAt(c.data), p, n * w) }
+            }
+            r.pos += n * w
+        }
+        .array | .map -> {
+            readEnds(r, n, &c)?
+            let total = if n == 0 { 0 } else { c.ends[n - 1] }
+            if k == Kind.array {
+                var e = Column()
+                readData(r, t.elems[0], total, &e)?
+                c.inner = [e]
+            } else {
+                var ks = Column()
+                readData(r, t.elems[0], total, &ks)?
+                var vs = Column()
+                readData(r, t.elems[1], total, &vs)?
+                c.inner = [ks, vs]
+            }
+        }
+        .tuple -> {
+            var cols: [Column] = []
+            for e in t.elems {
+                var x = Column()
+                readData(r, e, n, &x)?
+                cols.append(x)
+            }
+            c.inner = cols
+        }
+        .lowCardinality -> {
+            if n == 0 {
+                c.inner = [Column(type=dictType(t))]
+                return ok(())
+            }
+            let meta = r.i64()?
+            if (meta & 256) != 0 {
+                return err(ChError.unsupported("LowCardinality with a global dictionary"))
+            }
+            let keyType = meta & 255
+            if keyType > 3 {
+                return err(bad(r, "LowCardinality key type {keyType}"))
+            }
+            let dictSize = r.i64()?
+            var dict = Column()
+            readData(r, dictType(t), dictSize, &dict)?
+            c.inner = [dict]
+            let nk = r.i64()?
+            if nk != n {
+                return err(bad(r, "LowCardinality with {nk} keys for {n} rows"))
+            }
+            let w = 1 << keyType
+            r.need(n * w)?
+            c.ints = List.filled(n, 0)
+            let p = unsafe { bytesAt(r.buf) } + r.pos
+            let d = unsafe { wordsAt(c.ints) }
+            var badKey = false
+            unsafe {
+                var i = 0
+                while i < n {
+                    let v = if w == 1 { ld8(p + i) } else if w == 2 { ld16(p + 2 * i) } else if w == 4 { ld32(p + 4 * i) } else { ld64(p + 8 * i) }
+                    if v < 0 || v >= dictSize {
+                        badKey = true
+                    }
+                    st64(d + 8 * i, v)
+                    i += 1
+                }
+            }
+            r.pos += n * w
+            if badKey {
+                return err(bad(r, "a LowCardinality key past its dictionary"))
+            }
+        }
+        .nothing -> {
+            r.need(n)?
+            r.pos += n
+        }
+        else -> return err(ChError.unsupported("reading type {t.name}"))
+    }
+    ok(())
+}
+
+/// The type of a `LowCardinality(T)`'s dictionary: `T` without `Nullable`.
+fun dictType(t: ColType) -> ColType {
+    let e = t.elems[0]
+    if e.kind == Kind.nullable { e.elems[0] } else { e }
+}
+
+/// Reads `n` offsets (UInt64, each the end of a row's elements), which must not go down.
+fun readEnds(r: In, n: Int, inout c: Column) -> Result[(), ChError] {
+    r.need(n * 8)?
+    c.ends = List.filled(n, 0)
+    if n > 0 {
+        let p = unsafe { bytesAt(r.buf) } + r.pos
+        unsafe { raw.copy(wordsAt(c.ends), p, n * 8) }
+    }
+    r.pos += n * 8
+    var last = 0
+    for i in 0..<n {
+        let e = c.ends[i]
+        if e < last || e > MAX_ROWS {
+            return err(bad(r, "array offsets that go down or past the limit"))
+        }
+        last = e
+    }
+    ok(())
+}
+
+/// Reads `n` strings: their bytes go one after another into `c.data`, their ends into
+/// `c.ends`.
+fun readStrings(r: In, n: Int, inout c: Column) -> Result[(), ChError] {
+    c.ends = List.filled(n, 0)
+    if n == 0 {
+        return ok(())
+    }
+    // a first guess of the size, grown as needed (the list's length is the room; `used` the bytes in it)
+    var data = List.filled((r.end - r.pos).max(n * 8).min(n * 64 + 4096), UInt8(0))
+    var used = 0
+    var dp = unsafe { bytesAt(data) }
+    let ep = unsafe { wordsAt(c.ends) }
+    var p = unsafe { bytesAt(r.buf) }
+    var pos = r.pos
+    var end = r.end
+    var i = 0
+    while i < n {
+        // the length: in the buffer, or read byte by byte at its end
+        var len = 0
+        if end - pos >= 10 {
+            var shift = 0
+            loop {
+                let b = unsafe { ld8(p + pos) }
+                pos += 1
+                len = len | ((b & 127) << shift)
+                if b < 128 {
+                    break
+                }
+                shift += 7
+                if shift > 56 {
+                    return err(bad(r, "a string length past 64 bits"))
+                }
+            }
+        } else {
+            r.pos = pos
+            len = r.uvarint()?
+            p = unsafe { bytesAt(r.buf) }
+            pos = r.pos
+            end = r.end
+        }
+        if len < 0 || len > 1073741824 {
+            return err(bad(r, "a string of {len} bytes"))
+        }
+        if end - pos < len {
+            r.pos = pos
+            r.need(len)?
+            p = unsafe { bytesAt(r.buf) }
+            pos = r.pos
+            end = r.end
+        }
+        if used + len > data.count {
+            let more = data.count.max(len + 4096)
+            dp = grow(&data, more)
+        }
+        if len > 0 {
+            unsafe {
+                if len <= 16 {
+                    // (both lists have room past the end: the buffer's frame slack, the
+                    // data's growth; a short string is two words)
+                    if pos + 16 <= end && used + 16 <= data.count {
+                        st64(dp + used, ld64(p + pos))
+                        st64(dp + used + 8, ld64(p + pos + 8))
+                    } else {
+                        raw.copy(dp + used, p + pos, len)
+                    }
+                } else {
+                    raw.copy(dp + used, p + pos, len)
+                }
+            }
+        }
+        pos += len
+        used += len
+        unsafe { st64(ep + 8 * i, used) }
+        i += 1
+    }
+    r.pos = pos
+    data.truncate(used)
+    c.data = data
+    ok(())
+}
+
+// ---------- writing the wire ----------
+
+/// Writes the state prefix of a column of type `t`.
+public fun writePrefix(inout b: [UInt8], t: ColType) {
+    when t.kind {
+        .lowCardinality -> putI64(&b, 1)
+        .nullable | .array -> writePrefix(&b, t.elems[0])
+        .map | .tuple -> {
+            for e in t.elems {
+                writePrefix(&b, e)
+            }
+        }
+        else -> {}
+    }
+}
+
+fun mismatch(c: Column, t: ColType, why: String) -> ChError =
+    ChError.invalid("column `{c.name}` ({c.type.name}) does not fit {t.name}: {why}")
+
+/// Whether `c` keeps strings (in `data` and `ends`).
+fun hasStrings(c: Column) -> Bool = c.valueType.kind == Kind.string || c.valueType.kind == Kind.fixedString
+
+/// The string of row `i` of a column of strings, as bytes `(start, end)` in `c.data`.
+fun strRange(c: Column, i: Int) -> (Int, Int) {
+    if c.valueType.kind == Kind.fixedString {
+        let w = c.valueType.width
+        return (i * w, (i + 1) * w)
+    }
+    (if i == 0 { 0 } else { c.ends[i - 1] }, c.ends[i])
+}
+
+/// Writes the values of `c` as `n` values of the server's type `t`.
+public fun writeData(inout b: [UInt8], t: ColType, c: Column) -> Result[(), ChError] {
+    let n = c.rows
+    let k = t.kind
+    if k == Kind.nullable {
+        let start = b.count
+        let p = grow(&b, n)
+        if c.nulls.count == n && n > 0 {
+            unsafe { raw.copy(p + start, bytesAt(c.nulls), n) }
+        }
+        return writeData(&b, t.elems[0], c)
+    }
+    if c.valueType.kind == Kind.lowCardinality && k != Kind.lowCardinality {
+        // a dictionary column read from the server, written to a plain column
+        return writeData(&b, t, expand(c))
+    }
+    if intKind(k) || (k == Kind.decimal && t.width <= 8) {
+        let w = t.fixedWidth
+        var vals = c.ints
+        if hasStrings(c) {
+            vals = intsFromText(c, t)?
+        } else if c.valueType.kind == Kind.float32 || c.valueType.kind == Kind.float64 {
+            vals = List.filled(n, 0)
+            let mul = if k == Kind.decimal { pow10(t.scale) } else { 1.0 }
+            for i in 0..<n {
+                vals[i] = Int((c.floats[i] * mul).round())
+            }
+        } else if vals.count != n {
+            return err(mismatch(c, t, "it has no integers"))
+        }
+        let start = b.count
+        let p = grow(&b, n * w) + start
+        if n == 0 {
+            return ok(())
+        }
+        let s = unsafe { wordsAt(vals) }
+        unsafe {
+            if w == 8 {
+                raw.copy(p, s, n * 8)
+            } else if w == 4 {
+                var i = 0
+                while i < n {
+                    st32(p + 4 * i, ld64(s + 8 * i))
+                    i += 1
+                }
+            } else if w == 2 {
+                var i = 0
+                while i < n {
+                    st16(p + 2 * i, ld64(s + 8 * i))
+                    i += 1
+                }
+            } else {
+                var i = 0
+                while i < n {
+                    st8(p + i, ld64(s + 8 * i))
+                    i += 1
+                }
+            }
+        }
+        return ok(())
+    }
+    when k {
+        .float32 | .float64 -> {
+            var vals = c.floats
+            if vals.count != n {
+                if c.ints.count == n {
+                    vals = c.ints.map { Double(it) }
+                } else {
+                    return err(mismatch(c, t, "it has no numbers"))
+                }
+            }
+            let w = if k == Kind.float32 { 4 } else { 8 }
+            let start = b.count
+            let p = grow(&b, n * w) + start
+            if n > 0 {
+                let s = unsafe { doublesAt(vals) }
+                unsafe {
+                    if w == 8 {
+                        raw.copy(p, s, n * 8)
+                    } else {
+                        var i = 0
+                        while i < n {
+                            stf32(p + 4 * i, ldf64(s + 8 * i))
+                            i += 1
+                        }
+                    }
+                }
+            }
+        }
+        .string -> {
+            if !hasStrings(c) {
+                return err(mismatch(c, t, "it has no strings"))
+            }
+            writeStrings(&b, c)
+        }
+        .fixedString -> {
+            if !hasStrings(c) {
+                return err(mismatch(c, t, "it has no strings"))
+            }
+            let w = t.width
+            let start = b.count
+            let p = grow(&b, n * w) + start
+            let s = unsafe { bytesAt(c.data) }
+            for i in 0..<n {
+                let (a, e) = strRange(c, i)
+                if e - a > w {
+                    return err(mismatch(c, t, "row {i} has {e - a} bytes"))
+                }
+                if e > a {
+                    unsafe { raw.copy(p + i * w, s + a, e - a) }
+                }
+            }
+        }
+        .uuid | .ipv6 | .int128 | .int256 | .uint128 | .uint256 | .decimal -> {
+            let w = t.fixedWidth
+            if c.valueType.kind == k && c.data.count == n * w {
+                b.addAll(c.data)
+            } else if hasStrings(c) {
+                for i in 0..<n {
+                    let (a, e) = strRange(c, i)
+                    let s = unsafe { textAt(bytesAt(c.data) + a, e - a) } ?? ""
+                    let bytes = wideFromText(s, t) else { return err(mismatch(c, t, "row {i}: `{s}`")) }
+                    b.addAll(bytes)
+                }
+            } else if c.ints.count == n && k != Kind.uuid && k != Kind.ipv6 {
+                for i in 0..<n {
+                    let v = c.ints[i]
+                    let fill: UInt8 = if v < 0 && k != Kind.uint128 && k != Kind.uint256 { 255 } else { 0 }
+                    let start = b.count
+                    let p = grow(&b, w) + start
+                    unsafe { st64(p, v) }
+                    for j in 8..<w {
+                        b[start + j] = fill
+                    }
+                }
+            } else {
+                return err(mismatch(c, t, "it has no values of that kind"))
+            }
+        }
+        .array | .map -> {
+            if c.valueType.kind != k || c.ends.count != n {
+                return err(mismatch(c, t, "it is not {if k == Kind.array { "an array" } else { "a map" }}"))
+            }
+            let start = b.count
+            let p = grow(&b, n * 8) + start
+            if n > 0 {
+                unsafe { raw.copy(p, wordsAt(c.ends), n * 8) }
+            }
+            if k == Kind.array {
+                writeData(&b, t.elems[0], c.inner[0])?
+            } else {
+                writeData(&b, t.elems[0], c.inner[0])?
+                writeData(&b, t.elems[1], c.inner[1])?
+            }
+        }
+        .tuple -> {
+            if c.valueType.kind != Kind.tuple || c.inner.count != t.elems.count {
+                return err(mismatch(c, t, "it is not a tuple of {t.elems.count} elements"))
+            }
+            for j in 0..<t.elems.count {
+                writeData(&b, t.elems[j], c.inner[j])?
+            }
+        }
+        .lowCardinality -> writeLowCardinality(&b, t, c)?
+        .nothing -> {
+            let _ = grow(&b, n)
+        }
+        else -> return err(ChError.unsupported("writing type {t.name}"))
+    }
+    ok(())
+}
+
+/// A `LowCardinality` column read from the server, as a plain column of its dictionary's type.
+public fun expand(c: Column) -> Column {
+    let d = c.inner[0]
+    var out = Column(name=c.name, type=d.type, rows=c.rows)
+    let nullable = c.type.elems[0].kind == Kind.nullable
+    if nullable {
+        out.nulls = List.filled(c.rows, UInt8(0))
+    }
+    when d.valueType.kind {
+        .string -> {
+            var data: [UInt8] = []
+            var ends = List.filled(c.rows, 0)
+            for i in 0..<c.rows {
+                let key = c.ints[i]
+                if nullable && key == 0 {
+                    out.nulls[i] = 1
+                } else {
+                    data.addAll(d.bytesOf(key))
+                }
+                ends[i] = data.count
+            }
+            out.data = data
+            out.ends = ends
+        }
+        .float32 | .float64 -> out.floats = c.ints.map { d.floats[it] }
+        else -> {
+            if !d.ints.isEmpty {
+                out.ints = c.ints.map { d.ints[it] }
+            } else {
+                let w = d.valueType.fixedWidth
+                var data: [UInt8] = []
+                for i in 0..<c.rows {
+                    data.addAll(d.data[c.ints[i] * w:(c.ints[i] + 1) * w])
+                }
+                out.data = data
+            }
+        }
+    }
+    if nullable {
+        out.type = ColType(kind=Kind.nullable, name="Nullable({d.type.name})", elems=[d.type])
+        for i in 0..<c.rows {
+            if c.ints[i] == 0 {
+                out.nulls[i] = 1
+            }
+        }
+    }
+    out
+}
+
+/// Writes the strings of `c`: each its length and its bytes.
+fun writeStrings(inout b: [UInt8], c: Column) {
+    let n = c.rows
+    let total = c.data.count
+    let start = b.count
+    // room for the bytes and the longest lengths, cut to what was used
+    let room = total + n * 5 + 16
+    var p = grow(&b, room)
+    var at = start
+    let s = unsafe { bytesAt(c.data) }
+    let fixed = c.valueType.kind == Kind.fixedString
+    let w = c.valueType.width
+    var prev = 0
+    for i in 0..<n {
+        let a = if fixed { i * w } else { prev }
+        let e = if fixed { (i + 1) * w } else { c.ends[i] }
+        prev = e
+        var len = e - a
+        if at + len + 10 > b.count {
+            p = grow(&b, len + 10 + b.count)
+        }
+        unsafe {
+            while len >= 128 {
+                st8(p + at, (len & 127) | 128)
+                at += 1
+                len = len >> 7
+            }
+            st8(p + at, len)
+            at += 1
+            if e > a {
+                raw.copy(p + at, s + a, e - a)
+            }
+        }
+        at += e - a
+    }
+    b.truncate(at)
+}
+
+/// The integers of a column of strings written to an integer type: enum names, IPv4
+/// addresses, decimal and integer text.
+fun intsFromText(c: Column, t: ColType) -> Result[[Int], ChError] {
+    var out = List.filled(c.rows, 0)
+    for i in 0..<c.rows {
+        let (a, e) = strRange(c, i)
+        let s = unsafe { textAt(bytesAt(c.data) + a, e - a) } ?? ""
+        let v: Int? = when t.kind {
+            .enum8 | .enum16 -> t.enumValue(s)
+            .ipv4 -> ipv4FromText(s)
+            .decimal -> decimalFromText(s, t.scale)
+            .bool -> if s == "true" || s == "1" { some(1) } else if s == "false" || s == "0" { some(0) } else { nil }
+            .date | .date32 -> dayFromText(s)
+            else -> s.parseInt().ok()
+        }
+        let x = v else { return err(mismatch(c, t, "row {i}: `{s}`")) }
+        out[i] = x
+    }
+    ok(out)
+}
+
+fun ipv4FromText(s: String) -> Int? {
+    let parts = s.split(".")
+    if parts.count != 4 {
+        return nil
+    }
+    var v = 0
+    for p in parts {
+        let x = p.parseInt().ok() else { return nil }
+        if x < 0 || x > 255 {
+            return nil
+        }
+        v = (v << 8) | x
+    }
+    some(v)
+}
+
+fun dayFromText(s: String) -> Int? {
+    let parts = s.split("-")
+    if parts.count != 3 {
+        return nil
+    }
+    let y = parts[0].parseInt().ok() else { return nil }
+    let m = parts[1].parseInt().ok() else { return nil }
+    let d = parts[2].parseInt().ok() else { return nil }
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return nil
+    }
+    some(date.daysFromCivil(y, m, d))
+}
+
+/// The unscaled number of decimal text `s` at `scale` (`"1.5"` at scale 2 is 150).
+fun decimalFromText(s: String, scale: Int) -> Int? {
+    let t = s.trim()
+    let neg = t.startsWith("-")
+    let body = if neg || t.startsWith("+") { t[1:t.count] } else { t }
+    let parts = body.split(".")
+    if parts.count > 2 || body.isEmpty {
+        return nil
+    }
+    var frac = if parts.count == 2 { parts[1] } else { "" }
+    if frac.count > scale {
+        return nil
+    }
+    while frac.count < scale {
+        frac = frac + "0"
+    }
+    let digits = parts[0] + frac
+    for ch in digits.chars() {
+        if !ch.isAsciiDigit() {
+            return nil
+        }
+    }
+    let v = (if digits.isEmpty { "0" } else { digits }).parseInt().ok() else { return nil }
+    some(if neg { -v } else { v })
+}
+
+/// The bytes on the wire of a wide value written as text (a UUID, an IPv6 address, a big
+/// integer or decimal).
+fun wideFromText(s: String, t: ColType) -> [UInt8]? {
+    when t.kind {
+        .uuid -> {
+            let u = uuid.parse(s) else { return nil }
+            let canon = u.bytes()
+            var out = List.filled(16, UInt8(0))
+            for k in 0..<8 {
+                out[k] = canon[7 - k]
+                out[8 + k] = canon[15 - k]
+            }
+            some(out)
+        }
+        .ipv6 -> ipv6FromText(s)
+        else -> {
+            // a big integer or decimal: digits to little-endian bytes
+            let digitsText = if t.kind == Kind.decimal {
+                let v = decimalDigits(s, t.scale) else { return nil }
+                v
+            } else {
+                s.trim()
+            }
+            bigFromText(digitsText, t.fixedWidth)
+        }
+    }
+}
+
+/// The digits of decimal text at `scale`, without the point (`"-1.5"` at 2 is `"-150"`).
+fun decimalDigits(s: String, scale: Int) -> String? {
+    let t = s.trim()
+    let neg = t.startsWith("-")
+    let body = if neg || t.startsWith("+") { t[1:t.count] } else { t }
+    let parts = body.split(".")
+    if parts.count > 2 || body.isEmpty {
+        return nil
+    }
+    var frac = if parts.count == 2 { parts[1] } else { "" }
+    if frac.count > scale {
+        return nil
+    }
+    while frac.count < scale {
+        frac = frac + "0"
+    }
+    some((if neg { "-" } else { "" }) + parts[0] + frac)
+}
+
+/// The `w` little-endian bytes (two's complement) of an integer written in decimal.
+fun bigFromText(s: String, w: Int) -> [UInt8]? {
+    let neg = s.startsWith("-")
+    let digits = if neg || s.startsWith("+") { s[1:s.count] } else { s }
+    if digits.isEmpty {
+        return nil
+    }
+    // 32-bit limbs, least significant first
+    var limbs = List.filled(w / 4, 0)
+    for ch in digits.chars() {
+        if !ch.isAsciiDigit() {
+            return nil
+        }
+        var carry = ch.digitToInt(10) ?? 0
+        for j in 0..<limbs.count {
+            let v = limbs[j] * 10 + carry
+            limbs[j] = v & 0xffffffff
+            carry = v >> 32
+        }
+        if carry != 0 {
+            return nil
+        }
+    }
+    if neg {
+        var carry = 1
+        for j in 0..<limbs.count {
+            let v = (limbs[j] ^ 0xffffffff) + carry
+            limbs[j] = v & 0xffffffff
+            carry = v >> 32
+        }
+    }
+    var out = List.filled(w, UInt8(0))
+    for j in 0..<limbs.count {
+        for q in 0..<4 {
+            out[4 * j + q] = UInt8((limbs[j] >> (8 * q)) & 255)
+        }
+    }
+    some(out)
+}
+
+fun ipv6FromText(s: String) -> [UInt8]? {
+    var out = List.filled(16, UInt8(0))
+    if let some(v4) = ipv4FromText(s) {
+        out[10] = 255
+        out[11] = 255
+        out[12] = UInt8((v4 >> 24) & 255)
+        out[13] = UInt8((v4 >> 16) & 255)
+        out[14] = UInt8((v4 >> 8) & 255)
+        out[15] = UInt8(v4 & 255)
+        return some(out)
+    }
+    // a dotted IPv4 part at the end (`::ffff:1.2.3.4`) is two groups
+    var text = s
+    if s.contains(".") {
+        let cs = s.chars()
+        var k = cs.count - 1
+        while k >= 0 && cs[k] != ':' {
+            k -= 1
+        }
+        if k < 0 {
+            return nil
+        }
+        let v4 = ipv4FromText(s[k + 1:s.count]) else { return nil }
+        text = "{s[0:k + 1]}{hex4((v4 >> 16) & 0xffff)}:{hex4(v4 & 0xffff)}"
+    }
+    let halves = text.split("::")
+    if halves.count > 2 {
+        return nil
+    }
+    fun groups(part: String) -> [Int]? {
+        if part.isEmpty {
+            return some([])
+        }
+        var gs: [Int] = []
+        for g in part.split(":") {
+            if g.isEmpty || g.count > 4 {
+                return nil
+            }
+            var v = 0
+            for ch in g.chars() {
+                let d = ch.digitToInt(16) else { return nil }
+                v = v * 16 + d
+            }
+            gs.append(v)
+        }
+        some(gs)
+    }
+    let head = groups(halves[0]) else { return nil }
+    let tail = if halves.count == 2 { groups(halves[1]) ?? [-1] } else { [] }
+    if tail.contains(-1) || head.count + tail.count > 8 || (halves.count == 1 && head.count != 8) {
+        return nil
+    }
+    var gs = head
+    for _ in 0..<(8 - head.count - tail.count) {
+        gs.append(0)
+    }
+    gs.addAll(tail)
+    for k in 0..<8 {
+        out[2 * k] = UInt8((gs[k] >> 8) & 255)
+        out[2 * k + 1] = UInt8(gs[k] & 255)
+    }
+    some(out)
+}
+
+/// Writes a `LowCardinality(T)` column: a dictionary of the distinct values, then each row's
+/// index (one byte while the dictionary is under 256 entries, and so on).
+fun writeLowCardinality(inout b: [UInt8], t: ColType, c0: Column) -> Result[(), ChError] {
+    let n = c0.rows
+    if n == 0 {
+        return ok(())
+    }
+    let c = if c0.valueType.kind == Kind.lowCardinality { expand(c0) } else { c0 }
+    let nullable = t.elems[0].kind == Kind.nullable
+    let dt = dictType(t)
+    var keys = List.filled(n, 0)
+    var dict: Column = Column()
+    if hasStrings(c) {
+        var index: [String: Int] = [:]
+        var values: [String] = []
+        if nullable {
+            // index 0 is null
+            values.append("")
+        }
+        for i in 0..<n {
+            if nullable && c.isNull(i) {
+                keys[i] = 0
+                continue
+            }
+            let (a, e) = strRange(c, i)
+            let s = unsafe { textAt(bytesAt(c.data) + a, e - a) } ?? ""
+            if let some(k) = index.get(s) {
+                keys[i] = k
+            } else {
+                let k = values.count
+                index[s] = k
+                values.append(s)
+                keys[i] = k
+            }
+        }
+        dict = Column.ofStrings("", values)
+    } else if c.ints.count == n {
+        var index: [Int: Int] = [:]
+        var values: [Int] = []
+        if nullable {
+            values.append(0)
+        }
+        for i in 0..<n {
+            if nullable && c.isNull(i) {
+                continue
+            }
+            let v = c.ints[i]
+            if let some(k) = index.get(v) {
+                keys[i] = k
+            } else {
+                let k = values.count
+                index[v] = k
+                values.append(v)
+                keys[i] = k
+            }
+        }
+        dict = Column.ofInts("", values)
+    } else if c.floats.count == n {
+        var index: [String: Int] = [:]
+        var values: [Double] = []
+        if nullable {
+            values.append(0.0)
+        }
+        for i in 0..<n {
+            if nullable && c.isNull(i) {
+                continue
+            }
+            let v = c.floats[i]
+            let key = "{v}"
+            if let some(k) = index.get(key) {
+                keys[i] = k
+            } else {
+                let k = values.count
+                index[key] = k
+                values.append(v)
+                keys[i] = k
+            }
+        }
+        dict = Column.ofFloats("", values)
+    } else {
+        return err(mismatch(c, t, "it has no values"))
+    }
+    let size = dict.rows
+    let keyType = if size <= 256 { 0 } else if size <= 65536 { 1 } else if size <= 4294967296 { 2 } else { 3 }
+    // HasAdditionalKeys | NeedUpdateDictionary, and the width of the keys
+    putI64(&b, keyType | 512 | 1024)
+    putI64(&b, size)
+    writeData(&b, dt, dict)?
+    putI64(&b, n)
+    let w = 1 << keyType
+    let start = b.count
+    let p = grow(&b, n * w) + start
+    unsafe {
+        for i in 0..<n {
+            let v = keys[i]
+            if w == 1 {
+                st8(p + i, v)
+            } else if w == 2 {
+                st16(p + 2 * i, v)
+            } else if w == 4 {
+                st32(p + 4 * i, v)
+            } else {
+                st64(p + 8 * i, v)
+            }
+        }
+    }
+    ok(())
+}
+
+/// `a / b` rounded down (for times before 1970).
+fun floorDiv(a: Int, b: Int) -> Int {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}

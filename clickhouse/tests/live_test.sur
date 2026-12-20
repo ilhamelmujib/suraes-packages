@@ -1,0 +1,352 @@
+// Against a running server: CLICKHOUSE_ADDR=127.0.0.1:19000 CLICKHOUSE_PASSWORD=… suraes test
+// (the test server of .ci/check.sh is the docker container `suraes-clickhouse`). Without
+// CLICKHOUSE_ADDR every test here passes without doing anything. Tables are named
+// `suraes_test_…` and dropped at the end of each test. The TLS test runs when
+// CLICKHOUSE_TLS_ADDR (the server's port 9440) and CLICKHOUSE_TLS_CA (a PEM file of the
+// certificate that signed the server's) are set.
+import std.env
+import std.crypto
+import lib as clickhouse
+import lib.{Options, Column, Block, ChError}
+
+fun opts(compress: Bool = false) -> Options? {
+    let addr = env.var("CLICKHOUSE_ADDR") else { return nil }
+    some(Options(addr=addr, password=env.var("CLICKHOUSE_PASSWORD") ?? "", compress=compress))
+}
+
+fun tableName() -> String = "suraes_test_{crypto.hex(crypto.randomBytes(6))}"
+
+@test
+fun connectsAndPings() {
+    let o = opts() else { return }
+    let c = clickhouse.dial(o).unwrap()
+    c.ping().unwrap()
+    assert(c.server.major >= 22, "a recent server")
+    assert(c.revision == clickhouse.REVISION, "the full revision")
+    c.close()
+}
+
+@test
+fun queriesOverTls() {
+    let o0 = opts(compress=true) else { return }
+    let addr = env.var("CLICKHOUSE_TLS_ADDR") else { return }
+    let ca = env.var("CLICKHOUSE_TLS_CA") else { return }
+    var o = o0
+    o.addr = addr
+    o.tls = true
+    o.tlsRoots = ca
+    let c = clickhouse.dial(o).unwrap()
+    let b = c.query("SELECT number, toString(number) FROM numbers(200000)").unwrap()
+    assertEq(b.rows, 200000)
+    assertEq(b.columns[1].stringAt(199999), "199999")
+    c.close()
+    // the system's roots do not trust a certificate of our own
+    var o2 = o
+    o2.tlsRoots = ""
+    assert(clickhouse.dial(o2).isErr(), "refused an unknown certificate")
+    // nor does a plain connection get an answer on the TLS port
+    var o3 = o
+    o3.tls = false
+    o3.connectTimeout = 3.0
+    o3.readTimeout = 3.0
+    assert(clickhouse.dial(o3).isErr(), "no plain handshake on the TLS port")
+}
+
+@test
+fun wrongPasswordIsAnError() {
+    let o0 = opts() else { return }
+    var o = o0
+    o.password = "not the password"
+    when clickhouse.dial(o) {
+        ok(_) -> panic("connected with a wrong password")
+        err(e) -> assertEq(e.code(), 516)
+    }
+}
+
+@test
+fun readsQueryResults() {
+    for compress in [false, true] {
+        let o = opts(compress) else { return }
+        let c = clickhouse.dial(o).unwrap()
+        let b = c.query("SELECT number AS n, toString(number) AS s, number / 2 AS h FROM system.numbers LIMIT 5").unwrap()
+        assertEq(b.rows, 5)
+        assertEq(b.names(), ["n", "s", "h"])
+        assertEq(b.columns[0].ints, [0, 1, 2, 3, 4])
+        assertEq(b.columns[1].stringAt(3), "3")
+        assertEq(b.columns[2].doubleAt(3), 1.5)
+        // a result of many blocks, merged
+        let big = c.query("SELECT number, toString(number) FROM numbers(300000)", settings=["max_block_size": "65536"]).unwrap()
+        assertEq(big.rows, 300000)
+        assertEq(big.columns[0].ints[299999], 299999)
+        assertEq(big.columns[1].stringAt(123456), "123456")
+        // no rows: the columns still come
+        let none = c.query("SELECT 1 AS one WHERE 0").unwrap()
+        assertEq(none.rows, 0)
+        assertEq(none.names(), ["one"])
+        c.close()
+    }
+}
+
+@test
+fun streamsBlocks() {
+    let o = opts(true) else { return }
+    let c = clickhouse.dial(o).unwrap()
+    var sum = 0
+    var blocks = 0
+    c.stream("SELECT number FROM numbers(1000000)", settings=["max_block_size": "100000"]) { b ->
+        for v in b.columns[0].ints {
+            sum += v
+        }
+        blocks += 1
+        ok(())
+    }.unwrap()
+    assertEq(sum, 499999500000)
+    assert(blocks >= 10, "several blocks")
+    assertEq(c.summary.readRows, 1000000)
+    // an error from the callback cancels the query, and the connection still works
+    var seen = 0
+    let r = c.stream("SELECT number FROM system.numbers", settings=["max_block_size": "1000"]) { b ->
+        seen += b.rows
+        if seen >= 5000 { err(ChError.invalid("enough")) } else { ok(()) }
+    }
+    assertEq(r.isErr(), true)
+    c.ping().unwrap()
+    assertEq(c.query("SELECT 42").unwrap().columns[0].ints, [42])
+    c.close()
+}
+
+@test
+fun serverErrorsKeepTheConnection() {
+    let o = opts() else { return }
+    let c = clickhouse.dial(o).unwrap()
+    when c.query("SELECT * FROM no_such_table_here") {
+        ok(_) -> panic("no error")
+        err(e) -> {
+            assertEq(e.code(), 60)
+            assert(e.message().contains("no_such_table_here"), "names the table")
+        }
+    }
+    when c.query("SELEC 1") {
+        ok(_) -> panic("no error")
+        err(e) -> assertEq(e.code(), 62)
+    }
+    assertEq(c.query("SELECT 1").unwrap().rows, 1)
+    c.close()
+}
+
+@test
+fun unreadableTypesCloseTheConnection() {
+    let o = opts() else { return }
+    // a type this client cannot read, after a few rows of the answer have come
+    let sql = "SELECT number::Variant(UInt64, String) AS v FROM numbers(10)"
+    let c = clickhouse.dial(o).unwrap()
+    when c.query(sql) {
+        ok(_) -> panic("read a Variant")
+        err(e) -> {
+            assert(e.message().contains("Variant"), "names the type: {e.message()}")
+            assert(e.isFatal(), "fatal")
+        }
+    }
+    assert(c.isBroken(), "the rest of the answer is on the connection: closed")
+    c.close()
+    // a pool replaces the connection
+    let db = clickhouse.connect(o, size=1).unwrap()
+    assert(db.query(sql).isErr(), "an error")
+    assertEq(db.query("SELECT 1").unwrap().rows, 1)
+    assertEq(db.stats().opened, 2)
+    db.close()
+}
+
+@test
+fun parametersAndSettings() {
+    let o = opts() else { return }
+    let c = clickhouse.dial(o).unwrap()
+    let b = c.query("SELECT \{a:UInt32\} + 1 AS x, \{s:String\} AS s", params=["a": "41", "s": "it's \\ fine"]).unwrap()
+    assertEq(b.columns[0].ints, [42])
+    assertEq(b.columns[1].stringAt(0), "it's \\ fine")
+    let m = c.query("SELECT getSetting('max_threads')", settings=["max_threads": "3"]).unwrap()
+    assertEq(m.columns[0].text(0), "3")
+    assert(c.query("SELECT 1", settings=["no_such_setting_at_all": "1"]).isErr(), "an unknown setting")
+    c.close()
+}
+
+@test
+fun insertsEveryType() {
+    for compress in [false, true] {
+        let o = opts(compress) else { return }
+        let c = clickhouse.dial(o).unwrap()
+        let t = tableName()
+        c.exec("""
+            CREATE TABLE {t} (
+                i8 Int8, u64 UInt64, i32 Int32, f32 Float32, f64 Float64, b Bool,
+                s String, fs FixedString(3), lc LowCardinality(String), lcn LowCardinality(Nullable(String)),
+                d Date, d32 Date32, dt DateTime('UTC'), dt64 DateTime64(3, 'UTC'),
+                dec Decimal(18, 4), dec128 Decimal(38, 10), i128 Int128, u256 UInt256,
+                uuid UUID, ip4 IPv4, ip6 IPv6, e Enum8('red' = 1, 'green' = 2),
+                n Nullable(Int64), ns Nullable(String),
+                arr Array(UInt32), arrs Array(Nullable(String)), m Map(String, UInt64), tup Tuple(UInt8, String),
+                nested Array(Array(String))
+            ) ENGINE = Memory
+            """).unwrap()
+        defer {
+            let _ = c.exec("DROP TABLE IF EXISTS {t}")
+        }
+        let b = Block.of([
+            Column.ofInts("i8", [-128, 127]),
+            Column.ofInts("u64", [0, -1]),
+            Column.ofInts("i32", [-2147483648, 2147483647]),
+            Column.ofFloats("f32", [1.5, -0.25]),
+            Column.ofFloats("f64", [3.141592653589793, -1e300]),
+            Column.ofBools("b", [true, false]),
+            Column.ofStrings("s", ["hello", "wörld"]),
+            Column.ofStrings("fs", ["ab", "xyz"]),
+            Column.ofStrings("lc", ["one", "one"]),
+            Column.nullable(Column.ofStrings("lcn", ["x", ""]), [false, true]),
+            Column.ofStrings("d", ["2024-02-29", "1970-01-01"]),
+            Column.ofInts("d32", [-1, 50000]),
+            Column.ofInts("dt", [1700000000, 0]),
+            Column.ofInts("dt64", [1700000000123, -1]),
+            Column.ofStrings("dec", ["12.3456", "-0.0001"]),
+            Column.ofStrings("dec128", ["-1234567890.0123456789", "0"]),
+            Column.ofStrings("i128", ["-170141183460469231731687303715884105728", "42"]),
+            Column.ofStrings("u256", ["115792089237316195423570985008687907853269984665640564039457584007913129639935", "1"]),
+            Column.ofStrings("uuid", ["61f0c404-5cb3-11e7-907b-a6006ad3dba0", "00000000-0000-0000-0000-000000000001"]),
+            Column.ofStrings("ip4", ["10.0.0.1", "255.255.255.255"]),
+            Column.ofStrings("ip6", ["2001:db8::ff00:42:8329", "::1"]),
+            Column.ofStrings("e", ["green", "red"]),
+            Column.nullable(Column.ofInts("n", [7, 0]), [false, true]),
+            Column.nullable(Column.ofStrings("ns", ["", "z"]), [true, false]),
+            Column.array("arr", Column.ofInts("", [1, 2, 3]), [3, 0]),
+            Column.array("arrs", Column.nullable(Column.ofStrings("", ["a", ""]), [false, true]), [1, 1]),
+            Column.map("m", Column.ofStrings("", ["k", "v", "w"]), Column.ofInts("", [1, 2, 3]), [1, 2]),
+            Column.tuple("tup", [Column.ofInts("", [1, 2]), Column.ofStrings("", ["p", "q"])]),
+            Column.array("nested", Column.array("", Column.ofStrings("", ["a", "b", "c"]), [2, 0, 1]), [2, 1]),
+        ])
+        c.insert(t, b).unwrap()
+        // read back as the server writes them
+        let text = c.query("SELECT * FROM {t} ORDER BY i8 FORMAT TabSeparated").unwrap()
+        let got = c.query("SELECT * FROM {t} ORDER BY i8").unwrap()
+        assertEq(got.rows, 2)
+        // the server's own text of each value, compared with ours
+        let cols = got.names().map { "toString({it})" }.join(", ")
+        let theirs = c.query("SELECT {cols} FROM {t} ORDER BY i8").unwrap()
+        for j in 0..<got.columns.count {
+            let name = got.columns[j].name
+            if name == "f64" || name == "f32" || name == "tup" || name == "nested" || name == "m" || name == "arrs" || name == "arr" || name == "lcn" || name == "n" || name == "ns" {
+                continue
+            }
+            for i in 0..<2 {
+                assertEq((name, got.columns[j].text(i)), (name, theirs.columns[j].stringAt(i)))
+            }
+        }
+        let g = got
+        assertEq(g.column("f64").unwrap().floats, [3.141592653589793, -1e300])
+        assertEq(g.column("f32").unwrap().floats, [1.5, -0.25])
+        assert(!g.column("n").unwrap().isNull(0) && g.column("n").unwrap().isNull(1), "a null number")
+        assertEq(g.column("n").unwrap().intAt(0), 7)
+        assertEq(g.column("arr").unwrap().text(0), "[1,2,3]")
+        assertEq(g.column("arr").unwrap().text(1), "[]")
+        assertEq(g.column("arrs").unwrap().text(0), "['a']")
+        assertEq(g.column("arrs").unwrap().text(1), "[NULL]")
+        assertEq(g.column("m").unwrap().text(1), "\{'v':2,'w':3\}")
+        assertEq(g.column("tup").unwrap().text(0), "(1,'p')")
+        assertEq(g.column("nested").unwrap().text(0), "[['a','b'],[]]")
+        assertEq(g.column("nested").unwrap().text(1), "[['c']]")
+        assert(g.column("lcn").unwrap().isNull(1), "a null in a dictionary")
+        assertEq(g.column("lcn").unwrap().stringAt(0), "x")
+        assert(g.column("ns").unwrap().isNull(0), "a null string")
+        assertEq(text.rows, 2)
+        // a block read from the server goes back in as it is
+        let t2 = tableName()
+        c.exec("CREATE TABLE {t2} AS {t}").unwrap()
+        c.insert(t2, got).unwrap()
+        let again = c.query("SELECT count() FROM {t2} WHERE s = 'wörld' AND lc = 'one' AND isNull(lcn)").unwrap()
+        assertEq(again.columns[0].ints, [1])
+        c.exec("DROP TABLE {t2}").unwrap()
+        c.close()
+    }
+}
+
+@test
+fun insertErrors() {
+    let o = opts() else { return }
+    let c = clickhouse.dial(o).unwrap()
+    let t = tableName()
+    c.exec("CREATE TABLE {t} (a UInt8, s String) ENGINE = Memory").unwrap()
+    defer {
+        let _ = c.exec("DROP TABLE IF EXISTS {t}")
+    }
+    // a column the table does not have
+    let e1 = c.insert(t, Block.of([Column.ofInts("zz", [1])]))
+    assert(e1.isErr(), "unknown column")
+    // a column that does not fit
+    let e2 = c.insert(t, Block.of([Column.ofFloats("s", [1.0])]))
+    assert(e2.isErr(), "floats into a string")
+    // the connection still works, and nothing was stored
+    assertEq(c.query("SELECT count() FROM {t}").unwrap().columns[0].ints, [0])
+    // a missing table
+    let e3 = c.insert("no_such_table_x", Block.of([Column.ofInts("a", [1])]))
+    assertEq(e3.isErr(), true)
+    c.insert(t, Block.of([Column.ofInts("a", [5]), Column.ofStrings("s", ["ok"])])).unwrap()
+    assertEq(c.query("SELECT a, s FROM {t}").unwrap().rowText(0), "5\tok")
+    c.close()
+}
+
+@test
+fun insertsManyBlocks() {
+    let o = opts(true) else { return }
+    let c = clickhouse.dial(o).unwrap()
+    let t = tableName()
+    c.exec("CREATE TABLE {t} (id UInt64, name String) ENGINE = Memory").unwrap()
+    defer {
+        let _ = c.exec("DROP TABLE IF EXISTS {t}")
+    }
+    var k = 0
+    c.insertStream(t, ["id", "name"]) {
+        if k == 10 {
+            nil
+        } else {
+            var ids: [Int] = []
+            var names: [String] = []
+            for i in 0..<100000 {
+                ids.append(k * 100000 + i)
+                names.append("n{i}")
+            }
+            k += 1
+            some(Block.of([Column.ofInts("id", ids), Column.ofStrings("name", names)]))
+        }
+    }.unwrap()
+    let r = c.query("SELECT count(), sum(id), uniqExact(name) FROM {t}").unwrap()
+    assertEq(r.columns[0].ints, [1000000])
+    assertEq(r.columns[1].ints, [499999500000])
+    assertEq(r.columns[2].ints, [100000])
+    c.close()
+}
+
+@test
+fun poolSharedByTasks() {
+    let o = opts() else { return }
+    let db = clickhouse.connect(o, size=4).unwrap()
+    let t = tableName()
+    db.exec("CREATE TABLE {t} (task UInt32, n UInt32) ENGINE = Memory").unwrap()
+    scope {
+        for k in 0..<16 {
+            spawn {
+                for j in 0..<10 {
+                    db.insert(t, Block.of([Column.ofInts("task", [k]), Column.ofInts("n", [j])])).unwrap()
+                    let r = db.query("SELECT {k} + {j}").unwrap()
+                    assertEq(r.columns[0].intAt(0), k + j)
+                }
+            }
+        }
+    }
+    assertEq(db.query("SELECT count() FROM {t}").unwrap().columns[0].ints, [160])
+    let s = db.stats()
+    assert(s.opened <= 4, "at most four connections")
+    // a bad query leaves the connection in the pool
+    assert(db.query("SELECT nope").isErr(), "an error")
+    db.ping().unwrap()
+    db.exec("DROP TABLE {t}").unwrap()
+    db.close()
+    assert(db.ping().isErr(), "closed")
+}

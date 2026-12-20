@@ -1,0 +1,498 @@
+//! The bytes of the native protocol: variable-length integers, strings, little-endian
+//! numbers; the connection, read through a buffer; and the compressed frames (a CityHash128
+//! checksum, a method byte, two sizes, an LZ4 block).
+
+import std.net
+import std.time
+import std.tls
+import std.unsafe as mem
+import errors.{ChError}
+import city
+import lz4
+import raw
+import raw.{bytesAt, ld8, ld32, ld64, st8, st32, st64, grow}
+
+/// The most bytes of data one frame holds (ClickHouse's `max_compress_block_size`).
+public const FRAME_DATA = 1048576
+const FRAME_HEADER = 25
+const METHOD_LZ4 = 0x82
+const METHOD_NONE = 0x02
+/// The largest frame accepted (ClickHouse refuses bigger ones too).
+const MAX_FRAME = 1073741824
+
+@extern("sr_str_addr")
+unsafe fun strAddr(s: String) -> Int
+
+@extern("sr_str_from_utf8")
+unsafe fun strFromUtf8(p: Int, n: Int) -> Int
+
+// ---------- writing ----------
+
+public fun putU8(inout b: [UInt8], v: Int) {
+    b.append(UInt8(v & 255))
+}
+
+public fun putUvarint(inout b: [UInt8], v0: Int) {
+    var v = v0
+    // (a negative number is written as its unsigned 64 bits)
+    var k = 0
+    while k < 9 && (v < 0 || v >= 128) {
+        b.append(UInt8((v & 127) | 128))
+        v = (v >> 7) & (Int.MAX >> 6)
+        k += 1
+    }
+    b.append(UInt8(v & 255))
+}
+
+public fun putI32(inout b: [UInt8], v: Int) {
+    b.append(UInt8(v & 255))
+    b.append(UInt8((v >> 8) & 255))
+    b.append(UInt8((v >> 16) & 255))
+    b.append(UInt8((v >> 24) & 255))
+}
+
+public fun putI64(inout b: [UInt8], v: Int) {
+    let at = b.count
+    let p = grow(&b, 8)
+    unsafe { st64(p + at, v) }
+}
+
+public fun putBool(inout b: [UInt8], v: Bool) {
+    b.append(if v { 1 } else { 0 })
+}
+
+/// A string: its length in bytes, then its bytes.
+public fun putStr(inout b: [UInt8], s: String) {
+    let n = unsafe { ld64(strAddr(s)) }
+    putUvarint(&b, n)
+    putRaw(&b, s)
+}
+
+/// The bytes of `s`, without a length.
+public fun putRaw(inout b: [UInt8], s: String) {
+    let n = unsafe { ld64(strAddr(s)) }
+    if n == 0 {
+        return
+    }
+    let at = b.count
+    let p = grow(&b, n)
+    unsafe { raw.copy(p + at, strAddr(s) + 8, n) }
+}
+
+/// The number of bytes of `s` (UTF-8).
+public fun byteCount(s: String) -> Int = unsafe { ld64(strAddr(s)) }
+
+/// The text of `n` bytes at address `p`, or `nil` when they are not UTF-8.
+public unsafe fun textAt(p: Int, n: Int) -> String? {
+    let s = strFromUtf8(p, n)
+    if s == 0 {
+        return nil
+    }
+    some(mem.transmute[String](s))
+}
+
+/// Compresses `src[from..<to]` into frames of at most [FRAME_DATA] bytes of data each, on
+/// the end of `out`.
+public fun putFrames(src: [UInt8], from: Int, to: Int, inout out: [UInt8], inout tab: lz4.Table) {
+    // the room for the worst case at once, not frame by frame
+    let frames = (to - from + FRAME_DATA - 1) / FRAME_DATA
+    out.reserveCapacity(out.count + lz4.bound(to - from) + frames * (FRAME_HEADER + 64))
+    var at = from
+    while at < to {
+        let end = (at + FRAME_DATA).min(to)
+        let start = out.count
+        let _ = grow(&out, FRAME_HEADER)
+        let n = lz4.compress(src, at, end, &out, &tab)
+        let p = unsafe { bytesAt(out) }
+        unsafe {
+            st8(p + start + 16, METHOD_LZ4)
+            st32(p + start + 17, n + 9)
+            st32(p + start + 21, end - at)
+            let h = city.hashAt(p + start + 16, n + 9)
+            st64(p + start, h.lo)
+            st64(p + start + 8, h.hi)
+        }
+        at = end
+    }
+}
+
+// ---------- the connection ----------
+
+/// The socket and the TLS session over it.
+public class Io {
+    conn: net.Conn? = nil
+    sec: tls.TlsConn? = nil
+
+    public fun write(bytes: [UInt8]) -> Result[(), Error] {
+        when self.sec {
+            some(t) -> t.write(bytes)
+            nil -> when self.conn {
+                some(c) -> c.write(bytes)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    public fun readInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] {
+        when self.sec {
+            some(t) -> t.readInto(&buf, max=max)
+            nil -> when self.conn {
+                some(c) -> c.readInto(&buf, max=max)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    public fun tryReadInto(inout buf: [UInt8], max: Int) -> Result[Int?, Error] {
+        when self.sec {
+            some(t) -> t.tryReadInto(&buf, max=max)
+            nil -> when self.conn {
+                some(c) -> c.tryReadInto(&buf, max=max)
+                nil -> err(Error.msg("not connected"))
+            }
+        }
+    }
+
+    public fun setTimeout(s: Double) {
+        when self.sec {
+            some(t) -> t.setTimeout(s)
+            nil -> if let some(c) = self.conn {
+                c.setTimeout(s)
+            }
+        }
+    }
+
+    public fun shutdown() {
+        if let some(c) = self.conn {
+            c.shutdown()
+        }
+    }
+
+    public fun close() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> {}
+        }
+        if let some(c) = self.conn {
+            c.close()
+        }
+        self.sec = nil
+        self.conn = nil
+    }
+}
+
+/// Reads the connection through a buffer. While a block that the server compressed is
+/// read, [buf] holds its decompressed bytes and [side] the bytes from the socket.
+/// Room past the end of the bytes in a buffer: the decoders read up to 16 bytes past what
+/// they use, and LZ4 writes up to 32.
+const PAD = 64
+
+/// `b` when it has room for `want` bytes, else a bigger list with the first `used` bytes
+/// of `b`.
+fun roomy(b: [UInt8], used: Int, want: Int) -> [UInt8] {
+    if b.count >= want {
+        return b
+    }
+    let nb = List.filled((b.count * 2).max(want).max(65536), UInt8(0))
+    if used > 0 {
+        unsafe { raw.copy(bytesAt(nb), bytesAt(b), used) }
+    }
+    nb
+}
+
+public class In {
+    public io: Io = Io()
+    /// the bytes being read: [pos] up to [end] (the list is room, its length is not the end)
+    public buf: [UInt8] = []
+    public pos: Int = 0
+    public end: Int = 0
+    /// while compressed: the bytes from the socket, [spos] up to [send]
+    side: [UInt8] = []
+    spos: Int = 0
+    send: Int = 0
+    zipped: Bool = false
+    readSize: Int = 65536
+    /// how long a read looks for an answer before its thread sleeps (0: never looks)
+    public spin: Double = 0.0
+    /// whether the next read waits for the answer to a request just sent
+    public awaiting: Bool = false
+    /// why the connection broke, `""` while it works
+    public broken: String = ""
+
+    fun fail(m: String) -> ChError {
+        if self.broken == "" {
+            self.broken = m
+        }
+        self.io.close()
+        if m.contains("timed out") { ChError.timeout(m) } else { ChError.io(m) }
+    }
+
+    /// Reads more bytes from the socket onto the end of [buf] (of [side] when `toSide`).
+    ///
+    /// The buffers are only written through their addresses, never grown in place: a list
+    /// kept in a field may have a second reference while a call borrows it, and growing it
+    /// would copy all of it on every read.
+    fun fill(toSide: Bool) -> Result[(), ChError] {
+        if self.broken != "" {
+            return err(ChError.io(self.broken))
+        }
+        var chunk: [UInt8] = []
+        // an answer that comes within microseconds is taken without the thread going to
+        // sleep and waking up again, which takes longer than the answer
+        let looked = self.awaiting && self.spin > 0.0
+        self.awaiting = false
+        var got = false
+        if looked {
+            let until = time.now() + self.spin
+            loop {
+                when self.io.tryReadInto(&chunk, self.readSize) {
+                    ok(some(0)) -> return err(self.fail("the server closed the connection"))
+                    ok(some(_)) -> {
+                        got = true
+                        break
+                    }
+                    ok(nil) -> {}
+                    err(e) -> return err(self.fail(e.message()))
+                }
+                if time.now() >= until {
+                    break
+                }
+            }
+        }
+        if !got {
+            let slept = time.now()
+            let n = when self.io.readInto(&chunk, self.readSize) {
+                ok(n) -> n
+                err(e) -> return err(self.fail(e.message()))
+            }
+            if n == 0 {
+                return err(self.fail("the server closed the connection"))
+            }
+            if looked {
+                let waited = time.now() - slept
+                self.spin = if waited < 0.0003 { (waited * 2.0 + self.spin).min(0.0002) } else { self.spin * 0.5 }
+            }
+        }
+        let n = chunk.count
+        // reads grow while the results are big
+        if n == self.readSize && self.readSize < 4194304 {
+            self.readSize *= 4
+        }
+        if toSide {
+            if self.side.count < self.send + n + PAD {
+                self.side = roomy(self.side, self.send, self.send + n + PAD)
+            }
+            unsafe { raw.copy(bytesAt(self.side) + self.send, bytesAt(chunk), n) }
+            self.send += n
+        } else {
+            if self.buf.count < self.end + n + PAD {
+                self.buf = roomy(self.buf, self.end, self.end + n + PAD)
+            }
+            unsafe { raw.copy(bytesAt(self.buf) + self.end, bytesAt(chunk), n) }
+            self.end += n
+        }
+        ok(())
+    }
+
+    /// Makes sure `n` bytes can be read at [pos].
+    public fun need(n: Int) -> Result[(), ChError] {
+        if self.end - self.pos >= n {
+            return ok(())
+        }
+        // the unread bytes to the start
+        let left = self.end - self.pos
+        if left > 0 && self.pos > 0 {
+            let p = unsafe { bytesAt(self.buf) }
+            unsafe { raw.copy(p, p + self.pos, left) }
+        }
+        self.pos = 0
+        self.end = left
+        if self.buf.count < n + PAD {
+            self.buf = roomy(self.buf, self.end, n + PAD)
+        }
+        while self.end < n {
+            if self.zipped {
+                self.frame()?
+            } else {
+                self.fill(false)?
+            }
+        }
+        ok(())
+    }
+
+    /// Makes sure `n` bytes from the socket can be read at [spos] (while compressed).
+    fun needSide(n: Int) -> Result[(), ChError] {
+        if self.send - self.spos >= n {
+            return ok(())
+        }
+        let left = self.send - self.spos
+        if left > 0 && self.spos > 0 {
+            let p = unsafe { bytesAt(self.side) }
+            unsafe { raw.copy(p, p + self.spos, left) }
+        }
+        self.spos = 0
+        self.send = left
+        while self.send < n {
+            self.fill(true)?
+        }
+        ok(())
+    }
+
+    /// Reads one compressed frame and puts its data on the end of [buf].
+    fun frame() -> Result[(), ChError] {
+        self.needSide(FRAME_HEADER)?
+        let sp = unsafe { bytesAt(self.side) }
+        let at = self.spos
+        let method = unsafe { ld8(sp + at + 16) }
+        let packed = unsafe { ld32(sp + at + 17) }
+        let size = unsafe { ld32(sp + at + 21) }
+        if packed < 9 || packed > MAX_FRAME || size > MAX_FRAME {
+            return err(self.protocolError("a compressed frame of {packed} bytes holding {size}"))
+        }
+        self.needSide(16 + packed)?
+        let p = unsafe { bytesAt(self.side) }
+        let a = self.spos
+        let h = unsafe { city.hashAt(p + a + 16, packed) }
+        if h.lo != unsafe { ld64(p + a) } || h.hi != unsafe { ld64(p + a + 8) } {
+            return err(self.protocolError("a compressed frame with a wrong checksum"))
+        }
+        if self.buf.count < self.end + size + PAD {
+            self.buf = roomy(self.buf, self.end, self.end + size + PAD)
+        }
+        let d = unsafe { bytesAt(self.buf) } + self.end
+        if method == METHOD_LZ4 {
+            if !unsafe { lz4.decompressAt(p + a + FRAME_HEADER, packed - 9, d, size) } {
+                return err(self.protocolError("a broken LZ4 block"))
+            }
+        } else if method == METHOD_NONE {
+            if packed - 9 != size {
+                return err(self.protocolError("an uncompressed frame of the wrong size"))
+            }
+            unsafe { raw.copy(d, p + a + FRAME_HEADER, size) }
+        } else {
+            return err(ChError.unsupported("compression method {method} (only LZ4)"))
+        }
+        self.end += size
+        self.spos = a + 16 + packed
+        ok(())
+    }
+
+    fun protocolError(m: String) -> ChError {
+        if self.broken == "" {
+            self.broken = m
+        }
+        self.io.close()
+        ChError.protocol(m)
+    }
+
+    /// Swaps the plain and the compressed buffers (with their positions).
+    fun swapSides() {
+        let b = self.buf
+        self.buf = self.side
+        self.side = b
+        let p = self.pos
+        self.pos = self.spos
+        self.spos = p
+        let e = self.end
+        self.end = self.send
+        self.send = e
+    }
+
+    /// From here on the bytes come from compressed frames.
+    public fun beginCompressed() {
+        if self.zipped {
+            return
+        }
+        self.swapSides()
+        self.pos = 0
+        self.end = 0
+        self.zipped = true
+    }
+
+    /// Back to the plain bytes of the socket, at the end of a compressed block.
+    public fun endCompressed() -> Result[(), ChError] {
+        if !self.zipped {
+            return ok(())
+        }
+        let left = self.end - self.pos
+        self.swapSides()
+        self.spos = 0
+        self.send = 0
+        self.zipped = false
+        if left != 0 {
+            return err(self.protocolError("{left} bytes left over after a compressed block"))
+        }
+        ok(())
+    }
+
+    public fun u8() -> Result[Int, ChError] {
+        self.need(1)?
+        let v = Int(self.buf[self.pos])
+        self.pos += 1
+        ok(v)
+    }
+
+    public fun boolean() -> Result[Bool, ChError] = ok(self.u8()? != 0)
+
+    public fun uvarint() -> Result[Int, ChError] {
+        var v = 0
+        var shift = 0
+        loop {
+            let b = self.u8()?
+            if shift == 63 && b > 1 {
+                return err(self.protocolError("a variable-length integer past 64 bits"))
+            }
+            v = v | ((b & 127) << shift)
+            if b < 128 {
+                return ok(v)
+            }
+            shift += 7
+            if shift > 63 {
+                return err(self.protocolError("a variable-length integer past 64 bits"))
+            }
+        }
+    }
+
+    public fun i32() -> Result[Int, ChError] {
+        self.need(4)?
+        let p = unsafe { bytesAt(self.buf) }
+        let v = unsafe { ld32(p + self.pos) }
+        self.pos += 4
+        ok(if v >= 2147483648 { v - 4294967296 } else { v })
+    }
+
+    public fun i64() -> Result[Int, ChError] {
+        self.need(8)?
+        let p = unsafe { bytesAt(self.buf) }
+        let v = unsafe { ld64(p + self.pos) }
+        self.pos += 8
+        ok(v)
+    }
+
+    /// A string; bytes that are not UTF-8 give `""`.
+    public fun str() -> Result[String, ChError] {
+        let n = self.uvarint()?
+        if n < 0 || n > MAX_FRAME {
+            return err(self.protocolError("a string of {n} bytes"))
+        }
+        self.need(n)?
+        let p = unsafe { bytesAt(self.buf) }
+        let s = unsafe { textAt(p + self.pos, n) } ?? ""
+        self.pos += n
+        ok(s)
+    }
+
+    /// Skips a string.
+    public fun skipStr() -> Result[(), ChError] {
+        let n = self.uvarint()?
+        if n < 0 || n > MAX_FRAME {
+            return err(self.protocolError("a string of {n} bytes"))
+        }
+        self.need(n)?
+        self.pos += n
+        ok(())
+    }
+}
+
+/// The address of a string's length word (its bytes follow, 8 bytes on).
+public fun strAddrOf(s: String) -> Int = unsafe { strAddr(s) }

@@ -1,0 +1,219 @@
+//! A pool of connections that tasks share (the design of the postgres package's pool: a slot
+//! per connection, taken with an atomic instruction, and a channel that hands a slot given
+//! back to a caller that waits for one).
+
+import std.task
+import std.task.{Mutex, Channel, Atomic}
+import std.time
+import errors.{ChError}
+import conn
+import conn.{Conn, Options, Block, Summary}
+
+class Slot {
+    c: Conn? = nil
+    opened: Double = 0.0
+    used: Double = 0.0
+}
+
+/// What a [Client] holds at one moment.
+public struct PoolStats {
+    /// the most connections
+    public size: Int
+    /// the connections open now, in use or not
+    public open: Int
+    /// the connections in a [Client.with] now
+    public inUse: Int
+    /// the connections opened since the client was made
+    public opened: Int
+    /// how many times a caller waited because every connection was in use
+    public waited: Int
+}
+
+/// Connections to one server, shared by the tasks of a program: each call takes a
+/// connection that is not in use (opening one when fewer than `size` are open), runs on
+/// it, and gives it back. Made by [connect].
+///
+/// A connection that broke, or that is older than `maxLifetime`, is replaced by a new one.
+/// A server exception (a bad query) leaves the connection in the pool.
+public class Client {
+    let opts: Options
+    let size: Int
+    let maxLifetime: Double
+    let waitTimeout: Double
+    let slots: [Mutex[Slot]]
+    let busy: [Atomic[Bool]]
+    let waiting: Atomic[Int] = Atomic(0)
+    let wake: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nOpen: Atomic[Int] = Atomic(0)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nWaited: Atomic[Int] = Atomic(0)
+
+    fun claim() -> Int {
+        for i in 0..<self.size {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    /// Gives slot `i` back: to a caller that waits (through [wake]), else to the free slots.
+    fun giveBack(i: Int) {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                break
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                self.wake.send(i)
+                return
+            }
+        }
+        let _ = self.busy[i].compareSwap(true, false)
+    }
+
+    fun stopWaiting() {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                self.giveBack(self.wake.receive() ?? 0)
+                return
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                return
+            }
+        }
+    }
+
+    fun acquire() -> Result[Int, ChError] {
+        let first = self.claim()
+        if first >= 0 {
+            return ok(first)
+        }
+        let _ = self.nWaited.add(1)
+        let _ = self.waiting.add(1)
+        let i = self.claim()
+        if i >= 0 || self.closed.load() {
+            self.stopWaiting()
+            return if i >= 0 { ok(i) } else { err(ChError.closed("the client is closed")) }
+        }
+        var got = -1
+        if self.waitTimeout <= 0.0 {
+            got = self.wake.receive() ?? -1
+        } else {
+            got = self.wake.receive(timeout=self.waitTimeout) ?? -1
+            if got < 0 {
+                self.stopWaiting()
+                return err(ChError.timeout("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+            }
+        }
+        if self.closed.load() {
+            self.giveBack(got)
+            return err(ChError.closed("the client is closed"))
+        }
+        ok(got)
+    }
+
+    fun discard(s: Slot) {
+        if let some(c) = s.c {
+            c.close()
+            s.c = nil
+            let _ = self.nOpen.add(-1)
+        }
+    }
+
+    /// Runs `body` with a connection of the pool and gives the connection back when it
+    /// returns. Waits while every connection is in use (up to `waitTimeout`).
+    public fun with[R](body: (Conn) -> Result[R, ChError]) -> Result[R, ChError] {
+        if self.closed.load() {
+            return err(ChError.closed("the client is closed"))
+        }
+        let i = self.acquire()?
+        defer {
+            self.giveBack(i)
+        }
+        self.slots[i].with { inout s ->
+            let now = time.now()
+            if let some(c) = s.c {
+                let old = self.maxLifetime > 0.0 && now - s.opened > self.maxLifetime
+                if old || c.isBroken() {
+                    self.discard(s)
+                }
+            }
+            if s.c == nil {
+                let c = conn.dial(self.opts)?
+                // a pool serves several tasks: a read that spins before it sleeps would take the
+                // processor from them
+                c.setSpin(0.0)
+                s.c = some(c)
+                s.opened = now
+                let _ = self.nOpen.add(1)
+                let _ = self.nOpened.add(1)
+            }
+            let c = s.c ?? panic("pool: no connection")
+            let r = body(c)
+            if c.isBroken() || self.closed.load() {
+                self.discard(s)
+            } else {
+                s.used = time.now()
+            }
+            r
+        }
+    }
+
+    /// [Conn.ping] on a connection of the pool.
+    public fun ping() -> Result[(), ChError] = self.with { c -> c.ping() }
+
+    /// [Conn.exec] on a connection of the pool.
+    public fun exec(sql: String, params: [String: String] = [:], settings: [String: String] = [:]) -> Result[(), ChError] =
+        self.with { c -> c.exec(sql, params=params, settings=settings) }
+
+    /// [Conn.query] on a connection of the pool.
+    public fun query(sql: String, params: [String: String] = [:], settings: [String: String] = [:]) -> Result[Block, ChError] =
+        self.with { c -> c.query(sql, params=params, settings=settings) }
+
+    /// [Conn.stream] on a connection of the pool.
+    public fun stream(sql: String, params: [String: String] = [:], settings: [String: String] = [:],
+        onBlock: (Block) -> Result[(), ChError]) -> Result[(), ChError] =
+            self.with { c -> c.stream(sql, params=params, settings=settings, onBlock=onBlock) }
+
+    /// [Conn.insert] on a connection of the pool.
+    public fun insert(table: String, block: Block, settings: [String: String] = [:]) -> Result[(), ChError] =
+        self.with { c -> c.insert(table, block, settings=settings) }
+
+    /// How many connections are open and in use, how many were opened, how often a caller
+    /// waited.
+    public fun stats() -> PoolStats =
+        PoolStats(size=self.size, open=self.nOpen.load(), inUse=self.busy.filter { b -> b.load() }.count,
+            opened=self.nOpened.load(), waited=self.nWaited.load())
+
+    /// Closes the connections not in use now, and each one in use when it is given back. A
+    /// call after this returns `err(.closed(…))`.
+    public fun close() {
+        self.closed.store(true)
+        for i in 0..<self.size {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s -> self.discard(s) }
+                self.giveBack(i)
+            }
+        }
+    }
+}
+
+/// A pool of up to `size` connections, opening one now to check the address and the login.
+public fun connect(o: Options, size: Int = 10, maxLifetime: Double = 3600.0, waitTimeout: Double = 0.0) -> Result[Client, ChError] {
+    if size < 1 {
+        return err(ChError.invalid("a pool needs at least one connection (size {size})"))
+    }
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for _ in 0..<size {
+        slots.append(Mutex(Slot()))
+        busy.append(Atomic(false))
+    }
+    let p = Client(opts=o, size=size, maxLifetime=maxLifetime, waitTimeout=waitTimeout, slots=slots, busy=busy,
+        wake=Channel[Int]())
+    p.with { _ -> ok(()) }?
+    ok(p)
+}

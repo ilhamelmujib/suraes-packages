@@ -1,0 +1,271 @@
+//! LZ4 blocks (the block format, without the frame format): what ClickHouse compresses the
+//! data of the native protocol with. The decoder checks every length against both buffers,
+//! so a broken or hostile block gives an error, never a read or write out of bounds; the
+//! encoder is LZ4's fast greedy one (one hash table of 4-byte sequences, a step that grows
+//! while nothing matches), as `LZ4_compress_default` and the Go and Rust ports do.
+
+import raw
+import raw.{bytesAt, ld8, ld32, ld64, st8, st16, st64, grow}
+
+const MIN_MATCH = 4
+/// The last match starts at least this many bytes before the end.
+const MF_LIMIT = 12
+/// The last bytes are always literals.
+const LAST_LITERALS = 5
+const HASH_LOG = 16
+/// The most bytes a wild copy writes past the end of what it copies.
+const SLACK = 32
+
+/// The most bytes `n` bytes compress to.
+public fun bound(n: Int) -> Int = n + n / 255 + 16
+
+/// Decodes the block `src[from..<to]`, which holds `size` bytes, to the end of `out`.
+/// Returns false when the block is broken or does not hold exactly `size` bytes; then `out`
+/// keeps its old length.
+public fun decompress(src: [UInt8], from: Int, to: Int, size: Int, inout out: [UInt8]) -> Bool {
+    assert(from >= 0 && from <= to && to <= src.count, "lz4.decompress: range out of bounds")
+    let base = out.count
+    // room for the wild copies, cut off at the end
+    let ob = grow(&out, size + SLACK)
+    let sb = unsafe { bytesAt(src) }
+    if sb == 0 || ob == 0 {
+        out.truncate(base)
+        return false
+    }
+    let n = unsafe { decodeAt(sb + from, to - from, ob + base, size) }
+    out.truncate(base + if n == size { size } else { 0 })
+    n == size
+}
+
+/// Decodes the LZ4 block of `n` bytes at `s` into the `size` bytes at `d`, which has 32
+/// more bytes of room; false when the block is broken or does not hold `size` bytes.
+public unsafe fun decompressAt(s: Int, n: Int, d: Int, size: Int) -> Bool = decodeAt(s, n, d, size) == size
+
+/// Decodes `n` bytes at `s` into the `size` bytes at `d` (which has `SLACK` more bytes of
+/// room); returns how many bytes it wrote, or -1 when the block is broken.
+unsafe fun decodeAt(s: Int, n: Int, d: Int, size: Int) -> Int {
+    var ip = 0
+    var op = 0
+    loop {
+        if ip >= n {
+            return -1
+        }
+        let token = ld8(s + ip)
+        ip += 1
+        // literals
+        var lit = token >> 4
+        if lit == 15 {
+            loop {
+                if ip >= n {
+                    return -1
+                }
+                let b = ld8(s + ip)
+                ip += 1
+                lit += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+        if lit > n - ip || lit > size - op {
+            return -1
+        }
+        if lit <= 16 && ip + 16 <= n {
+            // short literals: two words, the rest falls in the slack
+            st64(d + op, ld64(s + ip))
+            st64(d + op + 8, ld64(s + ip + 8))
+        } else {
+            raw.copy(d + op, s + ip, lit)
+        }
+        ip += lit
+        op += lit
+        if ip == n {
+            // the last sequence has only literals
+            return op
+        }
+        // the match
+        if ip + 2 > n {
+            return -1
+        }
+        let off = ld8(s + ip) | (ld8(s + ip + 1) << 8)
+        ip += 2
+        if off == 0 || off > op {
+            return -1
+        }
+        var ml = token & 15
+        if ml == 15 {
+            loop {
+                if ip >= n {
+                    return -1
+                }
+                let b = ld8(s + ip)
+                ip += 1
+                ml += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+        ml += MIN_MATCH
+        if ml > size - op {
+            return -1
+        }
+        var m = d + op - off
+        let dst = d + op
+        if off >= 8 {
+            // words: each reads bytes already written (off >= 8), the last ones may run
+            // into the slack
+            var k = 0
+            while k < ml {
+                st64(dst + k, ld64(m + k))
+                k += 8
+            }
+        } else {
+            var k = 0
+            while k < ml {
+                st8(dst + k, ld8(m + k))
+                k += 1
+            }
+        }
+        op += ml
+    }
+}
+
+/// A reusable hash table for [compress] (one per connection).
+public struct Table {
+    public t: [Int] = List.filled(1 << HASH_LOG, -1)
+    /// added to the positions it holds: each call starts past the last one's, so the
+    /// entries of earlier calls are too far back to be used and the table is never cleared
+    public off: Int = 0
+}
+
+fun hashOf(v: Int) -> Int = (v.wrappingMul(2654435761) & 0xffffffff) >> (32 - HASH_LOG)
+
+/// Compresses `src[from..<to]` to the end of `out`; returns how many bytes it added.
+public fun compress(src: [UInt8], from: Int, to: Int, inout out: [UInt8], inout tab: Table) -> Int {
+    assert(from >= 0 && from <= to && to <= src.count, "lz4.compress: range out of bounds")
+    let n = to - from
+    let base = out.count
+    let ob = grow(&out, bound(n) + SLACK)
+    let sb = unsafe { bytesAt(src) }
+    assert(sb != 0 && ob != 0, "lz4.compress: lists of bytes")
+    assert(tab.t.count == 1 << HASH_LOG, "lz4.compress: a table of the wrong size")
+    let off = tab.off + 65536
+    tab.off = off + n
+    let tb = unsafe { raw.wordsAt(tab.t) }
+    let w = unsafe { encodeAt(sb + from, n, ob + base, tb, off) }
+    out.truncate(base + w)
+    w
+}
+
+/// Writes a length past 15 (the token held 15).
+unsafe fun putLen(d: Int, op0: Int, len0: Int) -> Int {
+    var op = op0
+    var len = len0
+    while len >= 255 {
+        st8(d + op, 255)
+        op += 1
+        len -= 255
+    }
+    st8(d + op, len)
+    op + 1
+}
+
+unsafe fun encodeAt(s: Int, n: Int, d: Int, tb: Int, off: Int) -> Int {
+    var op = 0
+    var anchor = 0
+    if n >= MF_LIMIT + 1 {
+        let limit = n - MF_LIMIT
+        let matchEnd = n - LAST_LITERALS
+        var ip = 1
+        st64(tb + 8 * hashOf(ld32(s)), off)
+        var going = true
+        while going {
+            // find a match
+            var ref = -1
+            var attempts = 1 << 6
+            loop {
+                let step = attempts >> 6
+                attempts += 1
+                if ip > limit {
+                    going = false
+                    break
+                }
+                let v = ld32(s + ip)
+                let h = tb + 8 * hashOf(v)
+                let r = ld64(h) - off
+                st64(h, ip + off)
+                if r >= 0 && ip - r < 65536 && ld32(s + r) == v {
+                    ref = r
+                    break
+                }
+                ip += step
+            }
+            if !going {
+                break
+            }
+            // go back while the bytes before also match
+            while ip > anchor && ref > 0 && ld8(s + ip - 1) == ld8(s + ref - 1) {
+                ip -= 1
+                ref -= 1
+            }
+            let lit = ip - anchor
+            let tokenAt = op
+            op += 1
+            var token = 0
+            if lit >= 15 {
+                token = 15 << 4
+                op = putLen(d, op, lit - 15)
+            } else {
+                token = lit << 4
+            }
+            raw.copy(d + op, s + anchor, lit)
+            op += lit
+            // the offset, then the length of the match
+            st16(d + op, ip - ref)
+            op += 2
+            var p = ip + MIN_MATCH
+            var q = ref + MIN_MATCH
+            while p + 8 <= matchEnd {
+                let x = ld64(s + p) ^ ld64(s + q)
+                if x != 0 {
+                    p += x.trailingZeros() >> 3
+                    break
+                }
+                p += 8
+                q += 8
+            }
+            if p + 8 > matchEnd {
+                while p < matchEnd && ld8(s + p) == ld8(s + q) {
+                    p += 1
+                    q += 1
+                }
+            }
+            let ml = p - ip - MIN_MATCH
+            if ml >= 15 {
+                token = token | 15
+                op = putLen(d, op, ml - 15)
+            } else {
+                token = token | ml
+            }
+            st8(d + tokenAt, token)
+            ip = p
+            anchor = ip
+            if ip > limit {
+                break
+            }
+            st64(tb + 8 * hashOf(ld32(s + ip - 2)), ip - 2 + off)
+        }
+    }
+    // the last literals
+    let lit = n - anchor
+    if lit >= 15 {
+        st8(d + op, 15 << 4)
+        op = putLen(d, op + 1, lit - 15)
+    } else {
+        st8(d + op, lit << 4)
+        op += 1
+    }
+    raw.copy(d + op, s + anchor, lit)
+    op + lit
+}

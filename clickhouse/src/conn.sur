@@ -1,0 +1,904 @@
+//! One connection to a server: the handshake, queries, inserts, ping and cancel, over the
+//! native protocol (revision 54460, the one ch-go speaks).
+
+import std.fs
+import std.net
+import std.time
+import std.tls
+import std.x509
+import errors.{ChError}
+import column
+import column.{Column, readPrefix, readData, writePrefix, writeData}
+import lz4
+import types
+import types.{ColType, Kind}
+import wire
+import wire.{In, Io, putU8, putUvarint, putI32, putI64, putStr, putBool, putFrames}
+
+/// The protocol revision this client speaks (a server that speaks an older one sets a
+/// lower revision for the connection).
+public const REVISION = 54460
+const CLIENT_MAJOR = 0
+const CLIENT_MINOR = 1
+const CLIENT_PATCH = 0
+
+// revisions that add fields
+const REV_BLOCK_INFO = 51903
+const REV_CLIENT_INFO = 54032
+const REV_TIMEZONE = 54058
+const REV_QUOTA_KEY_IN_INFO = 54060
+const REV_DISPLAY_NAME = 54372
+const REV_VERSION_PATCH = 54401
+const REV_CLIENT_WRITE_INFO = 54420
+const REV_SETTINGS_AS_STRINGS = 54429
+const REV_INTERSERVER_SECRET = 54441
+const REV_OPENTELEMETRY = 54442
+const REV_DISTRIBUTED_DEPTH = 54448
+const REV_QUERY_START_TIME = 54449
+const REV_PARALLEL_REPLICAS = 54453
+const REV_CUSTOM_SERIALIZATION = 54454
+const REV_ADDENDUM = 54458
+const REV_PARAMETERS = 54459
+const REV_ELAPSED_IN_PROGRESS = 54460
+
+// client packets
+const C_HELLO = 0
+const C_QUERY = 1
+const C_DATA = 2
+const C_CANCEL = 3
+const C_PING = 4
+
+// server packets
+const S_HELLO = 0
+const S_DATA = 1
+const S_EXCEPTION = 2
+const S_PROGRESS = 3
+const S_PONG = 4
+const S_END = 5
+const S_PROFILE = 6
+const S_TOTALS = 7
+const S_EXTREMES = 8
+const S_LOG = 10
+const S_TABLE_COLUMNS = 11
+const S_PART_UUIDS = 12
+const S_PROFILE_EVENTS = 14
+
+/// How to connect.
+public struct Options {
+    /// `host:port` of the native protocol (9000; 9440 with TLS)
+    public addr: String = "127.0.0.1:9000"
+    public database: String = "default"
+    public user: String = "default"
+    public password: String = ""
+    /// compress blocks with LZ4 both ways (less traffic, more processor time: worth it over a
+    /// network, rarely on the same machine)
+    public compress: Bool = false
+    public tls: Bool = false
+    /// a PEM file of the certificates to trust (empty: the system's)
+    public tlsRoots: String = ""
+    /// do not check the server's certificate (tests only)
+    public tlsInsecure: Bool = false
+    public connectTimeout: Double = 10.0
+    /// the longest a read waits for the server (0: no limit)
+    public readTimeout: Double = 0.0
+    /// settings sent with every query (`["max_threads": "4"]`)
+    public settings: [String: String] = [:]
+    /// the name the server logs (`system.query_log.client_name`)
+    public clientName: String = "suraes-clickhouse"
+}
+
+/// What the server said about itself in the handshake.
+public struct ServerInfo {
+    public name: String = ""
+    public major: Int = 0
+    public minor: Int = 0
+    public patch: Int = 0
+    public revision: Int = 0
+    public timezone: String = ""
+    public displayName: String = ""
+
+    public fun version() -> String = "{major}.{minor}.{patch}"
+}
+
+/// What the server reported about the last query: rows and bytes read and written, and
+/// the time it took on the server.
+public struct Summary {
+    public readRows: Int = 0
+    public readBytes: Int = 0
+    public totalRowsToRead: Int = 0
+    public writtenRows: Int = 0
+    public writtenBytes: Int = 0
+    public elapsedNs: Int = 0
+    /// rows of the result, as the server counted them (its profile info)
+    public resultRows: Int = 0
+    /// the rows a `LIMIT` cut off would have left, when the server counted them
+    public rowsBeforeLimit: Int = 0
+}
+
+/// A block of rows: one [Column] per column, each with the same number of rows.
+public struct Block {
+    public columns: [Column] = []
+    public rows: Int = 0
+
+    /// A block of these columns (all with the same number of rows).
+    public static fun of(columns: [Column]) -> Block {
+        let n = if columns.isEmpty { 0 } else { columns[0].rows }
+        for c in columns {
+            assert(c.rows == n, "Block.of: column `{c.name}` has {c.rows} rows, `{columns[0].name}` {n}")
+        }
+        Block(columns=columns, rows=n)
+    }
+
+    /// The names of the columns.
+    public fun names() -> [String] = columns.map { it.name }
+
+    /// The index of the column named `name`.
+    public fun indexOf(name: String) -> Int? {
+        for i in 0..<columns.count {
+            if columns[i].name == name {
+                return some(i)
+            }
+        }
+        nil
+    }
+
+    /// The column named `name`.
+    public fun column(name: String) -> Column? {
+        if let some(i) = indexOf(name) {
+            return some(columns[i])
+        }
+        nil
+    }
+
+    /// Row `i` as text, the columns separated by tabs.
+    public fun rowText(i: Int) -> String = columns.map { it.text(i) }.join("\t")
+}
+
+/// Quotes a parameter's value for the server (`'it\'s'`).
+fun quoteParam(v: String) -> String = "'{v.replace("\\", "\\\\").replace("'", "\\'")}'"
+
+/// Quotes a name with backticks (`` `my table` ``); `db.table` is quoted part by part.
+public fun quoteName(s: String) -> String {
+    if s.contains("`") || s.contains(".") == false {
+        return "`{s.replace("\\", "\\\\").replace("`", "\\`")}`"
+    }
+    s.split(".").map { "`{it.replace("\\", "\\\\").replace("`", "\\`")}`" }.join(".")
+}
+
+/// One connection. Not shared between tasks: a [Client] (a pool) is.
+public class Conn {
+    let opts: Options
+    r: In = In()
+    out: [UInt8] = []
+    scratch: [UInt8] = []
+    tab: lz4.Table = lz4.Table()
+    /// the revision of the connection: the lower of the server's and [REVISION]
+    public revision: Int = REVISION
+    public server: ServerInfo = ServerInfo()
+    /// what the server reported about the last query
+    public summary: Summary = Summary()
+    types: [String: ColType] = [:]
+    queries: Int = 0
+
+    /// How long a read looks for the answer before its thread sleeps (off by default). On a
+    /// server a few microseconds away, a short answer then comes without a wake-up, at the
+    /// cost of CPU time while it looks; it adapts, up to 0.2 ms.
+    public fun setSpin(seconds: Double) {
+        self.r.spin = seconds
+    }
+
+    /// Whether the connection broke (it cannot be used any more).
+    public fun isBroken() -> Bool = self.r.broken != ""
+
+    /// Why it broke, or `""`.
+    public fun brokenReason() -> String = self.r.broken
+
+    public fun close() {
+        self.r.io.close()
+        if self.r.broken == "" {
+            self.r.broken = "closed"
+        }
+    }
+
+    fun send() -> Result[(), ChError] {
+        if self.r.broken != "" {
+            return err(ChError.io(self.r.broken))
+        }
+        let res = self.r.io.write(self.out)
+        self.out.truncate(0)
+        if let err(e) = res {
+            let m = e.message()
+            self.r.broken = m
+            self.r.io.close()
+            return err(if m.contains("timed out") { ChError.timeout(m) } else { ChError.io(m) })
+        }
+        self.r.awaiting = true
+        ok(())
+    }
+
+    /// Sends a ping and waits for the answer.
+    public fun ping() -> Result[(), ChError] {
+        putU8(&self.out, C_PING)
+        self.send()?
+        loop {
+            let code = self.r.uvarint()?
+            when {
+                code == S_PONG -> return ok(())
+                code == S_PROGRESS -> self.readProgress()?
+                code == S_EXCEPTION -> return err(self.readException()?)
+                else -> return err(self.bad("packet {code} in answer to a ping"))
+            }
+        }
+    }
+
+    fun bad(m: String) -> ChError {
+        if self.r.broken == "" {
+            self.r.broken = m
+        }
+        self.r.io.close()
+        ChError.protocol(m)
+    }
+
+    /// Runs a statement that returns no rows (`CREATE`, `ALTER`, `INSERT … SELECT`, …);
+    /// rows it returns anyway are dropped.
+    public fun exec(sql: String, params: [String: String] = [:], settings: [String: String] = [:]) -> Result[(), ChError] {
+        self.stream(sql, params=params, settings=settings) { _ -> ok(()) }
+    }
+
+    /// Runs a query and returns all its rows as one block. For big results, [stream] hands
+    /// over the blocks one at a time instead.
+    ///
+    /// `params` fills the query's parameters (`\{id:UInt64\}` in a suraes string) on the server:
+    /// `c.query("SELECT name FROM users WHERE id = \{id:UInt64\}", params=["id": "42"])`.
+    public fun query(sql: String, params: [String: String] = [:], settings: [String: String] = [:]) -> Result[Block, ChError] {
+        var blocks: [Block] = []
+        var header = Block()
+        self.streamAll(sql, params, settings, &header) { b ->
+            blocks.append(b)
+            ok(())
+        }?
+        if blocks.isEmpty {
+            return ok(header)
+        }
+        if blocks.count == 1 {
+            return ok(blocks[0])
+        }
+        ok(mergeBlocks(blocks))
+    }
+
+    /// Runs a query and calls `onBlock` with each block of rows as it arrives (blocks with
+    /// no rows are skipped). An error from `onBlock` cancels the query and is returned.
+    public fun stream(sql: String, params: [String: String] = [:], settings: [String: String] = [:],
+        onBlock: (Block) -> Result[(), ChError]) -> Result[(), ChError] {
+        var header = Block()
+        self.streamAll(sql, params, settings, &header, onBlock)
+    }
+
+    fun streamAll(sql: String, params: [String: String], settings: [String: String], inout header: Block,
+        onBlock: (Block) -> Result[(), ChError]) -> Result[(), ChError] {
+        self.startQuery(sql, params, settings)?
+        self.endExternalData()?
+        self.send()?
+        self.summary = Summary()
+        var failed: ChError? = nil
+        loop {
+            let code = self.r.uvarint()?
+            when {
+                code == S_DATA -> {
+                    let b = self.readBlock(true)?
+                    if b.rows == 0 {
+                        if header.columns.isEmpty {
+                            header = b
+                        }
+                    } else if failed == nil {
+                        if let err(e) = onBlock(b) {
+                            failed = some(e)
+                            self.cancel()?
+                        }
+                    }
+                }
+                code == S_END -> break
+                code == S_EXCEPTION -> {
+                    let e = self.readException()?
+                    return err(failed ?? e)
+                }
+                else -> self.other(code)?
+            }
+        }
+        if let some(e) = failed {
+            return err(e)
+        }
+        ok(())
+    }
+
+    /// Asks the server to stop the running query; the answers still on the way are read and
+    /// dropped by the loop that waits for the end.
+    fun cancel() -> Result[(), ChError] {
+        putU8(&self.out, C_CANCEL)
+        self.send()
+    }
+
+    /// Inserts the rows of `block` into `table`, the columns by name (a column the block
+    /// does not have gets its default). The values are converted to the table's types: a
+    /// column of [Column.ofInts] fits any integer type, `Date` and `DateTime`; one of
+    /// [Column.ofStrings] fits `String`, `FixedString`, `LowCardinality(String)`, `Enum`, `UUID`,
+    /// IP addresses and decimals.
+    public fun insert(table: String, block: Block, settings: [String: String] = [:]) -> Result[(), ChError] {
+        var sent = false
+        self.insertStream(table, block.names(), settings) {
+            if sent {
+                nil
+            } else {
+                sent = true
+                some(block)
+            }
+        }
+    }
+
+    /// Inserts the blocks `next` returns, until it returns `nil`, in one `INSERT` (the server
+    /// stores each block as it comes; a failure part-way leaves the earlier ones stored).
+    /// Every block has the columns `columns`, in that order.
+    public fun insertStream(table: String, columns: [String], settings: [String: String] = [:],
+        next: () -> Block?) -> Result[(), ChError] {
+        let names = columns.map { quoteName(it) }.join(", ")
+        let sql = "INSERT INTO {quoteName(table)} ({names}) VALUES"
+        self.startQuery(sql, [:], settings)?
+        self.endExternalData()?
+        self.send()?
+        self.summary = Summary()
+        // the server answers with an empty block that has the table's columns and types
+        var header = Block()
+        loop {
+            let code = self.r.uvarint()?
+            when {
+                code == S_DATA -> {
+                    header = self.readBlock(true)?
+                    break
+                }
+                code == S_EXCEPTION -> return err(self.readException()?)
+                code == S_END -> return err(self.bad("the server ended an INSERT before it asked for data"))
+                else -> self.other(code)?
+            }
+        }
+        var failed: ChError? = nil
+        loop {
+            let b = next() else { break }
+            if let err(e) = self.writeBlock(header, b) {
+                failed = some(e)
+                break
+            }
+            self.send()?
+        }
+        // the end of the data (also after a column that did not fit: the server then
+        // stores what it has; the error is returned below)
+        self.writeEmptyBlock()
+        self.send()?
+        loop {
+            let code = self.r.uvarint()?
+            when {
+                code == S_END -> break
+                code == S_EXCEPTION -> return err(self.readException()?)
+                code == S_DATA -> {
+                    let _ = self.readBlock(true)?
+                }
+                else -> self.other(code)?
+            }
+        }
+        if let some(e) = failed {
+            return err(e)
+        }
+        ok(())
+    }
+
+    /// The packets that may come in any answer: progress, profile info, logs, …
+    fun other(code: Int) -> Result[(), ChError] {
+        when {
+            code == S_PROGRESS -> self.readProgress()?
+            code == S_PROFILE -> {
+                let rows = self.r.uvarint()?
+                let _blocks = self.r.uvarint()?
+                let _bytes = self.r.uvarint()?
+                let _limited = self.r.boolean()?
+                let before = self.r.uvarint()?
+                let _counted = self.r.boolean()?
+                self.summary.resultRows = rows
+                self.summary.rowsBeforeLimit = before
+            }
+            code == S_TOTALS || code == S_EXTREMES -> {
+                let _ = self.readBlock(true)?
+            }
+            code == S_LOG || code == S_PROFILE_EVENTS -> {
+                let _ = self.readBlock(false)?
+            }
+            code == S_TABLE_COLUMNS -> {
+                self.r.skipStr()?
+                self.r.skipStr()?
+            }
+            code == S_PART_UUIDS -> {
+                let n = self.r.uvarint()?
+                if n < 0 || n > 100000000 {
+                    return err(self.bad("{n} part UUIDs"))
+                }
+                self.r.need(16 * n)?
+                self.r.pos += 16 * n
+            }
+            code == S_PONG -> {}
+            else -> return err(self.bad("unknown packet {code}"))
+        }
+        ok(())
+    }
+
+    fun readProgress() -> Result[(), ChError] {
+        self.summary.readRows += self.r.uvarint()?
+        self.summary.readBytes += self.r.uvarint()?
+        self.summary.totalRowsToRead += self.r.uvarint()?
+        if self.revision >= REV_CLIENT_WRITE_INFO {
+            self.summary.writtenRows += self.r.uvarint()?
+            self.summary.writtenBytes += self.r.uvarint()?
+        }
+        if self.revision >= REV_ELAPSED_IN_PROGRESS {
+            self.summary.elapsedNs = self.r.uvarint()?
+        }
+        ok(())
+    }
+
+    /// Reads an exception (and the ones nested in it) as one error.
+    fun readException() -> Result[ChError, ChError] {
+        var code = 0
+        var name = ""
+        var message = ""
+        var first = true
+        loop {
+            let c = self.r.i32()?
+            let n = self.r.str()?
+            let m = self.r.str()?
+            self.r.skipStr()?
+            let nested = self.r.boolean()?
+            if first {
+                code = c
+                name = n
+                message = m
+                first = false
+            } else {
+                message = "{message}: {m}"
+            }
+            if !nested {
+                break
+            }
+        }
+        ok(ChError.server(code=code, name=name, message=message))
+    }
+
+    fun typeOf(text: String) -> Result[ColType, ChError] {
+        if let some(t) = self.types.get(text) {
+            return ok(t)
+        }
+        when types.parse(text) {
+            ok(t) -> {
+                if self.types.count < 4096 {
+                    self.types[text] = t
+                }
+                ok(t)
+            }
+            err(m) -> err(ChError.unsupported(m))
+        }
+    }
+
+    /// Reads a block (after its packet code). A block it cannot read (a type this client
+    /// does not have, a sparse column) leaves the rest of the answer on the connection,
+    /// which is then closed: [isBroken] says so, and a pool replaces it.
+    fun readBlock(compressible: Bool) -> Result[Block, ChError] {
+        let r = self.readBlockBody(compressible)
+        if let err(e) = r {
+            if self.r.broken == "" {
+                self.r.broken = e.message()
+                self.r.io.close()
+            }
+        }
+        r
+    }
+
+    fun readBlockBody(compressible: Bool) -> Result[Block, ChError] {
+        self.r.skipStr()?
+        let zipped = compressible && self.opts.compress
+        if zipped {
+            self.r.beginCompressed()
+        }
+        if self.revision >= REV_BLOCK_INFO {
+            loop {
+                let field = self.r.uvarint()?
+                when field {
+                    0 -> break
+                    1 -> {
+                        let _ = self.r.boolean()?
+                    }
+                    2 -> {
+                        let _ = self.r.i32()?
+                    }
+                    else -> return err(self.bad("block info field {field}"))
+                }
+            }
+        }
+        let ncols = self.r.uvarint()?
+        let rows = self.r.uvarint()?
+        if ncols < 0 || ncols > 1000000 || rows < 0 || rows > 100000000 {
+            return err(self.bad("a block of {ncols} columns and {rows} rows"))
+        }
+        var cols: [Column] = []
+        cols.reserveCapacity(ncols)
+        for _ in 0..<ncols {
+            let name = self.r.str()?
+            let typeText = self.r.str()?
+            if self.revision >= REV_CUSTOM_SERIALIZATION {
+                if self.r.boolean()? {
+                    return err(ChError.unsupported("column `{name}` uses a custom (sparse) serialization"))
+                }
+            }
+            let t = self.typeOf(typeText)?
+            var c = Column(name=name, type=t)
+            if rows > 0 {
+                readPrefix(self.r, t)?
+                readData(self.r, t, rows, &c)?
+            }
+            cols.append(c)
+        }
+        if zipped {
+            self.r.endCompressed()?
+        }
+        ok(Block(columns=cols, rows=rows))
+    }
+
+    /// The start of a block: the packet code and the table name (empty).
+    fun blockStart() {
+        putU8(&self.out, C_DATA)
+        putStr(&self.out, "")
+    }
+
+    /// The block info and the sizes, at the start of a block's body.
+    fun bodyStart(inout b: [UInt8], ncols: Int, rows: Int) {
+        if self.revision >= REV_BLOCK_INFO {
+            putUvarint(&b, 1)
+            putU8(&b, 0)
+            putUvarint(&b, 2)
+            putI32(&b, -1)
+            putUvarint(&b, 0)
+        }
+        putUvarint(&b, ncols)
+        putUvarint(&b, rows)
+    }
+
+    fun writeEmptyBlock() {
+        self.blockStart()
+        if self.opts.compress {
+            self.scratch.truncate(0)
+            self.bodyStart(&self.scratch, 0, 0)
+            putFrames(self.scratch, 0, self.scratch.count, &self.out, &self.tab)
+        } else {
+            self.bodyStart(&self.out, 0, 0)
+        }
+    }
+
+    /// The empty block that ends the external tables of a query (it sends none).
+    fun endExternalData() -> Result[(), ChError] {
+        self.writeEmptyBlock()
+        ok(())
+    }
+
+    /// Writes `b` as the table's columns (from `header`), matched by name.
+    fun writeBlock(header: Block, b: Block) -> Result[(), ChError] {
+        if self.opts.compress {
+            var body = self.scratch
+            self.scratch = []
+            body.truncate(0)
+            let res = self.encodeBody(&body, header, b)
+            if res.isOk() {
+                self.blockStart()
+                // (moved out of the fields while they grow: one owner, no copies)
+                var out = self.out
+                self.out = []
+                var tab = self.tab
+                self.tab = lz4.Table(t=[])
+                putFrames(body, 0, body.count, &out, &tab)
+                self.out = out
+                self.tab = tab
+            }
+            body.truncate(0)
+            self.scratch = body
+            return res
+        }
+        let mark = self.out.count
+        self.blockStart()
+        var body = self.out
+        self.out = []
+        let res = self.encodeBody(&body, header, b)
+        if res.isErr() {
+            body.truncate(mark)
+        }
+        self.out = body
+        res
+    }
+
+    fun encodeBody(inout target: [UInt8], header: Block, b: Block) -> Result[(), ChError] {
+        self.bodyStart(&target, b.columns.count, b.rows)
+        for c in b.columns {
+            let k = header.indexOf(c.name) else {
+                return err(ChError.invalid("the table has no column `{c.name}`"))
+            }
+            if c.rows != b.rows {
+                return err(ChError.invalid("column `{c.name}` has {c.rows} rows, the block {b.rows}"))
+            }
+            let t = header.columns[k].type
+            putStr(&target, c.name)
+            putStr(&target, t.name)
+            if self.revision >= REV_CUSTOM_SERIALIZATION {
+                putBool(&target, false)
+            }
+            if b.rows > 0 {
+                writePrefix(&target, t)
+                writeData(&target, t, c)?
+            }
+        }
+        ok(())
+    }
+
+    /// The query packet.
+    fun startQuery(sql: String, params: [String: String], settings: [String: String]) -> Result[(), ChError] {
+        if self.r.broken != "" {
+            return err(ChError.io(self.r.broken))
+        }
+        let rev = self.revision
+        self.queries += 1
+        var b = self.out
+        self.out = []
+        putU8(&b, C_QUERY)
+        putStr(&b, "")
+        if rev >= REV_CLIENT_INFO {
+            // an initial query
+            putU8(&b, 1)
+            putStr(&b, "")
+            putStr(&b, "")
+            putStr(&b, "0.0.0.0:0")
+            if rev >= REV_QUERY_START_TIME {
+                putI64(&b, 0)
+            }
+            // over TCP
+            putU8(&b, 1)
+            putStr(&b, "")
+            putStr(&b, "")
+            putStr(&b, self.opts.clientName)
+            putUvarint(&b, CLIENT_MAJOR)
+            putUvarint(&b, CLIENT_MINOR)
+            putUvarint(&b, rev)
+            if rev >= REV_QUOTA_KEY_IN_INFO {
+                putStr(&b, "")
+            }
+            if rev >= REV_DISTRIBUTED_DEPTH {
+                putUvarint(&b, 0)
+            }
+            if rev >= REV_VERSION_PATCH {
+                putUvarint(&b, CLIENT_PATCH)
+            }
+            if rev >= REV_OPENTELEMETRY {
+                putU8(&b, 0)
+            }
+            if rev >= REV_PARALLEL_REPLICAS {
+                putUvarint(&b, 0)
+                putUvarint(&b, 0)
+                putUvarint(&b, 0)
+            }
+        }
+        // settings, as text, each marked important (an unknown one is an error)
+        for (k, v) in self.opts.settings {
+            if !settings.containsKey(k) {
+                putStr(&b, k)
+                putUvarint(&b, 1)
+                putStr(&b, v)
+            }
+        }
+        for (k, v) in settings {
+            putStr(&b, k)
+            putUvarint(&b, 1)
+            putStr(&b, v)
+        }
+        // the server picks the method of the blocks it sends (newer ones default to ZSTD)
+        if self.opts.compress && !settings.containsKey("network_compression_method") &&
+            !self.opts.settings.containsKey("network_compression_method") {
+            putStr(&b, "network_compression_method")
+            putUvarint(&b, 1)
+            putStr(&b, "LZ4")
+        }
+        putStr(&b, "")
+        if rev >= REV_INTERSERVER_SECRET {
+            putStr(&b, "")
+        }
+        // the whole query (stage Complete), compressed or not
+        putUvarint(&b, 2)
+        putUvarint(&b, if self.opts.compress { 1 } else { 0 })
+        putStr(&b, sql)
+        if rev >= REV_PARAMETERS {
+            for (k, v) in params {
+                putStr(&b, k)
+                // a custom setting
+                putUvarint(&b, 2)
+                putStr(&b, quoteParam(v))
+            }
+            putStr(&b, "")
+        } else if !params.isEmpty {
+            self.out = b
+            self.out.truncate(0)
+            return err(ChError.unsupported("query parameters need server revision {REV_PARAMETERS} (this server has {rev})"))
+        }
+        self.out = b
+        ok(())
+    }
+}
+
+/// Opens a connection and runs the handshake.
+public fun dial(o: Options) -> Result[Conn, ChError] {
+    let sock = when net.connect(o.addr, timeout=o.connectTimeout) {
+        ok(s) -> s
+        err(e) -> return err(ChError.connect("{o.addr}: {e.message()}"))
+    }
+    sock.setTimeout(o.connectTimeout)
+    let c = Conn(opts=o)
+    c.r.io.conn = some(sock)
+    if o.tls {
+        var roots: [x509.Cert] = []
+        if o.tlsRoots != "" && !o.tlsInsecure {
+            let text = when fs.readText(o.tlsRoots) {
+                ok(t) -> t
+                err(e) -> {
+                    sock.close()
+                    return err(ChError.connect("TLS roots {o.tlsRoots}: {e.message()}"))
+                }
+            }
+            roots = x509.parsePem(text)
+            if roots.isEmpty {
+                sock.close()
+                return err(ChError.connect("TLS roots {o.tlsRoots}: no certificates in it"))
+            }
+        }
+        let cfg = tls.Config(serverName=hostOf(o.addr), verifyChain=!o.tlsInsecure, verifyName=!o.tlsInsecure, roots=roots)
+        c.r.io.sec = when tls.client(sock, cfg) {
+            ok(t) -> some(t)
+            err(e) -> {
+                sock.close()
+                return err(ChError.connect("{o.addr}: TLS: {e.message()}"))
+            }
+        }
+    }
+    if let err(e) = handshake(c) {
+        c.close()
+        return err(when e {
+            .server(_, _, _) -> e
+            .connect(_) -> e
+            else -> ChError.connect("{o.addr}: {e.message()}")
+        })
+    }
+    c.r.io.setTimeout(o.readTimeout)
+    ok(c)
+}
+
+fun hostOf(addr: String) -> String {
+    if addr.startsWith("[") {
+        if let some(k) = addr.find("]") {
+            return addr[1:k]
+        }
+    }
+    let parts = addr.split(":")
+    if parts.count == 2 { parts[0] } else { addr }
+}
+
+fun handshake(c: Conn) -> Result[(), ChError] {
+    let o = c.opts
+    putU8(&c.out, C_HELLO)
+    putStr(&c.out, o.clientName)
+    putUvarint(&c.out, CLIENT_MAJOR)
+    putUvarint(&c.out, CLIENT_MINOR)
+    putUvarint(&c.out, REVISION)
+    putStr(&c.out, o.database)
+    putStr(&c.out, o.user)
+    putStr(&c.out, o.password)
+    c.send()?
+    let code = c.r.uvarint()?
+    if code == S_EXCEPTION {
+        return err(c.readException()?)
+    }
+    if code != S_HELLO {
+        return err(c.bad("packet {code} instead of the server's hello"))
+    }
+    var s = ServerInfo()
+    s.name = c.r.str()?
+    s.major = c.r.uvarint()?
+    s.minor = c.r.uvarint()?
+    s.revision = c.r.uvarint()?
+    let rev = s.revision.min(REVISION)
+    c.revision = rev
+    if rev >= REV_TIMEZONE {
+        s.timezone = c.r.str()?
+    }
+    if rev >= REV_DISPLAY_NAME {
+        s.displayName = c.r.str()?
+    }
+    if rev >= REV_VERSION_PATCH {
+        s.patch = c.r.uvarint()?
+    }
+    c.server = s
+    if rev >= REV_ADDENDUM {
+        // the quota key
+        putStr(&c.out, "")
+        c.send()?
+        c.r.awaiting = false
+    }
+    ok(())
+}
+
+/// The blocks as one (same columns in each).
+public fun mergeBlocks(blocks: [Block]) -> Block {
+    var out = blocks[0]
+    for k in 1..<blocks.count {
+        let b = blocks[k]
+        for j in 0..<out.columns.count {
+            appendColumn(&out.columns[j], b.columns[j])
+        }
+        out.rows += b.rows
+    }
+    out
+}
+
+/// Adds the rows of `b` to the end of `a` (columns of the same type).
+public fun appendColumn(inout a: Column, b0: Column) {
+    var b = b0
+    if a.valueType.kind == Kind.lowCardinality || b.valueType.kind == Kind.lowCardinality {
+        // dictionaries differ from block to block: kept as plain values
+        if a.valueType.kind == Kind.lowCardinality {
+            a = column.expand(a)
+        }
+        if b.valueType.kind == Kind.lowCardinality {
+            b = column.expand(b)
+        }
+    }
+    let base = a.rows
+    if !a.nulls.isEmpty || !b.nulls.isEmpty {
+        if a.nulls.isEmpty {
+            a.nulls = List.filled(base, UInt8(0))
+        }
+        if b.nulls.isEmpty {
+            a.nulls.addAll(List.filled(b.rows, UInt8(0)))
+        } else {
+            a.nulls.addAll(b.nulls)
+        }
+    }
+    when a.valueType.kind {
+        .string -> {
+            let shift = a.data.count
+            a.data.addAll(b.data)
+            for e in b.ends {
+                a.ends.append(e + shift)
+            }
+        }
+        .float32 | .float64 -> a.floats.addAll(b.floats)
+        .array | .map -> {
+            let shift = if a.ends.isEmpty { 0 } else { a.ends[a.ends.count - 1] }
+            for e in b.ends {
+                a.ends.append(e + shift)
+            }
+            for j in 0..<a.inner.count {
+                appendColumn(&a.inner[j], b.inner[j])
+            }
+        }
+        .tuple -> {
+            for j in 0..<a.inner.count {
+                appendColumn(&a.inner[j], b.inner[j])
+            }
+        }
+        else -> {
+            if !b.ints.isEmpty || !a.ints.isEmpty {
+                a.ints.addAll(b.ints)
+            } else {
+                a.data.addAll(b.data)
+            }
+        }
+    }
+    a.rows += b.rows
+}
