@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Faster literal pieces**: writing a short piece of a template (`putWord`) is now small
+  enough for the compiler to inline; the rare case of a buffer without room goes through
+  a separate function. The bigtable benchmark renders about 12% faster.
+
 ## 0.1.0
 
 First release. Needs suraes 0.6.
