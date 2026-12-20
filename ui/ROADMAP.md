@@ -89,7 +89,7 @@ plan below): done, W1 to W4.
 | `divider` | a thin line | Divider / HorizontalDivider / Divider | done |
 | `card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered; raised with shadows later) |
 | `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |
-| `badge` | a count or dot on an icon | Badge / Badge / badge() | W1 |
+| `badge` | a count or dot on an icon | Badge / Badge / badge() | done |
 | theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | partial: colour roles, light and dark, accent, system text size; text styles W1 |
 | `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | W4 |
 
@@ -132,7 +132,7 @@ plan below): done, W1 to W4.
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `spinner` | indeterminate progress | CircularProgressIndicator / CircularProgressIndicator / ProgressView | done |
-| `progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | W1 |
+| `progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | done |
 | `toast` | a short message | SnackBar / Snackbar / (custom) | done |
 | snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | W2 |
 | `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | W2 |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar` and borders are done).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress` and borders are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

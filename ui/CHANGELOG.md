@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Badges**: `ui.badge(child, count:, dot:, label:, color:)` puts a count ("99+" past 99)
+  or a dot in a pill on the top right corner of `child`, inside the box it lays out (on an
+  icon button, on the glyph's corner, and the button keeps its size). A screen reader says it
+  after `child` ("Inbox, 3 unread"), also on a button.
+- **Progress**: `ui.progress(value, ring:, size:)` is a bar 4 points high, or a ring, filled to
+  `value` (0 to 1) in the accent colour; a screen reader says the percentage.
 - **Cards, dividers, avatars, borders**: `ui.card(children, onTap:)` is a panel on the
   surface colour with rounded corners and a thin border (pressable with `onTap`).
   `ui.divider(vertical:, inset:)` is a one-point line across a column or up a row.
