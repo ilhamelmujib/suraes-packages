@@ -50,6 +50,11 @@ GLYPHS = {
     # messages waiting in a queue, and one going out: a broker
     "amqp": '<path d="M8 28H68V72H8Z"/><path d="M28 28V72M48 28V72" stroke-opacity="0.55"/>'
             '<path d="M76 50H94M86 42L94 50L86 58"/>',
+    # a shield with a check: delegated sign-in
+    "oauth": '<path d="M50 8L84 22V50C84 70 70 84 50 92C30 84 16 70 16 50V22Z"/>'
+             '<path d="M34 50L46 62L68 36" stroke-opacity="0.55"/>',
+    # the bars of a trace, each span starting inside its parent: telemetry
+    "otel": '<path d="M10 22H66M26 42H78M42 62H90"/><path d="M10 82H90" stroke-opacity="0.55"/>',
 }
 
 

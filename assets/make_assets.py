@@ -150,11 +150,12 @@ def package_banner(pkg, product, lines, sub, dark):
     write(f"banner-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
-# the packages on the front banner, in rows of five
+# the packages on the front banner, in rows of six
 ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb",
                  "nats", "mqtt", "amqp", "kafka", "grpc",
                  "web", "websocket", "s3", "smtp", "mcp",
-                 "openai", "hf", "jwt", "image", "yaml"]
+                 "openai", "hf", "jwt", "image", "yaml",
+                 "oauth", "otel"]
 
 
 def package_glyph(pkg, x, y, size):
@@ -175,14 +176,14 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Twenty packages,", "written in suraes."], t, size=60)
+    words, y = headline(76, 234, ["Twenty-two packages,", "written in suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
-    s, gap, x0, y0 = 78, 16, 760, 52
+    s, gap, x0, y0 = 64, 12, 752, 70
     for i, pkg in enumerate(ROOT_PACKAGES):
-        x = x0 + (i % 5) * (s + gap)
-        yy = y0 + (i // 5) * (s + gap)
+        x = x0 + (i % 6) * (s + gap)
+        yy = y0 + (i // 6) * (s + gap)
         out.append(tile(x, yy, s, t))
         out.append(package_glyph(pkg, x + 7, yy + 7, s - 14))
     out.append('</svg>')
