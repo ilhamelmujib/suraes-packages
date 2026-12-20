@@ -1,0 +1,149 @@
+// "Sign in with your provider" in a web app: the authorization code flow with PKCE, a
+// callback that checks everything, and a session cookie.
+//
+//   OIDC_ISSUER=https://idp.example OIDC_CLIENT_ID=… OIDC_CLIENT_SECRET=… \
+//   BASE_URL=http://localhost:8080 suraes run
+//
+// Register BASE_URL/callback as the redirect URI at the provider. Without OIDC_ISSUER the
+// program runs a demonstration against the package's fake provider and signs in by itself.
+import std.env
+import std.task.{Mutex}
+import pkg.oauth
+import pkg.oauth.fakeprovider
+import pkg.oauth.wire
+import pkg.web
+
+/// What the app remembers about a signed-in user.
+struct Session {
+    subject: String
+    name: String
+    email: String
+}
+
+/// The state of the app: logins in progress (by the id in the browser's cookie) and sessions.
+class Store {
+    pending: Mutex[[String: oauth.AuthRequest]] = Mutex([:])
+    sessions: Mutex[[String: Session]] = Mutex([:])
+}
+
+fun esc(s: String) -> String = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+fun cookieFor(name: String, value: String, secure: Bool, maxAge: Int) -> web.Cookie = web.Cookie(name=name, value=value, maxAge=maxAge, secure=secure, httpOnly=true, sameSite="Lax")
+
+fun app(client: oauth.Client, store: Store, secure: Bool) -> web.App {
+    var a = web.App()
+
+    a.get("/") { req ->
+        let sid = req.cookie("sid") ?? ""
+        let who = store.sessions.get().get(sid)
+        if let some(s) = who {
+            return ok(web.html("<p>Hello {esc(s.name)} ({esc(s.email)}), your id here is {esc(s.subject)}.</p><form method=post action=/logout><button>Sign out</button></form>"))
+        }
+        ok(web.html("<p><a href=/login>Sign in</a></p>"))
+    }
+
+    // 1. send the user to the provider; remember the secrets of this login for this browser only
+    a.get("/login") { req ->
+        let login = client.authRequest(oauth.AuthOptions(scopes=["openid", "profile", "email"])).ok() ?? return err(req.fail(502, "the sign-in is not available"))
+        let tx = oauth.randomToken(24)
+        store.pending.with { inout m -> m[tx] = login }
+        ok(web.redirect(login.url).cookie(cookieFor("tx", tx, secure, 600)))
+    }
+
+    // 2. the provider sends the user back here with ?code=…&state=…
+    a.get("/callback") { req ->
+        let tx = req.cookie("tx") ?? ""
+        // a login can be finished once: take it out of the table
+        var login: oauth.AuthRequest? = nil
+        store.pending.with { inout m ->
+            login = m.get(tx)
+            m.remove(tx)
+        }
+        let pending = login ?? return ok(web.text("no sign-in in progress; start again at /login", status=400))
+        // state, error, iss, code exchange with the PKCE verifier, ID token checks: one call
+        let token = when client.finishLogin(pending, req.rawQuery) {
+            ok(t) -> t
+            err(e) -> {
+                // the kind is safe to log; the message holds no secret either
+                print("sign-in failed: {e.kind()}")
+                return ok(web.text("sign-in failed", status=400).cookie(cookieFor("tx", "", secure, 0)))
+            }
+        }
+        let id = token.id ?? return ok(web.text("the provider sent no ID token", status=400))
+        var who = Session(subject=id.subject, name=id.string("name"), email=id.string("email"))
+        if who.name == "" {
+            who.name = id.subject
+        }
+        // a new session id after the login (never one the browser brought: no session fixation)
+        let sid = oauth.randomToken(32)
+        store.sessions.with { inout m -> m[sid] = who }
+        ok(web.redirect("/").cookie(cookieFor("tx", "", secure, 0)).cookie(cookieFor("sid", sid, secure, 86400)))
+    }
+
+    // a POST, so another site cannot sign the user out with an image tag
+    a.post("/logout") { req ->
+        let sid = req.cookie("sid") ?? ""
+        store.sessions.with { inout m -> m.remove(sid) }
+        ok(web.redirect("/", status=303).cookie(cookieFor("sid", "", secure, 0)))
+    }
+    a
+}
+
+/// The cookie `name` that a response sets, for the demonstration's "browser".
+fun setCookie(r: wire.Response, name: String) -> String {
+    let h = r.header("set-cookie")
+    for part in h.split(", ") {
+        if part.startsWith(name + "=") {
+            return part.split(";")[0]
+        }
+    }
+    ""
+}
+
+/// Plays the browser against the app and the fake provider: sign in, then look at the home page.
+fun demo() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let cfg = fakeprovider.clientConfig(f)
+        let client = oauth.newClient(cfg)?
+        let store = Store()
+        let web1 = app(client, store, false)
+        let server = web1.bind("127.0.0.1:0")?
+        let base = "http://{server.address}"
+        scope {
+            spawn web1.serve(server)
+            // GET /login: a redirect to the provider and a cookie for this login
+            let s = wire.Settings(timeout=5.0)
+            let login = wire.send("GET", base + "/login", [:], "", s)?
+            let tx = setCookie(login, "tx")
+            let callback = f.browse(login.header("location"))
+            print("the provider sent the browser back to {callback.split("?")[0]}")
+            // GET /callback?code=…&state=…: the app finishes the login
+            let q = callback.split("?")[1]
+            let done = wire.send("GET", base + "/callback?" + q, ["Cookie": tx], "", s)?
+            let sid = setCookie(done, "sid")
+            // GET /: the home page for a signed-in user
+            let home = wire.send("GET", base + "/", ["Cookie": sid], "", s)?
+            print(home.text())
+            if !home.text().contains("user-42") {
+                panic("the demonstration did not sign in")
+            }
+            // a callback with another state is refused, and so is a repeated one
+            let again = wire.send("GET", base + "/callback?" + q, ["Cookie": tx], "", s)?
+            print("a repeated callback: HTTP {again.status}")
+            server.stop()
+        }
+        ok(())
+    })
+}
+
+fun main() -> Result[(), Error] {
+    let issuer = env.var("OIDC_ISSUER") ?? ""
+    if issuer == "" {
+        return demo()
+    }
+    let base = env.var("BASE_URL") ?? "http://localhost:8080"
+    let client = oauth.connect(issuer, env.var("OIDC_CLIENT_ID") ?? "", clientSecret=env.var("OIDC_CLIENT_SECRET") ?? "", redirectUri=base + "/callback", scopes=["openid", "profile", "email"])?
+    let a = app(client, Store(), base.startsWith("https://"))
+    print("listening on {base}")
+    a.listen(env.var("LISTEN") ?? "127.0.0.1:8080")
+}

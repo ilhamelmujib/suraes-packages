@@ -1,0 +1,726 @@
+// A small authorization server for tests: discovery, JWKS, authorize, token, userinfo,
+// revocation, introspection and the device flow, on a socket of this machine, signing ID
+// tokens with a key it makes. It is for testing programs that log in with this package (and
+// is what this package's own tests use): it checks what a real server checks (PKCE, the
+// redirect URI, the code used once, the client's secret) and can be told to misbehave
+// (a wrong `iss`, a bad signature, a rotated key, …).
+import std.base64
+import std.crypto
+import std.json
+import std.net
+import std.task
+import std.task.{Mutex, Atomic}
+import std.time
+import pkg.jwt
+import client
+import config
+import errors.{OAuthError}
+import forms
+import tokens.{Token}
+import wire
+
+/// What the next ID tokens look like. The defaults make a good token for `clientId`; a field
+/// makes it bad in one way.
+public struct IdSpec {
+    /// `iss` ("" is the server's own).
+    public iss: String = ""
+    /// `aud` (empty: the client's id).
+    public aud: [String] = []
+    /// `azp` ("" leaves it out).
+    public azp: String = ""
+    /// `sub` ("" is `user-42`).
+    public sub: String = ""
+    /// `nonce`: "" echoes the one of the authorization request, `-` leaves it out, anything
+    /// else is sent as it is.
+    public nonce: String = ""
+    /// Seconds added to now for `exp` (3600 default; negative: expired).
+    public expOffset: Int = 3600
+    /// Seconds added to now for `iat` (0: now).
+    public iatOffset: Int = 0
+    /// Seconds added to now for `nbf`; 0 leaves it out.
+    public nbfOffset: Int = 0
+    /// The algorithm: `ES256` (default), `RS256` (a key made on first use), or `none`.
+    public alg: String = "ES256"
+    /// `kid` in the header ("" is the signing key's).
+    public kid: String = ""
+    /// Sign with a key the server does not publish (a bad signature).
+    public attacker: Bool = false
+    /// Claims to leave out (`exp`, `sub`, `iat`, …).
+    public omit: [String] = []
+    /// `at_hash`: "" none, `good` the right one, `bad` a wrong one.
+    public atHash: String = ""
+    /// `auth_time` offset from now (0: none).
+    public authTimeOffset: Int = 0
+}
+
+/// How the server behaves apart from the ID token.
+public struct Behavior {
+    /// Token endpoint answers GitHub-style: form-encoded, errors with HTTP 200.
+    public githubStyle: Bool = false
+    /// A new refresh token at each refresh.
+    public rotateRefresh: Bool = false
+    /// Seconds the token endpoint waits before answering a refresh (so tasks pile up).
+    public refreshDelay: Double = 0.0
+    /// `expires_in` of access tokens.
+    public expiresIn: Int = 3600
+    /// The authorization endpoint answers `access_denied`.
+    public denyAuthorize: Bool = false
+    /// The authorization endpoint adds `iss` to the callback.
+    public sendIss: Bool = false
+    /// The `iss` it adds ("" is the server's).
+    public issValue: String = ""
+    /// The token endpoint answers with a 307 to another address.
+    public redirectToken: Bool = false
+    /// The device flow answers `authorization_pending` this many times before it approves.
+    public devicePending: Int = 2
+    /// The device flow answers `slow_down` once, first.
+    public deviceSlowDown: Bool = false
+    /// The device flow's user denies.
+    public deviceDeny: Bool = false
+    /// The userinfo `sub`.
+    public userinfoSub: String = "user-42"
+    /// Leave `id_token` out of token answers.
+    public noIdToken: Bool = false
+    /// Do not answer discovery with the right issuer (answer `https://other.example`).
+    public wrongDiscoveryIssuer: Bool = false
+}
+
+struct CodeInfo {
+    clientId: String
+    redirectUri: String
+    challenge: String
+    nonce: String
+    granted: String
+}
+
+struct FakeState {
+    keys: [jwt.Key] = []
+    attacker: [jwt.Key] = []
+    rsa: [jwt.Key] = []
+    codes: [String: CodeInfo] = [:]
+    refresh: [String: String] = [:]
+    access: [String: String] = [:]
+    devices: [String: Int] = [:]
+    hits: [String: Int] = [:]
+    spec: IdSpec = IdSpec()
+    behavior: Behavior = Behavior()
+    counter: Int = 0
+    lastForm: [String: String] = [:]
+    lastAuthHeader: String = ""
+    deviceSlowSent: Bool = false
+}
+
+/// A running fake server.
+public class Fake {
+    /// The address, `http://127.0.0.1:PORT`: the issuer.
+    public let issuer: String
+    /// The registered client.
+    public let clientId: String = "app"
+    public let clientSecret: String = "s3cret"
+    /// The registered redirect URI.
+    public let redirectUri: String = "http://localhost:3000/callback"
+    let listener: net.Listener
+    let state: Mutex[FakeState] = Mutex(FakeState())
+    /// The public key of a client that authenticates with `private_key_jwt`.
+    let clientKeys: Mutex[[jwt.Key]] = Mutex([])
+
+    /// How many requests the path got.
+    public fun hits(path: String) -> Int = self.state.with { s -> s.hits.get(path) ?? 0 }
+
+    /// The form of the last request to the token, revocation or introspection endpoint.
+    public fun lastForm() -> [String: String] = self.state.with { s -> s.lastForm }
+
+    /// The `Authorization` header of the last such request.
+    public fun lastAuthorization() -> String = self.state.with { s -> s.lastAuthHeader }
+
+    /// Sets how ID tokens are made.
+    public fun setSpec(spec: IdSpec) {
+        self.state.with { inout s -> s.spec = spec }
+    }
+
+    /// Sets the behavior.
+    public fun setBehavior(b: Behavior) {
+        self.state.with { inout s -> s.behavior = b }
+    }
+
+    /// Registers the public key of a `private_key_jwt` client.
+    public fun trustClientKey(k: jwt.Key) {
+        self.clientKeys.with { inout l -> l.append(k.publicKey()) }
+    }
+
+    /// The server rotates: a new signing key, the old one no longer published.
+    public fun rotate() {
+        let k = when jwt.generateEc("P-256", kid="k{time.now()}") {
+            ok(k) -> k
+            err(_) -> panic("no key")
+        }
+        self.state.with { inout s ->
+            s.keys.clear()
+            s.keys.append(k)
+        }
+    }
+
+    /// Adds a key to the published set without making it the signing key.
+    public fun publishExtra() {
+        let k = when jwt.generateEc("P-256", kid="x{time.now()}") {
+            ok(k) -> k
+            err(_) -> panic("no key")
+        }
+        self.state.with { inout s -> s.keys.append(k) }
+    }
+
+    /// An access token the server accepts at userinfo and introspection.
+    public fun newAccessToken(granted: String = "openid") -> String {
+        let t = client.randomToken(16)
+        self.state.with { inout s -> s.access[t] = granted }
+        t
+    }
+
+    /// A refresh token the server accepts.
+    public fun newRefreshToken() -> String {
+        let t = client.randomToken(16)
+        self.state.with { inout s -> s.refresh[t] = "openid" }
+        t
+    }
+
+    /// Plays the browser: opens the authorization URL and returns the `Location` the
+    /// server answers with (the callback URL), without going there.
+    public fun browse(authUrl: String) -> String {
+        let r = wire.send("GET", authUrl, [:], "", wire.Settings(timeout=5.0)).ok() ?? return ""
+        r.header("location")
+    }
+
+    /// An ID token as the server would make it, from `spec` (for tests that need one by hand).
+    public fun makeIdToken(spec: IdSpec, nonce: String, accessToken: String = "", audience: String = "") -> String {
+        let ks = self.state.with { s -> (s.keys, s.attacker, s.rsa) }
+        var key = ks.0[0]
+        if spec.attacker {
+            key = ks.1[0]
+        }
+        var alg = jwt.Alg.es256
+        if spec.alg == "RS256" {
+            if ks.2.isEmpty {
+                let k = when jwt.generateRsa(2048, kid="rsa1") {
+                    ok(k) -> k
+                    err(_) -> panic("no rsa key")
+                }
+                self.state.with { inout s -> s.rsa.append(k) }
+            }
+            key = self.state.with { s -> s.rsa[0] }
+            alg = jwt.Alg.rs256
+        }
+        let now = jwt.now()
+        var c: [String: json.Value] = [:]
+        c["iss"] = json.Value.str(if spec.iss != "" { spec.iss } else { self.issuer })
+        c["sub"] = json.Value.str(if spec.sub != "" { spec.sub } else { "user-42" })
+        if spec.aud.count > 1 {
+            var l: [json.Value] = []
+            for a in spec.aud {
+                l.append(json.Value.str(a))
+            }
+            c["aud"] = json.Value.arr(l)
+        } else if spec.aud.count == 1 {
+            c["aud"] = json.Value.str(spec.aud[0])
+        } else {
+            c["aud"] = json.Value.str(if audience != "" { audience } else { self.clientId })
+        }
+        if spec.azp != "" {
+            c["azp"] = json.Value.str(spec.azp)
+        }
+        c["exp"] = json.Value.num(Double(now + spec.expOffset))
+        c["iat"] = json.Value.num(Double(now + spec.iatOffset))
+        if spec.nbfOffset != 0 {
+            c["nbf"] = json.Value.num(Double(now + spec.nbfOffset))
+        }
+        if spec.authTimeOffset != 0 {
+            c["auth_time"] = json.Value.num(Double(now + spec.authTimeOffset))
+        }
+        if spec.nonce == "" {
+            if nonce != "" {
+                c["nonce"] = json.Value.str(nonce)
+            }
+        } else if spec.nonce != "-" {
+            c["nonce"] = json.Value.str(spec.nonce)
+        }
+        if spec.atHash == "good" && accessToken != "" {
+            let h = crypto.sha256(accessToken.bytes())
+            c["at_hash"] = json.Value.str(base64.encode(h[0:16], url=true, pad=false))
+        } else if spec.atHash == "bad" {
+            c["at_hash"] = json.Value.str("AAAAAAAAAAAAAAAAAAAAAA")
+        }
+        c["email"] = json.Value.str("ani@example.com")
+        c["email_verified"] = json.Value.bool(true)
+        for o in spec.omit {
+            c.remove(o)
+        }
+        let kid = if spec.kid != "" { spec.kid } else { key.kid }
+        if spec.alg == "none" {
+            let header = base64.encode("{{\"alg\":\"none\",\"typ\":\"JWT\"}}".bytes(), url=true, pad=false)
+            let payload = base64.encode(json.encode(c).bytes(), url=true, pad=false)
+            return "{header}.{payload}."
+        }
+        when jwt.sign(c, key, alg, kid=kid) {
+            ok(t) -> t
+            err(_) -> panic("cannot sign")
+        }
+    }
+}
+
+// ---- the server ----
+
+struct Req {
+    method: String
+    path: String
+    query: String
+    headers: [String: String]
+    body: String
+}
+
+struct Reply {
+    status: Int = 200
+    headers: [(String, String)] = []
+    body: String = ""
+    contentType: String = "application/json"
+}
+
+fun readRequest(conn: net.Conn) -> Req? {
+    var buf: [UInt8] = []
+    var end = -1
+    while end < 0 {
+        let n = conn.readInto(&buf).ok() ?? 0
+        if n == 0 {
+            return nil
+        }
+        var i = (buf.count - n - 3).max(3)
+        while i < buf.count {
+            if buf[i] == 10 && buf[i - 1] == 13 && buf[i - 2] == 10 && buf[i - 3] == 13 {
+                end = i + 1
+                break
+            }
+            i += 1
+        }
+    }
+    let head = net.text(buf, 0, end - 4) ?? return nil
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.count < 2 {
+        return nil
+    }
+    var headers: [String: String] = [:]
+    var i = 1
+    while i < lines.count {
+        if let some((k, v)) = lines[i].splitOnce(":") {
+            headers[k.trim().lowercased()] = v.trim()
+        }
+        i += 1
+    }
+    let length = (headers.get("content-length") ?? "0").parseInt().ok() ?? 0
+    while buf.count - end < length {
+        let n = conn.readInto(&buf).ok() ?? 0
+        if n == 0 {
+            break
+        }
+    }
+    let body = net.text(buf, end, (end + length).min(buf.count)) ?? ""
+    var path = first[1]
+    var query = ""
+    if let some((a, b)) = first[1].splitOnce("?") {
+        path = a
+        query = b
+    }
+    some(Req(method=first[0], path=path, query=query, headers=headers, body=body))
+}
+
+fun jsonReply(status: Int, m: [String: json.Value]) -> Reply = Reply(status=status, body=json.encode(json.Value.obj(m)))
+
+fun errorReply(f: Fake, status: Int, code: String, description: String, github: Bool) -> Reply {
+    if github {
+        return Reply(status=200, body=forms.encode([("error", code), ("error_description", description)]), contentType="application/x-www-form-urlencoded")
+    }
+    var m: [String: json.Value] = [:]
+    m["error"] = json.Value.str(code)
+    m["error_description"] = json.Value.str(description)
+    var r = jsonReply(status, m)
+    if status == 401 {
+        r.headers.append(("WWW-Authenticate", "Basic realm=\"fake\""))
+    }
+    r
+}
+
+fun mediaOf(r: Reply) -> String = r.contentType
+
+/// Whether the request is from the registered client; the id of the client.
+fun clientAuth(f: Fake, req: Req, form: [String: String]) -> String? {
+    var id = ""
+    var secret = ""
+    var hasSecret = false
+    if let some(a) = req.headers.get("authorization") {
+        if a.startsWith("Basic ") {
+            let raw = base64.decode(a[6:]) ?? return nil
+            let text = net.text(raw) ?? return nil
+            if let some((i, s)) = text.splitOnce(":") {
+                id = i
+                secret = s
+                hasSecret = true
+                if let some(d) = forms.parse("a=" + i) {
+                    id = d.get("a") ?? i
+                }
+                if let some(d) = forms.parse("a=" + s) {
+                    secret = d.get("a") ?? s
+                }
+            }
+        }
+    }
+    if let some(i) = form.get("client_id") {
+        id = i
+    }
+    if let some(s) = form.get("client_secret") {
+        secret = s
+        hasSecret = true
+    }
+    if let some(assertion) = form.get("client_assertion") {
+        let keys = f.clientKeys.get()
+        var v = jwt.Verifier(algs=[jwt.Alg.rs256, jwt.Alg.es256], keys=keys)
+        v.audiences = ["{f.issuer}/token"]
+        v.issuers = [id]
+        v.required = ["exp", "jti", "sub"]
+        if form.get("client_assertion_type") != some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer") {
+            return nil
+        }
+        when v.verify[[String: json.Value]](assertion) {
+            ok(_) -> return some(id)
+            err(_) -> return nil
+        }
+    }
+    if id == f.clientId && hasSecret && secret == f.clientSecret {
+        return some(id)
+    }
+    if id == "pub" && !hasSecret {
+        return some(id)
+    }
+    nil
+}
+
+fun tokenAnswer(f: Fake, github: Bool, grantedScope: String, nonce: String, withRefresh: Bool, oldRefresh: String, withId: Bool, who: String = "") -> Reply {
+    let access = client.randomToken(16)
+    var refresh = oldRefresh
+    let b = f.state.with { s -> s.behavior }
+    if withRefresh && (refresh == "" || b.rotateRefresh) {
+        refresh = client.randomToken(16)
+    }
+    f.state.with { inout s ->
+        s.access[access] = grantedScope
+        if refresh != "" {
+            s.refresh[refresh] = grantedScope
+        }
+    }
+    var m: [String: json.Value] = [:]
+    m["access_token"] = json.Value.str(access)
+    m["token_type"] = json.Value.str("bearer")
+    m["expires_in"] = json.Value.num(Double(b.expiresIn))
+    if grantedScope != "" {
+        m["scope"] = json.Value.str(grantedScope)
+    }
+    if refresh != "" {
+        m["refresh_token"] = json.Value.str(refresh)
+    }
+    if withId && !b.noIdToken && grantedScope.contains("openid") {
+        let spec = f.state.with { s -> s.spec }
+        m["id_token"] = json.Value.str(f.makeIdToken(spec, nonce, accessToken=access, audience=who))
+    }
+    if github {
+        var pairs: [(String, String)] = []
+        for (k, v) in m {
+            pairs.append((k, v.asStr() ?? "{v.asInt() ?? 0}"))
+        }
+        return Reply(status=200, body=forms.encode(pairs), contentType="application/x-www-form-urlencoded")
+    }
+    jsonReply(200, m)
+}
+
+fun handleToken(f: Fake, req: Req) -> Reply {
+    let form = forms.parse(req.body) ?? [:]
+    let b = f.state.with { s -> s.behavior }
+    f.state.with { inout s ->
+        s.lastForm = form
+        s.lastAuthHeader = req.headers.get("authorization") ?? ""
+    }
+    if b.redirectToken {
+        return Reply(status=307, headers=[("Location", "http://127.0.0.1:9/steal")], body="")
+    }
+    let gh = b.githubStyle
+    let who = clientAuth(f, req, form) ?? return errorReply(f, 401, "invalid_client", "client authentication failed", gh)
+    let grant = form.get("grant_type") ?? ""
+    if grant == "authorization_code" {
+        let code = form.get("code") ?? ""
+        var info: CodeInfo? = nil
+        f.state.with { inout s ->
+            info = s.codes.get(code)
+            s.codes.remove(code)
+        }
+        let c = info ?? return errorReply(f, 400, "invalid_grant", "the code is unknown or was used", gh)
+        if c.clientId != who {
+            return errorReply(f, 400, "invalid_grant", "the code is for another client", gh)
+        }
+        if c.redirectUri != (form.get("redirect_uri") ?? "") {
+            return errorReply(f, 400, "invalid_grant", "redirect_uri does not match", gh)
+        }
+        if c.challenge != "" {
+            let v = form.get("code_verifier") ?? ""
+            if v == "" || client.pkceChallenge(v) != c.challenge {
+                return errorReply(f, 400, "invalid_grant", "PKCE verification failed", gh)
+            }
+        }
+        return tokenAnswer(f, gh, c.granted, c.nonce, true, "", true, who=who)
+    }
+    if grant == "refresh_token" {
+        let rt = form.get("refresh_token") ?? ""
+        let have = f.state.with { s -> s.refresh.get(rt) ?? "" }
+        if have == "" {
+            return errorReply(f, 400, "invalid_grant", "the refresh token is not valid", gh)
+        }
+        if b.refreshDelay > 0.0 {
+            time.sleep(b.refreshDelay)
+        }
+        if b.rotateRefresh {
+            f.state.with { inout s -> s.refresh.remove(rt) }
+        }
+        return tokenAnswer(f, gh, have, "", true, if b.rotateRefresh { "" } else { rt }, false)
+    }
+    if grant == "client_credentials" {
+        if who == "pub" {
+            return errorReply(f, 400, "unauthorized_client", "a public client cannot use client credentials", gh)
+        }
+        return tokenAnswer(f, gh, form.get("scope") ?? "", "", false, "", false)
+    }
+    if grant == "urn:ietf:params:oauth:grant-type:device_code" {
+        let dc = form.get("device_code") ?? ""
+        var left = -1
+        var slow = false
+        f.state.with { inout s ->
+            left = s.devices.get(dc) ?? -1
+            if left > 0 {
+                if s.behavior.deviceSlowDown && !s.deviceSlowSent {
+                    s.deviceSlowSent = true
+                    slow = true
+                } else {
+                    s.devices[dc] = left - 1
+                }
+            }
+        }
+        if left < 0 {
+            return errorReply(f, 400, "invalid_grant", "unknown device code", gh)
+        }
+        if slow {
+            return errorReply(f, 400, "slow_down", "slow down", gh)
+        }
+        if left > 0 {
+            return errorReply(f, 400, "authorization_pending", "the user has not approved yet", gh)
+        }
+        if b.deviceDeny {
+            return errorReply(f, 400, "access_denied", "the user said no", gh)
+        }
+        f.state.with { inout s -> s.devices.remove(dc) }
+        return tokenAnswer(f, gh, "openid", "", true, "", false)
+    }
+    errorReply(f, 400, "unsupported_grant_type", "grant type {grant}", gh)
+}
+
+fun handleAuthorize(f: Fake, req: Req) -> Reply {
+    let q = forms.parse(req.query) ?? [:]
+    let b = f.state.with { s -> s.behavior }
+    let id = q.get("client_id") ?? ""
+    let ru = q.get("redirect_uri") ?? ""
+    // an unknown client or redirect URI is never redirected to
+    if (id != f.clientId && id != "pub") || ru != f.redirectUri {
+        return Reply(status=400, body="invalid client or redirect_uri", contentType="text/plain")
+    }
+    let state = q.get("state") ?? ""
+    var params: [(String, String)] = []
+    if b.denyAuthorize {
+        params.append(("error", "access_denied"))
+        params.append(("error_description", "the user said no"))
+    } else {
+        if q.get("response_type") != some("code") {
+            params.append(("error", "unsupported_response_type"))
+        } else {
+            let code = client.randomToken(16)
+            f.state.with { inout s ->
+                s.codes[code] = CodeInfo(clientId=id, redirectUri=ru, challenge=q.get("code_challenge") ?? "", nonce=q.get("nonce") ?? "", granted=q.get("scope") ?? "")
+            }
+            params.append(("code", code))
+        }
+    }
+    if state != "" {
+        params.append(("state", state))
+    }
+    if b.sendIss {
+        params.append(("iss", if b.issValue != "" { b.issValue } else { f.issuer }))
+    }
+    Reply(status=302, headers=[("Location", ru + "?" + forms.encode(params))], body="")
+}
+
+fun bearerOf(req: Req) -> String {
+    let a = req.headers.get("authorization") ?? ""
+    if a.startsWith("Bearer ") {
+        return a[7:]
+    }
+    ""
+}
+
+fun handle(f: Fake, req: Req) -> Reply {
+    f.state.with { inout s -> s.hits[req.path] = (s.hits.get(req.path) ?? 0) + 1 }
+    let b = f.state.with { s -> s.behavior }
+    if req.path == "/.well-known/openid-configuration" {
+        var m: [String: json.Value] = [:]
+        m["issuer"] = json.Value.str(if b.wrongDiscoveryIssuer { "https://other.example" } else { f.issuer })
+        m["authorization_endpoint"] = json.Value.str(f.issuer + "/authorize")
+        m["token_endpoint"] = json.Value.str(f.issuer + "/token")
+        m["userinfo_endpoint"] = json.Value.str(f.issuer + "/userinfo")
+        m["jwks_uri"] = json.Value.str(f.issuer + "/jwks")
+        m["revocation_endpoint"] = json.Value.str(f.issuer + "/revoke")
+        m["introspection_endpoint"] = json.Value.str(f.issuer + "/introspect")
+        m["device_authorization_endpoint"] = json.Value.str(f.issuer + "/device")
+        m["id_token_signing_alg_values_supported"] = json.Value.arr([json.Value.str("RS256"), json.Value.str("ES256"), json.Value.str("none"), json.Value.str("HS256")])
+        m["code_challenge_methods_supported"] = json.Value.arr([json.Value.str("S256")])
+        m["token_endpoint_auth_methods_supported"] = json.Value.arr([json.Value.str("client_secret_basic"), json.Value.str("client_secret_post"), json.Value.str("private_key_jwt")])
+        return jsonReply(200, m)
+    }
+    if req.path == "/jwks" {
+        let ks = f.state.with { s -> s.keys }
+        var all = ks
+        let rsa = f.state.with { s -> s.rsa }
+        all.addAll(rsa)
+        let doc = jwt.KeySet(keys=all, skipped=[]).toJwks().ok() ?? "{{\"keys\":[]}}"
+        return Reply(body=doc)
+    }
+    if req.path == "/authorize" {
+        return handleAuthorize(f, req)
+    }
+    if req.path == "/token" {
+        return handleToken(f, req)
+    }
+    if req.path == "/userinfo" {
+        let t = bearerOf(req)
+        let known = f.state.with { s -> s.access.get(t) }
+        if known == nil {
+            return Reply(status=401, headers=[("WWW-Authenticate", "Bearer error=\"invalid_token\", error_description=\"the token is not valid\"")], body="")
+        }
+        var m: [String: json.Value] = [:]
+        m["sub"] = json.Value.str(b.userinfoSub)
+        m["email"] = json.Value.str("ani@example.com")
+        m["name"] = json.Value.str("Ani")
+        return jsonReply(200, m)
+    }
+    if req.path == "/revoke" || req.path == "/introspect" {
+        let form = forms.parse(req.body) ?? [:]
+        f.state.with { inout s ->
+            s.lastForm = form
+            s.lastAuthHeader = req.headers.get("authorization") ?? ""
+        }
+        if clientAuth(f, req, form) == nil {
+            return errorReply(f, 401, "invalid_client", "client authentication failed", false)
+        }
+        let t = form.get("token") ?? ""
+        if req.path == "/revoke" {
+            f.state.with { inout s ->
+                s.access.remove(t)
+                s.refresh.remove(t)
+            }
+            return Reply(status=200, body="", contentType="text/plain")
+        }
+        let known = f.state.with { s -> s.access.get(t) ?? s.refresh.get(t) }
+        var m: [String: json.Value] = [:]
+        if let some(sc) = known {
+            m["active"] = json.Value.bool(true)
+            m["scope"] = json.Value.str(sc)
+            m["client_id"] = json.Value.str(f.clientId)
+            m["sub"] = json.Value.str("user-42")
+            m["exp"] = json.Value.num(Double(jwt.now() + 600))
+            m["token_type"] = json.Value.str("Bearer")
+        } else {
+            m["active"] = json.Value.bool(false)
+        }
+        return jsonReply(200, m)
+    }
+    if req.path == "/device" {
+        let form = forms.parse(req.body) ?? [:]
+        if clientAuth(f, req, form) == nil {
+            return errorReply(f, 401, "invalid_client", "client authentication failed", false)
+        }
+        let dc = client.randomToken(16)
+        f.state.with { inout s -> s.devices[dc] = s.behavior.devicePending }
+        var m: [String: json.Value] = [:]
+        m["device_code"] = json.Value.str(dc)
+        m["user_code"] = json.Value.str("WDJB-MJHT")
+        m["verification_uri"] = json.Value.str(f.issuer + "/activate")
+        m["verification_uri_complete"] = json.Value.str(f.issuer + "/activate?user_code=WDJB-MJHT")
+        m["expires_in"] = json.Value.num(600.0)
+        m["interval"] = json.Value.num(1.0)
+        return jsonReply(200, m)
+    }
+    Reply(status=404, body="not found", contentType="text/plain")
+}
+
+fun serve(l: net.Listener, f: Fake) {
+    loop {
+        let conn = l.accept().ok() ?? continue
+        conn.setTimeout(5.0)
+        let got = readRequest(conn)
+        if got == nil {
+            conn.close()
+            continue
+        }
+        let req = got ?? Req(method="", path="", query="", headers=[:], body="")
+        if req.path == "/__stop" {
+            let _ = conn.write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".bytes())
+            conn.close()
+            return
+        }
+        let r = handle(f, req)
+        var head = "HTTP/1.1 {r.status} X\r\ncontent-type: {r.contentType}\r\ncontent-length: {r.body.bytes().count}\r\nconnection: close\r\n"
+        for (k, v) in r.headers {
+            head += "{k}: {v}\r\n"
+        }
+        let _ = conn.write((head + "\r\n" + r.body).bytes())
+        conn.close()
+    }
+}
+
+/// Runs `body` with a fake server on a free port of this machine and stops it after.
+public fun withFake(body: (Fake) -> Result[(), Error]) -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    let k = jwt.generateEc("P-256", kid="k1").ok() ?? panic("no key")
+    let atk = jwt.generateEc("P-256", kid="k1").ok() ?? panic("no key")
+    let f = Fake(issuer="http://{l.address}", listener=l, state=Mutex(FakeState(keys=[k], attacker=[atk])))
+    var outcome: Result[(), Error] = ok(())
+    scope {
+        spawn serve(l, f)
+        outcome = body(f)
+        if let some(c) = net.connect(l.address).ok() {
+            let _ = c.write("GET /__stop HTTP/1.1\r\nhost: x\r\n\r\n".bytes())
+            let _ = c.read().ok()
+            c.close()
+        }
+    }
+    l.close()
+    outcome
+}
+
+/// The endpoints of the fake, as discovery would find them.
+public fun endpoints(f: Fake) -> config.Endpoints = config.Endpoints(issuer=f.issuer, authorization=f.issuer + "/authorize", token=f.issuer + "/token", userinfo=f.issuer + "/userinfo", jwks=f.issuer + "/jwks", revocation=f.issuer + "/revoke", introspection=f.issuer + "/introspect", deviceAuthorization=f.issuer + "/device")
+
+/// A configuration for the fake's registered client.
+public fun clientConfig(f: Fake) -> config.Config = config.Config(clientId=f.clientId, clientSecret=f.clientSecret, redirectUri=f.redirectUri, scopes=["openid", "profile"], endpoints=endpoints(f), idTokenAlgs=[jwt.Alg.es256, jwt.Alg.rs256], jwksMinRefresh=0.0, timeout=5.0)
+
+/// The whole login against the fake with a client: the request, the browser's visit, the
+/// callback, the exchange.
+public fun login(f: Fake, c: client.Client, options: client.AuthOptions = client.AuthOptions()) -> Result[Token, OAuthError] {
+    let req = c.authRequest(options)?
+    let loc = f.browse(req.url)
+    var query = ""
+    if let some(i) = loc.find("?") {
+        query = loc[i + 1:]
+    }
+    c.finishLogin(req, query)
+}

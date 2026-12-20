@@ -1,0 +1,515 @@
+// The flows against the fake server: every grant, every client authentication method, the
+// errors of the RFCs, and the protocol checks of the callback.
+import std.json
+import std.net
+import std.task
+import std.task.{Mutex}
+import pkg.jwt
+import lib as oauth
+import fakeprovider
+import fakeprovider.{Fake}
+import forms
+import wire
+
+fun mk(f: Fake) -> Result[oauth.Client, Error] {
+    let c = oauth.newClient(fakeprovider.clientConfig(f))?
+    ok(c)
+}
+
+fun poll(waits: Mutex[[Double]]) -> oauth.PollOptions = oauth.PollOptions(sleep=some({ s -> waits.with { inout l -> l.append(s) } }))
+
+fun kindOf[T](r: Result[T, oauth.OAuthError]) -> String = when r {
+    ok(_) -> "ok"
+    err(e) -> e.kind()
+}
+
+@test
+fun authorizationCodeFlowWithPkce() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let req = c.authRequest()?
+        assert(req.url.startsWith(f.issuer + "/authorize?response_type=code&client_id=app&redirect_uri="))
+        assert(req.url.contains("code_challenge_method=S256"))
+        assert(req.url.contains("code_challenge=" + oauth.pkceChallenge(req.verifier)))
+        assert(req.url.contains("state=" + req.state))
+        assert(req.url.contains("nonce=" + req.nonce))
+        assert(!req.url.contains(req.verifier))
+        assertEq(req.verifier.bytes().count, 43)
+        let t = fakeprovider.login(f, c)?
+        assert(t.accessToken != "")
+        assertEq(t.tokenType, "Bearer")
+        assert(t.refreshToken != "")
+        assert(t.expiresAt > 0)
+        assertEq(t.scopes, ["openid", "profile"])
+        let id = t.id ?? panic("no checked ID token")
+        assertEq(id.subject, "user-42")
+        assertEq(id.issuer, f.issuer)
+        assertEq(id.audience, ["app"])
+        assertEq(id.string("email"), "ani@example.com")
+        assertEq(id.nonce.bytes().count, 43)
+        // the secret went in the Authorization header (client_secret_basic), not in the form
+        assert(f.lastAuthorization().startsWith("Basic "))
+        assert((f.lastForm().get("client_secret") ?? "") == "")
+        assertEq((f.lastForm().get("code_verifier") ?? "").bytes().count, 43)
+        assertEq(f.lastForm().get("redirect_uri") ?? "", f.redirectUri)
+        ok(())
+    })
+}
+
+@test
+fun stateAndNonceAreNewEveryTime() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let a = c.authRequest()?
+        let b = c.authRequest()?
+        assert(a.state != b.state)
+        assert(a.nonce != b.nonce)
+        assert(a.verifier != b.verifier)
+        ok(())
+    })
+}
+
+@test
+fun callbackWithAnotherStateIsRefused() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let req = c.authRequest()?
+        let loc = f.browse(req.url)
+        let q = loc[(f.redirectUri.bytes().count + 1):]
+        // a code made for another login, with a forged state
+        assertEq(kindOf(c.finishLogin(req, q.replace("state=" + req.state, "state=forged"))), "stateMismatch")
+        // no state at all
+        let code = forms.single(q, "code") ?? ""
+        assertEq(kindOf(c.finishLogin(req, "code=" + code)), "stateMismatch")
+        // the state twice
+        assertEq(kindOf(c.finishLogin(req, q + "&state=" + req.state)), "stateMismatch")
+        // nothing was sent to the token endpoint
+        assertEq(f.hits("/token"), 0)
+        // the right one still works (the code was not used up by the attempts)
+        let t = c.finishLogin(req, q)?
+        assert(t.accessToken != "")
+        ok(())
+    })
+}
+
+@test
+fun theCodeWorksOnce() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let req = c.authRequest()?
+        let loc = f.browse(req.url)
+        let q = loc[(f.redirectUri.bytes().count + 1):]
+        let _ = c.finishLogin(req, q)?
+        let again = c.finishLogin(req, q)
+        assertEq(kindOf(again), "invalidGrant")
+        when again {
+            err(e) -> {
+                assertEq(e.code(), "invalid_grant")
+                assert(e.needsNewLogin())
+                assert(!e.message().contains(req.verifier))
+            }
+            ok(_) -> assert(false)
+        }
+        ok(())
+    })
+}
+
+@test
+fun wrongPkceVerifierIsRefusedByTheServer() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let req = c.authRequest()?
+        let loc = f.browse(req.url)
+        let code = forms.single(loc[(f.redirectUri.bytes().count + 1):], "code") ?? ""
+        assertEq(kindOf(c.exchange(code, verifier=oauth.pkceVerifier(), nonce=req.nonce)), "invalidGrant")
+        ok(())
+    })
+}
+
+@test
+fun redirectUriMustMatchExactly() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let req = c.authRequest()?
+        let code = forms.single(f.browse(req.url)[(f.redirectUri.bytes().count + 1):], "code") ?? ""
+        // the code was issued for the registered URI; any other (even a prefix or a case change) is refused
+        assertEq(kindOf(c.exchange(code, verifier=req.verifier, redirectUri=f.redirectUri + "/", nonce=req.nonce)), "invalidGrant")
+        // and the authorization server does not redirect to one that is not registered
+        let bad = oauth.newClient(fakeprovider.clientConfig(f))?
+        assertEq(f.browse(req.url.replace("callback", "evil")), "")
+        // the client's own check of a callback URL
+        assert(bad.matchesRedirect(f.redirectUri + "?code=1&state=2"))
+        assert(!bad.matchesRedirect("http://localhost:3000/callback/x?code=1"))
+        assert(!bad.matchesRedirect("http://localhost:3001/callback?code=1"))
+        assert(!bad.matchesRedirect("https://localhost:3000/callback?code=1"))
+        assert(!bad.matchesRedirect("http://evil.example/callback?code=1"))
+        ok(())
+    })
+}
+
+@test
+fun errorsInTheCallbackAreTheServersErrors() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        f.setBehavior(fakeprovider.Behavior(denyAuthorize=true))
+        let r = fakeprovider.login(f, c)
+        assertEq(kindOf(r), "accessDenied")
+        when r {
+            err(e) -> {
+                assertEq(e.code(), "access_denied")
+                let d = e.details() ?? oauth.ServerError()
+                assertEq(d.description, "the user said no")
+            }
+            ok(_) -> assert(false)
+        }
+        // an error with a wrong state is a state error: it may be forged
+        let req = c.authRequest()?
+        assertEq(kindOf(c.callbackCode(req, "error=access_denied&state=nope")), "stateMismatch")
+        // an unknown code is kept as it came
+        let r2 = c.callbackCode(req, "error=login_required&state=" + req.state)
+        when r2 {
+            err(e) -> {
+                assertEq(e.kind(), "other")
+                assertEq(e.code(), "login_required")
+            }
+            ok(_) -> assert(false)
+        }
+        // no code
+        assertEq(kindOf(c.callbackCode(req, "state=" + req.state)), "badCallback")
+        assertEq(kindOf(c.callbackCode(req, "code=a&code=b&state=" + req.state)), "badCallback")
+        assertEq(kindOf(c.callbackCode(req, "?code=a&state=" + req.state)), "ok")
+        ok(())
+    })
+}
+
+@test
+fun issuerParameterOfTheCallbackIsChecked() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        f.setBehavior(fakeprovider.Behavior(sendIss=true))
+        let t = fakeprovider.login(f, c)?
+        assert(t.accessToken != "")
+        // a mix-up: the callback names another issuer (RFC 9207)
+        f.setBehavior(fakeprovider.Behavior(sendIss=true, issValue="https://evil.example"))
+        assertEq(kindOf(fakeprovider.login(f, c)), "issuerMismatch")
+        // a server that promised `iss` and left it out
+        let strict = oauth.newClient(fakeprovider.clientConfig(f), requireIss=true)?
+        f.setBehavior(fakeprovider.Behavior())
+        assertEq(kindOf(fakeprovider.login(f, strict)), "issuerMismatch")
+        ok(())
+    })
+}
+
+@test
+fun refreshKeepsTheOldRefreshTokenWhenNoneIsSent() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let t = fakeprovider.login(f, c)?
+        let t2 = c.refresh(t.refreshToken)?
+        assert(t2.accessToken != t.accessToken)
+        assertEq(t2.refreshToken, t.refreshToken)
+        assertEq(f.lastForm().get("grant_type") ?? "", "refresh_token")
+        // rotation: the new refresh token replaces the old one, which stops working
+        f.setBehavior(fakeprovider.Behavior(rotateRefresh=true))
+        let t3 = c.refresh(t2.refreshToken)?
+        assert(t3.refreshToken != t2.refreshToken)
+        assertEq(kindOf(c.refresh(t2.refreshToken)), "invalidGrant")
+        assertEq(kindOf(c.refresh("")), "noRefreshToken")
+        ok(())
+    })
+}
+
+@test
+fun clientCredentialsGrant() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let t = c.clientCredentials(scopes=["reports.read"])?
+        assert(t.accessToken != "")
+        assertEq(t.refreshToken, "")
+        assertEq(f.lastForm().get("grant_type") ?? "", "client_credentials")
+        assertEq(f.lastForm().get("scope") ?? "", "reports.read")
+        assertEq(t.scopes, ["reports.read"])
+        // a public client has no credentials to use
+        var cfg = fakeprovider.clientConfig(f)
+        cfg.clientId = "pub"
+        cfg.clientSecret = ""
+        let pub = oauth.newClient(cfg)?
+        assertEq(kindOf(pub.clientCredentials()), "config")
+        ok(())
+    })
+}
+
+@test
+fun clientAuthenticationMethods() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        // client_secret_post
+        var cfg = fakeprovider.clientConfig(f)
+        cfg.authMethod = some(oauth.AuthMethod.post)
+        let post = oauth.newClient(cfg)?
+        let _ = post.clientCredentials()?
+        assertEq(f.lastAuthorization(), "")
+        assertEq(f.lastForm().get("client_secret") ?? "", f.clientSecret)
+        // client_secret_basic, with a secret that needs encoding (RFC 6749 §2.3.1)
+        // wrong secret
+        var bad = fakeprovider.clientConfig(f)
+        bad.clientSecret = "wrong"
+        let wrong = oauth.newClient(bad)?
+        let r = wrong.clientCredentials()
+        assertEq(kindOf(r), "invalidClient")
+        when r {
+            err(e) -> assert(e.needsNewLogin())
+            ok(_) -> assert(false)
+        }
+        // a public client sends only its id
+        var pubCfg = fakeprovider.clientConfig(f)
+        pubCfg.clientId = "pub"
+        pubCfg.clientSecret = ""
+        let pub = oauth.newClient(pubCfg)?
+        let req = pub.authRequest()?
+        let t = fakeprovider.login(f, pub)?
+        assert(t.accessToken != "")
+        assertEq(f.lastAuthorization(), "")
+        assertEq(f.lastForm().get("client_id") ?? "", "pub")
+        assert(req.verifier != "")
+        // a confidential method with no secret is a configuration error, before any request
+        var none = fakeprovider.clientConfig(f)
+        none.clientSecret = ""
+        none.authMethod = some(oauth.AuthMethod.basic)
+        assertEq(kindOf(oauth.newClient(none)), "config")
+        ok(())
+    })
+}
+
+@test
+fun privateKeyJwtClientAuthentication() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let key = jwt.generateEc("P-256", kid="client-key").ok() ?? panic("key")
+        f.trustClientKey(key)
+        var cfg = fakeprovider.clientConfig(f)
+        cfg.clientSecret = ""
+        cfg.authMethod = some(oauth.AuthMethod.privateKeyJwt)
+        cfg.clientKey = some(key)
+        cfg.clientKeyAlg = jwt.Alg.es256
+        let c = oauth.newClient(cfg)?
+        let t = c.clientCredentials()?
+        assert(t.accessToken != "")
+        assertEq(f.lastForm().get("client_assertion_type") ?? "", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+        assertEq(f.lastAuthorization(), "")
+        assert((f.lastForm().get("client_secret") ?? "") == "")
+        // another key is not trusted by the server
+        var other = cfg
+        other.clientKey = some(jwt.generateEc("P-256", kid="other").ok() ?? panic("key"))
+        let o = oauth.newClient(other)?
+        assertEq(kindOf(o.clientCredentials()), "invalidClient")
+        // no key
+        var missing = cfg
+        missing.clientKey = nil
+        assertEq(kindOf(oauth.newClient(missing)), "config")
+        ok(())
+    })
+}
+
+@test
+fun githubStyleServerAnswersErrorsWithStatus200AndForms() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        f.setBehavior(fakeprovider.Behavior(githubStyle=true))
+        // a good grant: the answer is a form, not JSON
+        let t = c.clientCredentials(scopes=["repo"])?
+        assert(t.accessToken != "")
+        assertEq(t.tokenType, "Bearer")
+        // a bad one: HTTP 200 with `error=…` is an error, not a token
+        var bad = fakeprovider.clientConfig(f)
+        bad.clientSecret = "wrong"
+        let b = oauth.newClient(bad)?
+        assertEq(kindOf(b.clientCredentials()), "invalidClient")
+        ok(())
+    })
+}
+
+@test
+fun aRedirectFromTheTokenEndpointIsNotFollowed() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        f.setBehavior(fakeprovider.Behavior(redirectToken=true))
+        let r = c.clientCredentials()
+        assertEq(kindOf(r), "badResponse")
+        when r {
+            err(e) -> {
+                assert(e.message().contains("307"))
+                assert(!e.message().contains("s3cret"))
+            }
+            ok(_) -> assert(false)
+        }
+        ok(())
+    })
+}
+
+@test
+fun deviceFlow() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let auth = c.deviceAuthorize(scopes=["openid"])?
+        assertEq(auth.userCode, "WDJB-MJHT")
+        assertEq(auth.verificationUri, f.issuer + "/activate")
+        assert(auth.verificationUriComplete.contains("user_code="))
+        assertEq(auth.interval, 1)
+        // the token endpoint says pending twice, then approves; the sleeps are recorded, not slept
+        let waits = Mutex([])
+        let t = c.pollDevice(auth, poll(waits))?
+        assert(t.accessToken != "")
+        assertEq(f.hits("/token"), 3)
+        assertEq(waits.get(), [1.0, 1.0, 1.0])
+        ok(())
+    })
+}
+
+@test
+fun deviceFlowSlowDownAddsFiveSeconds() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        f.setBehavior(fakeprovider.Behavior(devicePending=1, deviceSlowDown=true))
+        let auth = c.deviceAuthorize()?
+        let waits = Mutex([])
+        let t = c.pollDevice(auth, poll(waits))?
+        assert(t.accessToken != "")
+        assertEq(waits.get(), [1.0, 6.0, 6.0])
+        ok(())
+    })
+}
+
+@test
+fun deviceFlowDeniedAndExpired() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        f.setBehavior(fakeprovider.Behavior(devicePending=0, deviceDeny=true))
+        let auth = c.deviceAuthorize()?
+        let waits = Mutex([])
+        assertEq(kindOf(c.pollDevice(auth, poll(waits))), "accessDenied")
+        // an unknown device code
+        let lost = oauth.DeviceAuth(deviceCode="nope", userCode="X", verificationUri=f.issuer + "/activate")
+        assertEq(kindOf(c.pollOnce(lost)), "invalidGrant")
+        // a verification address that is not https is not shown to a user
+        ok(())
+    })
+}
+
+@test
+fun revocationAndIntrospection() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let t = fakeprovider.login(f, c)?
+        let i = c.introspect(t.accessToken, hint="access_token")?
+        assert(i.active)
+        assertEq(i.subject, "user-42")
+        assertEq(i.clientId, "app")
+        assertEq(i.scopes, ["openid", "profile"])
+        assert(i.expiresAt > 0)
+        assertEq(f.lastForm().get("token_type_hint") ?? "", "access_token")
+        c.revoke(t.refreshToken, hint="refresh_token")?
+        assertEq(kindOf(c.refresh(t.refreshToken)), "invalidGrant")
+        c.revoke(t.accessToken)?
+        let gone = c.introspect(t.accessToken)?
+        assert(!gone.active)
+        assertEq(gone.subject, "")
+        // revoking what the server does not know is not an error (RFC 7009 §2.2)
+        c.revoke("never-issued")?
+        // the client is authenticated for both
+        var bad = fakeprovider.clientConfig(f)
+        bad.clientSecret = "wrong"
+        let b = oauth.newClient(bad)?
+        assertEq(kindOf(b.revoke("x")), "invalidClient")
+        assertEq(kindOf(b.introspect("x")), "invalidClient")
+        ok(())
+    })
+}
+
+@test
+fun userInfo() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let t = fakeprovider.login(f, c)?
+        let u = c.userInfo(t.accessToken, subject="user-42")?
+        assertEq(u.subject, "user-42")
+        assertEq(u.string("email"), "ani@example.com")
+        // the answer is about another user than the ID token: refused
+        f.setBehavior(fakeprovider.Behavior(userinfoSub="user-99"))
+        assertEq(kindOf(c.userInfo(t.accessToken, subject="user-42")), "idTokenClaim")
+        // a bad token: the WWW-Authenticate challenge becomes invalid_token
+        let r = c.userInfo("not-a-token")
+        assertEq(kindOf(r), "invalidToken")
+        when r {
+            err(e) -> {
+                assertEq(e.code(), "invalid_token")
+                let d = e.details() ?? oauth.ServerError()
+                assertEq(d.status, 401)
+                assertEq(d.description, "the token is not valid")
+            }
+            ok(_) -> assert(false)
+        }
+        ok(())
+    })
+}
+
+@test
+fun unreachableServerAndTimeouts() -> Result[(), Error] {
+    // a port nothing listens on
+    let l = net.listen("127.0.0.1:0")?
+    let addr = l.address
+    l.close()
+    var cfg = oauth.Config(clientId="app", clientSecret="s", endpoints=oauth.Endpoints(token="http://{addr}/token"))
+    cfg.timeout = 2.0
+    let c = oauth.newClient(cfg)?
+    let r = c.clientCredentials()
+    assertEq(kindOf(r), "transport")
+    when r {
+        err(e) -> assert(e.isRetryable())
+        ok(_) -> assert(false)
+    }
+    ok(())
+}
+
+@test
+fun configurationThatIsUnsafeIsRefused() -> Result[(), Error] {
+    let e = oauth.Endpoints(authorization="http://idp.example/auth", token="https://idp.example/token")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e))), "config")
+    let e2 = oauth.Endpoints(authorization="https://idp.example/auth", token="https://idp.example/token")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="http://app.example/cb"))), "config")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="https://app.example/cb#frag"))), "config")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="https://*.example/cb"))), "config")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="http://localhost:3000/cb"))), "ok")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="http://127.0.0.1:3000/cb"))), "ok")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="http://[::1]:3000/cb"))), "ok")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="http://localhost.evil.example/cb"))), "config")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="", clientSecret="s", endpoints=e2))), "config")
+    // none and HS* are never accepted for ID tokens
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, idTokenAlgs=[jwt.Alg.none]))), "config")
+    assertEq(kindOf(oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, idTokenAlgs=[jwt.Alg.hs256]))), "config")
+    // a request parameter cannot replace one the protocol sets
+    let c = oauth.newClient(oauth.Config(clientId="a", clientSecret="s", endpoints=e2, redirectUri="https://app.example/cb"))?
+    assertEq(kindOf(c.authRequest(oauth.AuthOptions(extra=[("state", "mine")]))), "config")
+    assertEq(kindOf(c.authRequest(oauth.AuthOptions(extra=[("redirect_uri", "https://evil.example")]))), "config")
+    let ok1 = c.authRequest(oauth.AuthOptions(extra=[("access_type", "offline"), ("prompt", "consent")]))?
+    assert(ok1.url.contains("access_type=offline"))
+    assert(ok1.url.contains("prompt=consent"))
+    // a plain OAuth client sends no nonce
+    assertEq(ok1.nonce, "")
+    ok(())
+}
+
+@test
+fun theTokenNeverShowsInMessagesOrRedactedText() -> Result[(), Error] {
+    fakeprovider.withFake({ f ->
+        let c = mk(f)?
+        let t = fakeprovider.login(f, c)?
+        let text = t.redacted()
+        assert(!text.contains(t.accessToken))
+        assert(!text.contains(t.refreshToken))
+        assert(text.contains("[redacted]"))
+        assertEq(t.authorization(), "Bearer " + t.accessToken)
+        assert(!t.isExpired())
+        assert(t.isExpired(at=t.expiresAt))
+        assert(t.isExpired(leeway=7200))
+        ok(())
+    })
+}

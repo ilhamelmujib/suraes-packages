@@ -1,0 +1,351 @@
+// A small HTTP/1.1 client for the calls of the protocol: one request on one connection,
+// the answer read whole (with a size limit), TLS checked against the system's roots.
+//
+// It is not `std.http` on purpose: that follows redirects and sends every header, the
+// `Authorization` with a client secret included, to wherever the redirect points, even to
+// plain `http://`. A token endpoint that redirects is wrong or hostile, so here a redirect
+// is just an answer (3xx) that the caller reports as an error.
+import std.net
+import std.task
+import std.time
+import std.tls
+import std.url
+import errors.{OAuthError}
+
+/// An answer: the status, the headers (names in lower case, repeated ones joined with
+/// `, `) and the body.
+public struct Response {
+    public status: Int
+    public headers: [String: String]
+    public body: [UInt8]
+
+    /// The body as text (a body that is not UTF-8 is "").
+    public fun text() -> String = net.text(self.body) ?? ""
+
+    /// A header, by its lower case name.
+    public fun header(name: String) -> String = self.headers.get(name) ?? ""
+
+    /// The media type of the body, without its parameters, in lower case.
+    public fun mediaType() -> String {
+        let ct = self.header("content-type")
+        let semi = ct.find(";")
+        if let some(i) = semi {
+            return ct[:i].trim().lowercased()
+        }
+        ct.trim().lowercased()
+    }
+}
+
+/// How requests are made.
+public struct Settings {
+    /// Seconds for the whole request (connect, send, answer).
+    public timeout: Double = 15.0
+    /// The largest answer body accepted, in bytes.
+    public maxBody: Int = 1048576
+    /// The `User-Agent`.
+    public userAgent: String = "suraes-oauth/0.1.0"
+}
+
+/// A URL a request can go to: `https`, or `http` to this machine only (`localhost`,
+/// `127.0.0.0/8`, `::1`), which is what tests and local development need. Nothing else,
+/// because a token, a code or a secret in clear text can be read on the way.
+public fun checkUrl(u: String, what: String) -> Result[url.Url, OAuthError] {
+    let parsed = url.parse(u).ok() ?? return err(OAuthError.config("{what} is not a valid URL"))
+    let scheme = parsed.scheme()
+    if parsed.user() != nil || parsed.password() != nil {
+        return err(OAuthError.config("{what} must not contain a user name or password"))
+    }
+    if parsed.host() == "" {
+        return err(OAuthError.config("{what} has no host"))
+    }
+    if scheme == "https" {
+        return ok(parsed)
+    }
+    if scheme == "http" && isLoopback(parsed.host()) {
+        return ok(parsed)
+    }
+    err(OAuthError.config("{what} must be https (http is allowed for localhost only)"))
+}
+
+/// Whether `host` is this machine: `localhost`, an address of `127.0.0.0/8`, `::1`.
+public fun isLoopback(host: String) -> Bool {
+    let h = host.lowercased()
+    if h == "localhost" || h == "::1" || h == "[::1]" || h.endsWith(".localhost") {
+        return true
+    }
+    let parts = h.split(".")
+    if parts.count == 4 && parts[0] == "127" {
+        for p in parts {
+            let n = p.parseInt().ok() ?? return false
+            if n < 0 || n > 255 {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fun failure(m: String) -> OAuthError {
+    if m.contains("timed out") || m.contains("timeout") {
+        return OAuthError.timeout(m)
+    }
+    OAuthError.transport(m)
+}
+
+fun hasBreak(s: String) -> Bool = s.contains("\r") || s.contains("\n") || s.contains("\0")
+
+/// Sends one request and returns the answer, whatever its status; redirects are not
+/// followed. `target` is checked by [checkUrl] before this (the caller's job).
+public fun send(method: String, target: String, headers: [String: String], body: String, s: Settings) -> Result[Response, OAuthError] {
+    let u = checkUrl(target, "the URL")?
+    let secure = u.scheme() == "https"
+    let host = u.host()
+    let port = u.port() ?? (if secure { 443 } else { 80 })
+    let hostText = if host.contains(":") { "[{host}]" } else { host }
+    var path = u.escapedPath()
+    if path == "" {
+        path = "/"
+    }
+    if u.query() != "" {
+        path += "?" + u.query()
+    }
+    if hasBreak(path) {
+        return err(OAuthError.config("the URL has a line break"))
+    }
+    var head = "{method} {path} HTTP/1.1\r\nHost: {hostText}{if (secure && port == 443) || (!secure && port == 80) { "" } else { ":{port}" }}\r\nConnection: close\r\nAccept-Encoding: identity\r\nUser-Agent: {s.userAgent}\r\n"
+    for (k, v) in headers {
+        if hasBreak(k) || hasBreak(v) || k.contains(":") {
+            return err(OAuthError.config("a header has a line break"))
+        }
+        head += "{k}: {v}\r\n"
+    }
+    let bytes = body.bytes()
+    if method == "POST" || method == "PUT" || !bytes.isEmpty {
+        head += "Content-Length: {bytes.count}\r\n"
+    }
+    head += "\r\n"
+    var request = head.bytes()
+    request.addAll(bytes)
+    let address = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+    let started = time.now()
+    var wire: Wire? = nil
+    if secure {
+        when tls.connect(address, tls.Config(serverName=host)) {
+            ok(c) -> {
+                wire = some(Wire.secure(c))
+            }
+            err(e) -> return err(failure("{host}: {e.message()}"))
+        }
+    } else {
+        when net.connect(address, timeout=s.timeout) {
+            ok(c) -> {
+                wire = some(Wire.plain(c))
+            }
+            err(e) -> return err(failure("{host}: {e.message()}"))
+        }
+    }
+    let w = wire ?? return err(OAuthError.transport("no connection"))
+    defer { w.close() }
+    w.setTimeout(s.timeout)
+    if let err(e) = w.write(request) {
+        return err(failure(e.message()))
+    }
+    readAnswer(w, started, s)
+}
+
+/// A connection: TCP, or TLS over TCP.
+enum Wire {
+    plain(net.Conn)
+    secure(tls.TlsConn)
+
+    fun readInto(inout buf: [UInt8], max: Int) -> Result[Int, Error] = when self {
+        .plain(c) -> c.readInto(&buf, max=max)
+        .secure(c) -> c.readInto(&buf, max=max)
+    }
+
+    fun write(bytes: [UInt8]) -> Result[(), Error] = when self {
+        .plain(c) -> c.write(bytes)
+        .secure(c) -> c.write(bytes)
+    }
+
+    fun setTimeout(seconds: Double) {
+        when self {
+            .plain(c) -> c.setTimeout(seconds)
+            .secure(c) -> c.setTimeout(seconds)
+        }
+    }
+
+    fun close() {
+        when self {
+            .plain(c) -> c.close()
+            .secure(c) -> c.close()
+        }
+    }
+}
+
+/// The index just after the first `\r\n\r\n` in `buf`, or -1.
+fun headEnd(buf: [UInt8], from: Int) -> Int {
+    var i = from.max(3)
+    while i < buf.count {
+        if buf[i] == 10 && buf[i - 1] == 13 && buf[i - 2] == 10 && buf[i - 3] == 13 {
+            return i + 1
+        }
+        i += 1
+    }
+    -1
+}
+
+/// The body of a chunked message that starts at `from`, or nil if it is not all there yet
+/// (or is malformed: `bad` says which).
+fun unchunk(buf: [UInt8], from: Int, limit: Int, inout bad: Bool) -> [UInt8]? {
+    var out: [UInt8] = []
+    var p = from
+    loop {
+        // the size line
+        var e = p
+        while e + 1 < buf.count && !(buf[e] == 13 && buf[e + 1] == 10) {
+            e += 1
+        }
+        if e + 1 >= buf.count {
+            return nil
+        }
+        var line = net.text(buf, p, e) ?? ""
+        if let some(semi) = line.find(";") {
+            line = line[:semi]
+        }
+        line = line.trim()
+        var size = 0
+        if line == "" || line.bytes().count > 8 {
+            bad = true
+            return nil
+        }
+        for b in line.lowercased().bytes() {
+            var d = -1
+            if b >= 48 && b <= 57 {
+                d = Int(b) - 48
+            } else if b >= 97 && b <= 102 {
+                d = Int(b) - 87
+            }
+            if d < 0 {
+                bad = true
+                return nil
+            }
+            size = size * 16 + d
+        }
+        p = e + 2
+        if size == 0 {
+            // trailers are not read; the message ends at the next empty line
+            return some(out)
+        }
+        if out.count + size > limit {
+            bad = true
+            return nil
+        }
+        if p + size + 2 > buf.count {
+            return nil
+        }
+        var k = 0
+        while k < size {
+            out.append(buf[p + k])
+            k += 1
+        }
+        p += size + 2
+    }
+}
+
+fun readAnswer(w: Wire, started: Double, s: Settings) -> Result[Response, OAuthError] {
+    var buf: [UInt8] = []
+    var end = -1
+    var status = 0
+    var headers: [String: String] = [:]
+    var chunked = false
+    var length = -1
+    let limit = s.maxBody
+    loop {
+        if end < 0 {
+            end = headEnd(buf, 0)
+            if end < 0 && buf.count > 65536 {
+                return err(OAuthError.badResponse("the head of the answer is too long"))
+            }
+            if end >= 0 {
+                let headText = net.text(buf, 0, end - 4) ?? return err(OAuthError.badResponse("the head of the answer is not text"))
+                let lines = headText.split("\r\n")
+                let first = lines[0].split(" ")
+                if first.count < 2 || !first[0].startsWith("HTTP/1.") {
+                    return err(OAuthError.badResponse("not an HTTP answer"))
+                }
+                status = first[1].parseInt().ok() ?? return err(OAuthError.badResponse("not an HTTP answer"))
+                var i = 1
+                while i < lines.count {
+                    if let some((k, v)) = lines[i].splitOnce(":") {
+                        let name = k.trim().lowercased()
+                        let value = v.trim()
+                        if let some(old) = headers.get(name) {
+                            headers[name] = old + ", " + value
+                        } else {
+                            headers[name] = value
+                        }
+                    }
+                    i += 1
+                }
+                if status >= 100 && status < 200 {
+                    return err(OAuthError.badResponse("unexpected interim answer {status}"))
+                }
+                chunked = (headers.get("transfer-encoding") ?? "").lowercased().contains("chunked")
+                if !chunked {
+                    if let some(cl) = headers.get("content-length") {
+                        if cl.contains(",") {
+                            return err(OAuthError.badResponse("repeated content-length"))
+                        }
+                        length = cl.trim().parseInt().ok() ?? return err(OAuthError.badResponse("bad content-length"))
+                        if length < 0 || length > limit {
+                            return err(OAuthError.badResponse("the answer is larger than {limit} bytes"))
+                        }
+                    }
+                }
+            }
+        }
+        if end >= 0 {
+            if status == 204 || status == 304 {
+                return ok(Response(status=status, headers=headers, body=[]))
+            }
+            if chunked {
+                var bad = false
+                if let some(body) = unchunk(buf, end, limit, &bad) {
+                    return ok(Response(status=status, headers=headers, body=body))
+                }
+                if bad {
+                    return err(OAuthError.badResponse("a malformed or too large chunked body"))
+                }
+            } else if length >= 0 {
+                if buf.count - end >= length {
+                    return ok(Response(status=status, headers=headers, body=buf[end:end + length]))
+                }
+            } else if buf.count - end > limit {
+                return err(OAuthError.badResponse("the answer is larger than {limit} bytes"))
+            }
+        }
+        if time.now() - started > s.timeout {
+            return err(OAuthError.timeout("the request took longer than {s.timeout} seconds"))
+        }
+        let n = when w.readInto(&buf, max=65536) {
+            ok(k) -> k
+            err(e) -> {
+                if end >= 0 && length < 0 && !chunked && !e.message().contains("timed out") {
+                    return ok(Response(status=status, headers=headers, body=buf[end:]))
+                }
+                return err(failure(e.message()))
+            }
+        }
+        if n == 0 {
+            if end >= 0 && length < 0 && !chunked {
+                return ok(Response(status=status, headers=headers, body=buf[end:]))
+            }
+            return err(OAuthError.transport("the connection closed before the whole answer"))
+        }
+        if buf.count > limit + 70000 {
+            return err(OAuthError.badResponse("the answer is larger than {limit} bytes"))
+        }
+    }
+}

@@ -1,0 +1,130 @@
+// The keys ID tokens are signed with: fetched from `jwks_uri`, kept for a while, fetched again
+// when a token names a `kid` the copy does not have (the server rotated its keys), but not
+// more often than `minRefresh`, so a flood of tokens with invented `kid`s costs the server
+// one request a minute, not one a token.
+import std.net
+import std.task
+import std.task.{Mutex}
+import std.time
+import pkg.jwt
+import errors.{OAuthError}
+import wire
+
+struct KeyState {
+    keys: [jwt.Key] = []
+    /// when the keys were fetched (seconds since 1970), 0 for never
+    fetched: Double = 0.0
+    /// when a fetch was last tried, 0 for never
+    tried: Double = 0.0
+}
+
+/// A shared copy of a server's keys. Tasks may use one cache at the same time; of tasks that
+/// find the copy stale together, one fetches and the rest wait for it.
+public class KeyCache {
+    let url: String
+    let ttl: Double
+    let minRefresh: Double
+    let settings: wire.Settings
+    let state: Mutex[KeyState] = Mutex(KeyState())
+    let flight: Mutex[Int] = Mutex(0)
+    /// How many times the keys were fetched (for tests and metrics).
+    let fetches: Mutex[Int] = Mutex(0)
+
+    /// The number of fetches so far.
+    public fun fetchCount() -> Int = self.fetches.get()
+
+    /// Fetches the document and replaces the copy. A document with no usable key is an error
+    /// and the old copy stays.
+    fun fetch() -> Result[(), OAuthError] {
+        let t = time.now()
+        self.state.with { inout s -> s.tried = t }
+        self.fetches.with { inout n -> n += 1 }
+        let r = wire.send("GET", self.url, ["Accept": "application/json"], "", self.settings)?
+        if r.status != 200 {
+            return err(OAuthError.transport("{self.url} answered HTTP {r.status}"))
+        }
+        let text = net.text(r.body) ?? return err(OAuthError.badResponse("the key set is not UTF-8"))
+        let set = jwt.KeySet.parse(text).ok() ?? return err(OAuthError.badResponse("the key set is not a JWKS document"))
+        if set.keys.isEmpty {
+            return err(OAuthError.badResponse("the key set has no usable key"))
+        }
+        // the time of the end of the fetch: a task that started waiting before it needs no new fetch
+        let done = time.now()
+        // (the list is changed in place: assigning a new one to a field inside `with` leaks the old one)
+        self.state.with { inout s ->
+            s.keys.clear()
+            s.keys.addAll(set.keys)
+            s.fetched = done
+        }
+        ok(())
+    }
+
+    /// Fetches unless another task did after `since`.
+    fun refresh(since: Double) -> Result[(), OAuthError] {
+        var outcome: Result[(), OAuthError] = ok(())
+        self.flight.with { inout _n ->
+            let fetched = self.state.with { s -> s.fetched }
+            if fetched < since {
+                outcome = self.fetch()
+            }
+        }
+        outcome
+    }
+
+    /// The keys, fetched when there is no copy or it is older than the ttl. When a fetch fails
+    /// the old copy is used; the error is seen only when there is none.
+    public fun keys() -> Result[[jwt.Key], OAuthError] {
+        let t = time.now()
+        let have = self.state.with { s -> (s.keys, s.fetched) }
+        if have.1 > 0.0 && t - have.1 < self.ttl {
+            return ok(have.0)
+        }
+        when self.refresh(t) {
+            ok(_) -> {}
+            err(e) -> {
+                if have.1 > 0.0 {
+                    return ok(have.0)
+                }
+                return err(e)
+            }
+        }
+        ok(self.state.with { s -> s.keys })
+    }
+
+    /// The keys to check a token that names `kid`: the copy, or after one new fetch (if the
+    /// last was not within `minRefresh`) the new copy.
+    public fun keysFor(kid: String) -> Result[[jwt.Key], OAuthError] {
+        let ks = self.keys()?
+        if kid == "" {
+            return ok(ks)
+        }
+        for k in ks {
+            if k.kid == kid {
+                return ok(ks)
+            }
+        }
+        let t = time.now()
+        let tried = self.state.with { s -> s.tried }
+        if t - tried >= self.minRefresh {
+            // a fetch failing here is not an error of the token: the old copy answers (no such key)
+            let _ = self.refresh(t)
+            return ok(self.state.with { s -> s.keys })
+        }
+        ok(ks)
+    }
+
+    /// Forgets the copy (the next use fetches again).
+    public fun clear() {
+        self.state.with { inout s ->
+            s.keys.clear()
+            s.fetched = 0.0
+            s.tried = 0.0
+        }
+    }
+}
+
+/// A cache for the key set at `url` (`https`, or `http` for localhost).
+public fun newCache(url: String, ttl: Double = 3600.0, minRefresh: Double = 60.0, settings: wire.Settings = wire.Settings()) -> Result[KeyCache, OAuthError] {
+    wire.checkUrl(url, "jwks_uri")?
+    ok(KeyCache(url=url, ttl=ttl, minRefresh=minRefresh, settings=settings))
+}

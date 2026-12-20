@@ -1,0 +1,619 @@
+// The client: the authorization code flow with PKCE, client credentials, refresh, the
+// device flow, revocation, introspection and userinfo.
+import std.base64
+import std.crypto
+import std.json
+import std.net
+import std.time
+import std.url
+import pkg.jwt
+import config.{Config, Endpoints, AuthMethod, check, methodOf}
+import errors.{OAuthError, ServerError, fromCode}
+import forms
+import idtoken
+import idtoken.{IdToken, sameSecret}
+import jwks
+import jwks.{KeyCache}
+import tokens
+import tokens.{Token, parseToken, errorFor, readMembers, errorOf}
+import wire
+
+// ---- random values, PKCE ----
+
+/// `n` random bytes from the system's generator as base64url without padding: what `state`,
+/// `nonce` and PKCE verifiers are made of. 32 bytes give 43 characters.
+public fun randomToken(n: Int = 32) -> String = base64.encode(crypto.randomBytes(n), url=true, pad=false)
+
+/// A new PKCE code verifier (RFC 7636 §4.1): 32 random bytes, 43 characters.
+public fun pkceVerifier() -> String = randomToken(32)
+
+/// The `S256` code challenge of a verifier (RFC 7636 §4.2): `BASE64URL(SHA256(verifier))`.
+public fun pkceChallenge(verifier: String) -> String = base64.encode(crypto.sha256(verifier.bytes()), url=true, pad=false)
+
+/// What the user is sent to, and what the program must remember until the user comes back.
+/// Keep it on the server, tied to the browser that asked (a session or a cookie that holds
+/// only an id): the `verifier` and `nonce` are secrets. It is `Json`, so it can be stored as
+/// text.
+@derive(Json)
+public struct AuthRequest {
+    /// Where to send the user (`302 Location`).
+    public url: String
+    /// The `state` sent; the callback must bring it back.
+    public state: String
+    /// The OpenID Connect `nonce` sent ("" for a plain OAuth request); the ID token must carry it.
+    public nonce: String = ""
+    /// The PKCE code verifier ("" when PKCE is off); sent when the code is exchanged.
+    public verifier: String = ""
+    /// The redirect URI that was sent; the code is exchanged with the same one.
+    public redirectUri: String = ""
+    /// `max_age` that was asked (seconds), 0 for none.
+    public maxAge: Int = 0
+}
+
+/// Options of an authorization request.
+public struct AuthOptions {
+    /// The scopes (empty: the client's).
+    public scopes: [String] = []
+    /// Use PKCE with `S256` (default). Turn it off only for a server that rejects it.
+    public pkce: Bool = true
+    /// Send a `nonce` and require it in the ID token: nil is yes when the scopes have `openid`.
+    public nonce: Bool? = nil
+    /// `prompt`: `none`, `login`, `consent`, `select_account`.
+    public prompt: String = ""
+    /// `login_hint`.
+    public loginHint: String = ""
+    /// `max_age`: the longest time since the user authenticated, in seconds (0: no limit).
+    public maxAge: Int = 0
+    /// `acr_values`.
+    public acrValues: String = ""
+    /// `id_token_hint`.
+    public idTokenHint: String = ""
+    /// Further parameters (`access_type=offline`, `audience=…`, `hd=…`). They cannot replace
+    /// the ones the protocol needs (`state`, `redirect_uri`, `code_challenge`, …).
+    public extra: [(String, String)] = []
+}
+
+/// What a device authorization endpoint answered (RFC 8628 §3.2): show `userCode` and
+/// `verificationUri` to the user, then [Client.pollDevice].
+public struct DeviceAuth {
+    public deviceCode: String
+    /// The code the user types.
+    public userCode: String
+    /// Where the user goes to type it.
+    public verificationUri: String
+    /// The same with the code in it, for a QR code or a link ("" when not given).
+    public verificationUriComplete: String = ""
+    /// Seconds the device code lives.
+    public expiresIn: Int = 600
+    /// Seconds between polls (5 when the server did not say).
+    public interval: Int = 5
+}
+
+/// Options of [Client.pollDevice].
+public struct PollOptions {
+    /// Seconds added to the interval at each `slow_down` (RFC 8628 §3.5: 5).
+    public slowDownStep: Double = 5.0
+    /// Waits `seconds` between polls; nil is `time.sleep`. Tests pass their own.
+    public sleep: ((Double) -> ())? = nil
+}
+
+/// The answer of an introspection endpoint (RFC 7662 §2.2).
+public struct Introspection {
+    /// Whether the token is active (valid now). When it is not, nothing else is meaningful.
+    public active: Bool
+    public scopes: [String] = []
+    public clientId: String = ""
+    public username: String = ""
+    public tokenType: String = ""
+    public expiresAt: Int = 0
+    public issuedAt: Int = 0
+    public notBefore: Int = 0
+    public subject: String = ""
+    public audience: [String] = []
+    public issuer: String = ""
+    public jti: String = ""
+    /// The whole answer.
+    public claims: [String: json.Value] = [:]
+}
+
+/// The claims of the userinfo endpoint (OpenID Connect Core §5.3).
+public struct UserInfo {
+    /// `sub`.
+    public subject: String
+    /// All the claims.
+    public claims: [String: json.Value]
+
+    /// A claim that is a string, or "".
+    public fun string(name: String) -> String = (self.claims.get(name)?.asStr()) ?? ""
+
+    /// A claim that is a boolean, false when absent.
+    public fun bool(name: String) -> Bool = (self.claims.get(name)?.asBool()) ?? false
+}
+
+fun reserved(name: String) -> Bool = name == "response_type" || name == "client_id" || name == "redirect_uri" || name == "scope" || name == "state" || name == "nonce" || name == "code_challenge" || name == "code_challenge_method"
+
+fun intOf(v: json.Value?) -> Int {
+    if let some(x) = v {
+        if let some(d) = x.asDouble() {
+            return Int(d)
+        }
+        if let some(s) = x.asStr() {
+            return s.trim().parseInt().ok() ?? 0
+        }
+    }
+    0
+}
+
+fun listOf(v: json.Value?) -> [String] {
+    var out: [String] = []
+    if let some(x) = v {
+        if let some(s) = x.asStr() {
+            for part in s.split(" ") {
+                if part != "" {
+                    out.append(part)
+                }
+            }
+        } else if let some(list) = x.asList() {
+            for item in list {
+                if let some(s) = item.asStr() {
+                    out.append(s)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An OAuth 2.0 / OpenID Connect client. Tasks share one (it keeps the key cache; nothing
+/// else is mutable).
+public class Client {
+    /// The settings, as checked by [newClient].
+    public let config: Config
+    let settings: wire.Settings
+    let keys: KeyCache?
+    let algs: [jwt.Alg]
+    /// Whether the server said it sends `iss` in the authorization response (RFC 9207):
+    /// then a callback without it is refused.
+    public let requireIss: Bool
+
+    /// The time the checks use.
+    fun now() -> Int {
+        if self.config.at != 0 {
+            return self.config.at
+        }
+        tokens.nowSeconds()
+    }
+
+    /// Whether the client checks ID tokens (it has an issuer and a `jwks_uri`).
+    public fun isOidc() -> Bool = self.keys != nil
+
+    /// The key cache, for metrics (fetch count) or to clear it.
+    public fun keyCache() -> KeyCache? = self.keys
+
+    // ---- authorization request ----
+
+    /// Starts the authorization code flow: the URL to send the user to, with a new `state`, a
+    /// PKCE challenge and (for OpenID Connect) a `nonce`; and the secrets to keep until the
+    /// user is back.
+    public fun authRequest(options: AuthOptions = AuthOptions()) -> Result[AuthRequest, OAuthError] {
+        let e = self.config.endpoints
+        if e.authorization == "" {
+            return err(OAuthError.config("no authorization endpoint"))
+        }
+        if self.config.redirectUri == "" {
+            return err(OAuthError.config("no redirectUri"))
+        }
+        let scopes = if options.scopes.isEmpty { self.config.scopes } else { options.scopes }
+        let state = randomToken(32)
+        let wantNonce = options.nonce ?? (scopes.contains("openid") && self.keys != nil)
+        let nonce = if wantNonce { randomToken(32) } else { "" }
+        let verifier = if options.pkce { pkceVerifier() } else { "" }
+        var q: [(String, String)] = [("response_type", "code"), ("client_id", self.config.clientId), ("redirect_uri", self.config.redirectUri)]
+        if !scopes.isEmpty {
+            q.append(("scope", scopes.join(" ")))
+        }
+        q.append(("state", state))
+        if nonce != "" {
+            q.append(("nonce", nonce))
+        }
+        if verifier != "" {
+            q.append(("code_challenge", pkceChallenge(verifier)))
+            q.append(("code_challenge_method", "S256"))
+        }
+        if options.prompt != "" {
+            q.append(("prompt", options.prompt))
+        }
+        if options.loginHint != "" {
+            q.append(("login_hint", options.loginHint))
+        }
+        if options.maxAge > 0 {
+            q.append(("max_age", "{options.maxAge}"))
+        }
+        if options.acrValues != "" {
+            q.append(("acr_values", options.acrValues))
+        }
+        if options.idTokenHint != "" {
+            q.append(("id_token_hint", options.idTokenHint))
+        }
+        for (k, v) in options.extra {
+            if reserved(k) {
+                return err(OAuthError.config("the parameter `{k}` is set by the client and cannot be given in extra"))
+            }
+            q.append((k, v))
+        }
+        let sep = if e.authorization.contains("?") { "&" } else { "?" }
+        ok(AuthRequest(url=e.authorization + sep + forms.encode(q), state=state, nonce=nonce, verifier=verifier, redirectUri=self.config.redirectUri, maxAge=options.maxAge))
+    }
+
+    /// Whether `callbackUrl` (the URL the browser came back to, query and all) is the
+    /// registered redirect URI: same scheme, host, port and path, character for character. A
+    /// handler that serves more than one path should check this before it trusts the query.
+    public fun matchesRedirect(callbackUrl: String) -> Bool {
+        let a = url.parse(callbackUrl).ok() ?? return false
+        let b = url.parse(self.config.redirectUri).ok() ?? return false
+        a.scheme() == b.scheme() && a.host().lowercased() == b.host().lowercased() && (a.port() ?? 0) == (b.port() ?? 0) && a.escapedPath() == b.escapedPath()
+    }
+
+    /// Checks what the browser brought back and returns the authorization `code`: `query` is the
+    /// raw query string of the callback (`code=…&state=…`, with or without the `?`). In this
+    /// order: the `state` must be the one in `req` (constant-time compare; a callback with no
+    /// `state`, or two, is refused), an `error` becomes the server's error, `iss` (RFC 9207)
+    /// must be the issuer, and there must be exactly one `code`.
+    public fun callbackCode(req: AuthRequest, query: String) -> Result[String, OAuthError] {
+        var q = query
+        if q.startsWith("?") {
+            q = q[1:]
+        }
+        if forms.parse(q) == nil {
+            return err(OAuthError.badCallback("the query string is malformed"))
+        }
+        let state = forms.single(q, "state") ?? return err(OAuthError.stateMismatch)
+        if req.state == "" || !sameSecret(state, req.state) {
+            return err(OAuthError.stateMismatch)
+        }
+        if let some(code) = forms.single(q, "error") {
+            let info = ServerError(description=forms.single(q, "error_description") ?? "", uri=forms.single(q, "error_uri") ?? "")
+            return err(fromCode(code, info))
+        }
+        let iss = forms.single(q, "iss")
+        if let some(i) = iss {
+            if self.config.endpoints.issuer != "" && i != self.config.endpoints.issuer {
+                return err(OAuthError.issuerMismatch("the callback names another issuer"))
+            }
+        } else if self.requireIss {
+            return err(OAuthError.issuerMismatch("the server sends `iss` and the callback has none"))
+        }
+        let code = forms.single(q, "code") ?? return err(OAuthError.badCallback("no `code`, or more than one"))
+        if code == "" {
+            return err(OAuthError.badCallback("`code` is empty"))
+        }
+        ok(code)
+    }
+
+    /// The whole of the return from the provider: [callbackCode], then [exchange] with the
+    /// verifier, the redirect URI and the nonce of `req`.
+    public fun finishLogin(req: AuthRequest, query: String) -> Result[Token, OAuthError] {
+        let code = self.callbackCode(req, query)?
+        self.exchange(code, verifier=req.verifier, redirectUri=req.redirectUri, nonce=req.nonce, maxAge=req.maxAge)
+    }
+
+    // ---- client authentication, requests ----
+
+    fun assertion() -> Result[String, OAuthError] {
+        let key = self.config.clientKey ?? return err(OAuthError.config("private_key_jwt needs a clientKey"))
+        let e = self.config.endpoints
+        let aud = if self.config.assertionAudience != "" { self.config.assertionAudience } else { e.token }
+        let t = self.now()
+        var c: [String: json.Value] = [:]
+        c["iss"] = json.Value.str(self.config.clientId)
+        c["sub"] = json.Value.str(self.config.clientId)
+        c["aud"] = json.Value.str(aud)
+        c["jti"] = json.Value.str(randomToken(16))
+        c["iat"] = json.Value.num(Double(t))
+        c["exp"] = json.Value.num(Double(t + 60))
+        when jwt.sign(c, key, self.config.clientKeyAlg) {
+            ok(s) -> ok(s)
+            err(e2) -> err(OAuthError.config("cannot sign the client assertion: {e2.message()}"))
+        }
+    }
+
+    /// Posts a form to `endpoint` as the client and returns the answer.
+    fun post(endpoint: String, name: String, params: [(String, String)], authenticate: Bool = true) -> Result[wire.Response, OAuthError] {
+        if endpoint == "" {
+            return err(OAuthError.config("no {name}"))
+        }
+        var form = params
+        var headers: [String: String] = ["Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"]
+        let id = self.config.clientId
+        let method = methodOf(self.config)
+        if !authenticate || method == AuthMethod.none {
+            form.append(("client_id", id))
+        } else if method == AuthMethod.basic {
+            let cred = forms.encode([("", id)])[1:] + ":" + forms.encode([("", self.config.clientSecret)])[1:]
+            headers["Authorization"] = "Basic " + base64.encode(cred.bytes())
+        } else if method == AuthMethod.post {
+            form.append(("client_id", id))
+            form.append(("client_secret", self.config.clientSecret))
+        } else {
+            form.append(("client_id", id))
+            form.append(("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"))
+            form.append(("client_assertion", self.assertion()?))
+        }
+        wire.send("POST", endpoint, headers, forms.encode(form), self.settings)
+    }
+
+    /// A request to the token endpoint, its answer read as a [Token].
+    fun grant(params: [(String, String)]) -> Result[Token, OAuthError] {
+        let r = self.post(self.config.endpoints.token, "token endpoint", params)?
+        parseToken(r, self.now())
+    }
+
+    /// Checks the ID token of a token answer, when there is one and the client can.
+    fun seal(t0: Token, nonce: String, maxAge: Int, needIdToken: Bool, oldRefresh: String) -> Result[Token, OAuthError] {
+        var t = t0
+        if t.refreshToken == "" {
+            t.refreshToken = oldRefresh
+        }
+        if t.idToken == "" {
+            if needIdToken {
+                return err(OAuthError.idTokenClaim("the token answer has no id_token"))
+            }
+            return ok(t)
+        }
+        if self.keys != nil {
+            let id = self.verifyIdToken(t.idToken, nonce=nonce, accessToken=t.accessToken, maxAge=maxAge)?
+            t.id = some(id)
+        } else if needIdToken {
+            return err(OAuthError.config("the client has no issuer and jwks_uri to check ID tokens with"))
+        }
+        ok(t)
+    }
+
+    // ---- grants ----
+
+    /// Exchanges an authorization `code` for tokens (RFC 6749 §4.1.3). `verifier` is the PKCE
+    /// verifier of the request, `redirectUri` the one that was sent (the client's by default).
+    /// With a `nonce` an ID token is required and must carry it; any ID token is checked.
+    public fun exchange(code: String, verifier: String = "", redirectUri: String = "", nonce: String = "", maxAge: Int = 0) -> Result[Token, OAuthError] {
+        var p: [(String, String)] = [("grant_type", "authorization_code"), ("code", code)]
+        let ru = if redirectUri != "" { redirectUri } else { self.config.redirectUri }
+        if ru != "" {
+            p.append(("redirect_uri", ru))
+        }
+        if verifier != "" {
+            p.append(("code_verifier", verifier))
+        }
+        let t = self.grant(p)?
+        self.seal(t, nonce, maxAge, nonce != "", "")
+    }
+
+    /// Uses a refresh token (RFC 6749 §6). The new token keeps the old refresh token when the
+    /// server sends none (and has the new one when it rotates). `scopes` narrows the scope.
+    public fun refresh(refreshToken: String, scopes: [String] = []) -> Result[Token, OAuthError] {
+        if refreshToken == "" {
+            return err(OAuthError.noRefreshToken)
+        }
+        var p: [(String, String)] = [("grant_type", "refresh_token"), ("refresh_token", refreshToken)]
+        if !scopes.isEmpty {
+            p.append(("scope", scopes.join(" ")))
+        }
+        let t = self.grant(p)?
+        self.seal(t, "", 0, false, refreshToken)
+    }
+
+    /// The client credentials grant (RFC 6749 §4.4): a token for the client itself, for a
+    /// service that calls an API. `extra` is for provider parameters such as `audience`.
+    public fun clientCredentials(scopes: [String] = [], extra: [(String, String)] = []) -> Result[Token, OAuthError] {
+        if methodOf(self.config) == AuthMethod.none {
+            return err(OAuthError.config("client credentials need a confidential client (a secret or a key)"))
+        }
+        var p: [(String, String)] = [("grant_type", "client_credentials")]
+        let s = if scopes.isEmpty { self.config.scopes } else { scopes }
+        if !s.isEmpty {
+            p.append(("scope", s.join(" ")))
+        }
+        for (k, v) in extra {
+            if k == "grant_type" || k == "scope" {
+                return err(OAuthError.config("`{k}` cannot be given in extra"))
+            }
+            p.append((k, v))
+        }
+        self.grant(p)
+    }
+
+    // ---- device flow ----
+
+    /// Starts the device authorization grant (RFC 8628 §3.1).
+    public fun deviceAuthorize(scopes: [String] = [], extra: [(String, String)] = []) -> Result[DeviceAuth, OAuthError] {
+        var p: [(String, String)] = []
+        let s = if scopes.isEmpty { self.config.scopes } else { scopes }
+        if !s.isEmpty {
+            p.append(("scope", s.join(" ")))
+        }
+        for (k, v) in extra {
+            p.append((k, v))
+        }
+        let r = self.post(self.config.endpoints.deviceAuthorization, "device authorization endpoint", p, authenticate=methodOf(self.config) != AuthMethod.none)?
+        let m = readMembers(r)
+        if !(r.status >= 200 && r.status < 300) {
+            return err(errorFor(r))
+        }
+        let members = m ?? return err(OAuthError.badResponse("the device authorization answer is not JSON"))
+        if let some(e) = errorOf(members, r) {
+            return err(e)
+        }
+        let device = (members.get("device_code")?.asStr()) ?? ""
+        let user = (members.get("user_code")?.asStr()) ?? ""
+        var uri = (members.get("verification_uri")?.asStr()) ?? ""
+        if uri == "" {
+            // Google's name for it
+            uri = (members.get("verification_url")?.asStr()) ?? ""
+        }
+        if device == "" || user == "" || uri == "" {
+            return err(OAuthError.badResponse("the device authorization answer lacks device_code, user_code or verification_uri"))
+        }
+        wire.checkUrl(uri, "verification_uri").ok() ?? return err(OAuthError.badResponse("verification_uri is not an https URL"))
+        var interval = intOf(members.get("interval"))
+        if interval <= 0 {
+            interval = 5
+        }
+        var expires = intOf(members.get("expires_in"))
+        if expires <= 0 {
+            expires = 600
+        }
+        ok(DeviceAuth(deviceCode=device, userCode=user, verificationUri=uri, verificationUriComplete=(members.get("verification_uri_complete")?.asStr()) ?? "", expiresIn=expires, interval=interval))
+    }
+
+    /// One poll of the token endpoint with the device code: the token, or
+    /// `authorizationPending` / `slowDown` / `expiredToken` / `accessDenied`.
+    public fun pollOnce(auth: DeviceAuth) -> Result[Token, OAuthError] {
+        let t = self.grant([("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", auth.deviceCode)])?
+        self.seal(t, "", 0, false, "")
+    }
+
+    /// Polls until the user has approved (a token), refused (`accessDenied`) or the code has
+    /// expired (`expiredToken`), waiting `interval` seconds between polls and 5 more after each
+    /// `slow_down`. A transport error or a server error ends it.
+    public fun pollDevice(auth: DeviceAuth, options: PollOptions = PollOptions()) -> Result[Token, OAuthError] {
+        var interval = Double(auth.interval)
+        let deadline = time.now() + Double(auth.expiresIn)
+        loop {
+            if let some(f) = options.sleep {
+                f(interval)
+            } else {
+                time.sleep(interval)
+            }
+            if time.now() > deadline {
+                return err(OAuthError.expiredToken(ServerError(description="the device code expired")))
+            }
+            when self.pollOnce(auth) {
+                ok(t) -> return ok(t)
+                err(e) -> {
+                    if e.kind() == "authorizationPending" {
+                        continue
+                    }
+                    if e.kind() == "slowDown" {
+                        interval += options.slowDownStep
+                        continue
+                    }
+                    return err(e)
+                }
+            }
+        }
+    }
+
+    // ---- revocation, introspection ----
+
+    /// Tells the server to forget a token (RFC 7009). `hint` is `access_token` or
+    /// `refresh_token`. A token the server does not know is not an error (the RFC says so).
+    public fun revoke(token: String, hint: String = "") -> Result[(), OAuthError] {
+        var p: [(String, String)] = [("token", token)]
+        if hint != "" {
+            p.append(("token_type_hint", hint))
+        }
+        let r = self.post(self.config.endpoints.revocation, "revocation endpoint", p)?
+        if r.status >= 200 && r.status < 300 {
+            return ok(())
+        }
+        err(errorFor(r))
+    }
+
+    /// Asks the server about a token (RFC 7662): for a resource server that gets opaque tokens.
+    public fun introspect(token: String, hint: String = "") -> Result[Introspection, OAuthError] {
+        var p: [(String, String)] = [("token", token)]
+        if hint != "" {
+            p.append(("token_type_hint", hint))
+        }
+        let r = self.post(self.config.endpoints.introspection, "introspection endpoint", p)?
+        let m = readMembers(r)
+        if !(r.status >= 200 && r.status < 300) {
+            return err(errorFor(r))
+        }
+        let c = m ?? return err(OAuthError.badResponse("the introspection answer is not JSON"))
+        let active = c.get("active")?.asBool() ?? return err(OAuthError.badResponse("the introspection answer has no `active`"))
+        if !active {
+            return ok(Introspection(active=false))
+        }
+        ok(Introspection(active=true, scopes=listOf(c.get("scope")), clientId=(c.get("client_id")?.asStr()) ?? "", username=(c.get("username")?.asStr()) ?? "", tokenType=(c.get("token_type")?.asStr()) ?? "", expiresAt=intOf(c.get("exp")), issuedAt=intOf(c.get("iat")), notBefore=intOf(c.get("nbf")), subject=(c.get("sub")?.asStr()) ?? "", audience=listOf(c.get("aud")), issuer=(c.get("iss")?.asStr()) ?? "", jti=(c.get("jti")?.asStr()) ?? "", claims=c))
+    }
+
+    // ---- OpenID Connect ----
+
+    /// Checks an ID token (see [idtoken.verify]) for this client: its issuer, its client id,
+    /// its keys. `nonce` is the one that was sent ("" for none); `accessToken` makes `at_hash`
+    /// checked; `maxAge` (seconds) limits the time since `auth_time`.
+    public fun verifyIdToken(raw: String, nonce: String = "", accessToken: String = "", maxAge: Int = 0) -> Result[IdToken, OAuthError] {
+        let cache = self.keys ?? return err(OAuthError.config("the client has no issuer and jwks_uri to check ID tokens with"))
+        idtoken.verify(raw, cache, idtoken.Check(issuer=self.config.endpoints.issuer, clientId=self.config.clientId, algs=self.algs, leeway=self.config.leeway, nonce=nonce, accessToken=accessToken, maxAge=maxAge, at=self.config.at))
+    }
+
+    /// Reads the userinfo endpoint (OpenID Connect Core §5.3) with the access token. When
+    /// `subject` is given (the `sub` of the ID token) the answer must have the same one: a
+    /// mismatch means the answer is about another user and is refused.
+    public fun userInfo(accessToken: String, subject: String = "", tokenType: String = "Bearer") -> Result[UserInfo, OAuthError] {
+        let endpoint = self.config.endpoints.userinfo
+        if endpoint == "" {
+            return err(OAuthError.config("no userinfo endpoint"))
+        }
+        let r = wire.send("GET", endpoint, ["Authorization": "{tokenType} {accessToken}", "Accept": "application/json"], "", self.settings)?
+        if !(r.status >= 200 && r.status < 300) {
+            return err(errorFor(r))
+        }
+        if r.mediaType() == "application/jwt" {
+            return err(OAuthError.badResponse("a signed or encrypted userinfo answer (application/jwt) is not supported"))
+        }
+        let c = json.decode[json.Value](r.text()).ok() ?? return err(OAuthError.badResponse("the userinfo answer is not JSON"))
+        let m = c.asMap() ?? return err(OAuthError.badResponse("the userinfo answer is not a JSON object"))
+        // GitHub-style servers have no `sub`, so a missing one is allowed unless the caller asked for a match
+        var sub = (m.get("sub")?.asStr()) ?? ""
+        if sub == "" {
+            let n = intOf(m.get("id"))
+            if n != 0 {
+                sub = "{n}"
+            }
+        }
+        if subject != "" && sub != subject {
+            return err(OAuthError.idTokenClaim("the userinfo `sub` is not the ID token's `sub`"))
+        }
+        ok(UserInfo(subject=sub, claims=m))
+    }
+
+    /// The URL that ends the session at the provider (OpenID Connect RP-Initiated Logout):
+    /// `postLogoutRedirect` must be registered at the provider.
+    public fun logoutUrl(idTokenHint: String = "", postLogoutRedirect: String = "", state: String = "") -> Result[String, OAuthError] {
+        let e = self.config.endpoints.endSession
+        if e == "" {
+            return err(OAuthError.config("no end_session_endpoint"))
+        }
+        var q: [(String, String)] = []
+        if idTokenHint != "" {
+            q.append(("id_token_hint", idTokenHint))
+        }
+        q.append(("client_id", self.config.clientId))
+        if postLogoutRedirect != "" {
+            wire.checkUrl(postLogoutRedirect, "postLogoutRedirect")?
+            q.append(("post_logout_redirect_uri", postLogoutRedirect))
+        }
+        if state != "" {
+            q.append(("state", state))
+        }
+        let sep = if e.contains("?") { "&" } else { "?" }
+        ok(e + sep + forms.encode(q))
+    }
+}
+
+/// A client for `config`: the settings are checked (URLs, secrets), and for OpenID Connect
+/// (an issuer and a `jwks_uri`) the key cache is made. The network is not touched.
+public fun newClient(config: Config, requireIss: Bool = false) -> Result[Client, OAuthError] {
+    check(config)?
+    let settings = wire.Settings(timeout=config.timeout, maxBody=config.maxBody)
+    var cache: KeyCache? = nil
+    var algs: [jwt.Alg] = config.idTokenAlgs
+    if config.endpoints.issuer != "" && config.endpoints.jwks != "" {
+        cache = some(jwks.newCache(config.endpoints.jwks, ttl=config.jwksTtl, minRefresh=config.jwksMinRefresh, settings=settings)?)
+        if algs.isEmpty {
+            algs = [jwt.Alg.rs256]
+        }
+    }
+    ok(Client(config=config, settings=settings, keys=cache, algs=algs, requireIss=requireIss))
+}
