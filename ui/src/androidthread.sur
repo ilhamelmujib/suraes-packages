@@ -1,0 +1,186 @@
+//! Android: handing a painted frame to the window from a thread of its own. `ANativeWindow_lock`
+//! waits for a free buffer, and the wait can last a whole frame or more when the compositor is
+//! behind; on the thread that paints and answers touches it delays the next frame and the
+//! touches behind it. Here the main thread paints into a buffer in memory (`stage`) and gives it
+//! to this thread, which does the waiting: it locks the window's buffer, copies the frame in
+//! and posts it. The main thread never waits: when the thread is still busy with the last frame
+//! it paints nothing and asks for the next frame callback, and what changed since stays in the
+//! damage the UI keeps until it does paint.
+//!
+//! The thread uses only the C functions and the plain memory of `blk`, so it does not touch
+//! the heap of the program; it is made with `pthread_create` (reached through dlsym).
+import host
+import std.unsafe as mem
+
+@extern("suraes_thread_attach")
+unsafe fun suraesAttach()
+
+@extern("memcpy")
+unsafe fun memcpy(d: Int, s: Int, n: Int) -> Int
+
+// the words of `blk`, the memory the two threads share
+const B_BUSY = 0
+const B_WINDOW = 1
+const B_STAGE = 2
+const B_W = 3
+const B_H = 4
+const B_READ = 5
+const B_WRITE = 6
+const B_QUIT = 7
+const B_LOCK_NS = 8
+const B_TOTAL_NS = 9
+const B_FAILED = 10
+const B_BUFFER = 11
+const B_ONE = 12
+const B_WIDTH = 13
+
+static var BLK: Int = 0
+static var LIBC: Int = 0
+static var ANDROID: Int = 0
+static var TID: Int = 0
+static var STAGE_W: Int = 0
+static var STAGE_H: Int = 0
+
+unsafe fun word(i: Int) -> Int = host.word(BLK, i)
+
+unsafe fun put(i: Int, v: Int) {
+    mem.ptr[Int](BLK + 8 * i).write(v)
+}
+
+unsafe fun libc(name: String) -> Int = host.sym(LIBC, name)
+
+unsafe fun android(name: String) -> Int = host.sym(ANDROID, name)
+
+/// The thread: waits for a byte on the pipe, then locks the window's buffer, copies the frame
+/// from the stage into it and posts it.
+unsafe fun run(arg: Int) -> Int {
+    suraesAttach()
+    while true {
+        let n = mem.call[Int](libc("read"), word(B_READ), BLK + 8 * B_ONE, 1)
+        if n <= 0 {
+            continue
+        }
+        if word(B_QUIT) != 0 {
+            return 0
+        }
+        let win = word(B_WINDOW)
+        let buf = word(B_BUFFER)
+        let t0 = host.nanos()
+        let ok = mem.call[Int](android("ANativeWindow_lock"), win, buf, 0) & 0xffffffff
+        let t1 = host.nanos()
+        if ok == 0 {
+            let bw = host.int32At(buf, 0)
+            let bh = host.int32At(buf, 4)
+            let stride = host.int32At(buf, 8)
+            let bits = host.word(buf, 2)
+            let stage = word(B_STAGE)
+            let w = word(B_W)
+            let h = word(B_H)
+            if bw == w && bh == h && stride == w {
+                let _ = memcpy(bits, stage, w * h * 4)
+            } else {
+                var y = 0
+                let rows = h.min(bh)
+                let cols = w.min(bw)
+                while y < rows {
+                    let _ = memcpy(bits + y * stride * 4, stage + y * w * 4, cols * 4)
+                    y += 1
+                }
+            }
+            mem.call[Int](android("ANativeWindow_unlockAndPost"), win)
+            put(B_FAILED, 0)
+        } else {
+            put(B_FAILED, 1)
+        }
+        put(B_LOCK_NS, t1 - t0)
+        put(B_TOTAL_NS, host.nanos() - t0)
+        // the stage is free again
+        put(B_BUSY, 0)
+    }
+    0
+}
+
+/// Starts the thread; false if it cannot (the platform then presents from its own thread).
+public unsafe fun start() -> Bool {
+    if TID != 0 {
+        return true
+    }
+    LIBC = host.open("libc.so")
+    ANDROID = host.open("libandroid.so")
+    if LIBC == 0 || ANDROID == 0 {
+        return false
+    }
+    BLK = mem.transmute[Int](host.cCalloc(16, 8))
+    // 64 bytes: ANativeWindow_Buffer
+    put(B_BUFFER, mem.transmute[Int](host.cCalloc(8, 8)))
+    let fds = host.cCalloc(2, 4)
+    if mem.call[Int](libc("pipe"), mem.transmute[Int](fds)) & 0xffffffff != 0 {
+        return false
+    }
+    put(B_READ, host.int32At(mem.transmute[Int](fds), 0))
+    put(B_WRITE, host.int32At(mem.transmute[Int](fds), 4))
+    host.cFree(fds)
+    let tid = host.cCalloc(1, 8)
+    let r = mem.call[Int](libc("pthread_create"), mem.transmute[Int](tid), 0, mem.transmute[Int](mem.fn_addr(run)), 0) & 0xffffffff
+    if r != 0 {
+        host.cFree(tid)
+        return false
+    }
+    TID = host.word(mem.transmute[Int](tid), 0)
+    host.cFree(tid)
+    if TID == 0 {
+        TID = 1
+    }
+    true
+}
+
+/// The window the thread posts to (0 when it goes away; wait for `busy` to end first).
+public unsafe fun setWindow(win: Int) {
+    put(B_WINDOW, win)
+}
+
+/// Whether the thread is still on the last frame (the stage must not be touched then).
+public unsafe fun busy() -> Bool = TID != 0 && word(B_BUSY) != 0
+
+/// Waits for the thread to finish the frame it is on.
+public unsafe fun drain() {
+    var n = 0
+    while busy() && n < 2000 {
+        mem.call[Int](libc("usleep"), 1000)
+        n += 1
+    }
+}
+
+/// The memory of `w` x `h` pixels (R, G, B, A in memory) the UI is painted into; made again when
+/// the size changes (true then: all of it must be painted). Wait for `busy` to end first.
+public unsafe fun stage(w: Int, h: Int) -> Bool {
+    if w == STAGE_W && h == STAGE_H && word(B_STAGE) != 0 {
+        return false
+    }
+    if word(B_STAGE) != 0 {
+        host.cFree(mem.ptr[UInt8](word(B_STAGE)))
+    }
+    put(B_STAGE, mem.transmute[Int](host.cCalloc(w * h, 4)))
+    put(B_W, w)
+    put(B_H, h)
+    STAGE_W = w
+    STAGE_H = h
+    true
+}
+
+public unsafe fun stageAddr() -> Int = word(B_STAGE)
+
+/// Hands the painted stage to the thread.
+public unsafe fun submit() {
+    put(B_BUSY, 1)
+    mem.call[Int](libc("write"), word(B_WRITE), BLK + 8 * B_ONE, 1)
+}
+
+/// How long the thread waited for the window's buffer in the last frame (ns), and how long
+/// it took altogether.
+public unsafe fun lockNs() -> Int = word(B_LOCK_NS)
+
+public unsafe fun totalNs() -> Int = word(B_TOTAL_NS)
+
+/// Whether the last frame could not be locked (the window went away).
+public unsafe fun failed() -> Bool = word(B_FAILED) != 0
