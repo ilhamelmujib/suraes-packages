@@ -68,6 +68,9 @@ GLYPHS = {
     # vectors from one point, and the one nearest to a question: a vector search
     "pgvector": '<path d="M14 86L30 14M14 86L90 74" stroke-opacity="0.55"/>'
                 '<path d="M14 86L64 36M48 36H64V52"/><circle cx="80" cy="20" r="7"/>',
+    # slots of memory, and a bolt: what is kept comes back at once
+    "cache": '<path d="M10 14H54V34H10ZM10 42H54V62H10ZM10 70H54V90H10Z" stroke-opacity="0.55"/>'
+             '<path d="M82 10L64 50H84L66 90"/>',
 }
 
 

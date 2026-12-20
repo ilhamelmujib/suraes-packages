@@ -1,0 +1,192 @@
+// cache: a fast in-memory cache with a size limit, shared by tasks.
+//
+//     import pkg.cache
+//
+//     let users = cache.create[Int, User](capacity=10_000)
+//     users.set(42, user)
+//     if let some(u) = users.get(42) { … }
+//     let u = users.getOrSet(7) { loadUser(7) }
+//
+// The keys are split over shards, each behind its own lock, so tasks that read and write
+// at once seldom wait for each other. When a shard is full, the entry least likely to be
+// read again goes: the policy is quick_cache's CLOCK-Pro variant, which keeps entries that
+// are read again over ones read once (a scan of new keys does not push out the ones in
+// use) and remembers recently evicted keys, so one that comes back is kept longer.
+import std.time
+import shard.{Shard}
+
+/// A key of a [Cache]: `==` and a hash, equal for equal keys. `Int`, `String`, `Char`,
+/// and `Bool` are keys already; for a struct, combine the hashes
+/// of its fields with [mix]:
+///
+/// ```suraes
+/// struct Point: cache.Key {
+///     x: Int
+///     y: Int
+///     fun hash() -> Int = cache.mix(x.hash(), y.hash())
+/// }
+/// ```
+public protocol Key {
+    fun hash() -> Int
+}
+
+/// A cache from `K` to `V` that holds at most about `capacity` entries; made by [create].
+/// Every task may use it at once.
+public class Cache[K: Key + Equatable, V] {
+    let shards: [Mutex[Shard[K, V]]]
+    let mask: Int
+    let cap: Int
+    let ttl: Double
+
+    fun at(h: Int) -> Int = (h >> 40) & self.mask
+
+    /// The value of `key`, or `nil` if it is not there (or expired).
+    public fun get(key: K) -> V? {
+        let h = key.hash()
+        let now = if self.ttl > 0.0 { time.now() } else { 0.0 }
+        self.shards[self.at(h)].with { s -> s.get(key, h, now) }
+    }
+
+    /// The value of `key` without counting it as a read: it does not keep the entry in the
+    /// cache, nor count as a hit or a miss.
+    public fun peek(key: K) -> V? {
+        let h = key.hash()
+        let now = if self.ttl > 0.0 { time.now() } else { 0.0 }
+        self.shards[self.at(h)].with { s -> s.peek(key, h, now) }
+    }
+
+    /// Whether `key` is there (and not expired), without counting a read.
+    public fun contains(key: K) -> Bool {
+        if let some(_) = self.peek(key) {
+            return true
+        }
+        false
+    }
+
+    /// Adds `key` with `value`, or replaces its value. When the shard is full, another
+    /// entry is evicted.
+    public fun set(key: K, value: V) {
+        let h = key.hash()
+        let now = if self.ttl > 0.0 { time.now() } else { 0.0 }
+        self.shards[self.at(h)].with { s -> s.set(key, value, h, now) }
+    }
+
+    /// The value of `key`; if it is not there, `make()` computes it and it is added.
+    ///
+    /// `make` runs without a lock held, so two tasks that miss the same key at once may
+    /// both compute it (the last value set stays).
+    public fun getOrSet(key: K, make: () -> V) -> V {
+        if let some(v) = self.get(key) {
+            return v
+        }
+        let v = make()
+        self.set(key, v)
+        v
+    }
+
+    /// Removes `key`; its value, if it was there (and not expired).
+    public fun remove(key: K) -> V? {
+        let h = key.hash()
+        let now = if self.ttl > 0.0 { time.now() } else { 0.0 }
+        self.shards[self.at(h)].with { s -> s.remove(key, h, now) }
+    }
+
+    /// Removes every entry.
+    public fun clear() {
+        for m in self.shards {
+            m.with { s -> s.clear() }
+        }
+    }
+
+    /// The number of entries (expired ones not yet removed included).
+    public fun count() -> Int {
+        var n = 0
+        for m in self.shards {
+            n += m.with { s -> s.count }
+        }
+        n
+    }
+
+    /// The most entries the cache holds: the capacity asked for, rounded up to a
+    /// multiple of the number of shards.
+    public fun capacity() -> Int = self.cap
+
+    /// Counts of entries evicted to make room and, if the cache was made with
+    /// `stats=true`, of reads that found their key (hits) and did not (misses).
+    public fun stats() -> Stats {
+        var hits = 0
+        var misses = 0
+        var evictions = 0
+        for m in self.shards {
+            let t = m.with { s -> (s.hits, s.misses, s.evictions) }
+            hits += t.0
+            misses += t.1
+            evictions += t.2
+        }
+        Stats(hits=hits, misses=misses, evictions=evictions)
+    }
+}
+
+/// Counts since the cache was made; see [Cache.stats].
+public struct Stats {
+    public hits: Int
+    public misses: Int
+    public evictions: Int
+
+    /// Hits over all reads, from 0 to 1 (0 before the first read).
+    public fun hitRatio() -> Double {
+        let n = self.hits + self.misses
+        if n == 0 { 0.0 } else { Double(self.hits) / Double(n) }
+    }
+}
+
+/// A cache of at most about `capacity` entries.
+///
+/// - `ttl`: seconds an entry lives after it was set (0, the default: until it is
+///   evicted). An expired entry is not returned; it is removed when it is read or when
+///   the clock hand reaches it.
+/// - `stats`: count hits and misses for [Cache.stats] (off by default: a count is a write
+///   on every read, which slows tasks that read the same keys at once).
+/// - `shards`: how many parts the cache is split into, each with its own lock (a power
+///   of two; 0 picks 64, fewer for a small cache, so that each holds at least 32 entries).
+public fun create[K: Key + Equatable, V](capacity: Int, ttl: Double = 0.0, stats: Bool = false, shards: Int = 0) -> Cache[K, V] {
+    if capacity < 1 {
+        panic("cache.create: capacity must be at least 1, not {capacity}")
+    }
+    var n = 1
+    if shards > 0 {
+        while n < shards {
+            n *= 2
+        }
+    } else {
+        n = 64
+        while n > 1 && capacity / n < 32 {
+            n /= 2
+        }
+    }
+    let per = (capacity + n - 1) / n
+    let hot = (Double(per) * 0.97).round()
+    var list: [Mutex[Shard[K, V]]] = []
+    for _ in 0..<n {
+        list.append(Mutex(Shard[K, V](capacity=per, targetHot=Int(hot).clamp(1, per), ghostCap=per / 2, ttl=ttl, counting=stats)))
+    }
+    Cache(shards=list, mask=n - 1, cap=per * n, ttl=ttl)
+}
+
+extension Int: Key {}
+extension String: Key {}
+
+extension Bool: Key {
+    fun hash() -> Int = if self { mix(1, 0) } else { mix(0, 0) }
+}
+
+extension Char: Key {
+    fun hash() -> Int = Int(self).hash()
+}
+
+/// Combines two hashes into one, mixing every bit (for the fields of a struct key).
+public fun mix(a: Int, b: Int) -> Int {
+    var h = (a ^ (b.wrappingMul(-7046029254386353131))).wrappingMul(-4658895280553007687)
+    h = h ^ (h >> 31)
+    h.wrappingMul(-7723592293110705685) ^ (h >> 29)
+}
