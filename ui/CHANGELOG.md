@@ -25,9 +25,8 @@
   Android), so it shows at once the next time the app runs, also offline; the oldest files go
   past 500 (`ImageCache.maxFiles`). A fetch that fails is tried again 15 seconds later.
   `ImageSource.url`; `ImageCache.dir`, `fetches`, `fetched`, `fetching()`.
-- **HTTPS on Android**: Android's root certificates are put together in one file in the app's
-  cache folder at start, and `SSL_CERT_FILE` names it, so `std.http` can check servers (the
-  app's own `SSL_CERT_FILE` is kept).
+- **HTTPS on Android** needs no setup: `std.http` (suraes 0.7) checks servers against
+  Android's own root certificates.
 - **Rows**: a child with its own height, and any image or spinner, keeps its height and is
   centred in the row instead of being stretched to it.
 - **Light and dark, and the system's text size**:
