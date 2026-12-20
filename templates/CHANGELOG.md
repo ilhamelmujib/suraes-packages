@@ -8,6 +8,10 @@
 - **Inlined fast paths**: `putWord` and the digits of a number below 10000 are marked
   `@inline` (suraes 0.7 inlines them at every call; 0.6 ignores the mark), and a number's
   digits are written without a loop. bigtable: about 70 µs a render down to 53 µs.
+- **Escaping reads the text once**: room for the worst case (five bytes a byte) is made
+  first, instead of counting the escapes in a pass of their own; a text over 64 KiB is
+  still measured first, so that the buffer does not grow five times its size. The escape
+  benchmark: 10.7 µs a render down to 5.6 µs.
 
 ## 0.1.0
 
