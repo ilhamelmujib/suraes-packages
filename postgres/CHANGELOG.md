@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `Pool.connect()` opens a connection of its own with the pool's settings, outside the pool,
+  for a task that keeps one for a long time (a `LISTEN` loop).
+
 ## 0.5.0
 
 Needs suraes 0.6 (`RecordReader.hasField`).

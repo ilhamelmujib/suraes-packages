@@ -303,7 +303,8 @@ let total = db.with { c ->
 - A connection comes back as it was taken: a transaction left open is rolled back
   (and `with` returns `.pool`, so the bug shows), and `onQuery`/`onNotice` set inside
   the closure are removed. `SET` and `LISTEN` stay with the connection: for
-  notifications, use a `Client` of its own.
+  notifications, use a `Client` of its own (`pool.connect()` opens one with the pool's
+  settings).
 - A connection that broke, that the server closed while it was not in use (a restart,
   `idle_session_timeout`), or that is older than `maxLifetime` (an hour by default) is
   replaced by a new one. Looking costs no round trip.

@@ -1,0 +1,279 @@
+// The handle on the queue: inserting jobs, looking at them, cancelling and retrying them.
+// The runner that works them is in runner.sur.
+import std.json
+import std.time
+import pkg.postgres
+import pkg.postgres.{PgError, Value, Client}
+import types.{InsertOpts, NewJob, Inserted, JobRow, Count, JobsError}
+import sql
+import sql.{text, textArray, nullableTextArray, intArray, delayArray}
+import schema
+
+/// The queue's handle: a pool of connections and what it needs to announce new jobs.
+/// One is enough for a program; tasks share it.
+public class Jobs {
+    let pool: postgres.Pool
+    /// Whether [close] closes the pool (it was made here).
+    let ownsPool: Bool
+    /// Whether an insert of this handle is announcing (NOTIFY) right now. Postgres lets
+    /// one transaction that notifies commit at a time, so concurrent inserts would wait
+    /// for each other: one insert at a time announces, and the inserts that overlap it
+    /// leave their queue in [owed], which the announcer announces after them.
+    let announcing: Atomic[Bool] = Atomic(false)
+    let owed: Mutex[Set[String]] = Mutex(Set())
+
+    /// The pool, for statements of your own in the same database.
+    public fun db() -> postgres.Pool = self.pool
+
+    /// Makes the tables when they are missing ([schema.migrate]).
+    public fun migrate() -> Result[(), JobsError] =
+        self.pool.with { c -> schema.migrate(c) }.mapErr { e -> JobsError.db(e) }
+
+    /// Announces the owed queues, as long as some are owed and no other insert is
+    /// announcing; called holding [announcing].
+    fun release() {
+        loop {
+            let qs = self.owed.with { inout o ->
+                let out = o
+                o = Set()
+                out
+            }
+            if !qs.isEmpty {
+                let _ = self.pool.with { c ->
+                    for q in qs {
+                        let _ = c.query("SELECT pg_notify($1, '')", [text(sql.channel(q))])?
+                    }
+                    ok(())
+                }
+            }
+            self.announcing.store(false)
+            // an insert that owed a queue after the take above, and found the flag set,
+            // left it to this loop
+            if self.owed.with { inout o -> o.isEmpty } || !self.announcing.compareSwap(false, true) {
+                return
+            }
+        }
+    }
+
+    /// The queue of a due job inserted without an announcement, after its commit.
+    fun owe(queue: String) {
+        self.owed.with { inout o -> o.insert(queue) }
+        if self.announcing.compareSwap(false, true) {
+            self.release()
+        }
+    }
+
+    /// Inserts a job: `args` is its arguments as JSON.
+    public fun insert(kind: String, args: String = "{{}}", opts: InsertOpts = InsertOpts()) -> Result[Inserted, JobsError] {
+        check(kind, opts)?
+        if opts.delay > 0.0 || opts.at > 0.0 {
+            return self.pool.with { c -> insertWith(c, kind, args, opts, false) }.mapErr { e -> JobsError.db(e) }
+        }
+        if self.announcing.compareSwap(false, true) {
+            let r = self.pool.with { c -> insertWith(c, kind, args, opts, true) }.mapErr { e -> JobsError.db(e) }
+            self.release()
+            return r
+        }
+        let r = self.pool.with { c -> insertWith(c, kind, args, opts, false) }.mapErr { e -> JobsError.db(e) }?
+        if !r.duplicate {
+            self.owe(opts.queue)
+        }
+        ok(r)
+    }
+
+    /// Inserts a job whose arguments are `value` as JSON.
+    public fun insertValue[A: Json](kind: String, value: A, opts: InsertOpts = InsertOpts()) -> Result[Inserted, JobsError] =
+        self.insert(kind, json.encode(value), opts)
+
+    /// Inserts a job with `c`, inside the transaction it has open: the job exists if and
+    /// only if the transaction commits (the outbox pattern), and runners hear of it at
+    /// the commit.
+    public fun insertTx(c: Client, kind: String, args: String = "{{}}", opts: InsertOpts = InsertOpts()) -> Result[Inserted, JobsError] {
+        check(kind, opts)?
+        // inside a transaction the announcement goes with the commit
+        insertWith(c, kind, args, opts, opts.delay <= 0.0 && opts.at <= 0.0).mapErr { e -> JobsError.db(e) }
+    }
+
+    /// Inserts jobs in one statement; the result of each, in order.
+    public fun insertMany(list: [NewJob]) -> Result[[Inserted], JobsError] {
+        for j in list {
+            check(j.kind, j.opts)?
+        }
+        let notify = dueQueues(list)
+        self.pool.with { c -> insertManyWith(c, list, notify) }.mapErr { e -> JobsError.db(e) }
+    }
+
+    /// [insertMany] with `c`, inside its transaction.
+    public fun insertManyTx(c: Client, list: [NewJob]) -> Result[[Inserted], JobsError] {
+        for j in list {
+            check(j.kind, j.opts)?
+        }
+        let notify = dueQueues(list)
+        insertManyWith(c, list, notify).mapErr { e -> JobsError.db(e) }
+    }
+
+    // ---------- looking at jobs ----------
+
+    /// The job `id`, or `nil` when there is none.
+    public fun get(id: Int) -> Result[JobRow?, JobsError] {
+        let rows: [JobRow] = self.pool.queryAs("SELECT " + sql.ROW_COLUMNS + " FROM suraes_jobs WHERE id = $1", [Value.int(id)])
+            .mapErr { e -> JobsError.db(e) }?
+        ok(rows.first())
+    }
+
+    /// Jobs, newest first: of a state, a queue and a kind when they are not empty, with
+    /// ids below `beforeId` when it is not 0 (the last id of the page before).
+    public fun list(state: String = "", queue: String = "", kind: String = "", limit: Int = 100, beforeId: Int = 0) -> Result[[JobRow], JobsError] =
+        self.pool.queryAs("SELECT " + sql.ROW_COLUMNS + " FROM suraes_jobs WHERE ($1 = '' OR state = $1) AND ($2 = '' OR queue = $2) " +
+            "AND ($3 = '' OR kind = $3) AND ($4 = 0 OR id < $4) ORDER BY id DESC LIMIT $5",
+            [text(state), text(queue), text(kind), Value.int(beforeId), Value.int(limit)]).mapErr { e -> JobsError.db(e) }
+
+    /// How many jobs each queue has in each state.
+    public fun counts() -> Result[[Count], JobsError] =
+        self.pool.queryAs("SELECT queue, state, count(*)::int8 AS count FROM suraes_jobs GROUP BY queue, state ORDER BY queue, state", [])
+        .mapErr { e -> JobsError.db(e) }
+
+    /// Cancels a job that has not finished. A running job is not stopped: when its
+    /// worker finishes, the cancel stands. Whether a job was cancelled.
+    public fun cancel(id: Int) -> Result[Bool, JobsError] {
+        let n = self.pool.execute("UPDATE suraes_jobs SET state = 'cancelled', finalized_at = now() " +
+            "WHERE id = $1 AND state IN ('available', 'retryable', 'running')", [Value.int(id)]).mapErr { e -> JobsError.db(e) }?
+        ok(n > 0)
+    }
+
+    /// Runs a finished or waiting job again now, with its attempts back. Whether there
+    /// was such a job (a running one is left alone).
+    public fun retry(id: Int) -> Result[Bool, JobsError] {
+        let n = self.pool.execute("UPDATE suraes_jobs SET state = 'available', attempt = 0, scheduled_at = now(), finalized_at = NULL " +
+            "WHERE id = $1 AND state <> 'running'", [Value.int(id)]).mapErr { e -> JobsError.db(e) }?
+        if n > 0 {
+            let _ = self.pool.with { c -> c.query("SELECT pg_notify(c.ch, '') FROM (SELECT $1::text AS ch) c", [text(sql.channel(self.queueOf(c, id)))]) }
+        }
+        ok(n > 0)
+    }
+
+    fun queueOf(c: Client, id: Int) -> String {
+        when c.queryRow("SELECT queue FROM suraes_jobs WHERE id = $1", [Value.int(id)]) {
+            ok(r) -> r.textAt(0).ok() ?? "default"
+            err(_) -> "default"
+        }
+    }
+
+    /// Deletes a job that is not running. Whether one was deleted.
+    public fun delete(id: Int) -> Result[Bool, JobsError] {
+        let n = self.pool.execute("DELETE FROM suraes_jobs WHERE id = $1 AND state <> 'running'", [Value.int(id)])
+            .mapErr { e -> JobsError.db(e) }?
+        ok(n > 0)
+    }
+
+    /// Closes the pool when it was made by [connect].
+    public fun close() {
+        if self.ownsPool {
+            self.pool.close()
+        }
+    }
+}
+
+/// A handle on the queue of the database at `url` (`postgres://user:pass@host:5432/db`),
+/// with a pool of `poolSize` connections. A runner keeps one connection for each queue
+/// it works and one to listen, so the pool needs those plus what inserts use.
+public fun connect(url: String, poolSize: Int = 20) -> Result[Jobs, JobsError] {
+    let pool = postgres.poolUrl(url, size=poolSize).mapErr { e -> JobsError.db(e) }?
+    ok(Jobs(pool=pool, ownsPool=true))
+}
+
+/// A handle on the queue that uses a pool you have.
+public fun withPool(pool: postgres.Pool) -> Jobs = Jobs(pool=pool, ownsPool=false)
+
+/// The queues of the due jobs in `list`, each once.
+fun dueQueues(list: [NewJob]) -> [String] {
+    var queues: [String] = []
+    var seen: Set[String] = Set()
+    for j in list {
+        if j.opts.delay <= 0.0 && j.opts.at <= 0.0 && seen.insert(j.opts.queue) {
+            queues.append(j.opts.queue)
+        }
+    }
+    queues
+}
+
+fun check(kind: String, opts: InsertOpts) -> Result[(), JobsError] {
+    if kind.isEmpty || kind.count > 127 {
+        return err(JobsError.invalid("a job's kind is 1 to 127 characters: `{kind}`"))
+    }
+    if opts.queue.isEmpty || opts.queue.count > 127 {
+        return err(JobsError.invalid("a queue's name is 1 to 127 characters: `{opts.queue}`"))
+    }
+    if opts.maxAttempts < 1 {
+        return err(JobsError.invalid("maxAttempts must be at least 1, not {opts.maxAttempts}"))
+    }
+    ok(())
+}
+
+fun insertWith(c: Client, kind: String, args: String, opts: InsertOpts, notify: Bool) -> Result[Inserted, PgError] {
+    let key = if opts.uniqueKey.isEmpty { Value.null } else { text(opts.uniqueKey) }
+    let rows = c.query(sql.INSERT_ONE, [text(opts.queue), text(kind), text(args), Value.int(opts.priority), Value.int(opts.maxAttempts),
+        Value.double(opts.at), Value.double(opts.delay), text(textArray(opts.tags)), key, text(opts.meta), text(sql.channel(opts.queue)),
+        Value.bool(notify)])?
+    if rows.count > 0 {
+        return ok(Inserted(id=rows.row(0).intAt(0)?))
+    }
+    let held = c.queryRow(sql.UNIQUE_HOLDER, [text(opts.uniqueKey)])?
+    ok(Inserted(id=held.intAt(0)?, duplicate=true))
+}
+
+fun insertManyWith(c: Client, list: [NewJob], notify: [String]) -> Result[[Inserted], PgError] {
+    if list.isEmpty {
+        return ok([])
+    }
+    var queues: [String] = []
+    var kinds: [String] = []
+    var args: [String] = []
+    var prios: [Int] = []
+    var maxes: [Int] = []
+    var ats: [Double] = []
+    var delays: [Double] = []
+    var tags: [String] = []
+    var keys: [String?] = []
+    var metas: [String] = []
+    for j in list {
+        queues.append(j.opts.queue)
+        kinds.append(j.kind)
+        args.append(j.args)
+        prios.append(j.opts.priority)
+        maxes.append(j.opts.maxAttempts)
+        ats.append(j.opts.at)
+        delays.append(j.opts.delay)
+        tags.append(textArray(j.opts.tags))
+        keys.append(if j.opts.uniqueKey.isEmpty { nil } else { some(j.opts.uniqueKey) })
+        metas.append(j.opts.meta)
+    }
+    var out: [Inserted] = []
+    let run = { t: Client ->
+        let rows = t.query(sql.INSERT_MANY, [text(textArray(queues)), text(textArray(kinds)), text(textArray(args)), text(intArray(prios)),
+            text(intArray(maxes)), text(delayArray(ats)), text(delayArray(delays)), text(textArray(tags)), text(nullableTextArray(keys)),
+            text(textArray(metas))])?
+        for q in notify {
+            let _ = t.query("SELECT pg_notify($1, '')", [text(sql.channel(q))])?
+        }
+        ok(rows)
+    }
+    let rows = if c.inTransaction() { run(c)? } else { c.transaction { t -> run(t) }? }
+    // the rows come back in the order of the list, without the duplicates
+    var k = 0
+    for i in 0..<list.count {
+        let key = list[i].opts.uniqueKey
+        if k < rows.count {
+            let r = rows.row(k)
+            let got = r.valueAt(1)? ?? ""
+            if got == key {
+                out.append(Inserted(id=r.intAt(0)?))
+                k += 1
+                continue
+            }
+        }
+        let held = c.queryRow(sql.UNIQUE_HOLDER, [text(key)])?
+        out.append(Inserted(id=held.intAt(0)?, duplicate=true))
+    }
+    ok(out)
+}

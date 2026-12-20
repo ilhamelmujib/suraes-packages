@@ -1,0 +1,301 @@
+// Inserting, working and looking at jobs, against the server in PG_URL (skipped
+// without it).
+import std.env
+import std.time
+import pkg.postgres
+import pkg.postgres.{Value}
+import lib as jobs
+import client.{Jobs}
+import workers.{Workers}
+import types.{InsertOpts, NewJob, Job, Outcome, JobsError}
+import runner.{runAvailable}
+import schema
+
+fun open() -> Jobs? {
+    let url = env.var("PG_URL") else {
+        return nil
+    }
+    let q = jobs.connect(url, poolSize=8).unwrap()
+    q.db().with { c ->
+        schema.dropSchema(c)?
+        schema.migrate(c)
+    }.unwrap()
+    some(q)
+}
+
+/// Makes the jobs of `kind` due now (a retry waits otherwise).
+fun dueNow(q: Jobs) {
+    let _ = q.db().execute("UPDATE suraes_jobs SET scheduled_at = now() WHERE state IN ('available', 'retryable')", []).unwrap()
+}
+
+fun stateOf(q: Jobs, id: Int) -> String = q.get(id).unwrap().unwrap().state
+
+@test
+fun insertAndRun() {
+    let q = open() else {
+        return
+    }
+    let a = q.insert("hello", "{{\"n\": 1}}").unwrap()
+    assert(a.id > 0)
+    assert(!a.duplicate)
+    var w = Workers()
+    let seen = Atomic(0)
+    w.add("hello", { job ->
+        assertEq(job.kind, "hello")
+        assertEq(job.attempt, 1)
+        seen.add(1)
+        ok(())
+    })
+    assertEq(runAvailable(q, w).unwrap(), 1)
+    assertEq(seen.load(), 1)
+    let row = q.get(a.id).unwrap().unwrap()
+    assertEq(row.state, "completed")
+    assertEq(row.attempt, 1)
+    assert(row.finalizedAt > 0.0)
+    assertEq(runAvailable(q, w).unwrap(), 0)
+    q.close()
+}
+
+@derive(Json)
+struct Email {
+    to: String
+    subject: String
+}
+
+@test
+fun typedArguments() {
+    let q = open() else {
+        return
+    }
+    let a = q.insertValue("email", Email(to="ana@example.com", subject="Hi")).unwrap()
+    let bad = q.insert("email", "{{\"nope\": true}}").unwrap()
+    var w = Workers()
+    let got = Mutex("")
+    w.addTyped[Email]("email", { e, job ->
+        got.with { inout s -> s = "{e.to}|{e.subject}|{job.id}" }
+        ok(())
+    })
+    assertEq(runAvailable(q, w).unwrap(), 2)
+    assertEq(got.with { inout s -> s }, "ana@example.com|Hi|{a.id}")
+    let b = q.get(bad.id).unwrap().unwrap()
+    assertEq(b.state, "discarded")
+    assert(b.errors.contains("do not fit"))
+    q.close()
+}
+
+@test
+fun failuresRetryThenDiscard() {
+    let q = open() else {
+        return
+    }
+    let a = q.insert("flaky", opts=InsertOpts(maxAttempts=3)).unwrap()
+    var w = Workers()
+    w.add("flaky", { job -> err(Error.msg("boom {job.attempt}")) })
+    assertEq(runAvailable(q, w).unwrap(), 1)
+    var row = q.get(a.id).unwrap().unwrap()
+    assertEq(row.state, "retryable")
+    assertEq(row.attempt, 1)
+    // the first retry waits about a second
+    assert(row.scheduledAt > time.now() + 0.5)
+    assert(row.errors.contains("boom 1"))
+    // not due yet
+    assertEq(runAvailable(q, w).unwrap(), 0)
+    dueNow(q)
+    assertEq(runAvailable(q, w).unwrap(), 1)
+    dueNow(q)
+    assertEq(runAvailable(q, w).unwrap(), 1)
+    row = q.get(a.id).unwrap().unwrap()
+    assertEq(row.state, "discarded")
+    assertEq(row.attempt, 3)
+    assert(row.errors.contains("boom 3"))
+    assert(row.finalizedAt > 0.0)
+    q.close()
+}
+
+@test
+fun panicIsAFailure() {
+    // suraes 0.6 leaks the arguments of a closure whose task panicked (reported); the
+    // test runs with JOBS_PANIC_TEST=1 until that is fixed
+    if env.var("JOBS_PANIC_TEST") == nil {
+        return
+    }
+    let q = open() else {
+        return
+    }
+    let a = q.insert("crash").unwrap()
+    var w = Workers()
+    w.add("crash", { job ->
+        if job.attempt > 0 {
+            panic("the worker blew up")
+        }
+        ok(())
+    })
+    assertEq(runAvailable(q, w).unwrap(), 1)
+    let row = q.get(a.id).unwrap().unwrap()
+    assertEq(row.state, "retryable")
+    assert(row.errors.contains("panic"))
+    q.close()
+}
+
+@test
+fun unknownKindIsRetried() {
+    let q = open() else {
+        return
+    }
+    let a = q.insert("nobody").unwrap()
+    assertEq(runAvailable(q, Workers()).unwrap(), 1)
+    let row = q.get(a.id).unwrap().unwrap()
+    assertEq(row.state, "retryable")
+    assert(row.errors.contains("no worker"))
+    q.close()
+}
+
+@test
+fun outcomes() {
+    let q = open() else {
+        return
+    }
+    let s = q.insert("snooze").unwrap()
+    let c = q.insert("cancel").unwrap()
+    let d = q.insert("discard").unwrap()
+    var w = Workers()
+    w.addOutcome("snooze", { _ -> ok(Outcome.snooze(60.0)) })
+    w.addOutcome("cancel", { _ -> ok(Outcome.cancel("not needed")) })
+    w.addOutcome("discard", { _ -> ok(Outcome.discard("bad input")) })
+    assertEq(runAvailable(q, w).unwrap(), 3)
+    let sr = q.get(s.id).unwrap().unwrap()
+    assertEq(sr.state, "available")
+    // a snooze gives the attempt back
+    assertEq(sr.attempt, 0)
+    assert(sr.scheduledAt > time.now() + 50.0)
+    assertEq(stateOf(q, c.id), "cancelled")
+    assertEq(stateOf(q, d.id), "discarded")
+    assert(q.get(c.id).unwrap().unwrap().errors.contains("not needed"))
+    q.close()
+}
+
+@test
+fun uniqueKeys() {
+    let q = open() else {
+        return
+    }
+    let a = q.insert("report", opts=InsertOpts(uniqueKey="report:2026-12-20")).unwrap()
+    let b = q.insert("report", opts=InsertOpts(uniqueKey="report:2026-12-20")).unwrap()
+    assert(!a.duplicate)
+    assert(b.duplicate)
+    assertEq(b.id, a.id)
+    var w = Workers()
+    w.add("report", { _ -> ok(()) })
+    assertEq(runAvailable(q, w).unwrap(), 1)
+    // once it finished, the key is free again
+    let c = q.insert("report", opts=InsertOpts(uniqueKey="report:2026-12-20")).unwrap()
+    assert(!c.duplicate)
+    assert(c.id != a.id)
+    q.close()
+}
+
+@test
+fun insertManyInOrder() {
+    let q = open() else {
+        return
+    }
+    let first = q.insert("m", opts=InsertOpts(uniqueKey="k2")).unwrap()
+    var list: [NewJob] = []
+    for i in 0..<5 {
+        list.append(NewJob(kind="m", args="{{\"i\": {i}}}", opts=InsertOpts(uniqueKey=if i == 2 { "k2" } else { "" })))
+    }
+    let got = q.insertMany(list).unwrap()
+    assertEq(got.count, 5)
+    assert(got[2].duplicate)
+    assertEq(got[2].id, first.id)
+    for i in [0, 1, 3, 4] {
+        assert(!got[i].duplicate)
+        let row = q.get(got[i].id).unwrap().unwrap()
+        assertEq(row.args, "{{\"i\": {i}}}")
+    }
+    assert(got[0].id < got[1].id && got[1].id < got[3].id)
+    q.close()
+}
+
+@test
+fun insertInsideATransaction() {
+    let q = open() else {
+        return
+    }
+    // rolled back: no job
+    let _ = q.db().with { c ->
+        c.begin()?
+        let _ = q.insertTx(c, "tx", "{{}}").mapErr { e -> postgres.PgError.decode(e.message()) }?
+        c.rollback()?
+        ok(())
+    }.unwrap()
+    assertEq(q.list(kind="tx").unwrap().count, 0)
+    // committed: one
+    let _ = q.db().transaction { c ->
+        let _ = q.insertTx(c, "tx", "{{}}").mapErr { e -> postgres.PgError.decode(e.message()) }?
+        ok(())
+    }.unwrap()
+    assertEq(q.list(kind="tx").unwrap().count, 1)
+    q.close()
+}
+
+@test
+fun priorityAndDelay() {
+    let q = open() else {
+        return
+    }
+    let _ = q.insert("p", "{{\"n\": \"low\"}}", InsertOpts(priority=3)).unwrap()
+    let _ = q.insert("p", "{{\"n\": \"high\"}}", InsertOpts(priority=1)).unwrap()
+    let later = q.insert("p", "{{\"n\": \"later\"}}", InsertOpts(delay=60.0)).unwrap()
+    let _ = q.insert("p", "{{\"n\": \"other\"}}", InsertOpts(queue="other")).unwrap()
+    var w = Workers()
+    let order = Mutex("")
+    w.add("p", { job ->
+        order.with { inout s -> s += job.args }
+        ok(())
+    })
+    assertEq(runAvailable(q, w).unwrap(), 2)
+    assertEq(order.with { inout s -> s }, "{{\"n\": \"high\"}}{{\"n\": \"low\"}}")
+    assertEq(stateOf(q, later.id), "available")
+    assertEq(runAvailable(q, w, queue="other").unwrap(), 1)
+    q.close()
+}
+
+@test
+fun adminCalls() {
+    let q = open() else {
+        return
+    }
+    let a = q.insert("x", opts=InsertOpts(tags=["one", "two \"q\""])).unwrap()
+    let b = q.insert("x").unwrap()
+    let row = q.get(a.id).unwrap().unwrap()
+    assertEq(row.tags, "[\"one\",\"two \\\"q\\\"\"]")
+    assert(q.cancel(a.id).unwrap())
+    assertEq(stateOf(q, a.id), "cancelled")
+    assert(!q.cancel(a.id).unwrap())
+    assert(q.retry(a.id).unwrap())
+    assertEq(stateOf(q, a.id), "available")
+    let counts = q.counts().unwrap()
+    assertEq(counts.count, 1)
+    assertEq(counts[0].state, "available")
+    assertEq(counts[0].count, 2)
+    assert(q.delete(b.id).unwrap())
+    assert(q.get(b.id).unwrap() == nil)
+    let page = q.list(limit=10).unwrap()
+    assertEq(page.count, 1)
+    assertEq(page[0].id, a.id)
+    q.close()
+}
+
+@test
+fun invalidCalls() {
+    let q = open() else {
+        return
+    }
+    assert(q.insert("").isErr())
+    assert(q.insert("k", opts=InsertOpts(queue="")).isErr())
+    assert(q.insert("k", opts=InsertOpts(maxAttempts=0)).isErr())
+    // arguments that are not JSON: the server says no
+    assert(q.insert("k", "not json").isErr())
+    q.close()
+}

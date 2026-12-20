@@ -1,0 +1,165 @@
+// The runner: many jobs on many tasks, wake-ups by LISTEN, a clean stop, rescues and
+// periodic jobs; against the server in PG_URL (skipped without it).
+import std.env
+import std.time
+import pkg.postgres.{Value}
+import lib as jobs
+import client.{Jobs}
+import workers.{Workers}
+import types.{InsertOpts, NewJob, Job}
+import runner.{Options}
+import periodic.{Periodic}
+import schema
+
+fun open() -> Jobs? {
+    let url = env.var("PG_URL") else {
+        return nil
+    }
+    let q = jobs.connect(url, poolSize=12).unwrap()
+    q.db().with { c ->
+        schema.dropSchema(c)?
+        schema.migrate(c)
+    }.unwrap()
+    some(q)
+}
+
+fun waitFor(timeout: Double, cond: () -> Bool) -> Bool {
+    let until = time.now() + timeout
+    while time.now() < until {
+        if cond() {
+            return true
+        }
+        time.sleep(0.01)
+    }
+    cond()
+}
+
+@test
+fun worksManyJobsOnce() {
+    let q = open() else {
+        return
+    }
+    var list: [NewJob] = []
+    for i in 0..<2000 {
+        list.append(NewJob(kind="count", args="{{\"i\": {i}}}", opts=InsertOpts(queue=if i % 2 == 0 { "a" } else { "b" })))
+    }
+    let _ = q.insertMany(list).unwrap()
+    let seen = Mutex(Set[Int]())
+    let dup = Atomic(0)
+    var w = Workers()
+    w.add("count", { job ->
+        let fresh = seen.with { inout s -> s.insert(job.id) }
+        if !fresh {
+            dup.add(1)
+        }
+        ok(())
+    })
+    let r = jobs.start(q, w, queues=["a": 8, "b": 4]).unwrap()
+    assert(r.waitIdle(timeout=20.0))
+    assert(r.stop())
+    assertEq(seen.with { inout s -> s.count }, 2000)
+    assertEq(dup.load(), 0)
+    assertEq(r.count(), 2000)
+    let counts = q.counts().unwrap()
+    for c in counts {
+        assertEq(c.state, "completed")
+    }
+    q.close()
+}
+
+@test
+fun idleRunnerHearsNewJobs() {
+    let q = open() else {
+        return
+    }
+    let started = Mutex(0.0)
+    var w = Workers()
+    w.add("ping", { _ ->
+        started.with { inout t -> t = time.now() }
+        ok(())
+    })
+    // a long poll: only the announcement can wake it in time
+    let r = jobs.start(q, w, opts=Options(pollInterval=30.0)).unwrap()
+    time.sleep(0.3)
+    let t0 = time.now()
+    let _ = q.insert("ping").unwrap()
+    assert(waitFor(5.0, { started.with { inout t -> t } > 0.0 }))
+    let lag = started.with { inout t -> t } - t0
+    assert(lag < 1.0)
+    assert(r.stop())
+    assertEq(r.error(), "")
+    q.close()
+}
+
+@test
+fun stopLetsRunningJobsFinish() {
+    let q = open() else {
+        return
+    }
+    for _ in 0..<4 {
+        let _ = q.insert("slow").unwrap()
+    }
+    let done = Atomic(0)
+    var w = Workers()
+    w.add("slow", { _ ->
+        time.sleep(0.3)
+        done.add(1)
+        ok(())
+    })
+    let r = jobs.start(q, w, queues=["default": 4]).unwrap()
+    assert(waitFor(5.0, { r.busy() == 4 }))
+    assert(r.stop(timeout=5.0))
+    assertEq(done.load(), 4)
+    for row in q.list().unwrap() {
+        assertEq(row.state, "completed")
+    }
+    q.close()
+}
+
+@test
+fun rescuesStuckJobsAndCleansOldOnes() {
+    let q = open() else {
+        return
+    }
+    let stuck = q.insert("s").unwrap()
+    let old = q.insert("s").unwrap()
+    let _ = q.db().execute("UPDATE suraes_jobs SET state = 'running', attempt = 1, attempted_at = now() - interval '2 hours' WHERE id = $1",
+        [Value.int(stuck.id)]).unwrap()
+    let _ = q.db().execute("UPDATE suraes_jobs SET state = 'completed', finalized_at = now() - interval '2 days' WHERE id = $1",
+        [Value.int(old.id)]).unwrap()
+    var w = Workers()
+    w.add("s", { _ -> ok(()) })
+    let r = jobs.start(q, w, opts=Options(pollInterval=0.1)).unwrap()
+    assert(waitFor(10.0, { (q.get(stuck.id).unwrap()?.state ?? "") == "completed" }))
+    assert(waitFor(10.0, { q.get(old.id).unwrap() == nil }))
+    let row = q.get(stuck.id).unwrap().unwrap()
+    assert(row.errors.contains("stuck"))
+    assertEq(row.attempt, 2)
+    assert(r.stop())
+    q.close()
+}
+
+@test
+fun periodicJobsOncePerTime() {
+    let q = open() else {
+        return
+    }
+    let runs = Atomic(0)
+    var w = Workers()
+    w.add("tick", { _ ->
+        runs.add(1)
+        ok(())
+    })
+    let p = [Periodic(name="tick", kind="tick", every=0.5, runOnStart=true)]
+    // two runners: the periodic job is still inserted once each time
+    let r1 = jobs.start(q, w, opts=Options(pollInterval=0.1, maintenanceInterval=0.1), periodic=p).unwrap()
+    let r2 = jobs.start(q, w, opts=Options(pollInterval=0.1, maintenanceInterval=0.1), periodic=p).unwrap()
+    time.sleep(1.6)
+    assert(r1.stop())
+    assert(r2.stop())
+    let n = runs.load()
+    assert(n >= 3 && n <= 5)
+    assert(jobs.start(q, w, periodic=[Periodic(name="x", kind="tick")]).isErr())
+    assert(jobs.start(q, w, periodic=[Periodic(name="x", kind="tick", cron="61 * * * *")]).isErr())
+    q.close()
+}

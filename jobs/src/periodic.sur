@@ -1,0 +1,244 @@
+// Periodic jobs: inserted every so many seconds, or on a cron schedule (UTC), by the
+// runner that holds the upkeep lock, so that one job is inserted per time however many
+// runners there are. The next time of each is kept in suraes_jobs_periodic.
+import std.time
+import pkg.postgres.{PgError, Value, Client}
+import types.{InsertOpts, JobsError}
+import client.{Jobs}
+import sql.{text}
+
+/// A job to insert on a schedule.
+public struct Periodic {
+    /// The name that keeps its schedule (unique among the periodic jobs).
+    public name: String
+    public kind: String
+    /// The arguments, as JSON.
+    public args: String = "{{}}"
+    /// Every this many seconds (0: use `cron`).
+    public every: Double = 0.0
+    /// A cron schedule in UTC: `minute hour day-of-month month day-of-week`, each `*`,
+    /// a number, a range `a-b`, a list `a,b` or a step `*/n` or `a-b/n` (`0 3 * * *`:
+    /// at 03:00); or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`.
+    public cron: String = ""
+    public opts: InsertOpts = InsertOpts()
+    /// Insert one at the first upkeep too, not only when its first time comes.
+    public runOnStart: Bool = false
+}
+
+/// A parsed cron schedule: which minutes, hours, days, months and weekdays match.
+public struct Cron {
+    minutes: [Bool]
+    hours: [Bool]
+    days: [Bool]
+    months: [Bool]
+    weekdays: [Bool]
+    anyDay: Bool
+    anyWeekday: Bool
+
+    /// The first time after `t` (seconds since 1970) that matches, on a whole minute;
+    /// `nil` when none comes within five years (a day that never exists, like 31-2).
+    public fun next(t: Double) -> Double? {
+        var m = Int(t / 60.0) + 1
+        let last = m + 5 * 366 * 1440
+        while m < last {
+            let day = m / 1440
+            let (_, month, dom) = civil(day)
+            if !self.months[month] {
+                // the first minute of the next month
+                let (y, mo, _) = civil(day)
+                let ny = if mo == 12 { y + 1 } else { y }
+                let nm = if mo == 12 { 1 } else { mo + 1 }
+                m = daysFromCivil(ny, nm, 1) * 1440
+                continue
+            }
+            let wd = (day + 4) % 7
+            let dayOk = if self.anyDay && self.anyWeekday {
+                true
+            } else if self.anyDay {
+                self.weekdays[wd]
+            } else if self.anyWeekday {
+                self.days[dom]
+            } else {
+                self.days[dom] || self.weekdays[wd]
+            }
+            if !dayOk {
+                m = (day + 1) * 1440
+                continue
+            }
+            let mod = m % 1440
+            let hour = mod / 60
+            if !self.hours[hour] {
+                m = day * 1440 + (hour + 1) * 60
+                continue
+            }
+            if self.minutes[mod % 60] {
+                return some(Double(m) * 60.0)
+            }
+            m += 1
+        }
+        nil
+    }
+}
+
+/// Parses a cron schedule ([Periodic.cron]).
+public fun parseCron(spec: String) -> Result[Cron, String] {
+    let s = when spec.trim() {
+        "@yearly" -> "0 0 1 1 *"
+        "@annually" -> "0 0 1 1 *"
+        "@monthly" -> "0 0 1 * *"
+        "@weekly" -> "0 0 * * 0"
+        "@daily" -> "0 0 * * *"
+        "@midnight" -> "0 0 * * *"
+        "@hourly" -> "0 * * * *"
+        else -> spec.trim()
+    }
+    var parts: [String] = []
+    for p in s.split(" ") {
+        if !p.isEmpty {
+            parts.append(p)
+        }
+    }
+    if parts.count != 5 {
+        return err("a cron schedule has 5 fields (minute hour day month weekday): `{spec}`")
+    }
+    let minutes = field(parts[0], 0, 59, spec)?
+    let hours = field(parts[1], 0, 23, spec)?
+    let days = field(parts[2], 1, 31, spec)?
+    let months = field(parts[3], 1, 12, spec)?
+    var weekdays = field(parts[4], 0, 7, spec)?
+    // 7 is Sunday too
+    if weekdays[7] {
+        weekdays[0] = true
+    }
+    ok(Cron(minutes=minutes, hours=hours, days=days, months=months, weekdays=weekdays, anyDay=parts[2] == "*",
+        anyWeekday=parts[4] == "*"))
+}
+
+fun field(f: String, lo: Int, hi: Int, spec: String) -> Result[[Bool], String] {
+    var out = List.filled(hi + 1, false)
+    for item in f.split(",") {
+        var range = item
+        var step = 1
+        let slash = item.split("/")
+        if slash.count == 2 {
+            range = slash[0]
+            step = slash[1].parseInt().ok() ?? 0
+            if step < 1 {
+                return err("a bad step in `{item}` of `{spec}`")
+            }
+        } else if slash.count > 2 {
+            return err("a bad field `{item}` in `{spec}`")
+        }
+        var a = lo
+        var b = hi
+        if range != "*" {
+            let dash = range.split("-")
+            if dash.count == 1 {
+                a = dash[0].parseInt().ok() ?? -1
+                b = if slash.count == 2 { hi } else { a }
+            } else if dash.count == 2 {
+                a = dash[0].parseInt().ok() ?? -1
+                b = dash[1].parseInt().ok() ?? -1
+            } else {
+                return err("a bad range `{range}` in `{spec}`")
+            }
+        }
+        if a < lo || b > hi || a > b {
+            return err("`{item}` is outside {lo}-{hi} in `{spec}`")
+        }
+        var v = a
+        while v <= b {
+            out[v] = true
+            v += step
+        }
+    }
+    ok(out)
+}
+
+/// Days since 1970-01-01 → (year, month 1-12, day 1-31), in the proleptic Gregorian
+/// calendar (Howard Hinnant's algorithm).
+public fun civil(z0: Int) -> (Int, Int, Int) {
+    let z = z0 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// (year, month, day) → days since 1970-01-01.
+public fun daysFromCivil(y0: Int, m: Int, d: Int) -> Int {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// When `p` runs next after `t`.
+fun nextTime(p: Periodic, t: Double) -> Result[Double, String] {
+    if p.every > 0.0 {
+        return ok(t + p.every)
+    }
+    let c = parseCron(p.cron)?
+    let n = c.next(t) else {
+        return err("the cron schedule `{p.cron}` of `{p.name}` never runs")
+    }
+    ok(n)
+}
+
+/// Checks the schedules (at [runner.start], so that a mistake shows at once).
+public fun checkPeriodic(list: [Periodic]) -> Result[(), JobsError] {
+    var names: Set[String] = Set()
+    for p in list {
+        if !names.insert(p.name) {
+            return err(JobsError.invalid("two periodic jobs are named `{p.name}`"))
+        }
+        if p.every <= 0.0 && p.cron.isEmpty {
+            return err(JobsError.invalid("periodic job `{p.name}` needs `every` or `cron`"))
+        }
+        if p.every <= 0.0 {
+            when nextTime(p, time.now()) {
+                ok(_) -> {}
+                err(e) -> return err(JobsError.invalid(e))
+            }
+        }
+    }
+    ok(())
+}
+
+/// Inserts the periodic jobs whose time has come, in the upkeep's transaction `t`; how
+/// many.
+public fun runPeriodic(t: Client, jobs: Jobs, list: [Periodic]) -> Result[Int, PgError] {
+    if list.isEmpty {
+        return ok(0)
+    }
+    let now = time.now()
+    var n = 0
+    for p in list {
+        let first = if p.runOnStart { now } else { nextTime(p, now).ok() ?? (now + 3600.0) }
+        let _ = t.execute("INSERT INTO suraes_jobs_periodic (name, next_at) VALUES ($1, to_timestamp($2)) ON CONFLICT DO NOTHING",
+            [text(p.name), Value.double(first)])?
+        let row = t.queryRow("SELECT extract(epoch FROM next_at)::float8 FROM suraes_jobs_periodic WHERE name = $1", [text(p.name)])?
+        let due = row.doubleAt(0)?
+        if due > now {
+            continue
+        }
+        when jobs.insertTx(t, p.kind, p.args, p.opts) {
+            ok(_) -> n += 1
+            err(e) -> when e {
+                .db(pe) -> return err(pe)
+                .invalid(m) -> return err(PgError.decode(m))
+            }
+        }
+        let after = nextTime(p, now).ok() ?? (now + 3600.0)
+        let _ = t.execute("UPDATE suraes_jobs_periodic SET next_at = to_timestamp($2) WHERE name = $1", [text(p.name), Value.double(after)])?
+    }
+    ok(n)
+}

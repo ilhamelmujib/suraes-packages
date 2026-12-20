@@ -1,0 +1,486 @@
+// The runner: works the jobs of its queues with a set number of tasks each.
+//
+// Each queue has a producer task, which borrows a connection of the pool for each
+// round. It takes due jobs (as many as it has idle workers, `FOR UPDATE SKIP LOCKED`),
+// hands them to its worker tasks, and writes what became of the finished ones; finished
+// jobs and the next ones go in one statement, so a busy queue costs one round trip per
+// batch. Finished jobs pile up while a statement is on its way, so batches grow with the
+// load by themselves.
+//
+// A listener task, on a connection of its own, waits for the announcements of new jobs
+// (LISTEN), so an idle runner starts a new job within a round trip; without one it looks
+// every `pollInterval`. An upkeep task, run by one runner at a time (an advisory lock),
+// puts back jobs whose runner died, deletes old finished jobs and inserts periodic jobs.
+import std.time
+import pkg.postgres
+import pkg.postgres.{PgError, Value, Client}
+import types.{Job, Outcome, JobsError}
+import workers.{Workers, retryDelay}
+import client.{Jobs}
+import sql
+import sql.{text, textArray, nullableTextArray, intArray, delayArray}
+import schema
+import periodic.{Periodic, runPeriodic, checkPeriodic}
+
+/// How a runner works.
+public struct Options {
+    /// How long an idle queue waits before it looks for due jobs without being told
+    /// (scheduled jobs and retries are found this way).
+    public pollInterval: Double = 1.0
+    /// Listen for announcements of new jobs (one connection more).
+    public listen: Bool = true
+    /// A running job whose runner has not finished it in this many seconds is put
+    /// back (its runner died, or the job hangs).
+    public rescueAfter: Double = 3600.0
+    /// Completed jobs are kept this many seconds, then deleted (0: deleted at once).
+    public keepCompleted: Double = 86400.0
+    /// Cancelled and discarded jobs are kept this many seconds.
+    public keepFailed: Double = 604800.0
+    /// How often the upkeep runs, in seconds.
+    public maintenanceInterval: Double = 1.0
+    /// Do the upkeep (rescues, deletion of old jobs, periodic jobs) at all.
+    public maintenance: Bool = true
+    /// The name written in `attempted_by` (empty: made up).
+    public name: String = ""
+}
+
+/// What became of finished jobs, waiting to be written.
+struct Results {
+    done: [Int] = []
+    ids: [Int] = []
+    states: [String] = []
+    delays: [Double] = []
+    errs: [String?] = []
+    backs: [Int] = []
+
+    fun isEmpty() -> Bool = self.done.isEmpty && self.ids.isEmpty
+
+    /// Takes the results of `o` too (a round that failed: they are written later).
+    mutating fun absorb(o: Results) {
+        self.done.extend(o.done)
+        self.ids.extend(o.ids)
+        self.states.extend(o.states)
+        self.delays.extend(o.delays)
+        self.errs.extend(o.errs)
+        self.backs.extend(o.backs)
+    }
+
+    mutating fun add(job: Job, r: Result[Outcome, String]) {
+        when r {
+            ok(o) -> when o {
+                .done -> self.done.append(job.id)
+                .snooze(s) -> self.settle(job.id, "available", if s < 0.0 { 0.0 } else { s }, nil, 1)
+                .cancel(why) -> self.settle(job.id, "cancelled", -1.0, some(why), 0)
+                .discard(why) -> self.settle(job.id, "discarded", -1.0, some(why), 0)
+            }
+            err(e) -> {
+                if job.attempt >= job.maxAttempts {
+                    self.settle(job.id, "discarded", -1.0, some(e), 0)
+                } else {
+                    self.settle(job.id, "retryable", retryDelay(job.attempt), some(e), 0)
+                }
+            }
+        }
+    }
+
+    mutating fun settle(id: Int, state: String, delay: Double, e: String?, back: Int) {
+        self.ids.append(id)
+        self.states.append(state)
+        self.delays.append(delay)
+        self.errs.append(e)
+        self.backs.append(back)
+    }
+}
+
+/// A queue being worked.
+class Lane {
+    let name: String
+    let size: Int
+    let running: Atomic[Int] = Atomic(0)
+    let kicked: Atomic[Bool] = Atomic(false)
+    /// Set by the listener: a job was announced.
+    let announced: Atomic[Bool] = Atomic(false)
+    let kick: Channel[Bool]
+    let work: Channel[Job]
+    let results: Mutex[Results] = Mutex(Results())
+    let workersDone: Atomic[Int] = Atomic(0)
+
+    fun wake() {
+        if self.kicked.compareSwap(false, true) {
+            self.kick.send(true)
+        }
+    }
+}
+
+/// A runner at work ([start]); [stop] it before the program ends.
+public class Runner {
+    let jobs: Jobs
+    let workers: Workers
+    let opts: Options
+    let lanes: [Lane]
+    let periodic: [Periodic]
+    let who: String
+    let stopping: Atomic[Bool] = Atomic(false)
+    let producersDone: Atomic[Int] = Atomic(0)
+    let helpersDone: Atomic[Int] = Atomic(0)
+    let helpers: Int
+    /// Jobs finished since the start.
+    let finished: Atomic[Int] = Atomic(0)
+    /// The last error of a producer, the listener or the upkeep (they go on after one).
+    let lastError: Mutex[String] = Mutex("")
+
+    /// How many jobs this runner has finished (whatever became of them).
+    public fun count() -> Int = self.finished.load()
+
+    /// How many jobs are running now.
+    public fun busy() -> Int {
+        var n = 0
+        for l in self.lanes {
+            n += l.running.load()
+        }
+        n
+    }
+
+    /// The last database error the runner met and went on after (empty: none).
+    public fun error() -> String = self.lastError.with { inout e -> e }
+
+    fun note(e: PgError) {
+        let m = e.message()
+        self.lastError.with { inout s -> s = m }
+    }
+
+    /// Stops taking jobs, lets the running ones finish (for at most `timeout`
+    /// seconds) and writes what became of them. Whether all finished in time.
+    public fun stop(timeout: Double = 30.0) -> Bool {
+        self.stopping.store(true)
+        for l in self.lanes {
+            l.wake()
+        }
+        let until = time.now() + timeout
+        while self.producersDone.load() < self.lanes.count || self.helpersDone.load() < self.helpers || !self.workersGone() {
+            if time.now() > until {
+                return false
+            }
+            time.sleep(0.002)
+        }
+        true
+    }
+
+    fun workersGone() -> Bool {
+        for l in self.lanes {
+            if l.workersDone.load() < l.size {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Waits until no job of the runner's queues is due or running, for at most
+    /// `timeout` seconds (for tests). Whether it got there.
+    public fun waitIdle(timeout: Double = 10.0) -> Bool {
+        let until = time.now() + timeout
+        var names: [String] = []
+        for l in self.lanes {
+            names.append(l.name)
+        }
+        let qs = textArray(names)
+        while time.now() < until {
+            let left = self.jobs.db().with { c ->
+                let r = c.queryRow("SELECT count(*) FROM suraes_jobs WHERE queue = ANY($1::text[]) AND (state = 'running' " +
+                    "OR (state IN ('available', 'retryable') AND scheduled_at <= now()))", [text(qs)])?
+                r.intAt(0)
+            }
+            if (left.ok() ?? 1) == 0 && self.busy() == 0 {
+                return true
+            }
+            for l in self.lanes {
+                l.announced.store(true)
+                l.wake()
+            }
+            time.sleep(0.005)
+        }
+        false
+    }
+}
+
+/// Starts working `queues` (name → how many jobs at once) with `workers`.
+public fun start(jobs: Jobs, workers: Workers, queues: [String: Int] = ["default": 10], opts: Options = Options(),
+    periodic: [Periodic] = []) -> Result[Runner, JobsError] {
+    checkPeriodic(periodic)?
+    var lanes: [Lane] = []
+    for name in queues.keys().sorted() {
+        let size = queues[name]
+        let n = if size < 1 { 1 } else { size }
+        lanes.append(Lane(name=name, size=n, kick=Channel[Bool](capacity=1), work=Channel[Job](capacity=n)))
+    }
+    let who = if opts.name.isEmpty { "suraes-{Int(time.now() * 1000.0) % 100000000}" } else { opts.name }
+    var helpers = 0
+    if opts.listen {
+        helpers += 1
+    }
+    if opts.maintenance {
+        helpers += 1
+    }
+    let r = Runner(jobs=jobs, workers=workers, opts=opts, lanes=lanes, periodic=periodic, who=who, helpers=helpers)
+    for lane in lanes {
+        for _ in 0..<lane.size {
+            task.spawnDetached { workLoop(r, lane) }
+        }
+        task.spawnDetached {
+            produceLoop(r, lane)
+            lane.work.close()
+            r.producersDone.add(1)
+        }
+    }
+    if opts.listen {
+        task.spawnDetached {
+            listenLoop(r)
+            r.helpersDone.add(1)
+        }
+    }
+    if opts.maintenance {
+        task.spawnDetached {
+            upkeepLoop(r)
+            r.helpersDone.add(1)
+        }
+    }
+    ok(r)
+}
+
+fun workLoop(r: Runner, lane: Lane) {
+    for job in lane.work {
+        let out = r.workers.run(job)
+        lane.results.with { inout res -> res.add(job, out) }
+        lane.running.add(-1)
+        r.finished.add(1)
+        lane.wake()
+    }
+    lane.workersDone.add(1)
+}
+
+fun produceLoop(r: Runner, lane: Lane) {
+    let sqlBoth = sql.completeAndFetch(r.opts.keepCompleted <= 0.0)
+    let sqlDone = if r.opts.keepCompleted <= 0.0 { sql.COMPLETE_DELETE } else { sql.COMPLETE }
+    var look = true
+    var lastLook = 0.0
+    loop {
+        // reset the flag, then empty the channel: a worker that sets the flag again
+        // finds room for its wake-up
+        lane.kicked.store(false)
+        while lane.kick.receive(timeout=0.0) != nil {}
+        let stopping = r.stopping.load()
+        if lane.announced.load() {
+            lane.announced.store(false)
+            look = true
+        }
+        if time.now() - lastLook >= r.opts.pollInterval {
+            look = true
+        }
+        let res = lane.results.with { inout x ->
+            let out = x
+            x = Results()
+            out
+        }
+        let free = if stopping { 0 } else { lane.size - lane.running.load() }
+        let fetch = look && free > 0
+        if fetch || !res.isEmpty() {
+            // a connection of the pool for each round, given back while the lane waits
+            let round = r.jobs.db().with { c -> produce(c, r, lane, res, fetch, free, sqlBoth, sqlDone) }
+            when round {
+                ok(got) -> {
+                    if fetch {
+                        lastLook = time.now()
+                        // a full batch: there may be more
+                        look = got.count == free
+                    }
+                    for job in got {
+                        lane.running.add(1)
+                        lane.work.send(job)
+                    }
+                }
+                err(e) -> {
+                    r.note(e)
+                    // written in a later round
+                    lane.results.with { inout x -> x.absorb(res) }
+                    if r.stopping.load() && lane.running.load() == 0 {
+                        return
+                    }
+                    time.sleep(0.5)
+                    continue
+                }
+            }
+        }
+        if stopping && lane.running.load() == 0 && lane.results.with { inout x -> x.isEmpty() } {
+            return
+        }
+        if look && lane.size - lane.running.load() > 0 {
+            continue
+        }
+        if lane.kicked.load() || lane.announced.load() {
+            continue
+        }
+        let wait = r.opts.pollInterval - (time.now() - lastLook)
+        if wait > 0.0 {
+            let _ = lane.kick.receive(timeout=wait)
+        } else {
+            look = true
+        }
+    }
+}
+
+/// One round of a producer: writes what became of finished jobs and, when `fetch`,
+/// takes up to `free` due jobs (in the same statement as the completed ones).
+fun produce(c: Client, r: Runner, lane: Lane, res: Results, fetch: Bool, free: Int, sqlBoth: String,
+    sqlDone: String) -> Result[[Job], PgError] {
+    if !res.ids.isEmpty {
+        let _ = c.execute(sql.SETTLE, [text(intArray(res.ids)), text(textArray(res.states)), text(delayArray(res.delays)),
+            text(nullableTextArray(res.errs)), text(intArray(res.backs))])?
+    }
+    var got: [Job] = []
+    if fetch {
+        let rows = if res.done.isEmpty {
+            c.query(sql.FETCH, [text(lane.name), Value.int(free), text(r.who)])?
+        } else {
+            c.query(sqlBoth, [text(lane.name), Value.int(free), text(r.who), text(intArray(res.done))])?
+        }
+        for i in 0..<rows.count {
+            got.append(toJob(rows.row(i))?)
+        }
+    } else if !res.done.isEmpty {
+        let _ = c.execute(sqlDone, [text(intArray(res.done))])?
+    }
+    ok(got)
+}
+
+fun toJob(row: postgres.Row) -> Result[Job, PgError] =
+    ok(Job(id=row.intAt(0)?, kind=row.textAt(1)?, queue=row.textAt(2)?, args=row.textAt(3)?, attempt=row.intAt(4)?,
+        maxAttempts=row.intAt(5)?, priority=row.intAt(6)?, createdAt=row.doubleAt(7)?))
+
+fun listenLoop(r: Runner) {
+    while !r.stopping.load() {
+        // a connection of its own, kept as long as it works: a LISTEN stays with its
+        // connection
+        let c = when r.jobs.db().connect() {
+            ok(c) -> c
+            err(e) -> {
+                r.note(e)
+                time.sleep(0.5)
+                continue
+            }
+        }
+        if let err(e) = listenOn(c, r) {
+            r.note(e)
+            time.sleep(0.5)
+        }
+        c.close()
+    }
+}
+
+fun listenOn(c: Client, r: Runner) -> Result[(), PgError] {
+    for l in r.lanes {
+        c.listen(sql.channel(l.name))?
+    }
+    // jobs inserted before the LISTEN took effect are found by this first look
+    for l in r.lanes {
+        l.announced.store(true)
+        l.wake()
+    }
+    while !r.stopping.load() {
+        let got = c.notifications(timeout=0.25)?
+        if got.count > 0 {
+            // the channel of a notification is not visible here: every queue looks
+            for l in r.lanes {
+                l.announced.store(true)
+                l.wake()
+            }
+        }
+    }
+    ok(())
+}
+
+fun upkeepLoop(r: Runner) {
+    var nextRescue = 0.0
+    var nextClean = 0.0
+    while !r.stopping.load() {
+        let now = time.now()
+        let doRescue = now >= nextRescue
+        let doClean = now >= nextClean
+        let res = r.jobs.db().with { c ->
+            c.transaction { t ->
+                let lock = t.queryRow("SELECT pg_try_advisory_xact_lock($1)", [Value.int(schema.LOCK_MAINTENANCE)])?
+                if !(lock.boolAt(0)?) {
+                    return ok(0)
+                }
+                var n = 0
+                if doRescue {
+                    n += t.execute("UPDATE suraes_jobs SET state = CASE WHEN attempt >= max_attempts THEN 'discarded' ELSE 'retryable' END, " +
+                        "finalized_at = CASE WHEN attempt >= max_attempts THEN now() END, scheduled_at = now(), " +
+                        "errors = errors || jsonb_build_array(jsonb_build_object('at', now(), 'attempt', attempt, 'error', 'stuck: still running after the rescue time')) " +
+                        "WHERE id IN (SELECT id FROM suraes_jobs WHERE state = 'running' AND attempted_at < now() - make_interval(secs => $1) " +
+                        "ORDER BY attempted_at LIMIT 1000 FOR UPDATE SKIP LOCKED)", [Value.double(r.opts.rescueAfter)])?
+                }
+                if doClean {
+                    n += t.execute("DELETE FROM suraes_jobs WHERE id IN (SELECT id FROM suraes_jobs WHERE finalized_at IS NOT NULL AND " +
+                        "((state = 'completed' AND finalized_at < now() - make_interval(secs => $1)) OR " +
+                        "(state IN ('cancelled', 'discarded') AND finalized_at < now() - make_interval(secs => $2))) LIMIT 10000)",
+                        [Value.double(r.opts.keepCompleted), Value.double(r.opts.keepFailed)])?
+                }
+                n += runPeriodic(t, r.jobs, r.periodic)?
+                ok(n)
+            }
+        }
+        when res {
+            ok(_) -> {
+                if doRescue {
+                    nextRescue = now + 30.0
+                }
+                if doClean {
+                    nextClean = now + 60.0
+                }
+            }
+            err(e) -> r.note(e)
+        }
+        var slept = 0.0
+        while slept < r.opts.maintenanceInterval && !r.stopping.load() {
+            time.sleep(0.05)
+            slept += 0.05
+        }
+    }
+}
+
+/// Works the due jobs of `queue` in this task, one after another, until none is due
+/// or `limit` were run (0: no limit): for tests, and for programs that work jobs on
+/// their own schedule. How many were run.
+public fun runAvailable(jobs: Jobs, workers: Workers, queue: String = "default", limit: Int = 0) -> Result[Int, PgError] {
+    var n = 0
+    loop {
+        if limit > 0 && n >= limit {
+            return ok(n)
+        }
+        let got: [Job] = jobs.db().with { c ->
+            let rows = c.query(sql.FETCH, [text(queue), Value.int(1), text("runAvailable")])?
+            var out: [Job] = []
+            for i in 0..<rows.count {
+                out.append(toJob(rows.row(i))?)
+            }
+            ok(out)
+        }?
+        if got.isEmpty {
+            return ok(n)
+        }
+        let job = got[0]
+        var res = Results()
+        res.add(job, workers.run(job))
+        jobs.db().with { c ->
+            if !res.done.isEmpty {
+                let _ = c.execute(sql.COMPLETE, [text(intArray(res.done))])?
+            }
+            if !res.ids.isEmpty {
+                let _ = c.execute(sql.SETTLE, [text(intArray(res.ids)), text(textArray(res.states)), text(delayArray(res.delays)),
+                    text(nullableTextArray(res.errs)), text(intArray(res.backs))])?
+            }
+            ok(())
+        }?
+        n += 1
+    }
+}
