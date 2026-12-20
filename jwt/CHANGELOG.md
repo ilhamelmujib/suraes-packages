@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Faster verification: a token whose header is the one `sign` writes (`alg` and `typ`
+  JWT) for an accepted algorithm skips decoding and parsing the header; the dots are
+  found 8 bytes at a time; the JSON scanner reads the bytes in place, keeps the keys of
+  all objects in one list and compares names as packed words; and the keys are tried
+  without copying them into a list of candidates. HS256 verify: about 1.7 µs, as fast as
+  Go's golang-jwt (with suraes' faster `json.decode` and `hmacWith`, after 0.6.1).
+
 ## 0.1.3
 
 - Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
