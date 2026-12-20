@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Light and dark, and the system's text size**:
+  - The app follows the system's appearance, also when it changes while the app runs:
+    macOS's appearance, iOS's, and Android's dark mode. `ui.theme("light" | "dark" |
+    "system")` picks one; the window's title bar (macOS) and the status bar icons go with it.
+    `ui.accentColor(c)` replaces the blue accent, `c` may be a light|dark pair.
+  - Colours may name roles that follow the theme: "background", "surface", "text", "muted",
+    "faint", "border", "divider", "accent", "onAccent", "danger", "success", "warning". A pair
+    "#light|#dark" gives a colour of the app's own for each. A plain `#rrggbb` stays the same in
+    both. The widgets (fields, switches, checkboxes, tabs, app bars, dialogs, sheets, swiped
+    rows, the pull-to-refresh disc, toasts) use the roles.
+  - Text is drawn at the system's text size (iOS Dynamic Type, Android's font size), up to
+    twice normal, and a one-line field grows with it. `ui.isDark()` and `ui.textScale()` tell
+    the app. The Android manifest now keeps the activity through `uiMode` and `fontScale`
+    changes. The macOS test script has `dark:0|1` and `textscale:k`.
 - **Gestures**:
   - `pressable(child, onTap:, onLongPress:, onDoubleTap:)` makes any view take taps. It
     shades while held, and screen readers read it as one button labelled by its texts. A long

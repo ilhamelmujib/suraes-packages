@@ -90,7 +90,7 @@ plan below): done, W1 to W4.
 | `card` | a raised, rounded panel | Card / Card / GroupBox | W1 |
 | `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | W1 |
 | `badge` | a count or dot on an icon | Badge / Badge / badge() | W1 |
-| theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | W1 |
+| theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | partial: colour roles, light and dark, accent, system text size; text styles W1 |
 | `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | W4 |
 
 ### Buttons and actions
@@ -215,7 +215,9 @@ The things whose absence a user notices in the first minute, and the hot reload 
    enter and leave for any view is in W1).
 4. Gestures: long press, swipe to dismiss, horizontal drag and scrolling (done; a lazy sideways
    list and buttons behind a swiped row are in W1).
-5. Theming: light and dark mode, the system's text size.
+5. Theming: light and dark mode, the system's text size (done: colour roles and light/dark
+   pairs, `ui.theme`, `ui.accentColor`, live changes on all three platforms; text styles are in
+   W1).
 6. Network images with a cache (`image(url)`).
 7. Secure storage (Keychain, Keystore) for tokens; helpdesk-mobile moves its token there.
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
