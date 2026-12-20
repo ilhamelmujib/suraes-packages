@@ -24,6 +24,13 @@ First version. Needs suraes 0.6.
   frame, damage-rect repaint, and on iOS two alternating IOSurfaces shown without a copy.
 - **Accessibility**: VoiceOver and the macOS accessibility tree from the node tree; on
   Android invisible proxy views, built only while a screen reader runs.
+- **Android presentation options** (off by default): OpenGL ES that uploads only the
+  changed rectangles and slides one scroll view on the GPU (`setGpu`), and a thread that
+  hands frames to the window so the UI thread never waits for a buffer (`setThreaded`).
+- **Scrolling by copy**: a scroll moves the pixels already drawn and paints only the strip
+  that comes into view; on the iOS simulator a scroll frame costs 0.2 ms of suraes work.
+- **Examples**: `counter`, `todo` and `gallery`.
 - **App packager** (`tools/app`): builds and signs the iOS `.app` and the Android APK, and
   installs and launches them on a simulator or emulator. Settings in `[app]` of
-  `suraes.toml`.
+  `suraes.toml`; wildcard provisioning profiles sign as `TEAM.<bundle id>`. The compiler
+  after 0.6 runs it as `suraes app …`; with 0.6, build `tools/app` and run it directly.

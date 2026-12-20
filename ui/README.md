@@ -14,7 +14,7 @@ Objective-C runtime on Apple platforms, NativeActivity and JNI on Android). Font
 PNG and JPEG are decoded in suraes too.
 
 ```sh
-suraes add ui
+suraes add ui                # or ui@0.1.0
 ```
 
 **Status: 0.1, early.** The parts below work and are tested on the iOS simulator, the Android
@@ -54,13 +54,20 @@ A component sets up its state once (`signal`) and returns a render function. Aft
 edit or a scroll, the render function runs again; the tree is laid out, and only the parts
 that changed are painted.
 
-Build and run it with the app packager in [`tools/app`](tools/app/README.md):
+Build and run it with the app packager in [`tools/app`](tools/app/README.md), which the
+compiler after 0.6 runs as `suraes app` (with 0.6, build `tools/app` and run it as `app`):
 
 ```sh
-app ios run          # build the .app, boot a simulator, install, launch
-app android run      # build the APK, start an emulator, install, launch
-app run              # macOS window
+suraes app ios run          # build the .app, boot a simulator, install, launch
+suraes app android run      # build the APK, start an emulator, install, launch
+suraes app run              # macOS window
 ```
+
+## Examples
+
+- [`examples/counter.sur`](examples/counter.sur): a signal and two buttons.
+- [`examples/todo.sur`](examples/todo.sur): a text field and a `list` of todos.
+- [`examples/gallery.sur`](examples/gallery.sur): screens with `navigator` and pictures from the app's assets.
 
 ## What it does
 
@@ -88,7 +95,7 @@ on an iOS simulator and an Android emulator (one Mac; not phones):
 |---|---|---|
 | Android APK | 2.2 MB | Compose 2.1, Flutter 16.2, React Native 18.3 |
 | Android cold start | 234–311 ms | Compose 344, CMP 328, Flutter 496 |
-| Tap on a 1,000-row list (iOS) | 2.4 ms | SwiftUI 5.3, CMP 8.0 |
+| Tap on a 1,000-row list (iOS) | 1.0 ms | SwiftUI 5.3, CMP 8.0 |
 | Memory, Android / iOS | 24 / 19 MB | Compose 27, Flutter 64 / SwiftUI 17, CMP 24 |
 | Android scroll, slowest 1% of frames | about 40 ms | Compose 31, Flutter 35 |
 
