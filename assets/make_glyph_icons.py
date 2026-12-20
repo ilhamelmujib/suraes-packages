@@ -78,6 +78,9 @@ GLYPHS = {
     # an M and an arrow down in a frame: Markdown
     "markdown": '<path d="M8 22H92V78H8Z" stroke-opacity="0.55"/>'
                 '<path d="M22 64V36L34 51L46 36V64"/><path d="M70 36V62M59 51L70 62L81 51"/>',
+    # a phone with a title, lines of text and a button: a UI suraes draws itself
+    "ui": '<path d="M32 6H68Q78 6 78 16V84Q78 94 68 94H32Q22 94 22 84V16Q22 6 32 6Z" stroke-opacity="0.55"/>'
+          '<path d="M34 24H58M34 40H66M34 52H60" /><path d="M34 70H66V80H34Z"/>',
 }
 
 

@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  The twenty-nine official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
-  the web and AI, written in suraes with no C library and no OpenSSL,<br>
+  The thirty official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
 
@@ -331,7 +331,15 @@
       <br><br>
       <code>v0.1.0</code> · <a href="markdown/#benchmarks">benchmarks</a> · <a href="markdown/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ui.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="ui/">ui</a></h3>
+      Declarative UI for iOS, Android and macOS that suraes draws itself, like Flutter: no Swift, Kotlin or Java, no platform widgets. Lists, text fields with IME, navigation, PNG and JPEG, screen readers, and <code>suraes app</code> to build and run.
+      <br><br>
+      <b>Less memory than Compose, Flutter and React Native on Android, and a faster cold start than SwiftUI, CMP and React Native on iOS</b> (simulator and emulator runs); Android scrolling is still behind Compose and Flutter.
+      <br><br>
+      <code>v0.1.0</code> · <a href="ui/#performance">benchmarks</a> · <a href="ui/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
