@@ -75,6 +75,9 @@ GLYPHS = {
     "templates": '<path d="M14 10H62L78 26V90H14Z" stroke-opacity="0.55"/>'
                  '<path d="M26 30H50M26 76H54"/><path d="M36 44Q30 44 30 50Q30 54 26 54Q30 54 30 58Q30 64 36 64"/>'
                  '<path d="M56 44Q62 44 62 50Q62 54 66 54Q62 54 62 58Q62 64 56 64"/>',
+    # an M and an arrow down in a frame: Markdown
+    "markdown": '<path d="M8 22H92V78H8Z" stroke-opacity="0.55"/>'
+                '<path d="M22 64V36L34 51L46 36V64"/><path d="M70 36V62M59 51L70 62L81 51"/>',
 }
 
 
