@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Cards, dividers, avatars, borders**: `ui.card(children, onTap:)` is a panel on the
+  surface colour with rounded corners and a thin border (pressable with `onTap`).
+  `ui.divider(vertical:, inset:)` is a one-point line across a column or up a row.
+  `ui.avatar(name, source:, size:)` is a round picture, or, without one, the initials of
+  `name` in white on one of eight colours that the name picks (`ui.initials`,
+  `ui.avatarColor`); a screen reader says the name. `column` and `row` take `border`. A
+  labelled image is a picture to screen readers.
+- **Repaints**: icons and avatars count as painted when a scroll view slides under them.
 - **Icons**: `ui.icon(name, size:, color:, label:)` draws one of 126 Material Symbols
   (outlined, weight 400; Apache 2.0), from a 19 KB subset of the font kept in the program, in
   a square as large as the text of its size. A role or a colour gives its colour, and an
