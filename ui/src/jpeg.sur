@@ -1,0 +1,838 @@
+//! A JPEG decoder in suraes: baseline and extended sequential (8-bit Huffman) and
+//! progressive files, with restart intervals, any sampling of the components (chroma at half
+//! or quarter size, …), gray, YCbCr and CMYK/YCCK (Adobe) images. The result is opaque
+//! premultiplied RGBA (see `image.Image`). Not supported: arithmetic coding, 12-bit samples,
+//! lossless and hierarchical files; the EXIF orientation is not applied.
+//!
+//! The coefficients of the whole image are decoded first (a progressive file needs them
+//! all), then each block gets an integer inverse DCT into its component's plane, and then
+//! the planes are upsampled and converted to RGB row by row.
+import std.unsafe as mem
+import font.{bytesAddr, zeroBytes}
+import image.{Image, ImageError, imageError}
+
+/// The most pixels an image may have (a guard against absurd sizes).
+const MAX_PIXELS = 100000000
+
+/// Whether `data` starts like a JPEG file.
+public fun isJpeg(data: [UInt8]) -> Bool = data.count >= 4 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff
+
+@inline
+unsafe fun ld8(a: Int) -> Int = Int(mem.ptr[UInt8](a).read())
+
+@inline
+unsafe fun st8(a: Int, v: Int) {
+    mem.ptr[UInt8](a).write(UInt8.wrap(v))
+}
+
+@inline
+unsafe fun ld16(a: Int) -> Int = Int(mem.ptr[Int16](a).read())
+
+@inline
+unsafe fun st16(a: Int, v: Int) {
+    mem.ptr[Int16](a).write(Int16.wrap(v))
+}
+
+@inline
+unsafe fun ldI(a: Int) -> Int = mem.ptr[Int](a).read()
+
+@inline
+unsafe fun stI(a: Int, v: Int) {
+    mem.ptr[Int](a).write(v)
+}
+
+@inline
+fun clamp8(v: Int) -> Int = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+
+/// The order in which the 64 coefficients of a block are stored in the file.
+fun zigzag() -> [Int] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// A Huffman table, with a 9-bit lookup for the short codes.
+class Huff {
+    look: [Int]
+    maxcode: [Int]
+    mincode: [Int]
+    valptr: [Int]
+    vals: [Int]
+
+    static fun build(counts: [Int], syms: [Int]) -> Huff {
+        var look = List.filled(512, 0)
+        var maxcode = List.filled(18, -1)
+        var mincode = List.filled(18, 0)
+        var valptr = List.filled(18, 0)
+        var code = 0
+        var k = 0
+        for l in 1..=16 {
+            valptr[l] = k
+            mincode[l] = code
+            let n = counts[l - 1]
+            for _ in 0..<n {
+                if l <= 9 && k < syms.count {
+                    let first = code << (9 - l)
+                    for j in 0..<(1 << (9 - l)) {
+                        if first + j < 512 {
+                            look[first + j] = (l << 8) | syms[k]
+                        }
+                    }
+                }
+                code += 1
+                k += 1
+            }
+            maxcode[l] = if n > 0 { code - 1 } else { -1 }
+            code <<= 1
+        }
+        Huff(look=look, maxcode=maxcode, mincode=mincode, valptr=valptr, vals=syms)
+    }
+}
+
+/// One component (Y, Cb, Cr, …) of the image.
+class Comp {
+    id: Int
+    h: Int
+    v: Int
+    tq: Int
+    /// blocks across and down, as the MCUs cover them
+    bw: Int = 0
+    bh: Int = 0
+    coef: [UInt8] = []
+    coefAddr: Int = 0
+    plane: [UInt8] = []
+    planeAddr: Int = 0
+    stride: Int = 0
+    pred: Int = 0
+    dcTab: Int = 0
+    acTab: Int = 0
+}
+
+/// The decoder: the file, the bit reader, the tables and the components.
+class Dec {
+    data: [UInt8]
+    pos: Int = 0
+    buf: Int = 0
+    cnt: Int = 0
+    hit: Bool = false
+    bad: Bool = false
+    eobrun: Int = 0
+    zig: [Int] = zigzag()
+    quant: [[Int]] = [[], [], [], []]
+    dc: [Huff?] = [nil, nil, nil, nil]
+    ac: [Huff?] = [nil, nil, nil, nil]
+    comps: [Comp] = []
+    width: Int = 0
+    height: Int = 0
+    hmax: Int = 1
+    vmax: Int = 1
+    mcux: Int = 0
+    mcuy: Int = 0
+    progressive: Bool = false
+    restart: Int = 0
+    adobe: Int = -1
+    sawFrame: Bool = false
+    sawScan: Bool = false
+
+    /// Makes sure at least 25 bits are in the buffer (zeros after a marker or the end).
+    fun fill() {
+        while cnt <= 24 {
+            var b = 0
+            if !hit && pos < data.count {
+                b = Int(data[pos])
+                if b == 0xff {
+                    let m = if pos + 1 < data.count { Int(data[pos + 1]) } else { 0xd9 }
+                    if m == 0 {
+                        pos += 2
+                    } else if m == 0xff {
+                        pos += 1
+                        continue
+                    } else {
+                        hit = true
+                        b = 0
+                    }
+                } else {
+                    pos += 1
+                }
+            }
+            buf = ((buf << 8) | b) & 0xffffffffff
+            cnt += 8
+        }
+    }
+
+    fun bits(n: Int) -> Int {
+        if n == 0 {
+            return 0
+        }
+        if cnt < n {
+            fill()
+        }
+        cnt -= n
+        (buf >> cnt) & ((1 << n) - 1)
+    }
+
+    fun bit() -> Int {
+        if cnt < 1 {
+            fill()
+        }
+        cnt -= 1
+        (buf >> cnt) & 1
+    }
+
+    fun huff(t: Huff) -> Int {
+        if cnt < 16 {
+            fill()
+        }
+        let e = t.look[(buf >> (cnt - 9)) & 511]
+        if e != 0 {
+            cnt -= e >> 8
+            return e & 255
+        }
+        var l = 10
+        while l <= 16 {
+            let code = (buf >> (cnt - l)) & ((1 << l) - 1)
+            if code <= t.maxcode[l] {
+                cnt -= l
+                return t.vals[(t.valptr[l] + code - t.mincode[l]).clamp(0, t.vals.count - 1)]
+            }
+            l += 1
+        }
+        bad = true
+        cnt -= 16
+        0
+    }
+
+    /// The `n`-bit number `v` read as a signed value.
+    fun signExt(v: Int, n: Int) -> Int = if v < (1 << (n - 1)) { v - (1 << n) + 1 } else { v }
+
+    fun u16(i: Int) -> Int = (Int(data[i]) << 8) | Int(data[i + 1])
+
+    // ---------------------------------------------------------------- blocks
+
+    /// A block of a sequential file.
+    unsafe fun sequentialBlock(c: Comp, at: Int, dct: Huff, act: Huff) {
+        let t = huff(dct)
+        if t > 0 && t <= 16 {
+            c.pred += signExt(bits(t), t)
+        }
+        st16(at, c.pred)
+        var k = 1
+        while k < 64 {
+            let rs = huff(act)
+            let s = rs & 15
+            let r = rs >> 4
+            if s == 0 {
+                if r == 15 {
+                    k += 16
+                    continue
+                }
+                break
+            }
+            k += r
+            if k > 63 {
+                break
+            }
+            st16(at + 2 * zig[k], signExt(bits(s), s))
+            k += 1
+        }
+    }
+
+    /// The first scan of the DC of a progressive file (`ah` == 0), or its refinement.
+    unsafe fun dcBlock(c: Comp, at: Int, dct: Huff?, ah: Int, al: Int) {
+        if ah == 0 {
+            let t = if let some(tab) = dct { huff(tab) } else { 0 }
+            if t > 0 && t <= 16 {
+                c.pred += signExt(bits(t), t)
+            }
+            st16(at, c.pred * (1 << al))
+        } else if bit() == 1 {
+            st16(at, ld16(at) | (1 << al))
+        }
+    }
+
+    unsafe fun acFirst(c: Comp, at: Int, act: Huff, ss: Int, se: Int, al: Int) {
+        if eobrun > 0 {
+            eobrun -= 1
+            return
+        }
+        var k = ss
+        while k <= se {
+            let rs = huff(act)
+            let s = rs & 15
+            let r = rs >> 4
+            if s == 0 {
+                if r < 15 {
+                    eobrun = (1 << r) - 1
+                    if r > 0 {
+                        eobrun += bits(r)
+                    }
+                    break
+                }
+                k += 16
+                continue
+            }
+            k += r
+            if k > 63 {
+                break
+            }
+            st16(at + 2 * zig[k], signExt(bits(s), s) * (1 << al))
+            k += 1
+        }
+    }
+
+    unsafe fun acRefine(c: Comp, at: Int, act: Huff, ss: Int, se: Int, al: Int) {
+        let bitv = 1 << al
+        if eobrun > 0 {
+            eobrun -= 1
+            var k = ss
+            while k <= se {
+                let p = at + 2 * zig[k]
+                let v = ld16(p)
+                if v != 0 && bit() == 1 && (v & bitv) == 0 {
+                    st16(p, if v > 0 { v + bitv } else { v - bitv })
+                }
+                k += 1
+            }
+            return
+        }
+        var k = ss
+        while k <= se {
+            let rs = huff(act)
+            var s = rs & 15
+            var r = rs >> 4
+            if s == 0 {
+                if r < 15 {
+                    eobrun = (1 << r) - 1
+                    if r > 0 {
+                        eobrun += bits(r)
+                    }
+                    r = 64
+                }
+            } else {
+                s = if bit() == 1 { bitv } else { -bitv }
+            }
+            while k <= se {
+                let p = at + 2 * zig[k]
+                k += 1
+                let v = ld16(p)
+                if v != 0 {
+                    if bit() == 1 && (v & bitv) == 0 {
+                        st16(p, if v > 0 { v + bitv } else { v - bitv })
+                    }
+                } else {
+                    if r == 0 {
+                        st16(p, s)
+                        break
+                    }
+                    r -= 1
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- scans
+
+    /// Decodes the entropy-coded data of a scan; `idx` are the scan's components.
+    fun scan(idx: [Int], ss: Int, se: Int, ah: Int, al: Int) {
+        let ns = idx.count
+        for i in idx {
+            comps[i].pred = 0
+        }
+        eobrun = 0
+        buf = 0
+        cnt = 0
+        hit = false
+        var total = 0
+        var bwScan = 0
+        if ns == 1 {
+            let c = comps[idx[0]]
+            bwScan = (((width * c.h + hmax - 1) / hmax) + 7) / 8
+            let bhScan = (((height * c.v + vmax - 1) / vmax) + 7) / 8
+            total = bwScan * bhScan
+        } else {
+            total = mcux * mcuy
+        }
+        var n = 0
+        while n < total {
+            if restart > 0 && n > 0 && n % restart == 0 {
+                // byte align, skip up to the RSTn marker
+                buf = 0
+                cnt = 0
+                hit = false
+                while pos + 1 < data.count && !(data[pos] == 0xff && data[pos + 1] >= 0xd0 && data[pos + 1] <= 0xd7) {
+                    if data[pos] == 0xff && data[pos + 1] != 0 && data[pos + 1] != 0xff {
+                        break
+                    }
+                    pos += 1
+                }
+                if pos + 1 < data.count && data[pos] == 0xff && data[pos + 1] >= 0xd0 && data[pos + 1] <= 0xd7 {
+                    pos += 2
+                }
+                for i in idx {
+                    comps[i].pred = 0
+                }
+                eobrun = 0
+            }
+            if ns == 1 {
+                let c = comps[idx[0]]
+                let bx = n % bwScan
+                let by = n / bwScan
+                unsafe { self.block(c, c.coefAddr + 128 * (by * c.bw + bx), ss, se, ah, al) }
+            } else {
+                let mx = n % mcux
+                let my = n / mcux
+                for i in idx {
+                    let c = comps[i]
+                    for v in 0..<c.v {
+                        for h in 0..<c.h {
+                            let bx = mx * c.h + h
+                            let by = my * c.v + v
+                            unsafe { self.block(c, c.coefAddr + 128 * (by * c.bw + bx), ss, se, ah, al) }
+                        }
+                    }
+                }
+            }
+            if bad {
+                return
+            }
+            n += 1
+        }
+    }
+
+    unsafe fun block(c: Comp, at: Int, ss: Int, se: Int, ah: Int, al: Int) {
+        if !progressive {
+            let d = dc[c.dcTab]
+            let a = ac[c.acTab]
+            if let some(dt) = d {
+                if let some(at2) = a {
+                    sequentialBlock(c, at, dt, at2)
+                    return
+                }
+            }
+            bad = true
+            return
+        }
+        if ss == 0 {
+            if ah == 0 && dc[c.dcTab] == nil {
+                bad = true
+                return
+            }
+            dcBlock(c, at, dc[c.dcTab], ah, al)
+            return
+        }
+        let a = ac[c.acTab]
+        if let some(act) = a {
+            if ah == 0 {
+                acFirst(c, at, act, ss, se, al)
+            } else {
+                acRefine(c, at, act, ss, se, al)
+            }
+            return
+        }
+        bad = true
+    }
+}
+
+// ------------------------------------------------------------------ the inverse DCT
+
+/// One 1-D inverse DCT of eight values (integer, 12-bit constants); the results go to
+/// `out + k * ostride`: the first pass stores numbers (8 bytes each), the last one clamped
+/// bytes with 128 added.
+@inline
+unsafe fun idct1(s0: Int, s1: Int, s2: Int, s3: Int, s4: Int, s5: Int, s6: Int, s7: Int, out: Int, ostride: Int, last: Bool) {
+    var p1 = (s2 + s6) * 2217
+    var t2 = p1 + s6 * -7568
+    var t3 = p1 + s2 * 3135
+    var t0 = (s0 + s4) << 12
+    var t1 = (s0 - s4) << 12
+    var x0 = t0 + t3
+    var x3 = t0 - t3
+    var x1 = t1 + t2
+    var x2 = t1 - t2
+    t0 = s7
+    t1 = s5
+    t2 = s3
+    t3 = s1
+    var p3 = t0 + t2
+    var p4 = t1 + t3
+    p1 = t0 + t3
+    var p2 = t1 + t2
+    let p5 = (p3 + p4) * 4816
+    t0 = t0 * 1223
+    t1 = t1 * 8410
+    t2 = t2 * 12586
+    t3 = t3 * 6149
+    p1 = p5 + p1 * -3686
+    p2 = p5 + p2 * -10498
+    p3 = p3 * -8035
+    p4 = p4 * -1598
+    t3 += p1 + p4
+    t2 += p2 + p3
+    t1 += p2 + p4
+    t0 += p1 + p3
+    if last {
+        let r = 65536 + (128 << 17)
+        x0 += r
+        x1 += r
+        x2 += r
+        x3 += r
+        st8(out, clamp8((x0 + t3) >> 17))
+        st8(out + 7 * ostride, clamp8((x0 - t3) >> 17))
+        st8(out + ostride, clamp8((x1 + t2) >> 17))
+        st8(out + 6 * ostride, clamp8((x1 - t2) >> 17))
+        st8(out + 2 * ostride, clamp8((x2 + t1) >> 17))
+        st8(out + 5 * ostride, clamp8((x2 - t1) >> 17))
+        st8(out + 3 * ostride, clamp8((x3 + t0) >> 17))
+        st8(out + 4 * ostride, clamp8((x3 - t0) >> 17))
+    } else {
+        x0 += 512
+        x1 += 512
+        x2 += 512
+        x3 += 512
+        stI(out, (x0 + t3) >> 10)
+        stI(out + 7 * ostride, (x0 - t3) >> 10)
+        stI(out + ostride, (x1 + t2) >> 10)
+        stI(out + 6 * ostride, (x1 - t2) >> 10)
+        stI(out + 2 * ostride, (x2 + t1) >> 10)
+        stI(out + 5 * ostride, (x2 - t1) >> 10)
+        stI(out + 3 * ostride, (x3 + t0) >> 10)
+        stI(out + 4 * ostride, (x3 - t0) >> 10)
+    }
+}
+
+/// The block of coefficients at `blk` (natural order, 16-bit), times `q`, as 8x8 samples at
+/// `out` (rows `stride` apart). `tmp` is 64 numbers of scratch.
+unsafe fun idctBlock(blk: Int, q: [Int], out: Int, stride: Int, tmp: Int) {
+    var i = 0
+    while i < 8 {
+        let a = blk + 2 * i
+        let d1 = ld16(a + 16)
+        let d2 = ld16(a + 32)
+        let d3 = ld16(a + 48)
+        let d4 = ld16(a + 64)
+        let d5 = ld16(a + 80)
+        let d6 = ld16(a + 96)
+        let d7 = ld16(a + 112)
+        if d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 && d5 == 0 && d6 == 0 && d7 == 0 {
+            let v = (ld16(a) * q[i]) * 4
+            var k = 0
+            while k < 8 {
+                stI(tmp + 8 * (i + 8 * k), v)
+                k += 1
+            }
+        } else {
+            idct1(ld16(a) * q[i], d1 * q[i + 8], d2 * q[i + 16], d3 * q[i + 24], d4 * q[i + 32], d5 * q[i + 40], d6 * q[i + 48], d7 * q[i + 56], tmp + 8 * i, 64, false)
+        }
+        i += 1
+    }
+    var r = 0
+    while r < 8 {
+        let t = tmp + 64 * r
+        idct1(ldI(t), ldI(t + 8), ldI(t + 16), ldI(t + 24), ldI(t + 32), ldI(t + 40), ldI(t + 48), ldI(t + 56), out + r * stride, 1, true)
+        r += 1
+    }
+}
+
+// ------------------------------------------------------------------ the file
+
+/// The image in the JPEG file `data`.
+public fun decode(data: [UInt8]) -> Result[Image, ImageError] {
+    if !isJpeg(data) {
+        return err(imageError("jpeg: not a JPEG file"))
+    }
+    let d = Dec(data=data)
+    d.pos = 2
+    var scans = 0
+    while d.pos + 1 < data.count {
+        // find the next marker
+        if data[d.pos] != 0xff {
+            d.pos += 1
+            continue
+        }
+        let m = Int(data[d.pos + 1])
+        if m == 0xff {
+            d.pos += 1
+            continue
+        }
+        if m == 0 || m == 1 || (m >= 0xd0 && m <= 0xd8) {
+            d.pos += 2
+            continue
+        }
+        if m == 0xd9 {
+            break
+        }
+        if d.pos + 4 > data.count {
+            break
+        }
+        let len = d.u16(d.pos + 2)
+        let body = d.pos + 4
+        let end = d.pos + 2 + len
+        if len < 2 || end > data.count {
+            if scans > 0 {
+                break
+            }
+            return err(imageError("jpeg: a segment runs past the end of the file"))
+        }
+        if m == 0xdb {
+            // quantization tables
+            var p = body
+            while p < end {
+                let pq = Int(data[p]) >> 4
+                let tq = Int(data[p]) & 15
+                p += 1
+                if tq > 3 || p + 64 * (pq + 1) > end {
+                    return err(imageError("jpeg: a bad quantization table"))
+                }
+                var q = List.filled(64, 0)
+                for i in 0..<64 {
+                    if pq == 0 {
+                        q[d.zig[i]] = Int(data[p + i])
+                    } else {
+                        q[d.zig[i]] = d.u16(p + 2 * i)
+                    }
+                }
+                p += 64 * (pq + 1)
+                d.quant[tq] = q
+            }
+        } else if m == 0xc4 {
+            // Huffman tables
+            var p = body
+            while p + 17 <= end {
+                let tc = Int(data[p]) >> 4
+                let th = Int(data[p]) & 15
+                p += 1
+                if th > 3 || tc > 1 {
+                    return err(imageError("jpeg: a bad Huffman table"))
+                }
+                var counts: [Int] = []
+                var n = 0
+                for i in 0..<16 {
+                    counts.push(Int(data[p + i]))
+                    n += Int(data[p + i])
+                }
+                p += 16
+                if p + n > end || n > 256 {
+                    return err(imageError("jpeg: a bad Huffman table"))
+                }
+                var syms: [Int] = []
+                for i in 0..<n {
+                    syms.push(Int(data[p + i]))
+                }
+                p += n
+                if tc == 0 {
+                    d.dc[th] = some(Huff.build(counts, syms))
+                } else {
+                    d.ac[th] = some(Huff.build(counts, syms))
+                }
+            }
+        } else if m == 0xdd {
+            if len >= 4 {
+                d.restart = d.u16(body)
+            }
+        } else if m == 0xee {
+            // Adobe: "Adobe", version, flags0, flags1, transform
+            if len >= 14 && data[body] == 65 && data[body + 1] == 100 && data[body + 2] == 111 {
+                d.adobe = Int(data[body + 11])
+            }
+        } else if m == 0xc0 || m == 0xc1 || m == 0xc2 {
+            if d.sawFrame {
+                return err(imageError("jpeg: more than one frame"))
+            }
+            if len < 8 || Int(data[body]) != 8 {
+                return err(imageError("jpeg: only 8-bit samples are supported"))
+            }
+            d.progressive = m == 0xc2
+            d.height = d.u16(body + 1)
+            d.width = d.u16(body + 3)
+            let nf = Int(data[body + 5])
+            if d.width <= 0 || d.height <= 0 || d.width * d.height > MAX_PIXELS {
+                return err(imageError("jpeg: a bad image size"))
+            }
+            if (nf != 1 && nf != 3 && nf != 4) || len < 8 + 3 * nf {
+                return err(imageError("jpeg: a bad number of components"))
+            }
+            for i in 0..<nf {
+                let o = body + 6 + 3 * i
+                let h = Int(data[o + 1]) >> 4
+                let v = Int(data[o + 1]) & 15
+                if h < 1 || h > 4 || v < 1 || v > 4 || Int(data[o + 2]) > 3 {
+                    return err(imageError("jpeg: a bad component"))
+                }
+                d.comps.push(Comp(id=Int(data[o]), h=h, v=v, tq=Int(data[o + 2])))
+                d.hmax = d.hmax.max(h)
+                d.vmax = d.vmax.max(v)
+            }
+            d.mcux = (d.width + 8 * d.hmax - 1) / (8 * d.hmax)
+            d.mcuy = (d.height + 8 * d.vmax - 1) / (8 * d.vmax)
+            for c in d.comps {
+                c.bw = d.mcux * c.h
+                c.bh = d.mcuy * c.v
+                c.coef = zeroBytes(c.bw * c.bh * 128)
+                c.coefAddr = unsafe { bytesAddr(c.coef) }
+            }
+            d.sawFrame = true
+        } else if (m >= 0xc3 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc) {
+            return err(imageError("jpeg: this kind of JPEG (lossless, hierarchical or arithmetic) is not supported"))
+        } else if m == 0xda {
+            if !d.sawFrame {
+                return err(imageError("jpeg: a scan before the frame"))
+            }
+            let ns = Int(data[body])
+            if ns < 1 || ns > 4 || len < 6 + 2 * ns {
+                return err(imageError("jpeg: a bad scan"))
+            }
+            var idx: [Int] = []
+            for i in 0..<ns {
+                let cs = Int(data[body + 1 + 2 * i])
+                let tt = Int(data[body + 2 + 2 * i])
+                var found = -1
+                for j in 0..<d.comps.count {
+                    if d.comps[j].id == cs {
+                        found = j
+                    }
+                }
+                if found < 0 {
+                    return err(imageError("jpeg: a scan of an unknown component"))
+                }
+                d.comps[found].dcTab = (tt >> 4) & 3
+                d.comps[found].acTab = tt & 3
+                idx.push(found)
+            }
+            var ss = Int(data[body + 1 + 2 * ns])
+            var se = Int(data[body + 2 + 2 * ns])
+            let ahl = Int(data[body + 3 + 2 * ns])
+            if !d.progressive {
+                ss = 0
+                se = 63
+            }
+            if ss > se || se > 63 {
+                return err(imageError("jpeg: a bad scan"))
+            }
+            d.pos = end
+            d.scan(idx, ss, se, ahl >> 4, ahl & 15)
+            scans += 1
+            if d.bad && scans == 1 && !d.progressive {
+                return err(imageError("jpeg: the pixel data is damaged"))
+            }
+            d.bad = false
+            continue
+        }
+        d.pos = end
+    }
+    if !d.sawFrame || scans == 0 {
+        return err(imageError("jpeg: no image data"))
+    }
+    ok(finish(d))
+}
+
+/// The pixels of the decoded coefficients.
+fun finish(d: Dec) -> Image {
+    let w = d.width
+    let h = d.height
+    // the inverse DCT of every block
+    let tmpMem = zeroBytes(64 * 8)
+    let tmp = unsafe { bytesAddr(tmpMem) }
+    for c in d.comps {
+        c.stride = c.bw * 8
+        c.plane = zeroBytes(c.stride * c.bh * 8)
+        c.planeAddr = unsafe { bytesAddr(c.plane) }
+        let q = if d.quant[c.tq].isEmpty { List.filled(64, 1) } else { d.quant[c.tq] }
+        unsafe {
+            var by = 0
+            while by < c.bh {
+                var bx = 0
+                while bx < c.bw {
+                    idctBlock(c.coefAddr + 128 * (by * c.bw + bx), q, c.planeAddr + by * 8 * c.stride + bx * 8, c.stride, tmp)
+                    bx += 1
+                }
+                by += 1
+            }
+        }
+        // the coefficients are not needed any more
+        c.coef = []
+    }
+    let img = Image.make(w, h)
+    let n = d.comps.count
+    // the column of each component that an output column takes its sample from
+    var xmaps: [[Int]] = []
+    for c in d.comps {
+        var m: [Int] = []
+        for x in 0..<w {
+            m.push(x * c.h / d.hmax)
+        }
+        xmaps.push(m)
+    }
+    var transform = d.adobe
+    if transform < 0 {
+        // no Adobe marker: three components are YCbCr (unless named R, G, B), four are CMYK
+        transform = if n == 3 { 1 } else { 0 }
+        if n == 3 && d.comps[0].id == 82 && d.comps[1].id == 71 && d.comps[2].id == 66 {
+            transform = 0
+        }
+    }
+    unsafe {
+        var y = 0
+        while y < h {
+            let dst = img.addr + 4 * y * w
+            if n == 1 {
+                let c0 = d.comps[0]
+                let row = c0.planeAddr + (y * c0.v / d.vmax) * c0.stride
+                let xm = xmaps[0]
+                var x = 0
+                while x < w {
+                    let g = ld8(row + xm[x])
+                    mem.ptr[UInt32](dst + 4 * x).write(UInt32.wrap(g | (g << 8) | (g << 16) | 0xff000000))
+                    x += 1
+                }
+            } else {
+                let c0 = d.comps[0]
+                let c1 = d.comps[1]
+                let c2 = d.comps[2]
+                let r0 = c0.planeAddr + (y * c0.v / d.vmax) * c0.stride
+                let r1 = c1.planeAddr + (y * c1.v / d.vmax) * c1.stride
+                let r2 = c2.planeAddr + (y * c2.v / d.vmax) * c2.stride
+                let x0 = xmaps[0]
+                let x1 = xmaps[1]
+                let x2 = xmaps[2]
+                var r3 = 0
+                var x3: [Int] = []
+                if n == 4 {
+                    r3 = d.comps[3].planeAddr + (y * d.comps[3].v / d.vmax) * d.comps[3].stride
+                    x3 = xmaps[3]
+                }
+                var x = 0
+                while x < w {
+                    let a = ld8(r0 + x0[x])
+                    let b = ld8(r1 + x1[x])
+                    let c = ld8(r2 + x2[x])
+                    var r = a
+                    var g = b
+                    var bl = c
+                    if transform != 0 {
+                        let cb = b - 128
+                        let cr = c - 128
+                        r = clamp8(a + ((91881 * cr + 32768) >> 16))
+                        g = clamp8(a - ((22553 * cb + 46802 * cr + 32768) >> 16))
+                        bl = clamp8(a + ((116130 * cb + 32768) >> 16))
+                    }
+                    if n == 4 {
+                        let k = ld8(r3 + x3[x])
+                        if transform != 0 {
+                            r = 255 - r
+                            g = 255 - g
+                            bl = 255 - bl
+                        }
+                        r = (r * k + 127) / 255
+                        g = (g * k + 127) / 255
+                        bl = (bl * k + 127) / 255
+                    }
+                    mem.ptr[UInt32](dst + 4 * x).write(UInt32.wrap(r | (g << 8) | (bl << 16) | 0xff000000))
+                    x += 1
+                }
+            }
+            y += 1
+        }
+    }
+    img
+}

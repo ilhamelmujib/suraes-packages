@@ -1,0 +1,29 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+First version. Needs suraes 0.6.
+
+- **Self-drawn UI**: suraes lays out and paints every pixel; no Swift, Kotlin, Java,
+  Objective-C or platform widgets in an app. iOS through the Objective-C runtime (classes
+  made at run time, scene lifecycle), Android as a NativeActivity APK with no Java code,
+  macOS as an NSWindow; all reached through dlopen/dlsym.
+- **Builders**: `column`, `row`, `scroll`, `list` (only the rows in view are built), `text`,
+  `button`, `field`, `image`, `appBar`, `spacer`; state with `signal`.
+- **Input**: taps with press feedback and slide-off cancel; drag scrolling with fling;
+  scroll wheel on macOS; text fields with Unicode-correct editing, caret, selection and IME
+  composition on all three platforms; copy and paste on macOS.
+- **Navigation**: `navigator` with `push`, `pop`, `replace`, a slide transition, the iOS edge
+  swipe and the Android back key; each screen keeps its own scroll and focus.
+- **Text**: a TrueType engine (`font`): glyph outlines, kerning, variable weights, fallback,
+  wrapping, a glyph cache; the system font is used (SF, Roboto).
+- **Images**: PNG (every colour type and bit depth, Adam7) and JPEG (baseline, progressive,
+  restart intervals) decoders; bilinear drawing with `contain`, `cover`, `fill` and rounded
+  corners; an LRU image cache; bundled assets.
+- **Painting**: a CPU rasterizer (`raster`) with anti-aliased shapes; one paint per display
+  frame, damage-rect repaint, and on iOS two alternating IOSurfaces shown without a copy.
+- **Accessibility**: VoiceOver and the macOS accessibility tree from the node tree; on
+  Android invisible proxy views, built only while a screen reader runs.
+- **App packager** (`tools/app`): builds and signs the iOS `.app` and the Android APK, and
+  installs and launches them on a simulator or emulator. Settings in `[app]` of
+  `suraes.toml`.

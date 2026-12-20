@@ -1,0 +1,424 @@
+//! A PNG decoder in suraes: every color type (gray, RGB, palette, gray + alpha, RGBA) at
+//! every bit depth (1 to 16), a palette with `tRNS` alpha, a `tRNS` color key for gray and
+//! RGB, Adam7 interlacing, and the CRC of each chunk (which can be skipped). The result is
+//! premultiplied RGBA (see `image.Image`). The inflate is the standard library's
+//! `std.compress`.
+//!
+//! The rows are unfiltered in place in the inflated bytes, and then each row is turned into
+//! pixels with raw pointer reads and writes; there is no allocation per pixel or per row.
+import std.compress
+import std.unsafe as mem
+import font.{bytesAddr, zeroBytes}
+import image.{Image, ImageError, imageError}
+
+const IHDR = 0x49484452
+const PLTE = 0x504c5445
+const TRNS = 0x74524e53
+const IDAT = 0x49444154
+const IEND = 0x49454e44
+
+/// The most pixels an image may have (a guard against absurd sizes).
+const MAX_PIXELS = 100000000
+
+@inline
+unsafe fun ld8(a: Int) -> Int = Int(mem.ptr[UInt8](a).read())
+
+@inline
+unsafe fun st8(a: Int, v: Int) {
+    mem.ptr[UInt8](a).write(UInt8.wrap(v))
+}
+
+@inline
+unsafe fun ld32(a: Int) -> Int = Int(mem.ptr[UInt32](a).read())
+
+@inline
+unsafe fun st32(a: Int, v: Int) {
+    mem.ptr[UInt32](a).write(UInt32.wrap(v))
+}
+
+fun be32(b: [UInt8], i: Int) -> Int = (Int(b[i]) << 24) | (Int(b[i + 1]) << 16) | (Int(b[i + 2]) << 8) | Int(b[i + 3])
+
+fun be16(b: [UInt8], i: Int) -> Int = (Int(b[i]) << 8) | Int(b[i + 1])
+
+/// Whether `data` starts like a PNG file.
+public fun isPng(data: [UInt8]) -> Bool =
+    data.count >= 8 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71 && data[4] == 13 && data[5] == 10 && data[6] == 26 && data[7] == 10
+
+/// Samples in a pixel of a color type (0 if the type is not one).
+fun samples(ct: Int) -> Int = if ct == 0 || ct == 3 { 1 } else if ct == 2 { 3 } else if ct == 4 { 2 } else if ct == 6 { 4 } else { 0 }
+
+fun validDepth(ct: Int, d: Int) -> Bool {
+    if ct == 0 {
+        return d == 1 || d == 2 || d == 4 || d == 8 || d == 16
+    }
+    if ct == 3 {
+        return d == 1 || d == 2 || d == 4 || d == 8
+    }
+    if ct == 2 || ct == 4 || ct == 6 {
+        return d == 8 || d == 16
+    }
+    false
+}
+
+/// The geometry of an Adam7 pass (0 to 6) in an image `w` x `h`: x0, y0, dx, dy, width and
+/// height of the pass. A plain image is the single pass that takes every pixel.
+fun pass(w: Int, h: Int, interlaced: Bool, p: Int) -> (Int, Int, Int, Int, Int, Int) {
+    if !interlaced {
+        return (0, 0, 1, 1, w, h)
+    }
+    let xs = [0, 4, 0, 2, 0, 1, 0]
+    let ys = [0, 0, 4, 0, 2, 0, 1]
+    let dxs = [8, 8, 4, 4, 2, 2, 1]
+    let dys = [8, 8, 8, 4, 4, 2, 2]
+    let x0 = xs[p]
+    let y0 = ys[p]
+    let dx = dxs[p]
+    let dy = dys[p]
+    let pw = if w > x0 { (w - x0 + dx - 1) / dx } else { 0 }
+    let ph = if h > y0 { (h - y0 + dy - 1) / dy } else { 0 }
+    (x0, y0, dx, dy, pw, ph)
+}
+
+/// The scaled value of a `depth`-bit sample as 0 to 255.
+@inline
+fun to8(v: Int, depth: Int) -> Int {
+    if depth == 8 {
+        return v
+    }
+    if depth == 16 {
+        return v >> 8
+    }
+    v * 255 / ((1 << depth) - 1)
+}
+
+/// Sample number `i` of the row at `src`, in full precision (up to 16 bits).
+@inline
+unsafe fun sample(src: Int, i: Int, depth: Int) -> Int {
+    if depth == 8 {
+        return ld8(src + i)
+    }
+    if depth == 16 {
+        return (ld8(src + 2 * i) << 8) | ld8(src + 2 * i + 1)
+    }
+    let bit = i * depth
+    (ld8(src + (bit >> 3)) >> (8 - depth - (bit & 7))) & ((1 << depth) - 1)
+}
+
+/// Premultiplied pixel word (R in the lowest byte) from 8-bit channels.
+@inline
+fun word(r: Int, g: Int, b: Int, a: Int) -> Int {
+    if a == 255 {
+        return r | (g << 8) | (b << 16) | 0xff000000
+    }
+    if a == 0 {
+        return 0
+    }
+    ((r * a + 127) / 255) | (((g * a + 127) / 255) << 8) | (((b * a + 127) / 255) << 16) | (a << 24)
+}
+
+/// Undoes the filters of `rows` rows of `rb` bytes (each with its filter byte in front) at
+/// `base`, in place. `bpp` is the bytes in a pixel, at least 1; `zero` is `rb` zero bytes.
+unsafe fun unfilter(base: Int, rb: Int, rows: Int, bpp: Int, zero: Int) -> Bool {
+    var y = 0
+    while y < rows {
+        let row = base + y * (rb + 1)
+        let ft = ld8(row)
+        let cur = row + 1
+        let prev = if y == 0 { zero } else { row - rb }
+        if ft == 1 {
+            var i = bpp
+            while i < rb {
+                st8(cur + i, ld8(cur + i) + ld8(cur + i - bpp))
+                i += 1
+            }
+        } else if ft == 2 {
+            var i = 0
+            while i < rb {
+                st8(cur + i, ld8(cur + i) + ld8(prev + i))
+                i += 1
+            }
+        } else if ft == 3 {
+            var i = 0
+            while i < bpp && i < rb {
+                st8(cur + i, ld8(cur + i) + (ld8(prev + i) >> 1))
+                i += 1
+            }
+            while i < rb {
+                st8(cur + i, ld8(cur + i) + ((ld8(cur + i - bpp) + ld8(prev + i)) >> 1))
+                i += 1
+            }
+        } else if ft == 4 {
+            var i = 0
+            while i < bpp && i < rb {
+                st8(cur + i, ld8(cur + i) + ld8(prev + i))
+                i += 1
+            }
+            while i < rb {
+                let a = ld8(cur + i - bpp)
+                let b = ld8(prev + i)
+                let c = ld8(prev + i - bpp)
+                let p = a + b - c
+                let pa = (p - a).abs()
+                let pb = (p - b).abs()
+                let pc = (p - c).abs()
+                let pred = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                st8(cur + i, ld8(cur + i) + pred)
+                i += 1
+            }
+        } else if ft != 0 {
+            return false
+        }
+        y += 1
+    }
+    true
+}
+
+/// What turns the samples of a row into pixels.
+class Conv {
+    ct: Int
+    depth: Int
+    /// palette entries as premultiplied pixel words
+    pal: [Int]
+    hasKey: Bool
+    k0: Int
+    k1: Int
+    k2: Int
+}
+
+/// Turns the row at `src` (`pw` pixels) into pixels written at `dst`, `step` bytes apart.
+unsafe fun convertRow(cv: Conv, src: Int, pw: Int, dst: Int, step: Int) {
+    let ct = cv.ct
+    let depth = cv.depth
+    var x = 0
+    var d = dst
+    if depth == 8 && ct == 6 {
+        var s = src
+        while x < pw {
+            let v = ld32(s)
+            let a = v >> 24
+            if a == 255 {
+                st32(d, v)
+            } else {
+                st32(d, word(v & 255, (v >> 8) & 255, (v >> 16) & 255, a))
+            }
+            s += 4
+            d += step
+            x += 1
+        }
+        return
+    }
+    if depth == 8 && ct == 2 && !cv.hasKey {
+        var s = src
+        while x < pw {
+            st32(d, ld8(s) | (ld8(s + 1) << 8) | (ld8(s + 2) << 16) | 0xff000000)
+            s += 3
+            d += step
+            x += 1
+        }
+        return
+    }
+    if ct == 3 {
+        let pal = cv.pal
+        while x < pw {
+            let i = sample(src, x, depth)
+            st32(d, if i < pal.count { pal[i] } else { 0xff000000 })
+            d += step
+            x += 1
+        }
+        return
+    }
+    while x < pw {
+        var r = 0
+        var g = 0
+        var b = 0
+        var a = 255
+        if ct == 0 {
+            let v = sample(src, x, depth)
+            g = to8(v, depth)
+            r = g
+            b = g
+            if cv.hasKey && v == cv.k0 {
+                a = 0
+            }
+        } else if ct == 2 {
+            let v0 = sample(src, 3 * x, depth)
+            let v1 = sample(src, 3 * x + 1, depth)
+            let v2 = sample(src, 3 * x + 2, depth)
+            r = to8(v0, depth)
+            g = to8(v1, depth)
+            b = to8(v2, depth)
+            if cv.hasKey && v0 == cv.k0 && v1 == cv.k1 && v2 == cv.k2 {
+                a = 0
+            }
+        } else if ct == 4 {
+            g = to8(sample(src, 2 * x, depth), depth)
+            r = g
+            b = g
+            a = to8(sample(src, 2 * x + 1, depth), depth)
+        } else {
+            r = to8(sample(src, 4 * x, depth), depth)
+            g = to8(sample(src, 4 * x + 1, depth), depth)
+            b = to8(sample(src, 4 * x + 2, depth), depth)
+            a = to8(sample(src, 4 * x + 3, depth), depth)
+        }
+        st32(d, word(r, g, b, a))
+        d += step
+        x += 1
+    }
+}
+
+/// The image in the PNG file `data`. With `checkCrc` (the default) the checksum of every
+/// chunk must match; the zlib checksum of the pixels is always checked.
+public fun decode(data: [UInt8], checkCrc: Bool = true) -> Result[Image, ImageError] {
+    if !isPng(data) {
+        return err(imageError("png: not a PNG file"))
+    }
+    var pos = 8
+    var width = 0
+    var height = 0
+    var depth = 0
+    var ct = -1
+    var interlace = 0
+    var haveHeader = false
+    var sawEnd = false
+    var idat: [UInt8] = []
+    var plte: [UInt8] = []
+    var trns: [UInt8] = []
+    while pos + 12 <= data.count {
+        let len = be32(data, pos)
+        let kind = be32(data, pos + 4)
+        if len < 0 || pos + 12 + len > data.count {
+            return err(imageError("png: a chunk runs past the end of the file"))
+        }
+        if checkCrc {
+            let want = be32(data, pos + 8 + len)
+            let got = Int(compress.crc32(data[pos + 4:pos + 8 + len])) & 0xffffffff
+            if want != got {
+                return err(imageError("png: a chunk has a wrong checksum"))
+            }
+        }
+        let body = pos + 8
+        if kind == IHDR {
+            if len != 13 {
+                return err(imageError("png: a bad header"))
+            }
+            width = be32(data, body)
+            height = be32(data, body + 4)
+            depth = Int(data[body + 8])
+            ct = Int(data[body + 9])
+            interlace = Int(data[body + 12])
+            if data[body + 10] != 0 || data[body + 11] != 0 || interlace > 1 {
+                return err(imageError("png: an unknown compression, filter or interlace method"))
+            }
+            if width <= 0 || height <= 0 || width * height > MAX_PIXELS {
+                return err(imageError("png: a bad image size"))
+            }
+            if samples(ct) == 0 || !validDepth(ct, depth) {
+                return err(imageError("png: a bad color type or bit depth"))
+            }
+            haveHeader = true
+        } else if kind == PLTE {
+            plte = data[body:body + len]
+        } else if kind == TRNS {
+            trns = data[body:body + len]
+        } else if kind == IDAT {
+            if haveHeader {
+                idat.addAll(data[body:body + len])
+            }
+        } else if kind == IEND {
+            sawEnd = true
+            break
+        }
+        pos += 12 + len
+    }
+    if !haveHeader {
+        return err(imageError("png: no header"))
+    }
+    if idat.isEmpty {
+        return err(imageError("png: no pixels"))
+    }
+    if !sawEnd {
+        return err(imageError("png: the file ends before IEND"))
+    }
+    let spp = samples(ct)
+    let bits = spp * depth
+    let bpp = ((bits + 7) / 8).max(1)
+    let interlaced = interlace == 1
+    // the size of the inflated data
+    var want = 0
+    for p in 0..<(if interlaced { 7 } else { 1 }) {
+        let (_, _, _, _, pw, ph) = pass(width, height, interlaced, p)
+        if pw > 0 && ph > 0 {
+            want += ph * (1 + (pw * bits + 7) / 8)
+        }
+    }
+    let inflated = compress.zlibDecompress(idat, maxSize=want)
+    var raw: [UInt8] = []
+    if let .ok(b) = inflated {
+        raw = b
+    } else {
+        return err(imageError("png: the pixel data is damaged"))
+    }
+    if raw.count < want {
+        return err(imageError("png: the pixel data is too short"))
+    }
+    var rawAddr = unsafe { bytesAddr(raw) }
+    if rawAddr == 0 {
+        // not kept as bytes: a copy that is
+        var c = zeroBytes(raw.count)
+        for i in 0..<raw.count {
+            c[i] = raw[i]
+        }
+        raw = c
+        rawAddr = unsafe { bytesAddr(raw) }
+    }
+    // palette and transparency
+    var pal: [Int] = []
+    if ct == 3 {
+        if plte.count == 0 || plte.count % 3 != 0 || plte.count > 768 {
+            return err(imageError("png: a missing or bad palette"))
+        }
+        var i = 0
+        while i + 2 < plte.count {
+            let k = i / 3
+            let a = if k < trns.count { Int(trns[k]) } else { 255 }
+            pal.push(word(Int(plte[i]), Int(plte[i + 1]), Int(plte[i + 2]), a))
+            i += 3
+        }
+    }
+    let cv = Conv(ct=ct, depth=depth, pal=pal, hasKey=false, k0=0, k1=0, k2=0)
+    if ct == 0 && trns.count >= 2 {
+        cv.hasKey = true
+        cv.k0 = be16(trns, 0)
+    } else if ct == 2 && trns.count >= 6 {
+        cv.hasKey = true
+        cv.k0 = be16(trns, 0)
+        cv.k1 = be16(trns, 2)
+        cv.k2 = be16(trns, 4)
+    }
+    let img = Image.make(width, height)
+    let zero = zeroBytes(((width * bits + 7) / 8).max(1))
+    var off = 0
+    for p in 0..<(if interlaced { 7 } else { 1 }) {
+        let (x0, y0, dx, dy, pw, ph) = pass(width, height, interlaced, p)
+        if pw == 0 || ph == 0 {
+            continue
+        }
+        let rb = (pw * bits + 7) / 8
+        let base = rawAddr + off
+        let good = unsafe { unfilter(base, rb, ph, bpp, bytesAddr(zero)) }
+        if !good {
+            return err(imageError("png: an unknown filter"))
+        }
+        unsafe {
+            var y = 0
+            while y < ph {
+                let dst = img.addr + 4 * ((y0 + y * dy) * width + x0)
+                convertRow(cv, base + y * (rb + 1) + 1, pw, dst, 4 * dx)
+                y += 1
+            }
+        }
+        off += ph * (rb + 1)
+    }
+    ok(img)
+}

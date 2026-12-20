@@ -1,0 +1,997 @@
+//! A software 2D canvas over a 32-bit premultiplied pixel buffer, written in suraes.
+//!
+//! A `Surface` draws into memory it is given (the screen's own buffer: an iOS bitmap, an
+//! Android `Bitmap`, given as an address and a stride in bytes) or into a list of bytes it
+//! makes (for tests and snapshots). Both orders of the bytes are supported: `bgra = true`
+//! stores B, G, R, A (iOS), `bgra = false` stores R, G, B, A (Android's RGBA_8888). The pixels
+//! are premultiplied by alpha. Colours are given as `0xAARRGGBB` (not premultiplied),
+//! whichever order the buffer has.
+//!
+//! The inner loops work on whole rows, with 32-bit pixels read and written through raw
+//! pointers, and make no allocations: fills write two pixels at a time, glyph coverage
+//! blends by multiplying the red/blue and alpha/green pairs of a pixel in one operation, and
+//! the corner of a rounded rectangle is a table of coverage made once for each radius.
+//!
+//! Every function takes coordinates in the current translation (`translate`) and is cut by
+//! the clip (`clipRect`); `save` and `restore` keep and bring back both.
+import std.unsafe as mem
+import std.compress
+import font
+import font.{Typeface, Bitmap, bytesAddr, zeroBytes}
+import image.{Image}
+
+@extern("memmove")
+unsafe fun memmove(d: Int, s: Int, n: Int) -> Int
+
+@extern("memcpy")
+unsafe fun memcpy(d: Int, s: Int, n: Int) -> Int
+
+/// `0xAARRGGBB` from the four channels (0 to 255).
+public fun rgba(r: Int, g: Int, b: Int, a: Int = 255) -> Int = ((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+
+/// The colour with its alpha multiplied by `k` (0.0 to 1.0).
+public fun withAlpha(color: Int, k: Double) -> Int {
+    let a = Int(Double((color >> 24) & 255) * k + 0.5).clamp(0, 255)
+    (a << 24) | (color & 0xffffff)
+}
+
+// ------------------------------------------------------------------ pixel arithmetic
+
+/// `w` (a pixel, 4 channels of 8 bits) times `c / 255`, rounded, two channels at a time.
+@inline
+fun scalePx(w: Int, c: Int) -> Int {
+    let rb = (w & 0xff00ff).wrappingMul(c).wrappingAdd(0x800080)
+    let ag = ((w >> 8) & 0xff00ff).wrappingMul(c).wrappingAdd(0x800080)
+    let rb2 = (rb.wrappingAdd((rb >> 8) & 0xff00ff) >> 8) & 0xff00ff
+    let ag2 = ag.wrappingAdd((ag >> 8) & 0xff00ff) & 0xff00ff00
+    rb2 | ag2
+}
+
+const LANES: UInt64 = 0x00ff00ff00ff00ff
+const ROUND: UInt64 = 0x0080008000800080
+const HIGH: UInt64 = 0xff00ff00ff00ff00
+
+/// Two pixels (in the 64 bits `w`) times `c / 255`: the same as `scalePx` for both at once.
+@inline
+fun scale2(w: UInt64, c: UInt64) -> UInt64 {
+    let rb = (w & LANES).wrappingMul(c).wrappingAdd(ROUND)
+    let ag = ((w >> 8) & LANES).wrappingMul(c).wrappingAdd(ROUND)
+    let rb2 = (rb.wrappingAdd((rb >> 8) & LANES) >> 8) & LANES
+    let ag2 = ag.wrappingAdd((ag >> 8) & LANES) & HIGH
+    rb2 | ag2
+}
+
+/// `s` over `d`, both premultiplied.
+@inline
+fun overPx(s: Int, d: Int) -> Int {
+    let sa = s >> 24
+    if sa == 255 {
+        return s
+    }
+    s.wrappingAdd(scalePx(d, 255 - sa))
+}
+
+@inline
+unsafe fun ld32(a: Int) -> Int = Int(mem.ptr[UInt32](a).read())
+
+@inline
+unsafe fun st32(a: Int, v: Int) {
+    mem.ptr[UInt32](a).write(UInt32.wrap(v))
+}
+
+@inline
+unsafe fun ld8(a: Int) -> Int = Int(mem.ptr[UInt8](a).read())
+
+@inline
+unsafe fun ld64(a: Int) -> UInt64 = mem.ptr[UInt64](a).read()
+
+@inline
+unsafe fun st64(a: Int, v: UInt64) {
+    mem.ptr[UInt64](a).write(v)
+}
+
+/// `a` and `b` (pixels) mixed: `a * (256 - t) + b * t`, over 256, two channels at a time.
+@inline
+fun lerpPx(a: Int, b: Int, t: Int) -> Int {
+    let it = 256 - t
+    let rb = (((a & 0xff00ff) * it + (b & 0xff00ff) * t) >> 8) & 0xff00ff
+    let ag = (((a >> 8) & 0xff00ff) * it + ((b >> 8) & 0xff00ff) * t) & 0xff00ff00
+    rb | ag
+}
+
+/// Two copies of a pixel in 64 bits.
+@inline
+fun pair(px: Int) -> UInt64 = UInt64(px) | (UInt64(px) << 32)
+
+/// Fills `n` pixels at `a` with the pixel `px`.
+unsafe fun fillRow(a: Int, n: Int, px: Int) {
+    let pr = pair(px)
+    var p = a
+    let end = a + 4 * n
+    while p + 32 <= end {
+        mem.ptr[UInt64](p).write(pr)
+        mem.ptr[UInt64](p + 8).write(pr)
+        mem.ptr[UInt64](p + 16).write(pr)
+        mem.ptr[UInt64](p + 24).write(pr)
+        p += 32
+    }
+    while p + 8 <= end {
+        mem.ptr[UInt64](p).write(pr)
+        p += 8
+    }
+    if p < end {
+        mem.ptr[UInt32](p).write(UInt32(px))
+    }
+}
+
+/// Puts `px` (premultiplied) over each of `n` pixels at `a`, two at a time.
+unsafe fun blendRow(a: Int, n: Int, px: Int) {
+    let sa = px >> 24
+    if sa == 255 {
+        fillRow(a, n, px)
+        return
+    }
+    if sa == 0 {
+        return
+    }
+    let ia = UInt64(255 - sa)
+    let pr = pair(px)
+    var p = a
+    let end = a + 4 * n
+    while p + 8 <= end {
+        mem.ptr[UInt64](p).write(pr.wrappingAdd(scale2(mem.ptr[UInt64](p).read(), ia)))
+        p += 8
+    }
+    if p < end {
+        st32(p, px.wrappingAdd(scalePx(ld32(p), 255 - sa)))
+    }
+}
+
+/// Puts the colour whose coverage table is at `tab` (256 pixels, the colour scaled by each
+/// coverage) over the pixels at `a`, each with its own coverage from the bytes at `m`.
+/// `px` is the colour itself. Runs of no coverage are skipped, and of full coverage of an
+/// opaque colour stored, eight pixels at a time. (The blend of a pixel is written out in
+/// the loop: a call for each pixel costs more than the blend.)
+unsafe fun maskRow(a: Int, m: Int, n: Int, px: Int, tab: Int) {
+    let opaque = (px >> 24) == 255
+    let pr = pair(px)
+    var i = 0
+    while i < n {
+        if i + 8 <= n {
+            let c8 = ld64(m.wrappingAdd(i))
+            if c8 == 0 {
+                i += 8
+                continue
+            }
+            if opaque && c8 == 0xffffffffffffffff {
+                let p = a.wrappingAdd(i << 2)
+                mem.ptr[UInt64](p).write(pr)
+                mem.ptr[UInt64](p + 8).write(pr)
+                mem.ptr[UInt64](p + 16).write(pr)
+                mem.ptr[UInt64](p + 24).write(pr)
+                i += 8
+                continue
+            }
+        }
+        let stop = if i + 8 <= n { i + 8 } else { n }
+        while i < stop {
+            let c = ld8(m.wrappingAdd(i))
+            if c != 0 {
+                let q = a.wrappingAdd(i << 2)
+                if c == 255 && opaque {
+                    st32(q, px)
+                } else {
+                    let s = ld32(tab.wrappingAdd(c << 2))
+                    let d = ld32(q)
+                    let ia = 255 - (s >> 24)
+                    let rb = (d & 0xff00ff).wrappingMul(ia).wrappingAdd(0x800080)
+                    let ag = ((d >> 8) & 0xff00ff).wrappingMul(ia).wrappingAdd(0x800080)
+                    let rb2 = (rb.wrappingAdd((rb >> 8) & 0xff00ff) >> 8) & 0xff00ff
+                    let ag2 = ag.wrappingAdd((ag >> 8) & 0xff00ff) & 0xff00ff00
+                    st32(q, s.wrappingAdd(rb2 | ag2))
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+/// Signed distance (negative inside) of a point of the corner window from a rounded corner
+/// of radius `r` whose arc is centred at (`qx`, `qy`) away from it, i.e. `qx` = centre x -
+/// point x.
+fun cornerSd(qx: Double, qy: Double, r: Double) -> Double {
+    if qx > 0.0 && qy > 0.0 {
+        return (qx * qx + qy * qy).sqrt() - r
+    }
+    qx.max(qy) - r
+}
+
+// ------------------------------------------------------------------ the surface
+
+/// A drawing surface.
+public class Surface {
+    public width: Int
+    public height: Int
+    /// Bytes from the start of a row to the start of the next.
+    public stride: Int
+    /// Pixels stored B, G, R, A (else R, G, B, A).
+    public bgra: Bool
+    /// The address of pixel (0, 0).
+    base: Int
+    /// The memory the surface made for itself (empty when it draws on a buffer it was given).
+    store: [UInt8] = []
+    tx: Int = 0
+    ty: Int = 0
+    cx0: Int = 0
+    cy0: Int = 0
+    cx1: Int = 0
+    cy1: Int = 0
+    saved: [Int] = []
+    /// Coverage of the top left corner of the last rounded rectangle, and what it was made for.
+    corner: [UInt8] = []
+    cornerKey: Int = -1
+    /// The colour of text drawn last, scaled by each coverage 0 to 255 (256 pixels), and which colour.
+    maskTab: [UInt8] = []
+    maskPx: Int = -1
+
+    /// A surface of its own, cleared to transparent.
+    public static fun make(width: Int, height: Int, bgra: Bool = true) -> Surface {
+        let store = zeroBytes(width * height * 4)
+        let addr = unsafe { bytesAddr(store) }
+        let s = Surface(width=width, height=height, stride=width * 4, bgra=bgra, base=addr, store=store, cx1=width, cy1=height)
+        s
+    }
+
+    /// A surface over memory the caller keeps alive for as long as it draws: `base` is the
+    /// address of the first pixel and `stride` the bytes between rows.
+    public static fun wrap(base: Int, width: Int, height: Int, stride: Int, bgra: Bool) -> Surface =
+        Surface(width=width, height=height, stride=stride, bgra=bgra, base=base, cx1=width, cy1=height)
+
+    /// The pixel of a `0xAARRGGBB` colour as the buffer stores it: premultiplied, in the
+    /// order of the bytes.
+    public fun pixel(color: Int) -> Int {
+        let a = (color >> 24) & 255
+        var r = (color >> 16) & 255
+        var g = (color >> 8) & 255
+        var b = color & 255
+        if a != 255 {
+            r = scalePx(r, a)
+            g = scalePx(g, a)
+            b = scalePx(b, a)
+        }
+        if bgra {
+            (a << 24) | (r << 16) | (g << 8) | b
+        } else {
+            (a << 24) | (b << 16) | (g << 8) | r
+        }
+    }
+
+    /// The pixel at (x, y) (not translated) as `0xAARRGGBB`, not premultiplied.
+    public fun at(x: Int, y: Int) -> Int {
+        if x < 0 || y < 0 || x >= width || y >= height {
+            return 0
+        }
+        let w = unsafe { ld32(base + y * stride + 4 * x) }
+        let a = w >> 24
+        var c0 = (w >> 16) & 255
+        var c1 = (w >> 8) & 255
+        var c2 = w & 255
+        if !bgra {
+            let t = c0
+            c0 = c2
+            c2 = t
+        }
+        if a != 0 && a != 255 {
+            c0 = (c0 * 255 + a / 2) / a
+            c1 = (c1 * 255 + a / 2) / a
+            c2 = (c2 * 255 + a / 2) / a
+        }
+        (a << 24) | (c0.min(255) << 16) | (c1.min(255) << 8) | c2.min(255)
+    }
+
+    /// The raw pixel as stored (premultiplied, in the buffer's order), for tests.
+    public fun rawAt(x: Int, y: Int) -> Int {
+        if x < 0 || y < 0 || x >= width || y >= height {
+            return 0
+        }
+        unsafe { ld32(base + y * stride + 4 * x) }
+    }
+
+    /// The bytes of the surface's own memory (a list); empty for a wrapped buffer.
+    public fun bytes() -> [UInt8] = store
+
+    // ---------------------------------------------------------------- state
+
+    /// Moves the origin by (dx, dy).
+    public fun translate(dx: Int, dy: Int) {
+        tx += dx
+        ty += dy
+    }
+
+    /// Keeps the translation and the clip, for `restore`.
+    public fun save() {
+        saved.append(tx)
+        saved.append(ty)
+        saved.append(cx0)
+        saved.append(cy0)
+        saved.append(cx1)
+        saved.append(cy1)
+    }
+
+    /// Brings back the translation and clip of the last `save`.
+    public fun restore() {
+        let n = saved.count
+        if n < 6 {
+            return
+        }
+        tx = saved[n - 6]
+        ty = saved[n - 5]
+        cx0 = saved[n - 4]
+        cy0 = saved[n - 3]
+        cx1 = saved[n - 2]
+        cy1 = saved[n - 1]
+        saved = saved[0:n - 6]
+    }
+
+    /// Cuts the clip to a rectangle (in the current translation).
+    public fun clipRect(x: Int, y: Int, w: Int, h: Int) {
+        cx0 = cx0.max(x + tx)
+        cy0 = cy0.max(y + ty)
+        cx1 = cx1.min(x + tx + w)
+        cy1 = cy1.min(y + ty + h)
+        if cx1 < cx0 {
+            cx1 = cx0
+        }
+        if cy1 < cy0 {
+            cy1 = cy0
+        }
+    }
+
+    /// `save` and `clipRect`.
+    public fun pushClip(x: Int, y: Int, w: Int, h: Int) {
+        save()
+        clipRect(x, y, w, h)
+    }
+
+    /// `restore`.
+    public fun popClip() {
+        restore()
+    }
+
+    /// The clip, in the current translation: (x, y, w, h).
+    public fun clipBounds() -> (Int, Int, Int, Int) = (cx0 - tx, cy0 - ty, cx1 - cx0, cy1 - cy0)
+
+    /// Whether anything of the rectangle (in the current translation) is inside the clip.
+    public fun visible(x: Int, y: Int, w: Int, h: Int) -> Bool =
+        x + tx < cx1 && x + tx + w > cx0 && y + ty < cy1 && y + ty + h > cy0
+
+    // ---------------------------------------------------------------- fills
+
+    /// Sets every pixel to a colour, ignoring the clip and the translation.
+    public fun clear(color: Int) {
+        let px = pixel(color)
+        unsafe {
+            fillRow(base, width, px)
+            var y = 1
+            while y < height {
+                let _ = memcpy(base + y * stride, base, 4 * width)
+                y += 1
+            }
+        }
+    }
+
+    /// Fills a rectangle with a colour, over what is there.
+    public fun fillRect(x: Int, y: Int, w: Int, h: Int, color: Int) {
+        let x0 = (x + tx).max(cx0)
+        let y0 = (y + ty).max(cy0)
+        let x1 = (x + tx + w).min(cx1)
+        let y1 = (y + ty + h).min(cy1)
+        if x1 <= x0 || y1 <= y0 {
+            return
+        }
+        let px = pixel(color)
+        if (px >> 24) == 0 {
+            return
+        }
+        unsafe {
+            var a = base + y0 * stride + 4 * x0
+            let n = x1 - x0
+            if (px >> 24) == 255 {
+                fillRow(a, n, px)
+                var y = y0 + 1
+                // a wide rectangle: the first row copied down is faster than a fill of each
+                if n >= 128 {
+                    while y < y1 {
+                        let _ = memcpy(a + (y - y0) * stride, a, 4 * n)
+                        y += 1
+                    }
+                } else {
+                    while y < y1 {
+                        fillRow(a + (y - y0) * stride, n, px)
+                        y += 1
+                    }
+                }
+            } else {
+                var y = y0
+                while y < y1 {
+                    blendRow(a, n, px)
+                    a += stride
+                    y += 1
+                }
+            }
+        }
+    }
+
+    /// The outline of a rectangle, `border` pixels wide, inside the rectangle.
+    public fun strokeRect(x: Int, y: Int, w: Int, h: Int, border: Int, color: Int) {
+        let b = border.min(w / 2).min(h / 2)
+        if b <= 0 {
+            return
+        }
+        fillRect(x, y, w, b, color)
+        fillRect(x, y + h - b, w, b, color)
+        fillRect(x, y + b, b, h - 2 * b, color)
+        fillRect(x + w - b, y + b, b, h - 2 * b, color)
+    }
+
+    // ---------------------------------------------------------------- rounded rectangles
+
+    /// Makes the coverage of the top left corner of a rounded rectangle of outer radius `r`
+    /// in `corner`: `side` × `side` bytes, rows from the top. With `border > 0` it is the
+    /// coverage of the ring `border` wide inside the outline. The window may be larger than
+    /// the radius; beyond it the table is the straight edge.
+    fun makeCorner(r: Double, border: Double, side: Int) {
+        let key = (Int(r * 64.0) * 4096 + Int(border * 64.0)) * 1024 + side
+        if key == cornerKey {
+            return
+        }
+        if corner.count < side * side {
+            corner = zeroBytes(side * side)
+        }
+        let ri = (r - border).max(0.0)
+        let ci = border + ri
+        for j in 0..<side {
+            let v = Double(j) + 0.5
+            for i in 0..<side {
+                let u = Double(i) + 0.5
+                var cov = (0.5 - cornerSd(r - u, r - v, r)).clamp(0.0, 1.0)
+                if border > 0.0 {
+                    cov -= (0.5 - cornerSd(ci - u, ci - v, ri)).clamp(0.0, 1.0)
+                    if cov < 0.0 {
+                        cov = 0.0
+                    }
+                }
+                corner[j * side + i] = UInt8(Int(cov * 255.0 + 0.5))
+            }
+        }
+        cornerKey = key
+    }
+
+    /// One pixel of a coverage in a colour, if inside the clip.
+    unsafe fun putPx(px: Int, x: Int, y: Int, cov: Int) {
+        if x < cx0 || x >= cx1 || y < cy0 || y >= cy1 || cov == 0 {
+            return
+        }
+        let p = base + y * stride + 4 * x
+        if cov == 255 {
+            st32(p, overPx(px, ld32(p)))
+        } else {
+            let s = scalePx(px, cov)
+            st32(p, s.wrappingAdd(scalePx(ld32(p), 255 - (s >> 24))))
+        }
+    }
+
+    /// Draws the four corners from the table: each is `side` × `side` pixels, the table
+    /// flipped for the other three. When the corners meet, a pixel is drawn once.
+    unsafe fun drawCorners(x: Int, y: Int, w: Int, h: Int, side: Int, px: Int) {
+        let cp = bytesAddr(corner)
+        for j in 0..<side {
+            if j > h - 1 - j {
+                break
+            }
+            let rowTop = y + j
+            let rowBot = y + h - 1 - j
+            let sameRow = j == h - 1 - j
+            let inTop = rowTop >= cy0 && rowTop < cy1
+            let inBot = !sameRow && rowBot >= cy0 && rowBot < cy1
+            for i in 0..<side {
+                if i > w - 1 - i {
+                    break
+                }
+                let cov = ld8(cp + j * side + i)
+                if cov == 0 {
+                    continue
+                }
+                let sameCol = i == w - 1 - i
+                if inTop {
+                    putPx(px, x + i, rowTop, cov)
+                    if !sameCol {
+                        putPx(px, x + w - 1 - i, rowTop, cov)
+                    }
+                }
+                if inBot {
+                    putPx(px, x + i, rowBot, cov)
+                    if !sameCol {
+                        putPx(px, x + w - 1 - i, rowBot, cov)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fills a rectangle with rounded corners of radius `r`; the edge is anti-aliased.
+    public fun fillRoundRect(x: Int, y: Int, w: Int, h: Int, r: Double, color: Int) {
+        if w <= 0 || h <= 0 {
+            return
+        }
+        let rr = r.min(Double(w) / 2.0).min(Double(h) / 2.0)
+        if rr < 0.5 {
+            fillRect(x, y, w, h, color)
+            return
+        }
+        let side = Int(rr.ceil())
+        let X = x + tx
+        let Y = y + ty
+        if X >= cx1 || Y >= cy1 || X + w <= cx0 || Y + h <= cy0 {
+            return
+        }
+        makeCorner(rr, 0.0, side)
+        let px = pixel(color)
+        unsafe { drawCorners(X, Y, w, h, side, px) }
+        // between the corners at the top and the bottom, and all the rows between
+        fillRectDevice(X + side, Y, w - 2 * side, side, px)
+        let bot = (h - side).max(side)
+        fillRectDevice(X + side, Y + bot, w - 2 * side, h - bot, px)
+        fillRectDevice(X, Y + side, w, h - 2 * side, px)
+    }
+
+    /// A fill in device pixels, with a pixel already made.
+    fun fillRectDevice(x: Int, y: Int, w: Int, h: Int, px: Int) {
+        let x0 = x.max(cx0)
+        let y0 = y.max(cy0)
+        let x1 = (x + w).min(cx1)
+        let y1 = (y + h).min(cy1)
+        if x1 <= x0 || y1 <= y0 {
+            return
+        }
+        unsafe {
+            var a = base + y0 * stride + 4 * x0
+            let n = x1 - x0
+            var yy = y0
+            while yy < y1 {
+                blendRow(a, n, px)
+                a += stride
+                yy += 1
+            }
+        }
+    }
+
+    /// The outline of a rectangle with rounded corners of radius `r` (the outer one),
+    /// `border` pixels wide (1 to 2, fractions work), inside the rectangle.
+    public fun strokeRoundRect(x: Int, y: Int, w: Int, h: Int, r: Double, border: Double, color: Int) {
+        if w <= 0 || h <= 0 || border <= 0.0 {
+            return
+        }
+        let rr = r.min(Double(w) / 2.0).min(Double(h) / 2.0)
+        let bw = border.min(Double(w) / 2.0).min(Double(h) / 2.0)
+        let X = x + tx
+        let Y = y + ty
+        if X >= cx1 || Y >= cy1 || X + w <= cx0 || Y + h <= cy0 {
+            return
+        }
+        let px = pixel(color)
+        let rows = Int(bw.ceil())
+        let side = Int(rr.ceil()).max(rows)
+        makeCorner(rr, bw, side)
+        unsafe { drawCorners(X, Y, w, h, side, px) }
+        // the straight edges, between the corners; a fractional border dims the last row
+        for j in 0..<rows {
+            let k = (bw - Double(j)).clamp(0.0, 1.0)
+            let epx = if k >= 1.0 { px } else { scalePx(px, Int(k * 255.0 + 0.5)) }
+            if (epx >> 24) == 0 {
+                continue
+            }
+            fillRectDevice(X + side, Y + j, w - 2 * side, 1, epx)
+            fillRectDevice(X + side, Y + h - 1 - j, w - 2 * side, 1, epx)
+            fillRectDevice(X + j, Y + side, 1, h - 2 * side, epx)
+            fillRectDevice(X + w - 1 - j, Y + side, 1, h - 2 * side, epx)
+        }
+    }
+
+    // ---------------------------------------------------------------- coverage and text
+
+    /// Draws a coverage bitmap (one byte for each pixel, `width` bytes a row) in a colour:
+    /// `x` and `y` are the position of its top left corner.
+    public fun drawCoverage(addr: Int, width: Int, height: Int, x: Int, y: Int, color: Int) {
+        var sx = 0
+        var sy = 0
+        var dx = x + tx
+        var dy = y + ty
+        var w = width
+        var h = height
+        if dx < cx0 {
+            sx = cx0 - dx
+            dx = cx0
+            w -= sx
+        }
+        if dy < cy0 {
+            sy = cy0 - dy
+            dy = cy0
+            h -= sy
+        }
+        if dx + w > cx1 {
+            w = cx1 - dx
+        }
+        if dy + h > cy1 {
+            h = cy1 - dy
+        }
+        if w <= 0 || h <= 0 {
+            return
+        }
+        let px = pixel(color)
+        if (px >> 24) == 0 {
+            return
+        }
+        if px != maskPx {
+            if maskTab.isEmpty {
+                maskTab = zeroBytes(1024)
+            }
+            unsafe {
+                let t = bytesAddr(maskTab)
+                for c in 0..<256 {
+                    st32(t + 4 * c, scalePx(px, c))
+                }
+            }
+            maskPx = px
+        }
+        unsafe {
+            var d = base + dy * stride + 4 * dx
+            var m = addr + sy * width + sx
+            let tab = bytesAddr(maskTab)
+            var j = 0
+            while j < h {
+                maskRow(d, m, w, px, tab)
+                d += stride
+                m += width
+                j += 1
+            }
+        }
+    }
+
+    /// Draws a glyph bitmap with its pen at (x, y) on the baseline.
+    public fun drawGlyph(b: Bitmap, x: Int, baseline: Int, color: Int) {
+        if b.width == 0 {
+            return
+        }
+        drawCoverage(b.addr, b.width, b.height, x + b.left, baseline - b.top, color)
+    }
+
+    /// Draws text with the top left of its box at (x, y), wrapped to `maxWidth` pixels
+    /// (0: one line, longer lines run on). Returns the size of the text.
+    public fun drawText(tf: Typeface, text: String, x: Double, y: Double, size: Double, color: Int, bold: Bool = false, maxWidth: Double = 0.0) -> (Int, Int) {
+        let lay = tf.layout(text, size, maxWidth, bold)
+        drawLayout(tf, lay, x, y, size, color, bold)
+        (Int(lay.width.ceil()), Int(lay.height.ceil()))
+    }
+
+    /// Draws a text laid out before with `tf.layout`.
+    public fun drawLayout(tf: Typeface, lay: font.TextLayout, x: Double, y: Double, size: Double, color: Int, bold: Bool = false) {
+        let sub = tf.subpixel
+        let by0 = font.iround(y)
+        for g in lay.glyphs {
+            let px = x + g.x
+            var ix = 0
+            var bin = 0
+            if sub {
+                let qr = font.ifloor(px * 4.0 + 0.5)
+                ix = qr >> 2
+                bin = qr & 3
+            } else {
+                ix = font.ifloor(px + 0.5)
+            }
+            let bm = tf.glyphBitmap(g.font, g.glyph, size, bold, bin)
+            if bm.width == 0 {
+                continue
+            }
+            drawGlyph(bm, ix, by0 + font.iround(g.y), color)
+        }
+    }
+
+    // ---------------------------------------------------------------- copying
+
+    /// Copies a rectangle of this surface to another place on it (the source and the
+    /// destination may overlap: the pixels of a scrolled view). Coordinates are in the
+    /// current translation; the clip does not cut the copy, the surface's edges do.
+    public fun copyRect(sx: Int, sy: Int, w: Int, h: Int, dx: Int, dy: Int) {
+        var x0 = sx + tx
+        var y0 = sy + ty
+        var x1 = dx + tx
+        var y1 = dy + ty
+        var cw = w
+        var ch = h
+        // keep both rectangles inside the surface
+        if x0 < 0 {
+            cw += x0
+            x1 -= x0
+            x0 = 0
+        }
+        if x1 < 0 {
+            cw += x1
+            x0 -= x1
+            x1 = 0
+        }
+        if y0 < 0 {
+            ch += y0
+            y1 -= y0
+            y0 = 0
+        }
+        if y1 < 0 {
+            ch += y1
+            y0 -= y1
+            y1 = 0
+        }
+        cw = cw.min(width - x0).min(width - x1)
+        ch = ch.min(height - y0).min(height - y1)
+        if cw <= 0 || ch <= 0 {
+            return
+        }
+        unsafe {
+            if y1 > y0 {
+                var j = ch - 1
+                while j >= 0 {
+                    let _ = memmove(base + (y1 + j) * stride + 4 * x1, base + (y0 + j) * stride + 4 * x0, 4 * cw)
+                    j -= 1
+                }
+            } else {
+                var j = 0
+                while j < ch {
+                    let _ = memmove(base + (y1 + j) * stride + 4 * x1, base + (y0 + j) * stride + 4 * x0, 4 * cw)
+                    j += 1
+                }
+            }
+        }
+    }
+
+    /// Draws a rectangle of another surface (the same byte order) with its top left corner
+    /// at (dx, dy): the pixels are copied, or with `blend` put over what is there. Cut by
+    /// the clip.
+    public fun blit(src: Surface, sx: Int, sy: Int, w: Int, h: Int, dx: Int, dy: Int, blend: Bool = false) {
+        var s0x = sx
+        var s0y = sy
+        var d0x = dx + tx
+        var d0y = dy + ty
+        var cw = w
+        var ch = h
+        if s0x < 0 {
+            cw += s0x
+            d0x -= s0x
+            s0x = 0
+        }
+        if s0y < 0 {
+            ch += s0y
+            d0y -= s0y
+            s0y = 0
+        }
+        if d0x < cx0 {
+            cw -= cx0 - d0x
+            s0x += cx0 - d0x
+            d0x = cx0
+        }
+        if d0y < cy0 {
+            ch -= cy0 - d0y
+            s0y += cy0 - d0y
+            d0y = cy0
+        }
+        cw = cw.min(cx1 - d0x).min(src.width - s0x)
+        ch = ch.min(cy1 - d0y).min(src.height - s0y)
+        if cw <= 0 || ch <= 0 {
+            return
+        }
+        unsafe {
+            var j = 0
+            while j < ch {
+                let s = src.base + (s0y + j) * src.stride + 4 * s0x
+                let d = base + (d0y + j) * stride + 4 * d0x
+                if blend {
+                    var i = 0
+                    while i + 2 <= cw {
+                        let s2 = ld64(s + 4 * i)
+                        if s2 != 0 {
+                            if (s2 >> 24) & 255 == 255 && (s2 >> 56) == 255 {
+                                st64(d + 4 * i, s2)
+                            } else {
+                                let sp0 = Int(s2 & 0xffffffff)
+                                let sp1 = Int(s2 >> 32)
+                                st32(d + 4 * i, overPx(sp0, ld32(d + 4 * i)))
+                                st32(d + 4 * i + 4, overPx(sp1, ld32(d + 4 * i + 4)))
+                            }
+                        }
+                        i += 2
+                    }
+                    if i < cw {
+                        let sp = ld32(s + 4 * i)
+                        if sp != 0 {
+                            st32(d + 4 * i, overPx(sp, ld32(d + 4 * i)))
+                        }
+                    }
+                } else {
+                    let _ = memcpy(d, s, 4 * cw)
+                }
+                j += 1
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- images
+
+    /// Draws `img` scaled to the rectangle (dx, dy, dw, dh), smoothly (bilinear; an image drawn
+    /// much smaller than it is comes from its halved copies, so that it is not left rough),
+    /// over what is there. Only the part inside the box (bx, by, bw, bh) is drawn, and the
+    /// corners of that part are rounded by `radius`; the clip cuts it too. Coordinates are in
+    /// the current translation.
+    public fun drawImage(img: Image, dx: Int, dy: Int, dw: Int, dh: Int, bx: Int, by: Int, bw: Int, bh: Int, radius: Double) {
+        if dw <= 0 || dh <= 0 || img.width <= 0 || img.height <= 0 {
+            return
+        }
+        let X = dx + tx
+        let Y = dy + ty
+        let rx0 = X.max(bx + tx)
+        let ry0 = Y.max(by + ty)
+        let rx1 = (X + dw).min(bx + tx + bw)
+        let ry1 = (Y + dh).min(by + ty + bh)
+        let vx0 = rx0.max(cx0).max(0)
+        let vy0 = ry0.max(cy0).max(0)
+        let vx1 = rx1.min(cx1).min(width)
+        let vy1 = ry1.min(cy1).min(height)
+        if vx0 >= vx1 || vy0 >= vy1 {
+            return
+        }
+        var k = 0
+        let maxK = img.levels()
+        while k < maxK && (img.width >> (k + 1)) >= dw && (img.height >> (k + 1)) >= dh {
+            k += 1
+        }
+        let src = img.level(k)
+        let sw = src.width
+        let sh = src.height
+        let stepX = Double(sw) / Double(dw)
+        let stepY = Double(sh) / Double(dh)
+        let fxStep = Int(stepX * 65536.0)
+        let rr = radius.min(Double(rx1 - rx0) / 2.0).min(Double(ry1 - ry0) / 2.0)
+        let side = if rr >= 0.5 { Int(rr.ceil()) } else { 0 }
+        let u0 = Int(((Double(vx0) + 0.5 - Double(X)) * stepX - 0.5) * 65536.0)
+        unsafe {
+            var y = vy0
+            while y < vy1 {
+                let vy = (Double(y) + 0.5 - Double(Y)) * stepY - 0.5
+                var y0 = 0
+                var wy = 0
+                if vy > 0.0 {
+                    let f = vy.floor()
+                    y0 = Int(f)
+                    wy = Int((vy - f) * 256.0)
+                }
+                var y1 = y0 + 1
+                if y0 >= sh - 1 {
+                    y0 = sh - 1
+                    y1 = sh - 1
+                    wy = 0
+                }
+                let r0 = src.addr + 4 * sw * y0
+                let r1 = src.addr + 4 * sw * y1
+                var qy = -1.0
+                if side > 0 {
+                    if y < ry0 + side {
+                        qy = rr - (Double(y) + 0.5 - Double(ry0))
+                    } else if y >= ry1 - side {
+                        qy = rr - (Double(ry1) - Double(y) - 0.5)
+                    }
+                }
+                let lx = rx0 + side
+                let rx = rx1 - side
+                var u = u0
+                var d = base + y * stride + 4 * vx0
+                var x = vx0
+                while x < vx1 {
+                    var ix = 0
+                    var fx = 0
+                    if u > 0 {
+                        ix = u >> 16
+                        fx = (u >> 8) & 255
+                    }
+                    var ix1 = ix + 1
+                    if ix >= sw - 1 {
+                        ix = sw - 1
+                        ix1 = sw - 1
+                        fx = 0
+                    }
+                    var px = 0
+                    if fx == 0 {
+                        px = ld32(r0 + 4 * ix)
+                        if wy != 0 {
+                            px = lerpPx(px, ld32(r1 + 4 * ix), wy)
+                        }
+                    } else {
+                        px = lerpPx(ld32(r0 + 4 * ix), ld32(r0 + 4 * ix1), fx)
+                        if wy != 0 {
+                            px = lerpPx(px, lerpPx(ld32(r1 + 4 * ix), ld32(r1 + 4 * ix1), fx), wy)
+                        }
+                    }
+                    if bgra {
+                        px = (px & 0xff00ff00) | ((px & 0xff) << 16) | ((px >> 16) & 0xff)
+                    }
+                    if qy > -1.0 && (x < lx || x >= rx) {
+                        let qx = if x < lx { rr - (Double(x) + 0.5 - Double(rx0)) } else { rr - (Double(rx1) - Double(x) - 0.5) }
+                        let sd = cornerSd(qx, qy, rr)
+                        let cov = Int(((0.5 - sd).clamp(0.0, 1.0)) * 255.0 + 0.5)
+                        if cov < 255 {
+                            px = scalePx(px, cov)
+                        }
+                    }
+                    let a = px >> 24
+                    if a == 255 {
+                        st32(d, px)
+                    } else if a != 0 {
+                        st32(d, overPx(px, ld32(d)))
+                    }
+                    u += fxStep
+                    d += 4
+                    x += 1
+                }
+                y += 1
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- snapshots
+
+    /// The surface as a PNG (RGBA, not premultiplied), for looking at a test's result.
+    public fun toPng() -> [UInt8] {
+        var raw: [UInt8] = []
+        for y in 0..<height {
+            raw.append(0)
+            for x in 0..<width {
+                let c = at(x, y)
+                raw.append(UInt8((c >> 16) & 255))
+                raw.append(UInt8((c >> 8) & 255))
+                raw.append(UInt8(c & 255))
+                raw.append(UInt8((c >> 24) & 255))
+            }
+        }
+        var out: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        var ihdr: [UInt8] = []
+        pushBe32(&ihdr, width)
+        pushBe32(&ihdr, height)
+        ihdr.append(8)
+        ihdr.append(6)
+        ihdr.append(0)
+        ihdr.append(0)
+        ihdr.append(0)
+        pngChunk(&out, "IHDR", ihdr)
+        pngChunk(&out, "IDAT", compress.zlibCompress(raw))
+        pngChunk(&out, "IEND", [])
+        out
+    }
+}
+
+fun pushBe32(inout b: [UInt8], v: Int) {
+    b.append(UInt8((v >> 24) & 255))
+    b.append(UInt8((v >> 16) & 255))
+    b.append(UInt8((v >> 8) & 255))
+    b.append(UInt8(v & 255))
+}
+
+fun pngChunk(inout out: [UInt8], kind: String, data: [UInt8]) {
+    pushBe32(&out, data.count)
+    var body: [UInt8] = []
+    for c in kind.bytes() {
+        body.append(c)
+    }
+    for d in data {
+        body.append(d)
+    }
+    for c in body {
+        out.append(c)
+    }
+    pushBe32(&out, Int(compress.crc32(body)))
+}
