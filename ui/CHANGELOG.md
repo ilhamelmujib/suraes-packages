@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Date and time pickers**: `ui.dateField(value)` shows a day ("YYYY-MM-DD") in a box; a tap
+  opens a calendar of its month (this month when empty; weeks from Monday; today in the accent
+  colour) with arrows to the months around it, and the day tapped comes to `onChange`.
+  `ui.timeField(value, step:)` opens a picker of the hour and the minute (arrows up and down,
+  round the clock), Cancel and OK, and gives "HH:MM". The runtime runs both dialogs.
+- **Search**: `ui.searchBar(query, suggestions:, onPick:, onSubmit:)`: a rounded bar with a
+  magnifier and, while there is a query, a cross that clears it; suggestions listed under it.
+- **Autocomplete**: `ui.autocomplete(value, options)` lists under the field the options that
+  hold what is typed (any case, at most `limit`, none once one is typed out); the field keeps
+  its focus. The list sits under the field, not floating over the screen.
+- A field with `style` "bare" paints no edge of its own (the search bar's).
 - **Sliders**: `ui.slider(value, min:, max:, step:)` and `ui.rangeSlider(low, high, …)`: drag a
   knob or tap the track (a range slider moves the knob nearer the finger). A `Drag` now says
   where the finger is in the view (`x`, `y`) and the view's size (`w`, `h`), and a tap that

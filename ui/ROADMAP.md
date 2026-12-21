@@ -119,9 +119,9 @@ plan below): done, W1 to W4.
 | `slider`, range slider | a value on a track | Slider, RangeSlider / Slider, RangeSlider / Slider | done: `slider`, `rangeSlider` |
 | `stepper` | minus and plus around a number | (custom) / (custom) / Stepper | done |
 | `select` | pick one from a list that drops down | DropdownButton, DropdownMenu / ExposedDropdownMenuBox / Picker(.menu) | done: `dropdown` (`select` is a word of the language) |
-| `datePicker`, `timePicker` | calendar and clock | showDatePicker, showTimePicker / DatePicker, TimePicker / DatePicker | W2 |
-| `searchBar` | a search field with suggestions | SearchBar, SearchAnchor / SearchBar / searchable | W2 |
-| `autocomplete` | a field that suggests as you type | Autocomplete / (ExposedDropdownMenu) / searchSuggestions | W2 |
+| `datePicker`, `timePicker` | calendar and clock | showDatePicker, showTimePicker / DatePicker, TimePicker / DatePicker | done: `dateField` (a calendar, weeks from Monday), `timeField` (hour and minute) |
+| `searchBar` | a search field with suggestions | SearchBar, SearchAnchor / SearchBar / searchable | done |
+| `autocomplete` | a field that suggests as you type | Autocomplete / (ExposedDropdownMenu) / searchSuggestions | done (the list shows under the field, not floating) |
 | `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | done: `chip` (pick, tick, remove); put them in a `wrap` |
 | `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | done |
 | validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | done: `formField` shows an error (red edge, text) or help under a field; the checks are the app's |
@@ -237,7 +237,7 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 4. Photo picker and camera.
 5. Deep links (universal links, app links), state restoration.
 6. Biometrics, location.
-7. Widgets W2: every input a form needs, menus, and the ways to show state.
+7. Widgets W2: every input a form needs, menus, and the ways to show state. (Done: W2 is complete.)
 
 ### Phase 3: show that suraes is ahead
 
@@ -262,7 +262,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 57 | 0 | 3 | 13 | 7 | 3 |
+| 60 | 0 | 0 | 13 | 7 | 3 |
 
 ## Sources
 
