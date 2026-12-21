@@ -69,7 +69,7 @@ plan below): done, W1 to W4.
 | `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
 | `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | W1 |
 | `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | W1 |
-| row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | W1 |
+| row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | partial: stretch and center; top, bottom and baseline W1 |
 | `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | W1 |
 | `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | W1 |
 | horizontal `list` | sideways scrolling rows (carousels of cards); `hscroll` is done, a lazy one is still to come | ListView horizontal / LazyRow / ScrollView(.horizontal) | W1 |
@@ -98,7 +98,7 @@ plan below): done, W1 to W4.
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `button` | text button, filled with `bg` | TextButton, FilledButton / Button / Button | done |
-| button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | W1 |
+| button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | done |
 | `iconButton` | a tappable icon | IconButton / IconButton / Button(Image) | done |
 | `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | W1 |
 | `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | W2 |
@@ -162,7 +162,7 @@ plan below): done, W1 to W4.
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | pull to refresh | `onRefresh` on `scroll` and `list` | RefreshIndicator / PullToRefreshBox / refreshable | done |
-| `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | W1 |
+| `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
 | reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | W3 |
 | infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | W1 |
 | `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | W4 |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress` and borders are done).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem` and borders are done; `fab` waits for `stack`).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

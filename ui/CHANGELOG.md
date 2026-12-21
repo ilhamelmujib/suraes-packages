@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Button styles**: `ui.button` takes `style` ("text", the default and the look it had;
+  "filled"; "tonal"; "outlined"), `icon` (shown before the text) and `enabled` (false: dimmed,
+  taps and screen readers' presses do nothing, read as "unavailable"), and `radius`.
+- **List rows**: `ui.listItem(title, subtitle:, leading:, trailing:, onTap:)`: a title, a
+  quieter subtitle, and an icon or avatar and an end part, centred across the row; with
+  `onTap` the row is pressable and read as one button.
+- **Row alignment**: `row(align="center")` keeps every child at its own height, centred,
+  instead of stretching columns and rows to the row's height.
 - **Badges**: `ui.badge(child, count:, dot:, label:, color:)` puts a count ("99+" past 99)
   or a dot in a pill on the top right corner of `child`, inside the box it lays out (on an
   icon button, on the glyph's corner, and the button keeps its size). A screen reader says it
