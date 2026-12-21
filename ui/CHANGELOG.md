@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Fixed: files in `assets/` never reached a phone.** The packager (`tools/app`) now copies the
+  project's `assets/` into the iOS app, the APK and the AAB (hidden files left out; a symbolic
+  link or a name the bundle uses itself is an error), so `ui.asset` and `useFont` find them.
+  Checked by building an app with nested files, a name with a space and a 5 MB file, and
+  comparing the bytes in the `.app` and the APK; not run on a simulator or an emulator, and
+  the AAB was not built (no `bundletool` here).
+- **Fixed: back would leave the app on Android 16.** An app that targets API 36 is not sent the
+  back key there; the manifest now opts out of that (`enableOnBackInvokedCallback="false"`), so
+  back closes the keyboard, a dialog or a screen first again. Not yet seen on an Android 16
+  emulator.
 - **The basics (W6)**, found missing next to Flutter, Compose Multiplatform and React Native
   (see ROADMAP.md). `text` takes `align`, `maxLines` (cut with an ellipsis, never inside a
   character; a screen reader still reads all of it), `lineHeight`, `italic`, `underline` and

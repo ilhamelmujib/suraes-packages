@@ -30,6 +30,11 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
 
 Output goes to `<project>/build/app/{ios-sim,ios-device,android}`.
 
+The project's `assets/` folder goes into every phone build: into the `.app` (what `ui.asset` and
+`useFont` read there) and as the APK's and the AAB's `assets/`. Hidden files and folders (a name
+starting with a dot) are left out; a symbolic link, and on iOS a name the packager uses itself
+at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a message.
+
 * **iOS simulator**: `suraes build --target aarch64-ios-sim`, an `Info.plist` made from the
   config, ad-hoc `codesign`. `run` uses only simulators named `suraes-*`
   (`suraes-app` is created when missing) and streams the app's console unless `--detach`.
@@ -60,7 +65,8 @@ Output goes to `<project>/build/app/{ios-sim,ios-device,android}`.
 * **Android**: one `libsuraesui.so` per ABI (`suraes build --lib --target ...-android`),
   stripped with the NDK's `llvm-strip`; a generated manifest (NativeActivity,
   `hasCode=false`); `aapt2 link`; the libraries added uncompressed; `zipalign -P 16`;
-  `apksigner`. Debug builds make `build/app/debug.keystore` themselves (password `android`) and are
+  `apksigner`. The manifest sets `android:enableOnBackInvokedCallback="false"`: with target SDK
+  36, Android 16 otherwise takes the back key before the app sees it and leaves the screen. Debug builds make `build/app/debug.keystore` themselves (password `android`) and are
   debuggable. Release builds read the keystore path and alias from the config and the
   passwords from the environment (`SURAES_KEYSTORE_PASS`, and `SURAES_KEY_PASS` when the
   key has its own; the variable names can be changed in the config). Passwords are never stored.

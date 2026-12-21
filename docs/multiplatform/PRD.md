@@ -100,8 +100,8 @@ Found by reading and running the packager, not from the roadmap (which lists non
 
 | # | Blocker | Evidence | Package |
 |---|---|---|---|
-| 1 | **Files in `assets/` never reach a phone.** `ui.asset(...)` and `useFont(...)` find nothing there | nothing in `ui/tools/app/src` copies `assets/`; an app built with `assets/marker.txt` had no such file in its `.app` or APK | WP-01 |
-| 2 | **Back leaves the app on Android 16.** With target SDK 36 the system takes the back key before native code sees it and finishes the activity | AOSP `ViewRootImpl.NativePreImeInputStage`; our only handling is key code 4 in `ui/src/android.sur`; the manifest does not opt out | WP-02 |
+| 1 | ~~**Files in `assets/` never reach a phone.**~~ Packaged since 22 December (headless check of the `.app` and the APK); still to be seen on a simulator and an emulator | the packager copied nothing from `assets/` | WP-01 |
+| 2 | **Back leaves the app on Android 16.** With target SDK 36 the system takes the back key before native code sees it. The manifest opts out since 22 December; not yet seen on an emulator | AOSP `ViewRootImpl.NativePreImeInputStage`; our only handling is key code 4 in `ui/src/android.sur` | WP-02 |
 | 3 | **Hot reload takes 8 s, not under one.** Each save compiles the whole `ui` package again | measured, median 8.1 s, quiet machine | WP-03 |
 | 4 | **There is no way to the App Store.** No `.ipa`, no 1024 px icon or asset catalog, no privacy manifest, no upload step | `buildIos` in `ui/tools/app/src/main.sur` | WP-06 |
 | 5 | **The Play bundle has never been built.** `bundletool` was not installed where it was written | the packager's README | WP-07 |
