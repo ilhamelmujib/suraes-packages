@@ -69,7 +69,7 @@ plan below): done, W1 to W4.
 | `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
 | `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done by alignment and margin (`positioned`); free x, y offsets still to come |
 | `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | W1 |
-| row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | partial: stretch and center; top, bottom and baseline W1 |
+| row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | partial: stretch, center, top and bottom; baseline W1 |
 | `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | done |
 | `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | `grid` done (fixed or adaptive); the lazy grid W1 |
 | horizontal `list` | sideways scrolling rows (carousels of cards); `hscroll` is done, a lazy one is still to come | ListView horizontal / LazyRow / ScrollView(.horizontal) | W1 |
@@ -83,7 +83,7 @@ plan below): done, W1 to W4.
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `bg`, `radius` | background and round corners | Container, ClipRRect / background, clip / background, clipShape | done |
-| `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | partial: `border` on columns and rows; shadow and gradient W1 |
+| `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | done: `border`, `shadow` and two-colour linear `gradient` on columns and rows |
 | `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | W1 |
 | `icon` | an icon from a bundled icon font (Material Symbols, Apache 2.0) | Icon / Icon / Image(systemName:) | done: 126 icons; `tools/icons/make.py` adds more |
 | `divider` | a thin line | Divider / HorizontalDivider / Divider | done |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid` and borders are done).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows and gradients are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

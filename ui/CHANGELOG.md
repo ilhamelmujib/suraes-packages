@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Shadows**: `column`, `row` and `card` take `shadow` (points of depth): a soft shadow, a
+  little lower than the box, lighter in the dark theme. A raised card has no border. A fab
+  has a shadow. Repaints reach as far as shadows do, so a shadow that changes or moves
+  leaves nothing behind.
+- **Gradients**: `column` and `row` take `gradient`, made with `ui.gradient(from, to,
+  across:)` (colours or roles): top to bottom, or left to right, with rounded corners.
+- **Row alignment**: `row(align: "top" | "bottom")` keeps every child at its own height at the
+  top or bottom of the row. `card` takes `flex`, to share a row.
 - **Wrap**: `ui.wrap(children, gap:, runGap:)` lays children side by side at their own width
   and goes on to a new line when one is full; a row or column in it is only as wide as what
   is in it, so a chip built as a row stays a chip.
