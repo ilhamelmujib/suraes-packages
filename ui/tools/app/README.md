@@ -99,7 +99,8 @@ Everything is optional; defaults come from `[package]`.
     key-pass-env = "SURAES_KEY_PASS"
 
     [app.permissions]             # what ui.askPermission asks for, with the reason iOS shows
-    camera = "To scan receipts"   # also microphone, location, photos, contacts, notifications
+    camera = "To scan receipts"   # also microphone, location, photos, contacts, notifications,
+                                  # biometrics (the Face ID reason for ui.authenticate)
 
     [app.links]
     schemes = ["helpdesk"]        # helpdesk://note/7 opens the app at the screen `note`

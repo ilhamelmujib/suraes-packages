@@ -243,7 +243,9 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    grid of the runtime's own over MediaStore; to be run on the phones.)
 5. Deep links (universal links, app links), state restoration. (Written: `openLink`,
    `onLink`, `[app.links]`, `stateText`/`restoreState`; to be run on the phones.)
-6. Biometrics, location.
+6. Biometrics, location. (Written: `authenticate`, `canAuthenticate`, `locate`; to be run on
+   the phones. On Android the owner check is the screen-lock confirmation read back through a
+   Keystore key, and the location is the newest fix the system has.)
 7. Widgets W2: every input a form needs, menus, and the ways to show state. (Done: W2 is complete.)
 
 ### Phase 3: show that suraes is ahead

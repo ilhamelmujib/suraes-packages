@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Device owner**: `ui.canAuthenticate()` and `ui.authenticate(reason) { r -> }`: Face ID,
+  Touch ID or the passcode through LocalAuthentication on iOS and macOS; on Android the
+  screen-lock confirmation, read back through a Keystore key bound to the owner's
+  confirmation for 3 seconds. The app tool's `[app.permissions] biometrics` writes
+  `NSFaceIDUsageDescription`. Not yet run on a phone.
+- **Location**: `ui.locate { l -> }` (module `geo`): a fresh CoreLocation fix on iOS and
+  macOS; the newest known fix on Android, with its age. Not yet run on a phone.
 - **Photos**: `ui.pickPhoto { path -> }` and `ui.takePhoto { path -> }` give a JPEG file,
   upright and at most `maxSize` pixels on its longer side. iOS through
   `UIImagePickerController` (library and camera); Android's camera through
