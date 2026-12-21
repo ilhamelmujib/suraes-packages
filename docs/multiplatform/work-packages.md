@@ -9,30 +9,34 @@ when the code says otherwise, and say so in the commit. *Needs* names what you c
 
 **Size:** S is one sitting, M a few, L many, with a review in between.
 
-| ID | Package | For | Size | Depends on | Needs |
-|---|---|---|---|---|---|
-| [WP-01](#wp-01-assets-in-phone-builds) | Assets in phone builds | alpha | S | | |
-| [WP-02](#wp-02-back-on-android-16) | Back on Android 16 | alpha | S | | an API 36 emulator |
-| [WP-03](#wp-03-hot-reload-under-two-seconds) | Hot reload under two seconds | alpha | L | | the compiler session |
-| [WP-04](#wp-04-the-device-session) | The device session | alpha | M | 01, 02 | **decision 2**, two phones |
-| [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | |
-| [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account |
-| [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account |
-| [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | **decision 5** |
-| [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session |
-| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | GitHub Actions working again |
-| [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | |
-| [WP-12](#wp-12-accessibility) | Accessibility | beta | L | 04 | two phones |
-| [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | |
-| [WP-14](#wp-14-phone-services-w8) | Phone services (W8) | 1.0, in part | L | 13 | phones |
-| [WP-15](#wp-15-macos-distribution) | macOS distribution | 1.0 | M | 01 | **decision 1**, an Apple account |
-| [WP-16](#wp-16-a-stable-api) | A stable API | 1.0 | M | beta | the owner's review |
-| [WP-17](#wp-17-reaching-the-system-from-an-app) | Reaching the system from an app | 1.0 | M | 16 | |
-| [WP-18](#wp-18-android-callbacks-and-push) | Android callbacks and push | after 1.0 | L | 07 | **decision 4** |
-| [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** |
-| [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** |
-| [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | |
-| [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | |
+**Status** says what is in the code today. A package is *done* only when every line of its
+*Done when* is ticked; *started* means some of the code is in but the checks are not finished.
+Whoever changes a status updates this table and the block in the same commit.
+
+| ID | Package | For | Size | Depends on | Needs | Status |
+|---|---|---|---|---|---|---|
+| [WP-01](#wp-01-assets-in-phone-builds) | Assets in phone builds | alpha | S | | | started (2e785d1) |
+| [WP-02](#wp-02-back-on-android-16) | Back on Android 16 | alpha | S | | an API 36 emulator | started (2e785d1) |
+| [WP-03](#wp-03-hot-reload-under-two-seconds) | Hot reload under two seconds | alpha | L | | the compiler session | not started |
+| [WP-04](#wp-04-the-device-session) | The device session | alpha | M | 01, 02 | **decision 2**, two phones | not started |
+| [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | | not started |
+| [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | not started |
+| [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | not started |
+| [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | **decision 5** | not started |
+| [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session | not started |
+| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | GitHub Actions working again | not started |
+| [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | not started |
+| [WP-12](#wp-12-accessibility) | Accessibility | beta | L | 04 | two phones | not started |
+| [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | | not started |
+| [WP-14](#wp-14-phone-services-w8) | Phone services (W8) | 1.0, in part | L | 13 | phones | not started |
+| [WP-15](#wp-15-macos-distribution) | macOS distribution | 1.0 | M | 01 | **decision 1**, an Apple account | not started |
+| [WP-16](#wp-16-a-stable-api) | A stable API | 1.0 | M | beta | the owner's review | not started |
+| [WP-17](#wp-17-reaching-the-system-from-an-app) | Reaching the system from an app | 1.0 | M | 16 | | not started |
+| [WP-18](#wp-18-android-callbacks-and-push) | Android callbacks and push | after 1.0 | L | 07 | **decision 4** | not started |
+| [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** | not started |
+| [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** | not started |
+| [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | not started |
+| [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | | not started |
 
 ---
 
@@ -63,6 +67,14 @@ hosts, including a file added while `dev` runs.
 
 **Risk.** Low.
 
+**Status, 22 December (2e785d1).** Done in the packager: `stageAssets` in `tools/app/src/main.sur`
+(iOS app, iOS dev host, APK through `aapt2 -A`, AAB) and `assetPlan`/`iosReservedNames` in
+`appcore/gen.sur`, with the test `assetsAreChosenForPackaging`. Checked: an app with a nested file,
+a name with a space and a 5 MB file gave the same bytes in the `.app` and the APK, hidden files left
+out, `zipalign -P 16` passes. **Still open:** the AAB was not built (no `bundletool`); not seen on a
+simulator or an emulator; files changed while `dev` runs are not sent (the host has the files of
+its start); symbolic links are refused rather than followed when they stay inside `assets/`.
+
 ---
 
 ## WP-02: Back on Android 16
@@ -91,6 +103,11 @@ documentation; **first see it happen** on an API 36 emulator.
 - [ ] The notes of the run (what was pressed, what happened) are in the commit or its issue.
 
 **Risk.** The opt-out may not work in this path. If so, raise decision 4 at once.
+
+**Status, 22 December (2e785d1).** The manifest sets `android:enableOnBackInvokedCallback="false"`
+(`androidManifest` in `appcore/gen.sur`, test `backStillReachesTheAppOnAndroid16`); `aapt2 dump`
+shows it in the built APK. **Still open:** the emulator runs of the *Done when* list; nothing in
+`ui/src/android.sur` changed.
 
 ---
 
