@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Checked with suraes 0.7 (the whole suite and the examples pass): `suraes = ">=0.6, <0.8"`.
+- `markdown.parse(s)` gives the document's tree (`Doc`), for showing Markdown some other way
+  than as HTML (the ui package's `markdownView` does).
+
 Faster, with the same output: a render takes 2.6 times less time on docs, 3 times less on
 inline-heavy text and 2 times less on small documents (docs 130 KB: 1.5 ms to 0.57 ms;
 inline 146 KB: 3.2 ms to 1.07 ms; 174 bytes: 3.9 µs to 1.9 µs), which puts it ahead of comrak

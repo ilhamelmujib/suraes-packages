@@ -45,6 +45,7 @@ fun main() {
 |---|---|
 | `markdown.toHtml(s, options=)` | the HTML of the Markdown text `s` |
 | `markdown.renderTo(&out, s, options=)` | the same, added to a `[UInt8]` buffer: a page made of several pieces, or a buffer used again |
+| `markdown.parse(s, options=)` | the document's tree (`Doc`), to show it some other way than as HTML: the ui package's `markdownView` walks it |
 | `markdown.Options(gfm=true, safe=false)` | `gfm=false` for plain CommonMark; `safe=true` for text you do not trust |
 
 ### GitHub's extensions
