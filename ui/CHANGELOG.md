@@ -4,8 +4,9 @@
 
 - **Views that come in**: `ui.appear(child, from:, duration:)` fades a view in the first time it
   shows, or fades it while it slides in ("up", "down", "left", "right") or grows ("scale"); one
-  that goes and comes back comes in again. Going out is animated for dialogs and sheets only,
-  so far.
+  that goes and comes back comes in again. With `to:` it also goes out when it leaves the tree
+  (fades, slides or shrinks), painted where it was last over what is there now and taking no
+  taps; the space it took closes at once.
 - **Lazy grid**: `ui.lazyGrid(count, columns:, itemHeight:, gap:) { i -> … }` builds only the
   rows in view, however many cells there are.
 - **Baseline rows**: `row(align: "baseline")` puts texts of different sizes on one baseline and

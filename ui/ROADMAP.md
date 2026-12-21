@@ -177,7 +177,7 @@ plan below): done, W1 to W4.
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | animated values | a size, color or position that eases to its new value (`animated`, `mixColor`) | AnimatedContainer, TweenAnimationBuilder / animate*AsState / withAnimation | done |
-| enter and leave | fade and slide in and out | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | partial: dialogs and sheets in and out; any view in (`appear`); any view out W1 |
+| enter and leave | fade and slide in and out | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | done: dialogs and sheets in and out; any view in and out (`appear(from:, to:)`) |
 | shared element | a picture that flies from a list to its detail | Hero / SharedTransitionLayout / matchedGeometryEffect | W3 |
 | long press, double tap | more gestures (`pressable`) | GestureDetector / combinedClickable / onLongPressGesture | done |
 | drag | move things with a finger (`draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
@@ -212,7 +212,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
 2. Safe areas, the keyboard pushing content up, edge-to-edge on Android 15 and 16 (done: the
    insets come from the window, the focused field scrolls into view, target SDK 36).
 3. Animations: animated values, enter and leave transitions (dialogs, sheets, the switch) (done;
-   enter for any view is done in W1 (`appear`); leave for any view is still in W1).
+   enter and leave for any view are done in W1 (`appear`)).
 4. Gestures: long press, swipe to dismiss, horizontal drag and scrolling (done; a lazy sideways
    list and buttons behind a swiped row are done in W1).
 5. Theming: light and dark mode, the system's text size (done: colour roles and light/dark
