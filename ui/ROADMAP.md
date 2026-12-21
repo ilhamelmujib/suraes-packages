@@ -91,7 +91,7 @@ plan below): done, W1 to W4.
 | `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |
 | `badge` | a count or dot on an icon | Badge / Badge / badge() | done |
 | theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | done: colour roles, light and dark, accent, system text size, text styles |
-| `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | W4 |
+| `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | done: `drawing` with a `Pen` (lines, polylines, rectangles, circles, filled polygons, arcs, wedges, text) |
 
 ### Buttons and actions
 
@@ -125,7 +125,7 @@ plan below): done, W1 to W4.
 | `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | done: `chip` (pick, tick, remove); put them in a `wrap` |
 | `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | done |
 | validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | done: `formField` shows an error (red edge, text) or help under a field; the checks are the app's |
-| `colorPicker` | pick a color | (package) / (custom) / ColorPicker | W4 |
+| `colorPicker` | pick a color | (package) / (custom) / ColorPicker | done (swatches; no free hue picker yet) |
 
 ### Showing state
 
@@ -137,7 +137,7 @@ plan below): done, W1 to W4.
 | snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | done: `snackbar` |
 | `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | done: `skeleton`, `skeletonItem` (still grey, no shimmer yet) |
 | `tooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | done: on a long press |
-| `gauge` | a value on a dial | (package) / (custom) / Gauge | W4 |
+| `gauge` | a value on a dial | (package) / (custom) / Gauge | done |
 | empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | done: `emptyState`, `errorState` |
 
 ### Navigation
@@ -168,7 +168,7 @@ plan below): done, W1 to W4.
 | `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | W4 |
 | `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | W4 |
 | `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | W4 |
-| `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | W4 |
+| `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `lineChart`, `barChart`, `pieChart` (no touch to read a value yet) |
 | `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | done (pinch, pan when zoomed, double tap; on devices once tested) |
 | `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch, not yet after a trackpad scroll) |
 
@@ -263,7 +263,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 73 | 0 | 0 | 0 | 7 | 3 |
+| 77 | 0 | 0 | 0 | 3 | 3 |
 
 ## Sources
 

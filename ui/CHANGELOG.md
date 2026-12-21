@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Drawing**: `ui.drawing(height:) { p -> }`: the `Pen` draws lines, polylines, rectangles,
+  circles, filled polygons, arcs, wedges and text in the drawing's box, in theme colours or
+  codes. The canvas fills polygons smoothed at their edges (`Canvas.polygon`, with the glyph
+  rasterizer's coverage: `font.polygonCoverage`). A drawing is painted again with the screen.
+- **Charts**: `ui.lineChart(series, labels:, names:)`, `ui.barChart(values, labels:)` and
+  `ui.pieChart(values, labels:, donut:)`, with round values up the side, labels that are
+  thinned to fit, and a key; a screen reader reads each label and value.
+- **Gauge**: `ui.gauge(value, min:, max:, title:, unit:)`: a three-quarter dial.
+- **Colour picker**: `ui.colorPicker(selected) { code -> }`: swatches (20 by default), the
+  chosen one ringed and ticked.
 - **Pinch and rotate**: `ui.pinchable(child) { p -> }` gets two-finger gestures (`Pinch`: start,
   move, end; `scale`, `turn` in radians clockwise, `dx`, `dy`, and the point between the
   fingers). The platforms now pass a second finger (Android pointers, iOS multiple touches)
