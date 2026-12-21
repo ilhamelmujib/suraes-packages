@@ -180,8 +180,8 @@ plan below): done, W1 to W5.
 | `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
 | reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `reorderableList` (by a handle; scrolls at the edges; a screen reader moves rows with the handles) |
 | infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `list(onEnd:)` |
-| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `richText` (bold, sizes, colours, highlight, underline, strikethrough, links; no italic face; links not yet reachable one by one with a screen reader), `selectableText` (copies all of it; no range selection yet), clipboard on all three systems |
-| `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | done (emphasis shown plain, pictures as their description) |
+| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `richText` (bold, sizes, colours, highlight, underline, strikethrough, links; italic made from the upright font; links not yet reachable one by one with a screen reader), `selectableText` (copies all of it; no range selection yet), clipboard on all three systems |
+| `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | done (pictures as their description) |
 | `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | done (sorts numbers as numbers; built whole, not lazily) |
 | `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `lineChart`, `barChart` (a finger reads them with `onPick`), `pieChart` |
 | `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | done (pinch, pan when zoomed, double tap; on devices once tested) |
@@ -198,6 +198,68 @@ plan below): done, W1 to W5.
 | drag | move things with a finger (`draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
 | pinch, rotate | two fingers | ScaleGestureDetector / transformable / MagnifyGesture, RotateGesture | done: `pinchable` (two fingers on Android and iOS, the trackpad on macOS; not yet run on a device) |
 | haptics | a tap felt | HapticFeedback / HapticFeedback / sensoryFeedback | done: `haptic` (not yet run on a phone) |
+
+## What was still missing (22 December 2026)
+
+The catalog above counts widgets, and it is complete. This second look went through what the
+others document today (Flutter's widget catalog and its 3.41 to 3.50 releases, Compose
+Multiplatform 1.11, React Native's components and the Expo SDK 58 module list) and searched
+this package's source for each. What was missing is mostly not widgets, but what the widgets can be told to
+do, and services of the phone.
+
+### W6: the basics (done)
+
+| suraes | What it is | Flutter / Compose / React Native |
+|---|---|---|
+| `text(align:, maxLines:, lineHeight:)` | lines at the start, middle or end; cut with an ellipsis; spaced | textAlign, maxLines + overflow, height / textAlign, maxLines, lineHeight / textAlign, numberOfLines, lineHeight |
+| `text(italic:, underline:, strike:)`, `span(italic:)` | leaning letters (made from the upright font), lines; `markdownView` shows emphasis | TextStyle / SpanStyle / fontStyle, textDecorationLine |
+| `field(autofocus:, ref:, onFocus:)`, `fieldRef` | the focus given, moved and heard of; Tab and a "next" return key go on by themselves | FocusNode / FocusRequester / ref.focus(), onFocus, onBlur |
+| `field(maxLength:, filter:, enabled:)` | a limit, a shape for what is typed, turned off | maxLength, inputFormatters, enabled / InputTransformation, enabled / maxLength, editable |
+| `scrollRef`, `onScroll` | scroll to a place, a row or the end; hear where it is | ScrollController / LazyListState / scrollTo, onScroll |
+| `adaptive` | a view built for the width it gets | LayoutBuilder / BoxWithConstraints / useWindowDimensions, onLayout |
+| `interceptBack` | ask before a screen is left | PopScope / BackHandler / BackHandler |
+| `after`, `every` | timers on the UI thread | Timer / LaunchedEffect + delay / setTimeout, setInterval |
+
+### W7: views and gestures (next)
+
+| What it is | Flutter / Compose / React Native |
+|---|---|
+| a sheet dragged down to close, and resting at heights in between | DraggableScrollableSheet / ModalBottomSheet / (library) |
+| selecting a range of text by finger, with handles and a menu, in fields and in `selectableText` | SelectionArea / SelectionContainer / selectable |
+| drag and drop from one view to another | Draggable, DragTarget / dragAndDropSource, dragAndDropTarget / (library) |
+| a date range; a wheel picker | showDateRangePicker, CupertinoPicker / DateRangePicker / (library) |
+| rows that move when a list changes | AnimatedList / animateItem / LayoutAnimation |
+| blur behind a view, clipping to a shape, gradients of more colours and round ones | BackdropFilter, ClipPath, RadialGradient / blur, clip, Brush / expo-blur, masked-view, expo-linear-gradient |
+| the app's own fonts; letter spacing | fonts, letterSpacing / FontFamily, letterSpacing / expo-font, letterSpacing |
+| mouse hover, cursors, keyboard shortcuts, moving through every control with the keyboard | MouseRegion, Shortcuts, FocusTraversalGroup / hoverable, onKeyEvent / (Pressable hover) |
+| less motion when the system asks for it; saying a change aloud | disableAnimations, SemanticsService / (platform), liveRegion / AccessibilityInfo |
+
+### W8: services of the phone
+
+Each is a function that calls the system from suraes. What Android offers only to Java
+subclasses stays out until there is a way without Java, as for the ones in phase 2.
+
+| What it is | Flutter / React Native |
+|---|---|
+| the app going to the background and back | AppLifecycleListener / AppState |
+| online or not, and over what | connectivity_plus / expo-network |
+| the device, the app's version, the battery | device_info_plus, package_info_plus / expo-device, expo-application, expo-battery |
+| keep the screen on; lock the orientation; the status bar's style | wakelock_plus, SystemChrome / expo-keep-awake, expo-screen-orientation, expo-status-bar |
+| pick a file, save a file | file_picker / expo-document-picker |
+| play and record sound; text read aloud | just_audio, flutter_tts / expo-audio, expo-speech |
+| motion sensors | sensors_plus / expo-sensors |
+| contacts, calendar, printing, asking for a review | (plugins) / expo-contacts, expo-calendar, expo-print, expo-store-review |
+
+### W9: every language
+
+| What it is | Flutter / Compose / React Native |
+|---|---|
+| the system's language and region; texts by language, with plurals | flutter_localizations, intl / stringResource, pluralStringResource / expo-localization |
+| numbers, money and dates as the region writes them; the week's first day in `dateField` | intl / (platform) / Intl |
+| rows from the right for right-to-left apps, the caret in right-to-left fields; Indic scripts | Directionality / LayoutDirection / I18nManager |
+
+Still out of scope: a web view, maps, video, and home screen widgets (written in Swift and
+Kotlin by the others too).
 
 ### Out of scope
 
@@ -293,6 +355,9 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    a signature pad, calendar, timeline, tree, pagination, breadcrumbs, avatar group, chat,
    kanban, countdown. (Done: W5 is complete.)
 
+6. What the second look found missing (see above): W6, the basics (done), then W7 views and
+   gestures, W8 services of the phone, W9 every language.
+
 ## Counts
 
 Rows of the catalog (a row may hold several related widgets):
@@ -301,8 +366,14 @@ Rows of the catalog (a row may hold several related widgets):
 |---|---|---|---|---|---|---|
 | 96 | 0 | 0 | 0 | 0 | 0 | 0 |
 
+The rows of W6 to W9 are apart from these: W6 is done (8 of 8), W7 to W9 are not started.
+
 ## Sources
 
+- [Flutter widget catalog](https://docs.flutter.dev/ui/widgets), [What's new in Flutter 3.50](https://flutter.dev/blog/whats-new-in-flutter-3-50) (and 3.41, 3.44, 3.47)
+- [What's new in Compose Multiplatform 1.11](https://kotlinlang.org/docs/multiplatform/whats-new-compose-111.html)
+- [React Native's components and APIs](https://reactnative.dev/docs/components-and-apis), [React Native 0.86](https://reactnative.dev/blog/2026/06/11/react-native-0.86)
+- [Expo SDK reference, version 58](https://docs.expo.dev/versions/v58.0.0/)
 - [Flutter & Dart's 2026 roadmap](https://flutter.dev/blog/flutter-darts-2026-roadmap) (February 2026)
 - [What's new in Compose Multiplatform, droidcon USA 2026](https://speakerdeck.com/zsmb/whats-new-in-compose-multiplatform-droidcon-usa-2026)
 - [Compose Hot Reload 1.0](https://lauraesteves.com/programming/compose-hot-reload-1-0/)

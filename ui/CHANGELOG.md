@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **The basics (W6)**, found missing next to Flutter, Compose Multiplatform and React Native
+  (see ROADMAP.md). `text` takes `align`, `maxLines` (cut with an ellipsis, never inside a
+  character; a screen reader still reads all of it), `lineHeight`, `italic`, `underline` and
+  `strike`; `span` takes `italic`, and `markdownView` shows emphasis. The italic is the upright
+  font leaning 12 degrees, not the font's own italic. `field` takes `autofocus`, `ref` (`fieldRef`: `focus`,
+  `selectAll`, `blur`), `onFocus`, `maxLength`, `filter` (shapes the text on each edit and keeps
+  the caret in place) and `enabled`; a "next" return key without an `onSubmit`, and Tab on a Mac,
+  go to the next field. `scroll` and `list` take `ref` (`scrollRef`: `to`, `toStart`, `toEnd`,
+  `toItem`, exact also in a list whose rows size themselves) and `onScroll`. `adaptive` builds a
+  view for the width it gets. `interceptBack` lets a screen ask before it is left. `after` and
+  `every` are timers; a hot reload stops the old code's. Checked with headless tests and
+  builds for iOS and Android, not yet run on a phone, a simulator or an emulator (the Android
+  keyboard with `maxLength` and `filter` above all).
+- Fixed: a rich text whose spans changed only their look (a colour, bold) with the same words
+  was not painted again.
 - **Pictures and emoji**: colour emoji, drawn from the system's emoji font (Apple Color
   Emoji on iOS and macOS, Noto Color Emoji on Android and Linux), mapped from disk rather
   than read into memory; each sequence is one picture when the font has it (skin tones,

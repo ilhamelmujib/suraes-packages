@@ -90,6 +90,8 @@ new code sets up, as with React Native's Fast Refresh and Flutter's stateful hot
 |---|---|
 | Layout | `column`, `row`, `scroll`, `spacer`, flex, gap, padding, alignment |
 | Lists | `list(count) { i -> … }` builds, lays out, paints and hit-tests only the rows in view; each row is as tall as its content (or all `itemHeight` tall, faster still); `scroll` and `list` refresh when pulled down (`onRefresh`, `refreshing`); `list(onEnd:)` asks for more when its last row comes near |
+| Text and fields | `text(align:, maxLines:, lineHeight:, italic:, underline:, strike:)`; `field(autofocus:, onFocus:, maxLength:, filter:, enabled:)`; `fieldRef()` moves the focus, Tab and a "next" return key go to the next field |
+| Control | `scrollRef()` scrolls to a place, a row or the end, `onScroll` hears where it is; `adaptive { width -> … }` builds for the width it gets; `interceptBack` asks before a screen is left; `after` and `every` are timers |
 | Widgets | `text`, `button`, `field`, `image`, `appBar`, `checkbox`, `toggle` (a switch), `spinner` |
 | Over the screen | `dialog(title, message, actions)` and `sheet(content)` (in the tree while open, wherever; a tap outside or back closes them, screen readers see only them); `toast(message)` for a few seconds |
 | Forms | `radio`, `radioGroup`, `segmented`, `stepper`, `chip`; `rating(value) { v -> }` (tap or slide along the stars) and `stars(4.5)` to show a score; `pinField(code, length:, secure:, onComplete:)`, a box for each character of a code; `tagsField(tags, draft) { ts, d -> }` (a comma or return makes a tag, a cross takes it away); `signaturePad(strokes) { s -> }` to sign with a finger; `formField(label, field, error:, help:)` puts a label over a field and an error or help under it; `section(rows, title:, footer:)` groups rows on a card with dividers, `form(sections)` scrolls them |
@@ -155,6 +157,8 @@ step.
 
 ## Not yet
 
+- What the others have and this does not is listed in [ROADMAP.md](ROADMAP.md) (W7 to W9): sheets dragged by hand, selecting text by finger, drag and drop between views, the app's own fonts, app lifecycle, connectivity, files, sound, translations.
+- A font's own italic (italics are the upright font leaning).
 - Real-device testing; App Store and Play Store signing are written but untested.
 - GPU rendering; SIMD in the rasterizer.
 - Indic scripts (Devanagari and the others), CFF (`.otf`) fonts, Apple's AAT (`morx`) shaping (so Apple's newer emoji families show side by side).
