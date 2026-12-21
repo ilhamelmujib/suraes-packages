@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Runs of text and values check the room once**: text and `{{ … }}` values that
+  follow each other are written after one check of the room they need (`Render` gains
+  `maxBytes()` and `renderIn`, with defaults; `Int` and `String` have bounds), or the
+  checked way when the room is not there. A value that is not a variable or a field is
+  evaluated once. bigtable 48 µs → 40 µs, escape 5.3 µs → 4.9 µs, teams the same.
 - **Faster literal pieces**: writing a short piece of a template (`putWord`) is now small
   enough for the compiler to inline; the rare case of a buffer without room goes through
   a separate function. The bigtable benchmark renders about 12% faster.

@@ -174,6 +174,12 @@ struct Money: Render {
 `templates.put(&out, x)` writes `x` as `{{ x }}` does, escaped, and `templates.putSafe` as
 `{{ x | safe }}` does.
 
+`Render` has two more methods, with defaults, for speed only: `maxBytes()` (the most bytes
+the value writes, -1 for no bound) and `renderIn` (writes it when that room is already
+there). Text and values that follow each other in a template are written after one check
+of the room they need, when every value in them has a bound; `Int` and `String` have one.
+A type of your own that leaves them out is written the usual way.
+
 ### Layouts and parts
 
 A layout is a template with a `content: templates.Html` parameter:
