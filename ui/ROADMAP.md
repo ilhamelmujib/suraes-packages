@@ -224,15 +224,15 @@ do, and services of the phone.
 
 Done: `sheet` is dragged down to close, and with `stops` rests at heights in between; text is
 selected by finger (a long press or a double tap, two grips, a menu to cut, copy, paste and
-select all) in fields and in `selectableText`, and with the mouse on a Mac. Still to do:
+select all) in fields and in `selectableText`, and with the mouse on a Mac; views are dragged
+onto others (`dragSource`, `dropTarget`); the app has its own fonts (`useFont`, `.ttf` and `.otf`,
+weights 100 to 900, italics) and letter spacing. Still to do:
 
 | What it is | Flutter / Compose / React Native |
 |---|---|
-| drag and drop from one view to another | Draggable, DragTarget / dragAndDropSource, dragAndDropTarget / (library) |
 | a date range; a wheel picker | showDateRangePicker, CupertinoPicker / DateRangePicker / (library) |
 | rows that move when a list changes | AnimatedList / animateItem / LayoutAnimation |
 | blur behind a view, clipping to a shape, gradients of more colours and round ones | BackdropFilter, ClipPath, RadialGradient / blur, clip, Brush / expo-blur, masked-view, expo-linear-gradient |
-| the app's own fonts; letter spacing | fonts, letterSpacing / FontFamily, letterSpacing / expo-font, letterSpacing |
 | mouse hover, cursors, keyboard shortcuts, moving through every control with the keyboard | MouseRegion, Shortcuts, FocusTraversalGroup / hoverable, onKeyEvent / (Pressable hover) |
 | less motion when the system asks for it; saying a change aloud | disableAnimations, SemanticsService / (platform), liveRegion / AccessibilityInfo |
 
@@ -368,7 +368,7 @@ Rows of the catalog (a row may hold several related widgets):
 |---|---|---|---|---|---|---|
 | 96 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-The rows of W6 to W9 are apart from these: W6 is done (8 of 8), W7 is started (2 of 9), W8 and W9 are not.
+The rows of W6 to W9 are apart from these: W6 is done (8 of 8), W7 is started (4 of 9), W8 and W9 are not.
 
 ## Sources
 

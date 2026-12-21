@@ -91,6 +91,7 @@ new code sets up, as with React Native's Fast Refresh and Flutter's stateful hot
 | Layout | `column`, `row`, `scroll`, `spacer`, flex, gap, padding, alignment |
 | Lists | `list(count) { i -> … }` builds, lays out, paints and hit-tests only the rows in view; each row is as tall as its content (or all `itemHeight` tall, faster still); `scroll` and `list` refresh when pulled down (`onRefresh`, `refreshing`); `list(onEnd:)` asks for more when its last row comes near |
 | Text and fields | `text(align:, maxLines:, lineHeight:, italic:, underline:, strike:)`; `field(autofocus:, onFocus:, maxLength:, filter:, enabled:)`; `fieldRef()` moves the focus, Tab and a "next" return key go to the next field |
+| Drag and drop | `dragSource(child, data=id)` is held to lift it (a mouse drags at once), `dropTarget(child, accepts:, onOver:) { d -> }` takes it: outlined while it is over it, edges of scroll views scroll, what nothing takes slides back; screen readers pick up and drop |
 | Selection | a long press or a double tap selects a word in a `field` or a `selectableText`, grips take more, a menu cuts, copies, pastes; the mouse and a right click on a Mac |
 | Control | `scrollRef()` scrolls to a place, a row or the end, `onScroll` hears where it is; `adaptive { width -> … }` builds for the width it gets; `interceptBack` asks before a screen is left; `after` and `every` are timers |
 | Widgets | `text`, `button`, `field`, `image`, `appBar`, `checkbox`, `toggle` (a switch), `spinner` |
@@ -125,7 +126,8 @@ new code sets up, as with React Native's Fast Refresh and Flutter's stateful hot
 | Buttons and list rows | `button(text, style:, icon:, enabled:)`: text, filled, tonal or outlined, with an icon before the text; disabled ones are dimmed and do nothing. `listItem(title, subtitle:, leading:, trailing:, onTap:)`: a list row read as one button. `row(align:)` "center", "top" or "bottom" keeps every child at its own height there, and "baseline" lines its texts up on one baseline |
 | Layers | `stack(layers)`: views one over the other, the last on top; a tap goes to the top one under the finger. `positioned(child, align:, margin:, x:, y:)` pins a layer at its own size to a side or corner, or at a place of its own. `fab(icon, label, text:)`: a floating action button to pin over a screen. `center(child)`, `align(child, at:)`, `sized(child, width:, height:)` and `aspect(child, ratio)` place and size one view |
 | Flowing and grids | `wrap(children, gap:, runGap:)`: children at their own width, onto the next line when one is full (tags, chips). `grid(children, columns:, minWidth:)`: equal columns, a fixed number or as many as fit, rows as tall as their tallest cell; `lazyGrid(count, columns:, itemHeight:) { i -> … }` builds only the rows in view |
-| Text styles and opacity | `text(s, style:)`: display, title, heading, subtitle, body, small or caption; `textStyle(name, size:, bold:, color:)` changes one or adds the app's own. `opacity(child, value)` shows a view see-through; `transform(child, dx:, dy:, scale:, rotate:)` paints it moved, scaled and turned (taps follow it), for motion with `animated`; `appear(child, from:, to:)` makes a view fade, slide or grow in the first time it shows, and out when it leaves |
+| Fonts | `useFont("Lora", ["fonts/Lora-Regular.ttf", "fonts/Lora-Bold.ttf"])` adds the app's own (`.ttf`, `.otf`, variable; each file says its weight and slope), `defaultFont("Lora")` uses it everywhere; `text(font:, weight:, letterSpacing:)`, also in `span` and `textStyle`; "mono" and "serif" are the system's |
+| Text styles and opacity | `text(s, style:)`: display, title, heading, subtitle, body, small or caption; `textStyle(name, size:, bold:, color:, font:, weight:, letterSpacing:)` changes one or adds the app's own. `opacity(child, value)` shows a view see-through; `transform(child, dx:, dy:, scale:, rotate:)` paints it moved, scaled and turned (taps follow it), for motion with `animated`; `appear(child, from:, to:)` makes a view fade, slide or grow in the first time it shows, and out when it leaves |
 | Work off the UI thread | `background(work) { result -> … }`: `work` runs on a task of its own (a network call, a file), `done` gets its result on the UI thread and the screen is drawn again |
 | Animation | `animated(v)`: a number that eases to a new value (`to(v, duration:, curve:)`, curves `easeOut`, `easeIn`, `easeInOut`, `linear`, `spring`), the screen drawn each frame only while it moves; `mixColor` for colours between two; switches and checkboxes slide, dialogs fade in and out, sheets slide up and down, screens slide |
 | Theme | light and dark, following the system (also while the app runs) unless the app picks one: `ui.theme("dark")`; `ui.accentColor("#16a34a")` for its own accent. Colours may name roles that follow the theme, such as `"text"`, `"muted"`, `"surface"`, `"accent"` and `"danger"`, or give a pair for light and dark, `"#ffffff\|#1c1f26"`. Text follows the system's text size (Dynamic Type, Android's font size), up to twice normal; fields grow with it. `ui.isDark()`, `ui.textScale()` |
@@ -158,11 +160,11 @@ step.
 
 ## Not yet
 
-- What the others have and this does not is listed in [ROADMAP.md](ROADMAP.md) (W7 to W9): drag and drop between views, the app's own fonts, app lifecycle, connectivity, files, sound, translations.
-- A font's own italic (italics are the upright font leaning).
+- What the others have and this does not is listed in [ROADMAP.md](ROADMAP.md) (W7 to W9): blur, date ranges, animated list changes, app lifecycle, connectivity, files, sound, translations.
+- The system font's own italic (it is the upright font leaning; a font of the app's uses its italic file).
 - Real-device testing; App Store and Play Store signing are written but untested.
 - GPU rendering; SIMD in the rasterizer.
-- Indic scripts (Devanagari and the others), CFF (`.otf`) fonts, Apple's AAT (`morx`) shaping (so Apple's newer emoji families show side by side).
+- Indic scripts (Devanagari and the others), variable PostScript (CFF2) and web (WOFF) fonts, Apple's AAT (`morx`) shaping (so Apple's newer emoji families show side by side).
 - A mirrored layout for right-to-left apps (rows from the right, back arrows turned); a caret placed by the bidi order in text fields; bidi across the spans of `richText`.
 - SVG text, embedded images, clip paths, masks, patterns and filters; HEIC and AVIF.
 - Hot reload on an iPhone (iOS runs only signed code).

@@ -25,6 +25,19 @@
   it rests at those parts of the screen's height, its list scrolling once it is at its tallest;
   its handle does the same for screen readers. Checked with headless tests and builds, not yet
   on a phone, a simulator or an emulator, nor by hand on a Mac.
+- **The app's own fonts, and drag and drop (W7, second part).** `useFont("Lora", files)` adds a
+  font from the app's `.ttf` or `.otf` files (PostScript outlines are read now too): each file
+  says its weight and whether it is an italic, a variable font has every weight in one, a
+  missing bold is thickened, a missing italic leaned, and letters it lacks come from the
+  system. `text`, `span`, `textStyle` and a drawing's `Pen` take `font` ("mono", "serif" and
+  "system" are always there), `weight` (100 to 900) and `letterSpacing`; `defaultFont` sets the
+  font of the whole app. `markdownView` shows code in the monospaced font. `dragSource` and
+  `dropTarget` drag a view onto another: held to lift (a mouse at once), it follows the finger,
+  the place that takes it is outlined, edges scroll down and across, and it slides back when
+  nothing takes it; a screen reader does it with two activations. `TextEngine`'s `measure` and
+  `draw` take a look (`fonts.look`) where they took bold. Checked with headless tests and
+  builds, not yet on a phone, a simulator or an emulator, nor by hand on a Mac; the `.otf`
+  reader was checked with macOS's STIX fonts only.
 - Fixed: the caret of a field did not move when a space was typed, until the next letter.
 - Fixed: a screen reader's activate did nothing on a dropdown, a menu button, a date or time
   field and what they open.
