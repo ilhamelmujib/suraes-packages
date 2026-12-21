@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Transforms**: `ui.transform(child, dx:, dy:, scale:)` paints a view moved and scaled about
+  its middle without changing the layout around it, for motion with `animated` (a card that
+  slides in, a button that shrinks while held). Taps and screen readers still find it where
+  it was laid out; rotation is not offered yet. Repaints reach as far as the moved view.
 - **Text styles**: `ui.text(s, style:)` takes its size, weight and colour from a named style:
   display, title, heading, subtitle, body (the default, as before), small or caption.
   `ui.textStyle(name, size:, bold:, color:)` changes a built-in style for the whole app or
