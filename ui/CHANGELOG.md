@@ -6,7 +6,10 @@
   upright and at most `maxSize` pixels on its longer side. iOS through
   `UIImagePickerController` (library and camera); Android's camera through
   `ACTION_IMAGE_CAPTURE` into a MediaStore entry, read back when the app resumes (decoded at
-  a smaller sample, turned by its EXIF orientation), then removed. Not yet run on a phone.
+  a smaller sample, turned by its EXIF orientation), then removed. The Android library is a
+  grid the runtime shows over the app (`Ui.showPhotos`) with the 60 newest photos from
+  MediaStore; it needs the `photos` permission. Back now closes a runtime menu, picker or
+  grid first. Not yet run on a phone.
 - **Notifications**: `ui.notify(title, body:, link:, after:, id:)` and
   `ui.cancelNotification(id)`; a tap opens the app at the notification's link. iOS through
   UserNotifications (now or after a delay, shown while the app is in front too); Android
