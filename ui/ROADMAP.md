@@ -73,7 +73,7 @@ plan below): done, W1 to W4.
 | `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | done |
 | `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | done: `grid` (fixed or adaptive) and `lazyGrid` (fixed columns) |
 | horizontal `list` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `hscroll`, and the lazy `hlist` (items of one width) |
-| `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | W1 |
+| `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | done |
 | sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | W3 |
 | `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | W3 |
 | `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | W3 |
@@ -164,7 +164,7 @@ plan below): done, W1 to W4.
 | pull to refresh | `onRefresh` on `scroll` and `list` | RefreshIndicator / PullToRefreshBox / refreshable | done |
 | `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
 | reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | W3 |
-| infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | W1 |
+| infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `list(onEnd:)` |
 | `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | W4 |
 | `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | W4 |
 | `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | W4 |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles, `opacity` and `transform` are done).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles, `opacity`, `transform`, `swipeActions`, `hlist`, `lazyGrid`, `appear`, `align`, `center`, `sized`, `aspect` and `list(onEnd:)` are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

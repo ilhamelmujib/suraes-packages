@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Size and place helpers**: `ui.center(child)` and `ui.align(child, at:)` put a view at its
+  own size in the middle, or at a side or corner, of the width it is given (and of the rest of
+  a column with `flex`); `ui.sized(child, width:, height:)` sets its size; `ui.aspect(child,
+  ratio)` makes its height follow its width.
+- **Infinite lists**: `ui.list(onEnd:)` is called when the list has built its last row (a few
+  rows before the end comes into view, or at once when it is empty), once for each count:
+  load the next page there.
 - **Views that come in**: `ui.appear(child, from:, duration:)` fades a view in the first time it
   shows, or fades it while it slides in ("up", "down", "left", "right") or grows ("scale"); one
   that goes and comes back comes in again. With `to:` it also goes out when it leaves the tree
