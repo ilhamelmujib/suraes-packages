@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Form inputs**: `ui.radio` and `ui.radioGroup` (one of several), `ui.segmented` (one of a
+  few, side by side), `ui.stepper` (minus and plus round a number, dimmed at its ends) and
+  `ui.chip` (picked with a tick, or taken away with a cross; put several in a `wrap`). Each
+  is read by screen readers with its state ("Email, radio button, selected").
+- **Forms**: `ui.formField(label, field, error:, help:)` puts a label over a field and, under
+  it, an error (and a red edge on the field) or a quiet help line; the field keeps its focus as
+  the error comes and goes. The checks themselves are the app's. `ui.section(rows, title:,
+  footer:)` groups rows on a card with dividers between them; `ui.form(sections)` scrolls them.
+- **States**: `ui.emptyState(icon, title, message:, action:)` and `ui.errorState(message) {
+  retry }` in the middle of a screen; `ui.skeleton` and `ui.skeletonItem` grey placeholders
+  while loading (still, no shimmer yet); `ui.expandable(title, open:, children:)` opens with a
+  short slide and closes at once.
+- **Layout**: in a row, a pressable row (a chip) is as wide as what is in it, instead of taking
+  all the room left (a pressable row with a `flex` child still fills).
+- A field's edge takes the node's `border` colour when it has one (an error), even while it has
+  the focus.
 - **Rotation**: `ui.transform(child, rotate:)` turns a view by degrees, clockwise, about its
   middle (with its shadow), smoothly: it is painted at rest on a layer of its own and drawn
   turned, which costs more than moving or scaling, so it suits icons, badges and cards.

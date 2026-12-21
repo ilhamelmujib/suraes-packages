@@ -114,17 +114,17 @@ plan below): done, W1 to W4.
 | `field` (one line, many lines, password, keyboards) | text input | TextField / TextField / TextField, SecureField, TextEditor | done |
 | `checkbox` | tick box | Checkbox / Checkbox / Toggle(.checkbox) | done |
 | `toggle` | switch | Switch / Switch / Toggle | done |
-| `radio` | one of several | Radio / RadioButton / Picker(.radioGroup) | W2 |
-| `segmented` | one of a few, side by side | SegmentedButton / SegmentedButton / Picker(.segmented) | W2 |
+| `radio` | one of several | Radio / RadioButton / Picker(.radioGroup) | done: `radio`, `radioGroup` |
+| `segmented` | one of a few, side by side | SegmentedButton / SegmentedButton / Picker(.segmented) | done |
 | `slider`, range slider | a value on a track | Slider, RangeSlider / Slider, RangeSlider / Slider | W2 |
-| `stepper` | minus and plus around a number | (custom) / (custom) / Stepper | W2 |
+| `stepper` | minus and plus around a number | (custom) / (custom) / Stepper | done |
 | `select` | pick one from a list that drops down | DropdownButton, DropdownMenu / ExposedDropdownMenuBox / Picker(.menu) | W2 |
 | `datePicker`, `timePicker` | calendar and clock | showDatePicker, showTimePicker / DatePicker, TimePicker / DatePicker | W2 |
 | `searchBar` | a search field with suggestions | SearchBar, SearchAnchor / SearchBar / searchable | W2 |
 | `autocomplete` | a field that suggests as you type | Autocomplete / (ExposedDropdownMenu) / searchSuggestions | W2 |
-| `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | W2 |
-| `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | W2 |
-| validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | W2 |
+| `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | done: `chip` (pick, tick, remove); put them in a `wrap` |
+| `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | done |
+| validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | done: `formField` shows an error (red edge, text) or help under a field; the checks are the app's |
 | `colorPicker` | pick a color | (package) / (custom) / ColorPicker | W4 |
 
 ### Showing state
@@ -135,10 +135,10 @@ plan below): done, W1 to W4.
 | `progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | done |
 | `toast` | a short message | SnackBar / Snackbar / (custom) | done |
 | snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | W2 |
-| `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | W2 |
+| `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | done: `skeleton`, `skeletonItem` (still grey, no shimmer yet) |
 | `tooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | W2 |
 | `gauge` | a value on a dial | (package) / (custom) / Gauge | W4 |
-| empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | W2 |
+| empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | done: `emptyState`, `errorState` |
 
 ### Navigation
 
@@ -153,7 +153,7 @@ plan below): done, W1 to W4.
 | `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | W3 |
 | full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | W3 |
 | confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | W2 |
-| `expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | W2 |
+| `expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | done (opens with a slide; closes at once) |
 | `wizard` | numbered steps | Stepper / (custom) / (custom) | W3 |
 | deep links, state restoration | open a screen from a link; come back after the app was killed | go_router, RestorationMixin / deepLinks, rememberSaveable / onOpenURL, SceneStorage | phase 2 |
 
@@ -262,7 +262,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 40 | 0 | 20 | 13 | 7 | 3 |
+| 49 | 0 | 11 | 13 | 7 | 3 |
 
 ## Sources
 
