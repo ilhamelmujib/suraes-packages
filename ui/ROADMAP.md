@@ -140,9 +140,9 @@ plan below): done, W1 to W5.
 | `treeView` | folders that open | TreeView (package) / (custom) / OutlineGroup | done (`expanded` ids, `toggled` helper) |
 | `pagination`, `breadcrumbs` | pages of results, where you are | (custom) / (custom) / (custom) | done |
 | `avatarGroup` | faces overlapping, "+3" | (custom) / (custom) / (custom) | done |
-| `chatView` | message bubbles kept at the bottom, by day | (package) / (custom) / (custom) | W5 |
-| `kanban` | cards dragged between columns | (package) / (custom) / (custom) | W5 |
-| `countdown` | time left, ticking | (custom) / (custom) / Text(timerInterval:) | W5 |
+| `chatView` | message bubbles kept at the bottom, by day | (package) / (custom) / (custom) | done (with `chatComposer`; opens at the newest and stays there) |
+| `kanban` | cards dragged between columns | (package) / (custom) / (custom) | done (`kanbanMoved` applies a move; the board scrolls from headers and backgrounds) |
+| `countdown` | time left, ticking | (custom) / (custom) / Text(timerInterval:) | done (`onDone` once at zero) |
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
@@ -286,8 +286,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    right-to-left apps, the caret in right-to-left fields.)
 3. Windows and Linux windows; then the web.
 4. Widgets W5, past what the others ship by themselves: rating and stars, code boxes, tags,
-   a signature pad, calendar, timeline, tree, pagination, breadcrumbs, avatar group (done);
-   chat, kanban, countdown.
+   a signature pad, calendar, timeline, tree, pagination, breadcrumbs, avatar group, chat,
+   kanban, countdown. (Done: W5 is complete.)
 
 ## Counts
 
@@ -295,7 +295,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | W5 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|---|
-| 93 | 0 | 0 | 0 | 0 | 3 | 0 |
+| 96 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Sources
 

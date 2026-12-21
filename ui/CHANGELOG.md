@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Views apps are made of (W5)**: `chatView` and `ChatMessage` (bubbles, the user's own on
+  the right, names over the first of a run, a line for each day; it opens at the newest
+  message and stays there as messages come, unless scrolled up), `chatComposer` (a field up
+  to five lines and a send button; sends the trimmed text), `kanban` with `KanbanCard`,
+  `KanbanColumn`, `KanbanDrag` and `KanbanMove` (cards dragged within and between columns,
+  the column under the card lit; `kanbanMoved` applies a move), `countdown` (time left,
+  ticking each second, `onDone` once at zero; `nowSeconds()`). A scroll view with style "end"
+  keeps to its end; a row or column with style "fit" is only as wide as what is in it.
 - **Views for finding your way (W5)**: `calendar` (a month, today, the picked day, dots on
   days with events, arrows with `onMonth`), `timeline` (steps done, current and to come),
   `treeView` and `TreeItem` (folders that open, `toggled` for the open ones), `pagination`
