@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+Faster, and smaller: the same policy and API, a new layout of each shard. Best of 5 runs on
+one machine (Apple M5), before and after; quick_cache for reference ([bench/](bench/)):
+
+| | before | after | quick_cache |
+|---|---:|---:|---:|
+| read, 1 task (M ops/s) | 63.1 | 81.4 | 184.5 |
+| read, 8 tasks (M ops/s) | 66.6 | 84.8 | 65.5 |
+| 75% read, 25% write, 8 tasks (M ops/s) | 59.1 | 65.2 | 57.1 |
+| write with eviction, 1 task (M ops/s) | 29.3 | 45.1 | 70.0 |
+| replay, 10,000 entries (M ops/s) | 19.7 | 31.8 | 57.7 |
+| replay, 100,000 entries (M ops/s) | 27.3 | 44.0 | 65.8 |
+| insert 1,000,000 entries (M ops/s) | 18.3 | 22.8 | 35.5 |
+| hit ratio, 10,000 / 100,000 entries (%) | 64.92 / 79.01 | 64.89 / 79.01 | 64.90 / 79.04 |
+| peak memory, 1,000,000 entries (MB) | 86 | 58 | 61 |
+
+Still behind quick_cache in one task and on writes (the lock and the checks on every array
+access are most of the time left); ahead of it from 8 tasks and in memory.
+
+- **One slot per entry**: the key, the value, the flags and 32 bits of the hash are one
+  element of a single array, so a hit reads one cache line; the ring links are packed in
+  one integer per slot and only writes and evictions touch them.
+- **The table holds the low 32 bits of each hash**, which also say where the entry belongs, so
+  moving or growing the table reads no entry.
+- **Ghosts in buckets of four** instead of a ring plus a probing table: a new ghost takes
+  an empty place in its bucket or replaces an older one. No deletion with shifting, and
+  about 5 bytes an entry instead of 12. The hit ratio is level with before (the 10,000-entry
+  replay is 0.03 points lower, the 100,000-entry one equal).
+- **A short path for the read**: the table probe is written out in `get`, and a cache with
+  no expiry and no counts (`ttl=0`, `stats=false`) does not test for them.
+- **The shard is found before the lock call**: a method call next to the read of the list
+  of shards made the compiler open a borrow region (two thread-local lookups) on every
+  operation.
+- **Arrays reserve their capacity** when the first entry arrives (reserved, not touched: a
+  large cache that is empty costs no memory), so growing no longer copies them.
+
 ## 0.1.0
 
 First release. Needs suraes 0.6.

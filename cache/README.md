@@ -54,30 +54,32 @@ The same workloads with [otter](https://github.com/maypok86/otter) v2.4.0 (Go, C
 W-TinyLFU with lock-free reads), [quick_cache](https://github.com/arthurprs/quick-cache)
 0.6.24 (Rust, the policy this package copies) and [moka](https://github.com/moka-rs/moka)
 0.12.16 (Rust, sync), each with its defaults and a size limit, `Int` keys and values, Zipf
-(s = 0.99) keys, on one machine (Apple M5, macOS, best of 3 runs, each in a process of its
+(s = 0.99) keys, on one machine (Apple M5, macOS, best of 5 runs, each in a process of its
 own; 8 tasks are 8 threads in Go and Rust). [bench/](bench/) has the programs and how to run
 them; [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
 | Workload | suraes | otter (Go) | quick_cache (Rust) | moka (Rust) |
 |---|---:|---:|---:|---:|
-| read, 1 task (M ops/s) | 64.2 | 54.0 | **174.0** | 15.0 |
-| read, 8 tasks (M ops/s) | 72.1 | **201.3** | 64.5 | 6.4 |
-| 75% read, 25% write, 8 tasks (M ops/s) | 55.3 | **62.4** | 51.8 | 6.2 |
-| write with eviction, 1 task (M ops/s) | 27.9 | 8.2 | **63.8** | 3.2 |
-| hit ratio, 10,000 entries (%) | **64.92** | 63.58 | 64.89 | 63.95 |
-| hit ratio, 100,000 entries (%) | 79.01 | 78.11 | **79.04** | 78.83 |
-| CPU per operation, 8 tasks with writes (ns) | **63.8** | 118.0 | 135.2 | 1,234.0 |
-| peak memory, 1,000,000 entries (MB) | 82 | 136 | **62** | 246 |
+| read, 1 task (M ops/s) | 81.4 | 57.2 | **184.5** | 17.9 |
+| read, 8 tasks (M ops/s) | 84.8 | **213.4** | 65.5 | 6.2 |
+| 75% read, 25% write, 8 tasks (M ops/s) | 65.2 | **74.6** | 57.1 | 6.8 |
+| write with eviction, 1 task (M ops/s) | 45.1 | 9.2 | **70.0** | 3.2 |
+| hit ratio, 10,000 entries (%) | 64.89 | 62.86 | **64.90** | 63.97 |
+| hit ratio, 100,000 entries (%) | 79.01 | 78.07 | **79.04** | 78.85 |
+| CPU per operation, 8 tasks with writes (ns) | **46.0** | 115.5 | 136.0 | 1,134.2 |
+| peak memory, 1,000,000 entries (MB) | **58** | 138 | 61 | 247 |
 
-Where it is behind: quick_cache is 2.7 times as fast in one task (5.5 ns a read against 16)
-and 2.3 times as fast at writes, and it needs less memory (62 MB against 82 for a million
-entries). Each operation here takes a shard's `Mutex` and calls a method of the shard, which
-costs more than its read lock and inlined table. otter reads 2.8 times as fast from 8 tasks
-(201 M a second against 72) and is 11% ahead with writes. Its reads take no lock, so tasks
-that read the same hot keys never wait for each other, while here they wait for that key's
-shard. suraes is ahead of otter in one task, on every write and replay row, and in memory.
-It is ahead of quick_cache from 8 tasks, and of moka on every row. Its hit ratio is level
-with quick_cache's (0.03 points either way) and above otter's and moka's.
+Where it is behind: quick_cache is 2.3 times as fast in one task (5.4 ns a read against
+12.3) and 1.6 times as fast at writes (and at the replays and inserts of
+[bench/RESULTS.md](bench/RESULTS.md)). Each operation here takes a shard's `Mutex` and calls
+a method of the shard; the lock, its call and the checks of every array access are most of
+the time, and they cost more than quick_cache's read lock and inlined table. otter reads 2.5
+times as fast from 8 tasks (213 M a second against 85) and is 14% ahead with a quarter of
+writes. Its reads take no lock, so tasks that read the same hot keys never wait for each
+other, while here they wait for that key's shard. suraes is ahead of otter in one task, on
+every write and replay row, and in memory. It is ahead of quick_cache from 8 tasks, in
+memory, and in CPU per operation, and of moka on every row. Its hit ratio is level with
+quick_cache's (0.03 points either way) and above otter's and moka's.
 
 ## Guides
 
@@ -112,7 +114,9 @@ of two).
 A new key enters the cold ring. A read only marks an entry (up to twice), which costs no
 reordering. When a shard is full, its clock hand goes round the cold ring: an entry read since
 the hand last passed is promoted to the hot ring, one that was not is evicted, and its hash is
-kept as a ghost. A key set again while its ghost is still there goes straight to hot. The hot
+kept as a ghost (in a table of small buckets that holds about as many ghosts as half the shard's
+capacity: a new ghost may take the place of an older one in its bucket). A key set again while
+its ghost is still there goes straight to hot. The hot
 ring holds most of the entries (97%), and its hand evicts what has not been read for a full
 turn. This is quick_cache's policy; on a Zipf workload it keeps as many hits as theirs, and a
 few more than Caffeine's W-TinyLFU in otter and moka (see the benchmarks).
