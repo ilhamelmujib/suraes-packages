@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Wrap**: `ui.wrap(children, gap:, runGap:)` lays children side by side at their own width
+  and goes on to a new line when one is full; a row or column in it is only as wide as what
+  is in it, so a chip built as a row stays a chip.
+- **Grid**: `ui.grid(children, columns:, minWidth:, gap:)`: equal columns, `columns` of them
+  or as many as are `minWidth` wide (`ui.gridColumnsFor` tells how many), filled row by row,
+  each row as tall as its tallest cell and every cell of it that tall. Not lazy yet: for
+  thousands of cells, a lazy grid is still to come.
 - **Layers**: `ui.stack(layers, flex:)` puts views one over the other, the last on top, as
   big as the biggest; a tap goes to the top layer under the finger.
   `ui.positioned(child, align:, margin:)` keeps a layer at its own size at a side or corner
