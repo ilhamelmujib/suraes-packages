@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Split view**: `ui.splitView(list, detail, showDetail:, minWidth:, listWidth:)` shows a list
+  and its detail side by side (a line between) when there are at least `minWidth` points (720)
+  and, narrower, the detail while `showDetail`, else the list.
+- **Navigation rail**: `ui.navigationRail(items, selected)`: side tabs, an icon on a pill over
+  its title, for tablets and desktops.
+- **Drawer**: `ui.drawer(content)` slides in from the left (four fifths of the width, at most
+  320 points) over a dimmed screen; a tap off it calls `onDismiss`.
+- **Full-screen sheet**: `ui.fullScreenSheet(content, title:, actions:)` slides up over all of
+  the screen with a close button, the title and actions across the top.
+- **Popover**: `ui.popover(child, content:)`: a tap on `child` opens a bubble under it (above
+  when there is no room) as wide as what `content` builds; the runtime closes it on a tap off
+  it, or after a tap on something in it.
+- **Wizard**: `ui.wizard(steps, current, content:)`: numbered steps (ticked when done), the
+  step's content, and Back and Next (Done on the last).
 - **Date and time pickers**: `ui.dateField(value)` shows a day ("YYYY-MM-DD") in a box; a tap
   opens a calendar of its month (this month when empty; weeks from Monday; today in the accent
   colour) with arrows to the months around it, and the day tapped comes to `onChange`.

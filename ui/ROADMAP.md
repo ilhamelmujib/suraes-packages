@@ -76,7 +76,7 @@ plan below): done, W1 to W4.
 | `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | done |
 | sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | W3 |
 | `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | W3 |
-| `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | W3 |
+| `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | done (one at a time when narrower than `minWidth`) |
 
 ### Look
 
@@ -149,12 +149,12 @@ plan below): done, W1 to W4.
 | `dialog`, `sheet` | over the screen | AlertDialog, showModalBottomSheet / AlertDialog, ModalBottomSheet / alert, sheet | done |
 | tabs with a stack each | each tab its own navigator | (nested Navigator) / (nested NavHost) / TabView + NavigationStack | done: `tabNavigator` |
 | large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | W3 |
-| `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | W3 |
-| `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | W3 |
-| full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | W3 |
+| `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | done (opened by the app; no edge swipe yet) |
+| `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | done |
+| full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | done: `fullScreenSheet`, `popover` |
 | confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | done: `actionSheet` |
 | `expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | done (opens with a slide; closes at once) |
-| `wizard` | numbered steps | Stepper / (custom) / (custom) | W3 |
+| `wizard` | numbered steps | Stepper / (custom) / (custom) | done |
 | deep links, state restoration | open a screen from a link; come back after the app was killed | go_router, RestorationMixin / deepLinks, rememberSaveable / onOpenURL, SceneStorage | phase 2 |
 
 ### Lists and content
@@ -249,6 +249,7 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 3. One typed API from a suraes server to a suraes app: helpdesk and helpdesk-mobile sharing
    their types.
 4. Widgets W3: navigation for tablets and desktops, pages, carousels, shared elements.
+   (Done: split view, navigation rail, drawer, full-screen sheet, popover, wizard.)
 
 ### Phase 4: breadth
 
@@ -262,7 +263,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 60 | 0 | 0 | 13 | 7 | 3 |
+| 65 | 0 | 0 | 8 | 7 | 3 |
 
 ## Sources
 
