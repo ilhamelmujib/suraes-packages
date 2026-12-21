@@ -1,5 +1,9 @@
 # ui roadmap
 
+What stands between this package and apps in the stores (packaging, signing, crash reports,
+CI, devices), with release gates and work packages, is in
+[docs/multiplatform/PRD.md](../docs/multiplatform/PRD.md).
+
 Where the ui package goes next, and why. It is based on what Flutter, Compose Multiplatform
 (Kotlin Multiplatform), React Native, Jetpack Compose and SwiftUI offer today (December
 2026), and on where suraes can be ahead of them. The sources are at the end.

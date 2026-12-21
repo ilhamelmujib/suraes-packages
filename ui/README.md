@@ -160,6 +160,7 @@ step.
 
 ## Not yet
 
+- What a release needs (store packaging, crash reports, CI, real devices) and in what order: [docs/multiplatform/PRD.md](../docs/multiplatform/PRD.md).
 - What the others have and this does not is listed in [ROADMAP.md](ROADMAP.md) (W7 to W9): blur, date ranges, animated list changes, app lifecycle, connectivity, files, sound, translations.
 - The system font's own italic (it is the upright font leaning; a font of the app's uses its italic file).
 - Real-device testing; App Store and Play Store signing are written but untested.
