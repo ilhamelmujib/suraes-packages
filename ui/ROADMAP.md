@@ -68,7 +68,7 @@ plan below): done, W1 to W4.
 | `column`, `row`, `spacer`, flex, gap, padding | one above the other, side by side | Column, Row / Column, Row / VStack, HStack | done |
 | `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
 | `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done: layers placed by alignment and margin, or at an x, y of their own (`positioned`) |
-| `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | W1 |
+| `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | done: `drawUnderBars` and `safeArea` (checked on the Android 16 emulator and the iOS simulator) |
 | row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | done: stretch, center, top, bottom and baseline (texts) |
 | `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | done |
 | `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | done: `grid` (fixed or adaptive) and `lazyGrid` (fixed columns) |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles, `opacity`, `transform`, `swipeActions`, `hlist`, `lazyGrid`, `appear`, `align`, `center`, `sized`, `aspect`, `list(onEnd:)` and `tabNavigator` are done).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles, `opacity`, `transform`, `swipeActions`, `hlist`, `lazyGrid`, `appear`, `align`, `center`, `sized`, `aspect`, `list(onEnd:)`, `tabNavigator`, `drawUnderBars` and `safeArea` are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

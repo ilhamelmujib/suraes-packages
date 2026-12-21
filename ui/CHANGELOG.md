@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Drawing under the bars**: `ui.drawUnderBars()` (before `run`) makes the UI fill the whole
+  screen, under the status bar, the notch, the home indicator and the navigation bar; only the
+  keyboard still takes room. `ui.safeArea(child, top:, bottom:, left:, right:)` pads a view by
+  how far the bars reach on the edges it names (the bottom one is zero while the keyboard is
+  up). Without `drawUnderBars` nothing changes. Checked on the Android 16 emulator (bars,
+  keyboard, typing) and on the iOS simulator (bars; the keyboard there was not tried). On
+  Android it needs Android 11 or later; before that the bars keep their room.
 - **Tabs with a stack each**: `ui.tabNavigator(titles)` is a navigator with a tab bar, each tab
   with its own stack of screens (`nav.root(i, screen)` sets the first). `push`, `pop`, the back
   key and the edge swipe work on the tab on show; a tab keeps its screens, scroll positions and
