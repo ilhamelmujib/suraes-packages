@@ -180,7 +180,7 @@ plan below): done, W1 to W5.
 | `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
 | reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `reorderableList` (by a handle; scrolls at the edges; a screen reader moves rows with the handles) |
 | infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `list(onEnd:)` |
-| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `richText` (bold, sizes, colours, highlight, underline, strikethrough, links; italic made from the upright font; links not yet reachable one by one with a screen reader), `selectableText` (copies all of it; no range selection yet), clipboard on all three systems |
+| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `richText` (bold, sizes, colours, highlight, underline, strikethrough, links; italic made from the upright font; links not yet reachable one by one with a screen reader), `selectableText` (words selected by finger or mouse; one text at a time), clipboard on all three systems |
 | `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | done (pictures as their description) |
 | `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | done (sorts numbers as numbers; built whole, not lazily) |
 | `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `lineChart`, `barChart` (a finger reads them with `onPick`), `pieChart` |
@@ -220,12 +220,14 @@ do, and services of the phone.
 | `interceptBack` | ask before a screen is left | PopScope / BackHandler / BackHandler |
 | `after`, `every` | timers on the UI thread | Timer / LaunchedEffect + delay / setTimeout, setInterval |
 
-### W7: views and gestures (next)
+### W7: views and gestures (started)
+
+Done: `sheet` is dragged down to close, and with `stops` rests at heights in between; text is
+selected by finger (a long press or a double tap, two grips, a menu to cut, copy, paste and
+select all) in fields and in `selectableText`, and with the mouse on a Mac. Still to do:
 
 | What it is | Flutter / Compose / React Native |
 |---|---|
-| a sheet dragged down to close, and resting at heights in between | DraggableScrollableSheet / ModalBottomSheet / (library) |
-| selecting a range of text by finger, with handles and a menu, in fields and in `selectableText` | SelectionArea / SelectionContainer / selectable |
 | drag and drop from one view to another | Draggable, DragTarget / dragAndDropSource, dragAndDropTarget / (library) |
 | a date range; a wheel picker | showDateRangePicker, CupertinoPicker / DateRangePicker / (library) |
 | rows that move when a list changes | AnimatedList / animateItem / LayoutAnimation |
@@ -366,7 +368,7 @@ Rows of the catalog (a row may hold several related widgets):
 |---|---|---|---|---|---|---|
 | 96 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-The rows of W6 to W9 are apart from these: W6 is done (8 of 8), W7 to W9 are not started.
+The rows of W6 to W9 are apart from these: W6 is done (8 of 8), W7 is started (2 of 9), W8 and W9 are not.
 
 ## Sources
 

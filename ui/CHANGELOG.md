@@ -15,6 +15,20 @@
   `every` are timers; a hot reload stops the old code's. Checked with headless tests and
   builds for iOS and Android, not yet run on a phone, a simulator or an emulator (the Android
   keyboard with `maxLength` and `filter` above all).
+- **Selecting text and dragging sheets (W7, first part).** A long press or a double tap in a
+  `field` or a `selectableText` selects a word; the finger, or one of the two grips, takes more;
+  a menu over it cuts, copies, pastes and selects all (an empty field pastes, a password is
+  never copied). Until now a field on a phone had no way to paste. On a Mac the mouse selects,
+  and a right click opens the menu, a `contextMenu`'s too. `selectableText` is now a text to
+  select from, not a button that copies all of it (right-to-left texts still are). `field`
+  takes `readOnly`. A `sheet` follows the finger: down closes it, and with `stops=[0.4, 0.9]`
+  it rests at those parts of the screen's height, its list scrolling once it is at its tallest;
+  its handle does the same for screen readers. Checked with headless tests and builds, not yet
+  on a phone, a simulator or an emulator, nor by hand on a Mac.
+- Fixed: the caret of a field did not move when a space was typed, until the next letter.
+- Fixed: a screen reader's activate did nothing on a dropdown, a menu button, a date or time
+  field and what they open.
+- Fixed: a toast on screen could leave a trace when the content under it scrolled.
 - Fixed: a rich text whose spans changed only their look (a colour, bold) with the same words
   was not painted again.
 - **Pictures and emoji**: colour emoji, drawn from the system's emoji font (Apple Color
