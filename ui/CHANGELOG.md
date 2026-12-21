@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Notifications**: `ui.notify(title, body:, link:, after:, id:)` and
+  `ui.cancelNotification(id)`; a tap opens the app at the notification's link. iOS through
+  UserNotifications (now or after a delay, shown while the app is in front too); Android
+  through `NotificationManager` (now only), with a channel, the app's icon and a tap that
+  starts the app at the link. `ui.registerForPush { token -> }` gives the iOS APNs token.
+  No delayed notifications or FCM push on Android: both need Java code. Not yet run on a
+  phone.
 - **Permissions at run time**: `ui.permission(kind)` and `ui.askPermission(kind) { status -> }`
   for camera, microphone, location, photos, contacts and notifications (`granted`, `ask`,
   `denied`, `blocked`), `ui.openAppSettings()`. Android: `checkSelfPermission`,

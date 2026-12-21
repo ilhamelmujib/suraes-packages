@@ -235,7 +235,10 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    `copyText`/`pastedText`, `haptic`; to be run on the phones.)
 2. Permissions at run time. (Written: `permission`, `askPermission`, `openAppSettings`,
    `[app.permissions]`; to be run on the phones.)
-3. Local notifications, then push (APNs, FCM).
+3. Local notifications, then push (APNs, FCM). (Written: `notify`, `cancelNotification`, a tap
+   opens the notification's link, `registerForPush` gives the APNs token; to be run on the
+   phones. Not possible without Java code, so not done: a delayed notification on Android
+   and FCM push.)
 4. Photo picker and camera.
 5. Deep links (universal links, app links), state restoration. (Written: `openLink`,
    `onLink`, `[app.links]`, `stateText`/`restoreState`; to be run on the phones.)
