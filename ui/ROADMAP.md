@@ -133,13 +133,13 @@ plan below): done, W1 to W5.
 
 ### Showing state
 
-| W5, coming | What it is | Flutter / Compose / SwiftUI | Wave |
+| W5 | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| `calendar` | a month to look at, days marked | TableCalendar (package) / (custom) / (custom) | W5 |
-| `timeline` | steps of a history or a delivery | (package) / (custom) / (custom) | W5 |
-| `treeView` | folders that open | TreeView (package) / (custom) / OutlineGroup | W5 |
-| `pagination`, `breadcrumbs` | pages of results, where you are | (custom) / (custom) / (custom) | W5 |
-| `avatarGroup` | faces overlapping, "+3" | (custom) / (custom) / (custom) | W5 |
+| `calendar` | a month to look at, days marked | TableCalendar (package) / (custom) / (custom) | done (`onMonth` adds the arrows; `marked` days get a dot) |
+| `timeline` | steps of a history or a delivery | (package) / (custom) / (custom) | done (done, current, to come) |
+| `treeView` | folders that open | TreeView (package) / (custom) / OutlineGroup | done (`expanded` ids, `toggled` helper) |
+| `pagination`, `breadcrumbs` | pages of results, where you are | (custom) / (custom) / (custom) | done |
+| `avatarGroup` | faces overlapping, "+3" | (custom) / (custom) / (custom) | done |
 | `chatView` | message bubbles kept at the bottom, by day | (package) / (custom) / (custom) | W5 |
 | `kanban` | cards dragged between columns | (package) / (custom) / (custom) | W5 |
 | `countdown` | time left, ticking | (custom) / (custom) / Text(timerInterval:) | W5 |
@@ -286,7 +286,7 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    right-to-left apps, the caret in right-to-left fields.)
 3. Windows and Linux windows; then the web.
 4. Widgets W5, past what the others ship by themselves: rating and stars, code boxes, tags,
-   a signature pad (done); calendar, timeline, tree, pagination, breadcrumbs, avatar group,
+   a signature pad, calendar, timeline, tree, pagination, breadcrumbs, avatar group (done);
    chat, kanban, countdown.
 
 ## Counts
@@ -295,7 +295,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | W5 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|---|
-| 87 | 0 | 0 | 0 | 0 | 8 | 0 |
+| 93 | 0 | 0 | 0 | 0 | 3 | 0 |
 
 ## Sources
 

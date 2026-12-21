@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Views for finding your way (W5)**: `calendar` (a month, today, the picked day, dots on
+  days with events, arrows with `onMonth`), `timeline` (steps done, current and to come),
+  `treeView` and `TreeItem` (folders that open, `toggled` for the open ones), `pagination`
+  (first, last and the pages round the current one), `breadcrumbs`, `avatarGroup` (faces
+  overlapping, "+3").
 - **Inputs (W5)**: `rating` (tap or slide along the stars) and `stars` (shows a score, halves
   too); `pinField`, a code in boxes (digits only with the number keyboard, dots with
   `secure`, `onComplete` once full); `tagsField`, tags typed into one box (a comma or return
