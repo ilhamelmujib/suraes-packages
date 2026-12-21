@@ -285,7 +285,11 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    GPOS marks, as HarfBuzz shapes them. Next: Indic shaping, a mirrored layout for
    right-to-left apps, the caret in right-to-left fields.)
 3. Windows and Linux windows; then the web.
-4. Widgets W5, past what the others ship by themselves: rating and stars, code boxes, tags,
+4. Pictures and emoji: colour emoji from the system's font, GIF and WebP (animated too),
+   SVG, photos turned upright by their EXIF orientation. (Done: WebP gives libwebp's pixels
+   exactly, GIF frames match libwebp's animation decoder; SVG has no text, clip paths, masks,
+   patterns or filters yet; Apple's newer emoji families wait on `morx`.)
+5. Widgets W5, past what the others ship by themselves: rating and stars, code boxes, tags,
    a signature pad, calendar, timeline, tree, pagination, breadcrumbs, avatar group, chat,
    kanban, countdown. (Done: W5 is complete.)
 

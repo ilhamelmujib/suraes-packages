@@ -1,0 +1,2050 @@
+//! A WebP decoder in suraes: lossy (VP8, RFC 6386: the boolean decoder, intra prediction,
+//! the inverse transforms, the simple and normal loop filters, then the colours from YUV
+//! with libwebp's "fancy" chroma upsampling), lossless (VP8L: Huffman codes with meta codes,
+//! LZ77 copies, the colour cache, and the predictor, cross-colour, subtract-green and
+//! colour-indexing transforms), the alpha of lossy images (ALPH, raw or lossless, with its
+//! filters) and animations (ANIM and ANMF frames, blended and disposed). The pixels come out
+//! as libwebp's `dwebp` gives them: the decoding follows libwebp's (Copyright (c) 2010,
+//! Google Inc.; BSD licence, the text in tools/webp/LICENSE-libwebp.txt). The result is
+//! premultiplied RGBA (see `image.Image`); the frames of an animation after the first are in
+//! its `frames`.
+import std.unsafe as mem
+import image.{Image, ImageError, imageError}
+import webptables.{COEFFS_PROBA0, COEFFS_UPDATE_PROBA, BMODES_PROBA, DC_TABLE, AC_TABLE, CODE_TO_PLANE}
+
+/// The most pixels an image may have, and the most frames (guards against absurd files).
+const MAX_PIXELS = 100000000
+const MAX_FRAMES = 2000
+
+/// Whether `data` starts like a WebP file ("RIFF", a size, "WEBP").
+public fun isWebp(data: [UInt8]) -> Bool =
+    data.count >= 12 && data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 && data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50
+
+fun le16(b: [UInt8], i: Int) -> Int = Int(b[i]) | (Int(b[i + 1]) << 8)
+fun le24(b: [UInt8], i: Int) -> Int = Int(b[i]) | (Int(b[i + 1]) << 8) | (Int(b[i + 2]) << 16)
+fun le32(b: [UInt8], i: Int) -> Int = le24(b, i) | (Int(b[i + 3]) << 24)
+
+/// The bytes `data[from..<to]`.
+fun slice(data: [UInt8], from: Int, to: Int) -> [UInt8] {
+    var out: [UInt8] = []
+    var i = from.max(0)
+    let e = to.min(data.count)
+    while i < e {
+        out.append(data[i])
+        i += 1
+    }
+    out
+}
+
+/// A picture as words, R in the lowest byte, then G, B and A, not premultiplied.
+struct Pixels {
+    width: Int
+    height: Int
+    words: [Int]
+}
+
+/// Decodes a WebP file: the image, with the other frames (and their delays) of an animation
+/// in `frames`.
+public fun decode(data: [UInt8]) -> Result[Image, ImageError] {
+    let all = when decodeAll(data) {
+        .ok(a) -> a
+        .err(e) -> return err(e)
+    }
+    var images: [Image] = []
+    for f in all.frames {
+        images.append(imageOf(f))
+    }
+    let first = images[0]
+    if images.count > 1 {
+        first.frames = images[1:images.count]
+        first.delays = all.delays
+        first.loops = all.loops
+    }
+    ok(first)
+}
+
+/// The straight (not premultiplied) pixels of a WebP file's first image, R in the lowest
+/// byte, then G, B and A, with its width and height (of the canvas, for frame `frame` of an
+/// animation): for comparing with other decoders.
+public fun straightPixels(data: [UInt8], frame: Int = 0) -> ([Int], Int, Int)? {
+    if let .ok(all) = decodeAll(data) {
+        if frame >= all.frames.count {
+            return nil
+        }
+        let f = all.frames[frame]
+        return some((f.words, f.width, f.height))
+    }
+    nil
+}
+
+/// The frames of a WebP file, their delays and the times to play them.
+struct Frames {
+    frames: [Pixels]
+    delays: [Double]
+    loops: Int
+}
+
+fun decodeAll(data: [UInt8]) -> Result[Frames, ImageError] {
+    if !isWebp(data) {
+        return err(imageError("webp: not a WebP file"))
+    }
+    let end = (8 + le32(data, 4)).min(data.count)
+    // the chunks: ID, size, then the data (padded to an even size)
+    var p = 12
+    var alpha: [UInt8] = []
+    var width = 0
+    var height = 0
+    var loops = 0
+    var frames: [Pixels] = []
+    var delays: [Double] = []
+    var canvas: [Int] = []
+    while p + 8 <= end {
+        let id = le32(data, p)
+        let size = le32(data, p + 4)
+        let body = p + 8
+        let next = body + size + (size & 1)
+        if body + size > end {
+            return err(imageError("webp: a chunk is cut short"))
+        }
+        if id == 0x58385056 {
+            // 'VP8X': the canvas
+            width = le24(data, body + 4) + 1
+            height = le24(data, body + 7) + 1
+            if width * height > MAX_PIXELS {
+                return err(imageError("webp: bad size {width}x{height}"))
+            }
+        } else if id == 0x4d494e41 {
+            // 'ANIM': background colour (not used: frames go over transparent) and loops
+            loops = le16(data, body + 4)
+            canvas = List.filled(width * height, 0)
+        } else if id == 0x464d4e41 {
+            // 'ANMF': a frame
+            if frames.count >= MAX_FRAMES || width <= 0 {
+                break
+            }
+            let fx = 2 * le24(data, body)
+            let fy = 2 * le24(data, body + 3)
+            let fw = le24(data, body + 6) + 1
+            let fh = le24(data, body + 9) + 1
+            let ms = le24(data, body + 12)
+            let flags = Int(data[body + 15])
+            let pic = decodeFrame(data, body + 16, body + size) else {
+                return err(imageError("webp: a frame cannot be decoded"))
+            }
+            if pic.width != fw || pic.height != fh {
+                return err(imageError("webp: a frame is not the size it says"))
+            }
+            let blend = (flags & 2) == 0
+            for y in 0..<fh {
+                let cy = fy + y
+                if cy >= height {
+                    break
+                }
+                for x in 0..<fw {
+                    let cx = fx + x
+                    if cx >= width {
+                        break
+                    }
+                    let s = pic.words[y * fw + x]
+                    canvas[cy * width + cx] = if blend { over(s, canvas[cy * width + cx]) } else { s }
+                }
+            }
+            frames.append(Pixels(width=width, height=height, words=canvas))
+            // browsers show a delay under 10 ms as 100 ms
+            delays.append(if ms <= 10 { 0.1 } else { Double(ms) / 1000.0 })
+            if (flags & 1) != 0 {
+                // dispose to the background: transparent
+                for y in fy..<(fy + fh).min(height) {
+                    for x in fx..<(fx + fw).min(width) {
+                        canvas[y * width + x] = 0
+                    }
+                }
+            }
+        } else if id == 0x48504c41 {
+            // 'ALPH': the alpha of the lossy image that follows
+            alpha = slice(data, body, body + size)
+        } else if id == 0x20385056 || id == 0x4c385056 {
+            // 'VP8 ' or 'VP8L': the image itself
+            let pic = (if id == 0x20385056 { decodeLossy(data, body, body + size, alpha) } else { decodeLossless(slice(data, body, body + size)) }) else {
+                return err(imageError("webp: the image cannot be decoded"))
+            }
+            frames.append(pic)
+            delays.append(0.1)
+            break
+        }
+        p = next
+    }
+    if frames.isEmpty {
+        return err(imageError("webp: no image"))
+    }
+    ok(Frames(frames=frames, delays=delays, loops=loops))
+}
+
+/// The image in the data of an ANMF chunk: an optional ALPH, then VP8 or VP8L.
+fun decodeFrame(data: [UInt8], from: Int, to: Int) -> Pixels? {
+    var p = from
+    var alpha: [UInt8] = []
+    while p + 8 <= to {
+        let id = le32(data, p)
+        let size = le32(data, p + 4)
+        let body = p + 8
+        if body + size > to {
+            return nil
+        }
+        if id == 0x48504c41 {
+            alpha = slice(data, body, body + size)
+        } else if id == 0x20385056 {
+            return decodeLossy(data, body, body + size, alpha)
+        } else if id == 0x4c385056 {
+            return decodeLossless(slice(data, body, body + size))
+        }
+        p = body + size + (size & 1)
+    }
+    nil
+}
+
+/// `s` over `d`, both straight (not premultiplied) words, in libwebp's integer arithmetic.
+fun over(s: Int, d: Int) -> Int {
+    let sa = (s >> 24) & 255
+    if sa == 255 {
+        return s
+    }
+    if sa == 0 {
+        return d
+    }
+    let da = (((d >> 24) & 255) * (256 - sa)) >> 8
+    let ba = sa + da
+    let scale = (1 << 24) / ba
+    var out = ba << 24
+    for sh in [0, 8, 16] {
+        let c = ((((s >> sh) & 255) * sa + ((d >> sh) & 255) * da) * scale) >> 24
+        out |= (c & 255) << sh
+    }
+    out
+}
+
+/// An image of straight words, premultiplied.
+fun imageOf(p: Pixels) -> Image {
+    let img = Image.make(p.width, p.height)
+    unsafe {
+        for i in 0..<(p.width * p.height) {
+            let w = p.words[i]
+            let a = (w >> 24) & 255
+            var r = w & 255
+            var g = (w >> 8) & 255
+            var b = (w >> 16) & 255
+            if a != 255 {
+                r = (r * a + 127) / 255
+                g = (g * a + 127) / 255
+                b = (b * a + 127) / 255
+            }
+            mem.ptr[UInt32](img.addr + 4 * i).write(UInt32.wrap(r | (g << 8) | (b << 16) | (a << 24)))
+        }
+    }
+    img
+}
+
+// ------------------------------------------------------------------ VP8L: lossless
+
+/// Bits read from the lowest of each byte up.
+class Bits {
+    data: [UInt8]
+    pos: Int = 0
+    acc: Int = 0
+    n: Int = 0
+    bad: Bool = false
+
+    fun read(k: Int) -> Int {
+        if k == 0 {
+            return 0
+        }
+        while n < k {
+            if pos < data.count {
+                acc |= Int(data[pos]) << n
+                pos += 1
+            } else if n + 8 > 64 || pos > data.count + 8 {
+                bad = true
+                return 0
+            } else {
+                pos += 1
+            }
+            n += 8
+        }
+        let v = acc & ((1 << k) - 1)
+        acc = acc >> k
+        n -= k
+        v
+    }
+
+    /// The next `k` bits without taking them.
+    fun peek(k: Int) -> Int {
+        while n < k && n <= 56 {
+            if pos < data.count {
+                acc |= Int(data[pos]) << n
+            }
+            pos += 1
+            n += 8
+        }
+        acc & ((1 << k) - 1)
+    }
+
+    fun skip(k: Int) {
+        acc = acc >> k
+        n -= k
+    }
+}
+
+/// A canonical prefix code: an 8-bit table for the short codes, the counts and sorted
+/// symbols for the long ones; one symbol alone takes no bits.
+class Code {
+    table: [Int] = []
+    counts: [Int] = []
+    symbols: [Int] = []
+    single: Int = -1
+    empty: Bool = true
+
+    static fun make(lengths: [Int]) -> Code {
+        let c = Code()
+        var nonzero = 0
+        var last = 0
+        for i in 0..<lengths.count {
+            if lengths[i] > 0 {
+                nonzero += 1
+                last = i
+            }
+        }
+        if nonzero == 0 {
+            return c
+        }
+        c.empty = false
+        if nonzero == 1 {
+            c.single = last
+            return c
+        }
+        var counts: [Int] = List.filled(16, 0)
+        for l in lengths {
+            counts[l] += 1
+        }
+        counts[0] = 0
+        var offs: [Int] = List.filled(16, 0)
+        for l in 1..<15 {
+            offs[l + 1] = offs[l] + counts[l]
+        }
+        var syms: [Int] = List.filled(nonzero, 0)
+        for i in 0..<lengths.count {
+            let l = lengths[i]
+            if l > 0 {
+                syms[offs[l]] = i
+                offs[l] += 1
+            }
+        }
+        c.counts = counts
+        c.symbols = syms
+        // the table: for each 8 bits, the symbol and length of a code of at most 8 bits
+        var table: [Int] = List.filled(256, -1)
+        var code = 0
+        var k = 0
+        for l in 1..<16 {
+            for _ in 0..<counts[l] {
+                if l <= 8 {
+                    // the code's bits come first-bit-lowest: reversed
+                    var rev = 0
+                    for b in 0..<l {
+                        rev |= ((code >> b) & 1) << (l - 1 - b)
+                    }
+                    var f = rev
+                    while f < 256 {
+                        table[f] = (syms[k] << 4) | l
+                        f += 1 << l
+                    }
+                }
+                code += 1
+                k += 1
+            }
+            code = code << 1
+        }
+        c.table = table
+        c
+    }
+
+    fun read(b: Bits) -> Int {
+        if single >= 0 || empty {
+            return single.max(0)
+        }
+        let t = table[b.peek(8)]
+        if t >= 0 {
+            b.skip(t & 15)
+            return t >> 4
+        }
+        // longer than 8 bits: one bit at a time
+        var code = 0
+        var first = 0
+        var index = 0
+        for l in 1..<16 {
+            code |= b.read(1)
+            let count = counts[l]
+            if code - first < count {
+                return symbols[index + code - first]
+            }
+            index += count
+            first += count
+            first = first << 1
+            code = code << 1
+        }
+        b.bad = true
+        0
+    }
+}
+
+/// Reads one prefix code of `size` symbols.
+fun readCode(b: Bits, size: Int) -> Code {
+    var lengths: [Int] = List.filled(size, 0)
+    if b.read(1) == 1 {
+        // simple: one or two symbols
+        let two = b.read(1) == 1
+        let s0 = b.read(if b.read(1) == 0 { 1 } else { 8 })
+        if s0 < size {
+            lengths[s0] = 1
+        }
+        if two {
+            let s1 = b.read(8)
+            if s1 < size {
+                lengths[s1] = 1
+            }
+        }
+        return Code.make(lengths)
+    }
+    let order = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    var cl: [Int] = List.filled(19, 0)
+    let n = b.read(4) + 4
+    for i in 0..<n {
+        cl[order[i]] = b.read(3)
+    }
+    let lenCode = Code.make(cl)
+    var max = size
+    if b.read(1) == 1 {
+        let nbits = 2 + 2 * b.read(3)
+        max = 2 + b.read(nbits)
+        if max > size {
+            b.bad = true
+            return Code()
+        }
+    }
+    var sym = 0
+    var prev = 8
+    while sym < size {
+        if max == 0 {
+            break
+        }
+        max -= 1
+        let v = lenCode.read(b)
+        if v < 16 {
+            lengths[sym] = v
+            sym += 1
+            if v != 0 {
+                prev = v
+            }
+        } else {
+            let extra = [2, 3, 7][v - 16]
+            let offset = [3, 3, 11][v - 16]
+            let repeat = b.read(extra) + offset
+            if sym + repeat > size {
+                b.bad = true
+                return Code()
+            }
+            let l = if v == 16 { prev } else { 0 }
+            for _ in 0..<repeat {
+                lengths[sym] = l
+                sym += 1
+            }
+        }
+        if b.bad {
+            return Code()
+        }
+    }
+    Code.make(lengths)
+}
+
+/// A VP8L transform: its kind, the tile bits and the sub-image (or the colour table).
+struct Transform {
+    kind: Int
+    bits: Int = 0
+    xsize: Int = 0
+    data: [Int] = []
+}
+
+/// Decodes a VP8L stream (with its header) into straight words.
+fun decodeLossless(data: [UInt8]) -> Pixels? {
+    if data.count < 5 || data[0] != 0x2f {
+        return nil
+    }
+    let b = Bits(data=data)
+    b.pos = 1
+    let w = b.read(14) + 1
+    let h = b.read(14) + 1
+    let _ = b.read(1)
+    if b.read(3) != 0 || w * h > MAX_PIXELS {
+        return nil
+    }
+    let px = imageStream(b, w, h, true) else { return nil }
+    var out: [Int] = List.filled(w * h, 0)
+    for i in 0..<(w * h) {
+        out[i] = argbToWord(px[i])
+    }
+    some(Pixels(width=w, height=h, words=out))
+}
+
+/// The alpha plane of `w` x `h` coded as a VP8L stream without its header (in green).
+fun decodeAlphaLossless(data: [UInt8], w: Int, h: Int) -> [Int]? {
+    let b = Bits(data=data)
+    let px = imageStream(b, w, h, true) else { return nil }
+    var out: [Int] = List.filled(w * h, 0)
+    for i in 0..<(w * h) {
+        out[i] = (px[i] >> 8) & 255
+    }
+    some(out)
+}
+
+/// ARGB (A highest) as a word with R lowest.
+fun argbToWord(c: Int) -> Int = ((c >> 16) & 255) | (c & 0xff00) | ((c & 255) << 16) | (c & 0xff000000)
+
+/// An image stream: the transforms (at the top level), then the entropy-coded pixels,
+/// then the transforms undone. ARGB words.
+fun imageStream(b: Bits, w0: Int, h: Int, top: Bool) -> [Int]? {
+    var transforms: [Transform] = []
+    var w = w0
+    if top {
+        var seen = 0
+        while b.read(1) == 1 {
+            let kind = b.read(2)
+            if (seen & (1 << kind)) != 0 {
+                return nil
+            }
+            seen |= 1 << kind
+            if kind == 0 || kind == 1 {
+                let bits = b.read(3) + 2
+                let sub = imageStream(b, subSize(w, bits), subSize(h, bits), false) else { return nil }
+                transforms.append(Transform(kind=kind, bits=bits, xsize=w, data=sub))
+            } else if kind == 3 {
+                let n = b.read(8) + 1
+                let bits = if n > 16 { 0 } else if n > 4 { 1 } else if n > 2 { 2 } else { 3 }
+                var pal = imageStream(b, n, 1, false) else { return nil }
+                // each colour is the difference from the one before
+                for i in 1..<n {
+                    pal[i] = addPixels(pal[i], pal[i - 1])
+                }
+                transforms.append(Transform(kind=kind, bits=bits, xsize=w, data=pal))
+                w = subSize(w, bits)
+            } else {
+                transforms.append(Transform(kind=kind))
+            }
+            if b.bad {
+                return nil
+            }
+        }
+    }
+    // the colour cache
+    var cacheBits = 0
+    if b.read(1) == 1 {
+        cacheBits = b.read(4)
+        if cacheBits < 1 || cacheBits > 11 {
+            return nil
+        }
+    }
+    // the meta codes
+    var metaBits = 0
+    var meta: [Int] = []
+    var metaW = 1
+    var groups = 1
+    if top && b.read(1) == 1 {
+        metaBits = b.read(3) + 2
+        metaW = subSize(w, metaBits)
+        let img = imageStream(b, metaW, subSize(h, metaBits), false) else { return nil }
+        for v in img {
+            let g = (v >> 8) & 0xffff
+            meta.append(g)
+            groups = groups.max(g + 1)
+        }
+    }
+    if b.bad || groups > 100000 {
+        return nil
+    }
+    let cacheSize = if cacheBits > 0 { 1 << cacheBits } else { 0 }
+    var codes: [Code] = []
+    for _ in 0..<groups {
+        codes.append(readCode(b, 256 + 24 + cacheSize))
+        codes.append(readCode(b, 256))
+        codes.append(readCode(b, 256))
+        codes.append(readCode(b, 256))
+        codes.append(readCode(b, 40))
+        if b.bad {
+            return nil
+        }
+    }
+    let total = w * h
+    var px: [Int] = List.filled(total, 0)
+    var cache: [Int] = List.filled(cacheSize.max(1), 0)
+    var cached = 0
+    var pos = 0
+    var g = 0
+    var lastTile = -1
+    while pos < total {
+        if metaBits > 0 {
+            let x = pos % w
+            let y = pos / w
+            let tile = (y >> metaBits) * metaW + (x >> metaBits)
+            if tile != lastTile {
+                g = 5 * meta[tile]
+                lastTile = tile
+            }
+        }
+        let green = codes[g].read(b)
+        if green < 256 {
+            let red = codes[g + 1].read(b)
+            let blue = codes[g + 2].read(b)
+            let alpha = codes[g + 3].read(b)
+            px[pos] = (alpha << 24) | (red << 16) | (green << 8) | blue
+            pos += 1
+        } else if green < 280 {
+            let len = prefixValue(b, green - 256)
+            let dsym = codes[g + 4].read(b)
+            let dcode = prefixValue(b, dsym)
+            var dist = 0
+            if dcode > 120 {
+                dist = dcode - 120
+            } else {
+                let c = CODE_TO_PLANE[dcode - 1]
+                dist = ((c >> 4) * w + (8 - (c & 15))).max(1)
+            }
+            if dist > pos || pos + len > total {
+                return nil
+            }
+            for _ in 0..<len {
+                px[pos] = px[pos - dist]
+                pos += 1
+            }
+        } else {
+            let k = green - 280
+            if k >= cacheSize {
+                return nil
+            }
+            // the cache holds every pixel before this one
+            while cached < pos {
+                cache[hashOf(px[cached], cacheBits)] = px[cached]
+                cached += 1
+            }
+            px[pos] = cache[k]
+            pos += 1
+        }
+        if cacheSize > 0 {
+            while cached < pos {
+                cache[hashOf(px[cached], cacheBits)] = px[cached]
+                cached += 1
+            }
+        }
+        if b.bad {
+            return nil
+        }
+    }
+    // undo the transforms, the last read first
+    var i = transforms.count - 1
+    while i >= 0 {
+        px = undo(transforms[i], px, h)
+        i -= 1
+    }
+    some(px)
+}
+
+fun subSize(size: Int, bits: Int) -> Int = (size + (1 << bits) - 1) >> bits
+
+fun hashOf(argb: Int, bits: Int) -> Int = (((argb * 0x1e35a7bd) & 0xffffffff) >> (32 - bits))
+
+/// A length or distance from its prefix symbol and extra bits.
+fun prefixValue(b: Bits, prefix: Int) -> Int {
+    if prefix < 4 {
+        return prefix + 1
+    }
+    let extra = (prefix - 2) >> 1
+    let offset = (2 + (prefix & 1)) << extra
+    offset + b.read(extra) + 1
+}
+
+/// Each channel of `a` plus that of `b`, modulo 256.
+fun addPixels(a: Int, b: Int) -> Int {
+    let ag = (a & 0xff00ff00) + (b & 0xff00ff00)
+    let rb = (a & 0x00ff00ff) + (b & 0x00ff00ff)
+    (ag & 0xff00ff00) | (rb & 0x00ff00ff)
+}
+
+fun avg2(a: Int, b: Int) -> Int = (((a ^ b) & 0xfefefefe) >> 1) + (a & b)
+
+fun clip255(v: Int) -> Int = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+
+fun sub3(a: Int, b: Int, c: Int) -> Int = (b - c).abs() - (a - c).abs()
+
+fun pickOf(a: Int, b: Int, c: Int) -> Int {
+    var d = 0
+    for sh in [24, 16, 8, 0] {
+        d += sub3((a >> sh) & 255, (b >> sh) & 255, (c >> sh) & 255)
+    }
+    if d <= 0 { a } else { b }
+}
+
+fun addSubFull(a: Int, b: Int, c: Int) -> Int {
+    var out = 0
+    for sh in [24, 16, 8, 0] {
+        out |= clip255(((a >> sh) & 255) + ((b >> sh) & 255) - ((c >> sh) & 255)) << sh
+    }
+    out
+}
+
+fun addSubHalf(a0: Int, b0: Int, c: Int) -> Int {
+    let a = avg2(a0, b0)
+    var out = 0
+    for sh in [24, 16, 8, 0] {
+        let x = (a >> sh) & 255
+        let y = (c >> sh) & 255
+        // C's division, towards zero
+        let d = x - y
+        let half = if d >= 0 { d / 2 } else { -((-d) / 2) }
+        out |= clip255(x + half) << sh
+    }
+    out
+}
+
+/// What predictor `mode` makes of the pixel at `i` (`w` across), from the ones decoded.
+fun predict(mode: Int, px: [Int], i: Int, w: Int) -> Int {
+    let l = px[i - 1]
+    let t = px[i - w]
+    let tl = px[i - w - 1]
+    // the top-right of the last column is the first pixel of this row
+    let tr = px[i - w + 1]
+    when mode {
+        0 -> 0xff000000
+        1 -> l
+        2 -> t
+        3 -> tr
+        4 -> tl
+        5 -> avg2(avg2(l, tr), t)
+        6 -> avg2(l, tl)
+        7 -> avg2(l, t)
+        8 -> avg2(tl, t)
+        9 -> avg2(t, tr)
+        10 -> avg2(avg2(l, tl), avg2(t, tr))
+        11 -> pickOf(t, l, tl)
+        12 -> addSubFull(l, t, tl)
+        13 -> addSubHalf(l, t, tl)
+        _ -> 0xff000000
+    }
+}
+
+fun delta(t: Int, c: Int) -> Int {
+    let a = if t >= 128 { t - 256 } else { t }
+    let b = if c >= 128 { c - 256 } else { c }
+    (a * b) >> 5
+}
+
+/// The pixels with transform `t` undone (`h` rows).
+fun undo(t: Transform, px0: [Int], h: Int) -> [Int] {
+    var px = px0
+    let w = t.xsize
+    if t.kind == 2 {
+        // subtract green: add it back to red and blue
+        for i in 0..<px.count {
+            let c = px[i]
+            let g = (c >> 8) & 255
+            px[i] = (c & 0xff00ff00) | ((((c >> 16) & 255) + g) & 255) << 16 | (((c & 255) + g) & 255)
+        }
+        return px
+    }
+    if t.kind == 0 {
+        let tw = subSize(w, t.bits)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                var pred = 0
+                if y == 0 {
+                    pred = if x == 0 { 0xff000000 } else { px[i - 1] }
+                } else if x == 0 {
+                    pred = px[i - w]
+                } else {
+                    let mode = (t.data[(y >> t.bits) * tw + (x >> t.bits)] >> 8) & 15
+                    pred = predict(mode, px, i, w)
+                }
+                px[i] = addPixels(px[i], pred)
+            }
+        }
+        return px
+    }
+    if t.kind == 1 {
+        let tw = subSize(w, t.bits)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let m = t.data[(y >> t.bits) * tw + (x >> t.bits)]
+                let c = px[i]
+                let g = (c >> 8) & 255
+                let red = (((c >> 16) & 255) + delta(m & 255, g)) & 255
+                let blue = ((c & 255) + delta((m >> 8) & 255, g) + delta((m >> 16) & 255, red)) & 255
+                px[i] = (c & 0xff00ff00) | (red << 16) | blue
+            }
+        }
+        return px
+    }
+    // colour indexing: the indexes, several to a pixel when there are few colours
+    let bits = t.bits
+    let packed = subSize(w, bits)
+    var out: [Int] = List.filled(w * h, 0)
+    let per = 1 << bits
+    let ib = 8 >> bits
+    let mask = (1 << ib) - 1
+    for y in 0..<h {
+        for x in 0..<w {
+            let v = (px[y * packed + (x >> bits)] >> 8) & 255
+            let k = (v >> (ib * (x & (per - 1)))) & mask
+            out[y * w + x] = if k < t.data.count { t.data[k] } else { 0 }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ VP8: lossy
+
+/// The boolean entropy decoder of RFC 6386 (section 7).
+class BoolDec {
+    data: [UInt8]
+    pos: Int
+    end: Int
+    value: Int = 0
+    range: Int = 255
+    count: Int = 0
+
+    static fun make(data: [UInt8], from: Int, to: Int) -> BoolDec {
+        let d = BoolDec(data=data, pos=from, end=to.min(data.count))
+        d.value = (d.next() << 8) | d.next()
+        d
+    }
+
+    fun next() -> Int {
+        if pos < end {
+            let v = Int(data[pos])
+            pos += 1
+            return v
+        }
+        pos += 1
+        0
+    }
+
+    fun bit(prob: Int) -> Bool {
+        let split = 1 + (((range - 1) * prob) >> 8)
+        let big = split << 8
+        var r = false
+        if value >= big {
+            r = true
+            range -= split
+            value -= big
+        } else {
+            range = split
+        }
+        while range < 128 {
+            value = value << 1
+            range = range << 1
+            count += 1
+            if count == 8 {
+                count = 0
+                value |= next()
+            }
+        }
+        r
+    }
+
+    fun flag() -> Bool = bit(128)
+
+    fun literal(n: Int) -> Int {
+        var v = 0
+        for _ in 0..<n {
+            v = (v << 1) | (if bit(128) { 1 } else { 0 })
+        }
+        v
+    }
+
+    fun signed(n: Int) -> Int {
+        let v = literal(n)
+        if flag() { -v } else { v }
+    }
+
+    /// Past the end of its data by more than the decoder reads ahead.
+    fun over() -> Bool = pos > end + 2
+}
+
+const BPS = 32
+const Y_OFF = 40
+const U_OFF = 584
+const V_OFF = 600
+const BANDS = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+const ZIGZAG = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+const CAT3 = [173, 148, 140]
+const CAT4 = [176, 155, 140, 135]
+const CAT5 = [180, 157, 141, 134, 130]
+const CAT6 = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+fun clip8(v: Int) -> Int = if v < 0 { 0 } else if v > 255 { 255 } else { v }
+fun sclip1(v: Int) -> Int = if v < -128 { -128 } else if v > 127 { 127 } else { v }
+fun sclip2(v: Int) -> Int = if v < -16 { -16 } else if v > 15 { 15 } else { v }
+fun avg3(a: Int, b: Int, c: Int) -> Int = (a + 2 * b + c + 2) >> 2
+fun avg2v(a: Int, b: Int) -> Int = (a + b + 1) >> 1
+fun mul1(a: Int) -> Int = ((a * 20091) >> 16) + a
+fun mul2(a: Int) -> Int = (a * 35468) >> 16
+
+/// The state of one VP8 key frame's decoding.
+class Vp8 {
+    width: Int
+    height: Int
+    mbw: Int
+    mbh: Int
+    proba: [Int] = []
+    segProba: [Int] = [255, 255, 255]
+    useSegment: Bool = false
+    updateMap: Bool = false
+    absoluteDelta: Bool = false
+    quantizer: [Int] = [0, 0, 0, 0]
+    filterStrength: [Int] = [0, 0, 0, 0]
+    simple: Bool = false
+    level: Int = 0
+    sharpness: Int = 0
+    useLfDelta: Bool = false
+    refLfDelta: [Int] = [0, 0, 0, 0]
+    modeLfDelta: [Int] = [0, 0, 0, 0]
+    filterType: Int = 0
+    useSkip: Bool = false
+    skipP: Int = 0
+    // dequantizing factors per segment: y1 dc, y1 ac, y2 dc, y2 ac, uv dc, uv ac
+    dq: [Int] = []
+    // per-macroblock context
+    intraT: [Int] = []
+    intraL: [Int] = [0, 0, 0, 0]
+    nzT: [Int] = []
+    nzDcT: [Int] = []
+    nzL: Int = 0
+    nzDcL: Int = 0
+    coef: [Int] = []
+    modes: [Int] = []
+    // the work buffer and the samples above each macroblock (not yet filtered)
+    buf: [Int] = []
+    topY: [Int] = []
+    topU: [Int] = []
+    topV: [Int] = []
+    // the planes
+    ys: [Int] = []
+    us: [Int] = []
+    vs: [Int] = []
+    yStride: Int = 0
+    uvStride: Int = 0
+    // per macroblock filter: limit, inner level, hev threshold, inner edges
+    fLimit: [Int] = []
+    fIlevel: [Int] = []
+    fHev: [Int] = []
+    fInner: [Int] = []
+
+    fun pidx(t: Int, b: Int, c: Int) -> Int = ((t * 8 + b) * 3 + c) * 11
+
+    fun large(br: BoolDec, p: Int) -> Int {
+        if !br.bit(proba[p + 3]) {
+            if !br.bit(proba[p + 4]) {
+                return 2
+            }
+            return 3 + (if br.bit(proba[p + 5]) { 1 } else { 0 })
+        }
+        if !br.bit(proba[p + 6]) {
+            if !br.bit(proba[p + 7]) {
+                return 5 + (if br.bit(159) { 1 } else { 0 })
+            }
+            var v = 7 + 2 * (if br.bit(165) { 1 } else { 0 })
+            v += if br.bit(145) { 1 } else { 0 }
+            return v
+        }
+        let bit1 = if br.bit(proba[p + 8]) { 1 } else { 0 }
+        let bit0 = if br.bit(proba[p + 9 + bit1]) { 1 } else { 0 }
+        let cat = 2 * bit1 + bit0
+        let tab = when cat {
+            0 -> CAT3
+            1 -> CAT4
+            2 -> CAT5
+            _ -> CAT6
+        }
+        var v = 0
+        for pr in tab {
+            v += v + (if br.bit(pr) { 1 } else { 0 })
+        }
+        v + 3 + (8 << cat)
+    }
+
+    /// Reads a block's coefficients into `coef[base..]`; the index after the last non-zero one.
+    fun coeffs(br: BoolDec, t: Int, ctx: Int, dc: Int, ac: Int, first: Int, base: Int) -> Int {
+        var n = first
+        var p = pidx(t, BANDS[n], ctx)
+        while n < 16 {
+            if !br.bit(proba[p]) {
+                return n
+            }
+            while !br.bit(proba[p + 1]) {
+                n += 1
+                if n == 16 {
+                    return 16
+                }
+                p = pidx(t, BANDS[n], 0)
+            }
+            var v = 1
+            if !br.bit(proba[p + 2]) {
+                p = pidx(t, BANDS[n + 1], 1)
+            } else {
+                v = large(br, p)
+                p = pidx(t, BANDS[n + 1], 2)
+            }
+            if br.bit(128) {
+                v = -v
+            }
+            coef[base + ZIGZAG[n]] = v * (if n > 0 { ac } else { dc })
+            n += 1
+        }
+        16
+    }
+
+    /// The residuals of macroblock `mx` (segment `seg`): whether all are zero.
+    fun residuals(br: BoolDec, mx: Int, seg: Int, i4: Bool) -> Bool {
+        for i in 0..<384 {
+            coef[i] = 0
+        }
+        let q = 6 * seg
+        var first = 0
+        var acType = 3
+        var any = false
+        if !i4 {
+            let base = 384
+            for i in 0..<16 {
+                coef[base + i] = 0
+            }
+            let ctx = nzDcT[mx] + nzDcL
+            let nz = coeffs(br, 1, ctx, dq[q + 2], dq[q + 3], 0, base)
+            let f = if nz > 0 { 1 } else { 0 }
+            nzDcT[mx] = f
+            nzDcL = f
+            if nz > 1 {
+                wht(base)
+            } else {
+                let dc0 = (coef[base] + 3) >> 3
+                for i in 0..<16 {
+                    coef[16 * i] = dc0
+                }
+            }
+            first = 1
+            acType = 0
+        }
+        var tnz = nzT[mx] & 0x0f
+        var lnz = nzL & 0x0f
+        for y in 0..<4 {
+            var l = lnz & 1
+            for x in 0..<4 {
+                let ctx = l + (tnz & 1)
+                let nz = coeffs(br, acType, ctx, dq[q], dq[q + 1], first, 16 * (4 * y + x))
+                l = if nz > first { 1 } else { 0 }
+                tnz = (tnz >> 1) | (l << 7)
+                // an i16 block's reader starts at 1: 1 back means none coded
+                if nz > first {
+                    any = true
+                }
+            }
+            tnz = tnz >> 4
+            lnz = (lnz >> 1) | (l << 7)
+        }
+        var outT = tnz
+        var outL = lnz >> 4
+        var ch = 0
+        while ch < 4 {
+            tnz = nzT[mx] >> (4 + ch)
+            lnz = nzL >> (4 + ch)
+            for y in 0..<2 {
+                var l = lnz & 1
+                for x in 0..<2 {
+                    let ctx = l + (tnz & 1)
+                    let nz = coeffs(br, 2, ctx, dq[q + 4], dq[q + 5], 0, 256 + 16 * (2 * ch + 2 * y + x))
+                    l = if nz > 0 { 1 } else { 0 }
+                    tnz = (tnz >> 1) | (l << 3)
+                    if nz > 0 {
+                        any = true
+                    }
+                }
+                tnz = tnz >> 2
+                lnz = (lnz >> 1) | (l << 5)
+            }
+            outT |= (tnz << 4) << ch
+            outL |= (lnz & 0xf0) << ch
+            ch += 2
+        }
+        nzT[mx] = outT
+        nzL = outL
+        // libwebp counts an i16 block whose DC alone is non-zero as not all zero
+        if !i4 {
+            for i in 0..<16 {
+                if coef[16 * i] != 0 {
+                    any = true
+                }
+            }
+        }
+        !any
+    }
+
+    /// The inverse Walsh-Hadamard transform of the 16 DCs at `coef[base..]` into each block.
+    fun wht(base: Int) {
+        var tmp: [Int] = List.filled(16, 0)
+        for i in 0..<4 {
+            let a0 = coef[base + i] + coef[base + 12 + i]
+            let a1 = coef[base + 4 + i] + coef[base + 8 + i]
+            let a2 = coef[base + 4 + i] - coef[base + 8 + i]
+            let a3 = coef[base + i] - coef[base + 12 + i]
+            tmp[i] = a0 + a1
+            tmp[8 + i] = a0 - a1
+            tmp[4 + i] = a3 + a2
+            tmp[12 + i] = a3 - a2
+        }
+        for i in 0..<4 {
+            let dc = tmp[i * 4] + 3
+            let a0 = dc + tmp[3 + i * 4]
+            let a1 = tmp[1 + i * 4] + tmp[2 + i * 4]
+            let a2 = tmp[1 + i * 4] - tmp[2 + i * 4]
+            let a3 = dc - tmp[3 + i * 4]
+            let o = 64 * i
+            coef[o] = (a0 + a1) >> 3
+            coef[o + 16] = (a3 + a2) >> 3
+            coef[o + 32] = (a0 - a1) >> 3
+            coef[o + 48] = (a3 - a2) >> 3
+        }
+    }
+
+    /// Adds the inverse DCT of `coef[c..c+16]` to the 4x4 pixels at `buf[d]`.
+    fun idct(c: Int, d: Int) {
+        var any = false
+        for i in 0..<16 {
+            if coef[c + i] != 0 {
+                any = true
+                break
+            }
+        }
+        if !any {
+            return
+        }
+        var tmp: [Int] = List.filled(16, 0)
+        for i in 0..<4 {
+            let a = coef[c + i] + coef[c + 8 + i]
+            let b = coef[c + i] - coef[c + 8 + i]
+            let cc = mul2(coef[c + 4 + i]) - mul1(coef[c + 12 + i])
+            let dd = mul1(coef[c + 4 + i]) + mul2(coef[c + 12 + i])
+            tmp[4 * i] = a + dd
+            tmp[4 * i + 1] = b + cc
+            tmp[4 * i + 2] = b - cc
+            tmp[4 * i + 3] = a - dd
+        }
+        for i in 0..<4 {
+            let dc = tmp[i] + 4
+            let a = dc + tmp[8 + i]
+            let b = dc - tmp[8 + i]
+            let cc = mul2(tmp[4 + i]) - mul1(tmp[12 + i])
+            let dd = mul1(tmp[4 + i]) + mul2(tmp[12 + i])
+            let row = d + i * BPS
+            buf[row] = clip8(buf[row] + ((a + dd) >> 3))
+            buf[row + 1] = clip8(buf[row + 1] + ((b + cc) >> 3))
+            buf[row + 2] = clip8(buf[row + 2] + ((b - cc) >> 3))
+            buf[row + 3] = clip8(buf[row + 3] + ((a - dd) >> 3))
+        }
+    }
+
+    fun fill(d: Int, size: Int, v: Int) {
+        for y in 0..<size {
+            for x in 0..<size {
+                buf[d + y * BPS + x] = v
+            }
+        }
+    }
+
+    /// A 16x16 or 8x8 prediction: 0 DC, 1 TM, 2 V, 3 H, 4 DC without top, 5 without left,
+    /// 6 without either.
+    fun predictBig(mode: Int, d: Int, size: Int) {
+        let shift = if size == 16 { 5 } else { 4 }
+        if mode == 0 {
+            var dc = size
+            for j in 0..<size {
+                dc += buf[d - 1 + j * BPS] + buf[d + j - BPS]
+            }
+            fill(d, size, dc >> shift)
+        } else if mode == 4 || mode == 5 {
+            var dc = size >> 1
+            for j in 0..<size {
+                dc += if mode == 4 { buf[d - 1 + j * BPS] } else { buf[d + j - BPS] }
+            }
+            fill(d, size, dc >> (shift - 1))
+        } else if mode == 6 {
+            fill(d, size, 0x80)
+        } else if mode == 1 {
+            trueMotion(d, size)
+        } else if mode == 2 {
+            for j in 0..<size {
+                for i in 0..<size {
+                    buf[d + j * BPS + i] = buf[d - BPS + i]
+                }
+            }
+        } else {
+            for j in 0..<size {
+                let v = buf[d + j * BPS - 1]
+                for i in 0..<size {
+                    buf[d + j * BPS + i] = v
+                }
+            }
+        }
+    }
+
+    fun trueMotion(d: Int, size: Int) {
+        let tl = buf[d - BPS - 1]
+        for y in 0..<size {
+            let l = buf[d + y * BPS - 1]
+            for x in 0..<size {
+                buf[d + y * BPS + x] = clip8(buf[d - BPS + x] + l - tl)
+            }
+        }
+    }
+
+    fun put(d: Int, x: Int, y: Int, v: Int) {
+        buf[d + x + y * BPS] = v
+    }
+
+    /// A 4x4 prediction, in the order of the bitstream's modes.
+    fun predict4(mode: Int, d: Int) {
+        let top = d - BPS
+        if mode == 0 {
+            var dc = 4
+            for i in 0..<4 {
+                dc += buf[top + i] + buf[d - 1 + i * BPS]
+            }
+            fill(d, 4, dc >> 3)
+            return
+        }
+        if mode == 1 {
+            trueMotion(d, 4)
+            return
+        }
+        if mode == 2 {
+            for i in 0..<4 {
+                let v = avg3(buf[top + i - 1], buf[top + i], buf[top + i + 1])
+                for j in 0..<4 {
+                    buf[d + j * BPS + i] = v
+                }
+            }
+            return
+        }
+        let ii = buf[d - 1]
+        let jj = buf[d - 1 + BPS]
+        let kk = buf[d - 1 + 2 * BPS]
+        let ll = buf[d - 1 + 3 * BPS]
+        let xx = buf[top - 1]
+        let a = buf[top]
+        let b = buf[top + 1]
+        let c = buf[top + 2]
+        let dd = buf[top + 3]
+        let e = buf[top + 4]
+        let f = buf[top + 5]
+        let g = buf[top + 6]
+        let h = buf[top + 7]
+        if mode == 3 {
+            let rows = [avg3(xx, ii, jj), avg3(ii, jj, kk), avg3(jj, kk, ll), avg3(kk, ll, ll)]
+            for j in 0..<4 {
+                for i in 0..<4 {
+                    buf[d + j * BPS + i] = rows[j]
+                }
+            }
+        } else if mode == 4 {
+            // down-right
+            put(d, 0, 3, avg3(jj, kk, ll))
+            let v1 = avg3(ii, jj, kk)
+            put(d, 1, 3, v1)
+            put(d, 0, 2, v1)
+            let v2 = avg3(xx, ii, jj)
+            put(d, 2, 3, v2)
+            put(d, 1, 2, v2)
+            put(d, 0, 1, v2)
+            let v3 = avg3(a, xx, ii)
+            put(d, 3, 3, v3)
+            put(d, 2, 2, v3)
+            put(d, 1, 1, v3)
+            put(d, 0, 0, v3)
+            let v4 = avg3(b, a, xx)
+            put(d, 3, 2, v4)
+            put(d, 2, 1, v4)
+            put(d, 1, 0, v4)
+            let v5 = avg3(c, b, a)
+            put(d, 3, 1, v5)
+            put(d, 2, 0, v5)
+            put(d, 3, 0, avg3(dd, c, b))
+        } else if mode == 5 {
+            // vertical-right
+            let v0 = avg2v(xx, a)
+            put(d, 0, 0, v0)
+            put(d, 1, 2, v0)
+            let v1 = avg2v(a, b)
+            put(d, 1, 0, v1)
+            put(d, 2, 2, v1)
+            let v2 = avg2v(b, c)
+            put(d, 2, 0, v2)
+            put(d, 3, 2, v2)
+            put(d, 3, 0, avg2v(c, dd))
+            put(d, 0, 3, avg3(kk, jj, ii))
+            put(d, 0, 2, avg3(jj, ii, xx))
+            let v3 = avg3(ii, xx, a)
+            put(d, 0, 1, v3)
+            put(d, 1, 3, v3)
+            let v4 = avg3(xx, a, b)
+            put(d, 1, 1, v4)
+            put(d, 2, 3, v4)
+            let v5 = avg3(a, b, c)
+            put(d, 2, 1, v5)
+            put(d, 3, 3, v5)
+            put(d, 3, 1, avg3(b, c, dd))
+        } else if mode == 6 {
+            // down-left
+            put(d, 0, 0, avg3(a, b, c))
+            let v1 = avg3(b, c, dd)
+            put(d, 1, 0, v1)
+            put(d, 0, 1, v1)
+            let v2 = avg3(c, dd, e)
+            put(d, 2, 0, v2)
+            put(d, 1, 1, v2)
+            put(d, 0, 2, v2)
+            let v3 = avg3(dd, e, f)
+            put(d, 3, 0, v3)
+            put(d, 2, 1, v3)
+            put(d, 1, 2, v3)
+            put(d, 0, 3, v3)
+            let v4 = avg3(e, f, g)
+            put(d, 3, 1, v4)
+            put(d, 2, 2, v4)
+            put(d, 1, 3, v4)
+            let v5 = avg3(f, g, h)
+            put(d, 3, 2, v5)
+            put(d, 2, 3, v5)
+            put(d, 3, 3, avg3(g, h, h))
+        } else if mode == 7 {
+            // vertical-left
+            put(d, 0, 0, avg2v(a, b))
+            let v1 = avg2v(b, c)
+            put(d, 1, 0, v1)
+            put(d, 0, 2, v1)
+            let v2 = avg2v(c, dd)
+            put(d, 2, 0, v2)
+            put(d, 1, 2, v2)
+            let v3 = avg2v(dd, e)
+            put(d, 3, 0, v3)
+            put(d, 2, 2, v3)
+            put(d, 0, 1, avg3(a, b, c))
+            let v4 = avg3(b, c, dd)
+            put(d, 1, 1, v4)
+            put(d, 0, 3, v4)
+            let v5 = avg3(c, dd, e)
+            put(d, 2, 1, v5)
+            put(d, 1, 3, v5)
+            let v6 = avg3(dd, e, f)
+            put(d, 3, 1, v6)
+            put(d, 2, 3, v6)
+            put(d, 3, 2, avg3(e, f, g))
+            put(d, 3, 3, avg3(f, g, h))
+        } else if mode == 8 {
+            // horizontal-down
+            let v0 = avg2v(ii, xx)
+            put(d, 0, 0, v0)
+            put(d, 2, 1, v0)
+            let v1 = avg2v(jj, ii)
+            put(d, 0, 1, v1)
+            put(d, 2, 2, v1)
+            let v2 = avg2v(kk, jj)
+            put(d, 0, 2, v2)
+            put(d, 2, 3, v2)
+            put(d, 0, 3, avg2v(ll, kk))
+            put(d, 3, 0, avg3(a, b, c))
+            put(d, 2, 0, avg3(xx, a, b))
+            let v3 = avg3(ii, xx, a)
+            put(d, 1, 0, v3)
+            put(d, 3, 1, v3)
+            let v4 = avg3(jj, ii, xx)
+            put(d, 1, 1, v4)
+            put(d, 3, 2, v4)
+            let v5 = avg3(kk, jj, ii)
+            put(d, 1, 2, v5)
+            put(d, 3, 3, v5)
+            put(d, 1, 3, avg3(ll, kk, jj))
+        } else {
+            // horizontal-up
+            put(d, 0, 0, avg2v(ii, jj))
+            let v1 = avg2v(jj, kk)
+            put(d, 2, 0, v1)
+            put(d, 0, 1, v1)
+            let v2 = avg2v(kk, ll)
+            put(d, 2, 1, v2)
+            put(d, 0, 2, v2)
+            put(d, 1, 0, avg3(ii, jj, kk))
+            let v3 = avg3(jj, kk, ll)
+            put(d, 3, 0, v3)
+            put(d, 1, 1, v3)
+            let v4 = avg3(kk, ll, ll)
+            put(d, 3, 1, v4)
+            put(d, 1, 2, v4)
+            put(d, 3, 2, ll)
+            put(d, 2, 2, ll)
+            put(d, 0, 3, ll)
+            put(d, 1, 3, ll)
+            put(d, 2, 3, ll)
+            put(d, 3, 3, ll)
+        }
+    }
+
+    /// The modes of macroblock `mx`: segment, skip, whether 4x4, the 16 luma modes (or the
+    /// one 16x16 mode in [0]) and the chroma mode in `modes[16]`.
+    fun parseModes(br: BoolDec, mx: Int) -> (Int, Bool, Bool) {
+        var seg = 0
+        if updateMap {
+            seg = if !br.bit(segProba[0]) { if br.bit(segProba[1]) { 1 } else { 0 } } else { if br.bit(segProba[2]) { 3 } else { 2 } }
+        }
+        let skip = useSkip && br.bit(skipP)
+        let i4 = !br.bit(145)
+        if !i4 {
+            let ymode = if br.bit(156) { if br.bit(128) { 1 } else { 3 } } else { if br.bit(163) { 2 } else { 0 } }
+            modes[0] = ymode
+            for i in 0..<4 {
+                intraT[4 * mx + i] = ymode
+                intraL[i] = ymode
+            }
+        } else {
+            for y in 0..<4 {
+                var ymode = intraL[y]
+                for x in 0..<4 {
+                    let p = (intraT[4 * mx + x] * 10 + ymode) * 9
+                    let pr = BMODES_PROBA
+                    ymode = if !br.bit(pr[p]) {
+                        0
+                    } else if !br.bit(pr[p + 1]) {
+                        1
+                    } else if !br.bit(pr[p + 2]) {
+                        2
+                    } else if !br.bit(pr[p + 3]) {
+                        if !br.bit(pr[p + 4]) { 3 } else if !br.bit(pr[p + 5]) { 4 } else { 5 }
+                    } else if !br.bit(pr[p + 6]) {
+                        6
+                    } else if !br.bit(pr[p + 7]) {
+                        7
+                    } else if !br.bit(pr[p + 8]) {
+                        8
+                    } else {
+                        9
+                    }
+                    intraT[4 * mx + x] = ymode
+                    modes[4 * y + x] = ymode
+                }
+                intraL[y] = ymode
+            }
+        }
+        modes[16] = if !br.bit(142) { 0 } else if !br.bit(114) { 2 } else if br.bit(183) { 1 } else { 3 }
+        (seg, skip, i4)
+    }
+
+    /// Predicts and reconstructs macroblock (`mx`, `my`) into the planes.
+    fun reconstruct(mx: Int, my: Int, i4: Bool) {
+        if mx > 0 {
+            for j in -1..<16 {
+                for k in 0..<4 {
+                    buf[Y_OFF + j * BPS - 4 + k] = buf[Y_OFF + j * BPS + 12 + k]
+                }
+            }
+            for j in -1..<8 {
+                for k in 0..<4 {
+                    buf[U_OFF + j * BPS - 4 + k] = buf[U_OFF + j * BPS + 4 + k]
+                    buf[V_OFF + j * BPS - 4 + k] = buf[V_OFF + j * BPS + 4 + k]
+                }
+            }
+        }
+        if my > 0 {
+            for i in 0..<16 {
+                buf[Y_OFF - BPS + i] = topY[16 * mx + i]
+            }
+            for i in 0..<8 {
+                buf[U_OFF - BPS + i] = topU[8 * mx + i]
+                buf[V_OFF - BPS + i] = topV[8 * mx + i]
+            }
+        }
+        if i4 {
+            let tr = Y_OFF - BPS + 16
+            if my > 0 {
+                for k in 0..<4 {
+                    buf[tr + k] = if mx >= mbw - 1 { topY[16 * mx + 15] } else { topY[16 * (mx + 1) + k] }
+                }
+            }
+            for r in 1..<4 {
+                for k in 0..<4 {
+                    buf[tr + 4 * r * BPS + k] = buf[tr + k]
+                }
+            }
+            for n in 0..<16 {
+                let d = Y_OFF + (n & 3) * 4 + (n >> 2) * 4 * BPS
+                predict4(modes[n], d)
+                idct(16 * n, d)
+            }
+        } else {
+            predictBig(checkMode(mx, my, modes[0]), Y_OFF, 16)
+            for n in 0..<16 {
+                idct(16 * n, Y_OFF + (n & 3) * 4 + (n >> 2) * 4 * BPS)
+            }
+        }
+        let uvMode = checkMode(mx, my, modes[16])
+        predictBig(uvMode, U_OFF, 8)
+        predictBig(uvMode, V_OFF, 8)
+        for n in 0..<4 {
+            let o = (n & 1) * 4 + (n >> 1) * 4 * BPS
+            idct(256 + 16 * n, U_OFF + o)
+            idct(320 + 16 * n, V_OFF + o)
+        }
+        if my < mbh - 1 {
+            for i in 0..<16 {
+                topY[16 * mx + i] = buf[Y_OFF + 15 * BPS + i]
+            }
+            for i in 0..<8 {
+                topU[8 * mx + i] = buf[U_OFF + 7 * BPS + i]
+                topV[8 * mx + i] = buf[V_OFF + 7 * BPS + i]
+            }
+        }
+        for j in 0..<16 {
+            let o = (16 * my + j) * yStride + 16 * mx
+            for i in 0..<16 {
+                ys[o + i] = buf[Y_OFF + j * BPS + i]
+            }
+        }
+        for j in 0..<8 {
+            let o = (8 * my + j) * uvStride + 8 * mx
+            for i in 0..<8 {
+                us[o + i] = buf[U_OFF + j * BPS + i]
+                vs[o + i] = buf[V_OFF + j * BPS + i]
+            }
+        }
+    }
+
+    fun checkMode(mx: Int, my: Int, mode: Int) -> Int {
+        if mode == 0 {
+            if mx == 0 {
+                return if my == 0 { 6 } else { 5 }
+            }
+            return if my == 0 { 4 } else { 0 }
+        }
+        mode
+    }
+}
+
+/// Loop filtering on one plane.
+class Plane {
+    px: [Int]
+    stride: Int
+
+    fun filter2(p: Int, step: Int) {
+        let p1 = px[p - 2 * step]
+        let p0 = px[p - step]
+        let q0 = px[p]
+        let q1 = px[p + step]
+        let a = 3 * (q0 - p0) + sclip1(p1 - q1)
+        let a1 = sclip2((a + 4) >> 3)
+        let a2 = sclip2((a + 3) >> 3)
+        px[p - step] = clip8(p0 + a2)
+        px[p] = clip8(q0 - a1)
+    }
+
+    fun filter4(p: Int, step: Int) {
+        let p1 = px[p - 2 * step]
+        let p0 = px[p - step]
+        let q0 = px[p]
+        let q1 = px[p + step]
+        let a = 3 * (q0 - p0)
+        let a1 = sclip2((a + 4) >> 3)
+        let a2 = sclip2((a + 3) >> 3)
+        let a3 = (a1 + 1) >> 1
+        px[p - 2 * step] = clip8(p1 + a3)
+        px[p - step] = clip8(p0 + a2)
+        px[p] = clip8(q0 - a1)
+        px[p + step] = clip8(q1 - a3)
+    }
+
+    fun filter6(p: Int, step: Int) {
+        let p2 = px[p - 3 * step]
+        let p1 = px[p - 2 * step]
+        let p0 = px[p - step]
+        let q0 = px[p]
+        let q1 = px[p + step]
+        let q2 = px[p + 2 * step]
+        let a = sclip1(3 * (q0 - p0) + sclip1(p1 - q1))
+        let a1 = (27 * a + 63) >> 7
+        let a2 = (18 * a + 63) >> 7
+        let a3 = (9 * a + 63) >> 7
+        px[p - 3 * step] = clip8(p2 + a3)
+        px[p - 2 * step] = clip8(p1 + a2)
+        px[p - step] = clip8(p0 + a1)
+        px[p] = clip8(q0 - a1)
+        px[p + step] = clip8(q1 - a2)
+        px[p + 2 * step] = clip8(q2 - a3)
+    }
+
+    fun hev(p: Int, step: Int, t: Int) -> Bool =
+        (px[p - 2 * step] - px[p - step]).abs() > t || (px[p + step] - px[p]).abs() > t
+
+    fun needs(p: Int, step: Int, t: Int) -> Bool =
+        4 * (px[p - step] - px[p]).abs() + (px[p - 2 * step] - px[p + step]).abs() <= t
+
+    fun needs2(p: Int, step: Int, t: Int, it: Int) -> Bool {
+        let p3 = px[p - 4 * step]
+        let p2 = px[p - 3 * step]
+        let p1 = px[p - 2 * step]
+        let p0 = px[p - step]
+        let q0 = px[p]
+        let q1 = px[p + step]
+        let q2 = px[p + 2 * step]
+        let q3 = px[p + 3 * step]
+        if 4 * (p0 - q0).abs() + (p1 - q1).abs() > t {
+            return false
+        }
+        (p3 - p2).abs() <= it && (p2 - p1).abs() <= it && (p1 - p0).abs() <= it && (q3 - q2).abs() <= it && (q2 - q1).abs() <= it && (q1 - q0).abs() <= it
+    }
+
+    /// The simple filter along `size` pixels of an edge.
+    fun simple(p0: Int, hstride: Int, vstride: Int, thresh: Int) {
+        let t2 = 2 * thresh + 1
+        for i in 0..<16 {
+            let p = p0 + i * vstride
+            if needs(p, hstride, t2) {
+                filter2(p, hstride)
+            }
+        }
+    }
+
+    fun edgeLoop(p0: Int, hstride: Int, vstride: Int, size: Int, thresh: Int, ithresh: Int, hevT: Int, edge: Bool) {
+        let t2 = 2 * thresh + 1
+        for i in 0..<size {
+            let p = p0 + i * vstride
+            if needs2(p, hstride, t2, ithresh) {
+                if hev(p, hstride, hevT) {
+                    filter2(p, hstride)
+                } else if edge {
+                    filter6(p, hstride)
+                } else {
+                    filter4(p, hstride)
+                }
+            }
+        }
+    }
+}
+
+/// Decodes the VP8 key frame in `data[from..<to]`, with the ALPH chunk's data if any.
+fun decodeLossy(data: [UInt8], from: Int, to: Int, alpha: [UInt8]) -> Pixels? {
+    if to - from < 10 {
+        return nil
+    }
+    let bits = le24(data, from)
+    if (bits & 1) != 0 || data[from + 3] != 0x9d || data[from + 4] != 0x01 || data[from + 5] != 0x2a {
+        return nil
+    }
+    let partLen = bits >> 5
+    let w = le16(data, from + 6) & 0x3fff
+    let h = le16(data, from + 8) & 0x3fff
+    if w == 0 || h == 0 || w * h > MAX_PIXELS || from + 10 + partLen > to {
+        return nil
+    }
+    let mbw = (w + 15) >> 4
+    let mbh = (h + 15) >> 4
+    let d = Vp8(width=w, height=h, mbw=mbw, mbh=mbh)
+    let br = BoolDec.make(data, from + 10, from + 10 + partLen)
+    let _ = br.flag()
+    let _ = br.flag()
+    // segments
+    d.useSegment = br.flag()
+    if d.useSegment {
+        d.updateMap = br.flag()
+        if br.flag() {
+            d.absoluteDelta = br.flag()
+            for s in 0..<4 {
+                d.quantizer[s] = if br.flag() { br.signed(7) } else { 0 }
+            }
+            for s in 0..<4 {
+                d.filterStrength[s] = if br.flag() { br.signed(6) } else { 0 }
+            }
+        }
+        if d.updateMap {
+            for s in 0..<3 {
+                d.segProba[s] = if br.flag() { br.literal(8) } else { 255 }
+            }
+        }
+    }
+    // the loop filter
+    d.simple = br.flag()
+    d.level = br.literal(6)
+    d.sharpness = br.literal(3)
+    d.useLfDelta = br.flag()
+    if d.useLfDelta && br.flag() {
+        for i in 0..<4 {
+            if br.flag() {
+                d.refLfDelta[i] = br.signed(6)
+            }
+        }
+        for i in 0..<4 {
+            if br.flag() {
+                d.modeLfDelta[i] = br.signed(6)
+            }
+        }
+    }
+    d.filterType = if d.level == 0 { 0 } else if d.simple { 1 } else { 2 }
+    // the token partitions
+    let nparts = 1 << br.literal(2)
+    var parts: [BoolDec] = []
+    var ps = from + 10 + partLen
+    let sizes = ps
+    ps += 3 * (nparts - 1)
+    if ps > to {
+        return nil
+    }
+    for p in 0..<nparts {
+        var size = to - ps
+        if p < nparts - 1 {
+            size = le24(data, sizes + 3 * p).min(to - ps)
+        }
+        parts.append(BoolDec.make(data, ps, ps + size))
+        ps += size
+    }
+    // the quantizers
+    let baseQ = br.literal(7)
+    var deltas: [Int] = []
+    for _ in 0..<5 {
+        deltas.append(if br.flag() { br.signed(4) } else { 0 })
+    }
+    for s in 0..<4 {
+        var q = baseQ
+        if d.useSegment {
+            q = d.quantizer[s] + (if d.absoluteDelta { 0 } else { baseQ })
+        }
+        d.dq.append(DC_TABLE[(q + deltas[0]).max(0).min(127)])
+        d.dq.append(AC_TABLE[q.max(0).min(127)])
+        d.dq.append(DC_TABLE[(q + deltas[1]).max(0).min(127)] * 2)
+        d.dq.append(((AC_TABLE[(q + deltas[2]).max(0).min(127)] * 101581) >> 16).max(8))
+        d.dq.append(DC_TABLE[(q + deltas[3]).max(0).min(117)])
+        d.dq.append(AC_TABLE[(q + deltas[4]).max(0).min(127)])
+    }
+    let _ = br.flag()
+    // the coefficient probabilities
+    for i in 0..<COEFFS_PROBA0.count {
+        d.proba.append(if br.bit(COEFFS_UPDATE_PROBA[i]) { br.literal(8) } else { COEFFS_PROBA0[i] })
+    }
+    d.useSkip = br.flag()
+    if d.useSkip {
+        d.skipP = br.literal(8)
+    }
+    // the filter strengths per segment and 4x4-ness
+    var fs: [Int] = []
+    for s in 0..<4 {
+        var baseLevel = d.level
+        if d.useSegment {
+            baseLevel = d.filterStrength[s] + (if d.absoluteDelta { 0 } else { d.level })
+        }
+        for i4 in 0..<2 {
+            var level = baseLevel
+            if d.useLfDelta {
+                level += d.refLfDelta[0]
+                if i4 == 1 {
+                    level += d.modeLfDelta[0]
+                }
+            }
+            level = level.max(0).min(63)
+            if level > 0 {
+                var ilevel = level
+                if d.sharpness > 0 {
+                    ilevel = if d.sharpness > 4 { ilevel >> 2 } else { ilevel >> 1 }
+                    ilevel = ilevel.min(9 - d.sharpness)
+                }
+                ilevel = ilevel.max(1)
+                fs.append(2 * level + ilevel)
+                fs.append(ilevel)
+                fs.append(if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 })
+            } else {
+                fs.append(0)
+                fs.append(0)
+                fs.append(0)
+            }
+        }
+    }
+    // the frame
+    d.intraT = List.filled(4 * mbw, 0)
+    d.nzT = List.filled(mbw, 0)
+    d.nzDcT = List.filled(mbw, 0)
+    d.coef = List.filled(400, 0)
+    d.modes = List.filled(17, 0)
+    d.buf = List.filled(BPS * 26, 0)
+    d.topY = List.filled(16 * mbw, 0)
+    d.topU = List.filled(8 * mbw, 0)
+    d.topV = List.filled(8 * mbw, 0)
+    d.yStride = 16 * mbw
+    d.uvStride = 8 * mbw
+    d.ys = List.filled(d.yStride * 16 * mbh, 0)
+    d.us = List.filled(d.uvStride * 8 * mbh, 0)
+    d.vs = List.filled(d.uvStride * 8 * mbh, 0)
+    let n = mbw * mbh
+    d.fLimit = List.filled(n, 0)
+    d.fIlevel = List.filled(n, 0)
+    d.fHev = List.filled(n, 0)
+    d.fInner = List.filled(n, 0)
+    for my in 0..<mbh {
+        let tb = parts[my & (nparts - 1)]
+        for i in 0..<4 {
+            d.intraL[i] = 0
+        }
+        d.nzL = 0
+        d.nzDcL = 0
+        // the left column and top-left of the work buffer
+        for j in 0..<16 {
+            d.buf[Y_OFF + j * BPS - 1] = 129
+        }
+        for j in 0..<8 {
+            d.buf[U_OFF + j * BPS - 1] = 129
+            d.buf[V_OFF + j * BPS - 1] = 129
+        }
+        if my > 0 {
+            d.buf[Y_OFF - BPS - 1] = 129
+            d.buf[U_OFF - BPS - 1] = 129
+            d.buf[V_OFF - BPS - 1] = 129
+        } else {
+            for i in 0..<21 {
+                d.buf[Y_OFF - BPS - 1 + i] = 127
+            }
+            for i in 0..<9 {
+                d.buf[U_OFF - BPS - 1 + i] = 127
+                d.buf[V_OFF - BPS - 1 + i] = 127
+            }
+        }
+        for mx in 0..<mbw {
+            let (seg, skip0, i4) = d.parseModes(br, mx)
+            var skip = skip0
+            if !skip {
+                skip = d.residuals(tb, mx, seg, i4)
+            } else {
+                d.nzT[mx] = 0
+                d.nzL = 0
+                if !i4 {
+                    d.nzDcT[mx] = 0
+                    d.nzDcL = 0
+                }
+                for i in 0..<384 {
+                    d.coef[i] = 0
+                }
+            }
+            if d.filterType > 0 {
+                let k = 3 * (2 * seg + (if i4 { 1 } else { 0 }))
+                let m = my * mbw + mx
+                d.fLimit[m] = fs[k]
+                d.fIlevel[m] = fs[k + 1]
+                d.fHev[m] = fs[k + 2]
+                d.fInner[m] = if i4 || !skip { 1 } else { 0 }
+            }
+            d.reconstruct(mx, my, i4)
+        }
+        if br.over() || tb.over() {
+            return nil
+        }
+    }
+    // the loop filter, in raster order
+    if d.filterType > 0 {
+        let yp = Plane(px=d.ys, stride=d.yStride)
+        let up = Plane(px=d.us, stride=d.uvStride)
+        let vp = Plane(px=d.vs, stride=d.uvStride)
+        let ys = d.yStride
+        let uvs = d.uvStride
+        for my in 0..<mbh {
+            for mx in 0..<mbw {
+                let m = my * mbw + mx
+                let limit = d.fLimit[m]
+                if limit == 0 {
+                    continue
+                }
+                let inner = d.fInner[m] == 1
+                let yo = 16 * my * ys + 16 * mx
+                if d.filterType == 1 {
+                    if mx > 0 {
+                        yp.simple(yo, 1, ys, limit + 4)
+                    }
+                    if inner {
+                        for k in 1..<4 {
+                            yp.simple(yo + 4 * k, 1, ys, limit)
+                        }
+                    }
+                    if my > 0 {
+                        yp.simple(yo, ys, 1, limit + 4)
+                    }
+                    if inner {
+                        for k in 1..<4 {
+                            yp.simple(yo + 4 * k * ys, ys, 1, limit)
+                        }
+                    }
+                } else {
+                    let il = d.fIlevel[m]
+                    let hv = d.fHev[m]
+                    let uo = 8 * my * uvs + 8 * mx
+                    if mx > 0 {
+                        yp.edgeLoop(yo, 1, ys, 16, limit + 4, il, hv, true)
+                        up.edgeLoop(uo, 1, uvs, 8, limit + 4, il, hv, true)
+                        vp.edgeLoop(uo, 1, uvs, 8, limit + 4, il, hv, true)
+                    }
+                    if inner {
+                        for k in 1..<4 {
+                            yp.edgeLoop(yo + 4 * k, 1, ys, 16, limit, il, hv, false)
+                        }
+                        up.edgeLoop(uo + 4, 1, uvs, 8, limit, il, hv, false)
+                        vp.edgeLoop(uo + 4, 1, uvs, 8, limit, il, hv, false)
+                    }
+                    if my > 0 {
+                        yp.edgeLoop(yo, ys, 1, 16, limit + 4, il, hv, true)
+                        up.edgeLoop(uo, uvs, 1, 8, limit + 4, il, hv, true)
+                        vp.edgeLoop(uo, uvs, 1, 8, limit + 4, il, hv, true)
+                    }
+                    if inner {
+                        for k in 1..<4 {
+                            yp.edgeLoop(yo + 4 * k * ys, ys, 1, 16, limit, il, hv, false)
+                        }
+                        up.edgeLoop(uo + 4 * uvs, uvs, 1, 8, limit, il, hv, false)
+                        vp.edgeLoop(uo + 4 * uvs, uvs, 1, 8, limit, il, hv, false)
+                    }
+                }
+            }
+        }
+        d.ys = yp.px
+        d.us = up.px
+        d.vs = vp.px
+    }
+    var words = toRgb(d, w, h)
+    if alpha.count > 0 {
+        let a = decodeAlpha(alpha, w, h) else { return nil }
+        for i in 0..<(w * h) {
+            words[i] = (words[i] & 0xffffff) | (a[i] << 24)
+        }
+    }
+    some(Pixels(width=w, height=h, words=words))
+}
+
+fun multHi(v: Int, c: Int) -> Int = (v * c) >> 8
+
+fun clipRgb(v: Int) -> Int = if (v & ~16383) == 0 { v >> 6 } else if v < 0 { 0 } else { 255 }
+
+fun rgbWord(y: Int, u: Int, v: Int) -> Int {
+    let r = clipRgb(multHi(y, 19077) + multHi(v, 26149) - 14234)
+    let g = clipRgb(multHi(y, 19077) - multHi(u, 6419) - multHi(v, 13320) + 8708)
+    let b = clipRgb(multHi(y, 19077) + multHi(u, 33050) - 17685)
+    r | (g << 8) | (b << 16) | 0xff000000
+}
+
+/// The planes as opaque words, chroma upsampled as libwebp's "fancy" upsampler does.
+fun toRgb(d: Vp8, w: Int, h: Int) -> [Int] {
+    var out: [Int] = List.filled(w * h, 0)
+    let uh = (h + 1) >> 1
+    let s = d.uvStride
+    for r in 0..<h {
+        var near = 0
+        var far = 0
+        if r > 0 {
+            let k = (r + 1) >> 1
+            if (r & 1) == 1 {
+                near = k - 1
+                far = if k < uh { k } else { k - 1 }
+            } else {
+                near = k
+                far = k - 1
+            }
+        }
+        let yo = r * d.yStride
+        let o = r * w
+        // u and v of the near and far chroma rows
+        let nr = near * s
+        let fr = far * s
+        var tlu = d.us[nr]
+        var tlv = d.vs[nr]
+        var lu = d.us[fr]
+        var lv = d.vs[fr]
+        out[o] = rgbWord(d.ys[yo], (3 * tlu + lu + 2) >> 2, (3 * tlv + lv + 2) >> 2)
+        let last = (w - 1) >> 1
+        for x in 1..<(last + 1) {
+            let tu = d.us[nr + x]
+            let tv = d.vs[nr + x]
+            let cu = d.us[fr + x]
+            let cv = d.vs[fr + x]
+            let avgU = tlu + tu + lu + cu + 8
+            let avgV = tlv + tv + lv + cv + 8
+            let d12u = (avgU + 2 * (tu + lu)) >> 3
+            let d03u = (avgU + 2 * (tlu + cu)) >> 3
+            let d12v = (avgV + 2 * (tv + lv)) >> 3
+            let d03v = (avgV + 2 * (tlv + cv)) >> 3
+            out[o + 2 * x - 1] = rgbWord(d.ys[yo + 2 * x - 1], (d12u + tlu) >> 1, (d12v + tlv) >> 1)
+            out[o + 2 * x] = rgbWord(d.ys[yo + 2 * x], (d03u + tu) >> 1, (d03v + tv) >> 1)
+            tlu = tu
+            tlv = tv
+            lu = cu
+            lv = cv
+        }
+        if (w & 1) == 0 {
+            out[o + w - 1] = rgbWord(d.ys[yo + w - 1], (3 * tlu + lu + 2) >> 2, (3 * tlv + lv + 2) >> 2)
+        }
+    }
+    out
+}
+
+/// The alpha plane of an ALPH chunk: raw or lossless, then unfiltered.
+fun decodeAlpha(data: [UInt8], w: Int, h: Int) -> [Int]? {
+    if data.count < 2 {
+        return nil
+    }
+    let method = Int(data[0]) & 3
+    let filter = (Int(data[0]) >> 2) & 3
+    var a: [Int] = []
+    if method == 0 {
+        if data.count < 1 + w * h {
+            return nil
+        }
+        for i in 0..<(w * h) {
+            a.append(Int(data[1 + i]))
+        }
+    } else if method == 1 {
+        let dec = decodeAlphaLossless(slice(data, 1, data.count), w, h) else { return nil }
+        a = dec
+    } else {
+        return nil
+    }
+    if filter == 0 {
+        return some(a)
+    }
+    for y in 0..<h {
+        let o = y * w
+        if y == 0 || filter == 1 {
+            var pred = if y == 0 { 0 } else { a[o - w] }
+            for x in 0..<w {
+                a[o + x] = (pred + a[o + x]) & 255
+                pred = a[o + x]
+            }
+        } else if filter == 2 {
+            for x in 0..<w {
+                a[o + x] = (a[o - w + x] + a[o + x]) & 255
+            }
+        } else {
+            var top = a[o - w]
+            var topLeft = top
+            var left = top
+            for x in 0..<w {
+                top = a[o - w + x]
+                left = (a[o + x] + clip8(left + top - topLeft)) & 255
+                topLeft = top
+                a[o + x] = left
+            }
+        }
+    }
+    some(a)
+}

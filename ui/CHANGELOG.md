@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Pictures and emoji**: colour emoji, drawn from the system's emoji font (Apple Color
+  Emoji on iOS and macOS, Noto Color Emoji on Android and Linux), mapped from disk rather
+  than read into memory; each sequence is one picture when the font has it (skin tones,
+  flags, keycaps, professions, families joined by zero width joiners), its parts side by
+  side when not. WebP: lossy, lossless, with alpha, animated; the pixels are libwebp's own,
+  checked against `dwebp` and libwebp's animation decoder. GIF: animated, with transparency,
+  interlacing and every kind of disposal. SVG: shapes and paths, groups, `use`, transforms,
+  viewBox, fills and strokes (caps, joins, miter limits, dashes), linear and radial
+  gradients, opacity and a `<style>` sheet; drawn at 3 pixels a point. A JPEG photo is turned
+  upright as its EXIF orientation says. Animated images play in the `image` view (and
+  repaint only when their frame changes). `Image` has `frames`, `delays`, `loops`,
+  `frameAt(t)` and `density`.
 - **Finishing touches**: `skeleton` shimmers (a light sweeping over every placeholder of
   the screen together; `shimmer=false` keeps it still). `colorMixer` picks any colour (a
   saturation and brightness square over a hue bar, the code beside it), with `hsvOf` and

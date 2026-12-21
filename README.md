@@ -334,7 +334,7 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ui.svg?v=3" width="48" align="left" alt="">
       <h3><a href="ui/">ui</a></h3>
-      Declarative UI for iOS, Android and macOS that suraes draws itself, like Flutter: no Swift, Kotlin or Java, no platform widgets. Lists, text fields with IME, navigation, PNG and JPEG, screen readers, and <code>suraes app</code> to build and run.
+      Declarative UI for iOS, Android and macOS that suraes draws itself, like Flutter: no Swift, Kotlin or Java, no platform widgets. Lists, text fields with IME, navigation, PNG, JPEG, WebP, GIF and SVG, colour emoji, screen readers, and <code>suraes app</code> to build and run.
       <br><br>
       <b>Less memory than Compose, Flutter and React Native on Android, and a faster cold start than SwiftUI, CMP and React Native on iOS</b> (simulator and emulator runs); Android scrolling is still behind Compose and Flutter.
       <br><br>
