@@ -6,17 +6,17 @@ Best of the runs, each library in a process of its own, one thread. A render tak
 
 | | suraes markdown | goldmark (Go) | pulldown-cmark (Rust) | comrak (Rust) |
 |---|---:|---:|---:|---:|
-| docs: twelve READMEs, 130 KB | 1,505,683 | 1,557,383 | **286,865** | 776,496 |
-| inline: emphasis, links, code, 146 KB | 3,150,689 | 2,765,122 | **623,689** | 1,267,896 |
-| small: release notes, 174 B | 3,933 | 5,185 | **991** | 2,704 |
+| docs: twelve READMEs, 130 KB | 574,587 | 1,548,297 | **247,332** | 751,694 |
+| inline: emphasis, links, code, 146 KB | 1,066,273 | 2,755,210 | **566,935** | 1,332,354 |
+| small: release notes, 174 B | 1,946 | 4,846 | **856** | 2,947 |
 
 ## Throughput (MB of Markdown a second, higher is better)
 
 | | suraes markdown | goldmark (Go) | pulldown-cmark (Rust) | comrak (Rust) |
 |---|---:|---:|---:|---:|
-| docs | 86.2 | 83.3 | **452.3** | 167.1 |
-| inline | 46.3 | 52.7 | **233.8** | 115.0 |
-| small | 44.2 | 33.6 | **175.5** | 64.3 |
+| docs | 225.8 | 83.8 | **524.6** | 172.6 |
+| inline | 136.8 | 52.9 | **257.3** | 109.5 |
+| small | 89.4 | 35.9 | **203.3** | 59.0 |
 
 ## Bytes of HTML
 
@@ -34,8 +34,8 @@ CPU is user+sys of the whole process over the renders; memory is its peak reside
 
 | | suraes markdown | goldmark (Go) | pulldown-cmark (Rust) | comrak (Rust) |
 |---|---:|---:|---:|---:|
-| CPU per render, docs (ns) | 1,500,000 | 1,890,000 | **285,000** | 775,000 |
-| CPU per render, inline (ns) | 3,135,000 | 4,055,000 | **620,000** | 1,260,000 |
-| CPU per render, small (ns) | 3,910 | 6,210 | **990** | 2,690 |
-| peak memory (MB) | 6.3 | 17.7 | **5.4** | 16.6 |
+| CPU per render, docs (ns) | 570,000 | 1,895,000 | **245,000** | 745,000 |
+| CPU per render, inline (ns) | 1,060,000 | 4,150,000 | **565,000** | 1,325,000 |
+| CPU per render, small (ns) | 1,940 | 5,850 | **850** | 2,930 |
+| peak memory (MB) | 6.7 | 38.7 | **5.3** | 15.3 |
 | binary size (MB) | 0.6 | 3.9 | 1.2 | 1.2 |

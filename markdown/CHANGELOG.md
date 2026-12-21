@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+Faster, with the same output: a render takes 2.6 times less time on docs, 3 times less on
+inline-heavy text and 2 times less on small documents (docs 130 KB: 1.5 ms to 0.57 ms;
+inline 146 KB: 3.2 ms to 1.07 ms; 174 bytes: 3.9 µs to 1.9 µs), which puts it ahead of comrak
+and goldmark on all three benchmarks; pulldown-cmark is still about twice as fast.
+
+- Nodes are one list of structs (`Node`, ten words) instead of sixteen parallel lists: a node
+  is one append, not sixteen. What only blocks have (`BlockData`) is a second list.
+- The parsers read the document through `self.d` instead of a local copy, which saved a
+  reference count taken and released in every method.
+- Text runs are classified with a 128-byte table; links without brackets are looked for only
+  in blocks that have `www.`, `://` or `@` in their text, and then without a work list.
+- Line ends, `<` in raw HTML and URL bytes are found or written eight bytes at a time or
+  through a pointer; the tag filter looks at the first letter before comparing names.
+- Delimiters and link openers are two lists of structs instead of fifteen lists; nodes are
+  added and linked in one call (`Doc.addChild`); the buffers are sized for the input at the
+  start of a render.
+
 ## 0.1.0
 
 First release. Needs suraes 0.6.

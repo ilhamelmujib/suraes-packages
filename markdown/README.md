@@ -18,7 +18,7 @@ delimiters, deeply nested lists) stay fast: a few megabytes of them take a fract
 second. The algorithm is that of the reference implementations
 ([commonmark.js](https://github.com/commonmark/commonmark.js) and cmark); the data layout is
 that of [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark): the nodes are
-kept in parallel lists, and their text is ranges of one buffer.
+kept in one list of structs, and their text is ranges of one buffer.
 
 ```sh
 suraes add markdown                 # or markdown@0.1.0
@@ -106,23 +106,23 @@ bytes; the other two differ a little (how they align table cells, whether `"` is
 
 | Time per render (lower is better) | suraes | goldmark (Go) | pulldown-cmark (Rust) | comrak (Rust) |
 |---|---:|---:|---:|---:|
-| docs: twelve READMEs, 130 KB | 1,506 µs | 1,557 µs | **287 µs** | 776 µs |
-| inline: emphasis, links, code, 146 KB | 3,151 µs | 2,765 µs | **624 µs** | 1,268 µs |
-| small: release notes, 174 B | 3.9 µs | 5.2 µs | **1.0 µs** | 2.7 µs |
-| CPU per render, inline | 3,135 µs | 4,055 µs | **620 µs** | 1,260 µs |
-| peak memory (MB) | 6.3 | 17.7 | **5.4** | 16.6 |
+| docs: twelve READMEs, 130 KB | 575 µs | 1,548 µs | **247 µs** | 752 µs |
+| inline: emphasis, links, code, 146 KB | 1,066 µs | 2,755 µs | **567 µs** | 1,332 µs |
+| small: release notes, 174 B | 1.9 µs | 4.8 µs | **0.86 µs** | 2.9 µs |
+| CPU per render, inline | 1,060 µs | 4,150 µs | **565 µs** | 1,325 µs |
+| peak memory (MB) | 6.7 | 38.7 | **5.3** | 15.3 |
 | binary size (MB) | **0.6** | 3.9 | 1.2 | 1.2 |
 
-Where it is behind: both Rust libraries. pulldown-cmark is 4 to 5 times as fast on every
-workload, and comrak about twice as fast on the large documents and 1.5 times on the small
-one. goldmark is 14% faster on inline-heavy text by the clock (its collector runs on other
-threads; counted in CPU time, suraes is a quarter cheaper). suraes is ahead of goldmark on
-the docs (3%) and small documents (1.3×), with a third of its memory, and has the smallest
-binary. This package already uses pulldown-cmark's layout (nodes in parallel lists, text as
-ranges of one buffer, runs copied whole, escaping eight bytes at a time); the rest of the
-gap is per-byte cost in the generated code (bounds and overflow checks in the scanning
-loops, small helpers called instead of inlined) and sixteen list appends per node, which
-pulldown-cmark avoids with one struct per node.
+Where it is behind: pulldown-cmark, which is 1.9 to 2.3 times as fast on every workload.
+suraes is ahead of comrak (by 1.3 times on the docs and inline text, 1.5 times on small
+documents) and goldmark (2.7 times on the docs, 2.6 on inline text, 2.5 on small documents),
+with less memory than either and the smallest binary. Like pulldown-cmark, the package keeps
+the nodes in one list of small structs (the block-only data apart, in a second list), copies
+runs of text whole, finds line ends and tag characters eight bytes at a time, classifies text
+bytes with a table, and does the link-without-brackets pass only for text that has a `www.`,
+`://` or `@`. The rest of the gap is per-byte cost in the generated code (bounds and overflow
+checks in the scanning loops, reference counts on the objects the parsers hold) and the copies
+at the ends of a render (the input into bytes, the page into a string).
 
 ## Not in 0.1
 
