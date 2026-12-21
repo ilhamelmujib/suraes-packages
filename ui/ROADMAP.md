@@ -169,7 +169,7 @@ plan below): done, W1 to W4.
 | `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | W4 |
 | `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | W4 |
 | `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | W4 |
-| `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | W3 |
+| `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | done (pinch, pan when zoomed, double tap; on devices once tested) |
 | `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch, not yet after a trackpad scroll) |
 
 ### Motion and gestures
@@ -178,10 +178,10 @@ plan below): done, W1 to W4.
 |---|---|---|---|
 | animated values | a size, color or position that eases to its new value (`animated`, `mixColor`) | AnimatedContainer, TweenAnimationBuilder / animate*AsState / withAnimation | done |
 | enter and leave | fade and slide in and out | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | done: dialogs and sheets in and out; any view in and out (`appear(from:, to:)`) |
-| shared element | a picture that flies from a list to its detail | Hero / SharedTransitionLayout / matchedGeometryEffect | W3 |
+| shared element | a picture that flies from a list to its detail | Hero / SharedTransitionLayout / matchedGeometryEffect | done: `hero` (with the navigator's push and pop) |
 | long press, double tap | more gestures (`pressable`) | GestureDetector / combinedClickable / onLongPressGesture | done |
 | drag | move things with a finger (`draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
-| pinch, rotate | two fingers | ScaleGestureDetector / transformable / MagnifyGesture, RotateGesture | W3 |
+| pinch, rotate | two fingers | ScaleGestureDetector / transformable / MagnifyGesture, RotateGesture | done: `pinchable` (two fingers on Android and iOS, the trackpad on macOS; not yet run on a device) |
 | haptics | a tap felt | HapticFeedback / HapticFeedback / sensoryFeedback | phase 2 |
 
 ### Out of scope
@@ -249,8 +249,7 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 3. One typed API from a suraes server to a suraes app: helpdesk and helpdesk-mobile sharing
    their types.
 4. Widgets W3: navigation for tablets and desktops, pages, carousels, shared elements.
-   (Done: split view, navigation rail, drawer, full-screen sheet, popover, wizard, pages,
-   carousel, sticky headers, large-title screen, reorderable list.)
+   (Done: W3 is complete.)
 
 ### Phase 4: breadth
 
@@ -264,7 +263,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 70 | 0 | 0 | 3 | 7 | 3 |
+| 73 | 0 | 0 | 0 | 7 | 3 |
 
 ## Sources
 

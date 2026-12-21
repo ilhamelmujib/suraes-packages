@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Pinch and rotate**: `ui.pinchable(child) { p -> }` gets two-finger gestures (`Pinch`: start,
+  move, end; `scale`, `turn` in radians clockwise, `dx`, `dy`, and the point between the
+  fingers). The platforms now pass a second finger (Android pointers, iOS multiple touches)
+  and the macOS trackpad's pinch and turn: `Ui.fingers` and `Ui.trackpad`. What one finger
+  was doing stops when the second comes down. Not yet run on a device.
+- **Zoom**: `ui.zoomable(child, maxZoom:)`: two fingers zoom about the point between them (1 to
+  `maxZoom` times); zoomed in, one finger moves the content, kept covering the view; a double
+  tap zooms two and a half times on the finger, or back out. The runtime keeps the zoom of
+  each view.
+- **Shared elements**: `ui.hero(tag, child)`: when the navigator pushes or pops, a view tagged
+  the same on both screens flies from its place on one to its place on the other.
+- A `draggable` without a drag handler no longer takes a finger from the scroll view around it.
 - **Pages**: `ui.pages(count, page, onPage:)`: full pages that a sideways swipe turns one at a
   time (a quick swipe of any length, or a slow one past half way), built as they come near;
   a new `page` from the app slides there. `ui.pageDots(count, page)` shows where you are.
