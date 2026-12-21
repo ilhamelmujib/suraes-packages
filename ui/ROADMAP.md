@@ -239,7 +239,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    opens the notification's link, `registerForPush` gives the APNs token; to be run on the
    phones. Not possible without Java code, so not done: a delayed notification on Android
    and FCM push.)
-4. Photo picker and camera.
+4. Photo picker and camera. (Written: `pickPhoto` on iOS, `takePhoto` on iOS and Android;
+   to be run on the phones. Next: the library on Android, a screen of the app's own.)
 5. Deep links (universal links, app links), state restoration. (Written: `openLink`,
    `onLink`, `[app.links]`, `stateText`/`restoreState`; to be run on the phones.)
 6. Biometrics, location.
