@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Rich text**: `ui.richText(spans)` with `ui.span(text, bold:, size:, color:, bg:, underline:,
+  strike:, link:)`: spans of several styles wrapped as one text, a line's words on a shared
+  bottom; a tapped link goes to `onLink` (opened outside the app by default). A screen reader
+  reads it as one text: its links are not yet reachable one by one. There is no italic face.
+- **Selectable text**: `ui.selectableText(s)`: a long press offers Copy, which puts all of it
+  on the clipboard and says so. No range selection yet.
+- **Clipboard**: `ui.copyText(s)` and `ui.pastedText()`, on iOS (`UIPasteboard`), Android
+  (`ClipboardManager`) and macOS (`NSPasteboard`); `clipboard.useOwnClipboard()` keeps tests
+  off the system's. Not yet run on a device.
+- **Tables**: `ui.table(columns, rows, sortColumn:, ascending:, onSort:, onRow:, widths:)`: a
+  header row, cells as text, columns of numbers on the right; a header tap sorts (numbers as
+  numbers, "1,204" and "12%" included); fixed `widths` wider than the screen scroll sideways.
+- **Markdown**: `ui.markdownView(src, safe:)` shows Markdown through the markdown package
+  (now a dependency of ui): headings, paragraphs with bold, struck and code text and links,
+  numbered and dotted lists, task boxes, code blocks, quotes, rules and tables. Emphasis shows
+  plain and pictures as their description.
 - **Drawing**: `ui.drawing(height:) { p -> }`: the `Pen` draws lines, polylines, rectangles,
   circles, filled polygons, arcs, wedges and text in the drawing's box, in theme colours or
   codes. The canvas fills polygons smoothed at their edges (`Canvas.polygon`, with the glyph

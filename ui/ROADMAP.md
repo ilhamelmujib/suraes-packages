@@ -165,9 +165,9 @@ plan below): done, W1 to W4.
 | `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
 | reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `reorderableList` (by a handle; no scrolling at the edges or screen-reader moves yet) |
 | infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `list(onEnd:)` |
-| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | W4 |
-| `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | W4 |
-| `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | W4 |
+| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `richText` (bold, sizes, colours, highlight, underline, strikethrough, links; no italic face; links not yet reachable one by one with a screen reader), `selectableText` (copies all of it; no range selection yet), clipboard on all three systems |
+| `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | done (emphasis shown plain, pictures as their description) |
+| `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | done (sorts numbers as numbers; built whole, not lazily) |
 | `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `lineChart`, `barChart`, `pieChart` (no touch to read a value yet) |
 | `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | done (pinch, pan when zoomed, double tap; on devices once tested) |
 | `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch, not yet after a trackpad scroll) |
@@ -253,7 +253,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 
 ### Phase 4: breadth
 
-1. Widgets W4: rich and selectable text, Markdown, tables, charts, free drawing.
+1. Widgets W4: rich and selectable text, Markdown, tables, charts, free drawing. (Done: W4 is
+   complete.)
 2. Right-to-left and complex scripts (Arabic, Indic).
 3. Windows and Linux windows; then the web.
 
@@ -263,7 +264,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 77 | 0 | 0 | 0 | 3 | 3 |
+| 80 | 0 | 0 | 0 | 0 | 3 |
 
 ## Sources
 
