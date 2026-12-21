@@ -266,7 +266,9 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 
 1. Widgets W4: rich and selectable text, Markdown, tables, charts, free drawing. (Done: W4 is
    complete.)
-2. Right-to-left and complex scripts (Arabic, Indic).
+2. Right-to-left and complex scripts (Arabic, Indic). (Arabic and Hebrew done: bidi, GSUB,
+   GPOS marks, as HarfBuzz shapes them. Next: Indic shaping, a mirrored layout for
+   right-to-left apps, the caret in right-to-left fields.)
 3. Windows and Linux windows; then the web.
 
 ## Counts

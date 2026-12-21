@@ -127,7 +127,7 @@ new code sets up, as with React Native's Fast Refresh and Flutter's stateful hot
 | Agents | `app mcp` (tools/app) runs the app with no window as an MCP server on stdio: a coding agent reads the screen (the accessibility tree), taps, types, scrolls, goes back, takes screenshots and hot-reloads the code it edited (`ui.runAgent`, module `agent`) |
 | Navigation | `navigator(root)`: `push`, `pop`, `replace`; named screens (`route`, `go("note", "7")`), which come back after a hot reload and after the system stopped the app (Android's saved instance state, iOS's scene restoration; not after the user closed it); links open them: `helpdesk://note/7` or `https://help.example.com/note/7` (set in `[app.links]`) opens `note` with `7`, and `nav.onLink { url -> }` sees each link first. On Android a link while the app runs starts it again at the linked screen (NativeActivity has no `onNewIntent`). Not yet run on a phone; slide transition; iOS edge swipe; Android back |
 | Images | PNG (every type, interlaced) and JPEG (baseline and progressive); `contain`, `cover`, `fill`; rounded corners; bundled assets via `asset(name)`; LRU cache. Pictures on the web, `imageUrl("https://…")`: fetched in the background (the image shows its placeholder until then, a failed fetch is tried again after 15 s) and kept in the app's cache folder, so they show at once the next time and offline. On Android the app needs `permissions = ["INTERNET"]`; https checks the server against Android's own roots. Not yet tried on a real iPhone |
-| Text | the system font (SF, Roboto) read by suraes: kerning, variable weights, wrapping, sub-pixel positioning |
+| Text | the system font (SF, Roboto) read by suraes: kerning, variable weights, wrapping, sub-pixel positioning. Right-to-left text: the Unicode bidi algorithm (passes Unicode's conformance tests), Arabic joining, the font's OpenType substitutions (GSUB) and mark positioning (GPOS), glyph for glyph as HarfBuzz shapes them; Arabic and Hebrew from the system's fonts (SF Arabic, SF Hebrew, Noto Naskh Arabic); a right-to-left `text` lines up on the right |
 | Accessibility | VoiceOver and the macOS accessibility tree; on Android a tree of invisible proxy views, built only while a screen reader runs |
 | Painting | CPU rasterizer with anti-aliased shapes; damage-rect repaint; one paint per display frame |
 
@@ -155,12 +155,14 @@ step.
 
 - Real-device testing; App Store and Play Store signing are written but untested.
 - GPU rendering; SIMD in the rasterizer.
-- Right-to-left text and complex scripts (Arabic, Indic), ligatures, colour emoji, CFF (`.otf`) fonts.
+- Indic scripts (Devanagari and the others), colour emoji, CFF (`.otf`) fonts, Apple's AAT (`morx`) shaping.
+- A mirrored layout for right-to-left apps (rows from the right, back arrows turned); a caret placed by the bidi order in text fields; bidi across the spans of `richText`.
 - GIF, WebP, SVG; EXIF rotation.
 - Hot reload on an iPhone (iOS runs only signed code).
 - Windows and Linux windows.
 
 ## Fonts
 
-`fonts/` holds Roboto (SIL Open Font License, see `fonts/OFL.txt`) for the tests. Apps use
+`fonts/` holds Roboto and Noto Sans Arabic (SIL Open Font License, see `fonts/OFL.txt`) for the
+tests. Apps use
 the system font and do not bundle these.

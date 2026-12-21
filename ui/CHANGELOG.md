@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Right-to-left text and Arabic shaping**: the Unicode Bidirectional Algorithm (module
+  `bidi`: explicit embeddings, isolates, numbers, paired brackets, line-end whitespace; it
+  passes all 91,707 cases of Unicode's BidiCharacterTest), lines drawn in visual order with
+  mirrored brackets, and right-to-left paragraphs against the right edge. The shaper (module
+  `shape`) runs a font's OpenType tables: GSUB single, multiple, alternate, ligature,
+  contextual, chained, extension and reverse lookups, in the Arabic stages (joining forms by
+  ArabicShaping.txt, `rlig`, `rclt`, `calt`, `liga`), and GPOS kerning and marks on bases,
+  ligatures and marks; marks are sorted as HarfBuzz sorts them. Noto Sans Arabic, SF Arabic
+  and SF Hebrew come out glyph for glyph and unit for unit as HarfBuzz 15.2 shapes them
+  (a test holds HarfBuzz's output). `ui.systemText()` adds the system's Arabic and Hebrew
+  fonts; a `text` whose paragraph reads right to left lines up on the right of its box. The
+  Unicode data comes from `tools/unicode/make.py` (Unicode 17). Not yet: Indic scripts, a
+  mirrored layout, the caret in right-to-left fields.
 - **An MCP server for the running app**: `app mcp` builds the app with no window and serves
   the Model Context Protocol on stdio (`ui.runAgent`): `screen`, `tap`, `type`, `scroll`,
   `back`, `screenshot`, `wait`, `resize`, `reload` (hot reload through `app mcp-lib`). The
