@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Text styles**: `ui.text(s, style:)` takes its size, weight and colour from a named style:
+  display, title, heading, subtitle, body (the default, as before), small or caption.
+  `ui.textStyle(name, size:, bold:, color:)` changes a built-in style for the whole app or
+  adds one of its own. A text's own `size`, `bold` and `color` still go first. `text`'s `size`
+  now defaults to the style's.
+- **Opacity**: `ui.opacity(child, value)` paints a view and all in it see-through (0 paints
+  nothing; it still takes taps).
 - **Shadows**: `column`, `row` and `card` take `shadow` (points of depth): a soft shadow, a
   little lower than the box, lighter in the dark theme. A raised card has no border. A fab
   has a shadow. Repaints reach as far as shadows do, so a shadow that changes or moves

@@ -84,13 +84,13 @@ plan below): done, W1 to W4.
 |---|---|---|---|
 | `bg`, `radius` | background and round corners | Container, ClipRRect / background, clip / background, clipShape | done |
 | `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | done: `border`, `shadow` and two-colour linear `gradient` on columns and rows |
-| `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | W1 |
+| `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | `opacity` done; `transform` W1 |
 | `icon` | an icon from a bundled icon font (Material Symbols, Apache 2.0) | Icon / Icon / Image(systemName:) | done: 126 icons; `tools/icons/make.py` adds more |
 | `divider` | a thin line | Divider / HorizontalDivider / Divider | done |
 | `card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered; raised with shadows later) |
 | `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |
 | `badge` | a count or dot on an icon | Badge / Badge / badge() | done |
-| theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | partial: colour roles, light and dark, accent, system text size; text styles W1 |
+| theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | done: colour roles, light and dark, accent, system text size, text styles |
 | `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | W4 |
 
 ### Buttons and actions
@@ -216,7 +216,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
 4. Gestures: long press, swipe to dismiss, horizontal drag and scrolling (done; a lazy sideways
    list and buttons behind a swiped row are in W1).
 5. Theming: light and dark mode, the system's text size (done: colour roles and light/dark
-   pairs, `ui.theme`, `ui.accentColor`, live changes on all three platforms; text styles are in
+   pairs, `ui.theme`, `ui.accentColor`, live changes on all three platforms; text styles done in
    W1).
 6. Network images with a cache (done: `imageUrl`, a disk cache in the app's cache folder;
    https on a real iPhone waits on how `std.tls` finds roots on iOS).
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows and gradients are done).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles and `opacity` are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms
