@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Inputs (W5)**: `rating` (tap or slide along the stars) and `stars` (shows a score, halves
+  too); `pinField`, a code in boxes (digits only with the number keyboard, dots with
+  `secure`, `onComplete` once full); `tagsField`, tags typed into one box (a comma or return
+  makes a tag, its cross takes it away); `signaturePad`, strokes drawn with a finger. A
+  `chip` without `onTap` now keeps its cross inside it in a `wrap` (it took the whole width).
 - **Right-to-left text and Arabic shaping**: the Unicode Bidirectional Algorithm (module
   `bidi`: explicit embeddings, isolates, numbers, paired brackets, line-end whitespace; it
   passes all 91,707 cases of Unicode's BidiCharacterTest), lines drawn in visual order with

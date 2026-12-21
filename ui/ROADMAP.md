@@ -59,7 +59,7 @@ the platform's habits where they matter (back gesture, keyboard, text selection)
 
 The catalog the others ship, widget by widget, with what suraes has. Names in the other
 columns are Flutter / Compose (Material 3) / SwiftUI. **Wave** says when it comes (see the
-plan below): done, W1 to W4.
+plan below): done, W1 to W5.
 
 ### Layout
 
@@ -126,8 +126,23 @@ plan below): done, W1 to W4.
 | `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | done |
 | validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | done: `formField` shows an error (red edge, text) or help under a field; the checks are the app's |
 | `colorPicker` | pick a color | (package) / (custom) / ColorPicker | done (swatches; no free hue picker yet) |
+| `rating` | stars to give a score | (package) / (custom) / (custom) | done: `rating` (tap or slide), `stars` shows halves |
+| `pinField` | a one-time code or PIN in boxes | (package) / (custom) / (custom) | done (digits only by default, dots with `secure`, `onComplete`) |
+| `tagsField` | tags typed into one box | (InputChip in a field) / (custom) / (TextField tokens, macOS) | done (comma or return adds, the cross removes) |
+| `signaturePad` | sign with a finger | (package) / (custom) / (PencilKit) | done (strokes as points; draw them back or send them) |
 
 ### Showing state
+
+| W5, coming | What it is | Flutter / Compose / SwiftUI | Wave |
+|---|---|---|---|
+| `calendar` | a month to look at, days marked | TableCalendar (package) / (custom) / (custom) | W5 |
+| `timeline` | steps of a history or a delivery | (package) / (custom) / (custom) | W5 |
+| `treeView` | folders that open | TreeView (package) / (custom) / OutlineGroup | W5 |
+| `pagination`, `breadcrumbs` | pages of results, where you are | (custom) / (custom) / (custom) | W5 |
+| `avatarGroup` | faces overlapping, "+3" | (custom) / (custom) / (custom) | W5 |
+| `chatView` | message bubbles kept at the bottom, by day | (package) / (custom) / (custom) | W5 |
+| `kanban` | cards dragged between columns | (package) / (custom) / (custom) | W5 |
+| `countdown` | time left, ticking | (custom) / (custom) / Text(timerInterval:) | W5 |
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
@@ -270,14 +285,17 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    GPOS marks, as HarfBuzz shapes them. Next: Indic shaping, a mirrored layout for
    right-to-left apps, the caret in right-to-left fields.)
 3. Windows and Linux windows; then the web.
+4. Widgets W5, past what the others ship by themselves: rating and stars, code boxes, tags,
+   a signature pad (done); calendar, timeline, tree, pagination, breadcrumbs, avatar group,
+   chat, kanban, countdown.
 
 ## Counts
 
 Rows of the catalog (a row may hold several related widgets):
 
-| Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
-|---|---|---|---|---|---|
-| 83 | 0 | 0 | 0 | 0 | 0 |
+| Done | W1 | W2 | W3 | W4 | W5 | With the platform APIs (phase 2) |
+|---|---|---|---|---|---|---|
+| 87 | 0 | 0 | 0 | 0 | 8 | 0 |
 
 ## Sources
 
