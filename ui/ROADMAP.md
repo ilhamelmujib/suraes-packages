@@ -69,9 +69,9 @@ plan below): done, W1 to W4.
 | `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
 | `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done: layers placed by alignment and margin, or at an x, y of their own (`positioned`) |
 | `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | W1 |
-| row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | partial: stretch, center, top and bottom; baseline W1 |
+| row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | done: stretch, center, top, bottom and baseline (texts) |
 | `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | done |
-| `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | `grid` done (fixed or adaptive); the lazy grid W1 |
+| `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | done: `grid` (fixed or adaptive) and `lazyGrid` (fixed columns) |
 | horizontal `list` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `hscroll`, and the lazy `hlist` (items of one width) |
 | `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | W1 |
 | sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | W3 |
@@ -177,7 +177,7 @@ plan below): done, W1 to W4.
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | animated values | a size, color or position that eases to its new value (`animated`, `mixColor`) | AnimatedContainer, TweenAnimationBuilder / animate*AsState / withAnimation | done |
-| enter and leave | fade and slide in and out (done for dialogs and sheets; still to come for any view) | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | W1 |
+| enter and leave | fade and slide in and out | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | partial: dialogs and sheets in and out; any view in (`appear`); any view out W1 |
 | shared element | a picture that flies from a list to its detail | Hero / SharedTransitionLayout / matchedGeometryEffect | W3 |
 | long press, double tap | more gestures (`pressable`) | GestureDetector / combinedClickable / onLongPressGesture | done |
 | drag | move things with a finger (`draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
@@ -212,7 +212,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
 2. Safe areas, the keyboard pushing content up, edge-to-edge on Android 15 and 16 (done: the
    insets come from the window, the focused field scrolls into view, target SDK 36).
 3. Animations: animated values, enter and leave transitions (dialogs, sheets, the switch) (done;
-   enter and leave for any view is in W1).
+   enter for any view is done in W1 (`appear`); leave for any view is still in W1).
 4. Gestures: long press, swipe to dismiss, horizontal drag and scrolling (done; a lazy sideways
    list and buttons behind a swiped row are done in W1).
 5. Theming: light and dark mode, the system's text size (done: colour roles and light/dark
