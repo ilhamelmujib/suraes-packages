@@ -74,8 +74,8 @@ plan below): done, W1 to W4.
 | `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | done: `grid` (fixed or adaptive) and `lazyGrid` (fixed columns) |
 | horizontal `list` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `hscroll`, and the lazy `hlist` (items of one width) |
 | `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | done |
-| sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | W3 |
-| `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | W3 |
+| sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | done: `stickyHeader` (in a `scroll`; not yet in a lazy `list`) |
+| `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | done, with `pageDots` |
 | `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | done (one at a time when narrower than `minWidth`) |
 
 ### Look
@@ -148,7 +148,7 @@ plan below): done, W1 to W4.
 | `tabs`, `tabBar` | bottom navigation, top tabs | NavigationBar, TabBar / NavigationBar, TabRow / TabView | done |
 | `dialog`, `sheet` | over the screen | AlertDialog, showModalBottomSheet / AlertDialog, ModalBottomSheet / alert, sheet | done |
 | tabs with a stack each | each tab its own navigator | (nested Navigator) / (nested NavHost) / TabView + NavigationStack | done: `tabNavigator` |
-| large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | W3 |
+| large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | done: `largeTitleScreen` (the large title scrolls under the bar, whose small title fades in) |
 | `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | done (opened by the app; no edge swipe yet) |
 | `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | done |
 | full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | done: `fullScreenSheet`, `popover` |
@@ -163,14 +163,14 @@ plan below): done, W1 to W4.
 |---|---|---|---|
 | pull to refresh | `onRefresh` on `scroll` and `list` | RefreshIndicator / PullToRefreshBox / refreshable | done |
 | `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
-| reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | W3 |
+| reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `reorderableList` (by a handle; no scrolling at the edges or screen-reader moves yet) |
 | infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `list(onEnd:)` |
 | `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | W4 |
 | `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | W4 |
 | `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | W4 |
 | `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | W4 |
 | `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | W3 |
-| `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | W3 |
+| `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch, not yet after a trackpad scroll) |
 
 ### Motion and gestures
 
@@ -249,7 +249,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 3. One typed API from a suraes server to a suraes app: helpdesk and helpdesk-mobile sharing
    their types.
 4. Widgets W3: navigation for tablets and desktops, pages, carousels, shared elements.
-   (Done: split view, navigation rail, drawer, full-screen sheet, popover, wizard.)
+   (Done: split view, navigation rail, drawer, full-screen sheet, popover, wizard, pages,
+   carousel, sticky headers, large-title screen, reorderable list.)
 
 ### Phase 4: breadth
 
@@ -263,7 +264,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 65 | 0 | 0 | 8 | 7 | 3 |
+| 70 | 0 | 0 | 3 | 7 | 3 |
 
 ## Sources
 

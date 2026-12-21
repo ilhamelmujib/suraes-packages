@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Pages**: `ui.pages(count, page, onPage:)`: full pages that a sideways swipe turns one at a
+  time (a quick swipe of any length, or a slow one past half way), built as they come near;
+  a new `page` from the app slides there. `ui.pageDots(count, page)` shows where you are.
+- **Carousel**: `ui.carousel(count, itemWidth:)`: a lazy sideways list that comes to rest with
+  a card at its start (a fling goes on over several). A trackpad scroll does not snap yet.
+- **Sticky headers**: `ui.stickyHeader(child)` in a `scroll` stays at its top while its
+  section scrolls under it, until the next header pushes it up; it takes taps there. A scroll
+  view with sticky headers is painted whole as it moves, not slid as a layer.
+- **Large title**: `ui.largeTitleScreen(title, content, leading:, actions:, search:)`: the large
+  title scrolls with the content, and the bar's small title and line fade in as it goes under.
+- **Reorderable list**: `ui.reorderableList(rows) { from, to -> }`: drag a row by its handle
+  (three lines at its end); the others make room, and the row is lifted with a shadow. It does
+  not scroll the list at its edges yet, and a screen reader cannot move rows yet.
 - **Split view**: `ui.splitView(list, detail, showDetail:, minWidth:, listWidth:)` shows a list
   and its detail side by side (a line between) when there are at least `minWidth` points (720)
   and, narrower, the detail while `showDetail`, else the list.
