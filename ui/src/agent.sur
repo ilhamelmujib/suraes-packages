@@ -1,0 +1,379 @@
+//! An agent's hands on a running app: the Model Context Protocol over stdio, so that a
+//! coding agent can read the screen, tap, type, scroll, go back, take a screenshot and load
+//! the app's code again after editing it. `suraes app mcp` (tools/app) builds the app's code
+//! as a library and starts a host with no window whose `main` is `ui.runAgent`; the host
+//! loads the code as `app dev` does (see `reload`).
+//!
+//! Everything the app prints goes to stderr: stdout carries only the protocol's messages.
+import access
+import anim
+import canvas.{Canvas}
+import host
+import reload
+import screen.{Ui, Touch}
+import work
+import std.base64
+import std.fs
+import std.io
+import std.json
+import std.process
+import std.time
+import std.unsafe as mem
+
+/// The protocol version this server speaks.
+const PROTOCOL = "2025-06-18"
+
+/// The running app and what the agent drives it with.
+public class Agent {
+    public ui: Ui
+    /// Pixels per point of a screenshot.
+    public scale: Double = 2.0
+    /// A shell command that builds the next library of the app's code (`reload`); "" when
+    /// there is none to run.
+    public rebuild: String = ""
+    /// Where the rebuild's output is written.
+    public scratch: String = "."
+    /// Frames are moved on by the test clock, not waited for: for tests.
+    public testClock: Bool = false
+    clock: Double = 0.0
+}
+
+// ------------------------------------------------------------------ the protocol
+
+/// Answers one JSON-RPC message (a line of stdin): the reply line, or "" for a notification.
+public fun handle(a: Agent, line: String) -> String {
+    let msg = json.decode[json.Value](line).ok() else { return failure(json.Value.null, -32700, "not JSON") }
+    let id = msg.get("id") ?? json.Value.null
+    let method = (msg.get("method") ?? json.Value.null).as_str() ?? ""
+    if msg.get("id") == nil {
+        // a notification (notifications/initialized, cancelled): nothing to answer
+        return ""
+    }
+    if method == "initialize" {
+        return result(id, obj([
+            ("protocolVersion", jstr(PROTOCOL)),
+            ("capabilities", obj([("tools", obj([]))])),
+            ("serverInfo", obj([("name", jstr("suraes-ui-app")), ("version", jstr("0.1.0"))])),
+            ("instructions", jstr("The app runs with no window. `screen` lists what is on it (each item's role, label, value and frame in points); act with `tap`, `type`, `scroll` and `back`; `screenshot` shows it; after editing the app's code, `reload` builds and loads it, keeping the app's state where it can.")),
+        ]))
+    }
+    if method == "ping" {
+        return result(id, obj([]))
+    }
+    if method == "tools/list" {
+        return result(id, obj([("tools", json.Value.arr(tools()))]))
+    }
+    if method == "tools/call" {
+        let p = msg.get("params") ?? json.Value.null
+        let name = (p.get("name") ?? json.Value.null).as_str() ?? ""
+        let args = p.get("arguments") ?? obj([])
+        return result(id, call(a, name, args))
+    }
+    failure(id, -32601, "no method `{method}`")
+}
+
+fun jstr(s: String) -> json.Value = json.Value.str(s)
+
+fun num(x: Double) -> json.Value = json.Value.num(x)
+
+fun obj(fields: [(String, json.Value)]) -> json.Value {
+    var m: [String: json.Value] = [:]
+    for (k, v) in fields {
+        m[k] = v
+    }
+    json.Value.obj(m)
+}
+
+fun result(id: json.Value, r: json.Value) -> String =
+    json.encode(obj([("jsonrpc", jstr("2.0")), ("id", id), ("result", r)]))
+
+fun failure(id: json.Value, code: Int, message: String) -> String =
+    json.encode(obj([("jsonrpc", jstr("2.0")), ("id", id), ("error", obj([("code", num(Double(code))), ("message", jstr(message))]))]))
+
+/// A tool's input: its properties (name, JSON type, what it is) and the required ones.
+fun tool(name: String, about: String, props: [(String, String, String)], required: [String]) -> json.Value {
+    var ps: [(String, json.Value)] = []
+    for (n, t, d) in props {
+        ps.push((n, obj([("type", jstr(t)), ("description", jstr(d))])))
+    }
+    var req: [json.Value] = []
+    for r in required {
+        req.push(jstr(r))
+    }
+    obj([("name", jstr(name)), ("description", jstr(about)), ("inputSchema", obj([("type", jstr("object")), ("properties", obj(ps)), ("required", json.Value.arr(req))]))])
+}
+
+fun tools() -> [json.Value] = [
+    tool("screen", "What is on the screen: each item's role, label, value and frame (points from the top-left), and the focused field.", [], []),
+    tool("tap", "Taps the item with this label (exact, else the first that contains it), or the point x, y. Answers with the screen after.", [("label", "string", "the item's label"), ("x", "number", "points from the left"), ("y", "number", "points from the top")], []),
+    tool("type", "Types text into the focused field, or into the field with `label` (tapped first); `submit` then presses return. Answers with the screen after.", [("text", "string", "what to type"), ("label", "string", "the field to type into"), ("submit", "boolean", "press return after")], ["text"]),
+    tool("scroll", "Scrolls by `dy` points (positive: down the content) at the middle of the screen, or at x, y.", [("dy", "number", "points to scroll"), ("x", "number", "points from the left"), ("y", "number", "points from the top")], ["dy"]),
+    tool("back", "Goes back: closes a menu or dialog, or the screen on top.", [], []),
+    tool("screenshot", "A PNG of the screen.", [], []),
+    tool("wait", "Lets the app run for `seconds` (background work, animations), then answers with the screen.", [("seconds", "number", "how long, at most 30")], ["seconds"]),
+    tool("resize", "Gives the app a screen of `width` x `height` points.", [("width", "number", "points"), ("height", "number", "points")], ["width", "height"]),
+    tool("reload", "Builds the app's code again and loads it into the running app (hot reload); answers with the compiler's errors when it does not build.", [], []),
+]
+
+/// A tool's answer: text, or an error the agent reads.
+fun text(s: String, isError: Bool = false) -> json.Value =
+    obj([("content", json.Value.arr([obj([("type", jstr("text")), ("text", jstr(s))])])), ("isError", json.Value.bool(isError))])
+
+fun argStr(args: json.Value, k: String) -> String? = (args.get(k) ?? json.Value.null).as_str()
+
+fun argNum(args: json.Value, k: String) -> Double? = (args.get(k) ?? json.Value.null).as_double()
+
+fun call(a: Agent, name: String, args: json.Value) -> json.Value {
+    let u = a.ui
+    if name == "screen" {
+        settle(a, 0.0)
+        return text(describe(u))
+    }
+    if name == "tap" {
+        settle(a, 0.0)
+        var x = argNum(args, "x") ?? -1.0
+        var y = argNum(args, "y") ?? -1.0
+        if let some(l) = argStr(args, "label") {
+            let it = findItem(u, l) else { return text("nothing on the screen is labelled `{l}`\n\n{describe(u)}", isError=true) }
+            x = it.x + it.w / 2.0
+            y = it.y + it.h / 2.0
+        }
+        if x < 0.0 || y < 0.0 {
+            return text("give `label`, or `x` and `y`", isError=true)
+        }
+        tapAt(a, x, y)
+        return text(describe(u))
+    }
+    if name == "type" {
+        settle(a, 0.0)
+        if let some(l) = argStr(args, "label") {
+            let it = findField(u, l) else { return text("no field is labelled `{l}`\n\n{describe(u)}", isError=true) }
+            tapAt(a, it.x + it.w / 2.0, it.y + it.h / 2.0)
+        }
+        if !u.type(argStr(args, "text") ?? "") {
+            return text("no field has the focus: tap one, or give `label`\n\n{describe(u)}", isError=true)
+        }
+        if (args.get("submit") ?? json.Value.null).as_bool() ?? false {
+            let _ = u.submit()
+        }
+        settle(a, 0.0)
+        return text(describe(u))
+    }
+    if name == "scroll" {
+        settle(a, 0.0)
+        let x = argNum(args, "x") ?? Double(u.width) / 2.0
+        let y = argNum(args, "y") ?? Double(u.height) / 2.0
+        let _ = u.wheel(x, y, argNum(args, "dy") ?? 0.0)
+        settle(a, 0.0)
+        return text(describe(u))
+    }
+    if name == "back" {
+        let went = u.back()
+        settle(a, 0.0)
+        return text(if went { describe(u) } else { "nothing to go back from (the first screen)\n\n{describe(u)}" })
+    }
+    if name == "screenshot" {
+        settle(a, 0.0)
+        let png = shot(a)
+        return obj([("content", json.Value.arr([obj([("type", jstr("image")), ("data", jstr(base64.encode(png))), ("mimeType", jstr("image/png"))])]))])
+    }
+    if name == "wait" {
+        let s = (argNum(args, "seconds") ?? 1.0).clamp(0.0, 30.0)
+        settle(a, s)
+        return text(describe(u))
+    }
+    if name == "resize" {
+        let w = Int(argNum(args, "width") ?? 0.0)
+        let h = Int(argNum(args, "height") ?? 0.0)
+        if w < 100 || h < 100 || w > 4000 || h > 4000 {
+            return text("width and height from 100 to 4000 points", isError=true)
+        }
+        u.resize(w, h)
+        settle(a, 0.0)
+        return text(describe(u))
+    }
+    if name == "reload" {
+        let built = rebuild(a)
+        if built != "" {
+            return text("the code does not build; the app runs the code it had:\n{built}", isError=true)
+        }
+        let loaded = unsafe { reload.loadNow() }
+        settle(a, 0.0)
+        return text("{if loaded { "loaded the new code" } else { "no new code to load" }}\n\n{describe(u)}")
+    }
+    text("no tool `{name}`", isError=true)
+}
+
+// ------------------------------------------------------------------ driving the app
+
+/// The screen as lines: `role "label" = value @ x,y wxh`, then the focus.
+public fun describe(u: Ui) -> String {
+    var s = "screen {u.width}x{u.height}\n"
+    for it in u.accessibility() {
+        s += "{it.role} \"{it.label}\""
+        if it.value != "" {
+            s += " = \"{it.value}\""
+        }
+        s += " @ {Int(it.x)},{Int(it.y)} {Int(it.w)}x{Int(it.h)}\n"
+    }
+    let f = u.focusedPath()
+    if f != "" {
+        s += "focus: {f}\n"
+    }
+    if u.popupShown() {
+        s += "a menu or picker is open (`back` closes it)\n"
+    }
+    s
+}
+
+/// The item labelled `label`: exactly, else the first whose label contains it.
+fun findItem(u: Ui, label: String) -> access.Item? {
+    let items = u.accessibility()
+    for it in items {
+        if it.label == label {
+            return some(it)
+        }
+    }
+    for it in items {
+        if it.label.contains(label) {
+            return some(it)
+        }
+    }
+    nil
+}
+
+/// The field labelled `label` (its own label or placeholder, exactly, else containing it),
+/// or the first field after the caption `label` (a text above a field names it).
+fun findField(u: Ui, label: String) -> access.Item? {
+    let items = u.accessibility()
+    for exact in [true, false] {
+        for it in items {
+            if it.role == "field" && (if exact { it.label == label } else { it.label.contains(label) }) {
+                return some(it)
+            }
+        }
+    }
+    var after = false
+    for it in items {
+        if after && it.role == "field" {
+            return some(it)
+        }
+        if it.role != "field" && it.label == label {
+            after = true
+        }
+    }
+    nil
+}
+
+fun tapAt(a: Agent, x: Double, y: Double) {
+    let _ = a.ui.touch(Touch.down, x, y, a.clock)
+    step(a)
+    step(a)
+    let _ = a.ui.touch(Touch.up, x, y, a.clock)
+    settle(a, 0.0)
+}
+
+const DT = 1.0 / 60.0
+
+fun step(a: Agent) {
+    a.clock += DT
+    let _ = a.ui.frame(DT, a.clock)
+    let _ = a.ui.tree()
+    if !a.testClock {
+        time.sleep(DT)
+    }
+}
+
+/// Runs frames for at least `seconds` and a screen slide's length, then while background work
+/// waits (5 seconds at most).
+fun settle(a: Agent, seconds: Double) {
+    let start = a.clock
+    let least = seconds.max(0.3)
+    while a.clock - start < least {
+        step(a)
+    }
+    var more = 0
+    while work.pending() && more < 300 {
+        step(a)
+        if a.testClock {
+            // the work runs on a task of its own: give it real time
+            time.sleep(0.005)
+        }
+        more += 1
+    }
+}
+
+/// The screen as a PNG, at `scale` pixels a point.
+fun shot(a: Agent) -> [UInt8] {
+    let u = a.ui
+    let c = Canvas.alloc(Int(Double(u.width) * a.scale), Int(Double(u.height) * a.scale), scale=a.scale)
+    u.invalidate()
+    u.paint(c)
+    c.png()
+}
+
+/// Runs the rebuild command: "" when it built, else its output.
+fun rebuild(a: Agent) -> String {
+    if a.rebuild == "" {
+        return ""
+    }
+    let out = "{a.scratch}/rebuild.txt"
+    let code = process.run("sh", ["-c", "{a.rebuild} > \"$1\" 2>&1", "sh", out]).unwrapOr(1)
+    if code == 0 {
+        return ""
+    }
+    let t = fs.read_text(out).unwrapOr("").trim()
+    if t == "" { "the build failed (exit code {code})" } else { t }
+}
+
+// ------------------------------------------------------------------ stdio
+
+@extern("dup")
+unsafe fun cDup(fd: Int32) -> Int32
+
+@extern("dup2")
+unsafe fun cDup2(from: Int32, to: Int32) -> Int32
+
+@extern("write")
+unsafe fun cWrite(fd: Int32, p: *UInt8, n: Int) -> Int
+
+/// Keeps stdout for the protocol and sends everything else printed (the app's `print`, the
+/// host's notes) to stderr: the descriptor `serve` writes to.
+public fun takeStdout() -> Int {
+    io.flush()
+    unsafe {
+        let o = cDup(Int32(1))
+        let _ = cDup2(Int32(2), Int32(1))
+        Int(o)
+    }
+}
+
+/// Serves the protocol, reading stdin and writing to `out` (see `takeStdout`), until stdin
+/// ends.
+public fun serve(a: Agent, out: Int) {
+    settle(a, 0.0)
+    loop {
+        let line = io.read_line() else { break }
+        if line.trim() == "" {
+            continue
+        }
+        let reply = handle(a, line)
+        if reply != "" {
+            unsafe { writeAll(Int32(out), reply + "\n") }
+        }
+    }
+}
+
+unsafe fun writeAll(fd: Int32, s: String) {
+    let p = host.cstr(s)
+    let n = s.bytes().count
+    var done = 0
+    while done < n {
+        let w = cWrite(fd, p.offset(done), n - done)
+        if w <= 0 {
+            break
+        }
+        done += w
+    }
+    host.cFree(p)
+}

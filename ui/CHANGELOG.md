@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **An MCP server for the running app**: `app mcp` builds the app with no window and serves
+  the Model Context Protocol on stdio (`ui.runAgent`): `screen`, `tap`, `type`, `scroll`,
+  `back`, `screenshot`, `wait`, `resize`, `reload` (hot reload through `app mcp-lib`). The
+  app's own output goes to stderr. `Navigator.dispose` now also lets go of the named routes
+  (a route that opens others held the navigator).
 - **Device owner**: `ui.canAuthenticate()` and `ui.authenticate(reason) { r -> }`: Face ID,
   Touch ID or the passcode through LocalAuthentication on iOS and macOS; on Android the
   screen-lock confirmation, read back through a Keystore key bound to the owner's

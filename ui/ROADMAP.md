@@ -254,7 +254,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    Native, measured on the same phones: download size per device, cold start, memory, frame
    times while scrolling, hot reload time. Published with the method, the numbers as they are.
 2. An MCP server for the running app: run, tap, type, screenshot, read the accessibility tree,
-   hot reload.
+   hot reload. (Done: `app mcp` runs the app with no window as an MCP server on stdio; tools
+   screen, tap, type, scroll, back, screenshot, wait, resize, reload.)
 3. One typed API from a suraes server to a suraes app: helpdesk and helpdesk-mobile sharing
    their types. (Done: examples/helpdesk-api holds the types and a typed client with a
    swappable transport; the server's tests run the app's client against the server.)

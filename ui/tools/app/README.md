@@ -26,12 +26,21 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
     app dev                                     hot reload in a desktop window
+    app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
 
 Output goes to `<project>/build/app/{ios-sim,ios-device,android}`.
 
 * **iOS simulator**: `suraes build --target aarch64-ios-sim`, an `Info.plist` made from the
   config, ad-hoc `codesign`. `run` uses only simulators named `suraes-*`
   (`suraes-app` is created when missing) and streams the app's console unless `--detach`.
+* **An agent drives the app** (`mcp`): builds a host with no window (the ui package and the
+  runtime) and the app's code as a library, then serves the Model Context Protocol on stdin and
+  stdout. Tools: `screen` (each item's role, label, value and frame), `tap` (a label or a
+  point), `type` (into the focused field, or the one a label or caption names; `submit`),
+  `scroll`, `back`, `screenshot` (PNG), `wait`, `resize` and `reload` (builds the code again
+  with `app mcp-lib` and loads it; the compiler's errors come back when it does not build).
+  Everything the app or a build prints goes to stderr. Register it with your agent, for
+  example `claude mcp add my-app -- /path/to/app mcp --project /path/to/project`.
 * **Hot reload** (`dev`): builds a dev host once, the ui package with the whole runtime
   (bundle id `<id>.dev`, so it sits beside the app), and the app's own code on its own
   (`suraes build --lib`) into a library the host loads. It then watches `src/`: each save
