@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- ES256 verification 2.4 times faster (about 15 µs, ahead of Rust's jsonwebtoken and Go's
+  golang-jwt): an EC key keeps a prepared verifier (`std.crypto.ec.verifier`), made when the
+  key is read, which also does the on-curve check. A key whose `point` is changed afterwards
+  is verified as before. Reading a JWKS set costs about 20 µs more for each P-256 key.
 - Faster verification: a token whose header is the one `sign` writes (`alg` and `typ`
   JWT) for an accepted algorithm skips decoding and parsing the header; the dots are
   found 8 bytes at a time; the JSON scanner reads the bytes in place, keeps the keys of

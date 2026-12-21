@@ -64,32 +64,35 @@ jsonwebtoken 9 on Node (OpenSSL) and PyJWT 2 with `cryptography` (OpenSSL).
 
 | Workload | suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
 |---|---:|---:|---:|---:|---:|---:|
-| HS256 sign | 930,371 | **1,804,403** | 912,850 | 56,349 | 103,472 | 129,637 |
-| HS256 verify | 309,434 | **916,649** | 605,903 | 64,776 | 80,052 | 62,649 |
-| decode + validate typed claims (HS256; exp, iss, aud, sub) | 303,761 | **912,184** | 603,253 | 63,469 | 79,670 | 62,292 |
-| RS256 sign (2048-bit) | 1,423 | 2,192 | 1,575 | 2,947 | 3,082 | **3,172** |
-| RS256 verify | 50,659 | **97,790** | 47,293 | 40,536 | 74,722 | 35,119 |
-| PS256 sign | 1,414 | 2,182 | 1,569 | 2,935 | 3,061 | **3,153** |
-| PS256 verify | 46,366 | **95,211** | 46,671 | 39,740 | 69,644 | 33,174 |
-| ES256 sign | 10,846 | 63,025 | **63,065** | 30,807 | 49,562 | 60,253 |
-| ES256 verify | 3,988 | **38,144** | 28,278 | 18,630 | 25,291 | 21,687 |
-| JWKS parse (3 RSA + 3 EC keys, ready to verify with) | 12,970 | **302,115** | 198,675 | 19,967 | 20,783 | 26,135 |
+| HS256 sign | 1,452,728 | **1,804,403** | 912,850 | 56,349 | 103,472 | 129,637 |
+| HS256 verify | 624,961 | **916,649** | 605,903 | 64,776 | 80,052 | 62,649 |
+| decode + validate typed claims (HS256; exp, iss, aud, sub) | 601,804 | **912,184** | 603,253 | 63,469 | 79,670 | 62,292 |
+| RS256 sign (2048-bit) | 1,437 | 2,192 | 1,575 | 2,947 | 3,082 | **3,172** |
+| RS256 verify | 57,453 | **97,790** | 47,293 | 40,536 | 74,722 | 35,119 |
+| PS256 sign | 1,434 | 2,182 | 1,569 | 2,935 | 3,061 | **3,153** |
+| PS256 verify | 52,709 | **95,211** | 46,671 | 39,740 | 69,644 | 33,174 |
+| ES256 sign | **67,981** | 63,025 | 63,065 | 30,807 | 49,562 | 60,253 |
+| ES256 verify | **68,540** | 38,144 | 28,278 | 18,630 | 25,291 | 21,687 |
+| JWKS parse (3 RSA + 3 EC keys, ready to verify with) | 8,504 | **302,115** | 198,675 | 19,967 | 20,783 | 26,135 |
 
 Start: process start to the first token signed and checked (ms, lower is better): jose (Node) 30.0, jsonwebtoken (Node) 30.0, PyJWT (Python) 50.0
 
 <!-- bench:end -->
 
-**Where suraes does not win, and why.** HS256 signing is second to Rust only (each key keeps
-its HMAC states, `crypto.hmacKey`); HS256 verification, which also reads the claims into a
-struct and checks them, is behind Rust and Go. RS256 verification is ahead of Go, jose and
-Python and behind Rust and Node's jsonwebtoken (each key keeps its Montgomery context,
-`rsa.verifier`); PS256 verification is level with Go. RSA signing is 1.1 to 2.2 times slower than the others, and
-ECDSA 3 to 9 times: the big-number and curve code is `std.crypto`'s (Montgomery products in
-machine code, a fixed-base table for the base point), but the other libraries have
-hand-written assembly for whole operations (aws-lc, Go's P-256, OpenSSL). The JWKS row builds,
-for each key, what it needs to verify with and checks that each point is on the curve; the
-other libraries do that on first use or not at all. [Where the time goes](#where-the-time-goes)
-says what would change that.
+**Where suraes wins and where it does not, and why.** ES256 signing and verification are
+ahead of every other library here: `std.crypto.ec` runs P-256 on a machine-code kernel, and
+an EC key read by this package keeps a prepared verifier (`ec.verifier`, with tables of
+multiples of the key) so that a verification does a quarter of the doublings. HS256 signing
+is second to Rust only (each key keeps its HMAC states, `crypto.hmacKey`); HS256
+verification, which also reads the claims into a struct and checks them, is level with Go and
+behind Rust. RS256 and PS256 verification are ahead of Go, jose and Python and behind Rust and
+Node's jsonwebtoken (each key keeps its Montgomery context, `rsa.verifier`). RSA signing is
+1.1 to 2.2 times slower than the others: the big-number code is `std.crypto`'s (Montgomery
+products in machine code), but the other libraries have hand-written assembly for whole
+operations (aws-lc, OpenSSL). The JWKS row builds, for each key, what it needs to verify
+with (the Montgomery contexts and the P-256 tables, about 20 µs an EC key) and checks that
+each point is on the curve; the other libraries do that on first use or not at all.
+[Where the time goes](#where-the-time-goes) says what would change that.
 
 ## Algorithms
 
@@ -237,8 +240,9 @@ Signing and verifying are `std.crypto`'s. Against this package on its own big-nu
 the `std.crypto` before 0.4: RS256 signing is 2.9 times faster, ES256 signing 17 times, ES256
 verification 12 times and RS256 verification 1.4 times. What would speed things up further, in `std`, not here:
 
-- `std.crypto.ec`: a windowed or wNAF `k * P` for verification (half of it is a multiple of
-  the public key, not of the base point), and field arithmetic specialised to P-256's prime.
+- `std.crypto.ec`: P-384 is still on portable big-number code (P-256 has the kernel).
+- JWKS parsing: the P-256 tables could be built on the first verification instead of when the
+  key set is read.
 - `std.crypto.rsa`: RSA signing remakes the Montgomery contexts of the primes on every call;
   a prepared private key, as `rsa.verifier` is for the public one, would keep them.
 

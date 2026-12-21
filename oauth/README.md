@@ -188,22 +188,20 @@ three 2-second rounds; Apple M5, macOS 26; higher is better). [bench/](bench/) h
 
 | Token | suraes `oauth` | go-oidc 3.14 (Go) | `openidconnect` 4.1 (Rust) |
 |---|---:|---:|---:|
-| RS256, 1 thread | **38,388** | 35,193 | 11,096 |
-| RS256, 4 threads | **85,247** | 74,899 | 24,478 |
-| ES256, 1 thread | 3,362 | **25,600** | 9,656 |
-| ES256, 4 threads | 5,302 | **61,177** | 24,587 |
+| RS256, 1 thread | **46,503** | 35,193 | 11,096 |
+| RS256, 4 threads | **119,107** | 74,899 | 24,478 |
+| ES256, 1 thread | **53,503** | 25,600 | 9,656 |
+| ES256, 4 threads | **165,205** | 61,177 | 24,587 |
 
 <!-- bench:end -->
 
-Where suraes does not win: **ES256**, by a wide margin (8× behind go-oidc, 3× behind the Rust
-crate). ID tokens that matter most in practice are RS256 (what most providers sign with), where
-it is ahead; for ES256 the time is in `std.crypto.ec`'s signature verification (the `jwt`
-package measures the same: ES256 verification 3,988 a second in its own table), and the ECDSA
-code of Go has assembly for P-256. The validation around the signature costs about 2 µs of the
-23 µs of an RS256 token. Other differences in what each does: go-oidc leaves the nonce to the
+suraes is ahead on both algorithms. The signature checks are `std.crypto`'s: for RS256,
+`rsa.verifier`'s Montgomery context, and for ES256 the P-256 kernel of `std.crypto.ec` with a
+prepared key (the `jwt` package keeps `ec.verifier`'s tables of multiples of each EC key of
+the set, so a check does a quarter of the doublings). The validation around the signature
+costs about 2 µs a token. Other differences in what each does: go-oidc leaves the nonce to the
 caller and openidconnect does not fetch or cache keys (here the key cache is part of the
-number, and the key set was fetched once). The RS256 lead is `std.crypto.rsa.verifier`'s, not
-anything in this package.
+number, and the key set was fetched once).
 
 ## Limits
 
