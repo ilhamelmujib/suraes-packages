@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Rotation**: `ui.transform(child, rotate:)` turns a view by degrees, clockwise, about its
+  middle (with its shadow), smoothly: it is painted at rest on a layer of its own and drawn
+  turned, which costs more than moving or scaling, so it suits icons, badges and cards.
+  Repaints reach as far as its corners sweep.
+- **Taps follow transforms**: a view moved, scaled or turned by `transform` now takes taps,
+  presses and drags where it is painted, not where it was laid out. Screen readers still find
+  it where it was laid out.
 - **Drawing under the bars**: `ui.drawUnderBars()` (before `run`) makes the UI fill the whole
   screen, under the status bar, the notch, the home indicator and the navigation bar; only the
   keyboard still takes room. `ui.safeArea(child, top:, bottom:, left:, right:)` pads a view by
