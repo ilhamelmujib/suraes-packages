@@ -98,6 +98,13 @@ Everything is optional; defaults come from `[package]`.
     store-pass-env = "SURAES_KEYSTORE_PASS"
     key-pass-env = "SURAES_KEY_PASS"
 
+    [app.links]
+    schemes = ["helpdesk"]        # helpdesk://note/7 opens the app at the screen `note`
+    hosts = ["help.example.com"]  # https links: Android App Links (the site serves
+                                  # /.well-known/assetlinks.json) and iOS universal links
+                                  # (apple-app-site-association; the profile must allow
+                                  # Associated Domains)
+
 ## Requirements
 
 iOS: Xcode (`xcrun`, simulators). Android: the SDK (`ANDROID_HOME`, default

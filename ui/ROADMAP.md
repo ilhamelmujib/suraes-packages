@@ -155,7 +155,7 @@ plan below): done, W1 to W4.
 | confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | done: `actionSheet` |
 | `expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | done (opens with a slide; closes at once) |
 | `wizard` | numbered steps | Stepper / (custom) / (custom) | done |
-| deep links, state restoration | open a screen from a link; come back after the app was killed | go_router, RestorationMixin / deepLinks, rememberSaveable / onOpenURL, SceneStorage | phase 2 |
+| deep links, state restoration | open a screen from a link; come back after the app was killed | go_router, RestorationMixin / deepLinks, rememberSaveable / onOpenURL, SceneStorage | done: a link's first part names a `route` (`nav.openLink`, `nav.onLink`); `[app.links]` schemes and hosts (App Links, universal links); the named screens kept by the system and opened again (`stateText`, `restoreState`); not yet run on a phone |
 
 ### Lists and content
 
@@ -236,7 +236,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 2. Permissions at run time.
 3. Local notifications, then push (APNs, FCM).
 4. Photo picker and camera.
-5. Deep links (universal links, app links), state restoration.
+5. Deep links (universal links, app links), state restoration. (Written: `openLink`,
+   `onLink`, `[app.links]`, `stateText`/`restoreState`; to be run on the phones.)
 6. Biometrics, location.
 7. Widgets W2: every input a form needs, menus, and the ways to show state. (Done: W2 is complete.)
 
@@ -265,7 +266,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 82 | 0 | 0 | 0 | 0 | 1 |
+| 83 | 0 | 0 | 0 | 0 | 0 |
 
 ## Sources
 

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Deep links**: a link's first part names a screen (`route`): `helpdesk://note/7` and
+  `https://help.example.com/note/7` open `note` with `7` (`ui.linkRoute`, `nav.openLink`);
+  `nav.onLink { url -> }` sees each link first. The link that opens the app comes from the
+  Android intent or the iOS scene's connection options; on iOS links while running too
+  (`scene:openURLContexts:`, universal links through `scene:continueUserActivity:`). The app
+  tool's `[app.links]` `schemes` and `hosts` write the Android intent filters (App Links
+  verified) and the iOS URL types and Associated Domains entitlement. Not yet run on a phone.
+- **State restoration**: the screens opened by name on each tab, and the tab on show, are kept
+  when the system stops the app (Android's saved instance state, iOS's scene restoration
+  activity) and opened again at once when it comes back (`nav.stateText`, `nav.restoreState`).
 - **Share sheet**: `ui.share(text, subject:)` and `ui.shareButton(text)`: `UIActivityViewController`
   on iOS (a popover from the view on an iPad), an `ACTION_SEND` chooser on Android,
   `NSSharingServicePicker` on macOS. Not yet run on a phone.
