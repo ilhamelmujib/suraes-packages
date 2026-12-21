@@ -147,7 +147,7 @@ plan below): done, W1 to W4.
 | `navigator`, `appBar` | a stack of screens, slide, edge swipe, back | Navigator / NavHost / NavigationStack | done |
 | `tabs`, `tabBar` | bottom navigation, top tabs | NavigationBar, TabBar / NavigationBar, TabRow / TabView | done |
 | `dialog`, `sheet` | over the screen | AlertDialog, showModalBottomSheet / AlertDialog, ModalBottomSheet / alert, sheet | done |
-| tabs with a stack each | each tab its own navigator | (nested Navigator) / (nested NavHost) / TabView + NavigationStack | W1 |
+| tabs with a stack each | each tab its own navigator | (nested Navigator) / (nested NavHost) / TabView + NavigationStack | done: `tabNavigator` |
 | large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | W3 |
 | `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | W3 |
 | `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | W3 |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles, `opacity`, `transform`, `swipeActions`, `hlist`, `lazyGrid`, `appear`, `align`, `center`, `sized`, `aspect` and `list(onEnd:)` are done).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles, `opacity`, `transform`, `swipeActions`, `hlist`, `lazyGrid`, `appear`, `align`, `center`, `sized`, `aspect`, `list(onEnd:)` and `tabNavigator` are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Tabs with a stack each**: `ui.tabNavigator(titles)` is a navigator with a tab bar, each tab
+  with its own stack of screens (`nav.root(i, screen)` sets the first). `push`, `pop`, the back
+  key and the edge swipe work on the tab on show; a tab keeps its screens, scroll positions and
+  focus while another shows; picking the tab on show takes it back to its first screen, and
+  back on the first screen of another tab goes to the first tab. `nav.showTab(i)` and
+  `nav.selectedTab()` switch and tell from code.
 - **Size and place helpers**: `ui.center(child)` and `ui.align(child, at:)` put a view at its
   own size in the middle, or at a side or corner, of the width it is given (and of the rest of
   a column with `flex`); `ui.sized(child, width:, height:)` sets its size; `ui.aspect(child,
