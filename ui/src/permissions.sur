@@ -1,0 +1,452 @@
+//! Permissions at run time: whether the user lets the app use the camera, the microphone,
+//! the location, the photos, the contacts, or show notifications, and asking for one.
+//!
+//! A status is one of:
+//! - `granted`: the app may use it (on iOS this includes limited photo access);
+//! - `ask`: never asked: asking shows the system's dialog;
+//! - `denied`: refused, and Android may ask again (with a reason shown first, ideally);
+//! - `blocked`: refused for good (iOS asks once; Android after two refusals), or turned off
+//!   by a device policy: only the app's page of the system settings can change it
+//!   (`openSettings`);
+//! - `unknown`: not a kind this module knows.
+//!
+//! The app names what it asks for in `suraes.toml` (`[app.permissions]`, with the reason iOS
+//! shows); `suraes app` writes the Android manifest's and the iOS Info.plist's entries.
+import android
+import host
+import jni
+import objc as oc
+import openurl
+import std.fs
+import std.unsafe as mem
+import work
+
+/// The kinds a permission can be asked for.
+public const KINDS = ["camera", "microphone", "location", "photos", "contacts", "notifications"]
+
+/// The status of permission `kind` (see the module's notes).
+public fun status(kind: String) -> String {
+    if !KINDS.contains(kind) {
+        return "unknown"
+    }
+    if unsafe { FAKE } {
+        return unsafe { fake() }.statuses.get(kind) ?? "ask"
+    }
+    unsafe { platformStatus(kind) }
+}
+
+/// Asks for permission `kind` when it can be asked for (`ask`, or `denied` on Android), and
+/// gives `done` the status once the user has answered, on the UI thread, before a frame (the
+/// screen is built again after it). Without a dialog to show, `done` has the status at the
+/// next frame.
+public fun ask(kind: String, take done: (String) -> ()) {
+    let now = status(kind)
+    if now != "ask" && now != "denied" {
+        work.addLocal({
+            done(now)
+            true
+        })
+        return
+    }
+    if unsafe { FAKE } {
+        let f = unsafe { fake() }
+        f.asked.push(kind)
+        let answer = f.answers.get(kind) ?? "granted"
+        work.addLocal({
+            let g = unsafe { fake() }
+            g.statuses[kind] = answer
+            done(answer)
+            true
+        })
+        return
+    }
+    let start = unsafe { platformAsk(kind, now) }
+    work.addLocal({
+        if !unsafe { platformAnswered(kind, start) } {
+            return false
+        }
+        done(status(kind))
+        true
+    })
+}
+
+/// Opens the app's page of the system settings, where a `blocked` permission is turned on;
+/// false if it could not be opened.
+public fun openSettings() -> Bool {
+    if unsafe { FAKE } {
+        let f = unsafe { fake() }
+        f.asked.push("settings")
+        return true
+    }
+    unsafe { platformSettings() }
+}
+
+// ------------------------------------------------------------------ for tests
+
+class Fake {
+    statuses: [String: String] = [:]
+    answers: [String: String] = [:]
+    asked: [String] = []
+}
+
+typealias Fakes = [Fake]
+
+static var FAKE: Bool = false
+static var FAKE_REF: Int = 0
+
+unsafe fun fake() -> Fake {
+    if FAKE_REF == 0 {
+        let l: Fakes = [Fake()]
+        // the static takes over the list's one reference; `stopFake` gives it back
+        FAKE_REF = mem.transmute[Int](l)
+    }
+    let l = mem.transmute[Fakes](host.pin(FAKE_REF))
+    l[0]
+}
+
+/// From now on statuses come from `setFake` (`ask` when not set) and no dialog is shown: what
+/// tests use. Asking answers with `fakeAnswer` (`granted` when not set) at the next frame.
+public fun useFake() {
+    unsafe {
+        FAKE = true
+    }
+}
+
+/// Sets the pretended status of `kind`.
+public fun setFake(kind: String, status: String) {
+    let f = unsafe { fake() }
+    f.statuses[kind] = status
+}
+
+/// What the pretended user answers when `kind` is asked for.
+public fun fakeAnswer(kind: String, answer: String) {
+    let f = unsafe { fake() }
+    f.answers[kind] = answer
+}
+
+/// The kinds asked for since `useFake`, in order (`settings` for `openSettings`).
+public fun fakeAsked() -> [String] = if unsafe { FAKE_REF == 0 } { [] } else { unsafe { fake() }.asked }
+
+/// Ends pretending and lets go of what it kept.
+public fun stopFake() {
+    unsafe {
+        FAKE = false
+        if FAKE_REF != 0 {
+            let l = mem.transmute[Fakes](FAKE_REF)
+            FAKE_REF = 0
+            let _ = l.count
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Android
+
+/// The Android permissions behind `kind` on API level `sdk` (none: nothing to ask for).
+public fun androidNames(kind: String, sdk: Int) -> [String] {
+    if kind == "camera" {
+        return ["android.permission.CAMERA"]
+    }
+    if kind == "microphone" {
+        return ["android.permission.RECORD_AUDIO"]
+    }
+    if kind == "location" {
+        return ["android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"]
+    }
+    if kind == "photos" {
+        return if sdk >= 33 { ["android.permission.READ_MEDIA_IMAGES"] } else { ["android.permission.READ_EXTERNAL_STORAGE"] }
+    }
+    if kind == "contacts" {
+        return ["android.permission.READ_CONTACTS"]
+    }
+    if kind == "notifications" && sdk >= 33 {
+        return ["android.permission.POST_NOTIFICATIONS"]
+    }
+    []
+}
+
+/// The file that notes which kinds were asked for: Android tells `blocked` from `ask` only
+/// by that.
+@cfg("android")
+unsafe fun askedFile() -> String = "{android.dataDir()}/suraes-permissions-asked"
+
+@cfg("android")
+unsafe fun wasAsked(kind: String) -> Bool {
+    let t = fs.read_text(askedFile()).ok() ?? ""
+    t.split("\n").contains(kind)
+}
+
+@cfg("android")
+unsafe fun platformStatus(kind: String) -> String {
+    let names = androidNames(kind, android.sdk())
+    if names.isEmpty {
+        return "granted"
+    }
+    let a = android.activity()
+    if a == 0 {
+        return "ask"
+    }
+    jni.setEnv(host.word(a, 2))
+    let act = host.word(a, 3)
+    jni.pushFrame()
+    var granted = false
+    var again = false
+    let actCls = jni.findClass("android/app/Activity")
+    if actCls != 0 {
+        let check = jni.method(actCls, "checkSelfPermission", "(Ljava/lang/String;)I")
+        let why = jni.method(actCls, "shouldShowRequestPermissionRationale", "(Ljava/lang/String;)Z")
+        for n in names {
+            if jni.callInt(act, check, [jni.newString(n)]) == 0 {
+                granted = true
+            } else if jni.callBool(act, why, [jni.newString(n)]) {
+                again = true
+            }
+        }
+    }
+    let _ = jni.failed()
+    jni.popFrame()
+    if granted {
+        "granted"
+    } else if again {
+        "denied"
+    } else if wasAsked(kind) {
+        "blocked"
+    } else {
+        "ask"
+    }
+}
+
+/// Shows the dialog; what `platformAnswered` compares with: the resumes so far.
+@cfg("android")
+unsafe fun platformAsk(kind: String, now: String) -> Int {
+    let start = android.resumes()
+    let a = android.activity()
+    if a == 0 {
+        return start
+    }
+    if !wasAsked(kind) {
+        let old = fs.read_text(askedFile()).ok() ?? ""
+        let _ = fs.write_text(askedFile(), old + kind + "\n")
+    }
+    jni.setEnv(host.word(a, 2))
+    let act = host.word(a, 3)
+    jni.pushFrame()
+    let actCls = jni.findClass("android/app/Activity")
+    if actCls != 0 {
+        jni.callVoid(act, jni.method(actCls, "requestPermissions", "([Ljava/lang/String;I)V"), [jni.stringArray(androidNames(kind, android.sdk())), 7])
+    }
+    let _ = jni.failed()
+    jni.popFrame()
+    start
+}
+
+@cfg("android")
+unsafe fun platformAnswered(kind: String, start: Int) -> Bool = android.resumes() > start
+
+@cfg("android")
+unsafe fun platformSettings() -> Bool {
+    let a = android.activity()
+    if a == 0 {
+        return false
+    }
+    jni.setEnv(host.word(a, 2))
+    let act = host.word(a, 3)
+    jni.pushFrame()
+    var ok = false
+    let actCls = jni.findClass("android/app/Activity")
+    let uriCls = jni.findClass("android/net/Uri")
+    let intentCls = jni.findClass("android/content/Intent")
+    if actCls != 0 && uriCls != 0 && intentCls != 0 {
+        let pkgName = jni.callObject(act, jni.method(actCls, "getPackageName", "()Ljava/lang/String;"), [])
+        let uri = jni.callStaticObject(uriCls, jni.staticMethod(uriCls, "parse", "(Ljava/lang/String;)Landroid/net/Uri;"), [jni.newString("package:" + jni.text(pkgName))])
+        let intent = jni.newObject(intentCls, jni.method(intentCls, "<init>", "(Ljava/lang/String;Landroid/net/Uri;)V"), [jni.newString("android.settings.APPLICATION_DETAILS_SETTINGS"), uri])
+        if intent != 0 {
+            jni.callVoid(act, jni.method(actCls, "startActivity", "(Landroid/content/Intent;)V"), [intent])
+            ok = !jni.failed()
+        }
+    }
+    let _ = jni.failed()
+    jni.popFrame()
+    ok
+}
+
+// ------------------------------------------------------------------ iOS and macOS
+
+static var APPLE_READY: Bool = false
+static var MSG_FN: Int = 0
+static var SEL_STATUS: Int = 0
+/// a block that does nothing (the request calls that need one: the status is read after)
+static var NOOP_BLOCK: Int = 0
+/// blocks that note the notification status (UNAuthorizationStatus; -1 while waiting)
+static var NOTE_SETTINGS_BLOCK: Int = 0
+static var NOTE_ANSWER_BLOCK: Int = 0
+static var NOTE_STATUS: Int = -1
+static var LOCATION: Int = 0
+static var CONTACTS: Int = 0
+
+// The blocks run on a queue of the system's: they only store a number (no allocation).
+unsafe fun blockNothing(block: Int, a: Int, b: Int) {}
+
+unsafe fun blockNoteSettings(block: Int, settings: Int) {
+    NOTE_STATUS = if settings == 0 { 1 } else { mem.call[Int](MSG_FN, settings, SEL_STATUS) }
+}
+
+unsafe fun blockNoteAnswer(block: Int, granted: Int, error: Int) {
+    NOTE_STATUS = if granted & 255 != 0 { 2 } else { 1 }
+}
+
+/// A global block (it is never copied or freed) whose body is `invoke`.
+unsafe fun globalBlock(invoke: Int) -> Int {
+    let desc = mem.transmute[Int](host.cCalloc(2, 8))
+    // Block_descriptor: reserved, size
+    mem.ptr[Int](desc + 8).write(32)
+    let b = mem.transmute[Int](host.cCalloc(4, 8))
+    mem.ptr[Int](b).write(host.sym(-2, "_NSConcreteGlobalBlock"))
+    // flags: BLOCK_IS_GLOBAL
+    mem.ptr[Int32](b + 8).write(Int32(1 << 28))
+    mem.ptr[Int](b + 16).write(invoke)
+    mem.ptr[Int](b + 24).write(desc)
+    b
+}
+
+@cfg("macos")
+unsafe fun setupApple() {
+    if APPLE_READY {
+        return
+    }
+    APPLE_READY = true
+    let fw = "/System/Library/Frameworks"
+    oc.setup(["{fw}/Foundation.framework/Foundation", "{fw}/AVFoundation.framework/AVFoundation", "{fw}/Photos.framework/Photos", "{fw}/Contacts.framework/Contacts", "{fw}/CoreLocation.framework/CoreLocation", "{fw}/UserNotifications.framework/UserNotifications"])
+    MSG_FN = host.sym(host.open("/usr/lib/libobjc.A.dylib"), "objc_msgSend")
+    SEL_STATUS = oc.sel("authorizationStatus")
+    NOOP_BLOCK = globalBlock(mem.transmute[Int](mem.fn_addr(blockNothing)))
+    NOTE_SETTINGS_BLOCK = globalBlock(mem.transmute[Int](mem.fn_addr(blockNoteSettings)))
+    NOTE_ANSWER_BLOCK = globalBlock(mem.transmute[Int](mem.fn_addr(blockNoteAnswer)))
+}
+
+/// The location manager, kept: asking through one that is let go shows nothing.
+@cfg("macos")
+unsafe fun locationManager() -> Int {
+    if LOCATION == 0 {
+        LOCATION = oc.send0(oc.send0(oc.cls("CLLocationManager"), oc.sel("alloc")), oc.sel("init"))
+    }
+    LOCATION
+}
+
+@cfg("macos")
+unsafe fun contactStore() -> Int {
+    if CONTACTS == 0 {
+        CONTACTS = oc.send0(oc.send0(oc.cls("CNContactStore"), oc.sel("alloc")), oc.sel("init"))
+    }
+    CONTACTS
+}
+
+/// Whether the program is an app with a bundle id: the notification center needs one.
+@cfg("macos")
+unsafe fun bundled() -> Bool = oc.send0(oc.send0(oc.cls("NSBundle"), oc.sel("mainBundle")), oc.sel("bundleIdentifier")) != 0
+
+/// `vide` and `soun`: the values of AVMediaTypeVideo and AVMediaTypeAudio.
+@cfg("macos")
+unsafe fun mediaType(kind: String) -> Int = oc.nsString(if kind == "camera" { "vide" } else { "soun" })
+
+/// The status the system keeps for `kind`, as its own number.
+@cfg("macos")
+unsafe fun appleRaw(kind: String) -> Int {
+    setupApple()
+    if kind == "camera" || kind == "microphone" {
+        return oc.send1(oc.cls("AVCaptureDevice"), oc.sel("authorizationStatusForMediaType:"), mediaType(kind))
+    }
+    if kind == "photos" {
+        // PHAccessLevelReadWrite
+        return oc.send1(oc.cls("PHPhotoLibrary"), oc.sel("authorizationStatusForAccessLevel:"), 2)
+    }
+    if kind == "contacts" {
+        // CNEntityTypeContacts
+        return oc.send1(oc.cls("CNContactStore"), oc.sel("authorizationStatusForEntityType:"), 0)
+    }
+    if kind == "location" {
+        return oc.send0(locationManager(), SEL_STATUS)
+    }
+    // notifications: read through a completion handler, waited for (it runs on another queue)
+    if !bundled() {
+        return 1
+    }
+    NOTE_STATUS = -1
+    let center = oc.send0(oc.cls("UNUserNotificationCenter"), oc.sel("currentNotificationCenter"))
+    oc.send1(center, oc.sel("getNotificationSettingsWithCompletionHandler:"), NOTE_SETTINGS_BLOCK)
+    let until = host.nanos() + 500000000
+    while NOTE_STATUS == -1 && host.nanos() < until {
+        mem.call[Int](host.sym(-2, "usleep"), 1000)
+    }
+    if NOTE_STATUS == -1 { 0 } else { NOTE_STATUS }
+}
+
+/// Every one of them numbers "not determined" 0 and "restricted" 1. Then camera, microphone,
+/// photos and contacts: 2 denied, 3 authorized, 4 limited; location: 2 denied, 3 always,
+/// 4 when in use; notifications: 1 denied, 2 authorized, 3 provisional, 4 ephemeral.
+public fun appleStatus(kind: String, raw: Int) -> String {
+    if raw == 0 {
+        return "ask"
+    }
+    if kind == "notifications" {
+        return if raw >= 2 { "granted" } else { "blocked" }
+    }
+    if raw >= 3 { "granted" } else { "blocked" }
+}
+
+@cfg("macos")
+unsafe fun platformStatus(kind: String) -> String = appleStatus(kind, appleRaw(kind))
+
+@cfg("macos")
+unsafe fun platformAsk(kind: String, now: String) -> Int {
+    setupApple()
+    if kind == "camera" || kind == "microphone" {
+        oc.send2(oc.cls("AVCaptureDevice"), oc.sel("requestAccessForMediaType:completionHandler:"), mediaType(kind), NOOP_BLOCK)
+    } else if kind == "photos" {
+        oc.send2(oc.cls("PHPhotoLibrary"), oc.sel("requestAuthorizationForAccessLevel:handler:"), 2, NOOP_BLOCK)
+    } else if kind == "contacts" {
+        oc.send2(contactStore(), oc.sel("requestAccessForEntityType:completionHandler:"), 0, NOOP_BLOCK)
+    } else if kind == "location" {
+        oc.send0(locationManager(), oc.sel("requestWhenInUseAuthorization"))
+    } else if kind == "notifications" && bundled() {
+        NOTE_STATUS = -1
+        let center = oc.send0(oc.cls("UNUserNotificationCenter"), oc.sel("currentNotificationCenter"))
+        // alert, sound and badge
+        oc.send2(center, oc.sel("requestAuthorizationWithOptions:completionHandler:"), 7, NOTE_ANSWER_BLOCK)
+    }
+    0
+}
+
+/// Answered once the status is no longer "not determined" (the notification answer is
+/// noted by its block: reading the status again would wait each frame).
+@cfg("macos")
+unsafe fun platformAnswered(kind: String, start: Int) -> Bool {
+    if kind == "notifications" {
+        return NOTE_STATUS != -1 || !bundled()
+    }
+    appleRaw(kind) != 0
+}
+
+@cfg("ios")
+unsafe fun platformSettings() -> Bool = openurl.open("app-settings:")
+
+@cfg("macos")
+@cfg("!ios")
+unsafe fun platformSettings() -> Bool = openurl.open("x-apple.systempreferences:com.apple.preference.security?Privacy")
+
+// ------------------------------------------------------------------ elsewhere
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformStatus(kind: String) -> String = "granted"
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformAsk(kind: String, now: String) -> Int = 0
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformAnswered(kind: String, start: Int) -> Bool = true
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformSettings() -> Bool = false

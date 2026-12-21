@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Permissions at run time**: `ui.permission(kind)` and `ui.askPermission(kind) { status -> }`
+  for camera, microphone, location, photos, contacts and notifications (`granted`, `ask`,
+  `denied`, `blocked`), `ui.openAppSettings()`. Android: `checkSelfPermission`,
+  `requestPermissions`, the answer read when the activity resumes; iOS and macOS: the
+  frameworks' own status and request calls (AVFoundation, Photos, Contacts, CoreLocation,
+  UserNotifications). The app tool's `[app.permissions]` writes the manifest entries and the
+  Info.plist usage reasons. `permissions.useFake()` keeps tests off the system. Not yet run on
+  a phone.
 - **Deep links**: a link's first part names a screen (`route`): `helpdesk://note/7` and
   `https://help.example.com/note/7` open `note` with `7` (`ui.linkRoute`, `nav.openLink`);
   `nav.onLink { url -> }` sees each link first. The link that opens the app comes from the

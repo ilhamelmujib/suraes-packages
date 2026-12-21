@@ -233,7 +233,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 
 1. Open a URL, share sheet, clipboard on the phones, haptics. (Written: `openUrl`, `share`,
    `copyText`/`pastedText`, `haptic`; to be run on the phones.)
-2. Permissions at run time.
+2. Permissions at run time. (Written: `permission`, `askPermission`, `openAppSettings`,
+   `[app.permissions]`; to be run on the phones.)
 3. Local notifications, then push (APNs, FCM).
 4. Photo picker and camera.
 5. Deep links (universal links, app links), state restoration. (Written: `openLink`,
