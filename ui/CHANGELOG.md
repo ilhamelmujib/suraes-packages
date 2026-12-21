@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Sliders**: `ui.slider(value, min:, max:, step:)` and `ui.rangeSlider(low, high, …)`: drag a
+  knob or tap the track (a range slider moves the knob nearer the finger). A `Drag` now says
+  where the finger is in the view (`x`, `y`) and the view's size (`w`, `h`), and a tap that
+  does not move comes to a `draggable` as the phase "tap".
+- **Menus**: `ui.dropdown(options, selected)` (a box that opens a menu of its options under it;
+  `select` is a word of the language), `ui.menuButton(options)` (three dots by default) and
+  `ui.contextMenu(child, options)` (a long press opens it at the finger). The runtime opens,
+  places (kept on screen, above the box when there is no room under it) and closes the menu;
+  the app only gets the index picked.
+- **Tooltips**: `ui.tooltip(child, message)` shows the message over the view on a long press
+  for two seconds; the view's own tap stays, and a screen reader says the message with it.
+- **Action sheets**: `ui.actionSheet(options, title:, destructive:)` from the bottom with
+  Cancel.
+- **Snackbars**: `ui.snackbar(message, action:, onAction:, seconds:)` at the bottom of the
+  screen; taps elsewhere go on to the screen (and screen readers read both), and after its
+  time it calls `onDismiss` once.
+- **Links**: `ui.link(text, url)` and `ui.openUrl(url)` open the browser, or the app for
+  `mailto:` and `tel:`, on iOS (`UIApplication.openURL`), Android (an `ACTION_VIEW` intent)
+  and macOS (`NSWorkspace`). Built for all three, not yet run on a device.
+- Chips are 40 points tall, to hit with a finger.
 - **Form inputs**: `ui.radio` and `ui.radioGroup` (one of several), `ui.segmented` (one of a
   few, side by side), `ui.stepper` (minus and plus round a number, dimmed at its ends) and
   `ui.chip` (picked with a tick, or taken away with a cross; put several in a `wrap`). Each

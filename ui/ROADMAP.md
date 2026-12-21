@@ -101,10 +101,10 @@ plan below): done, W1 to W4.
 | button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | done |
 | `iconButton` | a tappable icon | IconButton / IconButton / Button(Image) | done |
 | `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | done |
-| `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | W2 |
-| context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | W2 |
+| `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | done: `menuButton`, and the menu under `dropdown` |
+| context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | done: `contextMenu` (at the finger) |
 | swipe actions | actions behind a row, swipe to dismiss | Dismissible / SwipeToDismissBox / swipeActions | done: `swipeable` dismisses, `swipeActions` opens on buttons |
-| `link` | text that opens a URL | (Text + url_launcher) / LinkAnnotation / Link | W2 |
+| `link` | text that opens a URL | (Text + url_launcher) / LinkAnnotation / Link | done: `link`, `openUrl` (iOS, Android, macOS; not yet run on a device) |
 | share button | opens the system share sheet | (share_plus) / (Intent) / ShareLink | phase 2 |
 
 ### Input
@@ -116,9 +116,9 @@ plan below): done, W1 to W4.
 | `toggle` | switch | Switch / Switch / Toggle | done |
 | `radio` | one of several | Radio / RadioButton / Picker(.radioGroup) | done: `radio`, `radioGroup` |
 | `segmented` | one of a few, side by side | SegmentedButton / SegmentedButton / Picker(.segmented) | done |
-| `slider`, range slider | a value on a track | Slider, RangeSlider / Slider, RangeSlider / Slider | W2 |
+| `slider`, range slider | a value on a track | Slider, RangeSlider / Slider, RangeSlider / Slider | done: `slider`, `rangeSlider` |
 | `stepper` | minus and plus around a number | (custom) / (custom) / Stepper | done |
-| `select` | pick one from a list that drops down | DropdownButton, DropdownMenu / ExposedDropdownMenuBox / Picker(.menu) | W2 |
+| `select` | pick one from a list that drops down | DropdownButton, DropdownMenu / ExposedDropdownMenuBox / Picker(.menu) | done: `dropdown` (`select` is a word of the language) |
 | `datePicker`, `timePicker` | calendar and clock | showDatePicker, showTimePicker / DatePicker, TimePicker / DatePicker | W2 |
 | `searchBar` | a search field with suggestions | SearchBar, SearchAnchor / SearchBar / searchable | W2 |
 | `autocomplete` | a field that suggests as you type | Autocomplete / (ExposedDropdownMenu) / searchSuggestions | W2 |
@@ -134,9 +134,9 @@ plan below): done, W1 to W4.
 | `spinner` | indeterminate progress | CircularProgressIndicator / CircularProgressIndicator / ProgressView | done |
 | `progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | done |
 | `toast` | a short message | SnackBar / Snackbar / (custom) | done |
-| snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | W2 |
+| snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | done: `snackbar` |
 | `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | done: `skeleton`, `skeletonItem` (still grey, no shimmer yet) |
-| `tooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | W2 |
+| `tooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | done: on a long press |
 | `gauge` | a value on a dial | (package) / (custom) / Gauge | W4 |
 | empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | done: `emptyState`, `errorState` |
 
@@ -152,7 +152,7 @@ plan below): done, W1 to W4.
 | `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | W3 |
 | `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | W3 |
 | full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | W3 |
-| confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | W2 |
+| confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | done: `actionSheet` |
 | `expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | done (opens with a slide; closes at once) |
 | `wizard` | numbered steps | Stepper / (custom) / (custom) | W3 |
 | deep links, state restoration | open a screen from a link; come back after the app was killed | go_router, RestorationMixin / deepLinks, rememberSaveable / onOpenURL, SceneStorage | phase 2 |
@@ -262,7 +262,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 49 | 0 | 11 | 13 | 7 | 3 |
+| 57 | 0 | 3 | 13 | 7 | 3 |
 
 ## Sources
 
