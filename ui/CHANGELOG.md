@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Finishing touches**: `skeleton` shimmers (a light sweeping over every placeholder of
+  the screen together; `shimmer=false` keeps it still). `colorMixer` picks any colour (a
+  saturation and brightness square over a hue bar, the code beside it), with `hsvOf` and
+  `hexOfHsv`. `drawerSwipe` lets a swipe in from the left edge open a drawer (the edge goes
+  back a screen where the navigator can). `reorderableList` scrolls the scroll view it is in
+  when a row is dragged near its top or bottom, and a screen reader moves rows with the
+  handles ("Reorder row 3": activate to pick up, then "Move here" on another). `lineChart`
+  and `barChart` take `picked` and `onPick`: a finger reads them, with a line down and a box
+  of values. `list(headers:)` pins section headers in a lazy list, built even when far above
+  the view. A `carousel` or `pages` snaps after a trackpad or wheel scroll too. Not run on a
+  device yet: the drawer swipe and the screen-reader moves.
 - **Views apps are made of (W5)**: `chatView` and `ChatMessage` (bubbles, the user's own on
   the right, names over the first of a run, a line for each day; it opens at the newest
   message and stays there as messages come, unless scrolled up), `chatComposer` (a field up

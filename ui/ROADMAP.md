@@ -74,7 +74,7 @@ plan below): done, W1 to W5.
 | `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | done: `grid` (fixed or adaptive) and `lazyGrid` (fixed columns) |
 | horizontal `list` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `hscroll`, and the lazy `hlist` (items of one width) |
 | `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | done |
-| sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | done: `stickyHeader` (in a `scroll`; not yet in a lazy `list`) |
+| sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | done: `stickyHeader` in a `scroll`, `list(headers:)` in a lazy list |
 | `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | done, with `pageDots` |
 | `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | done (one at a time when narrower than `minWidth`) |
 
@@ -87,7 +87,7 @@ plan below): done, W1 to W5.
 | `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | done: `opacity`, and `transform` (move, scale, rotate; taps follow it) |
 | `icon` | an icon from a bundled icon font (Material Symbols, Apache 2.0) | Icon / Icon / Image(systemName:) | done: 126 icons; `tools/icons/make.py` adds more |
 | `divider` | a thin line | Divider / HorizontalDivider / Divider | done |
-| `card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered; raised with shadows later) |
+| `card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered, or raised with `shadow`) |
 | `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |
 | `badge` | a count or dot on an icon | Badge / Badge / badge() | done |
 | theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | done: colour roles, light and dark, accent, system text size, text styles |
@@ -125,7 +125,7 @@ plan below): done, W1 to W5.
 | `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | done: `chip` (pick, tick, remove); put them in a `wrap` |
 | `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | done |
 | validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | done: `formField` shows an error (red edge, text) or help under a field; the checks are the app's |
-| `colorPicker` | pick a color | (package) / (custom) / ColorPicker | done (swatches; no free hue picker yet) |
+| `colorPicker` | pick a color | (package) / (custom) / ColorPicker | done: swatches, and `colorMixer` for any colour |
 | `rating` | stars to give a score | (package) / (custom) / (custom) | done: `rating` (tap or slide), `stars` shows halves |
 | `pinField` | a one-time code or PIN in boxes | (package) / (custom) / (custom) | done (digits only by default, dots with `secure`, `onComplete`) |
 | `tagsField` | tags typed into one box | (InputChip in a field) / (custom) / (TextField tokens, macOS) | done (comma or return adds, the cross removes) |
@@ -150,7 +150,7 @@ plan below): done, W1 to W5.
 | `progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | done |
 | `toast` | a short message | SnackBar / Snackbar / (custom) | done |
 | snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | done: `snackbar` |
-| `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | done: `skeleton`, `skeletonItem` (still grey, no shimmer yet) |
+| `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | done: `skeleton`, `skeletonItem` (with a shimmer) |
 | `tooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | done: on a long press |
 | `gauge` | a value on a dial | (package) / (custom) / Gauge | done |
 | empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | done: `emptyState`, `errorState` |
@@ -164,7 +164,7 @@ plan below): done, W1 to W5.
 | `dialog`, `sheet` | over the screen | AlertDialog, showModalBottomSheet / AlertDialog, ModalBottomSheet / alert, sheet | done |
 | tabs with a stack each | each tab its own navigator | (nested Navigator) / (nested NavHost) / TabView + NavigationStack | done: `tabNavigator` |
 | large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | done: `largeTitleScreen` (the large title scrolls under the bar, whose small title fades in) |
-| `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | done (opened by the app; no edge swipe yet) |
+| `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | done (opened by the app, or by a swipe from the left edge with `drawerSwipe`) |
 | `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | done |
 | full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | done: `fullScreenSheet`, `popover` |
 | confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | done: `actionSheet` |
@@ -178,14 +178,14 @@ plan below): done, W1 to W5.
 |---|---|---|---|
 | pull to refresh | `onRefresh` on `scroll` and `list` | RefreshIndicator / PullToRefreshBox / refreshable | done |
 | `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
-| reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `reorderableList` (by a handle; no scrolling at the edges or screen-reader moves yet) |
+| reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `reorderableList` (by a handle; scrolls at the edges; a screen reader moves rows with the handles) |
 | infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `list(onEnd:)` |
 | `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `richText` (bold, sizes, colours, highlight, underline, strikethrough, links; no italic face; links not yet reachable one by one with a screen reader), `selectableText` (copies all of it; no range selection yet), clipboard on all three systems |
 | `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | done (emphasis shown plain, pictures as their description) |
 | `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | done (sorts numbers as numbers; built whole, not lazily) |
-| `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `lineChart`, `barChart`, `pieChart` (no touch to read a value yet) |
+| `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `lineChart`, `barChart` (a finger reads them with `onPick`), `pieChart` |
 | `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | done (pinch, pan when zoomed, double tap; on devices once tested) |
-| `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch, not yet after a trackpad scroll) |
+| `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch or a trackpad scroll) |
 
 ### Motion and gestures
 
