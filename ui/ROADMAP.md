@@ -67,7 +67,7 @@ plan below): done, W1 to W4.
 |---|---|---|---|
 | `column`, `row`, `spacer`, flex, gap, padding | one above the other, side by side | Column, Row / Column, Row / VStack, HStack | done |
 | `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
-| `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | W1 |
+| `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done by alignment and margin (`positioned`); free x, y offsets still to come |
 | `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | W1 |
 | row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | partial: stretch and center; top, bottom and baseline W1 |
 | `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | W1 |
@@ -100,7 +100,7 @@ plan below): done, W1 to W4.
 | `button` | text button, filled with `bg` | TextButton, FilledButton / Button / Button | done |
 | button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | done |
 | `iconButton` | a tappable icon | IconButton / IconButton / Button(Image) | done |
-| `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | W1 |
+| `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | done |
 | `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | W2 |
 | context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | W2 |
 | swipe actions | actions behind a row, swipe to dismiss (`swipeable` dismisses; buttons to tap behind a row are still to come) | Dismissible / SwipeToDismissBox / swipeActions | W1 |
@@ -224,7 +224,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem` and borders are done; `fab` waits for `stack`).
+   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab` and borders are done).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

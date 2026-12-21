@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Layers**: `ui.stack(layers, flex:)` puts views one over the other, the last on top, as
+  big as the biggest; a tap goes to the top layer under the finger.
+  `ui.positioned(child, align:, margin:)` keeps a layer at its own size at a side or corner
+  (topLeft … bottomRight, or center). A list scrolling under a pinned layer repaints right.
+- **Floating action button**: `ui.fab(icon, label, text:)`: a filled, rounded square 56
+  points across, or a wider one with text, to pin over a screen with `stack` and `positioned`.
 - **Button styles**: `ui.button` takes `style` ("text", the default and the look it had;
   "filled"; "tonal"; "outlined"), `icon` (shown before the text) and `enabled` (false: dimmed,
   taps and screen readers' presses do nothing, read as "unavailable"), and `radius`.
