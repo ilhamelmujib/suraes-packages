@@ -256,7 +256,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 2. An MCP server for the running app: run, tap, type, screenshot, read the accessibility tree,
    hot reload.
 3. One typed API from a suraes server to a suraes app: helpdesk and helpdesk-mobile sharing
-   their types.
+   their types. (Done: examples/helpdesk-api holds the types and a typed client with a
+   swappable transport; the server's tests run the app's client against the server.)
 4. Widgets W3: navigation for tablets and desktops, pages, carousels, shared elements.
    (Done: W3 is complete.)
 

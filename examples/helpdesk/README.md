@@ -157,6 +157,8 @@ The load was split evenly across the two instances (9,215 and 9,245 messages). T
 ## API
 
 Everything is under `/api`. Bodies and answers are JSON, and errors look like `{"error": "…"}`.
+The types are [helpdesk-api](../helpdesk-api)'s, which also has a typed client for them (the
+mobile app uses it, and `tests/flow_test.sur` runs it against this server).
 
 | Method | Path | Who | |
 |---|---|---|---|

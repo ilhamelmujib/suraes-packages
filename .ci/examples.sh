@@ -22,12 +22,27 @@ if [ $# -eq 0 ]; then
     set -- $(for d in examples/*/; do [ -f "$d/suraes.toml" ] && printf '%s ' "$(basename "$d")"; done)
 fi
 
+# Compiles the example in the current folder; a library (src/lib.sur and no main.sur) is
+# checked without a `main`, its tests use it.
+check_example() {
+    if [ -f src/main.sur ] || [ ! -f src/lib.sur ]; then
+        "$SURAES" check
+        return
+    fi
+    o=$("$SURAES" check src/lib.sur 2>&1) && return 0
+    case $o in
+        *"has no \`fun main()\`"*) return 0 ;;
+    esac
+    printf '%s\n' "$o"
+    return 1
+}
+
 failed=0
 for ex in "$@"; do
     echo "== examples/$ex"
     dir="$ROOT/examples/$ex"
     [ -f "$dir/README.md" ] || { echo "$ex: README.md is missing"; failed=1; }
-    out=$(cd "$dir" && "$SURAES" check 2>&1) || {
+    out=$(cd "$dir" && check_example 2>&1) || {
         case $out in
             *"needs suraes"*)
                 echo "skip  $ex: $(printf '%s' "$out" | grep -m1 'needs suraes')"

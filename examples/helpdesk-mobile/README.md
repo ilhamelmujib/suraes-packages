@@ -16,8 +16,10 @@ resolve. The same code also runs in a macOS window.
 - **Kept between runs:** the server and the e-mail go in `ui.storage()`, and the session token
   in `ui.secureStorage()` (the iOS Keychain, the Android Keystore), so the next start opens the
   inbox; **Sign out** forgets the session.
-- **The API client** (`src/api.sur`) is plain `std.http` and `std.json`, with the server's
-  `{"error": …}` turned into a sentence for the person.
+- **The API client** is [helpdesk-api](../helpdesk-api): the same types the server answers
+  with, so a change to the API that the app does not follow is a compile error. The server's
+  `{"error": …}` comes back as a sentence for the person. `src/api.sur` holds the inbox's
+  two-step work (answer, then read again).
 
 ## Run it
 
@@ -46,8 +48,8 @@ permissions = ["INTERNET"]
 ```
 src/main.sur       the app: the first screen in a navigator
 src/screens.sur    sign in, inbox, conversation
-src/api.sur        the helpdesk's HTTP API
-tests/api_test.sur reading the server's answers
+src/api.sur        answer or resolve, then read again (through helpdesk-api)
+tests/api_test.sur that work against a pretend server
 ```
 
 ## Limits
