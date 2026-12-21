@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Buttons behind a row**: `ui.swipeActions(row, actions, actionWidth:)`: swiped left, the
+  row opens on its buttons and stays open; a tap on one runs it, a touch anywhere else closes
+  the row, and a short swipe closes it again. A row grabbed again goes on from where it is.
+- **Lazy sideways list**: `ui.hlist(count, itemWidth:, height:, gap:, padding:) { i -> … }`
+  builds, lays out and paints only the items in view and a few more, however many there are.
+- **Layers at a place of their own**: `positioned(child, x:, y:)` puts a stack layer that many
+  points from its left or top edge.
 - **Transforms**: `ui.transform(child, dx:, dy:, scale:)` paints a view moved and scaled about
   its middle without changing the layout around it, for motion with `animated` (a card that
   slides in, a button that shrinks while held). Taps and screen readers still find it where

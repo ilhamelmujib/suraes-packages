@@ -67,12 +67,12 @@ plan below): done, W1 to W4.
 |---|---|---|---|
 | `column`, `row`, `spacer`, flex, gap, padding | one above the other, side by side | Column, Row / Column, Row / VStack, HStack | done |
 | `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
-| `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done by alignment and margin (`positioned`); free x, y offsets still to come |
+| `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done: layers placed by alignment and margin, or at an x, y of their own (`positioned`) |
 | `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | W1 |
 | row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | partial: stretch, center, top and bottom; baseline W1 |
 | `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | done |
 | `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | `grid` done (fixed or adaptive); the lazy grid W1 |
-| horizontal `list` | sideways scrolling rows (carousels of cards); `hscroll` is done, a lazy one is still to come | ListView horizontal / LazyRow / ScrollView(.horizontal) | W1 |
+| horizontal `list` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `hscroll`, and the lazy `hlist` (items of one width) |
 | `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | W1 |
 | sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | W3 |
 | `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | W3 |
@@ -103,7 +103,7 @@ plan below): done, W1 to W4.
 | `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | done |
 | `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | W2 |
 | context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | W2 |
-| swipe actions | actions behind a row, swipe to dismiss (`swipeable` dismisses; buttons to tap behind a row are still to come) | Dismissible / SwipeToDismissBox / swipeActions | W1 |
+| swipe actions | actions behind a row, swipe to dismiss | Dismissible / SwipeToDismissBox / swipeActions | done: `swipeable` dismisses, `swipeActions` opens on buttons |
 | `link` | text that opens a URL | (Text + url_launcher) / LinkAnnotation / Link | W2 |
 | share button | opens the system share sheet | (share_plus) / (Intent) / ShareLink | phase 2 |
 
@@ -214,7 +214,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
 3. Animations: animated values, enter and leave transitions (dialogs, sheets, the switch) (done;
    enter and leave for any view is in W1).
 4. Gestures: long press, swipe to dismiss, horizontal drag and scrolling (done; a lazy sideways
-   list and buttons behind a swiped row are in W1).
+   list and buttons behind a swiped row are done in W1).
 5. Theming: light and dark mode, the system's text size (done: colour roles and light/dark
    pairs, `ui.theme`, `ui.accentColor`, live changes on all three platforms; text styles done in
    W1).
