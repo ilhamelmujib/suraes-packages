@@ -105,7 +105,7 @@ plan below): done, W1 to W4.
 | context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | done: `contextMenu` (at the finger) |
 | swipe actions | actions behind a row, swipe to dismiss | Dismissible / SwipeToDismissBox / swipeActions | done: `swipeable` dismisses, `swipeActions` opens on buttons |
 | `link` | text that opens a URL | (Text + url_launcher) / LinkAnnotation / Link | done: `link`, `openUrl` (iOS, Android, macOS; not yet run on a device) |
-| share button | opens the system share sheet | (share_plus) / (Intent) / ShareLink | phase 2 |
+| share button | opens the system share sheet | (share_plus) / (Intent) / ShareLink | done: `shareButton`, `share` (not yet run on a phone) |
 
 ### Input
 
@@ -182,7 +182,7 @@ plan below): done, W1 to W4.
 | long press, double tap | more gestures (`pressable`) | GestureDetector / combinedClickable / onLongPressGesture | done |
 | drag | move things with a finger (`draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
 | pinch, rotate | two fingers | ScaleGestureDetector / transformable / MagnifyGesture, RotateGesture | done: `pinchable` (two fingers on Android and iOS, the trackpad on macOS; not yet run on a device) |
-| haptics | a tap felt | HapticFeedback / HapticFeedback / sensoryFeedback | phase 2 |
+| haptics | a tap felt | HapticFeedback / HapticFeedback / sensoryFeedback | done: `haptic` (not yet run on a phone) |
 
 ### Out of scope
 
@@ -231,7 +231,8 @@ The things whose absence a user notices in the first minute, and the hot reload 
 
 Each platform API is a suraes function calling the OS, tested on both phones.
 
-1. Open a URL, share sheet, clipboard on the phones, haptics.
+1. Open a URL, share sheet, clipboard on the phones, haptics. (Written: `openUrl`, `share`,
+   `copyText`/`pastedText`, `haptic`; to be run on the phones.)
 2. Permissions at run time.
 3. Local notifications, then push (APNs, FCM).
 4. Photo picker and camera.
@@ -264,7 +265,7 @@ Rows of the catalog (a row may hold several related widgets):
 
 | Done | W1 | W2 | W3 | W4 | With the platform APIs (phase 2) |
 |---|---|---|---|---|---|
-| 80 | 0 | 0 | 0 | 0 | 3 |
+| 82 | 0 | 0 | 0 | 0 | 1 |
 
 ## Sources
 

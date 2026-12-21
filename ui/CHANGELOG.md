@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Share sheet**: `ui.share(text, subject:)` and `ui.shareButton(text)`: `UIActivityViewController`
+  on iOS (a popover from the view on an iPad), an `ACTION_SEND` chooser on Android,
+  `NSSharingServicePicker` on macOS. Not yet run on a phone.
+- **Haptics**: `ui.haptic(kind)`: light, medium, heavy, selection, success, warning, error;
+  the iOS feedback generators, `View.performHapticFeedback` on Android (Android 11's CONFIRM
+  and REJECT, with older ones before it), `NSHapticFeedbackManager` on a Mac. Not yet run on
+  a phone.
+- `device.recordOnly()` notes shares and haptics instead of doing them, for tests.
 - **Rich text**: `ui.richText(spans)` with `ui.span(text, bold:, size:, color:, bg:, underline:,
   strike:, link:)`: spans of several styles wrapped as one text, a line's words on a shared
   bottom; a tapped link goes to `onLink` (opened outside the app by default). A screen reader
