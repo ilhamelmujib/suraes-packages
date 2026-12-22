@@ -657,8 +657,9 @@ median, at 3x (`frames_frosted_scroll`), under the 3 ms of the line above. Then 
 Pickers screen (`tests/wheel_test.sur`, `tests/pickers_test.sur`). Then `animateChanges`
 (`tests/motion_test.sur`), which finishes part A. Part B: `reduceMotion` read on the three
 platforms, with fades in place of slides and no shimmer (`tests/reducemotion_test.sur`).
-**Still open:** the rest of part B (`announce`, hover and cursors, shortcuts, keyboard
-navigation); none of it seen on a simulator, an emulator, a phone or by hand
+Then hover, cursors, `hoverable`, tooltips on rest (macOS) and `announce` with spoken
+snackbars and toasts, in the gallery's Pointer screen (`tests/hover_test.sur`). **Still
+open:** shortcuts and keyboard navigation; the pointer on an iPad and on Android; none of it seen on a simulator, an emulator, a phone or by hand
 on a Mac. A `clip` of any other shape (a path) is not offered; the wheel is offered to a screen
 reader as its rows, not as one adjustable control.
 

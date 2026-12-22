@@ -235,13 +235,13 @@ weights 100 to 900, italics) and letter spacing; gradients of many colours, at a
 round, clipping to a shape, blurred views and frosted glass (`linearGradient`, `radialGradient`,
 `clip`, `blurred`, `frosted`), a wheel picker and a range of days (`wheelPicker`,
 `dateRangeField`, with earliest and latest days), and rows that slide when a list changes
-(`animateChanges`), and less motion when the system asks for it (`reduceMotion`); headless
-only. Still to do:
+(`animateChanges`), less motion when the system asks for it (`reduceMotion`), the mouse pointer
+on a Mac (hover, cursors, `hoverable`, tooltips on rest) and words said aloud (`announce`);
+headless only. Still to do:
 
 | What it is | Flutter / Compose / React Native |
 |---|---|
-| mouse hover, cursors, keyboard shortcuts, moving through every control with the keyboard | MouseRegion, Shortcuts, FocusTraversalGroup / hoverable, onKeyEvent / (Pressable hover) |
-| saying a change aloud | SemanticsService / (platform), liveRegion / AccessibilityInfo |
+| keyboard shortcuts, moving through every control with the keyboard; the pointer on an iPad and on Android | Shortcuts, FocusTraversalGroup / onKeyEvent / (Pressable hover) |
 
 ### W8: services of the phone
 

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **The mouse pointer, and words said aloud (WP-21, part B).** On a Mac the control under the
+  pointer shows it (a lighter shade than a press), the pointer takes the shape of what it is
+  over (a hand on what a click presses, an I-beam on fields, an open hand on what is dragged,
+  or a view's own with `ui.pointer(child, shape)`), `ui.hoverable(child) { inside -> }` hears it
+  come and go, and a tooltip opens when the pointer rests on its control for 0.6 seconds and
+  stays while it does (`Ui.hover(x, y)`, `Ui.cursor()`; an `NSTrackingArea` and `NSCursor`).
+  `ui.announce(text)` has VoiceOver or TalkBack say something now
+  (`UIAccessibilityPostNotification`, `NSAccessibilityAnnouncementRequested`,
+  `View.announceForAccessibility`), and snackbars and toasts are said as they come. The
+  gallery has a Pointer screen. Verified headless 22 December 2026 (`tests/hover_test.sur`, 4
+  tests; one more each in `tests/device_test.sur` and `tests/menus_test.sur`); builds for
+  macOS, iOS and Android. Not verified: the cursor and the spoken words on a real Mac, phone,
+  simulator or emulator. Not done: the iPad pointer (`UIPointerInteraction`) and Android mouse
+  hover and pointer icons; `announceForAccessibility` is deprecated from Android 16 (it still
+  speaks).
 - **Less motion when the system asks (WP-21, part B).** `ui.reduceMotion()` says whether Reduce
   Motion is on (iOS: `UIAccessibilityIsReduceMotionEnabled` and its notification; macOS:
   `accessibilityDisplayShouldReduceMotion`, read at launch, on a change of appearance and on
