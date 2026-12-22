@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Lists that move smoothly (WP-21, part A).** `ui.animateChanges(container, time)` follows the
+  children with a `key`: one whose place changed slides from where it was (caught halfway, from
+  where it shows, with no jump), a new one fades in, and one taken out fades out where it was,
+  taking no taps, while the container stays. In a lazy list only moves show (rows come and go
+  as it scrolls); nothing moves when the window changes size, or in a `reorderableList` while a
+  row is dragged. Repainting during the slide matches a full repaint. The gallery's Pickers
+  screen shuffles a list. Verified headless 22 December 2026 (`tests/motion_test.sur`, 6
+  tests). Not verified: on a phone, a simulator, an emulator or by hand; with reduced motion
+  (part B), it still slides.
+
 - **A wheel picker and a range of days (WP-21, part A).** `ui.wheelPicker(options, selected,
   rows, itemHeight)` turns up and down under a band in the middle and comes to rest with a row in
   it (a drag held still, a fling that goes on, a mouse wheel that stops, a tap on a row), never
