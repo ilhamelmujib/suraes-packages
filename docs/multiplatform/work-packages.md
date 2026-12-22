@@ -35,7 +35,7 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-18](#wp-18-android-callbacks-and-push) | Android callbacks and push | after 1.0 | L | 07 | **decision 4** | not started |
 | [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** | not started |
 | [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** | not started |
-| [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | started: part A done (headless); part B not started |
+| [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | started: parts A and B written (headless); by hand on a Mac, the pointer on iPad and Android open |
 | [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | | not started |
 
 ---
@@ -643,10 +643,10 @@ Two commits; each can be done without the other. The rest of W7 is finished.
 | `announce(text)` | notification 1008 with the text on iOS; `NSAccessibilityAnnouncementRequestedNotification`; `announceForAccessibility` through JNI. Toasts and form errors use it |
 
 **Done when.**
-- [ ] Every item meets the roadmap's definition of a finished widget, and has a page in the gallery.
-- [ ] Damage tests: a change repaints its own area, and fails when the fix is taken out.
-- [ ] `frosted` over a scrolling list, headless: 3 ms a frame or less for a bar of 390 × 90 points.
-- [ ] The gallery can be used from start to end without a mouse on a Mac.
+- [x] Every item meets the roadmap's definition of a finished widget, and has a page in the gallery (written and headless).
+- [ ] Damage tests: a change repaints its own area, and fails when the fix is taken out (each compares with a full repaint; not yet checked by taking the fix out).
+- [x] `frosted` over a scrolling list, headless: 3 ms a frame or less for a bar of 390 × 90 points (2.4 ms).
+- [ ] The gallery can be used from start to end without a mouse on a Mac (headless with a gallery-shaped app; not yet by hand).
 
 **Status, 22 December 2026.** Part A, first half, written and headless: gradients (stops, an
 angle, round; one table of 256 colours), `clip` (rounded corners or an oval, smooth edge,
@@ -658,8 +658,11 @@ Pickers screen (`tests/wheel_test.sur`, `tests/pickers_test.sur`). Then `animate
 (`tests/motion_test.sur`), which finishes part A. Part B: `reduceMotion` read on the three
 platforms, with fades in place of slides and no shimmer (`tests/reducemotion_test.sur`).
 Then hover, cursors, `hoverable`, tooltips on rest (macOS) and `announce` with spoken
-snackbars and toasts, in the gallery's Pointer screen (`tests/hover_test.sur`). **Still
-open:** shortcuts and keyboard navigation; the pointer on an iPad and on Android; none of it seen on a simulator, an emulator, a phone or by hand
+snackbars and toasts, in the gallery's Pointer screen (`tests/hover_test.sur`). Then
+`shortcut`, Tab through every control with a ring, Space and Return, arrows in groups and on
+sliders, Escape, keys on an iPad and Android keyboard, form errors said aloud
+(`tests/keyboard_test.sur`, with a gallery-shaped app used by keys alone). **WP-21 is written
+and headless.** **Still open:** the pointer on an iPad and on Android; none of it seen on a simulator, an emulator, a phone or by hand
 on a Mac. A `clip` of any other shape (a path) is not offered; the wheel is offered to a screen
 reader as its rows, not as one adjustable control.
 

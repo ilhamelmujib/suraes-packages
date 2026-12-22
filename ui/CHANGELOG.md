@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **The keyboard everywhere, and shortcuts (WP-21, part B; WP-21 is written).** `Ui.key(name,
+  mods)` takes a hardware keyboard's keys on all three platforms (a Mac's `keyDown:`, an iPad
+  keyboard's `pressesBegan:` with `UIKey`, Android's key events; names and modifiers in
+  `keys.sur`). Tab and Shift-Tab go through every control, not only fields, with an accent ring
+  round the one the keyboard is on (a click or a touch takes the ring away); Space and Return
+  press it; the arrows move within its row or column (the segments of `segmented`, a set of
+  radios) or change a slider (`Node.onAdjust`); Escape closes a menu or a dialog, or goes back;
+  without a ring the arrows, the page keys, Home and End scroll. `ui.shortcut("cmd+s") { }` is a
+  node that takes no room: the dialog on top's shortcuts win, and with Command, Ctrl or Option
+  they work while a field is typed in ("cmd" is Ctrl on Android). Form errors are said by the
+  screen reader when they come, and the app bar's back arrow is read as "Back". The gallery's
+  Pointer screen has a shortcut and says how to go without a mouse. Verified headless 22
+  December 2026 (`tests/keyboard_test.sur`, 9 tests, one of them a gallery-shaped app used with
+  keys alone; one more in `tests/menus_test.sur`); builds for macOS, iOS and Android; frames
+  and paint benchmarks within the gate. Not verified: keys typed on a real Mac, iPad or
+  Android keyboard, or the gallery by hand without a mouse. While a field is typed in on an
+  iPad, only Tab leaves it (other keys go to the field).
+- **Size.** WP-21 (gradients, blur and frosted glass, the wheel picker and day ranges, moving
+  lists, less motion, the pointer, spoken words, shortcuts and the keyboard) makes the todo
+  example's macOS library 6,091,488 bytes, 5.8% more than the 5,759,664 of the baseline.
 - **The mouse pointer, and words said aloud (WP-21, part B).** On a Mac the control under the
   pointer shows it (a lighter shade than a press), the pointer takes the shape of what it is
   over (a hand on what a click presses, an I-beam on fields, an open hand on what is dragged,

@@ -236,12 +236,12 @@ round, clipping to a shape, blurred views and frosted glass (`linearGradient`, `
 `clip`, `blurred`, `frosted`), a wheel picker and a range of days (`wheelPicker`,
 `dateRangeField`, with earliest and latest days), and rows that slide when a list changes
 (`animateChanges`), less motion when the system asks for it (`reduceMotion`), the mouse pointer
-on a Mac (hover, cursors, `hoverable`, tooltips on rest) and words said aloud (`announce`);
-headless only. Still to do:
+on a Mac (hover, cursors, `hoverable`, tooltips on rest), words said aloud (`announce`),
+shortcuts and the keyboard through every control; headless only. Still to do:
 
 | What it is | Flutter / Compose / React Native |
 |---|---|
-| keyboard shortcuts, moving through every control with the keyboard; the pointer on an iPad and on Android | Shortcuts, FocusTraversalGroup / onKeyEvent / (Pressable hover) |
+| the pointer on an iPad and on Android (hover, pointer icons) | MouseRegion / pointerHoverIcon / Pressable hover |
 
 ### W8: services of the phone
 
