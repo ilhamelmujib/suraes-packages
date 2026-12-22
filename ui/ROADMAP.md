@@ -283,6 +283,18 @@ one-line right-to-left fields by the bidi order; helpdesk-mobile in English, Ind
 Arabic; sideways rows and menus from the right; the caret in multi-line fields. Still to do:
 the checks by eye (the gallery mirrored, a native reader on the Arabic screens).
 
+### W10: Indic scripts and mixed directions in rich text
+
+| What it is | Flutter / Compose / React Native |
+|---|---|
+| Devanagari shaped as HarfBuzz shapes it; then the other Indic scripts | HarfBuzz in each |
+| bidi across the spans of `richText` | (the platform's text engine) |
+
+Done (headless): Devanagari (`indic.sur`), the same glyphs and positions as `hb-shape` for 120
+texts in Noto Sans Devanagari and in Kohinoor, and Devanagari in the system's fonts. Next:
+bidi across the spans of `richText`; then Bengali, Gurmukhi, Gujarati, Tamil and the others
+on the same shaper.
+
 Still out of scope: a web view, maps, video, and home screen widgets (written in Swift and
 Kotlin by the others too).
 
@@ -373,8 +385,8 @@ Each platform API is a suraes function calling the OS, tested on both phones.
 1. Widgets W4: rich and selectable text, Markdown, tables, charts, free drawing. (Done: W4 is
    complete.)
 2. Right-to-left and complex scripts (Arabic, Indic). (Arabic and Hebrew done: bidi, GSUB,
-   GPOS marks, as HarfBuzz shapes them. Next: Indic shaping, a mirrored layout for
-   right-to-left apps, the caret in right-to-left fields.)
+   GPOS marks, as HarfBuzz shapes them; the mirrored layout and the caret (W9); Devanagari
+   (W10). Next: the other Indic scripts.)
 3. Windows and Linux windows; then the web.
 4. Pictures and emoji: colour emoji from the system's font, GIF and WebP (animated too),
    SVG, photos turned upright by their EXIF orientation. (Done: WebP gives libwebp's pixels

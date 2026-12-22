@@ -689,7 +689,7 @@ reader as its rows, not as one adjustable control.
 | numbers, money, dates; the first day of the week | yes | tables from CLDR for the languages an app names, so others cost nothing. `dateField` starts on Monday for everyone today |
 | layout from the right | yes | rows, padding, back arrows, swipes and progress mirrored by one flag in `layout.sur`, not in each widget |
 | the caret in right-to-left fields | yes | places by the bidi order; arrows move as they look |
-| Indic scripts | after | Devanagari first in `shape.sur`, compared with `hb-shape` glyph for glyph, as Arabic was |
+| Indic scripts | after | Devanagari first in `shape.sur`, compared with `hb-shape` glyph for glyph, as Arabic was. Devanagari done (W10, `indic.sur`) |
 | bidi across the spans of `richText` | after | |
 
 **Status, 22 December 2026.** Written: the system's language and region (`ui/src/lang.sur`;
@@ -705,7 +705,7 @@ asked; `dateField` starts on the region's first day. Then layout from the right:
 a way turn (`tests/mirror_test.sur`); `hscroll`, menus and `drawing` are not mirrored yet.
 Then the caret in one-line fields by the bidi order (`tests/caret_test.sur`), and
 `examples/helpdesk-mobile` in English, Indonesian and Arabic (`assets/texts/`, its
-`tests/languages_test.sur`); the gallery's System screen switches to Arabic. Then `hscroll`, `hlist` and menus from the right (`node.acrossShift`). Then the caret in multi-line fields, line by line. **Still open:** the done-when boxes, which need a
+`tests/languages_test.sur`); the gallery's System screen switches to Arabic. Then `hscroll`, `hlist` and menus from the right (`node.acrossShift`). Then the caret in multi-line fields, line by line. After 1.0, begun (W10): Devanagari, glyph for glyph as `hb-shape` for 120 texts (`tests/indic_test.sur`). **Still open:** the done-when boxes, which need a
 phone (the language changed in the system's settings), eyes on the mirrored gallery, and a
 native reader.
 

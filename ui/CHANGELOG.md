@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Indic scripts, part 1 (W10, WP-22): Devanagari shaped as HarfBuzz shapes it.**
+  `src/indic.sur` is an Indic shaper after HarfBuzz's: text is cut into syllables by HarfBuzz's
+  grammar (broken ones get a dotted circle), the base consonant is found from the font's own
+  forms, reph, half, below and post-base forms are marked, pre-base matras and the reph are
+  moved, and the font's `dev2` (or `deva`) features run syllable by syllable (`shape.sur`
+  learned to keep a lookup inside a syllable). Zero width joiners and non-joiners keep their
+  meaning and draw nothing. The system's fonts now include Devanagari (Kohinoor on macOS and
+  iOS, Noto Sans Devanagari on Android and Linux), and fallback fonts are mapped, not read
+  into memory. Verified headless 22 December 2026: 120 texts (conjuncts, reph, matras, nukta,
+  joiners, broken clusters, sentences) give HarfBuzz 15.2.0's glyphs and positions exactly in
+  Noto Sans Devanagari Regular and Bold (`tests/indic_test.sur`, data from
+  `tools/devanagari/make.py`; the fonts are in `fonts/`, OFL), and in Apple's Kohinoor on this
+  Mac (checked once, not in the suite); Hindi text measured through `systemText` on macOS; builds
+  for macOS, iOS and Android; the benchmark gate passes. Not verified: the iOS path of
+  Kohinoor is a guess; Android's Devanagari font is variable and is read at its default
+  weight; nothing was looked at on a device or by a Hindi reader. Bengali, Tamil and the
+  other Indic scripts are not shaped yet.
+
 - **Languages, part 3d (W9, WP-22): the caret in multi-line right-to-left text.** In a
   multi-line field each line is placed as a text of its own: it starts at the right when it is
   written from the right (or the views are), and its carets go by the bidi order
