@@ -7,11 +7,13 @@ server side of a connection, on its own or behind the [web](../web) package.
 - A peer that breaks the protocol gets the close code RFC 6455 names (1002, 1007, 1009).
 - One task receives while others send: frames go out whole.
 - `wss://` through `std.tls` (TLS 1.3 and 1.2): no OpenSSL.
+- `websocket.live`: a connection that stays open for apps, with reconnects, a heartbeat and
+  a queue for what is sent while it is down.
 
 ## Install
 
 ```sh
-suraes add websocket            # or websocket@0.2.2
+suraes add websocket            # or websocket@0.3.0
 ```
 
 websocket 0.2 needs suraes 0.4. With suraes 0.3, use websocket 0.1.0:
@@ -38,6 +40,42 @@ fun main() -> Result[(), Error] {
 
 `receive()` returns `nil` once the peer has closed the connection. `receive(timeout=5.0)` gives
 `err(.timeout)` when nothing came in time, and the connection stays open.
+
+## Staying connected
+
+An app wants one connection that is there whenever the network is. `websocket.live` connects,
+and connects again after the connection fails or is lost: it waits `minDelay` after a failure,
+twice that after the next, up to `maxDelay`, half of each wait random, so that many clients
+do not come back together. What is sent while it is down waits in a queue (up to `maxQueued`
+messages) and goes out once it is open again. After `heartbeat` seconds of silence it sends a
+ping, and after twice that it drops the connection and connects again.
+
+```suraes
+import pkg.websocket
+
+fun main() {
+    let live = websocket.live("wss://chat.example.com/socket", headers=[("Authorization", "Bearer …")])
+    let _ = live.send("hello")              // queued until it is open
+    while let some(e) = live.events.receive() {
+        when e {
+            .connecting(n) -> print("connecting, attempt {n}")
+            .opened -> {
+                let _ = live.send("join #general")   // what each new connection needs
+            }
+            .message(.text(t)) -> print(t)
+            .message(.binary(b)) -> print("{b.count} bytes")
+            .waiting(n, s, why) -> print("attempt {n} in {s} s: {why}")
+            .closed -> break
+        }
+    }
+}
+```
+
+`live.status()` says where it is (`.connecting`, `.open`, `.waiting`, `.closed`). Call
+`live.retryNow()` when the app comes to the front or the network comes back,
+`live.setHeaders(…)` when a token changes (the next attempt uses it), and `live.close()` to stop
+for good: the events end with `.closed`. `send` returns false once it is closed or when the
+queue is full.
 
 ## Server, with web
 
@@ -94,10 +132,18 @@ server chooses none of them: pass the ones you speak in `protocols=`.
 | `ws.ping(data)` | send a ping |
 | `ws.close(code, reason, wait)` | the close handshake |
 | `ws.isOpen()`, `ws.closeCode()`, `ws.closeReason()`, `ws.subprotocol` | |
+| `ws.lastHeard()`, `ws.abort()` | when the last frame came (`time.now()` seconds); drop the connection without a close frame |
+| `live(url, headers, protocols, timeout, minDelay, maxDelay, heartbeat, maxQueued, tlsRoots, capacity)` | a connection that stays open (`Live`) |
+| `live.events` | a `Channel[Event]`: `.connecting(attempt)`, `.opened`, `.message(m)`, `.waiting(attempt, seconds, reason)`, `.closed` |
+| `live.send(text)`, `live.sendBytes(data)`, `live.sendMessage(m)`, `live.queued()` | send now or queue |
+| `live.status()`, `live.retryNow()`, `live.setHeaders(h)`, `live.close()` | |
 
 ## Limits
 
 - No extensions yet (permessage-deflate is planned); a server that picks one is refused.
 - A fragmented text message is checked for UTF-8 once it is whole, not frame by frame.
+- `Live` notices a connection the server closed as soon as the close arrives with suraes
+  0.7 and later; with older compilers a close that comes together with the last message may
+  be noticed only at the next heartbeat.
 - `close()` waits for the peer's close frame itself: call it from the task that receives, or
   once that task has stopped.

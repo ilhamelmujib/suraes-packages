@@ -20,7 +20,9 @@ import std.crypto
 import std.net
 import std.tls
 import std.task
-import std.task.{Mutex, Atomic}
+import std.task.{Mutex, Atomic, Channel}
+import std.time
+import std.random.{Rng}
 import std.x509
 import b64
 
@@ -615,6 +617,19 @@ public class WebSocket {
     let rd: Mutex[Reader]
     /// 0 open, 1 a close frame was sent, 2 closed
     let state: Atomic[Int]
+    /// when a frame last came (any frame, pongs too), in milliseconds; 0: none yet
+    heard: Atomic[Int] = Atomic(0)
+
+    /// When the last frame came from the peer (a message, a ping or a pong), as
+    /// `time.now()` seconds; 0 before any.
+    public fun lastHeard() -> Double = Double(self.heard.load()) / 1000.0
+
+    /// Ends the connection at once, without the close handshake (for a peer that stopped
+    /// answering): a task waiting in [receive] gets `nil` or an error.
+    public fun abort() {
+        self.state.store(2)
+        self.conn.shutdown()
+    }
 
     /// Sends a text message.
     public fun send(text: String) -> Result[(), WebSocketError] = self.frame(TEXT, text.bytes())
@@ -670,6 +685,7 @@ public class WebSocket {
                 continue
             }
             let op = r.op
+            self.heard.store(Int(time.now() * 1000.0))
             if op == PING {
                 let data = r.buf[r.from:r.to]
                 // a pong after our close frame is not allowed; the close reply is coming
@@ -947,4 +963,275 @@ public class WebSocket {
             }
         }
     }
+}
+
+// ---------- staying connected ----------
+
+const LIVE_CONNECTING = 0
+const LIVE_OPEN = 1
+const LIVE_WAITING = 2
+const LIVE_CLOSED = 3
+
+/// What a [Live] connection is doing.
+public enum Status {
+    /// opening the connection
+    connecting
+    /// open: messages go out at once
+    open
+    /// waiting before the next attempt
+    waiting
+    /// closed for good ([Live.close])
+    closed
+}
+
+/// What happened to a [Live] connection, in order; read them from [Live.events].
+public enum Event {
+    /// An attempt to connect starts (1 is the first since the last time it was open).
+    connecting(attempt: Int)
+    /// The connection is open, and the messages queued while it was not have been sent.
+    /// Send here what a new connection needs (joining rooms, subscribing again).
+    opened
+    /// A message came.
+    message(m: Message)
+    /// The connection failed or was lost; attempt number `attempt` starts in `seconds`.
+    waiting(attempt: Int, seconds: Double, reason: String)
+    /// [Live.close] was called; no more events come and the channel is closed.
+    closed
+}
+
+/// A WebSocket that stays connected: it connects again when the connection fails or is
+/// lost, waiting longer after each failure (exponential, with jitter, up to `maxDelay`), and
+/// sooner after [retryNow]; it pings the server when nothing has come for `heartbeat`
+/// seconds and drops a connection that stays silent for two of them (a phone's network can
+/// lose a connection without a word). Messages sent while it is not open wait in a queue
+/// (at most `maxQueued`) and go out when it opens. Everything that happens comes as an
+/// [Event] on [events]. Shared by tasks: one task reads the events, any task sends.
+///
+///     let chat = websocket.live("wss://example.com/chat", headers=[("Authorization", "Bearer {token}")])
+///     chat.send("hello")                 // now, or when it connects
+///     while let some(e) = chat.events.receive() {
+///         when e {
+///             .opened -> chat.send("join lobby")
+///             .message(m) -> show(m)
+///             .waiting(n, s, why) -> showOffline(s)
+///             else -> {}
+///         }
+///     }
+public class Live {
+    let target: String
+    let protocols: [String]
+    let timeout: Double
+    let minDelay: Double
+    let maxDelay: Double
+    let heartbeat: Double
+    let maxQueued: Int
+    let roots: [x509.Cert]
+    /// What happened, in order. Read it from one task; it is closed after `closed`.
+    public let events: Channel[Event]
+    let hdr: Mutex[[(String, String)]]
+    let stopping: Atomic[Bool]
+    let now: Atomic[Bool]
+    let state: Atomic[Int]
+    let current: Mutex[WebSocket?]
+    let outbox: Mutex[[Message]]
+
+    /// What it is doing now.
+    public fun status() -> Status {
+        let s = self.state.load()
+        if s == LIVE_CONNECTING {
+            return Status.connecting
+        }
+        if s == LIVE_OPEN {
+            return Status.open
+        }
+        if s == LIVE_WAITING { Status.waiting } else { Status.closed }
+    }
+
+    /// Sends a text message now, or queues it for when the connection opens.
+    ///
+    /// @return false when it was closed, or the queue is full (the message is dropped)
+    public fun send(text: String) -> Bool = self.sendMessage(Message.text(text))
+
+    /// Sends a binary message now, or queues it (see [send]).
+    public fun sendBytes(data: [UInt8]) -> Bool = self.sendMessage(Message.binary(data))
+
+    /// Sends `m` now, or queues it (see [send]).
+    public fun sendMessage(m: Message) -> Bool {
+        if self.stopping.load() {
+            return false
+        }
+        loop {
+            // decided under the queue's lock, so that nothing is queued after the queue was
+            // sent on opening
+            let queued = self.outbox.with { inout q ->
+                if self.state.load() == LIVE_OPEN {
+                    0
+                } else if q.count >= self.maxQueued {
+                    -1
+                } else {
+                    q.append(m)
+                    1
+                }
+            }
+            if queued != 0 {
+                return queued == 1
+            }
+            let ws = self.current.get()
+            if let some(w) = ws {
+                if let ok(_) = w.sendMessage(m) {
+                    return true
+                }
+            }
+            // it failed on the way out: the reader will notice; wait for the next connection
+            self.state.store(LIVE_WAITING)
+        }
+    }
+
+    /// How many messages wait for the connection.
+    public fun queued() -> Int = self.outbox.with { q -> q.count }
+
+    /// The headers sent from the next attempt on (a new token, say).
+    public fun setHeaders(headers: [(String, String)]) {
+        self.hdr.with { inout h -> h = headers }
+    }
+
+    /// Ends the wait and tries again now (when the app comes back to the front, or the
+    /// network is back).
+    public fun retryNow() {
+        self.now.store(true)
+    }
+
+    /// Closes the connection for good; `closed` is the last event.
+    public fun close() {
+        self.stopping.store(true)
+        let ws = self.current.get()
+        if let some(w) = ws {
+            let _ = w.close(wait=1.0)
+        }
+    }
+
+    /// The wait before attempt `n`: `minDelay` before the first two, then doubling up to `maxDelay`,
+    /// half of it fixed and half random, so that many clients do not come back together.
+    fun delayFor(n: Int, inout rng: Rng) -> Double {
+        var d = self.minDelay
+        var k = 2
+        while k < n && d < self.maxDelay {
+            d *= 2.0
+            k += 1
+        }
+        d = d.min(self.maxDelay)
+        d / 2.0 + rng.uniform(0.0, d / 2.0)
+    }
+
+    fun run() {
+        var rng = Rng()
+        // the number of the next attempt
+        var attempt = 1
+        var reason = ""
+        while !self.stopping.load() {
+            self.state.store(LIVE_CONNECTING)
+            self.events.send(Event.connecting(attempt=attempt))
+            let hs = self.hdr.get()
+            when connect(self.target, headers=hs, protocols=self.protocols, timeout=self.timeout, tlsRoots=self.roots) {
+                ok(ws) -> {
+                    ws.heard.store(Int(time.now() * 1000.0))
+                    self.current.with { inout c -> c = some(ws) }
+                    if self.stopping.load() {
+                        let _ = ws.close(wait=1.0)
+                        break
+                    }
+                    let pending = self.outbox.with { inout q ->
+                        self.state.store(LIVE_OPEN)
+                        let p = q
+                        q = []
+                        p
+                    }
+                    var left: [Message] = []
+                    for m in pending {
+                        if left.isEmpty {
+                            if let err(_) = ws.sendMessage(m) {
+                                left.append(m)
+                            }
+                        } else {
+                            left.append(m)
+                        }
+                    }
+                    if !left.isEmpty {
+                        self.outbox.with { inout q -> q = left + q }
+                    }
+                    self.events.send(Event.opened)
+                    reason = self.pump(ws)
+                    self.current.with { inout c -> c = nil }
+                    self.state.store(LIVE_WAITING)
+                    // it was open: start again from the shortest wait
+                    attempt = 1
+                }
+                err(e) -> {
+                    reason = e.message()
+                    attempt += 1
+                }
+            }
+            if self.stopping.load() {
+                break
+            }
+            let wait = self.delayFor(attempt, &rng)
+            self.state.store(LIVE_WAITING)
+            self.events.send(Event.waiting(attempt=attempt, seconds=wait, reason=reason))
+            let until = time.now() + wait
+            while time.now() < until && !self.stopping.load() && !self.now.load() {
+                time.sleep(0.05.min(until - time.now()).max(0.0))
+            }
+            if self.now.load() {
+                self.now.store(false)
+                attempt = 1
+            }
+        }
+        self.state.store(LIVE_CLOSED)
+        self.events.send(Event.closed)
+        self.events.close()
+    }
+
+    /// Reads messages until the connection ends: why it ended.
+    fun pump(ws: WebSocket) -> String {
+        loop {
+            when ws.receive(timeout=self.heartbeat) {
+                ok(some(m)) -> self.events.send(Event.message(m=m))
+                ok(nil) -> return "the server closed the connection ({ws.closeCode()})"
+                err(e) -> {
+                    if self.stopping.load() {
+                        return "closed"
+                    }
+                    when e {
+                        .timeout -> {
+                            if time.now() - ws.lastHeard() >= 2.0 * self.heartbeat {
+                                ws.abort()
+                                return "the server stopped answering"
+                            }
+                            let _ = ws.ping()
+                        }
+                        else -> return e.message()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Opens a [Live] WebSocket to `url` and keeps it open; it starts connecting at once.
+///
+/// @param headers request headers for each attempt (change them with [Live.setHeaders])
+/// @param timeout the most seconds one attempt may take
+/// @param minDelay the wait after the first failure, in seconds
+/// @param maxDelay the longest wait between attempts
+/// @param heartbeat seconds of silence before a ping; twice that, and the connection is dropped
+/// @param maxQueued how many messages may wait for the connection
+/// @param capacity how many events may wait to be read (the connection waits when they do)
+public fun live(url: String, headers: [(String, String)] = [], protocols: [String] = [], timeout: Double = 10.0,
+    minDelay: Double = 0.5, maxDelay: Double = 30.0, heartbeat: Double = 25.0, maxQueued: Int = 100,
+    tlsRoots: [x509.Cert] = [], capacity: Int = 256) -> Live {
+    let l = Live(target=url, protocols=protocols, timeout=timeout, minDelay=minDelay, maxDelay=maxDelay, heartbeat=heartbeat,
+        maxQueued=maxQueued, roots=tlsRoots, events=Channel[Event](capacity=capacity), hdr=Mutex(headers),
+        stopping=Atomic(false), now=Atomic(false), state=Atomic(LIVE_CONNECTING), current=Mutex(nil), outbox=Mutex([]))
+    let _ = task.spawnDetached { l.run() }
+    l
 }

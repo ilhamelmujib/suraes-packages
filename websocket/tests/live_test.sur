@@ -1,0 +1,212 @@
+// websocket.live: a WebSocket that stays connected (queue, reconnect, backoff, heartbeat).
+import std.net
+import std.task
+import std.time
+import lib as websocket
+import lib.{Event, Live}
+
+/// Where the blank line after an HTTP head starts, or -1.
+fun headAt(b: [UInt8]) -> Int {
+    var i = 0
+    while i + 3 < b.count {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Accepts one connection on `l` and does the handshake: the connection and the bytes after
+/// the request, or nil.
+fun acceptRaw(l: net.Listener) -> (net.Conn, [UInt8])? {
+    let ok(c) = l.accept() else { return nil }
+    c.setTimeout(5.0)
+    var got: [UInt8] = []
+    var end = -1
+    while end < 0 {
+        let n = c.readInto(&got).unwrapOr(0)
+        if n == 0 {
+            return nil
+        }
+        end = headAt(got)
+    }
+    let lines = (net.text(got, 0, end) ?? "").split("\r\n")
+    var h: [String: String] = [:]
+    for i in 1..<lines.count {
+        if let some(k) = lines[i].find(":") {
+            h[lines[i][:k].trim().lowercased()] = lines[i][k + 1:].trim()
+        }
+    }
+    let ok(hs) = websocket.handshake("GET", { n -> h.get(n.lowercased()) }) else { return nil }
+    var head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    for (k, v) in hs.headers {
+        head += "{k}: {v}\r\n"
+    }
+    let _ = c.writeText("{head}\r\n")
+    some((c, got[end + 4:]))
+}
+
+/// Accepts one connection and gives its server side.
+fun acceptOne(l: net.Listener) -> websocket.WebSocket? {
+    let some((c, rest)) = acceptRaw(l) else { return nil }
+    some(websocket.server(c, rest=rest))
+}
+
+/// Echoes one message, then drops the connection without a close frame.
+fun echoOnceThenDrop(l: net.Listener) {
+    let some(ws) = acceptOne(l) else { return }
+    if let ok(some(m)) = ws.receive(timeout=5.0) {
+        let _ = ws.sendMessage(m)
+    }
+    ws.abort()
+}
+
+/// Echoes until the client closes.
+fun echoAll(l: net.Listener) {
+    let some(ws) = acceptOne(l) else { return }
+    loop {
+        when ws.receive(timeout=10.0) {
+            ok(some(m)) -> {
+                let _ = ws.sendMessage(m)
+            }
+            _ -> return
+        }
+    }
+}
+
+/// Takes the handshake, then reads and never answers (pings go unanswered) until the client goes.
+fun silent(l: net.Listener) {
+    let some((c, _)) = acceptRaw(l) else { return }
+    c.setTimeout(10.0)
+    var sink: [UInt8] = []
+    loop {
+        let n = c.readInto(&sink).unwrapOr(0)
+        if n == 0 {
+            return
+        }
+        sink = []
+    }
+}
+
+/// The next event, said in words ("" when none came in 5 seconds).
+fun next(live: Live) -> String = when live.events.receive(timeout=5.0) {
+    some(e) -> when e {
+        .connecting(n) -> "connecting {n}"
+        .opened -> "opened"
+        .message(m) -> when m {
+            .text(t) -> "message {t}"
+            .binary(b) -> "bytes {b.count}"
+        }
+        .waiting(_, _, _) -> "waiting"
+        .closed -> "closed"
+    }
+    nil -> ""
+}
+
+/// Reads events until one starts with `prefix`: it, or "" if the events ended first.
+fun until(live: Live, prefix: String) -> String {
+    loop {
+        let e = next(live)
+        if e == "" || e.startsWith(prefix) {
+            return e
+        }
+    }
+}
+
+/// Reads the rest of the events after `close`: true once the channel is closed.
+fun drain(live: Live) -> Bool {
+    loop {
+        let e = live.events.receive(timeout=5.0)
+        if e == nil {
+            return live.events.isClosed()
+        }
+    }
+}
+
+@test
+fun queuesReconnectsAndCloses() -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    scope {
+        spawn {
+            echoOnceThenDrop(l)
+            echoAll(l)
+        }
+        let live = websocket.live("ws://{l.address}/chat", minDelay=0.05, maxDelay=0.2, heartbeat=5.0, timeout=2.0)
+        // sent before it is open: it waits in the queue
+        assert(live.send("early"))
+        assertEq(until(live, "opened"), "opened")
+        assertEq(until(live, "message"), "message early")
+        // the server drops the connection: it waits, then connects again
+        assertEq(until(live, "waiting"), "waiting")
+        assertEq(until(live, "connecting"), "connecting 1")
+        assertEq(until(live, "opened"), "opened")
+        assert(live.send("again"))
+        assertEq(until(live, "message"), "message again")
+        assertEq(live.queued(), 0)
+        live.close()
+        assert(drain(live))
+        assert(!live.send("late"))
+    }
+    ok(())
+}
+
+@test
+fun waitsLongerAfterEachFailureAndRetriesNow() -> Result[(), Error] {
+    // a port nobody listens on any more
+    let dead = net.listen("127.0.0.1:0")?
+    let addr = dead.address
+    dead.close()
+    let live = websocket.live("ws://{addr}/", minDelay=0.02, maxDelay=0.1, timeout=1.0)
+    var waits: [Double] = []
+    while waits.count < 6 {
+        let some(e) = live.events.receive(timeout=5.0) else { break }
+        if let .waiting(_, s, _) = e {
+            waits.append(s)
+        }
+    }
+    assertEq(waits.count, 6)
+    // half fixed, half random: within (d/2, d] of the doubling wait (minDelay before attempt 2), up to maxDelay
+    assert(waits[0] <= 0.02 + 0.000001)
+    for w in waits {
+        assert(w <= 0.1 + 0.000001)
+    }
+    assert(waits[5] >= 0.05)
+    live.close()
+    assert(drain(live))
+
+    // a long wait, cut short by retryNow
+    let slow = websocket.live("ws://{addr}/", minDelay=20.0, maxDelay=20.0, timeout=1.0)
+    assertEq(until(slow, "waiting"), "waiting")
+    let t0 = time.now()
+    slow.retryNow()
+    assertEq(until(slow, "connecting"), "connecting 1")
+    assert(time.now() - t0 < 2.0)
+    slow.close()
+    assert(drain(slow))
+    ok(())
+}
+
+@test
+fun dropsAServerThatStopsAnswering() -> Result[(), Error] {
+    let l = net.listen("127.0.0.1:0")?
+    scope {
+        spawn silent(l)
+        let live = websocket.live("ws://{l.address}/", heartbeat=0.1, minDelay=0.05, maxDelay=0.1, timeout=0.5)
+        assertEq(until(live, "opened"), "opened")
+        let t0 = time.now()
+        var why = ""
+        loop {
+            let some(e) = live.events.receive(timeout=5.0) else { break }
+            if let .waiting(_, _, r) = e {
+                why = r
+                break
+            }
+        }
+        assertEq(why, "the server stopped answering")
+        assert(time.now() - t0 < 2.0)
+        live.close()
+        assert(drain(live))
+    }
+    ok(())
+}

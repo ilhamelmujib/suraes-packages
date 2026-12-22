@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0
+
+Works with suraes 0.4 to 0.7 (`suraes = ">=0.4, <0.8"`).
+
+- `websocket.live(url, …)`: a connection that stays open, for apps. It connects again after a
+  failure or a lost connection, waiting longer after each failure (from `minDelay`, doubling up
+  to `maxDelay`, half of each wait random); `retryNow()` cuts the wait short. Messages sent while
+  it is down wait in a queue (`maxQueued`) and go out once it is open again, before `.opened`.
+  A heartbeat pings after `heartbeat` seconds of silence and drops the connection after twice
+  that. Events (`.connecting`, `.opened`, `.message`, `.waiting`, `.closed`) come on
+  `live.events`; `setHeaders` changes the headers of the next attempt.
+- `ws.lastHeard()` (when the last frame came) and `ws.abort()` (drop the connection at once).
+- Checked: the package tests (reconnect with queue, backoff and `retryNow`, a server that stops
+  answering), `wss://` against two public echo servers on macOS and on the iOS simulator
+  (with the roots suraes bundles there), and `Live` over `wss://` on both.
+- Not checked: Android (emulator or phone), an iPhone, and a network that changes under a
+  running connection (Wi-Fi to cellular).
+- With suraes before 0.7, a server close that arrives together with the last message may be
+  noticed only at the next heartbeat (a runtime fix in suraes 0.7).
+
 ## 0.2.2
 
 - Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
