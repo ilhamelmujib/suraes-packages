@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Phone services, part 2 (W8, WP-14): files and saved passwords.** `ui.pickFile(types) { path
+  -> }` and `ui.saveFile(name, bytes) { at -> }` (`files.sur`): on iOS through
+  `UIDocumentPickerViewController` (a copy in the app's folders when opening; the file written
+  to the app's temporary folder and exported when saving), on macOS through `NSOpenPanel` and
+  `NSSavePanel`; on Android both answer "" for now (the system's pickers answer through an
+  activity result, which a NativeActivity never gets). `field(autofill:)` says what a field
+  holds ("username", "password", the default for a password field, "newPassword",
+  "oneTimeCode", "email", "name", "phone", "address", "postalCode"): the hidden iOS input gives
+  UIKit's `UITextContentType…` constant, Android's hidden `EditText` its autofill hint.
+  `helpdesk-mobile`'s sign-in marks its email as the username. Verified headless 22 December
+  2026 (two more tests in `tests/services_test.sur`); builds for macOS, iOS and Android.
+  Not verified: no panel or picker was opened (they need a person), and no password was
+  offered or saved on a phone; with one hidden input, iOS fills the field that has the focus,
+  not both at once.
 - **Phone services, part 1 (W8, WP-14).** `ui.deviceInfo()` (platform, model, system version,
   the app's version and build), `ui.battery()` (level and charging), `ui.network()` (online,
   and over wifi, cellular, ethernet or other) with `ui.networkChanges()`, `ui.keepScreenOn(on)`,
