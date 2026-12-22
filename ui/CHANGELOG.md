@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Languages, part 1 (W9, WP-22): the system's language and texts by language.**
+  `ui.locale()` gives the language and region in use (`tag`, `language`, `region`, `rtl`),
+  `ui.languages()` the user's languages in order, and `ui.setLanguage(tag)` lets an app choose
+  one ("" goes back to the system's). They come from `NSLocale` on iOS and macOS (read again
+  when the system says the locale changed) and from the configuration's `LocaleList` on
+  Android (read again with the other settings). A change builds, lays out and paints every
+  view again. `ui.t(key, args)` and `ui.tn(key, n, args)` give an app's texts from
+  `assets/texts/<tag>.txt` (lines `key = text`, `{name}` filled from `args`, plural forms as
+  `key.one`, `key.few`, `key.other` and the rest), in the first of the user's languages that has
+  a file, else the base language (English), else the key itself; `ui.useTexts(tag, content)`
+  gives them from code. Plurals follow CLDR's rules for whole numbers, written by hand for
+  English, Indonesian and the other languages with one form, Arabic, Hebrew, Russian,
+  Ukrainian, Polish, Czech, Slovak, French, Portuguese, Hindi and others like them. `suraes app`
+  refuses to package an app when a texts file lacks a key that `en.txt` (or the first file) has,
+  and names each missing key. Verified headless 22 December 2026 (`tests/i18n_test.sur`, six
+  tests; one more in `tools/app`); builds for macOS, iOS and Android; on this Mac a program read
+  en-ID with id-ID after it. Not verified: no language was changed while an app ran, on any
+  device or on this Mac; the plural rules were not generated from CLDR's data, and were checked
+  by the tests only for English, Indonesian, Japanese, Arabic, Russian, Polish, Czech and French; nothing is
+  mirrored yet for right-to-left languages.
+
 - **Recording sound (W8).** `ui.startRecording(path = "")` records from the microphone into an
   `.m4a` file (AAC, one channel, 44.1 kHz; by default in the app's cache folder) and returns
   its path; `ui.stopRecording()` finishes it. `AVAudioRecorder` (on iOS after setting the audio

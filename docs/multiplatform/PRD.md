@@ -35,8 +35,8 @@ piece of that work without having seen the project before, an AI agent included.
 | Work packages | Count | Which |
 |---|---|---|
 | done | 1 | WP-05 |
-| started | 11 | WP-01, 02, 06, 07, 10, 11, 13, 14, 15, 16, 21 |
-| not started | 10 | WP-03, 04, 08, 09, 12, 17 to 20, 22 |
+| started | 12 | WP-01, 02, 06, 07, 10, 11, 13, 14, 15, 16, 21, 22 |
+| not started | 9 | WP-03, 04, 08, 09, 12, 17 to 20 |
 
 **The next three steps**, in order:
 

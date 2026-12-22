@@ -274,6 +274,10 @@ orientation. Still to do, when an app needs them: contacts, calendar, printing.
 | numbers, money and dates as the region writes them; the week's first day in `dateField` | intl / (platform) / Intl |
 | rows from the right for right-to-left apps, the caret in right-to-left fields; Indic scripts | Directionality / LayoutDirection / I18nManager |
 
+Done (headless, and read on a Mac): the system's language and region, which rebuild the views
+when they change (`lang.sur`), and texts by language with plurals (`texts.sur`), checked by
+`suraes app`. Still to do: numbers, money and dates, the week's first day, mirroring, the caret.
+
 Still out of scope: a web view, maps, video, and home screen widgets (written in Swift and
 Kotlin by the others too).
 
@@ -386,7 +390,7 @@ Rows of the catalog (a row may hold several related widgets):
 |---|---|---|---|---|---|---|
 | 96 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-The rows of W6 to W9 are apart from these: W6 is done (8 of 8), W7 is started (4 of 9), W8 and W9 are not.
+The rows of W6 to W9 are apart from these: W6 is done (8 of 8), W7 is started (4 of 9), W8 and W9 are started.
 
 ## Sources
 
