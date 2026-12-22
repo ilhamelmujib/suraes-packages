@@ -251,7 +251,9 @@ subclasses stays out until there is a way without Java, as for the ones in phase
 Done (headless, and read on a Mac): the app going to the background and back (WP-13), the
 device and the app's version, the battery, online or not and over what, keeping the screen on,
 the status bar's style, asking for a review (`services.sur`), picking and saving a file on iOS
-and macOS (`files.sur`), and autofill for passwords and codes (`field(autofill:)`).
+and macOS (`files.sur`), autofill for passwords and codes (`field(autofill:)`), text read
+aloud and a sound played (`sound.sur`), the accelerometer, and locking the orientation. Still
+to do: recording sound, contacts, calendar, printing.
 
 | What it is | Flutter / React Native |
 |---|---|

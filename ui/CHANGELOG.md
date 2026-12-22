@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Phone services, part 3 (W8): speech, sound, motion, orientation.** `ui.speak(text,
+  language:, now:)` and `stopSpeaking()` (`AVSpeechSynthesizer`; Android's `TextToSpeech`, made
+  with no listener: what is said while the engine starts is tried again for five seconds),
+  `ui.playSound(path)` and `stopSound()` (`AVAudioPlayer`; `MediaPlayer`; files only, not
+  Android assets), `ui.motion()` and `stopMotion()` (the accelerometer in g as iOS gives it,
+  read when asked: CoreMotion with no handler; the NDK's `ASensorManager` queue on the main
+  looper, drained to its newest event; none on a Mac), and `ui.lockOrientation("portrait" |
+  "landscape" | "any")` (our iOS view controller's supported orientations;
+  `Activity.setRequestedOrientation`). None needs a permission. The gallery's System screen
+  reads aloud, locks portrait and shows the tilt. Verified headless 22 December 2026 (one more
+  test in `tests/services_test.sur`); builds for macOS, iOS and Android. Not verified: no
+  sound was made and no sensor read anywhere (this Mac has no accelerometer, and nothing was
+  read aloud on it); on Android a queue with no callback is assumed to keep its events until
+  they are read.
 - **Phone services, part 2 (W8, WP-14): files and saved passwords.** `ui.pickFile(types) { path
   -> }` and `ui.saveFile(name, bytes) { at -> }` (`files.sur`): on iOS through
   `UIDocumentPickerViewController` (a copy in the app's folders when opening; the file written

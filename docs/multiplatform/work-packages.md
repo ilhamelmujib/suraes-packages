@@ -503,8 +503,9 @@ screen on, the status bar's style, ask for a review; the gallery's System screen
 the model, system, battery and network were read for real. Then `pickFile` and `saveFile`
 (`files.sur`; iOS document picker, macOS panels; Android answers "" until WP-18) and
 `field(autofill:)` (iOS content types, Android autofill hints). **Still open:** files on
-Android, the device script, and everything on the phones; "after" rows (sound, speech,
-sensors, contacts, calendar, printing).
+Android, the device script, and everything on the phones. Of the "after" rows, speech, playing
+a sound, the accelerometer and locking the orientation are written too (`sound.sur`,
+`services.sur`); recording sound, contacts, calendar and printing are not.
 
 ---
 
