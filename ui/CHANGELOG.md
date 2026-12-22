@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Languages, part 2 (W9, WP-22): numbers, money, dates, times, the week's first day.**
+  `ui.formatNumber(x, decimals:)`, `ui.formatMoney(amount, currency)`, `ui.formatDate(day,
+  style:)` ("long", "short", "month"), `ui.formatTime("HH:MM")` and `ui.firstWeekday()`
+  (`formats.sur`) write them as the user's language and region do: the marks of numbers
+  (Spanish groups from five digits, Indian groups in English in India, Arabic-Indic digits in
+  Arabic outside the Maghreb), where the money symbol goes, the order of a date's parts and the
+  names of months, twelve or twenty-four hours. The tables are copied by hand from CLDR for
+  English, Indonesian, Malay, Arabic, Spanish, French, German, Portuguese, Japanese, Chinese and
+  Korean; other languages are written as English is. `tn` writes `{n}` the same way. The
+  calendars of `dateField`, `dateRangeField` and `calendar` start the week on the region's
+  first day (Sunday in the United States and Indonesia, Saturday in Egypt, Monday with no
+  region) and name the month, the weekdays and the days in the language; the fields show the
+  day picked as the language writes it, not as "YYYY-MM-DD". The system's language is now
+  read when the app starts rather than on the first question, so that tests are English with
+  no region on any machine. Verified headless 22 December 2026 (`tests/formats_test.sur`, five
+  tests; one more in `tests/pickers_test.sur`); builds for macOS, iOS and Android. Not verified:
+  the tables were not checked against CLDR's data or ICU's output by a program, only by reading;
+  rupiah are shown without cents (CLDR's cash digits), while ICU shows two; Arabic money and
+  dates have no marks of direction beyond those in the short date; no screen was looked at in
+  any of these languages.
+
 - **Languages, part 1 (W9, WP-22): the system's language and texts by language.**
   `ui.locale()` gives the language and region in use (`tag`, `language`, `region`, `rtl`),
   `ui.languages()` the user's languages in order, and `ui.setLanguage(tag)` lets an app choose
