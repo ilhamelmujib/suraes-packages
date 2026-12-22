@@ -280,8 +280,8 @@ when they change (`lang.sur`), and texts by language with plurals (`texts.sur`),
 starting on the region's first day (`formats.sur`, tables for eleven languages); the views
 mirrored for languages written from the right (one flag in `layout.sur`); the caret in
 one-line right-to-left fields by the bidi order; helpdesk-mobile in English, Indonesian and
-Arabic. Still to do: rows that scroll sideways and menus mirrored, the caret in multi-line
-fields, and the checks by eye (the gallery mirrored, a native reader on the Arabic screens).
+Arabic; sideways rows and menus from the right. Still to do: the caret in multi-line fields,
+and the checks by eye (the gallery mirrored, a native reader on the Arabic screens).
 
 Still out of scope: a web view, maps, video, and home screen widgets (written in Swift and
 Kotlin by the others too).

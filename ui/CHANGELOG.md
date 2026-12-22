@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Languages, part 3c (W9, WP-22): sideways rows and menus from the right.** Laid out from the
+  right, `hscroll` and the lazy `hlist` start at the right end of their content and scroll on
+  as the content moves right: a finger, a sideways wheel, a fling and the edge of a drag all go
+  that way, while the scroll offset an app reads (`scrollOf`) still counts from the start.
+  `node.acrossShift` turns it into how far the content is drawn moved, in painting, hit testing,
+  damage, accessibility and heroes; scrolling to a child counts from the right. A menu (a
+  dropdown, `menuButton`, a context menu) lines up with the right edge of what opened it, or
+  opens to the left of the finger. Verified headless 22 December 2026 (three more tests in
+  `tests/mirror_test.sur`; the menu test fails with the change taken out); builds for macOS,
+  iOS and Android; the benchmark gate passes. Not verified: snapping rows (`snap`) from the
+  right were not tested; nothing was looked at by eye or on a device.
+
 - **Languages, part 3b (W9, WP-22): the caret in right-to-left text, and helpdesk-mobile in
   three languages.** In a one-line field whose text has right-to-left characters, the caret
   goes by the bidi order (`font.Typeface.carets`: before a character is its leading edge,

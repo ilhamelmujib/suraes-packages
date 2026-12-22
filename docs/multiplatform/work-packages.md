@@ -36,7 +36,7 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** | not started |
 | [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** | not started |
 | [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | started: parts A and B written (headless); by hand on a Mac, the pointer on iPad and Android open |
-| [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | | started: every "yes" row written (headless; read on a Mac); `hscroll`, menus and the checks by eye open |
+| [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | | started: every "yes" row written (headless; read on a Mac); the checks by eye open |
 
 ---
 
@@ -705,8 +705,8 @@ asked; `dateField` starts on the region's first day. Then layout from the right:
 a way turn (`tests/mirror_test.sur`); `hscroll`, menus and `drawing` are not mirrored yet.
 Then the caret in one-line fields by the bidi order (`tests/caret_test.sur`), and
 `examples/helpdesk-mobile` in English, Indonesian and Arabic (`assets/texts/`, its
-`tests/languages_test.sur`); the gallery's System screen switches to Arabic. **Still open:**
-`hscroll` and menus mirrored; the caret in multi-line fields; the done-when boxes, which need a
+`tests/languages_test.sur`); the gallery's System screen switches to Arabic. Then `hscroll`, `hlist` and menus from the right (`node.acrossShift`). **Still open:** the
+caret in multi-line fields; the done-when boxes, which need a
 phone (the language changed in the system's settings), eyes on the mirrored gallery, and a
 native reader.
 
