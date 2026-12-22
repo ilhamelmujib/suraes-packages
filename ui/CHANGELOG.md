@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Review fixes (22 December 2026).** A minimized macOS window now counts as `"background"`
+  (no frames, no timer) and coming back from the Dock says `"active"` or `"inactive"` as the
+  application is; the executable folder that `ui.asset` uses on macOS and iOS is found by one
+  function that frees its buffers (the two copies leaked 4 KB each call); the mobile CI
+  workflow is skipped, not failed, until `SURAES_COMPILER_URL` and `SURAES_COMPILER_SHA256`
+  are set, and now passes them to the job. Verified: 42 test files (451 tests), the packager's
+  37, and `helpdesk-mobile` built for the iOS simulator and Android. Not verified: minimizing
+  by hand, and the workflow on GitHub (Actions are blocked by billing).
+
 - **Life cycle and resizing (WP-13).** `ui.onLifecycle { state -> }` (a node, like
   `interceptBack`: put it in the tree while it is needed) hears `"active"`, `"inactive"` and
   `"background"`; `ui.lifecycleState()` says where the app is. iOS calls it from the scene delegate's
