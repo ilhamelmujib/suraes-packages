@@ -64,6 +64,12 @@ drawing only: no display, no copy to the screen. Three runs, *quiet*.
 | A tap (both of its frames) | 0.79 to 0.80 ms | 0.80 to 0.82 | 0.86 to 0.88 |
 | Repainting the whole screen | 2.27 to 2.32 ms | 2.4 to 2.7 | 2.7 to 3.4 |
 
+**Frosted glass** (`frames_frosted_scroll` in `ui/bench/frames`, added 22 December 2026 for
+WP-21): a frosted bar of 390 × 90 points at 3x over a list of 200 rows scrolling 6 points a
+frame, the list's pixels slid and the bar blurred again each frame. Three runs of 300 frames,
+load average about 2: median 2.38 to 2.40 ms, p99 2.8 to 3.5 ms. The blur alone (`blurArea`,
+sigma 20 points): 1.5 ms, from 33 ms before it worked on a copy 8 times smaller.
+
 First frame 5.0 to 5.8 ms after loading the system's fonts in 1.5 to 2.1 ms. Peak memory of the
 program: 25.5 MB. The agent host with the todo app holds 19.9 MB.
 
@@ -117,6 +123,7 @@ place suraes was behind is Android scrolling: about 40 ms for the slowest 1% of 
 | Scroll frame, p99 | 0.62 ms | 1 ms | 1 ms |
 | Tap, p99 | 0.88 ms | 1.5 ms | 1.5 ms |
 | Full repaint, median | 2.3 ms | 3 ms | 2 ms |
+| Frosted bar over a scrolling list, median | 2.4 ms | 3 ms | 3 ms |
 
 "No growth" allows 3% in one commit; more needs a line in the changelog saying what it buys. The
 time gates leave room above today's value because CI machines vary. Compare with the previous

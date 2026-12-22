@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Gradients, clipping, blur and frosted glass (WP-21, part A).** `ui.linearGradient(colors,
+  angle, stops)` and `ui.radialGradient(colors, centerX, centerY, radius, stops)` give
+  `column` and `row` gradients of any number of colours, at an angle (as in CSS) or round; the
+  old `ui.gradient(from, to, across)` reads as before. Each pixel looks its colour up in a table
+  of 256 made once, mixed premultiplied, so a fade to a see-through colour shows no grey.
+  `ui.clip(child, radius, oval)` cuts a view to rounded corners or an oval with a smooth edge,
+  and touches outside the shape do not reach it. `ui.blurred(child, radius)` blurs a view (three
+  box blurs each way, about a Gaussian); a change inside it repaints all of it and its spread.
+  `ui.frosted(child, radius, tint, corner, border)` blurs what is under it: any damage that
+  touches it grows to its whole box, so the blur never comes out different at the edge of what
+  was painted, and a list sliding under it still slides (on Android the platform's own scroll
+  layer is not used under it). A wide blur works on a copy 2 to 8 times smaller, scaled back up
+  bilinearly: a frosted bar of 390 x 90 points at 3x over a scrolling list costs 2.4 ms a frame,
+  median (`frames_frosted_scroll` in `ui/bench`; the box blur at full size cost 33 ms). The
+  gallery example has an Effects screen. Library: todo's macOS object 5,759,664 to 5,929,704
+  bytes (+2.95%), for these and the work since the baseline. Verified headless 22 December 2026
+  (`tests/effects_test.sur`, 14 tests: pixels, shapes, touches, damage against a full repaint,
+  at 1x and 3x). Not verified: on a phone, a simulator or an emulator, or by hand on a Mac; the
+  look of the blur next to iOS's own materials.
+
 - **Review fixes (22 December 2026).** A minimized macOS window now counts as `"background"`
   (no frames, no timer) and coming back from the Dock says `"active"` or `"inactive"` as the
   application is; the executable folder that `ui.asset` uses on macOS and iOS is found by one

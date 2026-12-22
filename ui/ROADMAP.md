@@ -231,13 +231,14 @@ Done: `sheet` is dragged down to close, and with `stops` rests at heights in bet
 selected by finger (a long press or a double tap, two grips, a menu to cut, copy, paste and
 select all) in fields and in `selectableText`, and with the mouse on a Mac; views are dragged
 onto others (`dragSource`, `dropTarget`); the app has its own fonts (`useFont`, `.ttf` and `.otf`,
-weights 100 to 900, italics) and letter spacing. Still to do:
+weights 100 to 900, italics) and letter spacing; gradients of many colours, at an angle and
+round, clipping to a shape, blurred views and frosted glass (`linearGradient`, `radialGradient`,
+`clip`, `blurred`, `frosted`; headless only). Still to do:
 
 | What it is | Flutter / Compose / React Native |
 |---|---|
 | a date range; a wheel picker | showDateRangePicker, CupertinoPicker / DateRangePicker / (library) |
 | rows that move when a list changes | AnimatedList / animateItem / LayoutAnimation |
-| blur behind a view, clipping to a shape, gradients of more colours and round ones | BackdropFilter, ClipPath, RadialGradient / blur, clip, Brush / expo-blur, masked-view, expo-linear-gradient |
 | mouse hover, cursors, keyboard shortcuts, moving through every control with the keyboard | MouseRegion, Shortcuts, FocusTraversalGroup / hoverable, onKeyEvent / (Pressable hover) |
 | less motion when the system asks for it; saying a change aloud | disableAnimations, SemanticsService / (platform), liveRegion / AccessibilityInfo |
 
