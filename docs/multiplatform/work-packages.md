@@ -504,8 +504,9 @@ the model, system, battery and network were read for real. Then `pickFile` and `
 (`files.sur`; iOS document picker, macOS panels; Android answers "" until WP-18) and
 `field(autofill:)` (iOS content types, Android autofill hints). **Still open:** files on
 Android, the device script, and everything on the phones. Of the "after" rows, speech, playing
-a sound, the accelerometer and locking the orientation are written too (`sound.sur`,
-`services.sur`); recording sound, contacts, calendar and printing are not.
+a sound, recording sound, the accelerometer and locking the orientation are written too
+(`sound.sur`, `services.sur`); contacts, calendar and printing wait for an app that needs them
+(Android printing needs a Java `PrintDocumentAdapter`).
 
 ---
 

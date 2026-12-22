@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Recording sound (W8).** `ui.startRecording(path = "")` records from the microphone into an
+  `.m4a` file (AAC, one channel, 44.1 kHz; by default in the app's cache folder) and returns
+  its path; `ui.stopRecording()` finishes it. `AVAudioRecorder` (on iOS after setting the audio
+  session to play and record), Android's `MediaRecorder`. It needs the `microphone` permission.
+  Verified headless 22 December 2026 (one more test in `tests/services_test.sur`); builds for
+  iOS and Android. Not verified: nothing was recorded on any device or on this Mac.
 - **Phone services, part 3 (W8): speech, sound, motion, orientation.** `ui.speak(text,
   language:, now:)` and `stopSpeaking()` (`AVSpeechSynthesizer`; Android's `TextToSpeech`, made
   with no listener: what is said while the engine starts is tried again for five seconds),
