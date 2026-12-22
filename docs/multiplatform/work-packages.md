@@ -705,8 +705,7 @@ asked; `dateField` starts on the region's first day. Then layout from the right:
 a way turn (`tests/mirror_test.sur`); `hscroll`, menus and `drawing` are not mirrored yet.
 Then the caret in one-line fields by the bidi order (`tests/caret_test.sur`), and
 `examples/helpdesk-mobile` in English, Indonesian and Arabic (`assets/texts/`, its
-`tests/languages_test.sur`); the gallery's System screen switches to Arabic. Then `hscroll`, `hlist` and menus from the right (`node.acrossShift`). **Still open:** the
-caret in multi-line fields; the done-when boxes, which need a
+`tests/languages_test.sur`); the gallery's System screen switches to Arabic. Then `hscroll`, `hlist` and menus from the right (`node.acrossShift`). Then the caret in multi-line fields, line by line. **Still open:** the done-when boxes, which need a
 phone (the language changed in the system's settings), eyes on the mirrored gallery, and a
 native reader.
 

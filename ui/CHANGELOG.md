@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Languages, part 3d (W9, WP-22): the caret in multi-line right-to-left text.** In a
+  multi-line field each line is placed as a text of its own: it starts at the right when it is
+  written from the right (or the views are), and its carets go by the bidi order
+  (`paint.lineCaretAt`). Taps, the caret's place for an input method, the selection and the
+  composing underline follow; up and down keep to the place on screen; the left and right
+  arrows move along a line the way they point and, past its end on screen, go on to the next
+  or the last line. Verified headless 22 December 2026 (two more tests in
+  `tests/caret_test.sur`); builds for macOS, iOS and Android; the benchmark gate passes. Not
+  verified: a line takes its direction from its own first letter, not from its paragraph, so a
+  wrapped line of an Arabic paragraph that starts with English lines up on the left; nothing was
+  typed by hand or looked at on a device.
+
 - **Languages, part 3c (W9, WP-22): sideways rows and menus from the right.** Laid out from the
   right, `hscroll` and the lazy `hlist` start at the right end of their content and scroll on
   as the content moves right: a finger, a sideways wheel, a fling and the edge of a drag all go
