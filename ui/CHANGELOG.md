@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **A wheel picker and a range of days (WP-21, part A).** `ui.wheelPicker(options, selected,
+  rows, itemHeight)` turns up and down under a band in the middle and comes to rest with a row in
+  it (a drag held still, a fling that goes on, a mouse wheel that stops, a tap on a row), never
+  past either end; the rows fade above and below the band. Snapping lists now work up and down
+  as well as across (`startSnap` with the stride `itemHeight + gap`). `ui.dateRangeField(from,
+  to, earliest, latest)` opens the month: the first tap is the first day, the second the last
+  (an earlier day starts again), across months; the days between show in the new `accentTint`
+  role, and a screen reader says "first day", "last day", "in the range". `dateField` gains
+  `earliest` and `latest` too: a day outside them is read as "not available" and cannot be
+  tapped, and with nothing picked the calendar opens at the first month allowed. **Changed:**
+  `earliest` and `latest` come before `label` in `dateField`; a call that names its arguments is
+  unchanged. The gallery example has a Pickers screen. Verified headless 22 December 2026
+  (`tests/wheel_test.sur`, 7 tests; 3 more in `tests/pickers_test.sur`). Not verified: on a
+  phone, a simulator, an emulator or by hand; the wheel's feel next to iOS's own, and a screen
+  reader turning it (it offers its rows as buttons, not as one adjustable control).
+
 - **Gradients, clipping, blur and frosted glass (WP-21, part A).** `ui.linearGradient(colors,
   angle, stops)` and `ui.radialGradient(colors, centerX, centerY, radius, stops)` give
   `column` and `row` gradients of any number of colours, at an angle (as in CSS) or round; the

@@ -35,7 +35,7 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-18](#wp-18-android-callbacks-and-push) | Android callbacks and push | after 1.0 | L | 07 | **decision 4** | not started |
 | [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** | not started |
 | [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** | not started |
-| [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | started: gradients, clip, blur, frosted (headless) |
+| [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | started: part A all but `animateChanges` (headless) |
 | [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | | not started |
 
 ---
@@ -652,9 +652,12 @@ Two commits; each can be done without the other. The rest of W7 is finished.
 angle, round; one table of 256 colours), `clip` (rounded corners or an oval, smooth edge,
 touches cut to the shape), `blurred` and `frosted` with their damage rules, the gallery's
 Effects screen, and `tests/effects_test.sur`. `frosted` over a scrolling list: 2.4 ms a frame,
-median, at 3x (`frames_frosted_scroll`), under the 3 ms of the line above. **Still open:**
-`animateChanges`, the date range, `wheelPicker`, all of part B; none of it seen on a simulator,
-an emulator, a phone or by hand on a Mac. A `clip` of any other shape (a path) is not offered.
+median, at 3x (`frames_frosted_scroll`), under the 3 ms of the line above. Then `wheelPicker`
+(snapping up and down) and `dateRangeField` with earliest and latest days, in the gallery's
+Pickers screen (`tests/wheel_test.sur`, `tests/pickers_test.sur`). **Still open:**
+`animateChanges`, all of part B; none of it seen on a simulator, an emulator, a phone or by hand
+on a Mac. A `clip` of any other shape (a path) is not offered; the wheel is offered to a screen
+reader as its rows, not as one adjustable control.
 
 ---
 
