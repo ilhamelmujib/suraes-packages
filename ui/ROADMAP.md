@@ -277,8 +277,9 @@ orientation. Still to do, when an app needs them: contacts, calendar, printing.
 Done (headless, and read on a Mac): the system's language and region, which rebuild the views
 when they change (`lang.sur`), and texts by language with plurals (`texts.sur`), checked by
 `suraes app`; numbers, money, dates and times as the region writes them, and the calendars
-starting on the region's first day (`formats.sur`, tables for eleven languages). Still to do:
-mirroring, the caret.
+starting on the region's first day (`formats.sur`, tables for eleven languages); the views
+mirrored for languages written from the right (one flag in `layout.sur`). Still to do: the
+caret in right-to-left fields, rows that scroll sideways and menus mirrored.
 
 Still out of scope: a web view, maps, video, and home screen widgets (written in Swift and
 Kotlin by the others too).

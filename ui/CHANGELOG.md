@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Languages, part 3a (W9, WP-22): layout from the right.** When the language is written from
+  the right (Arabic, Hebrew, Persian, Urdu and others), one flag (`node.fromRight`, set by the
+  screen from `locale().rtl`) makes layout place every child where its mirror image would be:
+  rows start at the right, padding, gaps and corners swap sides, columns hug the right, a
+  split's sidebar is on the right, pinned children and badges move across. Text starts at the
+  right of its box (an English text too), the arrows that point a way turn round
+  (`chevron_left` and `chevron_right`, back and forward, first and last page), progress bars
+  fill from the right, a switch's knob is on at the left with its label to its right, a
+  checkbox stands at the right of its label, sliders run from the right (by finger and by the
+  arrow keys, which move as they look), and rows with `swipeActions` open toward the right. The
+  calendars are mirrored with the rest. Not mirrored yet: rows that scroll sideways
+  (`hscroll`, `hlist`), menus and popups (placed where they are asked), what an app draws in
+  `drawing`, and the caret in fields. Verified headless 22 December 2026
+  (`tests/mirror_test.sur`, five tests); builds for macOS, iOS and Android. Not verified: no
+  screen was looked at mirrored (the gallery in Arabic, by eye or by a native reader), on any
+  device or on this Mac.
+
 - **Languages, part 2 (W9, WP-22): numbers, money, dates, times, the week's first day.**
   `ui.formatNumber(x, decimals:)`, `ui.formatMoney(amount, currency)`, `ui.formatDate(day,
   style:)` ("long", "short", "month"), `ui.formatTime("HH:MM")` and `ui.firstWeekday()`
