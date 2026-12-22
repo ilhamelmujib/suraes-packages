@@ -28,7 +28,7 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | started |
 | [WP-12](#wp-12-accessibility) | Accessibility | beta | L | 04 | two phones | not started |
 | [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | | started (22 December 2026) |
-| [WP-14](#wp-14-phone-services-w8) | Phone services (W8) | 1.0, in part | L | 13 | phones | not started |
+| [WP-14](#wp-14-phone-services-w8) | Phone services (W8) | 1.0, in part | L | 13 | phones | started: device, battery, network, screen on, status bar, review (headless + Mac) |
 | [WP-15](#wp-15-macos-distribution) | macOS distribution | 1.0 | M | 01 | **decision 1**, an Apple account | started |
 | [WP-16](#wp-16-a-stable-api) | A stable API | 1.0 | M | beta | the owner's review | started: `ui/API.md`, `ui/API.txt`, `ui/tools/api.sh` (not yet read by the owner) |
 | [WP-17](#wp-17-reaching-the-system-from-an-app) | Reaching the system from an app | 1.0 | M | 16 | | not started |
@@ -495,6 +495,13 @@ README's table; for iOS, its effect on the privacy manifest.
 
 **Done when.** Each "yes" row has headless tests with its fake and a line in the device script that
 passed on both phones.
+
+**Status, 22 December 2026.** Written in `ui/src/services.sur`, with fakes and
+`tests/services_test.sur`: device and app version, battery, network (iOS and macOS through
+`NWPathMonitor`, which rebuilds the views on a change; Android asked on each call), keep the
+screen on, the status bar's style, ask for a review; the gallery's System screen. On this Mac
+the model, system, battery and network were read for real. **Still open:** picking and saving a
+file, passwords (autofill), the device script, and everything on the phones.
 
 ---
 

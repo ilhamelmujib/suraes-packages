@@ -248,6 +248,10 @@ shortcuts and the keyboard through every control; headless only. Still to do:
 Each is a function that calls the system from suraes. What Android offers only to Java
 subclasses stays out until there is a way without Java, as for the ones in phase 2.
 
+Done (headless, and read on a Mac): the app going to the background and back (WP-13), the
+device and the app's version, the battery, online or not and over what, keeping the screen on,
+the status bar's style, asking for a review (`services.sur`).
+
 | What it is | Flutter / React Native |
 |---|---|
 | the app going to the background and back | AppLifecycleListener / AppState |

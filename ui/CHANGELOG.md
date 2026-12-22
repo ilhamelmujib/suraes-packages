@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Phone services, part 1 (W8, WP-14).** `ui.deviceInfo()` (platform, model, system version,
+  the app's version and build), `ui.battery()` (level and charging), `ui.network()` (online,
+  and over wifi, cellular, ethernet or other) with `ui.networkChanges()`, `ui.keepScreenOn(on)`,
+  `ui.statusBarStyle("light" | "dark" | "auto")` and `ui.requestReview()`, in the new
+  `services.sur`. iOS and macOS: `UIDevice`, `NSBundle`, `sysctlbyname`, `NWPathMonitor` on the
+  main queue (a change builds the views again and wakes the frame loop, through
+  `host.systemChanged`), IOKit's power sources and a no-display-sleep assertion, a root view
+  controller of ours for the status bar's style, `SKStoreReviewController`. Android: system
+  properties, `PackageManager`, `BatteryManager`, `ConnectivityManager` (asked on each call; it
+  needs `ACCESS_NETWORK_STATE` in `[app] permissions`, and says "unknown" without it),
+  `ANativeActivity_setWindowFlags`, the bars' icons, and the Play Store page (Play's in-app
+  review needs Java). With `device.recordOnly()` each answers with fakes
+  (`services.fakeNetwork`, `fakeBattery`) and notes what it would do. The gallery has a
+  System screen. Verified headless 22 December 2026 (`tests/services_test.sur`, 5 tests), and
+  on this Mac by a small program: the model, system version and battery level were read, and
+  `NWPathMonitor` answered "online over wifi" once the main run loop ran. Builds for macOS, iOS
+  and Android. Not verified: anything on a phone, a simulator or an emulator; keepScreenOn and
+  requestReview were not called for real anywhere; Android does not tell of network changes
+  (`networkChanges()` stays 0 there).
 - **The keyboard everywhere, and shortcuts (WP-21, part B; WP-21 is written).** `Ui.key(name,
   mods)` takes a hardware keyboard's keys on all three platforms (a Mac's `keyDown:`, an iPad
   keyboard's `pressesBegan:` with `UIKey`, Android's key events; names and modifiers in
