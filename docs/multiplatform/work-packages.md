@@ -655,7 +655,10 @@ Effects screen, and `tests/effects_test.sur`. `frosted` over a scrolling list: 2
 median, at 3x (`frames_frosted_scroll`), under the 3 ms of the line above. Then `wheelPicker`
 (snapping up and down) and `dateRangeField` with earliest and latest days, in the gallery's
 Pickers screen (`tests/wheel_test.sur`, `tests/pickers_test.sur`). Then `animateChanges`
-(`tests/motion_test.sur`), which finishes part A. **Still open:** all of part B; none of it seen on a simulator, an emulator, a phone or by hand
+(`tests/motion_test.sur`), which finishes part A. Part B: `reduceMotion` read on the three
+platforms, with fades in place of slides and no shimmer (`tests/reducemotion_test.sur`).
+**Still open:** the rest of part B (`announce`, hover and cursors, shortcuts, keyboard
+navigation); none of it seen on a simulator, an emulator, a phone or by hand
 on a Mac. A `clip` of any other shape (a path) is not offered; the wheel is offered to a screen
 reader as its rows, not as one adjustable control.
 

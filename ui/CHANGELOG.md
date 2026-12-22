@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Less motion when the system asks (WP-21, part B).** `ui.reduceMotion()` says whether Reduce
+  Motion is on (iOS: `UIAccessibilityIsReduceMotionEnabled` and its notification; macOS:
+  `accessibilityDisplayShouldReduceMotion`, read at launch, on a change of appearance and on
+  the workspace's display-options notification; Android: `animator_duration_scale` is 0, read
+  with the configuration). It is part of the theme, so views are built again when it changes.
+  Then a view that appears or goes only fades, `animateChanges` jumps (new rows still fade), a
+  pushed screen fades in over the one under it, dialogs, sheets, drawers and menus fade
+  without moving, and skeletons stop shimmering (and ask for no frames). The dev host carries
+  it in bit 1 of its answer (the text scale moved up a bit). Verified headless 22 December
+  2026 (`tests/reducemotion_test.sur`, 5 tests); the gallery builds for macOS, iOS and
+  Android. Not verified: the three system settings themselves, on a phone, a simulator, an
+  emulator or a Mac by hand.
 - **Lists that move smoothly (WP-21, part A).** `ui.animateChanges(container, time)` follows the
   children with a `key`: one whose place changed slides from where it was (caught halfway, from
   where it shows, with no jump), a new one fades in, and one taken out fades out where it was,
@@ -9,8 +21,7 @@
   as it scrolls); nothing moves when the window changes size, or in a `reorderableList` while a
   row is dragged. Repainting during the slide matches a full repaint. The gallery's Pickers
   screen shuffles a list. Verified headless 22 December 2026 (`tests/motion_test.sur`, 6
-  tests). Not verified: on a phone, a simulator, an emulator or by hand; with reduced motion
-  (part B), it still slides.
+  tests). Not verified: on a phone, a simulator, an emulator or by hand.
 
 - **A wheel picker and a range of days (WP-21, part A).** `ui.wheelPicker(options, selected,
   rows, itemHeight)` turns up and down under a band in the middle and comes to rest with a row in
