@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Mixed directions in rich text (W10, WP-22): bidi across the spans of `richText`.** A
+  rich text with right-to-left characters, or in views laid out from the right, is put in
+  order line by line: the spans are joined into paragraphs, the bidi algorithm gives each
+  character its level, and once the words are broken into lines each line's words (and the
+  spaces between them, which may go apart from their word) are drawn in the bidi order. An
+  Arabic paragraph, or any rich text in an app written from the right, lines up on the right.
+  Links are tapped where they are drawn. Text from left to right in views from the left is
+  laid out as before. Verified headless 22 December 2026 (`tests/richbidi_test.sur`, four tests,
+  all failing with the reordering taken out); builds for macOS, iOS and Android; the benchmark
+  gate passes. Not verified: a word holding both directions with no space between them is
+  ordered inside by the shaper but placed as a whole by its first strong letter; a line's
+  direction is its paragraph's, not its own; nothing was looked at on a device.
+
 - **Indic scripts, part 1 (W10, WP-22): Devanagari shaped as HarfBuzz shapes it.**
   `src/indic.sur` is an Indic shaper after HarfBuzz's: text is cut into syllables by HarfBuzz's
   grammar (broken ones get a dotted circle), the base consonant is found from the font's own

@@ -291,9 +291,10 @@ the checks by eye (the gallery mirrored, a native reader on the Arabic screens).
 | bidi across the spans of `richText` | (the platform's text engine) |
 
 Done (headless): Devanagari (`indic.sur`), the same glyphs and positions as `hb-shape` for 120
-texts in Noto Sans Devanagari and in Kohinoor, and Devanagari in the system's fonts. Next:
-bidi across the spans of `richText`; then Bengali, Gurmukhi, Gujarati, Tamil and the others
-on the same shaper.
+texts in Noto Sans Devanagari and in Kohinoor, and Devanagari in the system's fonts; bidi
+across the spans of `richText` (each line's words in the bidi order, right-to-left
+paragraphs on the right). Next: Bengali, Gurmukhi, Gujarati, Tamil and the others on the
+same shaper.
 
 Still out of scope: a web view, maps, video, and home screen widgets (written in Swift and
 Kotlin by the others too).
