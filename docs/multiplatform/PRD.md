@@ -1,7 +1,13 @@
 # suraes multiplatform: product requirements for a release
 
-Status: draft for the owner's decisions (section 9). Facts checked on 22 December 2026 against
-commit `c045060` of this repository.
+| | |
+|---|---|
+| **Status** | draft: waiting for the owner's decisions (section 9) |
+| **Version** | 1.2 (history in section 13) |
+| **Facts checked** | 22 December 2026, against commit `b099f74` of this repository |
+| **Owner** | the maintainer of `suraes-packages` |
+| **Next review** | when a gate line is ticked, at each release, and by 22 March 2027 at the latest |
+| **Template** | made from [docs/templates/prd](../templates/prd/README.md); this PRD is the template's worked example |
 
 This document says what has to be true before the `ui` package can be called ready to ship
 apps with, what is true today, and the work in between. It is written for whoever picks up a
@@ -15,16 +21,37 @@ piece of that work without having seen the project before, an AI agent included.
 | [evidence.md](evidence.md) | store rules and competitors, with a source and a date for each claim |
 | [../../ui/ROADMAP.md](../../ui/ROADMAP.md) | the widget catalog, and waves W1 to W9 |
 
-**To start on a task:** read sections 2, 3 and 10 here, then the block of your package in
+**To start on a task:** read sections 0, 2, 3 and 10 here, then the block of your package in
 [work-packages.md](work-packages.md). Nothing else is required first.
+
+## 0. At a glance
+
+| Gate | Lines ticked | What holds it back |
+|---|---|---|
+| Alpha: a developer can trust the loop | 1 of 5 | hot reload (WP-03, compiler work); no phone run yet (WP-04, decision 2); assets and back not yet seen on a simulator or an emulator |
+| Beta: a developer can ship to testers | 0 of 6 | no upload to either store (decision 3), no crash reports (WP-08, decision 5), CI never ran (Actions blocked by billing) |
+| 1.0: a stranger can depend on it | 0 of 6 | everything above |
+
+| Work packages | Count | Which |
+|---|---|---|
+| done | 1 | WP-05 |
+| started | 9 | WP-01, 02, 06, 07, 10, 11, 13, 15, 16 |
+| not started | 12 | WP-03, 04, 08, 09, 12, 14, 17 to 22 |
+
+**The next three steps**, in order:
+
+1. The owner answers decisions 2 and 3: phones and store accounts unblock most of what is left.
+2. WP-03: hot reload under two seconds. This is compiler work and needs no phone.
+3. WP-04: the device session, which also finishes WP-01 and WP-02.
 
 ## 1. The goal
 
 > A developer writes one suraes project and publishes it on the App Store and on Google Play,
 > without writing Swift, Kotlin or Java, and can tell when the app crashes at a user's.
 
-Today a developer can write that app and see it run on a simulator, an emulator and a Mac. They
-cannot yet publish it: section 4 lists what stops them.
+Today a developer can write that app and see it run on a simulator, an emulator and a Mac. The
+packager can now make an `.ipa` and sign an `.aab`. Neither has ever reached a store: section 4
+lists what stops a release.
 
 **Users, in order.**
 
@@ -32,6 +59,10 @@ cannot yet publish it: section 4 lists what stops them.
 2. An AI agent building that app: it needs a loop of edit, reload, look and tap that it can
    trust, and errors it can read.
 3. A developer comparing suraes with Flutter, Compose Multiplatform and React Native.
+
+**How we know it worked.** The 1.0 gate in section 6: a real app live in both stores for 28
+days under Play's crash and ANR thresholds, and a newcomer publishing a test build from the
+documentation alone.
 
 **Not goals for 1.0.**
 
@@ -53,11 +84,12 @@ cannot yet publish it: section 4 lists what stops them.
 4. **"Done" names where it was tried.** Use the four levels of section 3. Compiling for a phone
    is not the same as running on one.
 5. **No secret in the repository, a log or a process list.** Keystore passwords and signing keys
-   come from the environment or the Keychain.
+   come from the environment or the Keychain, and reach tools through files only this user can
+   read, never through an argument.
 
 ## 3. Where things stand
 
-Four levels of evidence, used in all these documents:
+Four levels of evidence are used in all these documents:
 
 | Level | Means |
 |---|---|
@@ -70,9 +102,9 @@ Four levels of evidence, used in all these documents:
 
 | Platform | Highest level | What that covers | What is missing |
 |---|---|---|---|
-| iOS | simulated; one device run | Simulator: the base app, themes, safe areas, secure storage, hot reload. Device: see the note below | everything since W6; every phone service (camera, notifications, biometrics, ...) on hardware |
-| Android | simulated | Emulators with API 34 and 36: the base app, edge to edge, keyboard, themes, hot reload | any real phone; everything since W6; phone services |
-| macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image (22 December 2026, ad hoc signed) | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had suraes |
+| iOS | simulated; one device run | Simulator: the base app, themes, safe areas, secure storage, hot reload. Device: see the note below | everything since W6; every phone service (camera, notifications, biometrics, ...) on hardware; an upload |
+| Android | simulated | Emulators with API 34 and 36: the base app, edge to edge, keyboard, themes, hot reload | any real phone; everything since W6; phone services; an `.aab` built |
+| macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image, ad hoc signed; a minimized window counts as in the background | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had suraes |
 | Linux, Windows | none | the compiler has targets for both; `ui.run` prints "no screen on this platform yet" | a window, input, text, accessibility |
 | Web | none | the compiler makes `wasm32-wasi` programs | a canvas, input, accessibility |
 
@@ -88,29 +120,38 @@ untested. Treat it as one run of an early build, and nothing since. WP-04 replac
 | Widgets (the catalog, 96 rows) | headless, mostly simulated | complete against the roadmap's list |
 | Text: shaping, Arabic and Hebrew, emoji, app fonts | headless | Arabic matches HarfBuzz glyph for glyph; no Indic scripts |
 | Gestures, selection, drag and drop | headless | selection, sheet dragging and drag and drop never touched by a finger |
+| Life cycle and resizing | headless | `ui.onLifecycle`, state kept through resizing; iOS from the scene delegate (WP-13) |
 | Phone services (phase 2 of the roadmap) | written | "to be run on the phones" in the roadmap |
 | Accessibility | simulated in part | VoiceOver, TalkBack and macOS trees exist; no full pass with a screen reader |
-| Packaging for the stores | written in part | section 4 |
+| Packaging for the stores | written, headless | `.ipa`, privacy manifest, icon catalog, upload command, AAB signing; nothing sent to a store (section 4) |
 | Crash reports | none | |
-| CI for mobile targets | none | the workflow runs on Ubuntu only |
+| CI for mobile targets | written | `.github/workflows/mobile.yml` and `.ci/mobile.sh`; skipped until the compiler variables are set, and Actions are blocked by billing |
+| Speed and size gates | headless | `ui/bench/gate.sh` refuses today on purpose: reload 8.3 s against a 2 s limit |
+| Public API | written | 1,161 signatures in `ui/API.txt`, checked by `ui/tools/api.sh --check`; not yet read by the owner |
 
 ## 4. What stops a release today
 
-Found by reading and running the packager, not from the roadmap (which lists none of them).
+Found by reading and running the packager, not from the roadmap (which lists none of them). A
+struck-through blocker is fixed in the code and waits for the proof named after it.
 
 | # | Blocker | Evidence | Package |
 |---|---|---|---|
 | 1 | ~~**Files in `assets/` never reach a phone.**~~ Packaged since 22 December (headless check of the `.app` and the APK); still to be seen on a simulator and an emulator | the packager copied nothing from `assets/` | WP-01 |
 | 2 | **Back leaves the app on Android 16.** With target SDK 36 the system takes the back key before native code sees it. The manifest opts out since 22 December; not yet seen on an emulator | AOSP `ViewRootImpl.NativePreImeInputStage`; our only handling is key code 4 in `ui/src/android.sur` | WP-02 |
-| 3 | **Hot reload takes 8 s, not under one.** Each save compiles the whole `ui` package again | measured, median 8.1 s, quiet machine | WP-03 |
-| 4 | **There is no way to the App Store.** No `.ipa`, no 1024 px icon or asset catalog, no privacy manifest, no upload step | `buildIos` in `ui/tools/app/src/main.sur` | WP-06 |
-| 5 | **The Play bundle has never been built.** `bundletool` was not installed where it was written | the packager's README | WP-07 |
+| 3 | **Hot reload takes 8 s, not under one.** Each save compiles the whole `ui` package again | measured, median 8.1 s, quiet machine; `ui/bench` gate 8.3 s | WP-03 |
+| 4 | **Nothing has gone to the App Store.** Since 22 December `app ios archive` makes an `.ipa` (asset catalog through `actool`, privacy manifest, encryption key, store keys, distribution profile check) and `app ios upload` calls `altool`; neither has met App Store Connect | `archive` and `upload` in `ui/tools/app/src/main.sur`; no Apple account here | WP-06, decision 3 |
+| 5 | **The Play bundle has never been built.** `bundletool` is not installed here. `--aab` now fails without it instead of succeeding, and passwords reach `jarsigner` through files | `buildAab` and `signAab` in `main.sur`; test `aabPasswordsNeverAppearInArgumentLists` | WP-07, decision 3 |
 | 6 | **A crash at a user's is invisible** | no crash handling in `ui/src` | WP-08 |
-| 7 | **No recent build has run on a real phone** | section 3 | WP-04 |
+| 7 | **No recent build has run on a real phone** | section 3 | WP-04, decision 2 |
 
-Already right, so do not redo them: the scene life cycle that iOS 27 requires, a launch screen
-key, 16 KB page alignment (checked statically), target SDK 36, edge to edge, and no API on
-Apple's "required reason" list among the C functions the iOS build imports.
+These are already right, so do not redo them:
+
+- the scene life cycle that iOS 27 requires;
+- a launch screen key;
+- 16 KB page alignment, checked statically;
+- target SDK 36;
+- edge to edge;
+- no API on Apple's "required reason" list among the C functions the iOS build imports. The packager now warns when one appears.
 
 ## 5. Where suraes stands against the others
 
@@ -118,24 +159,30 @@ Details and sources are in [evidence.md](evidence.md).
 
 | | suraes today | Flutter 3.50 | Compose Multiplatform 1.13 | React Native 0.89, Expo 58 |
 |---|---|---|---|---|
-| Path to both stores | no | yes | yes | yes, and hosted builds (EAS) |
+| Path to both stores | written, never used | yes | yes | yes, and hosted builds (EAS) |
 | Second language for a platform API | never | none needed for much of it: ffigen and jnigen; otherwise Swift, Kotlin | Swift for what Kotlin cannot reach | Swift, Kotlin |
 | Hot reload | 8 s; iOS simulator, Android, macOS | stateful, on devices | desktop target | Fast Refresh |
 | An AI agent can drive the app | yes, `app mcp` | yes | yes, experimental, desktop | yes, experimental |
-| Desktop | macOS, no installer | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS (separate projects) |
+| Desktop | macOS, `.app` and `.dmg`, not notarized | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS (separate projects) |
 | Web | no | yes | yes | yes |
 | Crash reports | no | services' SDKs | services' SDKs | Expo Observe, services |
 | One typed API from server to app | yes | in progress | possible with Kotlin servers | possible with TypeScript servers |
 
 **What to lead with:** no second language, a small app, a typed API from the database to the
-screen, and an agent that can drive it. **What not to claim yet:** hot reload "well under a
-second", an APK of 2.2 MB, or being faster than anyone on a phone. The first two are wrong today
-([benchmarks.md](benchmarks.md)); the third was measured on a simulator and an emulator only.
+screen, and an agent that can drive it.
+
+**What not to claim yet:**
+
+- hot reload "well under a second": wrong today ([benchmarks.md](benchmarks.md));
+- an APK of 2.2 MB: wrong today ([benchmarks.md](benchmarks.md));
+- a path to the stores: written but never used;
+- being faster than anyone on a phone: measured on a simulator and an emulator only.
 
 ## 6. The release gates
 
 A gate is passed when every line is true and each has a link to its proof (a log, a build, a
-test). A line that cannot be met is changed here with the owner's agreement, not skipped.
+test). A line that cannot be met is changed here with the owner's agreement, not skipped. Tick a
+line in the same commit as its proof, and write the date and the commit after it.
 
 ### Alpha: a developer can trust the loop
 
@@ -143,7 +190,7 @@ test). A line that cannot be met is changed here with the owner's agreement, not
 - [ ] Back closes the keyboard, then a dialog, then a screen, then the app, on an Android 16 emulator, by gesture and by button (WP-02).
 - [ ] Median hot reload of the todo example is 2 s or less on the reference machine (WP-03).
 - [ ] `gallery` and `helpdesk-mobile` ran through the [device script](work-packages.md#the-device-script) on one real iPhone and one real Android phone; each failure has an issue (WP-04).
-- [x] `ui/README.md` and `ui/ROADMAP.md` state only current, measured facts (WP-05).
+- [x] `ui/README.md` and `ui/ROADMAP.md` state only current, measured facts (WP-05). 22 December 2026.
 
 ### Beta: a developer can ship to testers
 
@@ -178,6 +225,10 @@ W7, W8, W9 (features): in parallel, never ahead of an open alpha item
 **Why features come second.** suraes already has more widgets than a first app needs. Nobody
 can publish with it. Each feature added before WP-04 is one more thing never touched by a finger.
 
+**What can go on without the owner.** WP-03 (with the compiler session), WP-08's design and its
+headless parts, WP-11 scope 4 (120 Hz, written and headless), WP-17, WP-21, WP-22. Everything else
+waits for decision 2 or 3.
+
 ## 8. Risks
 
 | Risk | Likelihood | Effect | What to do |
@@ -185,24 +236,27 @@ can publish with it. Each feature added before WP-04 is one more thing never tou
 | The device session finds problems in touch, keyboard or scrolling that the headless tests cannot see | high | weeks of fixes | do WP-04 before more gestures are written |
 | Fast reload needs separate compilation, a large compiler change | high | the main promise stays unmet | WP-03 has a cheaper first step: compile `ui` once, the app against it |
 | Android scrolling stays behind Compose because each frame is copied from the CPU | medium | the comparison is lost on one row | WP-11 measures on a phone first; only then a GPU path |
-| A store rejects an app made without Xcode or Gradle for a reason nobody foresaw | medium | beta slips | upload a trivial app in the first days of WP-06 and WP-07 |
+| A store rejects an app made without Xcode or Gradle for a reason nobody foresaw | medium | beta slips | upload a trivial app in the first days of WP-06 and WP-07; the archive code is written, so this is now the first step |
 | Some Android APIs need a Java subclass (push, a delayed notification) | certain | those features stay out | decision 4 |
+| Two AI agents change the same files at once | medium | lost or contradictory work | the rules in section 10, "Several agents" |
 | One maintainer, one machine | high | everything waits | documents like these, CI, small packages |
 | Store rules change | certain | a deadline is missed | re-check [evidence.md](evidence.md) at every release and each quarter |
 
 ## 9. Decisions for the owner
 
-Work that depends on one of these stops until it is answered.
+Work that depends on one of these stops until it is answered. When the owner answers, write the
+answer and the date in the last column. Leave the question as it was, and update the packages
+it blocks.
 
-| # | Question | Recommendation | Blocks |
-|---|---|---|---|
-| 1 | Which platforms are in 1.0? | iOS and Android. macOS as a preview. Linux, Windows and web after 1.0 | WP-15, WP-19, WP-20 |
-| 2 | When does the device session happen, and on which phones? | Now, before more touch work. One iPhone that is at least three years old and one mid-range Android phone with 120 Hz, not flagships | WP-04, and every gate |
-| 3 | Which store accounts are used? | An organization account on Play if there is a legal entity: a personal account made after 13 November 2023 needs 12 testers for 14 days first | WP-06, WP-07 |
-| 4 | May the packager generate a small dex for APIs that only call back into Java (push, live location)? | Yes, generated by suraes and off by default. The owner has allowed this for accessibility only so far | WP-18 |
-| 5 | Where do crash reports go? | To an address the app's developer sets; no suraes service, nothing sent by default | WP-08 |
-| 6 | Who does the reload speed and the library size? | The compiler sessions, with WP-03 first: both are compiler changes | WP-03, WP-09 |
-| 7 | Which app is the one that goes live? | A small one with no server to run, so that a review does not depend on a backend. `helpdesk-mobile` second | 1.0 |
+| # | Question | Recommendation | Blocks | Answer (date) |
+|---|---|---|---|---|
+| 1 | Which platforms are in 1.0? | iOS and Android. macOS as a preview. Linux, Windows and web after 1.0 | WP-15, WP-19, WP-20 | open |
+| 2 | When does the device session happen, and on which phones? | Now, before more touch work. One iPhone that is at least three years old and one mid-range Android phone with 120 Hz, not flagships | WP-04, and every gate | open: device runs wait until the owner says so |
+| 3 | Which store accounts are used? | An organization account on Play if there is a legal entity: a personal account made after 13 November 2023 needs 12 testers for 14 days first | WP-06, WP-07 | open |
+| 4 | May the packager generate a small dex for APIs that only call back into Java (push, live location)? | Yes, generated by suraes and off by default | WP-18 | allowed for accessibility only, so far |
+| 5 | Where do crash reports go? | To an address the app's developer sets; no suraes service, nothing sent by default | WP-08 | open |
+| 6 | Who does the reload speed and the library size? | The compiler sessions, with WP-03 first: both are compiler changes | WP-03, WP-09 | open |
+| 7 | Which app is the one that goes live? | A small one with no server to run, so that a review does not depend on a backend. `helpdesk-mobile` second | 1.0 | open |
 
 ## 10. How to work here
 
@@ -214,13 +268,14 @@ its `main`, and set `SURAES` to the result.
 cd ui
 export SURAES=/path/to/suraes
 $SURAES fmt --check                       # formatting
-$SURAES test tests/fonts_test.sur         # one file; there are 40, each a program of its own
+$SURAES test tests/fonts_test.sur         # one file; there are 42, each a program of its own
 ls tests/*_test.sur | xargs -P 4 -n 1 $SURAES test    # all of them, 4 at a time
 (cd tools/app && $SURAES test && $SURAES build)       # the packager
+tools/api.sh --check                      # the public API did not change by accident
 ```
 
-Before a commit that touches `ui`, also build it as an app would use it. Some errors only show
-when `ui` is a dependency:
+Before a commit that touches `ui`, also build it as an app would use it, because some errors only
+show when `ui` is a dependency. Android needs `ANDROID_HOME` if `HOME` is not your own:
 
 ```sh
 tools/app/build/app ios --sim --project ../examples/helpdesk-mobile
@@ -233,8 +288,9 @@ tools/app/build/app android --project ../examples/helpdesk-mobile
 |---|---|
 | the public API | `lib.sur` |
 | layout, painting, what is repainted | `layout.sur`, `paint.sur`, `damage.sur` |
-| touch, focus, scrolling, modals, selection | `screen.sur` (class `Ui`) |
+| touch, focus, scrolling, modals, selection, life cycle | `screen.sur` (class `Ui`) |
 | text | `font.sur`, `fonts.sur`, `shape.sur`, `bidi.sur`, `raster.sur` |
+| files in `assets/` | `assets.sur` |
 | a platform | `ios.sur`, `iostext.sur`; `android*.sur`, `jni.sur`; `macos.sur`; `objc.sur` |
 | the packager | `ui/tools/app/src/main.sur` (steps), `appcore/gen.sur` (manifests), `appcore/config.sur` |
 
@@ -251,6 +307,20 @@ tools/app/build/app android --project ../examples/helpdesk-mobile
 - A bug in the compiler goes to the compiler's session as a small program that shows it. Do not
   work around it silently.
 
+**Several agents.** More than one AI agent works on this project, sometimes on the same day.
+
+1. **One package, one agent.** Before you start, set the package's status to `started (<who>,
+   <date>)` in [work-packages.md](work-packages.md) and push that change on its own. If it
+   already says started by someone else in the last day, pick another package.
+2. **Look before you edit.** Run `git status` and `git log -5` first. Look at the change times of
+   the files you will touch: a file changed in the last few minutes may be open in another session.
+3. **Status travels with the code.** The commit that changes behavior also changes the package's
+   status, its block, sections 0, 3 and 4 if they move, and `ui/CHANGELOG.md`.
+4. **Say the level.** A status note names the evidence level of section 3 and what was **not**
+   checked. "Done" without a level is read as "written".
+5. **Review another agent's work as code, not as a report.** Run the checks yourself. A claim in
+   a status note that you could not repeat is struck out, not kept.
+
 **Traps that have cost time before.**
 
 - After changing a signal in a test, call `u.update()` before `u.prepare()`, or nothing is
@@ -261,9 +331,36 @@ tools/app/build/app android --project ../examples/helpdesk-mobile
 - A dialog that is closing stays in the tree for its animation. Look for live nodes in the tree
   and the modals.
 - `select`, `keep`, `loop` and `par` are words of the language; `Drop` is a protocol of `std`.
+- With scenes, UIKit never calls the app delegate's active and background methods: life cycle
+  hooks go on the scene delegate.
+- A doc comment belongs right above its declaration: a constant inserted between them takes
+  the comment.
 
 ## 11. Keeping this true
 
 These documents are wrong as soon as something ships. Whoever finishes a package ticks its gate,
-updates sections 3 and 4, and gives the date and the proof. If the code and this document
-disagree, the code is right: fix the document in the same commit.
+updates sections 0, 3 and 4, and gives the date and the proof. If the code and this document
+disagree, the code is right: fix the document in the same commit. Change "Facts checked" at the
+top only after reading sections 3 and 4 against the code, not when you change one line.
+
+## 12. Words used here
+
+| Word | Means here |
+|---|---|
+| **package** (WP-nn) | one block of [work-packages.md](work-packages.md): a piece of work for one person or agent |
+| **gate** | a list in section 6; passed when every line is true and has its proof |
+| **level** | written, headless, simulated or device (section 3) |
+| **the packager** | `ui/tools/app`, the `app` command that builds, signs and runs apps |
+| **reference machine** | the Mac described in [benchmarks.md](benchmarks.md) |
+| **reference phones** | the two phones of decision 2 |
+| **device script** | the 20 steps in [WP-04](work-packages.md#the-device-script) |
+| **the owner** | the maintainer, who answers section 9 and agrees to device runs |
+| **W1 to W9** | the waves of features in `ui/ROADMAP.md` |
+
+## 13. History of this document
+
+| Version | Date | Commit | What changed |
+|---|---|---|---|
+| 1.0 | 22 December 2026 | `b3bc746` | first version |
+| 1.1 | 22 December 2026 | `b8eac05`, `3505d6b` | a status for each package; WP-01, 02, 05, 10, 11, 13, 15, 16 updated |
+| 1.2 | 22 December 2026 | this commit | sections 0, 12, 13; an answer column for decisions; rules for several agents; WP-06 and WP-07 started; blockers 4 and 5 restated; made the worked example of the PRD template |

@@ -1,7 +1,7 @@
 # Work packages
 
 Part of the [multiplatform PRD](PRD.md). Each block can be handed to one person or one agent.
-Read sections 2, 3 and 10 of the PRD first.
+Read sections 0, 2, 3 and 10 of the PRD first.
 
 **How a block reads.** *Why* is the problem. *Done when* is the contract: every line is checked by
 somebody other than its author. *Design* is a starting point from reading the code; depart from it
@@ -20,8 +20,8 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-03](#wp-03-hot-reload-under-two-seconds) | Hot reload under two seconds | alpha | L | | the compiler session | not started |
 | [WP-04](#wp-04-the-device-session) | The device session | alpha | M | 01, 02 | **decision 2**, two phones | not started |
 | [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | | done (22 December 2026) |
-| [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | not started |
-| [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | not started |
+| [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | started: `archive`, `upload` (never sent) |
+| [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | started: password files, `--aab` fails without bundletool (AAB never built) |
 | [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | **decision 5** | not started |
 | [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session | not started |
 | [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | GitHub Actions working again | started: `.ci/mobile.sh`, `.github/workflows/mobile.yml` (never run in CI) |
@@ -235,6 +235,23 @@ key. iPhone, and iPad when `ipad = true`.
 
 **Risk.** An unknown check. Hence the first step.
 
+**Status, 22 December (3505d6b).** Written and headless, never sent to Apple:
+- `app ios archive` refuses a profile that is not for distribution (read with `security cms`), signs
+  with the profile's entitlements and a timestamp, and zips `Payload/` into an `.ipa`; the unstripped program is kept beside it.
+- `app ios upload` runs `xcrun altool --validate-app`, then `--upload-app`, with
+  `SURAES_ASC_KEY_ID` and `SURAES_ASC_ISSUER`.
+- Every iOS build carries `PrivacyInfo.xcprivacy` (`gen.privacyManifest`, from `[app.privacy]`);
+  `app.uses-encryption` must be set for an archive, and becomes `ITSAppUsesNonExemptEncryption`.
+- `gen.iosStoreKeys` adds `DTPlatformName` and the other keys Xcode writes.
+- `stageIcon` builds `Assets.car` with `actool`, and refuses an icon with alpha or one under 1024 px.
+- `warnReasonApis` lists the imported symbols with `nm -u` and warns on a "required reason" API.
+- Tests: `storeBuildsCarryTheAppStoreKeys`, `storeConfigDeclaresEncryptionAndPrivacyTypes`,
+  `storeArchivesNeedADistributionProfile`, `archiveAndUploadAreIosActions`.
+
+**Still open:** every *Done when* line. The trivial upload of the first design step has not
+happened (no account, decision 3). Whether `altool` still accepts uploads in 2027 has not been
+checked, and the release guide is not written.
+
 ---
 
 ## WP-07: Google Play
@@ -259,6 +276,17 @@ key. iPhone, and iPad when `ipad = true`.
 - [ ] A test proves the password is in no argument list and no output.
 - [ ] Play's page for the bundle shows 16 KB support and target API 36.
 - [ ] The release guide covers the upload key, Play App Signing, the data safety form and the 12 testers.
+
+**Status, 22 December (3505d6b).** Written and headless:
+- `signAab` gives `jarsigner` the passwords through files with mode 600 (`-storepass:file`,
+  `-keypass:file`), removed after signing; the test `aabPasswordsNeverAppearInArgumentLists`
+  checks `gen.jarsignerArgs`. Each file is created empty with mode 600 before the password is
+  written to it (fixed 22 December after review: it was written first and narrowed after).
+- `--aab` without `bundletool` now fails with a sentence that says how to install it.
+
+**Still open:** an `.aab` has never been built here (no `bundletool`), so `build-apks`,
+`dump manifest` and an upload to internal testing have not run. The test covers the arguments,
+not the output, and the release guide is not written.
 
 ---
 

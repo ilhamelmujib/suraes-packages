@@ -10,6 +10,11 @@
   are set, and now passes them to the job. Verified: 42 test files (451 tests), the packager's
   37, and `helpdesk-mobile` built for the iOS simulator and Android. Not verified: minimizing
   by hand, and the workflow on GitHub (Actions are blocked by billing).
+- **Packager: Play signing passwords.** The files that hand the keystore and key passwords to
+  `jarsigner` are now created empty with mode 600 before the password is written, not narrowed
+  after it (they could be read by another user for a moment). Verified with a small program
+  that the file ends 600 with the text in it, and the packager's tests pass. Not verified:
+  `signAab` itself, which needs `bundletool`.
 
 - **Life cycle and resizing (WP-13).** `ui.onLifecycle { state -> }` (a node, like
   `interceptBack`: put it in the tree while it is needed) hears `"active"`, `"inactive"` and
