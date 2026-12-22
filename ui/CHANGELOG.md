@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Languages, part 3b (W9, WP-22): the caret in right-to-left text, and helpdesk-mobile in
+  three languages.** In a one-line field whose text has right-to-left characters, the caret
+  goes by the bidi order (`font.Typeface.carets`: before a character is its leading edge,
+  after the last its trailing edge), the text starts at the right of the field when it fits,
+  a tap puts the caret at the nearest of those places, and the left and right arrows move it
+  the way they point on screen (word by word, the other way in a right-to-left paragraph). A
+  selection is drawn from one caret to the other, so in mixed directions it covers the span
+  between rather than the characters picked. `ui.resetLanguages()` forgets texts and the
+  chosen language (for tests). The gallery's System screen switches the gallery to English or
+  Arabic and shows a date, money and a number as the language writes them.
+  `examples/helpdesk-mobile` has its words in `assets/texts/` in English, Indonesian and Arabic,
+  counts its conversations with plurals, and uses a chevron icon that turns in Arabic.
+  Verified headless 22 December 2026 (`tests/caret_test.sur`, four tests; two in
+  helpdesk-mobile's `tests/languages_test.sur`); builds for macOS, iOS and Android; the Android
+  APK of helpdesk-mobile holds the three files, and `suraes app` refused it with one key taken
+  out. Not verified: multi-line fields still place the caret from the left; no field was typed
+  in Arabic by hand; the Arabic texts were written without a native reader; the app was not run
+  on any phone in any language.
+
 - **Languages, part 3a (W9, WP-22): layout from the right.** When the language is written from
   the right (Arabic, Hebrew, Persian, Urdu and others), one flag (`node.fromRight`, set by the
   screen from `locale().rtl`) makes layout place every child where its mirror image would be:
