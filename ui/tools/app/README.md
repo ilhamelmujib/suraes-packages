@@ -1,7 +1,7 @@
 # app: build and run a suraes UI app
 
 One command that turns a suraes UI project (a project that depends on the `ui` package and
-exports `suraes_ui_main`) into an iOS `.app`, an Android APK, or a desktop run. It is written
+exports `suraes_ui_main`) into an iOS `.app`, an Android APK, a macOS `.app` or a desktop run. It is written
 in suraes and calls the platform's command-line tools (`xcrun`, `codesign`, `aapt2`,
 `zipalign`, `apksigner`, `adb`). It is meant to become a `suraes app` subcommand.
 
@@ -22,16 +22,19 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app ios run [--sim-name suraes-app] [--detach]   build, boot a simulator, install, launch, stream output
     app android [--release] [--abi arm64-v8a,x86_64] [--aab]   build the APK (and an AAB)
     app android run [--emulator suraes-NAME] [--port 5590] [--serial ID] [--detach]
+    app macos [run] [--release] [--dmg] [--identity NAME] [--keychain-profile PROFILE]   build <Name>.app
+                             (--dmg adds <Name>.dmg; --keychain-profile notarizes and staples)
     app run | app build                         the normal desktop `suraes run` / `suraes build`
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
     app dev                                     hot reload in a desktop window
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
 
-Output goes to `<project>/build/app/{ios-sim,ios-device,android}`.
+Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos}`.
 
-The project's `assets/` folder goes into every phone build: into the `.app` (what `ui.asset` and
-`useFont` read there) and as the APK's and the AAB's `assets/`. Hidden files and folders (a name
+The project's `assets/` folder goes into every bundle: into the iOS `.app`, into the macOS
+`Contents/Resources` (what `ui.asset` and `useFont` read there) and into the APK's and the
+AAB's `assets/`. Hidden files and folders (a name
 starting with a dot) are left out; a symbolic link, and on iOS a name the packager uses itself
 at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a message.
 
@@ -49,13 +52,36 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
 * **Hot reload** (`dev`): builds a dev host once, the ui package with the whole runtime
   (bundle id `<id>.dev`, so it sits beside the app), and the app's own code on its own
   (`suraes build --lib`) into a library the host loads. It then watches `src/`: each save
-  builds the code again (well under a second for the todo example) and the running app takes
-  it. A save that does not compile prints the errors and leaves the app as it was. The app's
+  builds the code again (measured 8.1 s median for the todo example, 22 December 2026 — the
+  same compile step as `app mcp`; see
+  [docs/multiplatform/benchmarks.md](../../../docs/multiplatform/benchmarks.md)) and the
+  running app takes it. A save that does not compile prints the errors and leaves the app as it was. The app's
   state starts again from what its code sets up (as Flutter's hot restart, without starting
   the app again). On Android the host is a debug APK (`<id>.dev`) whose library holds the
   runtime; each build of the app's code is an `.so` linked against it with the NDK's clang
   and copied into the app's files with `adb exec-in run-as` (so only a debuggable app). The
   iOS simulator, Android and the macOS desktop; not on an iPhone, which runs only signed code.
+* **macOS** (`app macos [--release]`): a universal `.app` — `aarch64-macos` and `x86_64-macos`
+  joined with `lipo` — with `Contents/Info.plist` (AppKit: `NSPrincipalClass` NSApplication,
+  the same usage keys as iOS, `LSMinimumSystemVersion` 11.0), the icon packed into
+  `<Name>.icns` with `iconutil`, and `assets/` in `Contents/Resources`, which is where
+  `ui/src/assets.sur` reads them once the program is inside a bundle (`assets.path` becomes
+  `<bundle>/Contents/Resources/...</bundle>`, not `./assets`; a bare desktop build still reads
+  `./assets`). `--release` strips the executable. Signing: `--identity`, or
+  `SURAES_MACOS_IDENTITY`, else the first Developer ID Application certificate in the
+  keychain; with a Developer ID `--release` adds the hardened runtime (`--options runtime`) and
+  a secure timestamp. With no such certificate it signs ad hoc and says so: the app runs on
+  this Mac, `spctl --assess` rejects it and another Mac refuses it. `--dmg` writes
+  `<Name>.dmg` (the app and a link to `/Applications`; `hdiutil create`, falling back to
+  `makehybrid` + `convert` where mounting is not allowed) and checks it with `hdiutil verify`.
+  `--keychain-profile PROFILE` notarizes with `notarytool` and staples (`stapler`) the app and
+  the disk image; the password is in the Keychain profile, made by the author with `xcrun
+  notarytool store-credentials`, never in `suraes.toml` or on the command line. **Not tested**
+  with a Developer ID: the build here had none (ad hoc, `spctl` rejected as expected), and
+  notarization, stapling and opening on a Mac that never had suraes need an Apple account.
+  Measured 22 December 2026: universal binary (`x86_64 arm64`), `plutil -lint` OK, the app
+  launched with `/` as its folder read its assets from `Contents/Resources` (the probe file
+  named the bundle path), and `hdiutil verify` accepted the 4.1 MB `UDZO` disk image.
 * **iOS device** (`--device`): `aarch64-ios`, signed with an identity from
   `security find-identity -v -p codesigning` (or `app.ios.identity` / `SURAES_IOS_IDENTITY`) and
   the provisioning profile in `app.ios.profile` (or `SURAES_IOS_PROFILE`). It checks the
@@ -126,7 +152,8 @@ Everything is optional; defaults come from `[package]`.
 
 ## Requirements
 
-iOS: Xcode (`xcrun`, simulators). Android: the SDK (`ANDROID_HOME`, default
+macOS: nothing beyond the compiler (`lipo`, `codesign`, `sips`, `iconutil` and `hdiutil` come
+with macOS). iOS: Xcode (`xcrun`, simulators). Android: the SDK (`ANDROID_HOME`, default
 `~/Library/Android/sdk`) with build-tools, a platform, platform-tools, the emulator for
 `--emulator`, the NDK (the compiler links with it), and a JDK (`keytool`, `apksigner`).
 Missing pieces are reported with what to install.

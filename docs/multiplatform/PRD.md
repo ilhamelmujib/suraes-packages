@@ -72,7 +72,7 @@ Four levels of evidence, used in all these documents:
 |---|---|---|---|
 | iOS | simulated; one device run | Simulator: the base app, themes, safe areas, secure storage, hot reload. Device: see the note below | everything since W6; every phone service (camera, notifications, biometrics, ...) on hardware |
 | Android | simulated | Emulators with API 34 and 36: the base app, edge to edge, keyboard, themes, hot reload | any real phone; everything since W6; phone services |
-| macOS | simulated | the base app and W1 to W5 by hand | W6 and W7 by hand; an app bundle, signing, notarization |
+| macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image (22 December 2026, ad hoc signed) | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had suraes |
 | Linux, Windows | none | the compiler has targets for both; `ui.run` prints "no screen on this platform yet" | a window, input, text, accessibility |
 | Web | none | the compiler makes `wasm32-wasi` programs | a canvas, input, accessibility |
 
@@ -143,7 +143,7 @@ test). A line that cannot be met is changed here with the owner's agreement, not
 - [ ] Back closes the keyboard, then a dialog, then a screen, then the app, on an Android 16 emulator, by gesture and by button (WP-02).
 - [ ] Median hot reload of the todo example is 2 s or less on the reference machine (WP-03).
 - [ ] `gallery` and `helpdesk-mobile` ran through the [device script](work-packages.md#the-device-script) on one real iPhone and one real Android phone; each failure has an issue (WP-04).
-- [ ] `ui/README.md` and `ui/ROADMAP.md` state only current, measured facts (WP-05).
+- [x] `ui/README.md` and `ui/ROADMAP.md` state only current, measured facts (WP-05).
 
 ### Beta: a developer can ship to testers
 

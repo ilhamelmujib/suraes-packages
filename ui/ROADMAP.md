@@ -13,28 +13,27 @@ Where the ui package goes next, and why. It is based on what Flutter, Compose Mu
 | | How it draws | Language | Hot reload | Platform APIs | Notes |
 |---|---|---|---|---|---|
 | Flutter | its own pixels (Impeller) | Dart | stateful; on devices | plugins with Kotlin/Swift code inside | 2026 priorities: finish Impeller on Android, Wasm on the web, full-stack Dart, AI agents driving hot reload |
-| Compose Multiplatform | its own pixels (Skia) on iOS, Jetpack Compose on Android | Kotlin | Compose Hot Reload 1.0 (bundled since 1.10); on iOS only on the simulator | `expect`/`actual` in Kotlin, Swift for what Kotlin cannot reach | iOS stable since 1.8.0 (May 2025); Compose UI adds about 23 MB to an iOS app |
+| Compose Multiplatform | its own pixels (Skia) on iOS, Jetpack Compose on Android | Kotlin | Compose Hot Reload 1.0 (bundled since 1.10); its documentation describes a desktop target, not an iOS device | `expect`/`actual` in Kotlin, Swift for what Kotlin cannot reach | iOS stable since 1.8.0 (May 2025); Compose UI adds about 9 MB to an iOS app (published by JetBrains, May 2025; not measured by us) |
 | React Native | the platform's own views | JavaScript/TypeScript | Fast Refresh | native modules (Kotlin/Swift), Expo modules | New Architecture is the only one since 0.82; Hermes; upgrades are a known pain |
 | Jetpack Compose | Android's own toolkit | Kotlin | Live Edit | direct | Android only |
 | SwiftUI | Apple's own toolkit | Swift | previews; no hot reload on devices | direct | Apple only |
 
-What every one of them gives an app developer as standard, and suraes does not have yet:
+What every one of them gives an app developer as standard. Most of what this list once held —
+animations, gestures, theming, safe areas, the form inputs, styled text, grids, navigation,
+and many of the platform APIs — is now done (the tables below mark it done; the platform APIs
+are written but have not run on the phones). What is still missing:
 
-- Animations: values that animate when they change, enter and leave transitions, shared
-  elements.
-- Gestures: long press, swipe to dismiss, drag, horizontal scrolling, pinch and zoom.
-- Theming: light and dark mode, the system's text size (Dynamic Type, Android font scale).
-- Safe areas: the notch and the home indicator, the keyboard pushing content up, Android 15's
-  edge-to-edge.
-- More input: date and time pickers, slider, radio buttons, segmented control, selects.
-- Text: styled spans, links, selectable text.
-- Grids, horizontal lists, sticky headers.
-- Navigation: deep links, tabs with stacks in them, state restored after the system kills the app.
-- Platform APIs, through plugins or modules: notifications (local and push), permissions at
-  run time, camera and photo picker, share sheet, open a URL, clipboard, haptics, location,
-  biometrics, secure storage (Keychain, Keystore).
-- Tooling: an inspector, a performance overlay, widget and screenshot tests, an AI agent
-  driving the running app (Flutter and Compose both ship an MCP server for this in 2026).
+- The rest of W7: a date range, a wheel picker, animated list changes, blur, mouse hover and
+  cursors, keyboard traversal, less motion when the system asks for it, saying a change aloud.
+- Services of the phone (W8): the app's life cycle, connectivity, device and battery info,
+  keeping the screen on, orientation, file pickers, sound and speech, sensors, contacts,
+  calendar, printing, a review prompt.
+- Every language (W9): the system's language and region, plurals, locale formats, a
+  right-to-left layout, Indic scripts.
+- Tooling: an inspector, a performance overlay, widget and screenshot tests (an agent can
+  already drive the running app: `app mcp`).
+- Shipping: what stands between this package and the stores (packaging, crash reports, CI,
+  devices, a stable API) is in [docs/multiplatform/PRD.md](../docs/multiplatform/PRD.md).
 
 ## Where suraes can be ahead
 
@@ -42,12 +41,14 @@ What every one of them gives an app developer as standard, and suraes does not h
    Multiplatform and React Native need them for platform APIs. suraes calls the OS
    directly (C, Objective-C runtime, JNI) from suraes code, so a platform API is a suraes
    function with no bridge, no plugin package and no build step in another toolchain.
-2. **Small and fast to start.** No VM and no JavaScript engine: the showcase app is a 2.8 MB
-   APK and a 1.3 MB macOS binary today, unoptimised (debug, one ABI). Flutter and React Native
-   apps start at several MB, and Compose adds about 23 MB on iOS. This has to be measured
+2. **Small and fast to start.** No VM and no JavaScript engine: the todo example is a 6.26 MB
+   debug APK (one ABI) and a 4.17 MB iOS program, measured 22 December 2026
+   ([benchmarks](../docs/multiplatform/benchmarks.md)). Flutter and React Native
+   apps start at several MB, and Compose adds about 9 MB on iOS (published by JetBrains, May
+   2025; not measured by us). This has to be measured
    properly before it is claimed (see phase 3).
 3. **Hot reload on real Android devices and the iOS simulator**, with state kept (phase 1).
-   Compose Hot Reload on iOS runs only on the simulator; SwiftUI has none on devices.
+   Compose Hot Reload's documentation describes a desktop target; SwiftUI has none on devices.
 4. **One language from the database to the screen.** suraes already has the backend packages
    (web, postgres, redis, jobs, auth), and Flutter only lists full-stack Dart as a 2026
    priority. One typed API shared by the server and the app is something none of the four
@@ -207,7 +208,7 @@ plan below): done, W1 to W5.
 
 The catalog above counts widgets, and it is complete. This second look went through what the
 others document today (Flutter's widget catalog and its 3.41 to 3.50 releases, Compose
-Multiplatform 1.11, React Native's components and the Expo SDK 58 module list) and searched
+Multiplatform 1.13, React Native's components and the Expo SDK 58 module list) and searched
 this package's source for each. What was missing is mostly not widgets, but what the widgets can be told to
 do, and services of the phone.
 
@@ -283,6 +284,10 @@ Every widget, before it is ticked:
 - repaints only itself when it changes (the damage tests);
 - has tests (layout, taps, pixels) and a short example in its documentation;
 - tried on macOS, the iOS simulator and the Android emulator; on real phones from phase 1 on.
+
+As of 22 December 2026 the widget waves W1 to W5 were tried on the simulator and the emulator,
+but W6 and W7 were checked by headless tests only (not by hand, not on a simulator or emulator), and nothing here has
+been tried on a real phone ([the four levels of evidence](../docs/multiplatform/PRD.md)).
 
 ## The plan
 

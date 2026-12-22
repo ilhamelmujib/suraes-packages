@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- **Life cycle and resizing (WP-13).** `ui.onLifecycle { state -> }` (a node, like
+  `interceptBack`: put it in the tree while it is needed) hears `"active"`, `"inactive"` and
+  `"background"`; `ui.lifecycleState()` says where the app is. iOS calls it from the scene delegate's
+  active/background callbacks, macOS from the application's (active, resign active, hide),
+  Android from `onStart`, `onPause` and `onStop`;
+  no frame is drawn and no timer runs while the app is in the back. Android's manifest now keeps
+  the activity through `smallestScreenSize|screenLayout|density|layoutDirection|locale|keyboard|navigation`
+  as well as theme and text size, so a split screen, fold, resize or density change restarts
+  nothing. `Ui.onKeepState { … }` / `Ui.onRestoreState { … }` keep the app's own state beside
+  the navigator's screens in `stateText`, separated by `\n--suraes-ui--\n`; `Ui.lifecycle`
+  marks the next frame whole. Verified headless 22 December 2026: resize 390 → 320 → 844 keeps
+  focus, caret, scrolled row and open sheet; the scrolled layer scales with density; a
+  gallery-like page fits 320 to 1,200 points; listener order and background frames as above.
+  Not verified: on a phone, a simulator or an emulator (device runs wait for the owner), Android's
+  "Don't keep activities", dragging an iOS window edge, and the macOS states by hand.
+- **macOS: `app macos`.** `app macos [run] [--release] [--dmg] [--identity NAME]
+  [--keychain-profile PROFILE]` builds a universal `.app` in `build/app/macos/<Name>.app`:
+  `aarch64-macos` and `x86_64-macos` joined with `lipo`, an AppKit `Info.plist` (the same usage
+  keys as iOS, `LSMinimumSystemVersion` 11.0), the icon through `sips` and `iconutil` into
+  `<Name>.icns`, and the project's `assets/` in `Contents/Resources` — which is where
+  `ui.asset` and `useFont` read them when the program is inside a bundle; a plain desktop build
+  still reads `./assets`. Signing is the first Developer ID Application certificate in the
+  keychain, or `--identity` / `SURAES_MACOS_IDENTITY`; a Developer ID also gets the hardened
+  runtime and a timestamp, and with no certificate the build signs ad hoc and says that
+  `spctl` will reject it. `--dmg` writes `<Name>.dmg` (the app and a link to `/Applications`,
+  checked with `hdiutil verify`) and `--keychain-profile` notarizes and staples the app and the
+  image with the password in a Keychain profile, never on the command line. Verified 22
+  December 2026: universal binary, `plutil -lint` OK, an app launched with `/` as its folder
+  read `assets/images/note.txt` from `Contents/Resources`, `hdiutil verify` OK. Not verified:
+  Developer ID signing, notarization, stapling, and opening the app on a Mac that never had
+  suraes (no Apple account here); the disk image is made with `hdiutil makehybrid` + `convert`
+  because `hdiutil create` cannot mount its image in this sandbox.
+
+- **Docs corrected (WP-05):** `ui/README.md`, `ui/tools/app/README.md` and `ui/CHANGELOG.md` no longer claim reload is "well under a second" or that the APK is 2.2 MB; both give measured figures (todo example: 8.1 s median hot reload, 6.26 MB debug APK, 22 December 2026; `docs/multiplatform/benchmarks.md` explains how to repeat every measurement). `ui/ROADMAP.md` drops the Compose "23 MB" figure (JetBrains: about 9 MB, May 2025) and old Compose/React Native versions, lists what is actually missing instead, and says how far the widget waves have really been tried. `ui/bench` now asks for suraes 0.7 so `sh run.sh` works without `SURAES_ALLOW_NEWER` (verified). Not checked: anything on a phone.
+
 - **Fixed: files in `assets/` never reached a phone.** The packager (`tools/app`) now copies the
   project's `assets/` into the iOS app, the APK and the AAB (hidden files left out; a symbolic
   link or a name the bundle uses itself is an error), so `ui.asset` and `useFont` find them.
@@ -504,8 +539,10 @@
 - **`app.android.permissions`** in `suraes.toml` (for example `["INTERNET"]`) puts
   `uses-permission` entries in the Android manifest.
 - **Hot reload**: `suraes app ios dev`, `suraes app android dev` and `suraes app dev` build
-  the app's own code into a library that a running dev host loads after each save (under a
-  second for the todo example), on the iOS simulator, Android (a debuggable `<id>.dev` APK;
+  the app's own code into a library that a running dev host loads after each save (measured
+  22 December 2026: 8.1 s median for the todo example, corrected; see
+  [docs/multiplatform/benchmarks.md](../docs/multiplatform/benchmarks.md)), on the iOS
+  simulator, Android (a debuggable `<id>.dev` APK;
   the libraries are copied into the app with `run-as`) and the macOS desktop. `ui.run` and `runNavigator` hand
   the screen to the host when they run inside one; `ui.runDev` and `Ui.reload` are new. The
   app's state starts again on each reload.

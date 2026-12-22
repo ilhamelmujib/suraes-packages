@@ -159,14 +159,26 @@ cd todo
 $APP android --release --project . ; $APP ios --sim --release --project .
 zipalign -c -P 16 -v 4 build/app/android/*.apk
 
-# The rasterizer (its suraes.toml still asks for suraes below 0.7: see WP-05)
-cd ui/bench && SURAES_ALLOW_NEWER=1 sh run.sh
+# The rasterizer and the headless frames (3 rounds each)
+cd ui/bench && sh run.sh
 ```
 
-Hot reload: start `app mcp --project todo`, speak MCP on its standard input, and time `tools/call`
-with `reload` after each edit of `src/main.sur`. The headless frame test is a small program that
-makes a `Ui`, calls `touch`, `prepare` and `paint`, and times each frame. Neither script is in the
-repository yet: adding both is part of WP-11.
+Hot reload: `ui/bench/reload/run.sh` copies `ui/examples/todo.sur` to a scratch folder, starts
+`app mcp` on it, speaks MCP on its standard input, edits `src/main.sur` and calls `reload`
+five times, timing each call. On 22 December 2026 it gave 8,524 · 8,677 · 9,017 ms in a
+three-reload run (median 8,677 ms), and 8,319 ms on the gate run; the table above, taken with
+a hand-driven agent, gave 8.1 s. Frames: `ui/bench/frames` (built by `ui/bench/run.sh`, also
+listed in `ui/bench/README.md`) builds a screen, makes a `Ui`, and times `prepare` and `paint`
+for 600 frames of scrolling 8 points and 600 of resizing between 390 × 844 and 844 × 390. On
+22 December 2026, three runs: scrolling median 0.566 to 0.584 ms, p99 0.66 to 0.92 ms;
+resizing median 0.562 to 0.605 ms, p99 0.68 to 0.83 ms. Its screen is simpler than the one
+in the table above (a text and a button per row, no avatar or badge), so its median is
+higher and the two are not the same measurement.
+
+`ui/bench/gate.sh` compares a run with `ui/bench/baseline.txt` and refuses a tree that is 15%
+slower, over an Alpha limit of this page, or 3% larger with no line in `ui/CHANGELOG.md`.
+On 22 December 2026 it refuses the tree it was written on: hot reload is 8.3 s against the
+2 s Alpha limit (WP-03). The gate is run by hand, not in CI.
 
 **Not measured, and needed:** anything on a phone; a store's own download size; a release APK;
 memory with a window open; the windowed, simulator and Android reload; Compose, Flutter and React

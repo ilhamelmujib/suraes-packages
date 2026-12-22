@@ -14,6 +14,7 @@ ROUNDS=${ROUNDS:-3}
 export FONT=${FONT:-$ROOT/fonts/Roboto-Regular.ttf}
 
 (cd suraes && "$SURAES" build)
+(cd frames && "$SURAES" build)
 
 WORKLOADS="ascii_cold_17 ascii_warm_17 fill_screen fill_screen_alpha roundrect_12_cards roundrect_stroke_12 text_40_cold_51 text_40_warm_51 text_40_cold_17 text_40_warm_17 measure_40_17 scroll_copy blit_full blit_full_blend"
 
@@ -30,6 +31,11 @@ for w in $WORKLOADS; do
         ONLY=$w suraes/build/uibench >> "$OUT"
         r=$((r + 1))
     done
+done
+r=1
+while [ $r -le "$ROUNDS" ]; do
+    SURAES_FRAMES=${FRAMES:-600} frames/build/uiframes >> "$OUT"
+    r=$((r + 1))
 done
 python3 -I - "$OUT" <<'PY'
 import sys, collections

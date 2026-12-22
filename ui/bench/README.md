@@ -22,6 +22,50 @@
 sh run.sh        # builds, takes the lock (BENCH_LOCK), runs each workload 3 times, prints the median
 ```
 
+`run.sh` also runs the two frame workloads below (from `frames/`), appending their medians to
+the same list. It is run by hand on the reference machine before a release, not by CI: CI
+machines vary too much for the millisecond numbers to mean anything (and GitHub Actions on
+this repository is refused for billing today).
+
+## Frames, without a window (`frames/`)
+
+`frames/src/main.sur` builds a screen the way an app does — a header, a field and a `list` of
+1,000 rows (a text and a button each) — makes a `Ui`, resizes it to 390 × 844, and times each
+frame as a host times one: `prepare()` (layout and the damaged region), then `paint()` into a
+`Surface` at scale 3. No window, no GPU, no copy to a screen.
+
+| Workload | What it does |
+|---|---|
+| `frames_list_scroll` | 600 frames, scrolling 8 points back and forth each frame |
+| `frames_rotate` | 600 frames, resizing between 390 × 844 and 844 × 390 each frame |
+
+Each line is `name median_ms p99_ms frames`. `SURAES_FRAMES` sets the frame count (600).
+
+## Hot reload (`reload/`)
+
+`reload/run.sh` copies `ui/examples/todo.sur` into a scratch folder, starts `app mcp` on it,
+speaks MCP on its standard input, edits `src/main.sur` (a comment) and calls `reload`,
+timing each call. It prints `reload_ms median p99 n` and the raw times. `RELOADS` sets how
+many (5). This measures the same thing a coding agent waits for, compiler and load included.
+
+## The gate (`gate.sh`)
+
+```sh
+sh gate.sh                  # compare with baseline.txt, refuse over a limit
+sh gate.sh --update         # write baseline.txt from this run
+sh gate.sh --update --note "what the size buys"   # ... with a line in ui/CHANGELOG.md
+```
+
+It runs the rasterizer bench, the frame bench, the reload bench and the size of the todo
+library (the Android one when an NDK is found, else this machine's `aarch64` object), then
+refuses (exit 1) when a value is 15% slower than `baseline.txt`, over an Alpha limit of
+[benchmarks.md](../../docs/multiplatform/benchmarks.md#targets), or the library is 3% larger
+with no note in `ui/CHANGELOG.md`. `SKIP_RELOAD=1` and `SKIP_SIZE=1` leave those out for a
+quick run.
+
+On 22 December 2026 the gate refuses the tree it was written on: hot reload medians 8.3 to
+8.7 s against the Alpha limit of 2 s (WP-03, the compiler).
+
 The text screens use Roboto Regular (`../fonts`), kerning, and four glyph positions between
 pixels, like a UI would. The reference for the numbers in the changelog was a C program of
 the same workloads on stb_truetype v1.28 (the signed-area rasterizer) and plain `-O3` loops

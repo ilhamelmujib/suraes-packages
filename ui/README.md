@@ -66,8 +66,12 @@ suraes app ios dev          # hot reload: save a file, the running app updates
 suraes app android dev      # the same on an Android device or emulator
 ```
 
-With `dev`, each save builds only the app's own code (well under a second) and the running
-app loads it, on the iOS simulator, an Android device or emulator, or in a macOS window. The
+With `dev`, each save builds only the app's own code and the running
+app loads it, on the iOS simulator, an Android device or emulator, or in a macOS window. A
+save took 8.1 s median for the todo example on 22 December 2026 (measured through `app mcp`,
+which uses the same compile step; see
+[benchmarks](../docs/multiplatform/benchmarks.md) — under 2 s is
+[WP-03](../docs/multiplatform/work-packages.md)). The
 screens the app opened by name (`nav.route`, `nav.go`) are opened again by the new code, so it
 stays on the screen it was on, and the signals keep their values. A signal made where the
 app sets itself up, or where a named screen is built, is matched with the one the code before
@@ -144,11 +148,15 @@ keeps one hidden input view (and, for TalkBack, invisible proxy views). They dra
 ## Performance
 
 Measured against SwiftUI, Jetpack Compose, Compose Multiplatform, React Native and Flutter
-on an iOS simulator and an Android emulator (one Mac; not phones):
+on an iOS simulator and an Android emulator (one Mac; not phones). The whole table is one
+session with an earlier and smaller build of this package, and is kept for the order of the
+results; today's figures (22 December 2026) and how to repeat every measurement are in
+[docs/multiplatform/benchmarks.md](../docs/multiplatform/benchmarks.md), where the todo
+example's debug APK is 6.26 MB (one ABI):
 
 | | ui | Others |
 |---|---|---|
-| Android APK | 2.2 MB | Compose 2.1, Flutter 16.2, React Native 18.3 |
+| Android APK | 2.2 MB then; 6.26 MB today | Compose 2.1, Flutter 16.2, React Native 18.3 |
 | Android cold start | 234–311 ms | Compose 344, CMP 328, Flutter 496 |
 | Tap on a 1,000-row list (iOS) | 1.0 ms | SwiftUI 5.3, CMP 8.0 |
 | Memory, Android / iOS | 24 / 19 MB | Compose 27, Flutter 64 / SwiftUI 17, CMP 24 |

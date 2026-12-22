@@ -19,18 +19,18 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-02](#wp-02-back-on-android-16) | Back on Android 16 | alpha | S | | an API 36 emulator | started (2e785d1) |
 | [WP-03](#wp-03-hot-reload-under-two-seconds) | Hot reload under two seconds | alpha | L | | the compiler session | not started |
 | [WP-04](#wp-04-the-device-session) | The device session | alpha | M | 01, 02 | **decision 2**, two phones | not started |
-| [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | | not started |
+| [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | | done (22 December 2026) |
 | [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | not started |
 | [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | not started |
 | [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | **decision 5** | not started |
 | [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session | not started |
-| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | GitHub Actions working again | not started |
-| [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | not started |
+| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | GitHub Actions working again | started: `.ci/mobile.sh`, `.github/workflows/mobile.yml` (never run in CI) |
+| [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | started |
 | [WP-12](#wp-12-accessibility) | Accessibility | beta | L | 04 | two phones | not started |
-| [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | | not started |
+| [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | | started (22 December 2026) |
 | [WP-14](#wp-14-phone-services-w8) | Phone services (W8) | 1.0, in part | L | 13 | phones | not started |
-| [WP-15](#wp-15-macos-distribution) | macOS distribution | 1.0 | M | 01 | **decision 1**, an Apple account | not started |
-| [WP-16](#wp-16-a-stable-api) | A stable API | 1.0 | M | beta | the owner's review | not started |
+| [WP-15](#wp-15-macos-distribution) | macOS distribution | 1.0 | M | 01 | **decision 1**, an Apple account | started |
+| [WP-16](#wp-16-a-stable-api) | A stable API | 1.0 | M | beta | the owner's review | started: `ui/API.md`, `ui/API.txt`, `ui/tools/api.sh` (not yet read by the owner) |
 | [WP-17](#wp-17-reaching-the-system-from-an-app) | Reaching the system from an app | 1.0 | M | 16 | | not started |
 | [WP-18](#wp-18-android-callbacks-and-push) | Android callbacks and push | after 1.0 | L | 07 | **decision 4** | not started |
 | [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** | not started |
@@ -198,8 +198,8 @@ note pass, fail or not tried, with the phone, the system version and the commit.
 - One way to state a test level, that of the PRD's section 3.
 
 **Done when.**
-- [ ] Every number in those files has a date and a condition, or is gone.
-- [ ] `sh run.sh` in `ui/bench` works without `SURAES_ALLOW_NEWER`.
+- [x] Every number in those files has a date and a condition, or is gone.
+- [x] `sh run.sh` in `ui/bench` works without `SURAES_ALLOW_NEWER`.
 
 ---
 
@@ -355,6 +355,13 @@ the same tests, an Android build. Artifacts: the APK and the `.app`.
 - [ ] A commit that adds 5% to the library is refused, and passes with a note in the changelog.
 - [ ] On a 120 Hz iPhone and a 120 Hz Android phone, scrolling runs at 120 and an idle screen draws nothing.
 
+**State (22 December 2026).** Scope 1 and 2 are in `ui/bench`: the headless frame workloads
+(`frames/`), the hot reload driver (`reload/`) and `gate.sh` + `gate.py` with `baseline.txt`
+(refuses 15% slower than the baseline, 3% larger without a note in `ui/CHANGELOG.md`, and over
+the Alpha limits of benchmarks.md — today `reload_ms` 8.3 s against 2 s, refused on purpose
+until WP-03 lands). Not done: scopes 3 to 5, 120 Hz on a phone, the 5%-with-a-note path (the
+size rule is 3%), and the gate has never run in CI (WP-10).
+
 ---
 
 ## WP-12: Accessibility
@@ -410,6 +417,33 @@ those restart the activity, and only named screens come back.
 - [ ] `gallery` has no page that breaks between 320 and 1,200 points.
 - [ ] In the background no frame is drawn and no timer of ours keeps the phone awake.
 
+**Status, 22 December 2026.** In the code: `configChanges` in `gen.sur` now names
+`orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|layoutDirection|locale`,
+so split screen, a resize, rotation and a density change come to the running activity;
+`ui.onLifecycle { state -> }` (a zero-size node, as `interceptBack`, so the tree owns the
+listener) hears `active`, `inactive` and `background` from `Ui.lifecycle`; the platforms call it
+from `onStart`/`onPause`/`onStop` (Android), `applicationDidBecomeActive:`/`WillResignActive:`/
+`DidEnterBackground:`/`WillEnterForeground:` (iOS) and the same on macOS; `Ui.frame`, Android's
+`wantFrame`, iOS's `viewFrame` and macOS's `wakeTimer` refuse to work in the background;
+`Ui.stateText` carries the navigator's screens plus what the app keeps through
+`Ui.onKeepState` (separated by `--suraes-ui--`), restored by `Ui.restoreState`; iOS reads its
+traits from the window, and `viewLayout` remakes the IOSurface when the bounds or scale change.
+Checked headless (`$SURAES test` in `ui`, 22 December 2026): `tests/resize_test.sur` — 390 → 320
+→ 844 keeps focus, field text, caret and the scrolled row with the sheet open; the scrolled
+layer's pixels scale with density; a gallery-like page stays inside the width from 320 to 1,200
+points; `tests/lifecycle_test.sur` — the listener hears `inactive`, `background`, `active` once
+each and not an unknown state, no frame is drawn in the background and frames return on
+`active`, the app's own state is kept beside the navigator's. **Still open:** not seen on a
+phone, a simulator or an emulator (the SDK is here, but device runs wait for the owner, PRD
+decision 2): Android's "Don't keep activities"
+has not been tried, nor a split screen, a rotation by hand or the system stopping the app;
+`onConfigChanged` reads density and font scale but nothing has drawn at a new density on a
+device; iOS was not dragged at a window edge. iOS hears the four states through the *scene*
+delegate (`sceneDidBecomeActive:` and the others; with scenes UIKit never calls the app
+delegate's, which held them at first: fixed in review). macOS hears `active`, `inactive` (resign
+active) and `background` (hidden with Cmd-H); a window that is only minimized stays `inactive`.
+None of this was run by hand.
+
 ---
 
 ## WP-14: Phone services (W8)
@@ -451,14 +485,27 @@ password for notarization stays in a Keychain profile made by the user, never in
 
 **Done when.**
 - [ ] `spctl --assess` accepts the app, and it opens by double click on a Mac that never had suraes.
+  (Needs a Developer ID Application certificate: without one the build signs ad hoc and says so.)
 - [ ] W6 and W7 were used by hand on a Mac: selection, sheets, drag and drop, fonts, and the fixes noted.
-- [ ] It opens with its assets from any folder.
+- [x] It opens with its assets from any folder. (22 December 2026: the universal `.app` launched with `/`
+  as its folder read `assets/images/note.txt` from `Contents/Resources`; the probe file named that path.)
+
+**State (22 December 2026).** `app macos [run] [--release] [--dmg] [--identity NAME]
+[--keychain-profile PROFILE]` is in `main.sur`: `aarch64-macos` + `x86_64-macos` joined by `lipo`,
+`Contents/Info.plist` from `gen.macosPlist`, the icon through `sips` + `iconutil` into
+`<Name>.icns`, `assets/` staged into `Contents/Resources`, `assets.sur` reading them there when the
+program is in a bundle. `--dmg` writes a `UDZO` disk image (and falls back to `hdiutil makehybrid` +
+`convert` where mounting is not allowed); `--keychain-profile` runs `notarytool submit --wait` and
+`stapler staple` on the app and the image. Verified here: universal binary, `plutil -lint`,
+`hdiutil verify`, the assets probe above; `spctl --assess` rejected the ad hoc signature as
+expected. Not verified (no Apple account here): Developer ID signing with the hardened runtime,
+notarization, stapling, opening on a Mac that never had suraes, double click in Finder.
 
 ---
 
 ## WP-16: A stable API
 
-**Why.** `lib.sur` has 186 public functions, written in three days. A stranger's app breaks with
+**Why.** `lib.sur` has 187 public functions, written in three days. A stranger's app breaks with
 each rename.
 
 **Scope.** Review every public name and its parameters; write the policy; add a check.
