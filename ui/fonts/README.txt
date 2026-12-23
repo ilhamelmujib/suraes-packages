@@ -19,3 +19,12 @@ Copyright Google LLC. Licensed under the Apache License 2.0 (LICENSE-MaterialSym
 tests/data/NotoSansCJKsc-Subset.otf: twelve glyphs of Noto Sans CJK SC (the variable CFF2 build in
 Android 16's /system/fonts/NotoSansCJK-Regular.ttc), cut by tools/cjk/make.py, for the CFF2
 tests. Copyright Google and Adobe. Licensed under the SIL Open Font License 1.1 (OFL.txt).
+
+tests/data/NotoColorEmojiCOLR-Subset.ttf: seventeen emoji of Noto Color Emoji (the COLR version 1 build in
+Android 14 and later's /system/fonts/NotoColorEmoji.ttf) with the ZWJ sequences, skin tones and
+keycaps made of them, cut by tools/colr/emoji-subset.py; NotoColorEmojiCOLR-ref.png is how Skia
+draws them (tools/colr/reference.py). Copyright Google. Licensed under the SIL Open Font License 1.1
+(OFL.txt).
+
+tests/data/colr-paints.ttf: a font made by tools/colr/synthetic.py (the repository's own, no third-party
+design) with every COLR paint, and colr-paints-ref.png, how Skia draws it.

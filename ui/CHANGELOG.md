@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Colour emoji drawn as layers (COLR) on Android 14 and later.** Noto Color Emoji there is a
+  `COLR` version 1 font (paint graphs, no pictures), which `ui` could not draw: no emoji showed.
+  - New module `colr` reads `COLR` (version 0 layers and version 1: layers, solid colours, linear,
+    radial and sweep gradients with pad, repeat and reflect, glyph shapes, other colour glyphs,
+    matrix, translate, scale, rotate and skew with or without a centre, and all 28 composite modes)
+    and `CPAL`; `font` draws a glyph's paint into the same `Bitmap` with an `image` that PNG
+    emoji use, at the size asked, in its clip box. So `Typeface` and the canvas needed no change.
+    `Font.hasColor` is true for such a font and `Font.drawsColor(glyph)` says whether a glyph
+    has colours.
+  - Emoji sequences (skin tones, families, keycaps, the pride flag) go through the font's GSUB
+    ligatures as before. Android keeps its flags in a second font (`NotoColorEmojiFlags.ttf`,
+    CBDT pictures): `systemText()` maps it after the emoji font and a sequence is looked up in
+    every colour font.
+  - A character that is text unless a variation selector says otherwise (Emoji_Presentation=No: "☑",
+    "✔", "✖", "★") now keeps the text fonts' glyph even if the emoji font has a picture for it;
+    the emoji font draws it when no text font has it or when U+FE0F follows. Before, Apple Color
+    Emoji's "✔" would have come before the symbol font's. Emoji by default are unchanged.
+  - Verified 23 December 2026: all 57 glyphs of a font made for the test (every paint kind and
+    all 28 composite modes) and 17 emoji of the real font (including a skin tone, a family, a
+    keycap and the pride flag), against Skia through BlackRenderer: the mean difference of a glyph is
+    under 1 of 255, the worst pixel at an antialiased edge (the sheets are the tests' references, `tests/colr_test.sur`); on the Android 16
+    emulator, by eye: the todo example with emoji, flags, a skin tone, a ZWJ family, a keycap, and
+    "☐ ☑ ✔ ✕" in the text colour, regular and bold. About 0.4 ms for an emoji at text sizes.
+  - Not verified: a phone or tablet; Android 14 and 15 (their emoji fonts were not looked at); composite modes and gradients in fonts other than the
+    two in the tests.
+  - Limits: the variable forms of the paints (`PaintVar…`, with a `VarStore`) are drawn at their
+    default values; gradient colours are interpolated before they are premultiplied, as Skia does; the text colour (palette entry 0xFFFF) is black, since an emoji is a picture.
+    Android before 14 has the `CBDT` emoji font and worked before.
+
 - **Variable PostScript (CFF2) fonts: Chinese, Japanese and Korean in Noto Sans CJK on Android 16.**
   Android 16's `NotoSansCJK-Regular.ttc` (Japanese, Korean, Simplified and Traditional Chinese, 65 000
   glyphs each) is a variable font with CFF2 outlines, which `Font` refused, so those languages showed
@@ -46,8 +75,9 @@
   - On Android 16 the system's Noto Sans CJK is a variable PostScript (CFF2) font, which `ui`
     could not read when this was written (see the entry above: it reads it now, and the sans
     is used; Noto Serif CJK stays behind it). Fixed with it: "☑" and "✔" drew nothing on Android 14 and later, because the emoji
-    font there (COLR pictures, which `ui` cannot draw) took them with empty glyphs before the
-    symbol font was asked; such an emoji font is now left out. Emoji still do not show there.
+    font there (COLR, which `ui` could not draw then) took them with empty glyphs before the
+    symbol font was asked; such an emoji font was left out. Emoji show there now (see the entry
+    above) and "☑" comes from the symbol font again, as a text character.
   - Verified 23 December 2026 on an Android 16 emulator, by eye: the same texts as on iOS.
   - Verified 23 December 2026 on Ubuntu 26.04 (arm64, in Docker) with its packages
     `fonts-dejavu-core`, `fonts-noto-core`, `fonts-noto-cjk` and `fonts-noto-color-emoji`: a
