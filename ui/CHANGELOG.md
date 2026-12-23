@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- **A live camera (alterians S-13): `ui.camera()` and `ui.cameraPreview(cam)`.**
+  - What it does: the back or front camera (`start(front:)`, `flip`), the flash (a torch while
+    a clip records), JPEG photos (`takePhoto(path)`), and MP4 clips of H.264 and AAC, 720p
+    where the camera has it (`startRecording(path, sound:)`, `stopRecording`). `state` is a
+    signal: idle, starting, running, recording or failed (with why), which cameras there are,
+    the preview's size, the seconds recorded.
+  - The preview is a layer under the canvas, as a video is, so a shutter button or a
+    half-transparent bar over it stays over it.
+  - Android: the NDK's Camera2, reached through dlopen. The preview goes to an OpenGL texture,
+    photos to an `AImageReader`, clips to a `MediaRecorder` fed from a surface.
+  - iOS and macOS: `AVCaptureSession` with its preview layer, photo output and movie output.
+  - In the background the camera is let go at once, not at the next timer turn (Android stops
+    those there, and the camera stayed on). It is taken again when the app returns. A clip cut
+    short by that is finished and handed to the next `stopRecording`.
+  - A photo or a clip asked for is always answered, also when the camera is lost or a photo
+    never comes (10 seconds).
+  - Fixed on the way: a camera started, or a video loaded, before Android had made the app's
+    window failed with a message about OpenGL. Both now wait for the window.
+  - Verified 23 December 2026:
+    - `tests/camera_test.sur`: six headless tests.
+    - `examples/camera-check`, 7 checks (preview, photo, photo with flash, a 3-second clip with
+      sound, the clip played back, the front camera, stop and start again) on the Android API
+      36 and 34 emulators with their emulated cameras. The preview, the photo and the clip are
+      upright in screenshots, and the system lists no camera client while the app is in the
+      background.
+  - Not verified:
+    - **iOS and macOS capture has never run.** The simulator has no camera, and the Mac's was
+      not opened. The code builds, its selectors exist in AVFoundation with the types used, and
+      without a camera or permission the app says so and goes on.
+    - a phone of either kind: real sensors, focus, the flash, sound in a clip by ear;
+    - the picture of the front camera (its check only sees that it runs), and whether its
+      preview, photos and clips are mirrored as people expect;
+    - a phone held sideways: photos and clips are upright for a phone held upright only;
+    - `seconds` of a clip is from the app's clock, up to 0.2 s off the file's length.
+
 - **Video (alterians S-12): `ui.videoPlayer()` and `ui.video(player)`.**
   - What it is: a video player is the audio player with a picture. It has the same `load`
     (a file or an `https://` URL), `play`, `pause`, `seek`, `setRate`, `setVolume`, queue and
