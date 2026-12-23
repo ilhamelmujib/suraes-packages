@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="projects" src="https://img.shields.io/badge/projects-7-c9a45c?style=flat-square">
+  <img alt="projects" src="https://img.shields.io/badge/projects-10-c9a45c?style=flat-square">
   <img alt="recipes" src="https://img.shields.io/badge/recipes-60-0e1512?style=flat-square">
   <img alt="checked by CI" src="https://img.shields.io/badge/checked%20by-CI-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -15,7 +15,7 @@
 <h3 align="center">Real projects, not snippets.</h3>
 
 <p align="center">
-  Nine projects, from a first web app to a multi-tenant AI helpdesk, and a cookbook with a<br>
+  Ten projects, from a first web app to a multi-tenant AI helpdesk, and a cookbook with a<br>
   short recipe for every common task. Each one is formatted, compiled, tested and run by CI.
 </p>
 
@@ -43,6 +43,7 @@ a few ideas to the one before.
 | 4 | [**helpdesk**](helpdesk) | **The flagship:** a multi-tenant helpdesk with AI reply drafts | A modular monolith with everything below | web, websocket, postgres, redis, jwt, openai, smtp, s3, image, mcp |
 | 4 | [**helpdesk-api**](helpdesk-api) | The helpdesk's API written once: its types and a typed client, used by the server and the app | One set of types on both ends of HTTP; a client with a swappable transport | (std.http, std.json) |
 | 4 | [**helpdesk-mobile**](helpdesk-mobile) | The helpdesk's agent inbox as an iOS and Android app | Screens and a navigator, network calls off the UI thread, a password field, one codebase for iOS, Android and macOS | ui |
+| 4 | [**voice-feed**](voice-feed) | A feed of voice notes as an iOS, Android and Mac app, with its server | An app in layers, each a package; a store with a pure reducer per screen; sign-in through the browser, recording, camera, gallery, video, live comments, a feed that is there offline; one test through app and server | ui, web, websocket, oauth, sqlite |
 
 What **helpdesk** puts together:
 
@@ -64,7 +65,7 @@ suraes test
 Every project works the same way: `suraes run`, `suraes test`, and a `smoke.sh` that runs
 it as a user would. Projects that need a database start without one where they can
 (SQLite, a fake LLM), and their README says how to point them at the real thing. The
-examples need **suraes 0.5** or newer.
+examples need **suraes 0.5** or newer (voice-feed needs 0.7).
 
 ## Project layout
 
@@ -229,7 +230,8 @@ S3 needs `S3_ENDPOINT`; without it, the recipes talk to AWS S3.
 
 ## How the examples are checked
 
-On every change, CI runs [`.ci/examples.sh`](../.ci/examples.sh) over each project:
+On every change, CI runs [`.ci/examples.sh`](../.ci/examples.sh) over each project (and
+each package of a project that has several):
 `suraes fmt --check`, `suraes check`, `suraes test`, and `smoke.sh`, which builds the
 binary and drives it like a user would (HTTP requests, CLI commands, an MCP session). With
 PostgreSQL, Redis and NATS (with JetStream) available, the tests that need them run, and

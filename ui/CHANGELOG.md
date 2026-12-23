@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **What the first whole app needed (alterians S-20, [examples/voice-feed](../examples/voice-feed)).**
+  - `nav.onClose { … }` in the function that makes a screen: runs once when that screen is gone
+    for good (popped, replaced, or the navigator disposed), to end what it started.
+  - `ui.dataFolder()` and `ui.cacheFolder()`: where an app keeps its own files, and files the
+    system may clear. `ui.assetBytes(name)`: a file of `assets/`. `android.javaVM()`: for
+    packages that need Java before Android 12, as sqlite does.
+  - Fixed: a `list` whose rows size themselves took each row for 48 points tall before it had
+    measured any, so a feed of tall posts built 15 rows at the start where 6 were enough, and
+    fetched the photos of all of them. It now stops when the measured rows fill the view.
+  - Fixed: buttons inside a tappable card could not be reached by a screen reader. They are items
+    of their own now, after the card. Checked in the accessibility tree by tests, not yet with
+    VoiceOver or TalkBack.
+  - Fixed: the title of an `appBar` without a back button stood 4 points from the edge; it is 16
+    now, where the text of a screen begins.
+  - Not fixed: a task that `ui.background` waits for keeps the app looking for its answer, about
+    1.4 % of one core on the Android emulator for as long as it waits.
+
 - **Crash reports (alterians S-18, multiplatform WP-08): `ui.onCrash`.**
   - A panic, a stack overflow or a fatal signal is written to a file in the app's folder as it
     happens, by the suraes runtime (`suraes_crash_fd`, which needs the compiler of 23 December

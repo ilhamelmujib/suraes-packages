@@ -1,5 +1,6 @@
 #!/bin/sh
-# Checks every example project (a folder of examples/ with suraes.toml), or the ones named:
+# Checks every example project (a folder of examples/ with a suraes.toml, or with several
+# packages somewhere inside it), or the ones named:
 #
 #     sh .ci/examples.sh [example…]
 #
@@ -18,8 +19,17 @@ SURAES=${SURAES:-suraes}
 export SURAES
 ROOT=$PWD
 
+# The folders with a package in the example at $1: itself, or the ones inside it.
+packages() {
+    if [ -f "$1/suraes.toml" ]; then
+        printf '%s\n' "$1"
+        return
+    fi
+    find "$1" -name build -prune -o -name suraes.toml -print | sort | sed 's,/suraes.toml$,,'
+}
+
 if [ $# -eq 0 ]; then
-    set -- $(for d in examples/*/; do [ -f "$d/suraes.toml" ] && printf '%s ' "$(basename "$d")"; done)
+    set -- $(for d in examples/*/; do [ -n "$(packages "$d")" ] && printf '%s ' "$(basename "$d")"; done)
 fi
 
 # Compiles the example in the current folder; a library (src/lib.sur and no main.sur) is
@@ -38,23 +48,39 @@ check_example() {
 }
 
 failed=0
+
+# Checks, formats and tests the package at $1 ($2 names it). 2: it needs a newer suraes.
+check_package() {
+    out=$(cd "$1" && check_example 2>&1) || {
+        case $out in
+            *"needs suraes"*)
+                echo "skip  $2: $(printf '%s' "$out" | grep -m1 'needs suraes')"
+                return 2 ;;
+        esac
+        printf '%s\n' "$out"
+        echo "FAILED $2: check"
+        return 1
+    }
+    r=0
+    (cd "$1" && "$SURAES" fmt --check) || r=1
+    if [ -d "$1/tests" ] || [ -f "$1/src/main.sur" ]; then
+        (cd "$1" && "$SURAES" test) || r=1
+    fi
+    return $r
+}
+
 for ex in "$@"; do
     echo "== examples/$ex"
     dir="$ROOT/examples/$ex"
     [ -f "$dir/README.md" ] || { echo "$ex: README.md is missing"; failed=1; }
-    out=$(cd "$dir" && check_example 2>&1) || {
-        case $out in
-            *"needs suraes"*)
-                echo "skip  $ex: $(printf '%s' "$out" | grep -m1 'needs suraes')"
-                continue ;;
-        esac
-        printf '%s\n' "$out"
-        echo "FAILED $ex: check"
-        failed=1
-        continue
-    }
-    (cd "$dir" && "$SURAES" fmt --check) || failed=1
-    (cd "$dir" && "$SURAES" test) || failed=1
+    broken=0
+    for p in $(packages "$dir"); do
+        [ "$p" = "$dir" ] || echo "-- ${p#"$ROOT/"}"
+        check_package "$p" "${p#"$ROOT/examples/"}" || { broken=$?; [ $broken = 2 ] || failed=1; }
+        # (it needs a newer suraes: so does the rest)
+        [ $broken = 2 ] && break
+    done
+    [ $broken = 2 ] && continue
     if [ -f "$dir/smoke.sh" ]; then
         sh "$dir/smoke.sh" || { echo "FAILED $ex: smoke"; failed=1; }
         if [ -n "${PG_URL:-}" ] && [ -n "${REDIS_ADDR:-}" ] && command -v psql >/dev/null; then

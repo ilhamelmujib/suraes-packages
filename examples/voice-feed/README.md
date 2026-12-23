@@ -1,0 +1,106 @@
+# voice-feed
+
+A social feed of voice notes for iOS, Android and the Mac, with the server it talks to. Both are
+suraes, from the database to the pixels.
+
+- Sign in through the system's browser: the demo's people, or Google (or any OpenID provider)
+  when the server has a client id. The app never sees a password or the provider's secret.
+- A feed that comes in pages. The newest page is kept on the device, so it is there without a
+  connection.
+- Posts with a voice note, photos and videos: recorded in the app, taken with its camera, or
+  chosen in a gallery of its own.
+- Comments that arrive while you look, over a WebSocket.
+- Crash reports, sent to the same server at the next start.
+
+## Run it
+
+```sh
+cd examples/voice-feed/server
+suraes run                      # http://127.0.0.1:8090, with four people and some posts
+
+cd ../app                       # in another terminal
+suraes run                      # the Mac
+app ios run                     # the iOS simulator
+app android run                 # the Android emulator
+```
+
+`app` is the ui package's [tool for phones](../../ui). A phone does not see your computer as
+`127.0.0.1`: write an address it can reach in `app/assets/server.txt`.
+
+```sh
+sh smoke.sh                     # starts a server of its own and walks through the API
+(cd e2e && suraes test)         # the whole app against the real server, without a window
+```
+
+Needs **suraes 0.7** or newer. Until 0.7 is released, build the compiler from its main branch and
+set `SURAES_ALLOW_NEWER=1`: `web` is not marked as checked with 0.7 yet.
+
+## How it is built
+
+Each folder is a package, so a layer can only reach what its `suraes.toml` names, and the
+compiler refuses the rest.
+
+```
+app/              the composition root: graph.sur makes everything once and hands it down
+feature/          the screens. Each has a state, intents, effects, and a pure reduce function
+data/             repositories: the API first, SQLite for when it does not answer
+core/contract/    what the app and the server say to each other, written once
+core/network/     the HTTP client and the errors a screen has to know
+core/platform/    the Store, one player for many clips, files fetched when first seen
+core/design/      the looks the screens share
+server/           the API, the sign-in, the live comments
+e2e/              one person's way through all of it
+```
+
+A screen works like this: whatever happens is an *intent*; `reduce(state, intent)` gives the next
+state and a list of *effects*; the effects run off the UI thread and send what comes of them back
+as intents. `reduce` touches nothing, so
+[its tests](feature/tests/reduce_test.sur) are plain values in and out.
+
+Three things worth copying:
+
+- **`nav.onClose`** ends what a screen started: its request, its live line, its recording.
+  Closing the `Store` also lets go of its effects; otherwise a screen that another one can call
+  (the feed hears of new posts) would never be freed.
+- **The contract is a package.** A field that changes on the server does not compile in the app.
+- **The end-to-end test fails on a leak**, as every suraes test does. It found the one above.
+
+## A server of your own
+
+HTTPS is the job of a proxy in front (Caddy, nginx, a load balancer). In `app/assets/server.txt`:
+
+```
+server = https://feed.example.com
+```
+
+For a proxy on your desk with a certificate of its own, put its root in `app/assets/root.pem`;
+the app trusts it besides the system's. A browser does not, so give the sign-in page another
+address with `pages = http://…`.
+
+| Variable | What it is | Default |
+|---|---|---|
+| `VOICE_ADDR` | where to listen | `127.0.0.1:8090` |
+| `VOICE_DATA` | the folder for the database and the files | `data` |
+| `VOICE_PUBLIC_URL` | the address the browser sees | `http://` + `VOICE_ADDR` |
+| `VOICE_CLIENT_ID`, `VOICE_CLIENT_SECRET` | a client of Google's; without them, the demo's people | |
+| `VOICE_ISSUER` | another OpenID provider | Google |
+
+The redirect address to register with the provider is `VOICE_PUBLIC_URL` + `/auth/callback`.
+The demo lets anyone be anyone: do not put it on the internet without a client id.
+
+## What was checked
+
+On 23 December 2026, by looking at the screens:
+
+| | |
+|---|---|
+| Android 16 and 14 emulators | sign-in in the browser, the feed, voice, video, a live comment |
+| Android 16 emulator only | recording, the gallery, a camera clip, publishing, starting without a connection |
+| Android 14 emulator, iOS 26 simulator | HTTPS and `wss://` through a TLS proxy with its own root |
+| iOS 26 simulator, driven by a script | the feed, voice, video, the kept session, starting without a connection |
+| no window (`e2e`, in CI) | the whole way, with a recorder and a browser that pretend |
+
+Not checked: a real phone, a real Google account, and on iOS the browser page, recording, the
+gallery and the camera inside this app. On the Mac no window was opened. An open post with its
+live line uses about 1.4 % of one core on the Android emulator while nothing happens, because the
+app keeps looking for news; the feed uses none.

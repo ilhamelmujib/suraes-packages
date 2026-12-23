@@ -1,0 +1,194 @@
+// The server's routes: signing in (`/auth`), and the app's API (`/v1`), which answers every
+// failure with an `ErrorDto`.
+import std.fs
+import std.json
+import pkg.oauth
+import pkg.web
+import pkg.websocket
+import pkg.voice_contract.{UserDto, FeedDto, PostDto, CommentsDto, NewPostDto, NewCommentDto, ExchangeDto, ErrorDto, LiveDto, MOST_MEDIA}
+import live.{Hub}
+import signin.{SignIn}
+import store
+import store.{Store}
+
+const PAGE = 20
+const LONGEST_TEXT = 2000
+const LARGEST_FILE = 62914560
+const LARGEST_CRASH = 65536
+
+/// The kinds of file a post may have, and how each is kept.
+const KINDS = [("audio/wav", "wav"), ("audio/mp4", "m4a"), ("image/jpeg", "jpg"), ("image/png", "png"), ("video/mp4", "mp4"), ("video/quicktime", "mov")]
+
+public struct Services {
+    public store: Store
+    public hub: Hub
+    public signin: SignIn
+    /// where uploaded files go
+    public folder: String
+}
+
+fun problem(status: Int, code: String, message: String) -> web.Response = web.json(ErrorDto(code=code, message=message), status=status)
+
+fun extensionOf(mime: String) -> String? {
+    for (m, e) in KINDS {
+        if m == mime {
+            return some(e)
+        }
+    }
+    nil
+}
+
+/// Who asks: set by `signedIn`.
+fun caller(req: web.Request) -> UserDto = UserDto(id=req.get("user") ?? "", name=req.get("name") ?? "")
+
+fun tokenOf(req: web.Request) -> String = oauth.bearerFromHeader(req.header("authorization") ?? "") ?? ""
+
+/// Lets only signed-in requests through.
+fun signedIn(s: Store) -> web.Middleware = { req, next ->
+    let u = s.userOf(tokenOf(req)) ?? return ok(problem(401, "signed_out", "sign in first"))
+    req.set("user", u.id)
+    req.set("name", u.name)
+    next.run(req)
+}
+
+fun idOf(req: web.Request) -> Int = req.param("id").parseInt().ok() ?? 0
+
+fun noPost() -> web.Response = problem(404, "not_found", "there is no such post")
+
+public fun build(s: Services) -> web.App {
+    var app = web.App()
+    app.maxBody = LARGEST_FILE
+    app.onError = some({ req, status, message -> problem(status, "http_{status}", message) })
+    app.get("/healthz") { req -> ok(web.text("ok")) }
+
+    let signin = s.signin
+    app.get("/auth/start") { req -> signin.start(req.query("challenge") ?? "") }
+    app.get("/auth/pick") { req -> signin.pick(req.query("login") ?? "", req.query("user") ?? "") }
+    app.get("/auth/callback") { req -> signin.callback(req.query("state") ?? "", req.rawQuery) }
+    app.post("/v1/auth/exchange") { req ->
+        let x = req.json[ExchangeDto]()?
+        match signin.exchange(x)? {
+            .some(session) -> ok(web.json(session))
+            .nil -> ok(problem(400, "bad_code", "the sign-in took too long; try again"))
+        }
+    }
+    // a file's name is a secret of its own, and a picture or a player asks without headers
+    let folder = s.folder
+    let st = s.store
+    app.get("/v1/media/:id") { req ->
+        let id = req.param("id")
+        let ext = extensionOf(st.mimeOf(id) ?? "") ?? return ok(problem(404, "not_found", "there is no such file"))
+        ok(web.file(req, "{folder}/{id}.{ext}", maxAge=31536000))
+    }
+    app.mount("/v1", signedInRoutes(s))
+    app
+}
+
+fun liking(st: Store, on: Bool) -> web.Handler = { req ->
+    let who = caller(req).id
+    if st.post(idOf(req), who)? == nil {
+        return ok(noPost())
+    }
+    st.setLike(idOf(req), who, on)?
+    ok(if let some(p) = st.post(idOf(req), who)? { web.json(p) } else { noPost() })
+}
+
+fun signedInRoutes(s: Services) -> web.App {
+    let st = s.store
+    let hub = s.hub
+    let folder = s.folder
+    var v1 = web.App()
+    v1.use(signedIn(st))
+    v1.post("/auth/signout") { req ->
+        st.closeSession(tokenOf(req))?
+        ok(web.status(204))
+    }
+    v1.get("/feed") { req ->
+        let before = (req.query("cursor") ?? "0").parseInt().ok() ?? 0
+        let limit = ((req.query("limit") ?? "{PAGE}").parseInt().ok() ?? PAGE).max(1).min(50)
+        ok(web.json(st.feed(caller(req).id, before, limit)?))
+    }
+    v1.post("/media") { req ->
+        var mime = ""
+        var seconds = 0.0
+        var data: [UInt8] = []
+        for p in req.multipart()? {
+            if p.name == "seconds" {
+                seconds = (p.text() ?? "").parseDouble().ok() ?? 0.0
+            } else if p.name == "file" {
+                mime = p.contentType
+                data = p.data
+            }
+        }
+        let ext = extensionOf(mime) ?? return ok(problem(415, "bad_file", "a post takes voice, photos and videos"))
+        if data.isEmpty {
+            return ok(problem(422, "bad_file", "the file is empty"))
+        }
+        let id = store.newToken()
+        fs.writeBytes("{folder}/{id}.{ext}", data)?
+        ok(web.json(st.addMedia(id, caller(req).id, mime, seconds.max(0.0).min(3600.0))?, status=201))
+    }
+    v1.post("/posts") { req ->
+        let n = req.json[NewPostDto]()?
+        let text = n.text.trim()
+        if text == "" && n.media.isEmpty {
+            return ok(problem(422, "empty", "say something, or add a voice note"))
+        }
+        if text.count > LONGEST_TEXT || n.media.count > MOST_MEDIA {
+            return ok(problem(422, "too_long", "at most {LONGEST_TEXT} letters and {MOST_MEDIA} files"))
+        }
+        match st.addPost(caller(req).id, text, n.media)? {
+            .some(p) -> ok(web.json(p, status=201))
+            .nil -> ok(problem(422, "bad_file", "a file of the post is not there"))
+        }
+    }
+    v1.get("/posts/:id") { req -> ok(if let some(p) = st.post(idOf(req), caller(req).id)? { web.json(p) } else { noPost() }) }
+    v1.put("/posts/:id/like", liking(st, true))
+    v1.delete("/posts/:id/like", liking(st, false))
+    v1.get("/posts/:id/comments") { req -> ok(web.json(CommentsDto(comments=st.comments(idOf(req))?))) }
+    v1.post("/posts/:id/comments") { req ->
+        let text = (req.json[NewCommentDto]()?).text.trim()
+        if text == "" || text.count > LONGEST_TEXT {
+            return ok(problem(422, "empty", "a comment has 1 to {LONGEST_TEXT} letters"))
+        }
+        if st.post(idOf(req), caller(req).id)? == nil {
+            return ok(noPost())
+        }
+        let c = st.addComment(idOf(req), caller(req), text)?
+        hub.tell(idOf(req), json.encode(LiveDto(kind="comment", comment=some(c))))
+        ok(web.json(c, status=201))
+    }
+    v1.get("/posts/:id/live") { req ->
+        let post = idOf(req)
+        match websocket.handshake(req.method, { n -> req.header(n) }) {
+            .ok(h) -> ok(web.upgrade("websocket", h.headers) { up ->
+            let ws = websocket.server(up.conn, rest=up.rest)
+            let (id, news) = hub.watch(post)
+            scope {
+                spawn {
+                    for text in news {
+                        if let .err(_) = ws.send(text) {
+                            break
+                        }
+                    }
+                }
+                // the app says nothing here: this waits for it to go
+                while let .ok(.some(_)) = ws.receive() {}
+                hub.stop(id)
+            }
+        })
+            .err(r) -> ok(problem(r.status, "bad_socket", r.message))
+        }
+    }
+    let crashes: Mutex[Int] = Mutex(0)
+    v1.post("/crashes") { req ->
+        let t = req.text()?
+        if t.bytes().count > LARGEST_CRASH {
+            return ok(problem(413, "too_long", "a report is smaller than that"))
+        }
+        // one line for each report
+        crashes.with { n -> fs.appendText("{folder}/crashes.jsonl", t.replace("\n", " ") + "\n") }?
+        ok(web.status(204))
+    }
+    v1
+}
