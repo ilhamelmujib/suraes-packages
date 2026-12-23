@@ -4,6 +4,12 @@
 
 - `ui.holdPicker(child, labels, onPick:) { i, isUnder -> … }`: a bar of options over a control, as for
   reactions. A tap opens it; so does holding, from where the finger slides on to an option and lets go.
+- `ScrollRef.row`: the first row of a list that shows, as `offset()` says how far it is scrolled.
+- `ui.hscroll`: what is `ui.fit` in it, also inside `ui.pressable` (a chip), is as wide as what is in it, as
+  in a row; it filled the view before.
+- `ui.toast(message, now=true)` takes the place of the toast on show in place of waiting for it to go.
+- Tests that call `device.recordOnly()` no longer touch the clipboard of who runs them: what is copied
+  stays in the test (`clipboard.copy("")` lets it go at the end).
 - `draggable`: a finger that held something in it (`onLongPress`) and lets go without having moved is
   told as the phase `release`, so that what began with the hold can end (a voice message sent on letting
   go).
