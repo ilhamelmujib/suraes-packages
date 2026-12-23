@@ -62,12 +62,12 @@
       <h3><a href="sqlite/">sqlite</a></h3>
       SQLite: rows into your structs, prepared statements, transactions, migrations, a pool for
       tasks, functions in suraes. Loads the system's <code>libsqlite3</code> at run time: no
-      header, no linking.
+      header, no linking. On Android, the platform's own SQLite through JNI.
       <br><br>
       <b>Level with rusqlite</b>, and 2–4.5× ahead of the Go, JavaScript and Python clients
       on scans.
       <br><br>
-      <code>v0.4.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
+      <code>v0.5.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@
       <br><br>
       Benchmarks and the Autobahn test suite are still to come.
       <br><br>
-      <code>v0.2.2</code> · <a href="websocket/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="websocket/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=3" width="48" align="left" alt="">
