@@ -42,7 +42,7 @@ compiler refuses the rest.
 
 ```
 app/              the composition root: graph.sur makes everything once and hands it down
-feature/          the screens. Each has a state, messages, effects, and a pure update function
+feature/          the screens. Each has a state, intents, effects, and a pure reduce function
 data/             repositories: the API first, SQLite for when it does not answer
 core/contract/    what the app and the server say to each other, written once
 core/network/     the HTTP client and the errors a screen has to know
@@ -52,10 +52,10 @@ server/           the API, the sign-in, the live comments
 e2e/              one person's way through all of it
 ```
 
-A screen works like this: whatever happens is a *message*; `update(state, message)` gives the next
+A screen works like this: whatever happens is an *intent*; `reduce(state, intent)` gives the next
 state and a list of *effects*; the effects run off the UI thread and send what comes of them back
-as messages. `update` touches nothing, so
-[its tests](feature/tests/update_test.sur) are plain values in and out.
+as intents. `reduce` touches nothing, so
+[its tests](feature/tests/reduce_test.sur) are plain values in and out.
 
 Three things worth copying:
 
