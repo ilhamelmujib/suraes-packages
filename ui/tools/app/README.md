@@ -133,6 +133,7 @@ Everything is optional; defaults come from `[package]`.
     ipad = false
     identity = ""                 # name or hash prefix; default: the first one in the keychain
     profile = ""                  # .mobileprovision, for --device
+    push = false                  # true: push notifications (the profile must allow them)
 
     [app.android]
     min-sdk = 28

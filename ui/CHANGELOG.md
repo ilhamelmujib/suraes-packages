@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Push notifications on iOS (alterians S-17).** The device token was there; the rest is new.
+  - `push = true` in `[app.ios]`: the app tool gives a simulator build the entitlement, and refuses
+    a device build whose profile does not allow push, saying what to turn on.
+  - `ui.onNotification { n -> … }` hears each notification that comes while the app is in front and
+    each one that is tapped, a server's and the app's own alike, with its title, text, `link` and
+    all of its payload as JSON (`n.data`). It answers whether to go on as usual: show it, or open
+    its link.
+  - `ui.pushService()` says whether the token is for Apple's `sandbox` or `production` service, which
+    the server must know. `ui.setBadge(count)` (iOS) and `ui.clearNotifications()`.
+  - Fixed: `registerForPush` gave the old answer at once when it was asked again, so one refusal
+    stayed a refusal; and it kept frames coming until the system answered, for ever without a
+    connection. The app's change of state after an answer is now drawn at once.
+  - Verified 23 December 2026 on the iOS 26.5 simulator with `examples/push-check`: a token from
+    Apple's sandbox service; pushes handed over with `simctl push`, shown or kept quiet in front; a
+    tap opened the right screen with the app in the back and closed.
+  - Not verified: a phone; a push sent by a server through Apple (it needs an Apple account's key);
+    a device build with a push profile; the badge by eye. Silent pushes, buttons in a
+    notification and pictures in one are not there. Android has no push.
+
 - **What the first whole app needed (alterians S-20, [examples/voice-feed](../examples/voice-feed)).**
   - `nav.onClose { … }` in the function that makes a screen: runs once when that screen is gone
     for good (popped, replaced, or the navigator disposed), to end what it started.
