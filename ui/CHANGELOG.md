@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **iOS: no emoji yet, and "☑️" with a variation selector is back.** Seen in the iOS 27.0
+  simulator on 23 December 2026: Apple Color Emoji on iOS keeps its pictures as `emjc`, not PNG
+  (26.5 and 27.0 alike), and `ui` reads only PNG, so no emoji has ever shown on iOS; macOS, whose
+  font has PNG, is not affected.
+  - Fixed: since text characters keep the text font, "☑️", "✔️" and "❤️" (with U+FE0F) went to
+    that emoji font and drew nothing on iOS. `systemText()` now leaves out an emoji font that
+    cannot paint "😀" (`Font.paintsColor`), so they come from the text and symbol fonts.
+  - Verified by eye in the iOS 27.0 simulator: symbols, Chinese, Japanese, Korean, Arabic and
+    Devanagari as before the CFF2 and COLR work, regular and bold.
+  - Not there: emoji on iOS (the `emjc` pictures need an LZFSE reader). Not verified: a phone.
+
 - **Colour emoji drawn as layers (COLR) on Android 14 and later.** Noto Color Emoji there is a
   `COLR` version 1 font (paint graphs, no pictures), which `ui` could not draw: no emoji showed.
   - New module `colr` reads `COLR` (version 0 layers and version 1: layers, solid colours, linear,
