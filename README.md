@@ -329,7 +329,7 @@
       <br><br>
       <b>Ahead of goldmark and comrak on docs, inline-heavy text and small documents, with less memory than either</b>; pulldown-cmark is about twice as fast.
       <br><br>
-      <code>v0.1.0</code> · <a href="markdown/#benchmarks">benchmarks</a> · <a href="markdown/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="markdown/#benchmarks">benchmarks</a> · <a href="markdown/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ui.svg?v=3" width="48" align="left" alt="">

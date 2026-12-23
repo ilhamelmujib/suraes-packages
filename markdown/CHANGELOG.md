@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 New, each off until its option is set, so pages come out as before:
 
@@ -23,7 +23,7 @@ New, each off until its option is set, so pages come out as before:
 
 Also:
 
-- Checked with suraes 0.7 (the whole suite and the examples pass): `suraes = ">=0.6, <0.8"`.
+- Checked with suraes 0.6.0 and 0.7-dev (the whole suite and the examples pass): `suraes = ">=0.6, <0.8"`.
 - `markdown.parse(s)` gives the document's tree (`Doc`), for showing Markdown some other way
   than as HTML (the ui package's `markdownView` does).
 

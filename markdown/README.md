@@ -1,7 +1,7 @@
 # markdown
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/markdown-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/markdown-v0.2.0-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -21,7 +21,7 @@ that of [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark): the 
 kept in one list of structs, and their text is ranges of one buffer.
 
 ```sh
-suraes add markdown                 # or markdown@0.1.0
+suraes add markdown                 # or markdown@0.2.0
 ```
 
 ## Quick start
