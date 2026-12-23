@@ -20,11 +20,15 @@ tests/data/NotoSansCJKsc-Subset.otf: twelve glyphs of Noto Sans CJK SC (the vari
 Android 16's /system/fonts/NotoSansCJK-Regular.ttc), cut by tools/cjk/make.py, for the CFF2
 tests. Copyright Google and Adobe. Licensed under the SIL Open Font License 1.1 (OFL.txt).
 
-tests/data/NotoColorEmojiCOLR-Subset.ttf: seventeen emoji of Noto Color Emoji (the COLR version 1 build in
+tests/data/NotoColorEmojiCOLR-Subset.ttf: sixteen emoji of Noto Color Emoji (the COLR version 1 build in
 Android 14 and later's /system/fonts/NotoColorEmoji.ttf) with the ZWJ sequences, skin tones and
 keycaps made of them, cut by tools/colr/emoji-subset.py; NotoColorEmojiCOLR-ref.png is how Skia
 draws them (tools/colr/reference.py). Copyright Google. Licensed under the SIL Open Font License 1.1
 (OFL.txt).
+
+tests/data/NotoColorEmojiFlags-Subset.ttf: the flag of Palestine from Noto Color Emoji's font of flags
+(pictures, CBDT; Android 14 and later's /system/fonts/NotoColorEmojiFlags.ttf), cut by
+tools/colr/flag-subset.py. Copyright Google. Licensed under the SIL Open Font License 1.1 (OFL.txt).
 
 tests/data/colr-paints.ttf: a font made by tools/colr/synthetic.py (the repository's own, no third-party
 design) with every COLR paint, and colr-paints-ref.png, how Skia draws it.

@@ -39,7 +39,7 @@
     emoji use, at the size asked, in its clip box. So `Typeface` and the canvas needed no change.
     `Font.hasColor` is true for such a font and `Font.drawsColor(glyph)` says whether a glyph
     has colours.
-  - Emoji sequences (skin tones, families, keycaps, the pride flag) go through the font's GSUB
+  - Emoji sequences (skin tones, families, keycaps) go through the font's GSUB
     ligatures as before. Android keeps its flags in a second font (`NotoColorEmojiFlags.ttf`,
     CBDT pictures): `systemText()` maps it after the emoji font and a sequence is looked up in
     every colour font.
@@ -48,8 +48,8 @@
     the emoji font draws it when no text font has it or when U+FE0F follows. Before, Apple Color
     Emoji's "✔" would have come before the symbol font's. Emoji by default are unchanged.
   - Verified 23 December 2026: all 57 glyphs of a font made for the test (every paint kind and
-    all 28 composite modes) and 17 emoji of the real font (including a skin tone, a family, a
-    keycap and the pride flag), against Skia through BlackRenderer: the mean difference of a glyph is
+    all 28 composite modes) and 16 emoji of the real font (including a skin tone, a family and a
+    keycap), against Skia through BlackRenderer: the mean difference of a glyph is
     under 1 of 255, the worst pixel at an antialiased edge (the sheets are the tests' references, `tests/colr_test.sur`); on the Android 16
     emulator, by eye: the todo example with emoji, flags, a skin tone, a ZWJ family, a keycap, and
     "☐ ☑ ✔ ✕" in the text colour, regular and bold. About 0.4 ms for an emoji at text sizes.
