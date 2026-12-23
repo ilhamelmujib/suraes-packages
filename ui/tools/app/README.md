@@ -98,7 +98,8 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   `hasCode=false`); `aapt2 link`; the libraries added uncompressed; `zipalign -P 16`;
   `apksigner`. The manifest sets `android:enableOnBackInvokedCallback="false"`: with target SDK
   36, Android 16 otherwise takes the back key before the app sees it and leaves the screen. Debug builds make `build/app/debug.keystore` themselves (password `android`) and are
-  debuggable. Release builds read the keystore path and alias from the config and the
+  debuggable; sound and video may also come from an `http://` address in them, as from a server on
+  your own computer (a release build plays only `https://`). Release builds read the keystore path and alias from the config and the
   passwords from the environment (`SURAES_KEYSTORE_PASS`, and `SURAES_KEY_PASS` when the
   key has its own; the variable names can be changed in the config). Passwords are never stored.
 * **`--aab`**: needs `bundletool` (on `PATH`, or `BUNDLETOOL=/path/to/bundletool.jar`). When it is not

@@ -15,6 +15,10 @@
 - `Pen.lights([ui.Light(…)], opacity:)` paints shapes of light that add up where they overlap (the
   waves of a voice), each a band between two lines, with a soft edge.
 - `nav.windowHeight()`, beside `nav.windowWidth()`.
+- `app android`: a debug build plays sound and video from `http://` addresses too (a server on your own
+  computer); Android refused them. Release builds still play only `https://`.
+- Gradients are painted in runs of one colour: a round one over a whole phone screen (1080 x 2400)
+  takes 4 ms in place of 29 on an M-series Mac. The pixels are the same, but for exact rounding ties (one step of colour).
 - Fixed: a `text` with a `label` was read by its text, not its label, when it was in a `pressable`.
 - Verified 23 December 2026 with headless tests and in pictures. Not yet tried under a real finger on
   a phone.
