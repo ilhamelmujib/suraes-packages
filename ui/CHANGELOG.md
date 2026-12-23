@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Signing in through the system's browser (alterians S-16): `ui.browserSession(url, callback)`.**
+  - It shows a page over the app until the page goes to `callback`, an address of the app's own,
+    and answers with that address, a cancel, or why it failed. Only the callback itself counts:
+    another scheme, host or path does not. The `oauth` package (0.2.0) makes the page's address
+    and turns the answer into checked tokens.
+  - iOS and macOS use `ASWebAuthenticationSession`; Android a Custom Tab of the user's browser,
+    asked for with a plain intent.
+  - On Android the app goes on after the callback as it was. The browser closes the app's
+    activity as it sends the link, and the link starts a new one; the new one now takes over the
+    running app (its screens, its state, what it waits for) instead of starting it again. The
+    keyboard's field and the screen reader's layer are made anew for it. Other links still start
+    the app at the linked screen, as before.
+  - Verified 23 December 2026: `tests/browser_test.sur` (three headless tests);
+    `examples/signin-check`, which signs in with the oauth package's fake provider: 6 of 6 in
+    Chrome on the Android API 36 and 34 emulators (signed in, state kept, refused, closed by the
+    user, again after that), touches and typing tried after it; 4 of 4 on the iOS simulator
+    (a cancel cannot be pressed there).
+  - Not verified: Google or any real provider (that needs a client id of the owner's); a phone;
+    a browser other than Chrome; an `https` callback on either system; the app stopped by
+    Android while the page shows (the link then starts it afresh, and the user signs in again).
+
 - **The device's photos and videos, several at once (alterians S-15): `ui.mediaPicker` and
   `ui.mediaGrid`.**
   - The grid shows the library newest first and reads more as it is scrolled. A tap chooses, up
