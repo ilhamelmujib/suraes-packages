@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Something around the navigator's screens.** `nav.around { screens, width -> … }` puts views
+  beside, over or under the screens of a `Navigator` that stay still while the screens slide: a side
+  bar on a wide window, a player at the bottom. It gets the window's width, so one function can lay
+  out a phone and a desktop, and the screens keep their scroll positions when the width changes.
+  The slide stays inside the screens' own box. `nav.topName()` and `nav.windowWidth()` tell it where
+  the app is.
+- `ui.popover(…, beside=true)` opens its bubble next to what was tapped, their tops level, on the
+  other side when there is no room; `bg` and `radius` give the bubble its colour and corners.
+- `ui.fit(child)`: a row or column as wide as what is in it, in a `row` or as a `positioned` layer (a
+  tag, a name on a pill).
+- Fixed: a layer placed with `ui.positioned(child, x=…, y=…)` was still cut by the margin (16 points
+  on each side unless told otherwise), so a badge in a small stack got no size at all. The margin
+  now counts only for a side without a place of its own.
+- The picture cache tells small pictures given as bytes (up to 4 KB) apart by every byte; it looked at
+  128 of them, so one SVG icon in two colours could have been taken for the other.
+
 - **Colour emoji on iOS.** Apple Color Emoji on iOS keeps its pictures as `emjc`, not as the PNG
   of macOS (the iOS 26.5 and 27.0 simulators alike), and `ui` read only PNG: no emoji had ever
   shown on iOS.
