@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `ui.holdPicker(child, labels, onPick:) { i, isUnder -> … }`: a bar of options over a control, as for
+  reactions. A tap opens it; so does holding, from where the finger slides on to an option and lets go.
+- `draggable`: a finger that held something in it (`onLongPress`) and lets go without having moved is
+  told as the phase `release`, so that what began with the hold can end (a voice message sent on letting
+  go).
 - **Full pages one above the other.** `ui.verticalPages(count, page, onPage:) { i -> … }`: a swipe up
   or down, one turn of a mouse wheel, or an arrow or page key goes to the next page. `onRefresh` when
   the first one is pulled down; with `onPull` it draws no indicator and says how far it is pulled, for
