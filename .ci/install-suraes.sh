@@ -51,7 +51,8 @@ else
     echo "$sum  $dir/suraes.$ext" | shasum -a 256 -c - >&2
 fi
 if [ $ext = zip ]; then
-    unzip -q "$dir/suraes.$ext" -d "$dir"
+    # (Git for Windows has no unzip; the tar of Windows itself reads .zip)
+    "$(cygpath -S)/tar.exe" -xf "$(cygpath -w "$dir/suraes.$ext")" -C "$(cygpath -w "$dir")"
 else
     tar xzf "$dir/suraes.$ext" -C "$dir"
 fi
