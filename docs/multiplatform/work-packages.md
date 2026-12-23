@@ -20,11 +20,11 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-03](#wp-03-hot-reload-under-two-seconds) | Hot reload under two seconds | alpha | L | | the compiler session | not started |
 | [WP-04](#wp-04-the-device-session) | The device session | alpha | M | 01, 02 | **decision 2**, two phones | not started |
 | [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | | done (22 December 2026) |
-| [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | started: `archive`, `upload` (never sent) |
-| [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | started: password files, `--aab` fails without bundletool (AAB never built) |
+| [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | started: `archive`, `upload`, [release guide](release-guide.md) (never sent) |
+| [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | started: the `.aab` is built and checked, its APKs ran on an emulator (23 December 2026); never sent |
 | [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | phones | written, simulator and emulator (23 December 2026) |
 | [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session | not started |
-| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | GitHub Actions working again | started: `.ci/mobile.sh`, `.github/workflows/mobile.yml` (never run in CI) |
+| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | a published build of suraes main | started: passes on a Mac (23 December 2026); skipped in CI until `.ci/compiler.txt` names a compiler |
 | [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | started |
 | [WP-12](#wp-12-accessibility) | Accessibility | beta | L | 04 | two phones | not started |
 | [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | | started (22 December 2026) |
@@ -248,9 +248,18 @@ key. iPhone, and iPad when `ipad = true`.
 - Tests: `storeBuildsCarryTheAppStoreKeys`, `storeConfigDeclaresEncryptionAndPrivacyTypes`,
   `storeArchivesNeedADistributionProfile`, `archiveAndUploadAreIosActions`.
 
-**Still open:** every *Done when* line. The trivial upload of the first design step has not
-happened (no account, decision 3). Whether `altool` still accepts uploads in 2027 has not been
-checked, and the release guide is not written.
+**23 December.**
+- `altool` stays: Apple's [upload tools page](https://developer.apple.com/help/app-store-connect/reference/upload-tools)
+  lists it, and only notarizing with it has ended. The one in Xcode 27.3 calls `--upload-app`
+  deprecated, so the packager uses `--upload-package` with `--api-key` and `--api-issuer`. Those
+  arguments were read by it as far as looking for the key's file.
+- Fixed: `archive` took the first certificate in the Keychain, usually the development one. It now
+  takes a distribution one or stops. Tried on a Mac without one: it stops and says what to do.
+- `[app.privacy] linked` says which data is kept with who the person is; it always said "none".
+- [release-guide.md](release-guide.md) is written; nobody has followed it yet.
+
+**Still open:** every *Done when* line needs the account (decision 3): a signed archive has never
+been made, and nothing has met App Store Connect.
 
 ---
 
@@ -273,9 +282,9 @@ checked, and the release guide is not written.
 
 **Done when.**
 - [ ] Play's internal testing accepts the bundle with no error, and it installs from there.
-- [ ] A test proves the password is in no argument list and no output.
+- [x] A test proves the password is in no argument list and no output. 23 December 2026, `ui/tools/aab-check.sh`.
 - [ ] Play's page for the bundle shows 16 KB support and target API 36.
-- [ ] The release guide covers the upload key, Play App Signing, the data safety form and the 12 testers.
+- [x] The release guide covers the upload key, Play App Signing, the data safety form and the 12 testers. 23 December 2026.
 
 **Status, 22 December (3505d6b).** Written and headless:
 - `signAab` gives `jarsigner` the passwords through files with mode 600 (`-storepass:file`,
@@ -284,66 +293,15 @@ checked, and the release guide is not written.
   written to it (fixed 22 December after review: it was written first and narrowed after).
 - `--aab` without `bundletool` now fails with a sentence that says how to install it.
 
-**Still open:** an `.aab` has never been built here (no `bundletool`), so `build-apks`,
-`dump manifest` and an upload to internal testing have not run. The test covers the arguments,
-not the output, and the release guide is not written.
+**23 December.** Built with bundletool 1.18.3, and checked by `ui/tools/aab-check.sh`, which uses a
+throwaway key: the bundle is valid, `dump manifest` shows the id, version, target 36 and the link;
+the asset and the symbols are in it; the APK made for an arm64 phone (2.0 MB to download) has its
+library uncompressed and aligned to 16 KB, now also asked for in the bundle's own config; and the
+password is in no argument of `java` or `jarsigner` and nowhere in the output. The APKs made from a
+bundle were installed on an Android 16 emulator and the todo example started. The Play part of
+[release-guide.md](release-guide.md) is written.
 
----
-
-## WP-08: Crash reports
-
-**Why.** Without them the 1.0 gate (a crash rate below 1.09%) cannot be acted on: Play would say
-*that* it crashes, not where.
-
-**Scope.** Panics and native crashes on iOS and Android, turned into a report with function names.
-**Out of scope.** A hosted service, analytics, session replay.
-
-**As built (23 December 2026).** The runtime writes the record itself (`suraes_crash_fd`): it owns
-the signal handlers already, knows a panic's message and place, and hands the signal on to the
-handler that was there before, so the system's own dump is still made. That gives one format on
-both systems, at the next start, on every Android version; `MXMetricManager` and the protobuf
-tombstone are not needed. `ApplicationExitInfo` is read for ANRs only, and for a crash before the
-app was watched. `app symbolicate` names functions, not lines. The design below is the first plan.
-
-**Design.**
-- Let the system catch the crash. A signal handler of our own would compete with the runtime's
-  (it already uses `sigaction` and `sigaltstack`) and with the system's.
-  - Android 12 and later: at the next start read `ApplicationExitInfo` through JNI. For
-    `REASON_CRASH_NATIVE`, `getTraceInputStream()` gives a tombstone in protobuf; it can be missing.
-    It gives ANRs from Android 11.
-  - iOS: `MXMetricManager` delivers `MXCrashDiagnostic` with a call stack. Make the subscriber with
-    `objc.defineClass`. When it arrives is up to the system: do not promise "at once".
-- A panic knows more than the system: write its message and place to a small file in the app's
-  cache before stopping, and join the two at the next start. Never include what a user typed.
-- API: `ui.onCrash { report -> }`, called at the next start. The app decides what to send. Nothing
-  is sent by default (decision 5).
-- Names: keep the unstripped library of each release build with its build id. `app symbolicate
-  report.json` turns addresses into functions and lines. For Play, put symbols in the bundle.
-
-**Done when.**
-- [x] A panic, a null access and a stack overflow in a release build each give a report naming the suraes function, on both systems (simulator and emulators).
-- [x] A report holds no text from a field, no token and no path of the author's machine (a test).
-- [x] Two crashes in a row, or a crash while starting, do not stop the app from starting.
-
----
-
-## WP-09: Smaller libraries
-
-**Why.** The counter is as large as the gallery: WebP, SVG, Arabic shaping and every widget are in
-an app that shows a number. The Android library is 1.5 times the iOS one.
-
-**This is work in the compiler.**
-
-**Design.**
-- Drop functions no `@export` can reach before generating code. It helps WP-03 too.
-- Things that keep everything alive: a table of functions, a `when` over node kinds in `paint`, a
-  decoder chosen at run time by a file's first bytes. Let an app say which formats it needs only if
-  dead code removal is not enough.
-- Compare the same function on the two targets to explain the 1.5 before guessing.
-
-**Done when.**
-- [ ] The targets in [benchmarks.md](benchmarks.md#targets) for 1.0 are met.
-- [ ] The full suite passes, and hot reload of a widget the host never used still works.
+**Still open:** the lines that need a Play account (decision 3).
 
 ---
 
@@ -366,7 +324,18 @@ the same tests, an Android build. Artifacts: the APK and the `.app`.
 **Done when.**
 - [ ] A commit that breaks only the Android build turns the check red (try it on a throwaway branch of a fork).
 - [ ] The run takes 10 minutes or less.
-- [ ] `sh .ci/mobile.sh` does the same on a Mac.
+- [x] `sh .ci/mobile.sh` does the same on a Mac. 23 December 2026.
+
+**23 December.** GitHub Actions runs again. `mobile.yml` has three jobs side by side (tests and the
+iOS build on macOS, Android and the app bundle on Linux), no secret, pinned actions. The compiler
+comes from `.ci/compiler.txt`, which names a commit of suraes, an address and a SHA-256
+(`.ci/install-suraes.sh`). There is no such file yet: suraes main has no published build, and
+publishing one is the owner's decision. Until then `mobile.yml` is skipped with a warning, and `ci.yml`
+uses the latest release and skips what needs a newer one.
+On a Mac all of it takes 2 min 2 s, Android and the bundle included. A copy with an error in
+Android-only code failed `mobile.sh android` and passed `mobile.sh ios`.
+
+**Still open:** the first run on GitHub's machines, its time, and the broken commit there.
 
 ---
 

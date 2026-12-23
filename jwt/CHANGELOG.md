@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Works with suraes 0.7.
+- Needs suraes 0.7 (`std.crypto.ec.Verifier`); 0.1.3 is the version for suraes 0.4 to 0.6.
 - ES256 verification 2.4 times faster (about 15 µs, ahead of Rust's jsonwebtoken and Go's
   golang-jwt): an EC key keeps a prepared verifier (`std.crypto.ec.verifier`), made when the
   key is read, which also does the on-curve check. A key whose `point` is changed afterwards

@@ -102,8 +102,14 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   passwords from the environment (`SURAES_KEYSTORE_PASS`, and `SURAES_KEY_PASS` when the
   key has its own; the variable names can be changed in the config). Passwords are never stored.
 * **`--aab`**: needs `bundletool` (on `PATH`, or `BUNDLETOOL=/path/to/bundletool.jar`). When it is not
-  installed the AAB is skipped with a message and the APK is still built. **Untested**
-  (bundletool was not installed here).
+  installed the command fails and says how to get it. The bundle carries the symbols for the Play
+  Console and asks for 16 KB pages. `sh ui/tools/aab-check.sh` builds one with a throwaway key and
+  checks it with bundletool (checked 23 December 2026, version 1.18.3; the APKs made from it ran on
+  an Android 16 emulator). Never sent to Google Play.
+* **To the stores**: [release-guide.md](../../../docs/multiplatform/release-guide.md) goes from no
+  account to TestFlight and Play's testing. `app ios archive` signs with the Apple Distribution
+  certificate and needs an App Store profile and `uses-encryption`; `app ios upload` sends the
+  `.ipa` with an App Store Connect API key. Never sent to Apple.
 * **Android `run`**: uses a plugged-in device, or an emulator whose AVD is named `suraes-*`.
   With `--emulator suraes-NAME` it starts that AVD on `--port` (default 5590, with
   `-gpu swiftshader_indirect -read-only`) when it is not running. It never uses other AVDs. On a signature mismatch
@@ -127,6 +133,12 @@ Everything is optional; defaults come from `[package]`.
     build = 1                     # CFBundleVersion and Android versionCode
     orientation = "portrait"      # portrait, landscape or any
     icon = "icon.png"             # optional PNG, 1024x1024 recommended (uses `sips` on macOS)
+    uses-encryption = false       # for `app ios archive`: does the app use encryption that is
+                                  # not exempt? Becomes ITSAppUsesNonExemptEncryption
+
+    [app.privacy]                 # what the app collects, for the iOS privacy manifest
+    types = ["NSPrivacyCollectedDataTypeEmailAddress"]
+    linked = ["NSPrivacyCollectedDataTypeEmailAddress"]   # those kept with who the person is
 
     [app.ios]
     min-os = "15.0"

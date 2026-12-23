@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **App bundles checked, store builds signed right, CI for phones (alterians S-19).**
+  - `app android --aab` was run for the first time and works. The bundle now also says that
+    libraries stay uncompressed and aligned to 16 KB pages. `tools/aab-check.sh` builds one with a
+    throwaway key and checks it.
+  - Fixed: `app ios archive` signed with the first certificate in the Keychain, usually the
+    development one. It takes an Apple Distribution certificate, or stops and says how to get one.
+  - Fixed: the iOS privacy manifest said of all collected data that it is not linked to a person.
+    `linked = [...]` in `[app.privacy]` names what is.
+  - `app ios upload` uses `altool --upload-package`; `--upload-app` is deprecated.
+  - [release-guide.md](../docs/multiplatform/release-guide.md): from no account to TestFlight and
+    Play's testing.
+  - Verified 23 December 2026 with bundletool 1.18.3: the bundle's manifest, assets and symbols; the
+    password in no argument and no output; the APKs made from it on an Android 16 emulator.
+  - Not verified: anything with a store account (a signed `.ipa`, both uploads, the guide itself),
+    a phone, and the phone builds on GitHub's machines, which wait for a published build of suraes main.
+
 - **Push notifications on iOS (alterians S-17).** The device token was there; the rest is new.
   - `push = true` in `[app.ios]`: the app tool gives a simulator build the entitlement, and refuses
     a device build whose profile does not allow push, saying what to turn on.

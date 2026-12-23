@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Status** | draft: waiting for the owner's decisions (section 9) |
-| **Version** | 1.2 (history in section 13) |
-| **Facts checked** | 22 December 2026, against commit `b099f74` of this repository |
+| **Version** | 1.3 (history in section 13) |
+| **Facts checked** | 22 December 2026, against commit `b099f74`; WP-06, 07, 08 and 10 on 23 December |
 | **Owner** | the maintainer of `suraes-packages` |
 | **Next review** | when a gate line is ticked, at each release, and by 22 March 2027 at the latest |
 | **Template** | made from [docs/templates/prd](../templates/prd/README.md); this PRD is the template's worked example |
@@ -18,6 +18,7 @@ piece of that work without having seen the project before, an AI agent included.
 | **PRD.md** (this one) | the goal, the rules, the state today, the release gates, the open decisions, how to work here |
 | [work-packages.md](work-packages.md) | the work itself: one block per package, with scope, design and acceptance criteria |
 | [benchmarks.md](benchmarks.md) | what was measured, how to repeat it, and the performance targets |
+| [release-guide.md](release-guide.md) | for an app author: from no account to a test build in both stores |
 | [evidence.md](evidence.md) | store rules and competitors, with a source and a date for each claim |
 | [../../ui/ROADMAP.md](../../ui/ROADMAP.md) | the widget catalog, and waves W1 to W9 |
 
@@ -29,14 +30,14 @@ piece of that work without having seen the project before, an AI agent included.
 | Gate | Lines ticked | What holds it back |
 |---|---|---|
 | Alpha: a developer can trust the loop | 1 of 5 | hot reload (WP-03, compiler work); no phone run yet (WP-04, decision 2); assets and back not yet seen on a simulator or an emulator |
-| Beta: a developer can ship to testers | 0 of 6 | no upload to either store (decision 3), crash reports not tried on phones (WP-08), CI never ran (Actions blocked by billing) |
+| Beta: a developer can ship to testers | 0 of 6 | no upload to either store (decision 3), crash reports not tried on phones (WP-08), the phone builds do not run in CI yet (no published build of suraes main, WP-10) |
 | 1.0: a stranger can depend on it | 0 of 6 | everything above |
 
 | Work packages | Count | Which |
 |---|---|---|
 | done | 1 | WP-05 |
-| started | 12 | WP-01, 02, 06, 07, 10, 11, 13, 14, 15, 16, 21, 22 |
-| not started | 9 | WP-03, 04, 08, 09, 12, 17 to 20 |
+| started | 13 | WP-01, 02, 06, 07, 08, 10, 11, 13, 14, 15, 16, 21, 22 |
+| not started | 8 | WP-03, 04, 09, 12, 17 to 20 |
 
 **The next three steps**, in order:
 
@@ -50,7 +51,7 @@ piece of that work without having seen the project before, an AI agent included.
 > without writing Swift, Kotlin or Java, and can tell when the app crashes at a user's.
 
 Today a developer can write that app and see it run on a simulator, an emulator and a Mac. The
-packager can now make an `.ipa` and sign an `.aab`. Neither has ever reached a store: section 4
+packager can now make an `.ipa` and a checked `.aab`. Neither has ever reached a store: section 4
 lists what stops a release.
 
 **Users, in order.**
@@ -103,7 +104,7 @@ Four levels of evidence are used in all these documents:
 | Platform | Highest level | What that covers | What is missing |
 |---|---|---|---|
 | iOS | simulated; one device run | Simulator: the base app, themes, safe areas, secure storage, hot reload. Device: see the note below | everything since W6; every phone service (camera, notifications, biometrics, ...) on hardware; an upload |
-| Android | simulated | Emulators with API 34 and 36: the base app, edge to edge, keyboard, themes, hot reload | any real phone; everything since W6; phone services; an `.aab` built |
+| Android | simulated | Emulators with API 34 and 36: the base app, edge to edge, keyboard, themes, hot reload | any real phone; everything since W6; phone services |
 | macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image, ad hoc signed; a minimized window counts as in the background | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had suraes |
 | Linux, Windows | none | the compiler has targets for both; `ui.run` prints "no screen on this platform yet" | a window, input, text, accessibility |
 | Web | none | the compiler makes `wasm32-wasi` programs | a canvas, input, accessibility |
@@ -123,11 +124,11 @@ untested. Treat it as one run of an early build, and nothing since. WP-04 replac
 | Life cycle and resizing | headless | `ui.onLifecycle`, state kept through resizing; iOS from the scene delegate (WP-13) |
 | Phone services (phase 2 of the roadmap) | written | "to be run on the phones" in the roadmap |
 | Accessibility | simulated in part | VoiceOver, TalkBack and macOS trees exist; no full pass with a screen reader |
-| Packaging for the stores | written, headless | `.ipa`, privacy manifest, icon catalog, upload command, AAB signing; nothing sent to a store (section 4) |
-| Crash reports | none | |
-| CI for mobile targets | written | `.github/workflows/mobile.yml` and `.ci/mobile.sh`; skipped until the compiler variables are set, and Actions are blocked by billing |
+| Packaging for the stores | written, headless | `.ipa`, privacy manifest, icon catalog, upload command (headless); the `.aab` built, checked and run on an emulator from its own APKs; nothing sent to a store (section 4) |
+| Crash reports | simulated | `ui.onCrash` and `app symbolicate`; not on a phone (WP-08) |
+| CI for mobile targets | run on a Mac | `.ci/mobile.sh` passes; `.github/workflows/mobile.yml` is skipped until `.ci/compiler.txt` names a build of suraes main |
 | Speed and size gates | headless | `ui/bench/gate.sh` refuses today on purpose: reload 8.3 s against a 2 s limit |
-| Public API | written | 1,161 signatures in `ui/API.txt`, checked by `ui/tools/api.sh --check`; not yet read by the owner |
+| Public API | written | 1,555 signatures in `ui/API.txt`, checked by `ui/tools/api.sh --check`; not yet read by the owner |
 
 ## 4. What stops a release today
 
@@ -140,7 +141,7 @@ struck-through blocker is fixed in the code and waits for the proof named after 
 | 2 | **Back leaves the app on Android 16.** With target SDK 36 the system takes the back key before native code sees it. The manifest opts out since 22 December; not yet seen on an emulator | AOSP `ViewRootImpl.NativePreImeInputStage`; our only handling is key code 4 in `ui/src/android.sur` | WP-02 |
 | 3 | **Hot reload takes 8 s, not under one.** Each save compiles the whole `ui` package again | measured, median 8.1 s, quiet machine; `ui/bench` gate 8.3 s | WP-03 |
 | 4 | **Nothing has gone to the App Store.** Since 22 December `app ios archive` makes an `.ipa` (asset catalog through `actool`, privacy manifest, encryption key, store keys, distribution profile check) and `app ios upload` calls `altool`; neither has met App Store Connect | `archive` and `upload` in `ui/tools/app/src/main.sur`; no Apple account here | WP-06, decision 3 |
-| 5 | **The Play bundle has never been built.** `bundletool` is not installed here. `--aab` now fails without it instead of succeeding, and passwords reach `jarsigner` through files | `buildAab` and `signAab` in `main.sur`; test `aabPasswordsNeverAppearInArgumentLists` | WP-07, decision 3 |
+| 5 | **Nothing has gone to Google Play.** Since 23 December the `.aab` is built, passes bundletool and runs on an emulator | `ui/tools/aab-check.sh` | WP-07, decision 3 |
 | 6 | **A crash at a user's is invisible** | solved 23 December 2026 with `ui.onCrash` (simulator and emulators); before that nothing in `ui/src` | WP-08 |
 | 7 | **No recent build has run on a real phone** | section 3 | WP-04, decision 2 |
 
@@ -363,4 +364,5 @@ top only after reading sections 3 and 4 against the code, not when you change on
 |---|---|---|---|
 | 1.0 | 22 December 2026 | `b3bc746` | first version |
 | 1.1 | 22 December 2026 | `b8eac05`, `3505d6b` | a status for each package; WP-01, 02, 05, 10, 11, 13, 15, 16 updated |
-| 1.2 | 22 December 2026 | this commit | sections 0, 12, 13; an answer column for decisions; rules for several agents; WP-06 and WP-07 started; blockers 4 and 5 restated; made the worked example of the PRD template |
+| 1.2 | 22 December 2026 | `5f0e6db` | sections 0, 12, 13; an answer column for decisions; rules for several agents; WP-06 and WP-07 started; blockers 4 and 5 restated; made the worked example of the PRD template |
+| 1.3 | 23 December 2026 | this commit | WP-06, 07, 08 and 10 brought up to date; [release-guide.md](release-guide.md) |
