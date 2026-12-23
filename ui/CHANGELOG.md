@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Symbols and Chinese, Japanese and Korean text in the system's font.** "☐" and "✕" drew nothing
+  on iOS and macOS, so `examples/todo.sur` had no tick box and no delete mark: SF has "☑" but
+  neither of the two, and `systemText()` asked only the Arabic, Hebrew and Devanagari fonts for
+  what SF lacks. No Chinese, Japanese or Korean character had a font on any platform.
+  - `systemText()` now also maps (not reads) the system's symbol fonts (Apple Symbols and Zapf
+    Dingbats; Noto Sans Symbols on Android and Linux) and its Chinese, Japanese and Korean fonts
+    (PingFang, Hiragino Sans, Apple SD Gothic Neo; Noto Sans CJK). They come after the emoji font,
+    so every character that drew before draws as before. The font of the user's own language is
+    asked first for the Han characters the three share (`lang.cjkOrder`, `lang.systemTags`).
+    Opening the six fonts takes about 0.1 ms on a Mac.
+  - Fixed: Devanagari drew nothing on iOS 26 and 27, where Kohinoor is under `LanguageSupport`,
+    not `Core`.
+  - Verified 23 December 2026: the todo example in the iOS 27.0 simulator, by eye, with "☐", "☑",
+    "✕", "✓ ★ →", Chinese, Japanese, Korean, Arabic and Devanagari, regular and bold; on macOS the
+    same example through `app mcp`'s screenshot and a test that paints with `systemText()`.
+  - Not verified: a phone or tablet (the simulator's paths without its root are assumed); the
+    macOS window itself by eye (a screen capture was refused); `app ios dev`; the iOS 26.5
+    simulator (its files and font numbers were read, the app not run). Android and Linux were
+    not run at all: the Android files are named in the API 36 system image, and its Noto Sans CJK
+    may be a variable PostScript (CFF2) font, which `ui` cannot read, so Chinese, Japanese and
+    Korean may still be missing there; the Linux paths are Debian's and Arch's.
+  - Limits: the fallback fonts have no bold of their own (it is thickened, or the font's weight
+    axis); the order of the three is chosen when the app starts, and on Android before the
+    system's languages are known, so Simplified Chinese shapes come first there.
+
 - **App bundles checked, store builds signed right, CI for phones (alterians S-19).**
   - `app android --aab` was run for the first time and works. The bundle now also says that
     libraries stay uncompressed and aligned to 16 KB pages. `tools/aab-check.sh` builds one with a
