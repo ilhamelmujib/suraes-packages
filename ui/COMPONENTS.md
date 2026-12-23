@@ -115,6 +115,26 @@ About 145 parts, by module. One line each; every one is in the gallery
 
 ![marketing, graphite](docs/components/marketing-graphite.png) ![shopping, saffron](docs/components/shopping-saffron.png)
 
+## Every size of screen
+
+The parts take the width they are given, so one screen serves a phone, a phone that unfolds,
+a tablet, a desktop window and a browser:
+
+- Grids (`marketing.featureGrid`, `pricingTable`, `teamGrid`, `layout.gridOf`, `layout.fitGrid`)
+  have as many columns as fit and never more than they have cells; with a `maxWidth` the cells
+  stop growing and the grid stays in the middle.
+- A form a person fills in alone (`accounts.signIn`, `signUp`, `forgotPassword`, `verifyCode`)
+  stays `tokens.FORM` (420) points wide; text meant to be read (`testimonial`, `faq`, `hero`)
+  stays a reading width; bands and boxes of rows (`statsRow`, `settingsGroup`) stop at
+  `tokens.BAND` (880). All are centred in what is left.
+- `commerce.cartSummary` puts the summary and the button beside the lines from 720 points.
+- `layout.page`, `container`, `responsive`, `sidebarLayout` and `masterDetail` are for whole
+  screens; `ui.widthClass`, `ui.byWidth`, `ui.forSpace`, `ui.twoPane` and `ui.navigationFrame`
+  (see the README of `ui`) for the rest, folds included.
+
+The tests draw every section of the showcase at 390, 600, 840, 960 and 1280 points and fail
+when anything is wider than the screen.
+
 ## Rules every part keeps
 
 Everything pressed is at least 44 points tall (a smaller control has a bigger hit area); icon

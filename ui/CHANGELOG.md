@@ -1316,6 +1316,20 @@
 - A list element read from an unnamed list is bound to a name first in the platform layers
   (a compiler bug lost it).
 
+- **Every size of screen.** `ui.widthClass` and `ui.heightClass` name the room there is (narrow,
+  medium, wide, extraWide from 600, 840 and 1200 points; short, medium, tall), `ui.byWidth` picks a
+  value by it, and `ui.forSpace { space -> … }` builds a view for its own width, the size of the
+  screen or window and where the screen folds (`Space`, `Fold`). `ui.twoPane(first, second)`:
+  side by side when wide, one at a time when narrow, and one pane on each side of a hinge or of
+  a screen that stands bent (left and right, or above and below). `ui.navigationFrame`: tabs
+  under the content on a phone, a rail down the side from 600 points. `Ui.setFold` and
+  `Ui.clearFold` are how a platform layer (and a test) says where the fold is; reading it from
+  Android is not written yet.
+- Components on wide screens: grids never have more columns than cells and can keep their cells
+  to a `maxWidth` (`layout.fitGrid`, `gridOf(maxWidth:)`); sign-in, sign-up, reset and code forms
+  stay `tokens.FORM` wide, the hero, testimonial, FAQ, invoice and command palette a reading
+  width, stats and setting groups `tokens.BAND`; `commerce.cartSummary` has two columns from 720
+  points; the names of `logoStrip` sit in the middle.
 - **Icons of our own.** `ui.icon` and every widget that takes an icon name draw 336 icons made by
   suraes (a 24 grid, round caps, soft corners, three styles) instead of the Material Symbols font.
   The font (`fonts/MaterialSymbols-subset.ttf`, its licence, `iconfont.sur`, `tools/icons/`) is
