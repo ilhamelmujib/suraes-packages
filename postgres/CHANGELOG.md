@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The fields and methods of `Rows`, `QueryEvent` and `Migration` that programs use are marked
+  `public`. suraes now refuses the use of a private one from another package, so programs
+  need this version with the next suraes. No change in behaviour.
 - `Pool.connect()` opens a connection of its own with the pool's settings, outside the pool,
   for a task that keeps one for a long time (a `LISTEN` loop).
 - Types of extensions (pgvector's `vector`, …), for packages that decode them:

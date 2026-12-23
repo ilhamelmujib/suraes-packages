@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The fields and methods of `SmtpError` that programs use are marked
+  `public`. suraes now refuses the use of a private one from another package, so programs
+  need this version with the next suraes. No change in behaviour.
+
 ## 0.2.2
 
 - Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code. The examples are in English.

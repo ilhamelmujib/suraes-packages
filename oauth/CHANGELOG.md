@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The fields and methods of `OAuthError` and `AuthMethod` that programs use are marked
+  `public`. suraes now refuses the use of a private one from another package, so programs
+  need this version with the next suraes. No change in behaviour.
+
 ## 0.2.0
 
 - **Signing in from an app on a phone (RFC 8252).** `redirectUri` may be an address of the app's

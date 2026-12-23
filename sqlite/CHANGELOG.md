@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The fields and methods of `Rows`, `PoolStats` and `Migration` that programs use are marked
+  `public`. suraes now refuses the use of a private one from another package, so programs
+  need this version with the next suraes. No change in behaviour.
+
 ## 0.5.0
 
 Needs suraes 0.7 (`suraes = ">=0.7, <0.8"`).

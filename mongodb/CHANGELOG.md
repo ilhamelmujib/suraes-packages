@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The fields and methods of `Bson`, `MongoError`, `ReadPreference` and `InsertManyResult` that programs use are marked
+  `public`. suraes now refuses the use of a private one from another package, so programs
+  need this version with the next suraes. No change in behaviour.
+
 ## 0.4.0
 
 Needs suraes 0.6 (`RecordReader.hasField`).
