@@ -65,7 +65,7 @@ a class to pass around.
 ```suraes
 import pkg.ui
 import pkg.ui.{Node, Signal, signal, column, row, text, button, field}
-import cart.{Item, total, update}
+import cart.{Item, total, reduce}
 
 /// What more than one screen reads: made once in `uiMain`, handed to each screen.
 class Store {
@@ -103,8 +103,8 @@ fun cartScreen(store: Store) -> () -> Node {
             button(if busy.get() { "Checking…" } else { "Apply" }) { apply() },
             text(problem.get(), color="danger"),
             row([
-                button("Add tea") { store.items.update { update(it, .add(Item(name="tea", cents=450))) } },
-                button("Empty") { store.items.update { update(it, .clear) } },
+                button("Add tea") { store.items.update { reduce(it, .add(Item(name="tea", cents=450))) } },
+                button("Empty") { store.items.update { reduce(it, .clear) } },
             ], gap=8),
         ], gap=10, padding=16)
     }
@@ -124,7 +124,7 @@ fun main() {
 Three signals belong to the screen (`discount`, `busy`, `problem`), two belong to the
 store, and `due`, the item count, and the button's label are worked out.
 
-## When a screen grows: messages
+## When a screen grows: intents
 
 A screen with many buttons ends up with many small pieces of code that each change the
 data a little. Gather them. Write down everything the user can do as an `enum`, and put
@@ -138,7 +138,7 @@ public struct Item {
 }
 
 /// Everything a user can do to the cart.
-public enum Message {
+public enum Intent {
     add(Item)
     remove(name: String)
     clear
@@ -147,30 +147,34 @@ public enum Message {
 /// The sum of the items, in cents.
 public fun total(items: [Item]) -> Int = items.map { it.cents }.sum()
 
-/// The cart after `message`. It reads nothing else and changes nothing else.
-public fun update(items: [Item], message: Message) -> [Item] = when message {
+/// The cart after `intent`. It reads nothing else and changes nothing else.
+public fun reduce(items: [Item], intent: Intent) -> [Item] = when intent {
     .add(item) -> items + [item]
     .remove(name) -> items.filter { it.name != name }
     .clear -> []
 }
 ```
 
-The screen then says *what happened* (`update(it, .clear)`) and not how the data changes.
-`update` is an ordinary function of values, so a test needs no window, no simulator, and
+The screen then says *what happened* (`reduce(it, .clear)`) and not how the data changes.
+`reduce` is an ordinary function of values, so a test needs no window, no simulator, and
 no fake:
 
 ```suraes
-import cart.{Item, total, update}
+import cart.{Item, total, reduce}
 
 @test
 fun removesByName() {
     let items = [Item(name="mug", cents=1200), Item(name="tea", cents=450)]
-    assertEq(total(update(items, .remove("mug"))), 450)
+    assertEq(total(reduce(items, .remove("mug"))), 450)
 }
 ```
 
-The compiler checks that `update` covers every message, so a new button cannot be
+The compiler checks that `reduce` covers every intent, so a new button cannot be
 forgotten there.
+
+The [voice-feed](../examples/voice-feed) example takes this one step further: its
+`reduce` also returns the work to start (*effects*, as values), and a small `Store`
+runs them and sends what comes of them back as intents.
 
 Use this when a screen has earned it. A sign-in form with three fields is clearer with
 three signals.
@@ -183,7 +187,7 @@ src/
   store.sur         the Store class
   cart/
     screen.sur      cartScreen
-    rules.sur       Item, Message, total, update
+    rules.sur       Item, Intent, total, reduce
   orders/
     screen.sur
     rules.sur
@@ -205,8 +209,9 @@ None of this is new, and `ui` did not invent it.
   [You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect).
   `ui` has it easier than they do: it has no effects at all, and a render function that
   simply runs again.
-- **Messages and `update`** are [The Elm Architecture](https://guide.elm-lang.org/architecture/),
-  which Redux, Iced (Rust), Bubble Tea (Go), and Lustre (Gleam) also follow. In Elm the
-  whole app is one model; here it is a pattern for the screens that need it.
+- **Intents and `reduce`** are [The Elm Architecture](https://guide.elm-lang.org/architecture/)
+  (its messages and `update`), which Redux, Iced (Rust), Bubble Tea (Go), and Lustre
+  (Gleam) also follow, under the names that MVI gave them. In Elm the whole app is one
+  model; here it is a pattern for the screens that need it.
 - **Rules without `ui` in them** is the old advice to keep decisions apart from input and
   output, so that they can be tested alone.
