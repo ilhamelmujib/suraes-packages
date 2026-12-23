@@ -22,9 +22,10 @@
     macOS 26; the LZFSE decoder gives the bytes of macOS's own library for 508 pictures; by eye
     in the iOS 27.0 simulator: faces, flags, skin tones, a keycap, a family, and "☑️ ✔️ ❤️ ⭐"
     in colour, with symbols, Chinese, Japanese, Korean, Arabic and Devanagari as before.
-  - Not verified: a phone; the iOS 26.5 simulator (its font has the same kinds of picture, the
-    app was not run); the 108 mirrored (`flip`) pictures against a reference (a test with a font
-    made for it covers the mirroring). A family joined by zero width joiners still shows its
+    The same by eye in the iOS 26.5 simulator, with the symbols, the three CJK scripts and
+    Devanagari, which the first entry on them had not run there.
+  - Not verified: a phone; the 108 mirrored (`flip`) pictures against a reference (a test with
+    a font made for it covers the mirroring). A family joined by zero width joiners still shows its
     people side by side, as on macOS (Apple's `morx` shaping is not read).
   - The fixtures are made by `tools/emjc/make.py` (a pattern, text and noise of its own; no
     picture of Apple's is in the repository).
@@ -112,8 +113,7 @@
     and bold. `ui` has no window on Linux, so no app was run. An emoji that DejaVu Sans has
     itself, such as "😀", is drawn by it, in one colour.
   - Not verified: a phone or tablet (the simulator's paths without its root are assumed); the
-    macOS window itself by eye (a screen capture was refused); `app ios dev`; the iOS 26.5
-    simulator (its files and font numbers were read, the app not run); Android before 16; a
+    macOS window itself by eye (a screen capture was refused); `app ios dev`; Android before 16; a
     Linux other than Ubuntu (the other paths are Arch's and Fedora's, from memory).
   - Limits: the fallback fonts have no bold of their own (it is thickened, or the font's weight
     axis); the order of the three is chosen when the app starts, and on Android before the
