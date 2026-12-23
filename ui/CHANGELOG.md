@@ -1322,9 +1322,21 @@
   screen or window and where the screen folds (`Space`, `Fold`). `ui.twoPane(first, second)`:
   side by side when wide, one at a time when narrow, and one pane on each side of a hinge or of
   a screen that stands bent (left and right, or above and below). `ui.navigationFrame`: tabs
-  under the content on a phone, a rail down the side from 600 points. `Ui.setFold` and
-  `Ui.clearFold` are how a platform layer (and a test) says where the fold is; reading it from
-  Android is not written yet.
+  under the content on a phone, on a short screen (a phone on its side) and on one that stands
+  bent with a top and a bottom, a rail down the side otherwise. A fifth width, ultraWide, starts
+  at 1600 points (the numbers are Android's and Material's for windows). A view is told only
+  the part of the fold that crosses it, from its own top left (`Fold.within`), so `twoPane` works
+  under an app bar or beside a rail, and from the right in right-to-left layouts.
+- **The fold is read from the device.** Android (11 and later): the strip from the system's
+  `config_display_features` words, or the setting `display_features` when it is set, turned with
+  the screen and cut to the window by the rules Android's own `FoldingFeature` code keeps
+  (`folds.sur`, `androidfold.sur`), and the posture from the hinge's angle sensor; no Jetpack and
+  no Java. Checked on the emulator by setting `display_features`: a hinge parts two panes left
+  and right, a fold standing half open parts them above and below, a fold lying open leaves one
+  screen. Not checked: a device with a hinge angle sensor, and phones whose maker keeps the
+  strip elsewhere (they are laid out by size alone). iPhone Duo (iOS 27.1): the view's reserved
+  region of the kind that divides, active while the phone stands partly open; it builds and
+  runs on older simulators, and was not run on a Duo (its simulator needs the iOS 27.1 runtime).
 - Components on wide screens: grids never have more columns than cells and can keep their cells
   to a `maxWidth` (`layout.fitGrid`, `gridOf(maxWidth:)`); sign-in, sign-up, reset and code forms
   stay `tokens.FORM` wide, the hero, testimonial, FAQ, invoice and command palette a reading
