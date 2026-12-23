@@ -1,0 +1,1218 @@
+//! Windows: a desktop window in suraes. Win32 is reached through `LoadLibraryA` and
+//! `GetProcAddress` (see `winapi`); one window class is registered with a window procedure
+//! written in suraes, and every pixel is drawn by suraes into a 32-bit DIB section that is
+//! copied to the window with `BitBlt`, the part that changed and no more (the same plan as
+//! Flutter's and SDL's software paths, and as the one-buffer path of `macos`).
+//!
+//! - The window is per-monitor DPI aware (version 2): the UI is laid out in points, painted at
+//!   `dpi / 96` pixels to the point, and follows the window from one screen to another
+//!   (`WM_DPICHANGED`).
+//! - Frames come from a 60 Hz timer that runs only while something moves or waits to be
+//!   painted; otherwise the thread sleeps in `GetMessageW` and uses no processor. `WM_TIMER` is
+//!   also delivered while Windows runs its own loop for moving and sizing a window, so the
+//!   window is painted while it is dragged larger (`WM_SIZE` paints at once too).
+//! - The mouse comes as `WM_MOUSE*` messages (a touch screen and a pen are mice for Windows
+//!   unless asked otherwise), the wheel as `WM_MOUSEWHEEL` and `WM_MOUSEHWHEEL` (a precision
+//!   touchpad sends many small steps, a wheel 120 to the notch). Keys: `WM_KEYDOWN` for
+//!   shortcuts and editing keys, `WM_CHAR` for the text typed, in which the keyboard layout and
+//!   its dead keys have already done their work and a character outside the Basic Multilingual
+//!   Plane comes as two surrogates. Ctrl is the "cmd" of shortcuts, as on Android.
+//! - The title bar follows the app's light or dark theme (`DwmSetWindowAttribute`), the theme
+//!   and the text scale are read from the user's settings, and `WM_SETTINGCHANGE` reads them again.
+//!
+//! For tests (all of them read only when `SURAES_UI_TEST` is `1`), `SURAES_UI_SCRIPT` (steps run through the same handlers the messages reach:
+//! `click:x,y`, `key:text`, `chars:hex,hex` (WM_CHAR units), `vk:code` (a key down), `scroll:x,y,dy`, `resize:w,h`, `dark:1`, `textscale:1.5`, `wait:n`,
+//! `snap:file`, `quit`) and `SURAES_UI_INFO` (a file that gets the window handle) are read.
+import clipboard
+import damage.{Region}
+import canvas.{Canvas}
+import host
+import keys
+import lang
+import screen
+import screen.{Ui, Touch}
+import theme
+import winapi
+import std.fs
+import std.unsafe as mem
+
+static var UI_REF: Int = 0
+static var CONFIG_REF: Int = 0
+static var SCRIPT_REF: Int = 0
+static var HWND: Int = 0
+static var MEMDC: Int = 0
+static var BITMAP: Int = 0
+static var OLD_BITMAP: Int = 0
+static var PIXELS: Int = 0
+static var PW: Int = 0
+static var PH: Int = 0
+static var DPI: Int = 96
+static var SCALE: Double = 1.0
+static var PENDING: Int = 0
+static var TIMER: Int = 0
+static var LAST_FRAME: Int = 0
+static var LAST_BLINK: Int = 0
+// the mouse pointer's shape now: 0 the arrow, 1 a hand, 2 an I-beam, 3 an open hand, 4 a
+// crosshair
+static var CURSOR: Int = 0
+static var TRACKING: Int = 0
+// the first half of a surrogate pair that WM_CHAR delivered
+static var HIGH: Int = 0
+// whether the left button is down (the capture is ours)
+static var PRESSED: Int = 0
+// the title bar as last set: -1 not yet, 0 light, 1 dark
+static var WIN_DARK: Int = -1
+// the 16 ms frame timer is running
+static var TICKING: Int = 0
+static var MINIMIZED: Int = 0
+
+/// The window's title and size.
+class WinConfig {
+    title: String
+    width: Int
+    height: Int
+}
+
+typealias Configs = [WinConfig]
+
+/// The window's title and size in points (before `run`).
+public fun configure(title: String, width: Int, height: Int) {
+    let l = [WinConfig(title=title, width=width, height=height)]
+    unsafe { CONFIG_REF = host.pin(mem.transmute[Int](l)) }
+}
+
+typealias Uis = [Ui]
+
+/// The steps of a test script.
+class Script {
+    ops: [String]
+    at: Int = 0
+    wait: Int = 0
+}
+
+typealias Scripts = [Script]
+
+unsafe fun theUi() -> Ui {
+    let l = mem.transmute[Uis](host.pin(UI_REF))
+    l[0]
+}
+
+unsafe fun theScript() -> Script? {
+    if SCRIPT_REF == 0 {
+        return nil
+    }
+    let l = mem.transmute[Scripts](host.pin(SCRIPT_REF))
+    some(l[0])
+}
+
+// messages
+const WM_NCCREATE = 0x81
+const WM_DESTROY = 0x2
+const WM_SIZE = 0x5
+const WM_PAINT = 0xf
+const WM_ERASEBKGND = 0x14
+const WM_ACTIVATEAPP = 0x1c
+const WM_SETCURSOR = 0x20
+const WM_GETMINMAXINFO = 0x24
+const WM_SETTINGCHANGE = 0x1a
+const WM_KEYDOWN = 0x100
+const WM_CHAR = 0x102
+const WM_SYSKEYDOWN = 0x104
+const WM_UNICHAR = 0x109
+const WM_TIMER = 0x113
+const WM_MOUSEMOVE = 0x200
+const WM_LBUTTONDOWN = 0x201
+const WM_LBUTTONUP = 0x202
+const WM_RBUTTONDOWN = 0x204
+const WM_XBUTTONDOWN = 0x20b
+const WM_MOUSEWHEEL = 0x20a
+const WM_MOUSEHWHEEL = 0x20e
+const WM_CAPTURECHANGED = 0x215
+const WM_MOUSELEAVE = 0x2a3
+const WM_DPICHANGED = 0x2e0
+const WM_THEMECHANGED = 0x31a
+// ours: a thread other than the UI's asks for a frame
+const WM_WAKE = 0x8001
+
+// ------------------------------------------------------------------ small helpers
+
+/// The value of a test hook's environment variable: "" unless `SURAES_UI_TEST` is `1` too, so
+/// that one of them left in an environment does not make a program click, type or log on its
+/// own.
+unsafe fun testHook(name: String) -> String {
+    if winapi.envVar("SURAES_UI_TEST") != "1" {
+        return ""
+    }
+    winapi.envVar(name)
+}
+
+/// A signed 16-bit number from the low 16 bits of `v` (the coordinates of a mouse message).
+fun s16(v: Int) -> Int {
+    let x = v & 0xffff
+    if x >= 0x8000 { x - 0x10000 } else { x }
+}
+
+unsafe fun user(name: String) -> Int = winapi.proc(winapi.user32(), name)
+
+unsafe fun callUser(name: String, a: Int, b: Int = 0, c: Int = 0, d: Int = 0) -> Int =
+    mem.call[Int](user(name), a, b, c, d)
+
+/// The time now in seconds, for the touches.
+unsafe fun now() -> Double = Double(host.nanos()) / 1000000000.0
+
+/// A point of the screen as the pixel of the window that is under it, in points.
+unsafe fun points(px: Int) -> Double = Double(px) / SCALE
+
+// ------------------------------------------------------------------ drawing
+
+/// Asks for the screen to be painted: the next frame tick does it, once, from the latest state
+/// (input only records what it changed).
+unsafe fun redraw() {
+    PENDING = 1
+    wakeTimer()
+}
+
+/// What the system's news wakes the frame loop with: it may be called from any thread, so it
+/// only posts a message.
+unsafe fun wake() {
+    if HWND != 0 {
+        let _ = mem.call[Int](user("PostMessageW"), HWND, WM_WAKE, 0, 0)
+    }
+}
+
+/// The size of the window's client area in pixels.
+unsafe fun clientSize() -> (Int, Int) {
+    let r = host.Mem.alloc(16)
+    let _ = callUser("GetClientRect", HWND, r.addr)
+    (winapi.get32(r.addr, 8), winapi.get32(r.addr, 12))
+}
+
+// a DPI to use whatever the system says (the test hook `SURAES_UI_DPI`), 0: none
+static var FORCED_DPI: Int = 0
+
+/// The window's DPI (96 where this Windows cannot tell).
+unsafe fun windowDpi() -> Int {
+    if FORCED_DPI != 0 {
+        return FORCED_DPI
+    }
+    let f = user("GetDpiForWindow")
+    if f == 0 || HWND == 0 {
+        return 96
+    }
+    let d = winapi.int32(mem.call[Int](f, HWND))
+    if d < 48 { 96 } else { d }
+}
+
+/// Makes the buffer for `w` x `h` pixels: a top-down 32-bit DIB section that the canvas paints
+/// into and `BitBlt` copies from.
+unsafe fun makeBuffer(w: Int, h: Int) {
+    freeBuffer()
+    let bmi = host.Mem.alloc(48)
+    winapi.put32(bmi.addr, 0, 40)
+    winapi.put32(bmi.addr, 4, w)
+    // negative: the first row is the top
+    winapi.put32(bmi.addr, 8, -h)
+    winapi.put16(bmi.addr, 12, 1)
+    winapi.put16(bmi.addr, 14, 32)
+    let gdi = winapi.gdi32()
+    if MEMDC == 0 {
+        let dc = callUser("GetDC", HWND)
+        MEMDC = mem.call[Int](winapi.proc(gdi, "CreateCompatibleDC"), dc)
+        let _ = callUser("ReleaseDC", HWND, dc)
+    }
+    let bits = host.Mem.alloc(16)
+    // DIB_RGB_COLORS
+    BITMAP = mem.call[Int](winapi.proc(gdi, "CreateDIBSection"), MEMDC, bmi.addr, 0, bits.addr, 0, 0)
+    PIXELS = winapi.get64(bits.addr, 0)
+    if BITMAP != 0 {
+        OLD_BITMAP = mem.call[Int](winapi.proc(gdi, "SelectObject"), MEMDC, BITMAP)
+    }
+    PW = w
+    PH = h
+}
+
+unsafe fun freeBuffer() {
+    if BITMAP != 0 && MEMDC != 0 {
+        let gdi = winapi.gdi32()
+        let _ = mem.call[Int](winapi.proc(gdi, "SelectObject"), MEMDC, OLD_BITMAP)
+        let _ = mem.call[Int](winapi.proc(gdi, "DeleteObject"), BITMAP)
+    }
+    BITMAP = 0
+    PIXELS = 0
+    PW = 0
+    PH = 0
+}
+
+/// Copies the rectangle (x, y, w, h) of the buffer, in pixels, to the window.
+unsafe fun present(x: Int, y: Int, w: Int, h: Int) {
+    if BITMAP == 0 || w <= 0 || h <= 0 {
+        return
+    }
+    let dc = callUser("GetDC", HWND)
+    if dc == 0 {
+        return
+    }
+    // SRCCOPY
+    let _ = mem.call[Int](winapi.proc(winapi.gdi32(), "BitBlt"), dc, x, y, w, h, MEMDC, x, y, 0xcc0020)
+    let _ = callUser("ReleaseDC", HWND, dc)
+}
+
+/// Paints what changed into the buffer and shows it, now.
+unsafe fun redrawNow() {
+    PENDING = 0
+    if HWND == 0 || UI_REF == 0 || MINIMIZED != 0 {
+        return
+    }
+    syncAppearance()
+    let dpi = windowDpi()
+    if dpi != DPI {
+        DPI = dpi
+        SCALE = Double(dpi) / 96.0
+    }
+    let (w, h) = clientSize()
+    if w <= 0 || h <= 0 {
+        return
+    }
+    trace("client {w}x{h} dpi {DPI} scale {SCALE}")
+    let u = theUi()
+    if w != PW || h != PH || PIXELS == 0 {
+        makeBuffer(w, h)
+        if PIXELS == 0 {
+            return
+        }
+        u.invalidate()
+    }
+    u.resize(Int((Double(w) / SCALE).round()), Int((Double(h) / SCALE).round()))
+    let prof = u.profile
+    let region = u.prepare()
+    trace("frame region full={region.full} rects={region.rects.count} empty={region.isEmpty()}")
+    if region.isEmpty() {
+        finishFrame(u)
+        return
+    }
+    let c = Canvas.over(PIXELS, PW, PH, PW, true, SCALE)
+    c.save(0.0, 0.0, Double(PW) / SCALE, Double(PH) / SCALE)
+    // the buffer keeps the last frame, so a scrolled view slides from itself
+    u.paintMoved(c, c, region)
+    c.restore()
+    let t1 = if prof { host.nanos() } else { 0 }
+    if region.full {
+        present(0, 0, PW, PH)
+    } else if let some(b) = region.flat().bounds() {
+        // out to whole pixels, with one to spare for what a scale in between rounds
+        let x0 = (Int((Double(b.x) * SCALE).floor()) - 1).max(0)
+        let y0 = (Int((Double(b.y) * SCALE).floor()) - 1).max(0)
+        let x1 = (Int((Double(b.right()) * SCALE).ceil()) + 1).min(PW)
+        let y1 = (Int((Double(b.bottom()) * SCALE).ceil()) + 1).min(PH)
+        present(x0, y0, x1 - x0, y1 - y0)
+    }
+    if prof {
+        u.tBlit = host.nanos() - t1
+    }
+    finishFrame(u)
+}
+
+unsafe fun finishFrame(u: Ui) {
+    moveCompositionWindow()
+    if let some(f) = u.onPresented {
+        f()
+    }
+}
+
+// ------------------------------------------------------------------ the frame timer
+
+/// Each tick (60 per second): flings move on, the caret blinks, and a test script goes on.
+unsafe fun frame() {
+    trace("tick")
+    if screen.lifecycleState() == "background" {
+        return
+    }
+    let t = host.nanos()
+    LAST_FRAME = t
+    let dt = 1.0 / 60.0
+    let u = theUi()
+    var ticking = false
+    if let some(f) = u.onTick {
+        ticking = f()
+    }
+    // the real time since the last tick, up to a tenth of a second
+    var step = dt
+    if LAST_TICK != 0 {
+        step = (Double(t - LAST_TICK) / 1000000000.0).min(0.1)
+    }
+    LAST_TICK = t
+    var again = u.tick(step) || ticking
+    if t - LAST_BLINK > 500000000 {
+        LAST_BLINK = t
+        again = u.blink() || again
+    }
+    if again || PENDING != 0 || u.needsPaint() {
+        redrawNow()
+    }
+    runScript()
+    // nothing moves, nothing waits to be painted and no script is running: the timer stops until
+    // the next input asks for a frame (`redraw`)
+    if !again && PENDING == 0 && !u.needsFrames() && !scriptBusy() {
+        stopTimer()
+    }
+}
+
+static var LAST_TICK: Int = 0
+
+unsafe fun startTimer() {
+    trace("startTimer ticking={TICKING} hwnd={HWND}")
+    if TICKING != 0 || HWND == 0 {
+        return
+    }
+    // 16 ms; Windows rounds to its own clock (15.6 ms)
+    let _ = callUser("SetTimer", HWND, 1, 16, 0)
+    TICKING = 1
+    LAST_TICK = 0
+}
+
+unsafe fun stopTimer() {
+    if TICKING == 0 {
+        return
+    }
+    let _ = callUser("KillTimer", HWND, 1)
+    TICKING = 0
+}
+
+/// Starts the frame timer again after it paused for lack of anything to do.
+unsafe fun wakeTimer() {
+    if TICKING == 0 && HWND != 0 && screen.lifecycleState() != "background" {
+        startTimer()
+    }
+}
+
+unsafe fun scriptBusy() -> Bool {
+    let sc = theScript() else { return false }
+    sc.wait > 0 || sc.at < sc.ops.count
+}
+
+/// Tells the UI, so its `ui.onLifecycle` listeners hear of it, or the state alone before
+/// there is a UI.
+unsafe fun tellLife(s: String) {
+    if UI_REF != 0 {
+        theUi().lifecycle(s)
+    } else {
+        let _ = screen.tellLifecycle(s)
+    }
+}
+
+// ------------------------------------------------------------------ the mouse and the wheel
+
+unsafe fun mouseWith(kind: Touch, lp: Int) {
+    let x = points(s16(lp))
+    let y = points(s16(lp >> 16))
+    let ch = theUi().touch(kind, x, y, now())
+    trace("touch {x} {y} -> {ch}")
+    if ch {
+        redraw()
+    }
+}
+
+// whether `SURAES_UI_TRACE` is set (checked once): -1 not yet, 0 no, 1 yes
+static var TRACING: Int = -1
+
+unsafe fun trace(s: String) {
+    if TRACING == 0 {
+        return
+    }
+    let path = testHook("SURAES_UI_TRACE")
+    TRACING = if path != "" { 1 } else { 0 }
+    if path != "" {
+        let _ = fs.appendText(path, s + "\n")
+    }
+}
+
+/// The pointer moved with no button down: the control under it, and the pointer's shape.
+unsafe fun hoverWith(lp: Int) {
+    let x = points(s16(lp))
+    let y = points(s16(lp >> 16))
+    let u = theUi()
+    if u.hover(x, y) {
+        redraw()
+    }
+    setCursor(u.cursor())
+}
+
+/// Asks Windows to say when the pointer leaves the window (`WM_MOUSELEAVE`).
+unsafe fun trackLeave() {
+    if TRACKING != 0 {
+        return
+    }
+    let t = host.Mem.alloc(32)
+    winapi.put32(t.addr, 0, 24)
+    // TME_LEAVE
+    winapi.put32(t.addr, 4, 2)
+    winapi.put64(t.addr, 8, HWND)
+    if winapi.ok32(callUser("TrackMouseEvent", t.addr)) {
+        TRACKING = 1
+    }
+}
+
+/// The pointer's shape, set when it changes.
+unsafe fun setCursor(shape: String) {
+    let k = if shape == "pointer" { 1 } else if shape == "text" { 2 } else if shape == "grab" { 3 } else if shape == "crosshair" { 4 } else { 0 }
+    CURSOR = k
+    applyCursor()
+}
+
+/// Makes the pointer the shape the UI asked for (IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+/// IDC_CROSS).
+unsafe fun applyCursor() {
+    let id = if CURSOR == 1 { 32649 } else if CURSOR == 2 { 32513 } else if CURSOR == 3 { 32646 } else if CURSOR == 4 { 32515 } else { 32512 }
+    let h = callUser("LoadCursorW", 0, id)
+    if h != 0 {
+        let _ = callUser("SetCursor", h)
+    }
+}
+
+/// The wheel: 120 units make a notch, which moves three lines, about 48 points; a precision
+/// touchpad sends the same unit in small steps, so one rule serves both.
+unsafe fun wheelWith(wp: Int, lp: Int, horizontal: Bool) {
+    // the position is on the screen here
+    let p = host.Mem.alloc(16)
+    winapi.put32(p.addr, 0, s16(lp))
+    winapi.put32(p.addr, 4, s16(lp >> 16))
+    let _ = callUser("ScreenToClient", HWND, p.addr)
+    let x = points(winapi.get32(p.addr, 0))
+    let y = points(winapi.get32(p.addr, 4))
+    let delta = Double(s16(wp >> 16)) / 120.0 * 48.0
+    // MK_SHIFT: the wheel goes sideways
+    let sideways = horizontal || (wp & 4) != 0
+    let u = theUi()
+    let changed = if sideways {
+        // the tilt to the right shows what is to the right: the content moves left
+        u.wheel(x, y, 0.0, dx=if horizontal { -delta } else { delta })
+    } else {
+        u.wheel(x, y, delta)
+    }
+    if changed {
+        redraw()
+    }
+}
+
+// ------------------------------------------------------------------ the keyboard
+
+const LETTERS = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]
+
+const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+/// The name of virtual key `vk` as `Ui.key` takes it ("" for a key that names no command or
+/// shortcut).
+fun keyName(vk: Int) -> String {
+    if vk == 9 {
+        return "tab"
+    }
+    if vk == 13 {
+        return "enter"
+    }
+    if vk == 32 {
+        return "space"
+    }
+    if vk == 27 {
+        return "escape"
+    }
+    if vk == 37 {
+        return "left"
+    }
+    if vk == 38 {
+        return "up"
+    }
+    if vk == 39 {
+        return "right"
+    }
+    if vk == 40 {
+        return "down"
+    }
+    if vk == 33 {
+        return "pageup"
+    }
+    if vk == 34 {
+        return "pagedown"
+    }
+    if vk == 36 {
+        return "home"
+    }
+    if vk == 35 {
+        return "end"
+    }
+    if vk >= 0x41 && vk <= 0x5a {
+        return LETTERS[vk - 0x41]
+    }
+    if vk >= 0x30 && vk <= 0x39 {
+        return DIGITS[vk - 0x30]
+    }
+    if vk >= 0x60 && vk <= 0x69 {
+        return DIGITS[vk - 0x60]
+    }
+    ""
+}
+
+/// Whether virtual key `vk` is held (GetKeyState gives a SHORT whose top bit says so).
+unsafe fun keyDownNow(vk: Int) -> Bool = (callUser("GetKeyState", vk) & 0x8000) != 0
+
+/// The modifiers held, as shortcuts are written: Ctrl is "cmd". Ctrl and Alt together are
+/// AltGr on many keyboards, which is how those layouts type some letters: no modifier then.
+unsafe fun modifiers() -> String {
+    var ctrl = keyDownNow(0x11)
+    var alt = keyDownNow(0x12)
+    if ctrl && alt {
+        ctrl = false
+        alt = false
+    }
+    var out: [String] = []
+    if ctrl {
+        out.push("cmd")
+    }
+    if alt {
+        out.push("alt")
+    }
+    if keyDownNow(0x10) {
+        out.push("shift")
+    }
+    out.join("+")
+}
+
+/// A key went down: shortcuts and navigation first (as on the other platforms), then the
+/// editing keys of a field. True if it was used.
+unsafe fun keyDown(vk: Int) -> Bool {
+    let u = theUi()
+    let mods = modifiers()
+    let name = keyName(vk)
+    if name != "" && (!u.wantsKeyboard() || keys.beforeTheField(name, mods)) {
+        if u.key(name, mods) {
+            redraw()
+            return true
+        }
+    }
+    if !u.wantsKeyboard() {
+        // Alt+Left, the browsers' way back
+        if vk == 37 && mods == "alt" && u.back() {
+            redraw()
+            return true
+        }
+        return false
+    }
+    let ctrl = mods.contains("cmd")
+    let shift = mods.contains("shift")
+    var used = true
+    if vk == 8 {
+        if ctrl {
+            let _ = u.moveCaret(-1, true, true)
+        }
+        let _ = u.backspace()
+    } else if vk == 46 {
+        if shift && !ctrl {
+            cutToClipboard()
+        } else {
+            if ctrl {
+                let _ = u.moveCaret(1, true, true)
+            }
+            let _ = u.deleteForward()
+        }
+    } else if vk == 37 {
+        let _ = u.moveCaret(-1, shift, ctrl)
+    } else if vk == 39 {
+        let _ = u.moveCaret(1, shift, ctrl)
+    } else if vk == 38 {
+        let _ = u.moveLine(-1, shift)
+    } else if vk == 40 {
+        let _ = u.moveLine(1, shift)
+    } else if vk == 36 {
+        let _ = if ctrl { u.moveToEdge(false, shift) } else { u.moveToLineEdge(false, shift) }
+    } else if vk == 35 {
+        let _ = if ctrl { u.moveToEdge(true, shift) } else { u.moveToLineEdge(true, shift) }
+    } else if vk == 13 {
+        let _ = u.submit()
+    } else if ctrl && vk == 0x41 {
+        let _ = u.selectAll()
+    } else if (ctrl && vk == 0x43) || (ctrl && vk == 45) {
+        copyToClipboard()
+    } else if ctrl && vk == 0x58 {
+        cutToClipboard()
+    } else if (ctrl && vk == 0x56) || (shift && vk == 45) {
+        pasteFromClipboard()
+    } else {
+        used = false
+    }
+    if used {
+        redraw()
+    }
+    used
+}
+
+unsafe fun copyToClipboard() {
+    let s = theUi().selectedText()
+    if s != "" {
+        let _ = clipboard.copy(s)
+    }
+}
+
+unsafe fun cutToClipboard() {
+    let s = theUi().cut()
+    if s != "" {
+        let _ = clipboard.copy(s)
+    }
+}
+
+unsafe fun pasteFromClipboard() {
+    let s = clipboard.paste()
+    if s != "" && theUi().wantsKeyboard() {
+        let _ = theUi().type(s)
+    }
+}
+
+/// Text typed: one UTF-16 unit of `WM_CHAR`. The first half of a surrogate pair waits for the
+/// second. Control characters (Tab, Enter, Backspace and the Ctrl letters) are keys, not text.
+unsafe fun charTyped(unit: Int) {
+    trace("char {unit} keyboard={theUi().wantsKeyboard()}")
+    var cp = unit
+    if unit >= 0xd800 && unit <= 0xdbff {
+        HIGH = unit
+        return
+    }
+    if unit >= 0xdc00 && unit <= 0xdfff {
+        if HIGH == 0 {
+            return
+        }
+        cp = 0x10000 + ((HIGH - 0xd800) << 10) + (unit - 0xdc00)
+    }
+    HIGH = 0
+    typeScalar(cp)
+}
+
+unsafe fun typeScalar(cp: Int) {
+    if cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp < 0xa0) {
+        return
+    }
+    let u = theUi()
+    if !u.wantsKeyboard() {
+        return
+    }
+    let _ = u.type(Char(UInt32(cp)).toString())
+    redraw()
+}
+
+// ------------------------------------------------------------------ input methods
+
+/// Puts the input method's composition window where the caret is (the window of the
+/// candidates follows it): `ImmSetCompositionWindow` with the caret's place in pixels.
+unsafe fun moveCompositionWindow() {
+    if HWND == 0 || UI_REF == 0 {
+        return
+    }
+    let u = theUi()
+    if !u.wantsKeyboard() {
+        return
+    }
+    let imm = winapi.imm32()
+    if imm == 0 {
+        return
+    }
+    let get = winapi.proc(imm, "ImmGetContext")
+    let set = winapi.proc(imm, "ImmSetCompositionWindow")
+    let rel = winapi.proc(imm, "ImmReleaseContext")
+    if get == 0 || set == 0 || rel == 0 {
+        return
+    }
+    var x = 0.0
+    var y = 0.0
+    if let some((cx, cy, _, ch)) = u.caretRect() {
+        x = cx
+        y = cy + ch
+    }
+    let ctx = mem.call[Int](get, HWND)
+    if ctx == 0 {
+        return
+    }
+    // COMPOSITIONFORM: dwStyle CFS_POINT (2), ptCurrentPos
+    let f = host.Mem.alloc(32)
+    winapi.put32(f.addr, 0, 2)
+    winapi.put32(f.addr, 4, Int((x * SCALE).round()))
+    winapi.put32(f.addr, 8, Int((y * SCALE).round()))
+    let _ = mem.call[Int](set, ctx, f.addr)
+    let _ = mem.call[Int](rel, HWND, ctx)
+}
+
+// ------------------------------------------------------------------ appearance
+
+/// Reads the user's settings: dark or light apps, the text size, whether animation is wanted,
+/// the language.
+unsafe fun readAppearance() {
+    let personal = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+    if let some(v) = winapi.registryNumber(personal, "AppsUseLightTheme") {
+        theme.setSystemDark(v == 0)
+    }
+    // Settings, Accessibility, Text size: a percentage
+    if let some(p) = winapi.registryNumber("Software\\Microsoft\\Accessibility", "TextScaleFactor") {
+        theme.setTextScale(Double(p) / 100.0)
+    }
+    // Settings, Accessibility, Visual effects, Animation effects (SPI_GETCLIENTAREAANIMATION)
+    let b = host.Mem.alloc(16)
+    if winapi.ok32(callUser("SystemParametersInfoW", 0x1042, 0, b.addr, 0)) {
+        theme.setReduceMotion(winapi.get32(b.addr, 0) == 0)
+    }
+    lang.refresh()
+}
+
+/// The title bar in the theme the app chose (or the system's).
+unsafe fun syncAppearance() {
+    if HWND == 0 {
+        return
+    }
+    let dark = if theme.dark() { 1 } else { 0 }
+    if dark == WIN_DARK {
+        return
+    }
+    WIN_DARK = dark
+    let f = winapi.proc(winapi.dwmapi(), "DwmSetWindowAttribute")
+    if f == 0 {
+        return
+    }
+    let v = host.Mem.alloc(8)
+    winapi.put32(v.addr, 0, dark)
+    // DWMWA_USE_IMMERSIVE_DARK_MODE (20 from Windows 10 20H1, 19 before)
+    if mem.call[Int](f, HWND, 20, v.addr, 4) & 0xffffffff != 0 {
+        let _ = mem.call[Int](f, HWND, 19, v.addr, 4)
+    }
+}
+
+// ------------------------------------------------------------------ the window procedure
+
+unsafe fun defProc(hwnd: Int, msg: Int, wp: Int, lp: Int) -> Int =
+    mem.call[Int](user("DefWindowProcW"), hwnd, msg, wp, lp)
+
+unsafe fun wndProc(hwnd: Int, msg: Int, wp: Int, lp: Int) -> Int {
+    if msg == WM_NCCREATE {
+        HWND = hwnd
+        return defProc(hwnd, msg, wp, lp)
+    }
+    if UI_REF == 0 || HWND == 0 {
+        return defProc(hwnd, msg, wp, lp)
+    }
+    if msg == WM_PAINT {
+        let ps = host.Mem.alloc(80)
+        let dc = callUser("BeginPaint", hwnd, ps.addr)
+        if dc != 0 && BITMAP != 0 {
+            let l = winapi.get32(ps.addr, 12)
+            let t = winapi.get32(ps.addr, 16)
+            let r = winapi.get32(ps.addr, 20)
+            let b = winapi.get32(ps.addr, 24)
+            let _ = mem.call[Int](winapi.proc(winapi.gdi32(), "BitBlt"), dc, l, t, r - l, b - t, MEMDC, l, t, 0xcc0020)
+        }
+        let _ = callUser("EndPaint", hwnd, ps.addr)
+        return 0
+    }
+    if msg == WM_ERASEBKGND {
+        // the buffer covers the whole client area
+        return 1
+    }
+    if msg == WM_SIZE {
+        if wp == 1 {
+            MINIMIZED = 1
+            tellLife("background")
+            stopTimer()
+        } else {
+            if MINIMIZED != 0 {
+                MINIMIZED = 0
+                tellLife("active")
+                wakeTimer()
+            }
+            // paints at once: Windows runs its own loop while the window is dragged larger
+            redrawNow()
+        }
+        return 0
+    }
+    if msg == WM_DPICHANGED {
+        // the new DPI is in the low word; the window Windows suggests keeps its size in points
+        DPI = wp & 0xffff
+        SCALE = Double(DPI) / 96.0
+        let r = lp
+        let l = winapi.get32(r, 0)
+        let t = winapi.get32(r, 4)
+        let rr = winapi.get32(r, 8)
+        let bb = winapi.get32(r, 12)
+        // SWP_NOZORDER | SWP_NOACTIVATE
+        let _ = mem.call[Int](user("SetWindowPos"), hwnd, 0, l, t, rr - l, bb - t, 0x14)
+        return 0
+    }
+    if msg == WM_GETMINMAXINFO {
+        // no smaller than 200 x 120 points of the screen it is on
+        winapi.put32(lp, 24, Int(200.0 * SCALE))
+        winapi.put32(lp, 28, Int(120.0 * SCALE))
+        return 0
+    }
+    if msg == WM_TIMER {
+        if wp == 1 {
+            frame()
+        }
+        return 0
+    }
+    if msg == WM_WAKE {
+        redraw()
+        return 0
+    }
+    if msg == WM_ACTIVATEAPP {
+        tellLife(if wp != 0 { "active" } else { "inactive" })
+        if wp != 0 && theUi().needsPaint() {
+            redrawNow()
+        }
+        return 0
+    }
+    if msg == WM_MOUSEMOVE {
+        trackLeave()
+        if PRESSED != 0 {
+            mouseWith(Touch.move, lp)
+        } else {
+            hoverWith(lp)
+        }
+        return 0
+    }
+    if msg == WM_LBUTTONDOWN {
+        let _ = callUser("SetFocus", hwnd)
+        let _ = callUser("SetCapture", hwnd)
+        PRESSED = 1
+        mouseWith(Touch.down, lp)
+        return 0
+    }
+    if msg == WM_LBUTTONUP {
+        if PRESSED != 0 {
+            PRESSED = 0
+            let _ = callUser("ReleaseCapture", 0)
+            mouseWith(Touch.up, lp)
+            // no move comes until the mouse moves: what is under it now
+            hoverWith(lp)
+        }
+        return 0
+    }
+    if msg == WM_CAPTURECHANGED {
+        if PRESSED != 0 {
+            // the capture was taken away (a dialog opened): the touch ends where it was
+            PRESSED = 0
+            if theUi().touch(Touch.cancel, 0.0, 0.0, now()) {
+                redraw()
+            }
+        }
+        return 0
+    }
+    if msg == WM_RBUTTONDOWN {
+        let x = points(s16(lp))
+        let y = points(s16(lp >> 16))
+        if theUi().secondary(x, y) {
+            redraw()
+        }
+        return 0
+    }
+    if msg == WM_XBUTTONDOWN {
+        // the mouse's back button (XBUTTON1)
+        if ((wp >> 16) & 0xffff) == 1 && theUi().back() {
+            redraw()
+        }
+        return 1
+    }
+    if msg == WM_MOUSELEAVE {
+        TRACKING = 0
+        if PRESSED == 0 {
+            if theUi().hover(-1.0, -1.0) {
+                redraw()
+            }
+            setCursor("default")
+        }
+        return 0
+    }
+    if msg == WM_MOUSEWHEEL {
+        wheelWith(wp, lp, false)
+        return 0
+    }
+    if msg == WM_MOUSEHWHEEL {
+        wheelWith(wp, lp, true)
+        return 0
+    }
+    if msg == WM_SETCURSOR {
+        if (lp & 0xffff) == 1 {
+            applyCursor()
+            return 1
+        }
+        return defProc(hwnd, msg, wp, lp)
+    }
+    if msg == WM_KEYDOWN {
+        trace("keydown {wp & 0xffff}")
+        if keyDown(wp & 0xffff) {
+            return 0
+        }
+        return defProc(hwnd, msg, wp, lp)
+    }
+    if msg == WM_SYSKEYDOWN {
+        // Alt with a key: a shortcut of the app, else Windows' (Alt+F4, the system menu)
+        let vk = wp & 0xffff
+        if vk != 0x12 && vk != 0x73 && keyDown(vk) {
+            return 0
+        }
+        return defProc(hwnd, msg, wp, lp)
+    }
+    if msg == WM_CHAR {
+        charTyped(wp & 0xffff)
+        return 0
+    }
+    if msg == WM_UNICHAR {
+        // UNICODE_NOCHAR asks whether this window takes UTF-32 characters: it does
+        if wp == 0xffff {
+            return 1
+        }
+        typeScalar(wp)
+        return 1
+    }
+    if msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED {
+        readAppearance()
+        if theUi().needsPaint() {
+            redraw()
+        }
+        return defProc(hwnd, msg, wp, lp)
+    }
+    if msg == WM_DESTROY {
+        stopTimer()
+        let _ = callUser("PostQuitMessage", 0)
+        return 0
+    }
+    defProc(hwnd, msg, wp, lp)
+}
+
+// ------------------------------------------------------------------ running
+
+/// The window the UI is drawn in (0 before it is made).
+public unsafe fun hostWindow() -> Int = HWND
+
+/// Runs `u` as the app in a window (see `configure`): returns when the window is closed.
+public unsafe fun run(u: Ui) {
+    u.mouse = true
+    var title = "suraes"
+    var width = 420
+    var height = 760
+    if CONFIG_REF != 0 {
+        let cl = mem.transmute[Configs](host.pin(CONFIG_REF))
+        let c = cl[0]
+        title = c.title
+        width = c.width
+        height = c.height
+    }
+    let l = [u]
+    UI_REF = host.pin(mem.transmute[Int](l))
+    // per monitor DPI awareness, version 2 (the handle -4); the older calls where it is missing
+    let aware = user("SetProcessDpiAwarenessContext")
+    if aware != 0 {
+        let _ = mem.call[Int](aware, -4)
+    } else {
+        let old = user("SetProcessDPIAware")
+        if old != 0 {
+            let _ = mem.call[Int](old)
+        }
+    }
+    if let .ok(d) = testHook("SURAES_UI_DPI").parseInt() {
+        FORCED_DPI = d
+    }
+    let sysDpi = user("GetDpiForSystem")
+    DPI = if FORCED_DPI != 0 { FORCED_DPI } else if sysDpi != 0 { winapi.int32(mem.call[Int](sysDpi)) } else { 96 }
+    if DPI < 48 {
+        DPI = 96
+    }
+    SCALE = Double(DPI) / 96.0
+    let inst = mem.call[Int](winapi.proc(winapi.kernel32(), "GetModuleHandleW"), 0)
+    let className = winapi.wide("SuraesUiWindow")
+    let wc = host.Mem.alloc(88)
+    winapi.put32(wc.addr, 0, 80)
+    winapi.put64(wc.addr, 8, mem.transmute[Int](mem.fn_addr(wndProc)))
+    winapi.put64(wc.addr, 24, inst)
+    winapi.put64(wc.addr, 40, callUser("LoadCursorW", 0, 32512))
+    winapi.put64(wc.addr, 64, className.addr)
+    if winapi.int32(callUser("RegisterClassExW", wc.addr)) == 0 {
+        print("ui.run: the window class could not be registered")
+        return
+    }
+    // WS_OVERLAPPEDWINDOW: the size is the client area's, in points
+    let style = 0xcf0000
+    let rect = host.Mem.alloc(16)
+    winapi.put32(rect.addr, 8, Int((Double(width) * SCALE).round()))
+    winapi.put32(rect.addr, 12, Int((Double(height) * SCALE).round()))
+    let adjust = user("AdjustWindowRectExForDpi")
+    if adjust != 0 {
+        let _ = mem.call[Int](adjust, rect.addr, style, 0, 0, DPI)
+    } else {
+        let _ = callUser("AdjustWindowRectEx", rect.addr, style, 0, 0)
+    }
+    let outerW = winapi.get32(rect.addr, 8) - winapi.get32(rect.addr, 0)
+    let outerH = winapi.get32(rect.addr, 12) - winapi.get32(rect.addr, 4)
+    let wtitle = winapi.wide(title)
+    let create = user("CreateWindowExW")
+    // CW_USEDEFAULT places the window where Windows likes
+    let hwnd = mem.call[Int](create, 0, className.addr, wtitle.addr, style, 0x80000000, 0x80000000, outerW, outerH, 0, 0, inst, 0)
+    if hwnd == 0 {
+        print("ui.run: the window could not be made")
+        return
+    }
+    HWND = hwnd
+    winapi.setOwner(hwnd)
+    // the monitor it landed on may have another DPI than the first: the size follows
+    let real = windowDpi()
+    if real != DPI {
+        DPI = real
+        SCALE = Double(real) / 96.0
+        let r2 = host.Mem.alloc(16)
+        winapi.put32(r2.addr, 8, Int((Double(width) * SCALE).round()))
+        winapi.put32(r2.addr, 12, Int((Double(height) * SCALE).round()))
+        if adjust != 0 {
+            let _ = mem.call[Int](adjust, r2.addr, style, 0, 0, DPI)
+        }
+        // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        let _ = mem.call[Int](user("SetWindowPos"), hwnd, 0, 0, 0, winapi.get32(r2.addr, 8) - winapi.get32(r2.addr, 0), winapi.get32(r2.addr, 12) - winapi.get32(r2.addr, 4), 0x16)
+    }
+    readAppearance()
+    host.setWake(mem.transmute[Int](mem.fn_addr(wake)))
+    loadScript()
+    writeInfo()
+    redrawNow()
+    // SW_SHOW, then the keyboard focus
+    let _ = callUser("ShowWindow", hwnd, 5)
+    let _ = callUser("SetForegroundWindow", hwnd)
+    let _ = callUser("SetFocus", hwnd)
+    tellLife("active")
+    startTimer()
+    // the message loop: GetMessageW sleeps until there is a message, so an idle app uses no time
+    let msg = host.Mem.alloc(64)
+    let get = user("GetMessageW")
+    let translate = user("TranslateMessage")
+    let dispatch = user("DispatchMessageW")
+    while winapi.int32(mem.call[Int](get, msg.addr, 0, 0, 0)) > 0 {
+        let _ = mem.call[Int](translate, msg.addr)
+        let _ = mem.call[Int](dispatch, msg.addr)
+    }
+    // like the other platforms, `run` does not return: the process ends with the window (C's
+    // exit flushes what was printed; returning from `main` would make the runtime count the
+    // values the UI keeps for the whole run as leaks)
+    cExit(0)
+}
+
+@extern("exit")
+unsafe fun cExit(code: Int32)
+
+// ------------------------------------------------------------------ test hooks
+
+unsafe fun writeInfo() {
+    let path = testHook("SURAES_UI_INFO")
+    if path == "" {
+        return
+    }
+    let _ = fs.writeText(path, "{HWND}\n")
+}
+
+unsafe fun loadScript() {
+    let s = testHook("SURAES_UI_SCRIPT")
+    if s == "" {
+        return
+    }
+    let l = [Script(ops=s.split(";"))]
+    SCRIPT_REF = host.pin(mem.transmute[Int](l))
+}
+
+fun number(s: String, fallback: Int) -> Int {
+    if let .ok(v) = s.parseInt() {
+        return v
+    }
+    fallback
+}
+
+/// The number written in hexadecimal in `s` (0 for anything else).
+fun hex(s: String) -> Int {
+    var v = 0
+    for c in s.lower().chars() {
+        let d = "0123456789abcdef".find(c.toString()) ?? -1
+        if d < 0 {
+            return 0
+        }
+        v = v * 16 + d
+    }
+    v
+}
+
+fun real(s: String) -> Double {
+    if let .ok(v) = s.parseDouble() {
+        return v
+    }
+    0.0
+}
+
+/// One step of the test script per tick.
+unsafe fun runScript() {
+    let sc = theScript() else { return }
+    if sc.wait > 0 {
+        sc.wait -= 1
+        return
+    }
+    if sc.at >= sc.ops.count {
+        return
+    }
+    let op = sc.ops[sc.at]
+    sc.at += 1
+    let parts = op.split(":")
+    let name = parts[0]
+    let arg = if parts.count > 1 { op[name.count + 1:op.count] } else { "" }
+    let u = theUi()
+    if name == "wait" {
+        sc.wait = number(arg, 10)
+    } else if name == "click" {
+        let xy = arg.split(",")
+        let x = real(xy[0])
+        let y = real(xy[1])
+        let _ = u.touch(Touch.down, x, y, now())
+        redrawNow()
+        let _ = u.touch(Touch.up, x, y, now())
+        redraw()
+    } else if name == "key" {
+        for ch in arg.chars() {
+            let _ = u.type(ch.toString())
+        }
+        redraw()
+    } else if name == "chars" {
+        // WM_CHAR messages with these UTF-16 units (hex), as the keyboard delivers them: a
+        // character outside the BMP is two
+        for h in arg.split(",") {
+            let _ = mem.call[Int](user("PostMessageW"), HWND, WM_CHAR, hex(h), 0)
+        }
+    } else if name == "vk" {
+        // a key (a virtual-key code) going down, through the message queue
+        let _ = mem.call[Int](user("PostMessageW"), HWND, WM_KEYDOWN, number(arg, 0), 0)
+    } else if name == "scroll" {
+        let p = arg.split(",")
+        if u.wheel(real(p[0]), real(p[1]), real(p[2])) {
+            redraw()
+        }
+    } else if name == "dark" {
+        theme.setSystemDark(arg == "1")
+        redraw()
+    } else if name == "textscale" {
+        theme.setTextScale(real(arg))
+        redraw()
+    } else if name == "snap" {
+        redrawNow()
+        if PIXELS != 0 {
+            let c = Canvas.over(PIXELS, PW, PH, PW, true, SCALE)
+            let _ = fs.writeBytes(arg, c.png())
+        }
+    } else if name == "resize" {
+        // the window's content becomes w x h points, as if its edge were dragged
+        let p = arg.split(",")
+        let r = host.Mem.alloc(16)
+        winapi.put32(r.addr, 8, Int((real(p[0]) * SCALE).round()))
+        winapi.put32(r.addr, 12, Int((real(p[1]) * SCALE).round()))
+        let adjust = user("AdjustWindowRectExForDpi")
+        if adjust != 0 {
+            let _ = mem.call[Int](adjust, r.addr, 0xcf0000, 0, 0, DPI)
+        }
+        // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        let _ = mem.call[Int](user("SetWindowPos"), HWND, 0, 0, 0, winapi.get32(r.addr, 8) - winapi.get32(r.addr, 0), winapi.get32(r.addr, 12) - winapi.get32(r.addr, 4), 0x16)
+    } else if name == "quit" {
+        let _ = callUser("DestroyWindow", HWND)
+    }
+}

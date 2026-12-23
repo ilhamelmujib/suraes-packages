@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Windows, a first step.** `ui.run` opens a Win32 window on `x86_64-windows` (`src/windows.sur`,
+  system calls in `src/winapi.sur`, through `LoadLibraryA` and `GetProcAddress`): per-monitor DPI v2,
+  a DIB section painted with only the damaged rectangles, a 60 Hz timer that stops when idle, mouse,
+  wheel (also sideways), `WM_KEYDOWN` shortcuts and editing keys with Ctrl as "cmd", `WM_CHAR` text with
+  dead keys and surrogate pairs, the clipboard, dark mode, text size and animation setting from the
+  registry, the dark title bar, Segoe UI and the other system fonts. `openUrl`, `pickFile`, `saveFile`,
+  `secureStorage` (Credential Manager), `deviceInfo`, `battery`, `network` and `keepScreenOn` work;
+  speech, sound, camera, notifications, Windows Hello and location answer "not available". `suraes app
+  windows` makes a folder with the `.exe`, a side-by-side manifest and `assets/` (no icon yet).
+  Checked only under Wine (`tools/windows/check.sh`, and headless tests through `wintest.sh`); Wine
+  cannot show DPI changes between monitors, the dark title bar, a real input method, touch, pen,
+  precision touchpads, the modal size loop or Segoe UI. The test hooks (`SURAES_UI_SCRIPT`, `_INFO`,
+  `_TRACE`, `_DPI`) need `SURAES_UI_TEST=1` too.
 - **The web.** `ui.run` shows the app in a browser tab (`suraes app web run`): `src/web.sur` runs the
   app's loop in a `wasm32-wasi` module and `web/loader.js` (one file, the same for every app) gives it a
   canvas, events, a hidden text field for typing and input methods, the clipboard, the address

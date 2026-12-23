@@ -28,6 +28,19 @@ headless compositor (sway) in a container, by `tools/linux/check.sh`; not on GNO
 machine. No input method, screen reader or X11 yet, and sound, camera and video answer "not
 available". See [`tools/linux`](tools/linux/README.md).
 
+**Windows, a first step.** `ui.run` opens a Win32 window (`suraes build --target x86_64-windows`,
+linked with MinGW-w64): per-monitor DPI aware, painted by the same rasteriser into a DIB section
+with only what changed, mouse, wheel, keyboard layouts with dead keys and surrogate pairs, the
+clipboard, dark mode and text size from the user's settings, Segoe UI and the system's other
+fonts, the Credential Manager for `secureStorage()`, `openUrl` and the file dialogs.
+`suraes app windows` lays out a folder with the program, its manifest and `assets/`. Checked
+only under Wine in a container, by `tools/windows/check.sh` and `tools/windows/wintest.sh`; never
+on real Windows. Wine cannot show a DPI change between monitors, the dark title bar, an input
+method, touch or pen, precision touchpads, Windows' own size loop, or Segoe UI itself. No input
+method drawing inside the field, screen reader, touch or pen yet, and speech, sound, camera,
+notifications and Windows Hello answer "not available". See
+[`tools/windows`](tools/windows/README.md).
+
 ## Quick start
 
 ```suraes
@@ -208,7 +221,7 @@ step.
 - Indic scripts past Devanagari (Bengali, Tamil and the others), web (WOFF) fonts, the variable colour fonts' `VarStore` (COLR paints are drawn at their default values), Apple's AAT (`morx`) shaping (so Apple's newer emoji families show side by side).
 - SVG text, embedded images, clip paths, masks, patterns and filters; HEIC and AVIF.
 - Hot reload on an iPhone (iOS runs only signed code).
-- Windows and Linux windows.
+- Windows on real machines, and Windows' accessibility and input methods.
 
 ## Fonts
 
