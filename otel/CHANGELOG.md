@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `shutdown` returns when the background task has ended, not a moment before, so a program (or a
+  test that counts its memory) finds nothing of it still running.
+
 ## 0.1.0
 
 The first release. Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`).
