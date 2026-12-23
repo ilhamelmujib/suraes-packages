@@ -80,7 +80,7 @@ plan below): done, W1 to W5.
 | horizontal `list` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `hscroll`, and the lazy `hlist` (items of one width) |
 | `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | done |
 | sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | done: `stickyHeader` in a `scroll`, `list(headers:)` in a lazy list |
-| `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | done, with `pageDots` |
+| `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | done, with `pageDots`; `verticalPages` up and down |
 | `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | done (one at a time when narrower than `minWidth`) |
 
 ### Look

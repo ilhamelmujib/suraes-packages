@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Full pages one above the other.** `ui.verticalPages(count, page, onPage:) { i -> … }`: a swipe up
+  or down, one turn of a mouse wheel, or an arrow or page key goes to the next page. `onRefresh` when
+  the first one is pulled down; with `onPull` it draws no indicator and says how far it is pulled, for
+  an indicator of your own or a viewer that is dragged away. A page stays on show when the window is
+  resized.
+- `draggable(…, axis="x")` (or `"y"`) takes only drags along that axis, so that a slider can lie in
+  pages or in a list that move the other way.
+- `ui.tapArea(child) { … }`: a tap anywhere in `child`, without the shade and the single spoken label
+  of a button; what is in it is still read one by one.
+- `richText(…, align:, maxLines:, lineHeight:)`, as `text` has them.
+- `Pen.lights([ui.Light(…)], opacity:)` paints shapes of light that add up where they overlap (the
+  waves of a voice), each a band between two lines, with a soft edge.
+- `nav.windowHeight()`, beside `nav.windowWidth()`.
+- Fixed: a `text` with a `label` was read by its text, not its label, when it was in a `pressable`.
+- Verified 23 December 2026 with headless tests and in pictures. Not yet tried under a real finger on
+  a phone.
+
 - **Something around the navigator's screens.** `nav.around { screens, width -> … }` puts views
   beside, over or under the screens of a `Navigator` that stay still while the screens slide: a side
   bar on a wide window, a player at the bottom. It gets the window's width, so one function can lay
