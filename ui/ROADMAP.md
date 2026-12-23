@@ -90,7 +90,7 @@ plan below): done, W1 to W5.
 | `bg`, `radius` | background and round corners | Container, ClipRRect / background, clip / background, clipShape | done |
 | `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | done: `border`, `shadow` and two-colour linear `gradient` on columns and rows |
 | `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | done: `opacity`, and `transform` (move, scale, rotate; taps follow it) |
-| `icon` | an icon from a bundled icon font (Material Symbols, Apache 2.0) | Icon / Icon / Image(systemName:) | done: 126 icons; `tools/icons/make.py` adds more |
+| `icon` | an icon from our own set, drawn by suraes (336 icons, three styles; docs/icons.md) | Icon / Icon / Image(systemName:) | done |
 | `divider` | a thin line | Divider / HorizontalDivider / Divider | done |
 | `card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered, or raised with `shadow`) |
 | `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |

@@ -1316,6 +1316,25 @@
 - A list element read from an unnamed list is bound to a name first in the platform layers
   (a compiler bug lost it).
 
+- **Icons of our own.** `ui.icon` and every widget that takes an icon name draw 336 icons made by
+  suraes (a 24 grid, round caps, soft corners, three styles) instead of the Material Symbols font.
+  The font (`fonts/MaterialSymbols-subset.ttf`, its licence, `iconfont.sur`, `tools/icons/`) is
+  gone and the program is smaller. The old names (`arrow_back`, `delete`, `visibility`, …) still
+  work as names of the same concepts; `iconNames()` lists the new names only. Icons that point
+  forward or back (`arrowBack`, `chevronForward`, `undo`, `login` and the old `arrow_back`,
+  `chevron_left`, …) are mirrored in layouts from the right (this replaces `paint.mirroredIcon`,
+  which is gone). Set `node.style` to `"soft"` or `"solid"` on the node `icon` returns for the other
+  styles. An unknown name draws a soft square with a dot. Drawing and rules: `docs/icons.md`.
+  Differences you may notice: `share` is now a box with an arrow (the three-node drawing is
+  `shareNodes`), and the drawings are lighter than the font's.
+- **Components (kit).** About 145 ready, styled parts in `pkg.ui.kit.*` (`actions`, `display`,
+  `feedback`, `forms`, `navigation`, `overlays`, `layout`, and the blocks `marketing`,
+  `accounts`, `commerce`, `apps`), with one model of `tone`, `look` and `size`, six computed
+  themes in light and dark (`kit.theme`: `choose`, `use`, `fromAccent`, `make`), tokens
+  (`kit.tokens`), contrast checked in every theme (WCAG AA), 44 point touch targets, a
+  showcase (`kit.showcase`) and `examples/kit-gallery.sur`. See KIT.md.
+- A `field` now honours its `bg` as its fill (kit themes use it).
+
 ## 0.1.0
 
 First version. Needs suraes 0.6.

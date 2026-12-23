@@ -11,11 +11,6 @@ unhinted TrueType files) from https://github.com/notofonts/notofonts.github.io
 (fonts/NotoSansDevanagari), used by the tests of the Indic shaper.
 Copyright 2022 The Noto Project Authors. Licensed under the SIL Open Font License 1.1 (OFL.txt).
 
-MaterialSymbols-subset.ttf: Material Symbols Outlined from https://github.com/google/material-design-icons
-(variable font, instanced at wght 400, FILL 0, GRAD 0, opsz 24, then cut to the icons in
-tools/icons/names.txt by tools/icons/make.py, which also writes src/iconfont.sur).
-Copyright Google LLC. Licensed under the Apache License 2.0 (LICENSE-MaterialSymbols.txt).
-
 tests/data/NotoSansCJKsc-Subset.otf: twelve glyphs of Noto Sans CJK SC (the variable CFF2 build in
 Android 16's /system/fonts/NotoSansCJK-Regular.ttc), cut by tools/cjk/make.py, for the CFF2
 tests. Copyright Google and Adobe. Licensed under the SIL Open Font License 1.1 (OFL.txt).
