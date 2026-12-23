@@ -28,3 +28,8 @@ draws them (tools/colr/reference.py). Copyright Google. Licensed under the SIL O
 
 tests/data/colr-paints.ttf: a font made by tools/colr/synthetic.py (the repository's own, no third-party
 design) with every COLR paint, and colr-paints-ref.png, how Skia draws it.
+
+tests/data/emjc-test.ttf, emjc-picture.emjc and .rgba, lzfse-text.bin, lzfse-noise.bin and
+lzfse-small.bin: made by tools/emjc/make.py (the repository's own: a pattern, generated text and
+noise; no third-party design), for the tests of the LZFSE decoder and of iOS's emoji pictures.
+The decoder follows Apple's lzfse (BSD licence, tools/emjc/LICENSE-lzfse.txt).

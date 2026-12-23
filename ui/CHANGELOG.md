@@ -2,16 +2,32 @@
 
 ## Unreleased
 
-- **iOS: no emoji yet, and "☑️" with a variation selector is back.** Seen in the iOS 27.0
-  simulator on 23 December 2026: Apple Color Emoji on iOS keeps its pictures as `emjc`, not PNG
-  (26.5 and 27.0 alike), and `ui` reads only PNG, so no emoji has ever shown on iOS; macOS, whose
-  font has PNG, is not affected.
-  - Fixed: since text characters keep the text font, "☑️", "✔️" and "❤️" (with U+FE0F) went to
-    that emoji font and drew nothing on iOS. `systemText()` now leaves out an emoji font that
-    cannot paint "😀" (`Font.paintsColor`), so they come from the text and symbol fonts.
-  - Verified by eye in the iOS 27.0 simulator: symbols, Chinese, Japanese, Korean, Arabic and
-    Devanagari as before the CFF2 and COLR work, regular and bold.
-  - Not there: emoji on iOS (the `emjc` pictures need an LZFSE reader). Not verified: a phone.
+- **Colour emoji on iOS.** Apple Color Emoji on iOS keeps its pictures as `emjc`, not as the PNG
+  of macOS (the iOS 26.5 and 27.0 simulators alike), and `ui` read only PNG: no emoji had ever
+  shown on iOS.
+  - New module `lzfse`: an LZFSE decoder (the `bvx2`, `bvx-` and `bvx$` blocks; LZVN blocks,
+    which only inputs under 4096 bytes get, are refused), after Apple's reference implementation
+    (BSD licence, `tools/emjc/LICENSE-lzfse.txt`).
+  - New module `emjc`: the picture itself (alpha, a filter for each row, a base and two
+    differences for each pixel). Apple has not published the format. The parts and filters are
+    as cc4966's emjc-decoder describes them; its colours were one off in about one pixel of
+    eight, so the colour transform was worked out here from macOS's PNG of the same emoji.
+  - `sbix` glyphs of the kinds `emjc` and `flip` (another glyph's picture, mirrored) are read;
+    `ColorGlyph` says so (`emjc`, `flip`).
+  - Fixed on the way: "☑️", "✔️" and "❤️" (with U+FE0F) drew nothing on iOS once text characters
+    kept the text font. `systemText()` leaves out an emoji font that cannot paint "😀"
+    (`Font.paintsColor`); with the pictures read, iOS's font is taken again.
+  - Verified 23 December 2026: 4745 emoji pictures of the iOS 27.0 simulator's font (all four
+    sizes: 160, 96, 64 and 40 pixels) are the same in every byte as the PNG in the font of
+    macOS 26; the LZFSE decoder gives the bytes of macOS's own library for 508 pictures; by eye
+    in the iOS 27.0 simulator: faces, flags, skin tones, a keycap, a family, and "☑️ ✔️ ❤️ ⭐"
+    in colour, with symbols, Chinese, Japanese, Korean, Arabic and Devanagari as before.
+  - Not verified: a phone; the iOS 26.5 simulator (its font has the same kinds of picture, the
+    app was not run); the 108 mirrored (`flip`) pictures against a reference (a test with a font
+    made for it covers the mirroring). A family joined by zero width joiners still shows its
+    people side by side, as on macOS (Apple's `morx` shaping is not read).
+  - The fixtures are made by `tools/emjc/make.py` (a pattern, text and noise of its own; no
+    picture of Apple's is in the repository).
 
 - **Colour emoji drawn as layers (COLR) on Android 14 and later.** Noto Color Emoji there is a
   `COLR` version 1 font (paint graphs, no pictures), which `ui` could not draw: no emoji showed.
