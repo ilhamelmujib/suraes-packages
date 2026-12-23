@@ -187,7 +187,7 @@ step.
 - The system font's own italic (it is the upright font leaning; a font of the app's uses its italic file).
 - Real-device testing; App Store and Play Store signing are written but untested.
 - GPU rendering; SIMD in the rasterizer.
-- Indic scripts past Devanagari (Bengali, Tamil and the others), variable PostScript (CFF2) fonts (so Android 16 shows Chinese, Japanese and Korean in Noto Serif CJK), web (WOFF) fonts, emoji drawn as layers (COLR: no emoji on Android 14 and later), Apple's AAT (`morx`) shaping (so Apple's newer emoji families show side by side).
+- Indic scripts past Devanagari (Bengali, Tamil and the others), web (WOFF) fonts, emoji drawn as layers (COLR: no emoji on Android 14 and later), Apple's AAT (`morx`) shaping (so Apple's newer emoji families show side by side).
 - SVG text, embedded images, clip paths, masks, patterns and filters; HEIC and AVIF.
 - Hot reload on an iPhone (iOS runs only signed code).
 - Windows and Linux windows.

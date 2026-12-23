@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Variable PostScript (CFF2) fonts: Chinese, Japanese and Korean in Noto Sans CJK on Android 16.**
+  Android 16's `NotoSansCJK-Regular.ttc` (Japanese, Korean, Simplified and Traditional Chinese, 65 000
+  glyphs each) is a variable font with CFF2 outlines, which `Font` refused, so those languages showed
+  in the serif stand-in.
+  - `cff.Cff.read` reads `CFF2`: 32-bit INDEX counts, FDArray and FDSelect (formats 0, 3 and 4),
+    global and local subroutines, charstrings with no width and no `endchar`, `vsindex` and `blend`
+    with the ItemVariationStore. Nothing is read per glyph at load (a glyph's program runs when it
+    is first drawn), so mapping the font costs what it did before.
+  - `font.varied(w)` sets a CFF2 font's weight: the region scalars come from `fvar`/`avar` the way
+    the glyf fonts' do, `HVAR` gives the advances, and `hasWeightAxis` is true, so `Typeface.make`
+    draws the bold of Noto Sans CJK from the font's own 700, not by thickening.
+  - `systemText()` takes the sans first again (the serif stays behind it for a font that cannot be
+    read); its comment is corrected.
+  - Verified 23 December 2026: against FreeType (areas of 12 glyphs at 40 px, regular and the weight
+    700 FreeType gets from fontTools' instancer; all within 1%, the tests pin that; a pixel area
+    check of five glyphs differs by under 0.5%), on the font itself through a 12-glyph subset
+    (`tests/data/NotoSansCJKsc-Subset.otf`, cut by `tools/cjk/make.py`, SIL OFL 1.1) and on
+    Android 16's real collection (the four fonts mapped, one test); by eye on the Android 16
+    emulator: the todo example's Chinese, Japanese and Korean in the sans, regular and bold. All 65
+    test files pass.
+  - Not verified: a phone or tablet; Android before 16; the weights between 400 and 900 against
+    FreeType (the test checks they lie between); CFF2 fonts with more than one ItemVariationData
+    or several axes (the blend code reads them, nothing here has one).
+  - Limits: no hinting; the cubic curves become quadratic ones within a tenth of a font unit, as
+    for CFF.
+
 - **Symbols and Chinese, Japanese and Korean text in the system's font.** "☐" and "✕" drew nothing
   on iOS and macOS, so `examples/todo.sur` had no tick box and no delete mark: SF has "☑" but
   neither of the two, and `systemText()` asked only the Arabic, Hebrew and Devanagari fonts for
@@ -18,8 +44,8 @@
     "✕", "✓ ★ →", Chinese, Japanese, Korean, Arabic and Devanagari, regular and bold; on macOS the
     same example through `app mcp`'s screenshot and a test that paints with `systemText()`.
   - On Android 16 the system's Noto Sans CJK is a variable PostScript (CFF2) font, which `ui`
-    cannot read yet: Noto Serif CJK stands in, so Chinese, Japanese and Korean show there with
-    serifs. Fixed with it: "☑" and "✔" drew nothing on Android 14 and later, because the emoji
+    could not read when this was written (see the entry above: it reads it now, and the sans
+    is used; Noto Serif CJK stays behind it). Fixed with it: "☑" and "✔" drew nothing on Android 14 and later, because the emoji
     font there (COLR pictures, which `ui` cannot draw) took them with empty glyphs before the
     symbol font was asked; such an emoji font is now left out. Emoji still do not show there.
   - Verified 23 December 2026 on an Android 16 emulator, by eye: the same texts as on iOS.
