@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **The device's photos and videos, several at once (alterians S-15): `ui.mediaPicker` and
+  `ui.mediaGrid`.**
+  - The grid shows the library newest first and reads more as it is scrolled. A tap chooses, up
+    to `most`, and shows each one's number; a video shows its length. `files()` copies what was
+    chosen into the app's cache, in order. The app draws its own bar, albums and button around.
+  - Under it, for a gallery of another shape: `mediaAlbums`, `mediaItems` (a page of an album),
+    `mediaThumb` and `mediaFile`. With `webOnly` an iPhone's HEIC becomes a JPEG. A file is
+    copied in pieces, so a video of 200 MB does not go through memory.
+  - A new permission kind, `media`: photos and videos. Its status may be `partial`, when the
+    user shares only some (iOS, Android 14); asking again shows the system's chooser. The app
+    tool writes its manifest and Info.plist entries. `photos` stays as it was.
+  - iOS uses Photos, Android MediaStore, both from one thread of the module's own. Reading
+    without permission answers with nothing on both (Photos would show its dialog by itself).
+  - Verified 23 December 2026: `tests/gallery_test.sur` (four headless tests);
+    `examples/gallery-check`, 6 checks, on the iOS 26.5 simulator and the Android API 36 and 34
+    emulators: the albums, the list, every picture, ten photos and a video chosen and copied,
+    and every photo as one a server takes (HEIC, PNG, a JPEG turned by its EXIF, 12-megapixel
+    ones). Screenshots of the grid were looked at. `partial` was seen on Android with nothing
+    shared.
+  - Not verified: a phone, and so a library of thousands; the chooser of shared photos on
+    either system; photos kept in iCloud; Android before 14.
+- `videofile` and `gallery` share their Java calls (`jthread`) and the drawing of a `CGImage`
+  (`cgimage`).
+
 - **Reading a video file, and writing JPEG (alterians S-14, first part): `ui.readVideo` and
   `Image.toJpeg`.**
   - `ui.readVideo(path)` gives a video's upright size, its length and whether it has sound.
