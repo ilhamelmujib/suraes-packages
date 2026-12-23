@@ -49,10 +49,15 @@
     font there (COLR pictures, which `ui` cannot draw) took them with empty glyphs before the
     symbol font was asked; such an emoji font is now left out. Emoji still do not show there.
   - Verified 23 December 2026 on an Android 16 emulator, by eye: the same texts as on iOS.
+  - Verified 23 December 2026 on Ubuntu 26.04 (arm64, in Docker) with its packages
+    `fonts-dejavu-core`, `fonts-noto-core`, `fonts-noto-cjk` and `fonts-noto-color-emoji`: a
+    program that paints the same texts with `systemText()` into a picture, seen by eye, regular
+    and bold. `ui` has no window on Linux, so no app was run. An emoji that DejaVu Sans has
+    itself, such as "😀", is drawn by it, in one colour.
   - Not verified: a phone or tablet (the simulator's paths without its root are assumed); the
     macOS window itself by eye (a screen capture was refused); `app ios dev`; the iOS 26.5
-    simulator (its files and font numbers were read, the app not run); Android before 16; Linux,
-    which was not run at all (its paths are Debian's and Arch's).
+    simulator (its files and font numbers were read, the app not run); Android before 16; a
+    Linux other than Ubuntu (the other paths are Arch's and Fedora's, from memory).
   - Limits: the fallback fonts have no bold of their own (it is thickened, or the font's weight
     axis); the order of the three is chosen when the app starts, and on Android before the
     system's languages are known, so Simplified Chinese shapes come first there.
