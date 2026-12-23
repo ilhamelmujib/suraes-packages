@@ -1,0 +1,490 @@
+// The loader of a suraes ui app in a browser. The same file for every app; all the logic is in
+// the app's wasm (ui/src/web.sur). This file starts the module, gives it the part of WASI that
+// the runtime uses (a file system in memory, filled from files.json), and a few `env.web_*`
+// functions: put pixels on the canvas, wait for events (WebAssembly.Suspending, so the app's
+// loop can wait without returning), and one `web_call` for everything else. Events are written
+// into a buffer of the app's memory as records: u32 type, u32 byte count of the text after the
+// record, six f64, the text (UTF-8, padded to 8).
+'use strict';
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const cv = document.getElementById('screen');
+const ctx = cv.getContext('2d', { alpha: false });
+const ta = document.getElementById('keys');
+const live = document.getElementById('say');
+const tree = document.getElementById('tree');
+let mem, buf = 0, half = 0, ready = false, fetched = null;
+const u8 = () => new Uint8Array(mem.buffer);
+const dv = () => new DataView(mem.buffer);
+const text = (p, n) => dec.decode(new Uint8Array(mem.buffer, p, n));
+
+// ---------- files: a file system in memory ----------
+const files = new Map();
+const lazy = {}; // path -> URL of files fetched when the app first opens them (assets)
+const dirs = new Set(['/']);
+// 3 is the working directory and 4 the root, the folders the runtime expects to be open
+const fds = new Map([[3, { path: '/', dir: true }], [4, { path: '/', dir: true }]]);
+let nextFd = 5;
+const parent = (p) => p.slice(0, Math.max(p.lastIndexOf('/'), 1));
+const join = (d, r) => {
+  const parts = d === '/' ? [] : d.split('/').filter(Boolean);
+  for (const s of r.split('/')) s === '..' ? parts.pop() : s && s !== '.' && parts.push(s);
+  return '/' + parts.join('/');
+};
+const path = (fd, p, n) => { const d = fds.get(fd); return d && d.dir ? join(d.path, text(p, n)) : null; };
+const put = (path, bytes) => {
+  for (let d = parent(path); d !== '/'; d = parent(d)) dirs.add(d);
+  files.set(path, bytes);
+};
+
+// ---------- events ----------
+const queue = [];
+let waiter = null;
+function push(type, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, str = '') {
+  const last = queue[queue.length - 1];
+  const rec = [type, a, b, c, d, e, f, str];
+  // a pointer move that nobody has read yet is replaced by the next one
+  if (last && type === 1 && last[0] === 1 && (a === 1 || a === 4) && last[1] === a && last[6] === f) queue[queue.length - 1] = rec;
+  else queue.push(rec);
+  if (waiter) waiter();
+}
+function flush() {
+  const view = dv();
+  let at = buf;
+  while (queue.length) {
+    const [type, a, b, c, d, e, f, str] = queue[0];
+    const bytes = enc.encode(str);
+    const size = 56 + ((bytes.length + 7) & ~7);
+    if (at + size > buf + half) break;
+    queue.shift();
+    view.setUint32(at, type, true);
+    view.setUint32(at + 4, bytes.length, true);
+    [a, b, c, d, e, f].forEach((v, i) => view.setFloat64(at + 8 + 8 * i, v, true));
+    u8().set(bytes, at + 56);
+    at += size;
+  }
+  return at - buf;
+}
+// waits for events (mode 0, at most `ms`, none: forever) or for the next frame (mode 1)
+function wait(mode, ms) {
+  return new Promise((resolve) => {
+    if (mode === 1) return requestAnimationFrame(() => resolve(flush()));
+    let timer = 0;
+    const done = () => { waiter = null; clearTimeout(timer); resolve(flush()); };
+    if (queue.length) return done();
+    waiter = done;
+    if (ms >= 0) timer = setTimeout(done, ms);
+  });
+}
+
+// ---------- the screen ----------
+let image = null, imageKey = '';
+function present(p, pw, ph, x, y, w, h) {
+  if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
+  const key = `${mem.buffer.byteLength}/${p}/${pw}/${ph}`;
+  if (key !== imageKey) {
+    image = new ImageData(new Uint8ClampedArray(mem.buffer, p, pw * ph * 4), pw, ph);
+    imageKey = key;
+  }
+  ctx.putImageData(image, 0, 0, x, y, w, h);
+}
+function measure() {
+  const r = cv.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const pw = Math.max(1, Math.round(r.width * dpr));
+  const ph = Math.max(1, Math.round(r.height * dpr));
+  const inset = (s) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(s)) || 0;
+  push(2, r.width, r.height, dpr, pw, ph, 0,
+    ['top', 'left', 'bottom', 'right'].map((s) => inset('--sa-' + s)).join(' '));
+}
+new ResizeObserver(measure).observe(cv);
+
+// ---------- the pointer, the wheel, the keyboard ----------
+const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+const where = (e) => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+const kind = { pointerdown: 0, pointermove: 1, pointerup: 2, pointercancel: 3 };
+for (const name in kind) {
+  cv.addEventListener(name, (e) => {
+    const [x, y] = where(e);
+    if (name === 'pointerdown') { cv.setPointerCapture(e.pointerId); keep(); }
+    if (name === 'pointerup' || name === 'pointercancel') cv.releasePointerCapture?.(e.pointerId);
+    const type = e.pointerType === 'mouse' ? 0 : e.pointerType === 'pen' ? 2 : 1;
+    // a mouse moving with no button is a hover, not a drag
+    const k = name === 'pointermove' && e.pointerType === 'mouse' && !e.buttons ? 4 : kind[name];
+    push(1, k, x, y, e.timeStamp / 1000, type * 16 + (e.button > 0 ? e.button : 0), e.pointerId * 16 + mods(e));
+    if (name !== 'pointermove') e.preventDefault();
+  });
+}
+cv.addEventListener('pointerleave', (e) => e.pointerType === 'mouse' && push(1, 5, -1, -1, e.timeStamp / 1000, 0, 0));
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+let pinchTimer = 0;
+cv.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const [x, y] = where(e);
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? cv.clientHeight : 1;
+  let k = 0;
+  // Ctrl and the wheel is how a browser says "pinch"
+  if (e.ctrlKey) { k = pinchTimer ? 2 : 1; clearTimeout(pinchTimer); pinchTimer = setTimeout(() => { pinchTimer = 0; push(3, 3, x, y); }, 150); }
+  push(3, k, x, y, -e.deltaY * unit, -e.deltaX * unit, mods(e));
+}, { passive: false });
+// a pinch on a trackpad in Safari
+let lastScale = 1;
+for (const n of ['gesturestart', 'gesturechange', 'gestureend']) {
+  cv.addEventListener(n, (e) => {
+    e.preventDefault();
+    const [x, y] = where(e);
+    if (n === 'gesturestart') lastScale = 1;
+    push(3, n === 'gesturestart' ? 4 : n === 'gestureend' ? 6 : 5, x, y, e.scale / lastScale - 1, 0, 0);
+    lastScale = e.scale;
+  });
+}
+const names = { Tab: 'tab', Enter: 'enter', ' ': 'space', Escape: 'escape', ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', PageUp: 'pageup', PageDown: 'pagedown', Home: 'home', End: 'end', Backspace: 'backspace', Delete: 'delete' };
+let field = 0; // 0 no field, 1 a field of one line, 2 a field of many lines, 3 selected text to copy
+let shortcuts = [];
+const combo = (e) => ['cmd', 'ctrl', 'alt', 'shift'].filter((m, i) => [e.metaKey, e.ctrlKey, e.altKey, e.shiftKey][i]).join('+');
+function keyEvent(e) {
+  if (e.isComposing || e.keyCode === 229) return;
+  const name = names[e.key] ?? e.key.toLowerCase();
+  const down = e.type === 'keydown';
+  push(4, down ? 1 : 0, e.repeat ? 1 : 0, 0, 0, 0, 0, `${name}\u001f${combo(e)}`);
+  if (!down) return;
+  const command = e.metaKey || e.ctrlKey || e.altKey;
+  const typing = field === 1 || field === 2;
+  const swallow = name === 'tab' || name === 'escape' || (name === 'enter' && field !== 2)
+    || (!typing && !command && /^(space|left|right|up|down|pageup|pagedown|home|end|backspace)$/.test(name))
+    || (command && shortcuts.includes((combo(e) + '+' + name)));
+  if (swallow) e.preventDefault();
+}
+addEventListener('keydown', keyEvent, true);
+addEventListener('keyup', keyEvent, true);
+
+// ---------- the hidden field: text, the caret, input methods ----------
+let composing = false, markFrom = -1, markTo = -1, composed = '';
+function sync() {
+  if (!ready) return;
+  const dir = ta.selectionDirection === 'backward' ? 1 : 0;
+  push(5, ta.selectionStart, ta.selectionEnd, markFrom, markTo, dir, composing ? 1 : 0, ta.value);
+}
+ta.addEventListener('compositionstart', () => { composing = true; markFrom = ta.selectionStart; markTo = markFrom; composed = ''; });
+ta.addEventListener('compositionupdate', (e) => { composed = e.data; });
+ta.addEventListener('input', () => {
+  if (composing) markTo = markFrom + composed.length;
+  sync();
+});
+ta.addEventListener('compositionend', () => { composing = false; markFrom = markTo = -1; sync(); });
+document.addEventListener('selectionchange', () => { if (document.activeElement === ta && field && !composing) sync(); });
+ta.addEventListener('paste', (e) => { clip = e.clipboardData.getData('text'); });
+ta.addEventListener('copy', () => { clip = ta.value.slice(ta.selectionStart, ta.selectionEnd); });
+ta.addEventListener('cut', () => { clip = ta.value.slice(ta.selectionStart, ta.selectionEnd); });
+// the field is the keyboard's target while the page has the focus; a tap gives it the focus
+// inside the gesture (a phone shows its keyboard only for that), without a keyboard until the
+// app asks for one
+function keep() { if (document.activeElement !== ta) ta.focus({ preventScroll: true }); }
+let clip = '';
+
+// ---------- what the app asks for ----------
+const cursors = { default: 'default', pointer: 'pointer', text: 'text', grab: 'grab', crosshair: 'crosshair' };
+function call(op, p, n) {
+  const s = text(p, n);
+  const a = s.split('\u001f');
+  let out = '';
+  switch (op) {
+    case 1: document.title = s; break;
+    case 2: cv.style.cursor = cursors[s] ?? 'default'; break;
+    case 3: setField(a); break;
+    case 4: clip = s; navigator.clipboard?.writeText(s).catch(() => {}); break;
+    case 5: out = clip; break;
+    case 6: window.open(a[0], a[1] || '_blank', 'noopener'); break;
+    case 7: if (!navigator.share) return -1; navigator.share({ text: a[0], title: a[1] }).catch(() => {}); break;
+    case 8: if (!navigator.vibrate) return -1; navigator.vibrate(+a[0] || 10); break;
+    case 9: live.textContent = ''; setTimeout(() => { live.textContent = s; }, 20); break;
+    case 10: history[a[0] === 'push' ? 'pushState' : 'replaceState']({ d: +a[2] }, '', '#' + a[1]); break;
+    case 11: history.go(-(+s || 1)); break;
+    case 12: renderTree(s); break;
+    case 13: shortcuts = s ? a : []; break;
+    case 14: out = navigator.onLine ? '1' : '0'; break;
+    case 15: out = (navigator.languages || [navigator.language]).join(','); break;
+    case 16: out = [matchMedia('(prefers-color-scheme: dark)').matches ? 1 : 0, matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0, /Mac|iPhone|iPad/.test(navigator.platform) ? 1 : 0, location.hash.slice(1)].join(' '); break;
+    case 17: download(a[0], a[1], p + enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length, n - enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length); break;
+    case 18: console.log(s); break;
+    default: return -1;
+  }
+  const bytes = enc.encode(out);
+  const room = Math.min(bytes.length, half);
+  u8().set(bytes.subarray(0, room), buf + half);
+  return room;
+}
+function download(name, type, p, n) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([u8().slice(p, p + n)], { type }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+// the field: mode, text, selection from, to, backward, keyboard kind, enter key, autocomplete,
+// then the caret's rectangle (x, y, width, height) in CSS pixels
+function setField([mode, value, from, to, back, kindName, enter, auto, x, y, w, h]) {
+  field = +mode;
+  if (!field) { ta.inputMode = 'none'; if (!composing) ta.value = ''; return; }
+  ta.readOnly = field === 3;
+  ta.inputMode = field === 3 ? 'none' : { number: 'numeric', phone: 'tel', email: 'email', url: 'url', decimal: 'decimal', search: 'search' }[kindName] || 'text';
+  ta.enterKeyHint = enter || 'enter';
+  ta.autocomplete = auto || 'off';
+  ta.style.cssText = `left:${x}px;top:${y}px;width:${Math.max(w, 2)}px;height:${Math.max(h, 16)}px`;
+  // text the person typed that the app has not read yet is newer than what it says now
+  if (composing || queue.some((e) => e[0] === 5)) return;
+  if (ta.value !== value) ta.value = value;
+  if (ta.selectionStart !== +from || ta.selectionEnd !== +to) ta.setSelectionRange(+from, +to, +back ? 'backward' : 'forward');
+  if (document.activeElement !== ta) ta.focus({ preventScroll: true });
+}
+// the screen reader's view: one element for each item, built from lines of
+// depth, role, label, value, state, x, y, w, h, path (the app sends it when the screen changes)
+function renderTree(s) {
+  tree.textContent = '';
+  const stack = [tree];
+  for (const line of s.split('\n')) {
+    if (!line) continue;
+    const [depth, role, label, value, state, x, y, w, h, path] = line.split('\u001f');
+    const el = document.createElement(role === 'button' ? 'button' : 'div');
+    const aria = { link: 'link', heading: 'heading', image: 'img', textfield: 'textbox', switch: 'switch', checkbox: 'checkbox', slider: 'slider', list: 'list', listitem: 'listitem', tab: 'tab', dialog: 'dialog' }[role];
+    if (aria) el.setAttribute('role', aria);
+    if (label) el.setAttribute('aria-label', label);
+    el.textContent = value || (role === 'text' || role === 'heading' || role === 'button' ? label : '');
+    for (const st of (state || '').split(',')) {
+      if (st === 'checked') el.setAttribute('aria-checked', 'true');
+      if (st === 'selected' || st === 'expanded') el.setAttribute('aria-' + st, 'true');
+      if (st === 'disabled') el.setAttribute('aria-disabled', 'true');
+    }
+    el.style.cssText = `left:${x}px;top:${y}px;width:${w}px;height:${h}px`;
+    el.tabIndex = role === 'button' || role === 'link' || role === 'textfield' ? 0 : -1;
+    el.addEventListener('click', () => push(6, 0, 0, 0, 0, 0, 0, path || ''));
+    stack.length = Math.max(1, +depth + 1);
+    stack[stack.length - 1].appendChild(el);
+    stack.push(el);
+  }
+}
+
+// ---------- the system: appearance, focus, the address ----------
+const dark = matchMedia('(prefers-color-scheme: dark)');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const theme = () => push(7, dark.matches ? 1 : 0, calm.matches ? 1 : 0);
+dark.addEventListener('change', theme);
+calm.addEventListener('change', theme);
+const life = () => push(8, document.visibilityState === 'hidden' ? 2 : document.hasFocus() ? 0 : 1);
+document.addEventListener('visibilitychange', life);
+addEventListener('focus', life);
+addEventListener('blur', life);
+addEventListener('popstate', () => push(9, history.state?.d ?? 1, 0, 0, 0, 0, 0, location.hash.slice(1)));
+addEventListener('online', () => push(10, 1));
+addEventListener('offline', () => push(10, 0));
+
+// ---------- WASI: the part the runtime uses ----------
+const ERR = { acces: 2, badf: 8, exist: 20, inval: 28, noent: 44, notdir: 54 };
+class Exit extends Error { constructor(code) { super(`exit ${code}`); this.code = code; } }
+function wasi(args, env) {
+  const strings = (list, ptrs, b) => { let p = b; list.forEach((s, i) => { dv().setUint32(ptrs + 4 * i, p, true); const e = enc.encode(s + '\0'); u8().set(e, p); p += e.length; }); return 0; };
+  const sizes = (list, c, s) => { dv().setUint32(c, list.length, true); dv().setUint32(s, list.reduce((n, x) => n + enc.encode(x).length + 1, 0), true); return 0; };
+  const stat = (p) => dirs.has(p) ? { dir: true, size: 0 } : files.has(p) ? { dir: false, size: files.get(p).length } : null;
+  const lineBuf = ['', ''];
+  return {
+    args_sizes_get: (c, s) => sizes(args, c, s), args_get: (p, b) => strings(args, p, b),
+    environ_sizes_get: (c, s) => sizes(env, c, s), environ_get: (p, b) => strings(env, p, b),
+    proc_exit: (code) => { throw new Exit(code); },
+    clock_time_get: (id, _p, out) => { dv().setBigUint64(out, BigInt(Math.round((id === 0 ? Date.now() : performance.now()) * 1e6)), true); return 0; },
+    random_get: (p, n) => { crypto.getRandomValues(u8().subarray(p, p + n)); return 0; },
+    fd_write: (fd, iovs, n, written) => {
+      let total = 0;
+      for (let i = 0; i < n; i++) {
+        const p = dv().getUint32(iovs + 8 * i, true), len = dv().getUint32(iovs + 8 * i + 4, true);
+        const bytes = u8().slice(p, p + len);
+        if (fd === 1 || fd === 2) {
+          lineBuf[fd - 1] += dec.decode(bytes, { stream: true });
+          const lines = lineBuf[fd - 1].split('\n');
+          lineBuf[fd - 1] = lines.pop();
+          lines.forEach((l) => (fd === 1 ? console.log : console.error)(l));
+        } else {
+          const f = fds.get(fd);
+          if (!f || f.dir) return ERR.badf;
+          const old = files.get(f.path) ?? new Uint8Array();
+          const next = new Uint8Array(Math.max(old.length, f.pos + len));
+          next.set(old); next.set(bytes, f.pos);
+          files.set(f.path, next); f.pos += len;
+        }
+        total += len;
+      }
+      dv().setUint32(written, total, true);
+      return 0;
+    },
+    fd_read: (fd, iovs, n, nread) => {
+      const f = fds.get(fd);
+      let total = 0;
+      for (let i = 0; i < n && f && !f.dir; i++) {
+        const p = dv().getUint32(iovs + 8 * i, true), len = dv().getUint32(iovs + 8 * i + 4, true);
+        const chunk = (files.get(f.path) ?? new Uint8Array()).subarray(f.pos, f.pos + len);
+        u8().set(chunk, p); f.pos += chunk.length; total += chunk.length;
+        if (chunk.length < len) break;
+      }
+      dv().setUint32(nread, total, true);
+      return fd === 0 || (f && !f.dir) ? 0 : ERR.badf;
+    },
+    fd_close: (fd) => (fds.delete(fd) ? 0 : ERR.badf),
+    fd_sync: (fd) => (fds.has(fd) ? 0 : ERR.badf),
+    fd_seek: (fd, off, whence, out) => {
+      const f = fds.get(fd);
+      if (!f || f.dir) return ERR.badf;
+      const at = (whence === 0 ? 0 : whence === 1 ? f.pos : (files.get(f.path) ?? []).length) + Number(off);
+      if (at < 0) return ERR.inval;
+      f.pos = at; dv().setBigUint64(out, BigInt(at), true);
+      return 0;
+    },
+    fd_filestat_set_size: (fd, size) => {
+      const f = fds.get(fd);
+      if (!f || f.dir) return ERR.badf;
+      const next = new Uint8Array(Number(size));
+      next.set((files.get(f.path) ?? new Uint8Array()).subarray(0, next.length));
+      files.set(f.path, next);
+      return 0;
+    },
+    path_open: (dirfd, _fl, p, n, oflags, _r, _i, fdflags, out) => {
+      const at = path(dirfd, p, n);
+      if (!at) return ERR.badf;
+      const st = stat(at);
+      if (st && oflags & 1 && oflags & 4) return ERR.exist;
+      if (!st && !(oflags & 1)) return ERR.noent;
+      if (oflags & 2 && st && !st.dir) return ERR.notdir;
+      if (!st) { if (!dirs.has(parent(at))) return ERR.noent; put(at, new Uint8Array()); }
+      else if (oflags & 8 && !st.dir) files.set(at, new Uint8Array());
+      const fd = nextFd++;
+      fds.set(fd, { path: at, dir: dirs.has(at), pos: fdflags & 1 ? files.get(at)?.length ?? 0 : 0 });
+      dv().setUint32(out, fd, true);
+      return 0;
+    },
+    path_create_directory: (dirfd, p, n) => {
+      const at = path(dirfd, p, n);
+      if (!at) return ERR.badf;
+      if (stat(at)) return ERR.exist;
+      if (!dirs.has(parent(at))) return ERR.noent;
+      dirs.add(at);
+      return 0;
+    },
+    path_unlink_file: (dirfd, p, n) => { const at = path(dirfd, p, n); return at && files.delete(at) ? 0 : ERR.noent; },
+    path_rename: (dirfd, p, n, to, q, m) => {
+      const a = path(dirfd, p, n), b = path(to, q, m);
+      if (!a || !b || !files.has(a)) return ERR.noent;
+      put(b, files.get(a)); files.delete(a);
+      return 0;
+    },
+    path_filestat_get: (dirfd, _f, p, n, out) => {
+      const at = path(dirfd, p, n), st = at && stat(at);
+      if (!st) return ERR.noent;
+      u8().fill(0, out, out + 64);
+      dv().setUint8(out + 16, st.dir ? 3 : 4); dv().setBigUint64(out + 32, BigInt(st.size), true);
+      return 0;
+    },
+    fd_readdir: (fd, b, len, cookie, used) => {
+      const f = fds.get(fd);
+      if (!f || !f.dir) return ERR.badf;
+      const prefix = f.path === '/' ? '/' : f.path + '/';
+      const names = [...new Set([...files.keys(), ...dirs].filter((q) => q !== f.path && q.startsWith(prefix)).map((q) => q.slice(prefix.length).split('/')[0]))].sort();
+      let at = 0;
+      for (let i = Number(cookie); i < names.length && at < len; i++) {
+        const name = enc.encode(names[i]), entry = new Uint8Array(24 + name.length), v = new DataView(entry.buffer);
+        v.setBigUint64(0, BigInt(i + 1), true); v.setUint32(16, name.length, true);
+        v.setUint8(20, dirs.has(prefix + names[i]) ? 3 : 4); entry.set(name, 24);
+        const k = Math.min(entry.length, len - at);
+        u8().set(entry.subarray(0, k), b + at); at += k;
+      }
+      dv().setUint32(used, at, true);
+      return 0;
+    },
+  };
+}
+
+// ---------- float text: C's %e and %f, exactly rounded ----------
+function formatFloat(mode, prec, v) {
+  if (Number.isNaN(v)) return 'nan';
+  if (!Number.isFinite(v)) return v < 0 ? '-inf' : 'inf';
+  const bits = new DataView(new ArrayBuffer(8)); bits.setFloat64(0, v);
+  const raw = bits.getBigUint64(0), neg = raw >> 63n === 1n, ex = Number((raw >> 52n) & 0x7ffn);
+  let m = raw & ((1n << 52n) - 1n), e2 = -1074;
+  if (ex) { m |= 1n << 52n; e2 = ex - 1075; }
+  const digits = e2 >= 0 ? m << BigInt(e2) : m * 5n ** BigInt(-e2), scale = e2 >= 0 ? 0 : -e2;
+  const sign = neg ? '-' : '';
+  const round = (q, drop) => { if (drop <= 0) return q * 10n ** BigInt(-drop); const p = 10n ** BigInt(drop); let r = q / p; const rest = q % p; if (rest > p / 2n || (rest === p / 2n && r % 2n === 1n)) r += 1n; return r; };
+  if (mode === 1) {
+    const q = round(digits, scale - prec).toString().padStart(prec + 1, '0');
+    return prec > 0 ? `${sign}${q.slice(0, q.length - prec)}.${q.slice(q.length - prec)}` : sign + q;
+  }
+  if (digits === 0n) return `${sign}${prec > 0 ? '0.' + '0'.repeat(prec) : '0'}e+00`;
+  const s = digits.toString();
+  let exp10 = s.length - 1 - scale;
+  let q = round(digits, s.length - (prec + 1)).toString();
+  if (q.length > prec + 1) { q = q.slice(0, prec + 1); exp10 += 1; }
+  return `${sign}${prec > 0 ? q[0] + '.' + q.slice(1) : q}e${exp10 < 0 ? '-' : '+'}${String(Math.abs(exp10)).padStart(2, '0')}`;
+}
+
+// ---------- start ----------
+function fail(message) {
+  const pre = document.createElement('pre');
+  pre.style.cssText = 'position:fixed;inset:0;margin:0;padding:16px;background:#fff;color:#111;font:14px monospace;white-space:pre-wrap;z-index:9';
+  pre.textContent = message;
+  document.body.appendChild(pre);
+}
+async function start() {
+  // a browser without JavaScript Promise Integration cannot run the app's loop: say so
+  if (!WebAssembly.Suspending || !WebAssembly.promising) {
+    return fail('This browser cannot run this app: it needs WebAssembly JavaScript Promise Integration (Chrome and Edge 137, Firefox 153, Safari 27, or later).');
+  }
+  const manifest = await fetch('files.json').then((r) => (r.ok ? r.json() : {}), () => ({}));
+  Object.assign(lazy, manifest.lazy);
+  const loading = Object.entries(manifest.files ?? manifest).filter(([k]) => k !== 'lazy').map(async ([path, url]) => put(path, new Uint8Array(await (await fetch(url)).arrayBuffer())));
+  const bytes = fetch('app.wasm').then((r) => r.arrayBuffer());
+  const module = await WebAssembly.compile(await bytes);
+  await Promise.all(loading);
+  ['/home', '/home/.local', '/home/.local/share', '/home/.cache', '/tmp'].forEach((d) => dirs.add(d));
+  const env = ['HOME=/home', 'TMPDIR=/tmp', `LANG=${navigator.language || 'en'}`];
+  const w = wasi(['app'], env);
+  // a file of `lazy` is fetched the first time the app asks for it (the call waits)
+  for (const name of ['path_open', 'path_filestat_get']) {
+    const inner = w[name];
+    w[name] = new WebAssembly.Suspending(async (dirfd, flags, p, n, ...rest) => {
+      const at = path(dirfd, p, n);
+      if (at in lazy && !files.has(at)) {
+        const r = await fetch(lazy[at]).catch(() => null);
+        if (r && r.ok) put(at, new Uint8Array(await r.arrayBuffer()));
+      }
+      return inner(dirfd, flags, p, n, ...rest);
+    });
+  }
+  const math = { fmod: (a, b) => a % b, ln: Math.log, round: (x) => (x < 0 ? -Math.round(-x) : Math.round(x)), fmin: Math.min, fmax: Math.max };
+  const host = {
+    fmt_f64: (mode, prec, v, b, cap) => { const e = enc.encode(formatFloat(mode, prec, v)); if (cap > 0) { const k = Math.min(e.length, cap - 1); u8().set(e.subarray(0, k), b); u8()[b + k] = 0; } return e.length; },
+    parse_f64: (p, n) => { const s = text(p, n).trim(); const m = /^([+-]?)(inf|infinity|nan)$/i.exec(s); if (m) return m[2].toLowerCase() === 'nan' ? NaN : m[1] === '-' ? -Infinity : Infinity; const v = Number(s); return Number.isNaN(v) ? parseFloat(s) : v; },
+    web_init: (p, n) => { buf = p; half = n >> 1; ready = true; },
+    web_wait: new WebAssembly.Suspending(wait),
+    // a fetch waits for the answer; the bytes are then read with web_fetched
+    web_fetch: new WebAssembly.Suspending(async (p, n) => {
+      const r = await fetch(text(p, n)).catch(() => null);
+      fetched = r && r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
+      return fetched ? fetched.length : -1;
+    }),
+    web_fetched: (p) => { u8().set(fetched, p); fetched = null; },
+    web_present: present,
+    web_call: call,
+  };
+  const imports = { wasi_snapshot_preview1: {}, env: {} };
+  for (const i of WebAssembly.Module.imports(module)) {
+    const f = i.module === 'env' ? host[i.name] ?? math[i.name] ?? Math[i.name] : w[i.name];
+    imports[i.module][i.name] = f ?? (() => { throw new Error(`the page does not provide ${i.module}.${i.name}`); });
+  }
+  const instance = await WebAssembly.instantiate(module, imports);
+  mem = instance.exports.memory;
+  theme();
+  life();
+  try {
+    await WebAssembly.promising(instance.exports._start)();
+  } catch (e) {
+    if (!(e instanceof Exit && e.code === 0)) fail(`The app stopped: ${e instanceof Exit ? 'exit ' + e.code : e.stack || e}`);
+  }
+}
+start().catch((e) => fail(`The app did not start: ${e.stack || e}`));

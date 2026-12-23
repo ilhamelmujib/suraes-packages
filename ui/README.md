@@ -70,9 +70,17 @@ the compiler runs as `suraes app`:
 suraes app ios run          # build the .app, boot a simulator, install, launch
 suraes app android run      # build the APK, start an emulator, install, launch
 suraes app run              # macOS window
+suraes app web run          # a browser tab: builds app.wasm and its page, serves http://localhost:8080
 suraes app ios dev          # hot reload: save a file, the running app updates
 suraes app android dev      # the same on an Android device or emulator
 ```
+
+**On the web** the app is a `wasm32-wasi` module that a small page runs: the canvas shows the same
+pixels the other platforms get, and the browser gives the events, a hidden text field for typing and
+input methods, the clipboard, the address (`#/screen/argument`) and a tree for screen readers. The
+page has one file that is not suraes, `web/loader.js`, the same for every app. It needs WebAssembly JavaScript Promise Integration (Chrome and Edge 137, Firefox 153, Safari 27; MDN's data); an older browser gets a message in the page. Tried in Playwright's Chromium, Firefox and WebKit, not yet on a phone or with a real screen reader. See
+[`web/README.md`](web/README.md) for what works, what does not yet, and the check that compares the
+canvas with a native render, pixel for pixel, in Chromium, Firefox and WebKit.
 
 With `dev`, each save builds only the app's own code and the running
 app loads it, on the iOS simulator, an Android device or emulator, or in a macOS window. A

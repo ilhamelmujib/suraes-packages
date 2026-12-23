@@ -1,0 +1,628 @@
+//! The web: an app in a browser tab. The program is a `wasm32-wasi` module that a small page
+//! (`web/loader.js`, the same for every app) starts. The page owns what only a browser has: the
+//! canvas that shows the pixels, the events, a hidden text field for the keyboard and for input
+//! methods, the clipboard, the address bar, and a tree of elements for screen readers. Everything
+//! else is here, in suraes, as on the other platforms: layout, painting into a buffer of the
+//! module's own memory (RGBA, like Android), the touch and key logic, the damage rectangles.
+//!
+//! A module cannot be called from the page after it starts, so `run` does not return: its
+//! loop waits for the page (`web_wait`, a function the page makes wait without returning, with
+//! WebAssembly's promise integration) and gets the events that came as records in a buffer. It
+//! waits for the next frame when something moves or waits to be painted, and for events alone
+//! (with a time-out for the caret or a pending screen-reader tree) when the screen is still: an
+//! app that is not changing uses no time at all.
+//!
+//! The page's functions are `@extern`s of the `env` module. Off the web they do nothing and the
+//! calls below say "not here" (false, -1 or an empty text), so other files may call them without
+//! asking where they run.
+import access
+import canvas.{Canvas}
+import damage.{Region}
+import edit
+import host
+import webpage.*
+import keys
+import lang
+import screen
+import screen.{Ui, Touch}
+import theme
+import std.unsafe as mem
+
+// ------------------------------------------------------------------ the page's state
+
+/// A finger that is down.
+class Finger {
+    id: Int
+    x: Double
+    y: Double
+}
+
+/// What the loop knows of the page.
+class Page {
+    // the size in points, the pixels per point, the size in pixels
+    width: Double = 0.0
+    height: Double = 0.0
+    scale: Double = 1.0
+    pw: Int = 0
+    ph: Int = 0
+    pixels: Int = 0
+    // a Mac's Cmd is the key of shortcuts; elsewhere it is Ctrl
+    mac: Bool = false
+    fingers: [Finger] = []
+    pinched: Bool = false
+    cursor: String = "default"
+    // what the page's hidden field was last told
+    fieldSent: String = ""
+    // the screen-reader tree last sent, and when the next is due (nanoseconds, 0 for none)
+    treeSent: String = ""
+    treeDue: Int = 0
+    shortcutsSent: String = ""
+    last: Int = 0
+    blink: Int = 0
+    // where the address is: the navigator's depth and the address it shows
+    depth: Int = 1
+    path: String = ""
+    started: Bool = false
+    // an event may have changed what is shown: the next frame looks (`prepare` finds the damage)
+    pending: Bool = false
+    wasBack: Bool = false
+}
+
+// ------------------------------------------------------------------ the loop
+
+/// Wakes the loop for something the system told (the network).
+unsafe fun wake() {
+    WOKEN = 1
+}
+
+/// Runs `u` as the app in the page: never returns (the page stops it when the tab closes).
+public unsafe fun run(u: Ui) {
+    BUF = mem.transmute[Int](host.cCalloc(BUFFER, 1))
+    pageInit(UInt32(BUF), UInt32(BUFFER))
+    let pg = Page()
+    sendTitle()
+    let sys = call(SYSTEM, "")
+    if sys > 0 {
+        let p = reply(sys).split(" ")
+        theme.setSystemDark(p[0] == "1")
+        theme.setReduceMotion(p[1] == "1")
+        pg.mac = p[2] == "1"
+        pg.path = ""
+        u.mouse = true
+    }
+    lang.setSystem(languages())
+    host.setWake(mem.transmute[Int](mem.fn_addr(wake)))
+    var mode = 1
+    var timeout = -1.0
+    loop {
+        let n = Int(pageWait(Int32(mode), timeout))
+        var changed = drain(u, pg, n)
+        if changed {
+            pg.pending = true
+        }
+        if screen.lifecycleState() == "background" {
+            mode = 0
+            timeout = -1.0
+            continue
+        }
+        if mode == 1 || n == 0 {
+            step(u, pg)
+        }
+        if !pg.started && pg.pw > 0 {
+            pg.started = true
+            openStart(u, pg)
+        }
+        syncField(u, pg)
+        syncAddress(u, pg)
+        syncShortcuts(u, pg)
+        let now = host.nanos()
+        if pg.treeDue != 0 && now >= pg.treeDue {
+            pg.treeDue = 0
+            sendTree(u, pg)
+        }
+        if WOKEN != 0 {
+            WOKEN = 0
+            changed = true
+            pg.pending = true
+        }
+        let wants = changed || u.needsPaint() || u.moving() || u.busyFrames()
+        mode = if wants { 1 } else { 0 }
+        timeout = -1.0
+        if !wants {
+            if u.focusedPath() != "" {
+                timeout = 500.0
+            }
+            if pg.treeDue != 0 {
+                let ms = Double(pg.treeDue - now) / 1000000.0
+                timeout = if timeout < 0.0 { ms.max(1.0) } else { timeout.min(ms.max(1.0)) }
+            }
+        }
+    }
+}
+
+/// One frame: animations move on, the caret blinks, and what changed is painted.
+unsafe fun step(u: Ui, pg: Page) {
+    if pg.pw <= 0 {
+        return
+    }
+    let t = host.nanos()
+    let dt = if pg.last == 0 { 1.0 / 60.0 } else { (Double(t - pg.last) / 1000000000.0).min(0.1) }
+    pg.last = t
+    var ticking = false
+    if let some(f) = u.onTick {
+        ticking = f()
+    }
+    var again = u.tick(dt) || ticking
+    if t - pg.blink > 500000000 {
+        pg.blink = t
+        again = u.blink() || again
+    }
+    if again || pg.pending || u.needsPaint() {
+        pg.pending = false
+        paintFrame(u, pg)
+    }
+}
+
+/// Paints what changed into the buffer and has the page show that part of it.
+unsafe fun paintFrame(u: Ui, pg: Page) {
+    u.resize(Int(pg.width), Int(pg.height))
+    let region = u.prepare()
+    if region.isEmpty() {
+        finishFrame(u, pg)
+        return
+    }
+    let c = Canvas.over(pg.pixels, pg.pw, pg.ph, pg.pw, false, pg.scale)
+    c.save(0.0, 0.0, Double(pg.pw) / pg.scale, Double(pg.ph) / pg.scale)
+    u.paintMoved(c, c, region)
+    c.restore()
+    var x = 0
+    var y = 0
+    var w = pg.pw
+    var h = pg.ph
+    let flat = region.flat()
+    if !flat.full {
+        if let some(b) = flat.bounds() {
+            x = Int(Double(b.x) * pg.scale).max(0)
+            y = Int(Double(b.y) * pg.scale).max(0)
+            w = (Int(Double(b.right()) * pg.scale) + 2).min(pg.pw) - x
+            h = (Int(Double(b.bottom()) * pg.scale) + 2).min(pg.ph) - y
+        }
+    }
+    pagePresent(UInt32(pg.pixels), Int32(pg.pw), Int32(pg.ph), Int32(x), Int32(y), Int32(w), Int32(h))
+    finishFrame(u, pg)
+}
+
+unsafe fun finishFrame(u: Ui, pg: Page) {
+    if pg.treeDue == 0 {
+        // the reader's tree is built a moment after the screen settles, not at every frame
+        pg.treeDue = host.nanos() + 150000000
+    }
+    if let some(f) = u.onPresented {
+        f()
+    }
+}
+
+/// The size of the screen changed: new pixels, painted whole.
+unsafe fun resized(u: Ui, pg: Page, w: Double, h: Double, dpr: Double, pw: Int, ph: Int) {
+    if pw <= 0 || ph <= 0 {
+        return
+    }
+    pg.width = w
+    pg.height = h
+    pg.scale = if w > 0.0 { Double(pw) / w } else { dpr }
+    if pw != pg.pw || ph != pg.ph {
+        if pg.pixels != 0 {
+            host.cFree(mem.ptr[UInt8](pg.pixels))
+        }
+        pg.pw = pw
+        pg.ph = ph
+        pg.pixels = mem.transmute[Int](host.cCalloc(pw * ph, 4))
+    }
+    u.invalidate()
+}
+
+// ------------------------------------------------------------------ the events
+
+/// Handles the `n` bytes of events at the start of the buffer; true if the screen may need
+/// painting.
+unsafe fun drain(u: Ui, pg: Page, n: Int) -> Bool {
+    var changed = false
+    var at = BUF
+    let end = BUF + n
+    while at < end {
+        let type = host.int32At(at, 0)
+        let len = host.int32At(at, 4)
+        let text = host.textAt(at + 56, len)
+        if handle(u, pg, type, at, text) {
+            changed = true
+        }
+        at += 56 + ((len + 7) & -8)
+    }
+    changed
+}
+
+/// One event: its numbers are the doubles after its first 8 bytes.
+unsafe fun handle(u: Ui, pg: Page, type: Int, at: Int, text: String) -> Bool {
+    let a = host.doubleAt(at, 8)
+    let b = host.doubleAt(at, 16)
+    let c = host.doubleAt(at, 24)
+    let d = host.doubleAt(at, 32)
+    let e = host.doubleAt(at, 40)
+    let f = host.doubleAt(at, 48)
+    if type == 1 {
+        return pointer(u, pg, Int(a), b, c, d, Int(e), Int(f))
+    }
+    if type == 2 {
+        // the safe area comes as "top left bottom right" in CSS pixels
+        let inset = text.split(" ")
+        if inset.count == 4 {
+            u.setSafeArea(Int(real(inset[0])), Int(real(inset[1])), Int(real(inset[3])), Int(real(inset[2])))
+        }
+        resized(u, pg, a, b, c, Int(d), Int(e))
+        return true
+    }
+    if type == 3 {
+        return wheel(u, Int(a), b, c, d, e)
+    }
+    if type == 4 {
+        return pressed(u, pg, Int(a) == 1, text)
+    }
+    if type == 5 {
+        return typed(u, text, Int(a), Int(b), Int(c), Int(d), Int(e) == 1)
+    }
+    if type == 6 {
+        return u.activate(text)
+    }
+    if type == 7 {
+        theme.setSystemDark(a == 1.0)
+        theme.setReduceMotion(b == 1.0)
+        // colours changed everywhere, the background too: paint all
+        u.invalidate()
+        return true
+    }
+    if type == 8 {
+        u.lifecycle(if a == 0.0 { "active" } else if a == 1.0 { "inactive" } else { "background" })
+        return true
+    }
+    if type == 9 {
+        return popped(u, pg, Int(a), text)
+    }
+    if type == 10 {
+        host.systemChanged()
+        return true
+    }
+    false
+}
+
+fun real(s: String) -> Double {
+    if let .ok(v) = s.parseDouble() {
+        return v
+    }
+    0.0
+}
+
+/// The pointer: a mouse (with hover), or a finger or pen (one touch, or two for a pinch).
+/// `k`: 0 down, 1 move with a button or touching, 2 up, 3 cancelled, 4 hover, 5 left the page.
+/// `kind` is 16 for each pointer type (0 mouse, 1 touch, 2 pen) and the button; `ident` is 16
+/// for each pointer's number and the modifiers.
+unsafe fun pointer(u: Ui, pg: Page, k: Int, x: Double, y: Double, time: Double, kind: Int, ident: Int) -> Bool {
+    let type = kind / 16
+    let button = kind % 16
+    let id = ident / 16
+    if type == 0 {
+        u.mouse = true
+        if k == 4 {
+            let changed = u.hover(x, y)
+            setCursor(pg, u.cursor())
+            return changed
+        }
+        if k == 5 {
+            let changed = u.hover(-1.0, -1.0)
+            setCursor(pg, "default")
+            return changed
+        }
+        if k == 0 && button == 2 {
+            return u.secondary(x, y)
+        }
+        if button != 0 && button != 2 {
+            return false
+        }
+        if k == 0 {
+            return u.touch(Touch.down, x, y, time)
+        }
+        if k == 1 {
+            return u.touch(Touch.move, x, y, time)
+        }
+        let changed = u.touch(if k == 2 { Touch.up } else { Touch.cancel }, x, y, time)
+        // no move comes until the mouse moves: what is under it now
+        let over = u.hover(x, y)
+        setCursor(pg, u.cursor())
+        return changed || over
+    }
+    u.mouse = false
+    return finger(u, pg, k, id, x, y, time)
+}
+
+/// A finger or a pen: alone it is a touch; a second makes a pinch until all are up.
+unsafe fun finger(u: Ui, pg: Page, k: Int, id: Int, x: Double, y: Double, time: Double) -> Bool {
+    var at = -1
+    var i = 0
+    for f in pg.fingers {
+        if f.id == id {
+            at = i
+        }
+        i += 1
+    }
+    if k == 0 {
+        if at >= 0 {
+            pg.fingers.remove(at)
+        }
+        pg.fingers.push(Finger(id=id, x=x, y=y))
+        if pg.fingers.count == 1 {
+            return u.touch(Touch.down, x, y, time)
+        }
+        if pg.fingers.count == 2 {
+            pg.pinched = true
+            return u.fingers(Touch.down, pg.fingers[0].x, pg.fingers[0].y, pg.fingers[1].x, pg.fingers[1].y, time)
+        }
+        return false
+    }
+    if at < 0 {
+        return false
+    }
+    pg.fingers[at].x = x
+    pg.fingers[at].y = y
+    let kind = if k == 1 { Touch.move } else if k == 2 { Touch.up } else { Touch.cancel }
+    var changed = false
+    if pg.pinched {
+        if pg.fingers.count >= 2 && (at < 2 || k != 1) {
+            changed = u.fingers(kind, pg.fingers[0].x, pg.fingers[0].y, pg.fingers[1].x, pg.fingers[1].y, time)
+        }
+    } else if pg.fingers.count == 1 {
+        changed = u.touch(kind, x, y, time)
+    }
+    if k != 1 {
+        pg.fingers.remove(at)
+        if pg.fingers.isEmpty {
+            pg.pinched = false
+        }
+    }
+    changed
+}
+
+/// The mouse pointer's shape.
+unsafe fun setCursor(pg: Page, shape: String) {
+    if shape == pg.cursor {
+        return
+    }
+    pg.cursor = shape
+    let _ = call(CURSOR, shape)
+}
+
+/// The wheel and the pinch of a trackpad. `k`: 0 the wheel; 1, 2 and 3 the start, a step and the
+/// end of a pinch made with Ctrl and the wheel; 4, 5 and 6 those of Safari's gesture events.
+unsafe fun wheel(u: Ui, k: Int, x: Double, y: Double, dy: Double, dx: Double) -> Bool {
+    if k == 0 {
+        return u.wheel(x, y, dy, dx=dx)
+    }
+    if k == 1 || k == 2 {
+        let started = if k == 1 { u.trackpad("start", x, y, 0.0, 0.0) } else { false }
+        return u.trackpad("move", x, y, dy * 0.01, 0.0) || started
+    }
+    if k == 3 || k == 6 {
+        return u.trackpad("end", x, y, 0.0, 0.0)
+    }
+    if k == 4 {
+        return u.trackpad("start", x, y, 0.0, 0.0)
+    }
+    u.trackpad("move", x, y, dy, 0.0)
+}
+
+/// A key goes down (the page sends keys going up too, which nothing here uses). `text` is
+/// the key's name and the modifiers it came with, as `Ui.key` takes them.
+unsafe fun pressed(u: Ui, pg: Page, down: Bool, text: String) -> Bool {
+    if !down {
+        return false
+    }
+    let parts = text.split(SEP)
+    if parts.count < 2 {
+        return false
+    }
+    let name = parts[0]
+    let mods = primary(pg, parts[1])
+    if !u.wantsKeyboard() || keys.beforeTheField(name, mods) {
+        if u.key(name, mods) {
+            return true
+        }
+        if !u.wantsKeyboard() {
+            return false
+        }
+    }
+    if name == "enter" && mods == "" && !u.fieldMultiline() {
+        return u.submit()
+    }
+    false
+}
+
+/// The modifiers as `Ui.key` names them: elsewhere than on a Mac, Ctrl is the key of shortcuts
+/// (what Cmd is on a Mac), so "ctrl+s" and "cmd+s" are the same there.
+fun primary(pg: Page, mods: String) -> String {
+    if pg.mac || mods == "" {
+        return mods
+    }
+    var held: [String] = []
+    for m in mods.split("+") {
+        held.push(if m == "ctrl" { "cmd" } else { m })
+    }
+    keyOrder(held)
+}
+
+/// The modifiers in the order `keyCombo` writes them.
+fun keyOrder(held: [String]) -> String {
+    var out: [String] = []
+    for m in ["cmd", "ctrl", "alt", "shift"] {
+        if held.contains(m) {
+            out.push(m)
+        }
+    }
+    out.join("+")
+}
+
+/// The hidden field changed (typing, a paste, an input method composing): the focused field takes
+/// its text and selection. The numbers count UTF-16 units; the Ui counts characters.
+unsafe fun typed(u: Ui, text: String, from: Int, to: Int, markFrom: Int, markTo: Int, back: Bool) -> Bool {
+    if !u.wantsKeyboard() {
+        return false
+    }
+    let a = edit.fromUtf16(text, from)
+    let b = edit.fromUtf16(text, to)
+    let ma = if markFrom >= 0 { edit.fromUtf16(text, markFrom) } else { -1 }
+    let mb = if markFrom >= 0 { edit.fromUtf16(text, markTo) } else { -1 }
+    u.syncFromKeyboard(text, a, b, ma, mb, back)
+    true
+}
+
+// ------------------------------------------------------------------ the hidden field
+
+/// Tells the page which text its field holds (the focused field's, or selected text to copy),
+/// where the caret is, and the keyboard to show, when any of it changed.
+unsafe fun syncField(u: Ui, pg: Page) {
+    var line = "0"
+    if u.wantsKeyboard() {
+        let t = u.fieldText()
+        let (a, b) = if let some((x, y)) = u.selection() { (x, y) } else { (u.caretPos(), u.caretPos()) }
+        let (kind, _, ret) = u.fieldTraits()
+        let enter = if ret == "return" { "enter" } else { ret }
+        var box = "0{SEP}0{SEP}2{SEP}16"
+        if let some((x, y, w, h)) = u.caretRect() {
+            box = "{Int(x)}{SEP}{Int(y)}{SEP}{Int(w)}{SEP}{Int(h)}"
+        }
+        let mode = if u.fieldMultiline() { 2 } else { 1 }
+        line = "{mode}{SEP}{t}{SEP}{edit.utf16Length(t, a)}{SEP}{edit.utf16Length(t, b)}{SEP}0{SEP}{kind}{SEP}{enter}{SEP}{u.fieldAutofill()}{SEP}{box}"
+    } else {
+        let s = u.selectedText()
+        if s != "" {
+            let n = edit.utf16Length(s, s.count)
+            line = "3{SEP}{s}{SEP}0{SEP}{n}{SEP}0{SEP}text{SEP}enter{SEP}off{SEP}0{SEP}0{SEP}2{SEP}16"
+        }
+    }
+    if line != pg.fieldSent {
+        pg.fieldSent = line
+        let _ = call(FIELD, line)
+    }
+}
+
+/// The shortcuts the app has, so that the page keeps the browser from taking them (Ctrl+S saves
+/// the page, for one).
+unsafe fun syncShortcuts(u: Ui, pg: Page) {
+    var all: [String] = []
+    for combo in u.shortcutList() {
+        all.push(combo)
+        if !pg.mac && combo.contains("cmd+") {
+            // elsewhere than on a Mac, Ctrl does what Cmd does
+            all.push(combo.replace("cmd+", "ctrl+"))
+        }
+    }
+    let list = all.join(SEP)
+    if list != pg.shortcutsSent {
+        pg.shortcutsSent = list
+        let _ = call(SHORTCUTS, list)
+    }
+}
+
+// ------------------------------------------------------------------ the address
+
+/// The address of the screen on top: "/name/argument", or "/" for the first.
+fun addressOf(u: Ui) -> String {
+    let n = u.navigator else { return "/" }
+    let name = n.topName()
+    if name == "" {
+        return "/"
+    }
+    let arg = n.topArg()
+    if arg == "" { "/{name}" } else { "/{name}/{arg}" }
+}
+
+/// Opens the screen the address of the page names, once the first one is up.
+unsafe fun openStart(u: Ui, pg: Page) {
+    let sys = call(SYSTEM, "")
+    if sys <= 0 {
+        return
+    }
+    let p = reply(sys).split(" ")
+    if p.count > 3 && p[3] != "" && p[3] != "/" {
+        let _ = u.openLink("app:/{p[3]}", animate=false)
+    }
+    pg.depth = if let some(n) = u.navigator { n.depth() } else { 1 }
+    pg.path = addressOf(u)
+}
+
+/// Keeps the address bar and the browser's history in step with the navigator: a screen pushed is
+/// a new entry, a screen popped goes back one, a replaced one changes the address.
+unsafe fun syncAddress(u: Ui, pg: Page) {
+    let n = u.navigator else { return }
+    if !pg.started {
+        return
+    }
+    let depth = n.depth()
+    let path = addressOf(u)
+    if depth == pg.depth && path == pg.path {
+        return
+    }
+    if depth > pg.depth {
+        let _ = call(ADDRESS, "push{SEP}{path}{SEP}{depth}")
+    } else if depth < pg.depth {
+        let _ = call(GO_BACK, "{pg.depth - depth}")
+    } else {
+        let _ = call(ADDRESS, "replace{SEP}{path}{SEP}{depth}")
+    }
+    pg.depth = depth
+    pg.path = path
+}
+
+/// The back or forward button of the browser: the navigator goes to the depth of that entry.
+unsafe fun popped(u: Ui, pg: Page, depth: Int, path: String) -> Bool {
+    let n = u.navigator else { return false }
+    var changed = false
+    if depth < n.depth() {
+        while n.depth() > depth && u.back() {
+            changed = true
+        }
+    } else if depth > n.depth() {
+        changed = u.openLink("app:/{path}", animate=true)
+    }
+    pg.depth = n.depth()
+    pg.path = addressOf(u)
+    changed
+}
+
+// ------------------------------------------------------------------ the screen reader's tree
+
+/// The role the page gives an item.
+fun roleName(role: String) -> String {
+    if role == "header" {
+        return "heading"
+    }
+    if role == "staticText" {
+        return "text"
+    }
+    if role == "field" {
+        return "textfield"
+    }
+    role
+}
+
+/// Sends the items a screen reader can land on, one line each, when they changed.
+unsafe fun sendTree(u: Ui, pg: Page) {
+    var lines: [String] = []
+    for it in u.accessibility() {
+        let state = if it.value == "checked" || it.value == "on" { "checked" } else { "" }
+        let value = if it.role == "field" || it.role == "image" { it.value } else { "" }
+        lines.push("0{SEP}{roleName(it.role)}{SEP}{it.label}{SEP}{value}{SEP}{state}{SEP}{Int(it.x)}{SEP}{Int(it.y)}{SEP}{Int(it.w)}{SEP}{Int(it.h)}{SEP}{it.path}")
+    }
+    let all = lines.join("\n")
+    if all != pg.treeSent {
+        pg.treeSent = all
+        let _ = call(TREE, all)
+    }
+}

@@ -25,6 +25,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app macos [run] [--release] [--dmg] [--identity NAME] [--keychain-profile PROFILE]   build <Name>.app
                              (--dmg adds <Name>.dmg; --keychain-profile notarizes and staples)
     app linux [--release] [--arch aarch64,x86_64]   build/app/linux/<Name>-<arch>/ and .tar.gz: the program, assets/, <Name>.desktop, the icon
+    app web [run] [--port N]                    the browser build in build/app/web; run serves it on http://localhost:8080
     app run | app build                         the normal desktop `suraes run` / `suraes build`
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
@@ -32,7 +33,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
 
-Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos,linux}`.
+Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos,linux,web}`.
 
 `build/app/symbols` holds the names of each program's functions, which `app symbolicate` needs:
 one file for each release build (keep them as long as people have that version; they are not in the
@@ -44,6 +45,12 @@ AAB's `assets/`. Hidden files and folders (a name
 starting with a dot) are left out; a symbolic link, and on iOS a name the packager uses itself
 at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a message.
 
+* **Web** (`app web`): `suraes build --target wasm32-wasi`, then the ui package's page
+  (`web/index.html` and `web/loader.js`, read from the package this tool was built in, or from
+  `SURAES_UI_DIR`), its fonts (`fonts/*.ttf`, put where the runtime looks for a system's fonts by
+  `files.json`) and the project's `assets/` (fetched when the app first opens a file). Any static
+  server serves the folder; `app web run` has one (GET only, on `localhost`). See
+  [`web/README.md`](../../web/README.md).
 * **iOS simulator**: `suraes build --target aarch64-ios-sim`, an `Info.plist` made from the
   config, ad-hoc `codesign`. `run` uses only simulators named `suraes-*`
   (`suraes-app` is created when missing) and streams the app's console unless `--detach`.

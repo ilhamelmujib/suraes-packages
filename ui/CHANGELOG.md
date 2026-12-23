@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **The web.** `ui.run` shows the app in a browser tab (`suraes app web run`): `src/web.sur` runs the
+  app's loop in a `wasm32-wasi` module and `web/loader.js` (one file, the same for every app) gives it a
+  canvas, events, a hidden text field for typing and input methods, the clipboard, the address
+  (`#/screen/argument`), and a tree for screen readers. Painted with ui's own rasteriser: the pixels
+  equal a native render. Fonts and `assets/` are fetched into the module's file system; pictures from a
+  URL through `fetch`. It needs WebAssembly JavaScript Promise Integration (Chrome and Edge 137,
+  Firefox 153, Safari 27 by MDN's data; a browser without it gets a plain message). Checked in
+  Playwright's Chromium, Firefox and WebKit only; not on a phone or with a real screen reader. The
+  size class follows the window (`widthClass`, `twoPane` react to a resize). `Ui.busyFrames`,
+  `Ui.shortcutList` and `Navigator.topArg` are new. See `web/README.md`.
 - `ui.holdPicker(child, labels, onPick:) { i, isUnder -> … }`: a bar of options over a control, as for
   reactions. A tap opens it; so does holding, from where the finger slides on to an option and lets go.
 - `ScrollRef.row`: the first row of a list that shows, as `offset()` says how far it is scrolled.

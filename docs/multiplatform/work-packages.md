@@ -34,7 +34,7 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-17](#wp-17-reaching-the-system-from-an-app) | Reaching the system from an app | 1.0 | M | 16 | | not started |
 | [WP-18](#wp-18-android-callbacks-and-push) | Android callbacks and push | after 1.0 | L | 07 | **decision 4** | not started |
 | [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** | Linux: a first step written (a Wayland window, input, clipboard; no input method, AT-SPI, X11 or packages; checked on headless sway only). Windows: not in the repository yet |
-| [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** | not started |
+| [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** | a first step written: a canvas page with one fixed loader of ours (JavaScript, 490 lines), input, typing, clipboard, hash addresses, a reader tree; needs JSPI in the browser; checked in Playwright's Chromium, Firefox and WebKit only; no network from apps, no kept storage, no symbol or emoji font |
 | [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | started: parts A and B written (headless); by hand on a Mac, the pointer on iPad and Android open |
 | [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | | started: every "yes" row written (headless; read on a Mac); the checks by eye open |
 
