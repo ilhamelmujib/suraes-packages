@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- **A recorder with a live level and pause (alterians S-10): `ui.audioRecorder()`.**
+  - What it does: an `AudioRecorder` records into a `.wav` file (16-bit PCM, one channel, at
+    22 050 Hz by default, as alterians' stories send) or an `.m4a` (AAC). It pauses and resumes
+    in the same file. `stop` hands over the finished recording (path, seconds, `audio/wav` or
+    `audio/mp4`) on the UI thread; `cancel` deletes it.
+  - `state` is a signal: idle, recording, paused, stopping or failed (with why), the seconds
+    recorded, and a level from 0 to 1 about twenty times a second. The level is a peak mapped
+    from -50 dB to full scale, as alterians' waveform does.
+  - iOS and macOS: `AVAudioRecorder` with its meters. On iOS the session records and plays
+    through the speaker.
+  - Android `.wav`: `AudioRecord` is read on a thread of the recorder's own. The samples go
+    straight into the file, and its header is written at the end. The level comes from the
+    samples.
+  - Android `.m4a`: `MediaRecorder` and its `getMaxAmplitude`, with `pause`/`resume` (API 24).
+  - `levelOfPeak`, `levelOfDecibels`, `peakOf` and `wavHeader` are public for apps that draw
+    or write their own.
+  - Verified 23 December 2026:
+    - `tests/recorder_test.sur`: four headless tests. They cover levels twenty times a second,
+      pause, resume, stop, failures, nothing recorded, M4A, the level scale, the WAV header and
+      the peak of real samples.
+    - `examples/record-check` passes 6/6 on the Android API 36 and 34 emulators, with no JNI
+      errors. It records a WAV with a pause and checks the time, the header, and the file's
+      length against the time recorded (2.9 s and 3.2 s takes). The WAV plays back through
+      `audioPlayer` with the same length. An M4A recorded with a pause plays back at
+      1.86 s/1.90 s and 1.93 s/1.95 s. A cancelled recording leaves no file.
+  - Not verified:
+    - a level from real sound on a device: the emulators run without audio, so their
+      microphone gives silence;
+    - recording on iOS or macOS: it builds for the simulator, but running it would make
+      macOS ask for the Mac's microphone;
+    - a phone;
+    - an upload that plays in the Kotlin build.
+
 - **An audio player for streams and files (alterians S-09): `ui.audioPlayer()`.** An
   `AudioPlayer` loads a file path or an `https://` URL, or a queue that goes on by itself. It
   plays, pauses, seeks, skips, changes speed (0.5 to 2, the pitch kept) and volume. Its

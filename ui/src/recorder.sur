@@ -1,0 +1,881 @@
+//! Recording from the microphone with a live level and pause: `ui.audioRecorder()` gives an
+//! `AudioRecorder` that records into a `.wav` file (16-bit PCM, one channel, 22 050 Hz by
+//! default) or an `.m4a` file (AAC), pauses and resumes, and keeps `state`, a signal with the
+//! time recorded and the loudness from 0 to 1 about twenty times a second (for a waveform).
+//!
+//! On iOS and macOS through `AVAudioRecorder` and its meters (the audio session records and
+//! plays through the speaker). On Android a `.wav` is read from `AudioRecord` on a thread of
+//! its own and written as it comes, its level taken from the samples; an `.m4a` goes through
+//! `MediaRecorder` and its `getMaxAmplitude`. Needs the `microphone` permission
+//! (`ui.askPermission("microphone")` first).
+//!
+//! The level is a peak in decibels mapped from -50 dB (0) to full scale (1), so quiet speech
+//! still moves a waveform. With `device.recordOnly()` (tests) each call is only noted, and
+//! `fakeMeter` says what the platform would report.
+import android
+import anim
+import device
+import host
+import jni
+import node.{Signal}
+import objc as oc
+import permissions
+import std.fs
+import std.task.{Mutex}
+import std.unsafe as mem
+import timer
+import timer.{Timer}
+
+/// What a recorder is doing.
+public enum RecorderStatus {
+    /// Not recording.
+    idle
+    /// Recording: the time goes on.
+    recording
+    /// Paused: `resume` goes on in the same file.
+    paused
+    /// Stopped, the file being finished: `stop`'s function is called when it is.
+    stopping
+    /// Could not start, or failed while it recorded: `RecorderState.error` says why.
+    failed
+}
+
+/// A recorder's state, as `AudioRecorder.state` holds it.
+public struct RecorderState {
+    /// What it does.
+    public status: RecorderStatus = RecorderStatus.idle
+    /// Seconds recorded (pauses left out).
+    public elapsed: Double = 0.0
+    /// The loudness just now, from 0 (silence, or below -50 dB) to 1 (full scale).
+    public level: Double = 0.0
+    /// The file it records into.
+    public path: String = ""
+    /// Why it failed (`failed` only).
+    public error: String = ""
+}
+
+/// A finished recording.
+public struct Recording {
+    /// The file.
+    public path: String
+    /// How long it is, in seconds.
+    public seconds: Double
+    /// `audio/wav` or `audio/mp4`.
+    public mime: String
+}
+
+// what the Android capture thread shares with the UI thread
+struct Take {
+    /// 0 recording, 1 paused, 2 asked to stop, 3 finished, 4 failed
+    state: Int = 0
+    bytes: Int = 0
+    /// the loudest sample since the level was last read, 0 to 32768
+    peak: Int = 0
+    error: String = ""
+}
+
+/// The platform's recorder for one file.
+class Rec {
+    path: String
+    wav: Bool
+    rate: Int
+    /// AVAudioRecorder, AudioRecord or MediaRecorder (a global reference on Android)
+    obj: Int = 0
+    shared: Mutex[Take]
+    /// seconds before the last resume, and when it was resumed (for the formats whose
+    /// recorder does not count)
+    banked: Double = 0.0
+    since: Double = 0.0
+    running: Bool = false
+    /// the furthest time an AVAudioRecorder reached (its count starts again once stopped)
+    furthest: Double = 0.0
+    fakeLevel: Double = 0.0
+    fakeSeconds: Double = 0.0
+    fakeFailed: String = ""
+}
+
+const TICK = 0.05
+
+/// A recorder: one take at a time. Made with `ui.audioRecorder()`.
+///
+///     let rec = ui.audioRecorder()
+///     ui.askPermission("microphone") { s -> if s == "granted" { let _ = rec.start("{dir}/take.wav") } }
+///     waveform.append(rec.state.get().level)
+///     rec.stop { r -> if let some(take) = r { upload(take.path, take.mime) } }
+public class AudioRecorder {
+    /// What it does, updated about twenty times a second while it records.
+    public state: Signal[RecorderState]
+    rec: Rec? = nil
+    ticker: Timer? = nil
+    finish: ((Recording?) -> ())? = nil
+
+    /// Starts recording into `path`: a `.wav` file (16-bit PCM, one channel, at `sampleRate`)
+    /// or an `.m4a` file (AAC). What was recorded before is stopped and dropped. False (and
+    /// `failed`) without the microphone permission or a microphone.
+    public fun start(path: String, sampleRate: Int = 22050) -> Bool {
+        self.cancel()
+        let wav = !path.lowercased().endsWith(".m4a")
+        let r = Rec(path=path, wav=wav, rate=sampleRate.max(8000).min(48000), shared=Mutex(Take()))
+        var why = ""
+        if device.recording() {
+            device.record("record.start:{path}:{r.rate}")
+        } else if permissions.status("microphone") != "granted" {
+            why = "no permission to use the microphone"
+        } else {
+            why = unsafe { platformStart(r) }
+        }
+        if why != "" {
+            self.state.set(RecorderState(status=RecorderStatus.failed, path=path, error=why))
+            return false
+        }
+        r.running = true
+        r.since = anim.now()
+        self.rec = some(r)
+        self.state.set(RecorderState(status=RecorderStatus.recording, path=path))
+        if self.ticker == nil {
+            let me = self
+            self.ticker = some(timer.every(TICK, { me.turn() }))
+        }
+        true
+    }
+
+    /// Pauses; `resume` records on into the same file.
+    public fun pause() {
+        let r = self.rec else { return }
+        if self.state.get().status != RecorderStatus.recording {
+            return
+        }
+        if device.recording() {
+            device.record("record.pause")
+        } else {
+            unsafe { platformPause(r) }
+        }
+        r.banked += anim.now() - r.since
+        r.running = false
+        self.turn()
+    }
+
+    /// Records on after `pause`.
+    public fun resume() {
+        let r = self.rec else { return }
+        if self.state.get().status != RecorderStatus.paused {
+            return
+        }
+        if device.recording() {
+            device.record("record.resume")
+        } else {
+            unsafe { platformResume(r) }
+        }
+        r.since = anim.now()
+        r.running = true
+        self.turn()
+    }
+
+    /// Stops; `done` gets the recording once its file is complete (on the UI thread), or nil
+    /// when nothing was recorded or it failed.
+    public fun stop(take done: (Recording?) -> ()) {
+        let r = self.rec else {
+            done(nil)
+            return
+        }
+        let s = self.state.get()
+        if s.status == RecorderStatus.stopping {
+            return
+        }
+        if r.running {
+            r.banked += anim.now() - r.since
+            r.running = false
+        }
+        self.finish = some(done)
+        if device.recording() {
+            device.record("record.stop")
+        } else {
+            unsafe { platformStop(r) }
+        }
+        var next = s
+        next.status = RecorderStatus.stopping
+        next.level = 0.0
+        self.state.set(next)
+        self.turn()
+    }
+
+    /// Stops and deletes the file.
+    public fun cancel() {
+        if let some(r) = self.rec {
+            if device.recording() {
+                device.record("record.cancel")
+            } else {
+                unsafe { platformStop(r) }
+            }
+            r.shared.with { inout x ->
+                if x.state < 3 {
+                    x.state = 2
+                }
+            }
+            // a capture thread still writing writes to a file with no name, which then goes
+            let _ = fs.remove(r.path)
+        }
+        self.rec = nil
+        self.finish = nil
+        if let some(t) = self.ticker {
+            t.cancel()
+        }
+        self.ticker = nil
+        self.state.set(RecorderState())
+    }
+
+    /// Seconds recorded so far.
+    public fun elapsed() -> Double {
+        let r = self.rec else { return 0.0 }
+        elapsedOf(r)
+    }
+
+    fun turn() {
+        let r = self.rec else { return }
+        let old = self.state.get()
+        var s = old
+        let (done, why) = doneOf(r)
+        if old.status == RecorderStatus.stopping {
+            if done == 0 {
+                return
+            }
+            let secs = elapsedOf(r)
+            self.rec = nil
+            if let some(t) = self.ticker {
+                t.cancel()
+            }
+            self.ticker = nil
+            let f = self.finish
+            self.finish = nil
+            if done == 2 || secs <= 0.0 {
+                self.state.set(RecorderState(status=if done == 2 { RecorderStatus.failed } else { RecorderStatus.idle }, elapsed=secs, path=r.path, error=why))
+                if let some(g) = f {
+                    g(nil)
+                }
+                return
+            }
+            self.state.set(RecorderState(status=RecorderStatus.idle, elapsed=secs, path=r.path))
+            if let some(g) = f {
+                g(some(Recording(path=r.path, seconds=secs, mime=if r.wav { "audio/wav" } else { "audio/mp4" })))
+            }
+            return
+        }
+        if done == 2 {
+            s.status = RecorderStatus.failed
+            s.error = why
+            s.level = 0.0
+            r.running = false
+        } else {
+            s.status = if r.running { RecorderStatus.recording } else { RecorderStatus.paused }
+            s.elapsed = elapsedOf(r)
+            s.level = if r.running { levelOf(r) } else { 0.0 }
+        }
+        self.state.set(s)
+    }
+}
+
+/// A new recorder, not recording.
+public fun recorder() -> AudioRecorder = AudioRecorder(state=Signal(value=RecorderState()))
+
+/// Tests (`device.recordOnly()`): what the platform reports for `r` from now on: the level
+/// (0 to 1), the seconds recorded, and an error ("" for none).
+public fun fakeMeter(r: AudioRecorder, level: Double, seconds: Double = -1.0, error: String = "") {
+    if let some(x) = r.rec {
+        x.fakeLevel = level
+        if seconds >= 0.0 {
+            x.fakeSeconds = seconds
+        }
+        x.fakeFailed = error
+    }
+}
+
+/// A peak (0 to 1 of full scale) as a level: -50 dB and below is 0, full scale is 1.
+public fun levelOfPeak(peak: Double) -> Double {
+    if peak <= 0.0 {
+        return 0.0
+    }
+    levelOfDecibels(20.0 * peak.log10())
+}
+
+/// A level in dBFS (0 is full scale) on the same scale as `levelOfPeak`.
+public fun levelOfDecibels(db: Double) -> Double = ((db + 50.0) / 50.0).max(0.0).min(1.0)
+
+/// The 44 bytes before the samples of a WAV file of `dataBytes` bytes of 16-bit mono PCM.
+public fun wavHeader(dataBytes: Int, rate: Int) -> [UInt8] {
+    var b: [UInt8] = []
+    let le = { v: Int, k: Int ->
+        var out: [UInt8] = []
+        for i in 0..<k {
+            out.push(UInt8((v >> (8 * i)) & 255))
+        }
+        out
+    }
+    b.addAll("RIFF".bytes())
+    b.addAll(le(36 + dataBytes, 4))
+    b.addAll("WAVEfmt ".bytes())
+    // fmt chunk: 16 bytes, PCM, one channel, the rate, bytes a second, block 2, 16 bits
+    b.addAll(le(16, 4))
+    b.addAll(le(1, 2))
+    b.addAll(le(1, 2))
+    b.addAll(le(rate, 4))
+    b.addAll(le(2 * rate, 4))
+    b.addAll(le(2, 2))
+    b.addAll(le(16, 2))
+    b.addAll("data".bytes())
+    b.addAll(le(dataBytes, 4))
+    b
+}
+
+/// The loudest of the 16-bit little-endian samples in the `n` bytes at `p`, from 0 to 32768.
+public unsafe fun peakOf(p: Int, n: Int) -> Int {
+    var peak = 0
+    var i = 0
+    while i + 1 < n {
+        let v = Int(mem.ptr[Int16](p + i).read())
+        let a = if v < 0 { 0 - v } else { v }
+        if a > peak {
+            peak = a
+        }
+        i += 2
+    }
+    peak
+}
+
+fun elapsedOf(r: Rec) -> Double {
+    if device.recording() {
+        return r.fakeSeconds
+    }
+    let p = unsafe { platformElapsed(r) }
+    if p >= 0.0 {
+        return p
+    }
+    // the platform does not count: the clock, pauses left out
+    r.banked + if r.running { anim.now() - r.since } else { 0.0 }
+}
+
+fun levelOf(r: Rec) -> Double {
+    if device.recording() {
+        return r.fakeLevel
+    }
+    unsafe { platformLevel(r) }
+}
+
+/// (0 still working, 1 done, 2 failed; why it failed)
+fun doneOf(r: Rec) -> (Int, String) {
+    if device.recording() {
+        if r.fakeFailed != "" {
+            return (2, r.fakeFailed)
+        }
+        return (if r.running { 0 } else { 1 }, "")
+    }
+    unsafe { platformDone(r) }
+}
+
+// ------------------------------------------------------------------ iOS and macOS
+
+@cfg("macos")
+unsafe fun avf() {
+    oc.setup(["/System/Library/Frameworks/Foundation.framework/Foundation", "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"])
+}
+
+@cfg("macos")
+unsafe fun platformStart(r: Rec) -> String {
+    avf()
+    let session = oc.cls("AVAudioSession")
+    if session != 0 {
+        // iOS: record, and play through the speaker (AVAudioSessionCategoryOptionDefaultToSpeaker)
+        let s = oc.send0(session, oc.sel("sharedInstance"))
+        oc.send3(s, oc.sel("setCategory:withOptions:error:"), oc.nsString("AVAudioSessionCategoryPlayAndRecord"), 8, 0)
+        if (oc.send2(s, oc.sel("setActive:error:"), 1, 0) & 0xff) == 0 {
+            return "the audio session cannot record"
+        }
+    }
+    let settings = oc.send0(oc.cls("NSMutableDictionary"), oc.sel("dictionary"))
+    let num = { v: Int -> unsafe { oc.send1(oc.cls("NSNumber"), oc.sel("numberWithInteger:"), v) } }
+    let set = { k: String, v: Int -> unsafe { oc.send2(settings, oc.sel("setObject:forKey:"), num(v), oc.nsString(k)) } }
+    if r.wav {
+        // kAudioFormatLinearPCM ('lpcm'), 16-bit little-endian integers
+        set("AVFormatIDKey", 0x6c70636d)
+        set("AVLinearPCMBitDepthKey", 16)
+        set("AVLinearPCMIsBigEndianKey", 0)
+        set("AVLinearPCMIsFloatKey", 0)
+    } else {
+        // kAudioFormatMPEG4AAC ('aac ')
+        set("AVFormatIDKey", 0x61616320)
+    }
+    set("AVSampleRateKey", r.rate)
+    set("AVNumberOfChannelsKey", 1)
+    let url = oc.send1(oc.cls("NSURL"), oc.sel("fileURLWithPath:"), oc.nsString(r.path))
+    let rec = oc.send3(oc.send0(oc.cls("AVAudioRecorder"), oc.sel("alloc")), oc.sel("initWithURL:settings:error:"), url, settings, 0)
+    if rec == 0 {
+        return "cannot record into {r.path}"
+    }
+    oc.send1(rec, oc.sel("setMeteringEnabled:"), 1)
+    if (oc.send0(rec, oc.sel("record")) & 0xff) == 0 {
+        oc.send0(rec, oc.sel("release"))
+        return "no microphone"
+    }
+    r.obj = rec
+    ""
+}
+
+@cfg("macos")
+unsafe fun platformPause(r: Rec) {
+    if r.obj != 0 {
+        r.furthest = r.furthest.max(oc.sendD(r.obj, oc.sel("currentTime")))
+        oc.send0(r.obj, oc.sel("pause"))
+    }
+}
+
+@cfg("macos")
+unsafe fun platformResume(r: Rec) {
+    if r.obj != 0 {
+        oc.send0(r.obj, oc.sel("record"))
+    }
+}
+
+@cfg("macos")
+unsafe fun platformStop(r: Rec) {
+    if r.obj != 0 {
+        r.furthest = r.furthest.max(oc.sendD(r.obj, oc.sel("currentTime")))
+        oc.send0(r.obj, oc.sel("stop"))
+        oc.send0(r.obj, oc.sel("release"))
+        r.obj = 0
+    }
+}
+
+@cfg("macos")
+unsafe fun platformElapsed(r: Rec) -> Double {
+    if r.obj != 0 {
+        r.furthest = r.furthest.max(oc.sendD(r.obj, oc.sel("currentTime")))
+    }
+    r.furthest
+}
+
+@cfg("macos")
+unsafe fun platformLevel(r: Rec) -> Double {
+    if r.obj == 0 {
+        return 0.0
+    }
+    oc.send0(r.obj, oc.sel("updateMeters"))
+    // peakPowerForChannel: answers a float (dBFS)
+    let ch = host.Mem.alloc(8)
+    let out = host.Mem.alloc(8)
+    oc.invoke(r.obj, oc.sel("peakPowerForChannel:"), [ch.addr], out.addr)
+    levelOfDecibels(host.floatResult(mem.from_bits(Int(mem.ptr[UInt32](out.addr).read()))))
+}
+
+@cfg("macos")
+unsafe fun platformDone(r: Rec) -> (Int, String) = (if r.obj == 0 { 1 } else { 0 }, "")
+
+// ------------------------------------------------------------------ Android
+
+@extern("suraes_thread_attach")
+unsafe fun suraesAttach()
+
+@extern("free")
+unsafe fun freeAddr(p: Int)
+
+// the words of the block the capture thread gets
+const C_VM = 0
+const C_RECORD = 1
+const C_READ = 2
+const C_BUFFER = 3
+const C_SIZE = 4
+const C_TAKE = 5
+const C_RELEASE = 6
+const C_FD = 7
+const C_RATE = 8
+
+/// The activity, with the JNI environment set; 0 when the app is not running.
+@cfg("android")
+unsafe fun act() -> Int {
+    let a = android.activity()
+    if a == 0 {
+        return 0
+    }
+    jni.setEnv(host.word(a, 2))
+    host.word(a, 3)
+}
+
+@cfg("android")
+unsafe fun libc(name: String) -> Int = host.sym(host.open("libc.so"), name)
+
+@cfg("android")
+unsafe fun platformStart(r: Rec) -> String {
+    if act() == 0 {
+        return "the app is not running"
+    }
+    if !r.wav {
+        return mediaRecorderStart(r)
+    }
+    jni.pushFrame()
+    let c = jni.findClass("android/media/AudioRecord")
+    if c == 0 {
+        jni.popFrame()
+        return "no AudioRecord"
+    }
+    // CHANNEL_IN_MONO 16, ENCODING_PCM_16BIT 2
+    let min = jni.callStaticInt(c, jni.staticMethod(c, "getMinBufferSize", "(III)I"), [r.rate, 16, 2])
+    if min <= 0 || jni.failed() {
+        jni.popFrame()
+        return "the microphone cannot record at {r.rate} Hz"
+    }
+    let size = (min * 2).max(4096)
+    // MediaRecorder.AudioSource.MIC 1
+    let a = jni.newObject(c, jni.method(c, "<init>", "(IIIII)V"), [1, r.rate, 16, 2, size])
+    if a == 0 || jni.failed() {
+        jni.popFrame()
+        return "no microphone"
+    }
+    // STATE_INITIALIZED 1
+    if jni.callInt(a, jni.method(c, "getState", "()I"), []) != 1 {
+        jni.callVoid(a, jni.method(c, "release", "()V"), [])
+        let _ = jni.failed()
+        jni.popFrame()
+        return "the microphone is busy or missing"
+    }
+    let g = jni.globalRef(a)
+    jni.callVoid(g, jni.method(c, "startRecording", "()V"), [])
+    if jni.failed() {
+        jni.callVoid(g, jni.method(c, "release", "()V"), [])
+        let _ = jni.failed()
+        dropGlobal(g)
+        jni.popFrame()
+        return "cannot start recording"
+    }
+    // the file: a header to be filled in at the end, then the samples as they come
+    let cp = host.cstr(r.path)
+    // O_WRONLY 1 | O_CREAT 0x40 | O_TRUNC 0x200
+    let fd = mem.call[Int](libc("open"), mem.transmute[Int](cp), 0x241, 420) & 0xffffffff
+    host.cFree(cp)
+    if fd == 0xffffffff {
+        jni.callVoid(g, jni.method(c, "stop", "()V"), [])
+        jni.callVoid(g, jni.method(c, "release", "()V"), [])
+        let _ = jni.failed()
+        dropGlobal(g)
+        jni.popFrame()
+        return "cannot write {r.path}"
+    }
+    writeAll(fd, wavHeader(0, r.rate), -1)
+    let buf = jni.globalRef(newBytes(size))
+    let blk = mem.transmute[Int](host.cCalloc(10, 8))
+    let put = { i: Int, v: Int -> unsafe { mem.ptr[Int](blk + 8 * i).write(v) } }
+    put(C_VM, host.word(android.activity(), 1))
+    put(C_RECORD, g)
+    put(C_READ, jni.method(c, "read", "([BII)I"))
+    put(C_BUFFER, buf)
+    put(C_SIZE, size)
+    let l: [Mutex[Take]] = [r.shared]
+    put(C_TAKE, host.pin(mem.transmute[Int](l)))
+    put(C_RELEASE, jni.method(c, "release", "()V"))
+    put(C_FD, fd)
+    put(C_RATE, r.rate)
+    jni.popFrame()
+    r.obj = g
+    let tid = host.cCalloc(1, 8)
+    let rc = mem.call[Int](libc("pthread_create"), mem.transmute[Int](tid), 0, mem.transmute[Int](mem.fn_addr(captureThread)), blk) & 0xffffffff
+    let thread = host.word(mem.transmute[Int](tid), 0)
+    host.cFree(tid)
+    if rc != 0 {
+        return "no thread to record on"
+    }
+    let _ = mem.call[Int](libc("pthread_detach"), thread)
+    ""
+}
+
+/// A new Java byte[] of `n` (a local reference).
+@cfg("android")
+unsafe fun newBytes(n: Int) -> Int {
+    let env = host.word(android.activity(), 2)
+    // NewByteArray 176
+    mem.call[Int](host.word(host.word(env, 0), 176), env, n)
+}
+
+@cfg("android")
+unsafe fun dropGlobal(g: Int) {
+    let env = host.word(android.activity(), 2)
+    mem.call[Int](host.word(host.word(env, 0), 22), env, g)
+}
+
+/// Writes `b` to `fd` (at `at`, or where it is when `at` is negative).
+@cfg("android")
+unsafe fun writeAll(fd: Int, b: [UInt8], at: Int) {
+    let p = host.cMalloc(b.count.max(1))
+    var i = 0
+    for x in b {
+        mem.ptr[UInt8](mem.transmute[Int](p) + i).write(x)
+        i += 1
+    }
+    if at < 0 {
+        mem.call[Int](libc("write"), fd, mem.transmute[Int](p), b.count)
+    } else {
+        mem.call[Int](libc("pwrite"), fd, mem.transmute[Int](p), b.count, at)
+    }
+    host.cFree(p)
+}
+
+/// The thread that reads the microphone into the file: JNI through its own environment.
+@cfg("android")
+fun captureThread(blk: Int) -> Int {
+    unsafe {
+        suraesAttach()
+        let word = { i: Int -> unsafe { host.word(blk, i) } }
+        let vm = word(C_VM)
+        let tk = mem.transmute[[Mutex[Take]]](word(C_TAKE))[0]
+        let out = mem.transmute[Int](host.cCalloc(1, 8))
+        // AttachCurrentThread (JNIInvokeInterface 4)
+        let rc = mem.call[Int](host.word(host.word(vm, 0), 4), vm, out, 0) & 0xffffffff
+        let env = host.word(out, 0)
+        freeAddr(out)
+        let fd = word(C_FD)
+        if rc != 0 || env == 0 {
+            tk.with { inout x ->
+                x.state = 4
+                x.error = "no Java thread"
+            }
+            return 0
+        }
+        let f = { i: Int -> unsafe { host.word(host.word(env, 0), i) } }
+        let size = word(C_SIZE)
+        let rec = word(C_RECORD)
+        let jbuf = word(C_BUFFER)
+        let samples = mem.transmute[Int](host.cMalloc(size))
+        let args = mem.transmute[Int](host.cCalloc(3, 8))
+        mem.ptr[Int](args).write(jbuf)
+        mem.ptr[Int](args + 8).write(0)
+        mem.ptr[Int](args + 16).write(size)
+        let usleep = libc("usleep")
+        let write = libc("write")
+        var bytes = 0
+        var failed = ""
+        loop {
+            let st = tk.with { inout x -> x.state }
+            if st >= 2 {
+                break
+            }
+            if st == 1 {
+                // paused: the UI thread stopped the AudioRecord; read again once it starts it
+                mem.call[Int](usleep, 20000)
+                continue
+            }
+            // CallIntMethodA 51: blocks until a buffer is full (or the record is stopped)
+            let n = mem.call[Int](f(51), env, rec, word(C_READ), args) & 0xffffffff
+            // ExceptionCheck 228, ExceptionClear 17
+            if mem.call[Int](f(228), env) & 255 != 0 {
+                mem.call[Int](f(17), env)
+                failed = "the microphone stopped"
+                break
+            }
+            if n > 0x7fffffff {
+                // an error code (negative): paused or stopped under us, or the device went
+                let again = tk.with { inout x -> x.state }
+                if again == 0 {
+                    mem.call[Int](usleep, 10000)
+                }
+                continue
+            }
+            if n == 0 {
+                mem.call[Int](usleep, 5000)
+                continue
+            }
+            // GetByteArrayRegion 200
+            mem.call[Int](f(200), env, jbuf, 0, n, samples)
+            mem.call[Int](write, fd, samples, n)
+            let peak = peakOf(samples, n)
+            bytes += n
+            let total = bytes
+            tk.with { inout x ->
+                x.bytes = total
+                if peak > x.peak {
+                    x.peak = peak
+                }
+            }
+        }
+        // the header now that the length is known, then the file is closed
+        writeAll(fd, wavHeader(bytes, word(C_RATE)), 0)
+        mem.call[Int](libc("close"), fd)
+        // CallVoidMethodA 63 (release), DeleteGlobalRef 22
+        mem.call[Int](f(63), env, rec, word(C_RELEASE), args)
+        mem.call[Int](f(17), env)
+        mem.call[Int](f(22), env, rec)
+        mem.call[Int](f(22), env, jbuf)
+        let why = failed
+        let total = bytes
+        tk.with { inout x ->
+            x.bytes = total
+            x.state = if why == "" { 3 } else { 4 }
+            x.error = why
+        }
+        freeAddr(samples)
+        freeAddr(args)
+        // DetachCurrentThread (JNIInvokeInterface 5)
+        mem.call[Int](host.word(host.word(vm, 0), 5), vm)
+        freeAddr(blk)
+    }
+    0
+}
+
+@cfg("android")
+unsafe fun mediaRecorderStart(r: Rec) -> String {
+    jni.pushFrame()
+    var why = "no MediaRecorder"
+    let c = jni.findClass("android/media/MediaRecorder")
+    if c != 0 {
+        let m = jni.newObject(c, jni.method(c, "<init>", "()V"), [])
+        if m != 0 && !jni.failed() {
+            // AudioSource.MIC 1, OutputFormat.MPEG_4 2, AudioEncoder.AAC 3
+            jni.callVoid(m, jni.method(c, "setAudioSource", "(I)V"), [1])
+            jni.callVoid(m, jni.method(c, "setOutputFormat", "(I)V"), [2])
+            jni.callVoid(m, jni.method(c, "setAudioEncoder", "(I)V"), [3])
+            jni.callVoid(m, jni.method(c, "setAudioChannels", "(I)V"), [1])
+            jni.callVoid(m, jni.method(c, "setAudioSamplingRate", "(I)V"), [r.rate])
+            jni.callVoid(m, jni.method(c, "setOutputFile", "(Ljava/lang/String;)V"), [jni.newString(r.path)])
+            why = "cannot record into {r.path}"
+            if !jni.failed() {
+                jni.callVoid(m, jni.method(c, "prepare", "()V"), [])
+                if !jni.failed() {
+                    jni.callVoid(m, jni.method(c, "start", "()V"), [])
+                    if !jni.failed() {
+                        why = ""
+                    }
+                }
+            }
+            if why == "" {
+                r.obj = jni.globalRef(m)
+            } else {
+                jni.callVoid(m, jni.method(c, "release", "()V"), [])
+                let _ = jni.failed()
+            }
+        }
+    }
+    let _ = jni.failed()
+    jni.popFrame()
+    why
+}
+
+@cfg("android")
+unsafe fun callOn(r: Rec, cls: String, name: String) {
+    if r.obj == 0 || act() == 0 {
+        return
+    }
+    jni.callVoid(r.obj, jni.method(jni.findClass(cls), name, "()V"), [])
+    let _ = jni.failed()
+}
+
+@cfg("android")
+unsafe fun platformPause(r: Rec) {
+    if r.wav {
+        r.shared.with { inout x ->
+            if x.state == 0 {
+                x.state = 1
+            }
+        }
+        callOn(r, "android/media/AudioRecord", "stop")
+    } else {
+        // API 24
+        callOn(r, "android/media/MediaRecorder", "pause")
+    }
+}
+
+@cfg("android")
+unsafe fun platformResume(r: Rec) {
+    if r.wav {
+        callOn(r, "android/media/AudioRecord", "startRecording")
+        r.shared.with { inout x ->
+            if x.state == 1 {
+                x.state = 0
+            }
+        }
+    } else {
+        callOn(r, "android/media/MediaRecorder", "resume")
+    }
+}
+
+@cfg("android")
+unsafe fun platformStop(r: Rec) {
+    if r.obj == 0 {
+        return
+    }
+    if r.wav {
+        // the thread finishes the file and releases the record
+        r.shared.with { inout x ->
+            if x.state < 2 {
+                x.state = 2
+            }
+        }
+        callOn(r, "android/media/AudioRecord", "stop")
+    } else {
+        callOn(r, "android/media/MediaRecorder", "stop")
+        callOn(r, "android/media/MediaRecorder", "release")
+        dropGlobal(r.obj)
+    }
+    r.obj = 0
+}
+
+@cfg("android")
+unsafe fun platformElapsed(r: Rec) -> Double {
+    if !r.wav {
+        return -1.0
+    }
+    let bytes = r.shared.with { inout x -> x.bytes }
+    Double(bytes) / Double(2 * r.rate)
+}
+
+@cfg("android")
+unsafe fun platformLevel(r: Rec) -> Double {
+    if r.wav {
+        let peak = r.shared.with { inout x ->
+            let p = x.peak
+            x.peak = 0
+            p
+        }
+        return levelOfPeak(Double(peak) / 32768.0)
+    }
+    if r.obj == 0 || act() == 0 {
+        return 0.0
+    }
+    // the loudest since the last call
+    let a = jni.callInt(r.obj, jni.method(jni.findClass("android/media/MediaRecorder"), "getMaxAmplitude", "()I"), [])
+    let _ = jni.failed()
+    levelOfPeak(Double(a) / 32768.0)
+}
+
+@cfg("android")
+unsafe fun platformDone(r: Rec) -> (Int, String) {
+    if !r.wav {
+        return (if r.obj == 0 { 1 } else { 0 }, "")
+    }
+    let (st, why) = r.shared.with { inout x -> (x.state, x.error) }
+    if st == 4 { (2, why) } else if st == 3 { (1, "") } else { (0, "") }
+}
+
+// ------------------------------------------------------------------ elsewhere
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformStart(r: Rec) -> String = "no recorder on this system"
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformPause(r: Rec) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformResume(r: Rec) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformStop(r: Rec) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformElapsed(r: Rec) -> Double = 0.0
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformLevel(r: Rec) -> Double = 0.0
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformDone(r: Rec) -> (Int, String) = (1, "")
