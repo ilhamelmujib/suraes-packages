@@ -325,9 +325,9 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-markdown.svg?v=3" width="48" align="left" alt="">
       <h3><a href="markdown/">markdown</a></h3>
-      Markdown to HTML: every example of the CommonMark spec and GitHub's tables, strikethrough, task lists and bare links, a safe mode for text from users, no quadratic inputs.
+      Markdown to HTML: every example of the CommonMark spec and GitHub's tables, strikethrough, task lists and bare links, footnotes, alerts, heading ids and front matter, a safe mode for text from users, no quadratic inputs.
       <br><br>
-      <b>Ahead of goldmark on docs and small documents with a third of its memory</b>, 14% behind it on inline-heavy text; pulldown-cmark is 4–5× faster, comrak 1.5–2×.
+      <b>Ahead of goldmark and comrak on docs, inline-heavy text and small documents, with less memory than either</b>; pulldown-cmark is about twice as fast.
       <br><br>
       <code>v0.1.0</code> · <a href="markdown/#benchmarks">benchmarks</a> · <a href="markdown/CHANGELOG.md">changes</a>
     </td>

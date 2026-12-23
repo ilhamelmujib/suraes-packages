@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+New, each off until its option is set, so pages come out as before:
+
+- **Heading ids** (`Options(headingIds=true)`): `## What it does` gets
+  `id="what-it-does"`, as on GitHub; a text used again gets `-1`, `-2`.
+  `markdown.headings(s)` gives the level, text and id of each heading, for a table of
+  contents.
+- **Footnotes** (`footnotes=true`): `[^label]` and `[^label]: …`, with the HTML of GitHub's
+  cmark-gfm (its five footnote examples pass), and links back from each footnote.
+- **Alerts** (`alerts=true`): `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` and
+  `[!CAUTION]`, with GitHub's classes.
+- **Typographic punctuation** (`smart=true`): curly quotes, dashes and ellipses, by cmark's
+  rules (its 20 examples pass).
+- **Front matter** (`frontMatter=true`): the lines between `---` at the start are not part of
+  the page; `markdown.frontMatter(s)` gives them.
+- `idPrefix` goes before every id, for several texts on one page.
+- **`markdown.toText(s)`**: the text with no markup, for a search index or a description.
+- In the tree: `FOOTNOTE`, `FOOTNOTE_REF`, the kind of an alert, and -1 as the title range of
+  a link that is its own text.
+
+Also:
+
 - Checked with suraes 0.7 (the whole suite and the examples pass): `suraes = ">=0.6, <0.8"`.
 - `markdown.parse(s)` gives the document's tree (`Doc`), for showing Markdown some other way
   than as HTML (the ui package's `markdownView` does).

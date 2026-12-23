@@ -46,7 +46,10 @@ fun main() {
 | `markdown.toHtml(s, options=)` | the HTML of the Markdown text `s` |
 | `markdown.renderTo(&out, s, options=)` | the same, added to a `[UInt8]` buffer: a page made of several pieces, or a buffer used again |
 | `markdown.parse(s, options=)` | the document's tree (`Doc`), to show it some other way than as HTML: the ui package's `markdownView` walks it |
-| `markdown.Options(gfm=true, safe=false)` | `gfm=false` for plain CommonMark; `safe=true` for text you do not trust |
+| `markdown.toText(s, options=)` | the text with no markup, for a search index, a description or a preview |
+| `markdown.headings(s, options=)` | each heading's `level`, `text` and `id`, for a table of contents |
+| `markdown.frontMatter(s)` | the text between the `---` lines at the start, or `nil` |
+| `markdown.Options(gfm=true, safe=false)` | `gfm=false` for plain CommonMark; `safe=true` for text you do not trust; [more](#more-than-github-flavored-markdown) below |
 
 ### GitHub's extensions
 
@@ -59,6 +62,32 @@ On by default (`Options(gfm=false)` turns them off):
 | `- [ ] to do`, `- [x] done` | a disabled checkbox at the start of the item |
 | `www.example.com`, `https://example.com/a?b`, `ada@example.com` | links, without `<…>` |
 | `<script>`, `<style>`, `<iframe>`, `<textarea>`, `<title>`, `<xmp>`, `<noembed>`, `<noframes>`, `<plaintext>` in raw HTML | the `<` written as `&lt;` (the tag filter) |
+
+### More than GitHub Flavored Markdown
+
+Off by default, each with an option of its own:
+
+| Option | What it does |
+|---|---|
+| `headingIds=true` | `## What it does` becomes `<h2 id="what-it-does">`, as on GitHub: lower case, spaces as `-`, no punctuation, and `-1`, `-2` when the text comes again |
+| `footnotes=true` | `text[^1]` and `[^1]: the note` (more lines indented by four spaces): the notes that are referred to come at the end, with links back; GitHub's HTML |
+| `alerts=true` | a block quote whose first line is `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]` becomes `<div class="markdown-alert markdown-alert-note">` with a title |
+| `smart=true` | `"quotes"` and `'quotes'` become curly, `--` and `---` dashes, `...` an ellipsis; not in code, addresses or raw HTML |
+| `frontMatter=true` | metadata between two lines of `---` at the start is not part of the page |
+| `idPrefix="c7-"` | goes before every id, so that several texts can be on one page |
+
+```suraes
+let o = markdown.Options(headingIds=true, footnotes=true, alerts=true)
+for h in markdown.headings(s, options=o) {
+    print("{h.level} <a href=\"#{h.id}\">{h.text}</a>")
+}
+let page = markdown.toHtml(s, options=o)
+```
+
+`h.text` is plain text: escape it (`&`, `<`) before it goes into a page. With text written by
+users, set an `idPrefix`, so that a heading cannot take the id of something else on the page.
+The alerts and footnotes come without styles; their classes are the ones GitHub's stylesheets
+use.
 
 ### Safe mode
 
@@ -125,23 +154,25 @@ bytes with a table, and does the link-without-brackets pass only for text that h
 checks in the scanning loops, reference counts on the objects the parsers hold) and the copies
 at the ends of a render (the input into bytes, the page into a string).
 
-## Not in 0.1
+## What it does not do
 
-- A tree to walk or change: the parsed document is not public yet, only its HTML.
-- Heading ids and anchors, footnotes, smart punctuation (curly quotes, dashes), front
-  matter, math, and other extensions beyond GitHub's.
-- Other output than HTML (Markdown back, plain text, a terminal).
+- Render a tree that was changed: `markdown.parse` is for reading.
+- Math, definition lists, attributes (`{#id .class}`) and other extensions beyond those above.
+- Other output than HTML and plain text (Markdown back, a terminal).
 
 ## Examples
 
 - [examples/render.sur](examples/render.sur): a Markdown file to HTML on standard output.
 - [examples/comments.sur](examples/comments.sur): comments written by users, in safe mode,
   into one page's buffer.
-- [examples/site.sur](examples/site.sur): every `.md` file of a folder to an `.html` page.
+- [examples/site.sur](examples/site.sur): every `.md` file of a folder to an `.html` page, with
+  its title from the front matter, a table of contents, footnotes and alerts.
 
 ## Tests
 
 `suraes test` runs the tests; they need nothing else. They render every example of the
 CommonMark spec 0.31.2 ([tests/spec.txt](tests/spec.txt)) and of GitHub's extensions
-([tests/gfm.txt](tests/gfm.txt)) and compare the HTML, test the options, and time inputs
+([tests/gfm.txt](tests/gfm.txt)), and cmark's of smart punctuation
+([tests/smart.txt](tests/smart.txt)) and footnotes
+([tests/footnotes.txt](tests/footnotes.txt)), and compare the HTML, test the options, and time inputs
 that make naive parsers quadratic.
