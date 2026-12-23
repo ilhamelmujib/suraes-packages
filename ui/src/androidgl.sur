@@ -12,6 +12,7 @@
 //! Everything is reached through dlopen and dlsym (libEGL, libGLESv3). If anything is missing (no
 //! EGL, no OpenGL ES 3) `setup` says no and the platform keeps using the window's own buffer.
 import host
+import jni
 import std.unsafe as mem
 
 static var EGL: Int = 0
@@ -110,7 +111,8 @@ public unsafe fun setup(window: Int) -> Bool {
         mem.call[Int](egl("eglBindAPI"), 0x30A0)
         let attr = host.Mem.alloc(64)
         // EGL_SURFACE_TYPE = EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE = EGL_OPENGL_ES3_BIT, 8 bits of red, green, blue
-        let list = [0x3033, 4, 0x3040, 0x40, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 0, 0x3026, 0, 0x3038]
+        // (EGL_ALPHA_SIZE 8 when video is shown: a video is drawn where the screen's alpha is 0)
+        let list = [0x3033, 4, 0x3040, 0x40, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, if VIDEO_WANTED != 0 { 8 } else { 0 }, 0x3026, 0, 0x3038]
         var i = 0
         for v in list {
             int32(attr.addr, 4 * i, v)
@@ -131,6 +133,9 @@ public unsafe fun setup(window: Int) -> Bool {
         if CTX == 0 {
             return false
         }
+        // a new context: the video program is made again when it is needed
+        PROG = 0
+        VIDEO_ALPHA = VIDEO_WANTED
     }
     // the window's buffers take the format of the configuration (EGL_NATIVE_VISUAL_ID)
     let vis = host.Mem.alloc(8)
@@ -177,6 +182,7 @@ public unsafe fun release(all: Bool) {
     if all && CTX != 0 {
         mem.call[Int](egl("eglDestroyContext"), DPY, CTX)
         CTX = 0
+        PROG = 0
     }
     if STAGE != 0 {
         host.cFree(mem.ptr[UInt8](STAGE))
@@ -345,7 +351,355 @@ public unsafe fun present(lx: Int, ly: Int, lw: Int, lh: Int, off: Int) -> Int {
         blit(RING_FBO, lx, lw, rs, lh - rs, ly)
         blit(RING_FBO, lx, lw, 0, rs, ly + lh - rs)
     }
+    if VQ_COUNT > 0 {
+        drawVideos()
+    }
     let t = host.nanos()
     mem.call[Int](egl("eglSwapBuffers"), DPY, SURF)
     host.nanos() - t
+}
+
+// ------------------------------------------------------------------ video
+//
+// A video plays into a texture (a `SurfaceTexture`, which the platform's player fills) and is
+// drawn onto the window after the screen, only where the screen left alpha 0: the canvas paints
+// a hole where a video shows (`Canvas.hole`), and whatever it paints over the hole (text,
+// buttons, rounded corners) stays on top. So a video costs the processor nothing per frame:
+// no pixel of it is copied or converted here.
+
+static var VIDEO_WANTED: Int = 0
+static var VIDEO_ALPHA: Int = 0
+static var PROG: Int = 0
+static var LOC_M: Int = 0
+static var LOC_S: Int = 0
+// up to MAX_VIDEOS slots of SLOT_WORDS words: texture, SurfaceTexture, Surface (global
+// references), in use, and until when its picture may change (`host.nanos`)
+static var SLOTS: Int = 0
+// the videos to draw this frame: QUAD_WORDS words each (slot, x, y, w, h in pixels, fit, the
+// picture's width and height)
+static var VQ: Int = 0
+static var VQ_COUNT: Int = 0
+// room for a quad's corners (16 floats) and a texture matrix (16 floats)
+static var VBUF: Int = 0
+
+const MAX_VIDEOS = 8
+const SLOT_WORDS = 5
+const QUAD_WORDS = 8
+
+const VERTEX = "attribute vec2 p; attribute vec2 t; uniform mat4 m; varying vec2 v; void main() {{ gl_Position = vec4(p, 0.0, 1.0); v = (m * vec4(t, 0.0, 1.0)).xy; }}"
+const FRAGMENT = "#extension GL_OES_EGL_image_external : require\nprecision mediump float; uniform samplerExternalOES s; varying vec2 v; void main() {{ gl_FragColor = vec4(texture2D(s, v).rgb, 1.0); }}"
+
+/// Asks for a window that can show video (its buffers keep alpha): before the window is made.
+public unsafe fun wantVideo() {
+    VIDEO_WANTED = 1
+}
+
+unsafe fun glf(name: String) -> Int = host.sym(GLES, name)
+
+/// A C `int` result as a number (the upper half of the register is not its).
+fun signed32(v: Int) -> Int {
+    let w = v & 0xffffffff
+    if w >= 0x80000000 { w - 0x100000000 } else { w }
+}
+
+unsafe fun slotWord(slot: Int, i: Int) -> Int = host.word(SLOTS, (slot - 1) * SLOT_WORDS + i)
+
+unsafe fun setSlotWord(slot: Int, i: Int, v: Int) {
+    mem.ptr[Int](SLOTS + 8 * ((slot - 1) * SLOT_WORDS + i)).write(v)
+}
+
+/// The JNI environment of this (the main) thread, and function `i` of its table.
+unsafe fun env() -> Int = host.word(jni.activity(), 2)
+
+unsafe fun jf(i: Int) -> Int = host.word(host.word(env(), 0), i)
+
+/// The 32 bits of `x` as a float.
+fun bits(x: Double) -> Int {
+    if x == 0.0 {
+        return 0
+    }
+    let b = x.toBits()
+    (((b >> 63) & 1) << 31) | ((((b >> 52) & 0x7ff) - 1023 + 127) << 23) | ((b >> 29) & 0x7fffff)
+}
+
+unsafe fun putFloat(at: Int, i: Int, x: Double) {
+    mem.ptr[UInt32](at + 4 * i).write(UInt32(bits(x)))
+}
+
+/// A texture for a video and the `Surface` a player draws it through. Returns its slot (from
+/// 1), or 0 when the window is not shown through OpenGL with alpha, or all slots are taken.
+public unsafe fun videoOpen() -> Int {
+    if !active() || VIDEO_ALPHA == 0 || jni.activity() == 0 {
+        return 0
+    }
+    if SLOTS == 0 {
+        SLOTS = mem.transmute[Int](host.cCalloc(MAX_VIDEOS * SLOT_WORDS, 8))
+        VQ = mem.transmute[Int](host.cCalloc(MAX_VIDEOS * QUAD_WORDS, 8))
+        VBUF = mem.transmute[Int](host.cCalloc(32, 4))
+    }
+    var slot = 0
+    for i in 1..=MAX_VIDEOS {
+        if slot == 0 && slotWord(i, 3) == 0 {
+            slot = i
+        }
+    }
+    if slot == 0 {
+        return 0
+    }
+    jni.setEnv(env())
+    let name = host.Mem.alloc(8)
+    mem.call[Int](gl(F_GEN_TEXTURES), 1, name.addr)
+    let tex = host.int32At(name.addr, 0)
+    // GL_TEXTURE_EXTERNAL_OES; GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER = GL_LINEAR;
+    // GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T = GL_CLAMP_TO_EDGE
+    mem.call[Int](gl(F_BIND_TEXTURE), 0x8D65, tex)
+    mem.call[Int](gl(F_TEX_PARAMETERI), 0x8D65, 0x2801, 0x2601)
+    mem.call[Int](gl(F_TEX_PARAMETERI), 0x8D65, 0x2800, 0x2601)
+    mem.call[Int](gl(F_TEX_PARAMETERI), 0x8D65, 0x2802, 0x812F)
+    mem.call[Int](gl(F_TEX_PARAMETERI), 0x8D65, 0x2803, 0x812F)
+    mem.call[Int](gl(F_BIND_TEXTURE), 0x8D65, 0)
+    jni.pushFrame()
+    let stc = jni.findClass("android/graphics/SurfaceTexture")
+    let sc = jni.findClass("android/view/Surface")
+    var ok = false
+    if stc != 0 && sc != 0 {
+        let st = jni.newObject(stc, jni.method(stc, "<init>", "(I)V"), [tex])
+        if st != 0 && !jni.failed() {
+            let surface = jni.newObject(sc, jni.method(sc, "<init>", "(Landroid/graphics/SurfaceTexture;)V"), [st])
+            if surface != 0 && !jni.failed() {
+                setSlotWord(slot, 0, tex)
+                setSlotWord(slot, 1, jni.globalRef(st))
+                setSlotWord(slot, 2, jni.globalRef(surface))
+                setSlotWord(slot, 3, 1)
+                ok = true
+            }
+        }
+    }
+    let _ = jni.failed()
+    jni.popFrame()
+    if !ok {
+        mem.call[Int](gl(F_DELETE_TEXTURES), 1, name.addr)
+        return 0
+    }
+    slot
+}
+
+/// The `Surface` (a global reference) of a slot, for `MediaPlayer.setSurface`.
+public unsafe fun videoSurface(slot: Int) -> Int = if slot < 1 || slot > MAX_VIDEOS || SLOTS == 0 { 0 } else { slotWord(slot, 2) }
+
+/// Frees a slot: its player must have been released (or given another surface) before.
+public unsafe fun videoClose(slot: Int) {
+    if slot < 1 || slot > MAX_VIDEOS || SLOTS == 0 || slotWord(slot, 3) == 0 || jni.activity() == 0 {
+        return
+    }
+    jni.setEnv(env())
+    jni.pushFrame()
+    let surface = slotWord(slot, 2)
+    let st = slotWord(slot, 1)
+    jni.callVoid(surface, jni.method(jni.findClass("android/view/Surface"), "release", "()V"), [])
+    let _ = jni.failed()
+    jni.callVoid(st, jni.method(jni.findClass("android/graphics/SurfaceTexture"), "release", "()V"), [])
+    let _ = jni.failed()
+    jni.popFrame()
+    // DeleteGlobalRef
+    mem.call[Int](jf(22), env(), surface)
+    mem.call[Int](jf(22), env(), st)
+    if active() {
+        let name = host.Mem.alloc(8)
+        int32(name.addr, 0, slotWord(slot, 0))
+        mem.call[Int](gl(F_DELETE_TEXTURES), 1, name.addr)
+    }
+    for i in 0..<SLOT_WORDS {
+        setSlotWord(slot, i, 0)
+    }
+}
+
+/// Forgets the videos to draw (a frame starts).
+public unsafe fun videoClear() {
+    VQ_COUNT = 0
+}
+
+/// A video to draw this frame: the slot's picture (`vw` x `vh` pixels) in the box (x, y, w, h)
+/// of the window, in pixels. `fit` 0 shows all of it (bars beside it), 1 fills the box (cut),
+/// 2 stretches it.
+public unsafe fun videoAdd(slot: Int, x: Int, y: Int, w: Int, h: Int, fit: Int, vw: Int, vh: Int) {
+    if VQ == 0 || VQ_COUNT >= MAX_VIDEOS || slot < 1 || slot > MAX_VIDEOS || slotWord(slot, 3) == 0 || w <= 0 || h <= 0 {
+        return
+    }
+    let at = VQ + 8 * QUAD_WORDS * VQ_COUNT
+    var i = 0
+    for v in [slot, x, y, w, h, fit, vw, vh] {
+        mem.ptr[Int](at + 8 * i).write(v)
+        i += 1
+    }
+    VQ_COUNT += 1
+}
+
+/// How many videos are drawn each frame.
+public unsafe fun videoCount() -> Int = VQ_COUNT
+
+/// The picture of a slot may change for `seconds` more (it plays, or was moved): the window
+/// is drawn every frame while that holds for a video on screen.
+public unsafe fun videoKick(slot: Int, seconds: Double) {
+    if slot < 1 || slot > MAX_VIDEOS || SLOTS == 0 || slotWord(slot, 3) == 0 {
+        return
+    }
+    setSlotWord(slot, 4, host.nanos() + Int(seconds * 1000000000.0))
+    host.wakeFrames()
+}
+
+/// Whether a video drawn this frame may change its picture now.
+public unsafe fun videoLive() -> Bool {
+    let now = host.nanos()
+    for k in 0..<VQ_COUNT {
+        if slotWord(host.word(VQ + 8 * QUAD_WORDS * k, 0), 4) > now {
+            return true
+        }
+    }
+    false
+}
+
+unsafe fun shader(kind: Int, source: String) -> Int {
+    let sh = mem.call[Int](glf("glCreateShader"), kind) & 0xffffffff
+    let text = host.cstr(source)
+    let ptr = host.Mem.alloc(8)
+    mem.ptr[Int](ptr.addr).write(mem.transmute[Int](text))
+    mem.call[Int](glf("glShaderSource"), sh, 1, ptr.addr, 0)
+    mem.call[Int](glf("glCompileShader"), sh)
+    host.cFree(text)
+    sh
+}
+
+/// The program that draws a video's texture; false if it cannot be made.
+unsafe fun videoProgram() -> Bool {
+    if PROG != 0 {
+        return PROG > 0
+    }
+    PROG = -1
+    for n in ["glCreateShader", "glShaderSource", "glCompileShader", "glCreateProgram", "glAttachShader", "glBindAttribLocation", "glLinkProgram", "glGetProgramiv", "glUseProgram", "glGetUniformLocation", "glUniformMatrix4fv", "glUniform1i", "glVertexAttribPointer", "glEnableVertexAttribArray", "glDisableVertexAttribArray", "glDrawArrays", "glEnable", "glDisable", "glBlendFunc", "glViewport", "glActiveTexture"] {
+        if glf(n) == 0 {
+            return false
+        }
+    }
+    // GL_VERTEX_SHADER, GL_FRAGMENT_SHADER
+    let vs = shader(0x8B31, VERTEX)
+    let fs = shader(0x8B30, FRAGMENT)
+    let prog = mem.call[Int](glf("glCreateProgram")) & 0xffffffff
+    mem.call[Int](glf("glAttachShader"), prog, vs)
+    mem.call[Int](glf("glAttachShader"), prog, fs)
+    let p = host.cstr("p")
+    let t = host.cstr("t")
+    mem.call[Int](glf("glBindAttribLocation"), prog, 0, mem.transmute[Int](p))
+    mem.call[Int](glf("glBindAttribLocation"), prog, 1, mem.transmute[Int](t))
+    host.cFree(p)
+    host.cFree(t)
+    mem.call[Int](glf("glLinkProgram"), prog)
+    // GL_LINK_STATUS
+    let linked = host.Mem.alloc(8)
+    mem.call[Int](glf("glGetProgramiv"), prog, 0x8B82, linked.addr)
+    if host.int32At(linked.addr, 0) == 0 {
+        return false
+    }
+    let m = host.cstr("m")
+    let sm = host.cstr("s")
+    LOC_M = signed32(mem.call[Int](glf("glGetUniformLocation"), prog, mem.transmute[Int](m)))
+    LOC_S = signed32(mem.call[Int](glf("glGetUniformLocation"), prog, mem.transmute[Int](sm)))
+    host.cFree(m)
+    host.cFree(sm)
+    PROG = prog
+    true
+}
+
+/// Draws this frame's videos over the window, where its alpha is 0.
+unsafe fun drawVideos() {
+    if !videoProgram() || jni.activity() == 0 {
+        return
+    }
+    jni.setEnv(env())
+    jni.pushFrame()
+    let stc = jni.findClass("android/graphics/SurfaceTexture")
+    let update = jni.method(stc, "updateTexImage", "()V")
+    let matrix = jni.method(stc, "getTransformMatrix", "([F)V")
+    // NewFloatArray
+    let arr = mem.call[Int](jf(181), env(), 16)
+    mem.call[Int](glf("glViewport"), 0, 0, PW, PH)
+    mem.call[Int](glf("glUseProgram"), PROG)
+    // GL_BLEND; GL_ONE_MINUS_DST_ALPHA, GL_ONE: the video only where the screen is clear
+    mem.call[Int](glf("glEnable"), 0x0BE2)
+    mem.call[Int](glf("glBlendFunc"), 0x0305, 1)
+    // GL_TEXTURE0
+    mem.call[Int](glf("glActiveTexture"), 0x84C0)
+    mem.call[Int](glf("glUniform1i"), LOC_S, 0)
+    mem.call[Int](glf("glEnableVertexAttribArray"), 0)
+    mem.call[Int](glf("glEnableVertexAttribArray"), 1)
+    for k in 0..<VQ_COUNT {
+        let q = VQ + 8 * QUAD_WORDS * k
+        let slot = host.word(q, 0)
+        let st = slotWord(slot, 1)
+        // the newest frame the player has drawn, and how the texture maps onto it
+        jni.callVoid(st, update, [])
+        let _ = jni.failed()
+        jni.callVoid(st, matrix, [arr])
+        let _ = jni.failed()
+        // GetFloatArrayRegion
+        mem.call[Int](jf(205), env(), arr, 0, 16, VBUF + 64)
+        var x = Double(host.word(q, 1))
+        var y = Double(host.word(q, 2))
+        var w = Double(host.word(q, 3))
+        var h = Double(host.word(q, 4))
+        let fit = host.word(q, 5)
+        let vw = Double(host.word(q, 6))
+        let vh = Double(host.word(q, 7))
+        // the part of the picture shown (0 to 1 each way), and the box it fills
+        var u0 = 0.0
+        var u1 = 1.0
+        var v0 = 0.0
+        var v1 = 1.0
+        if vw > 0.0 && vh > 0.0 && fit != 2 {
+            let box = w / h
+            let pic = vw / vh
+            if fit == 1 {
+                if pic > box {
+                    let keep = box / pic
+                    u0 = (1.0 - keep) / 2.0
+                    u1 = u0 + keep
+                } else {
+                    let keep = pic / box
+                    v0 = (1.0 - keep) / 2.0
+                    v1 = v0 + keep
+                }
+            } else if pic > box {
+                let nh = w / pic
+                y += (h - nh) / 2.0
+                h = nh
+            } else {
+                let nw = h * pic
+                x += (w - nw) / 2.0
+                w = nw
+            }
+        }
+        let l = 2.0 * x / Double(PW) - 1.0
+        let r = 2.0 * (x + w) / Double(PW) - 1.0
+        let top = 1.0 - 2.0 * y / Double(PH)
+        let bottom = 1.0 - 2.0 * (y + h) / Double(PH)
+        // four corners (a strip): position, then where in the picture (its top is 1)
+        var i = 0
+        for f in [l, top, u0, 1.0 - v0, r, top, u1, 1.0 - v0, l, bottom, u0, 1.0 - v1, r, bottom, u1, 1.0 - v1] {
+            putFloat(VBUF, i, f)
+            i += 1
+        }
+        mem.call[Int](gl(F_BIND_TEXTURE), 0x8D65, slotWord(slot, 0))
+        mem.call[Int](glf("glUniformMatrix4fv"), LOC_M, 1, 0, VBUF + 64)
+        // GL_FLOAT, not normalized, 16 bytes a corner
+        mem.call[Int](glf("glVertexAttribPointer"), 0, 2, 0x1406, 0, 16, VBUF)
+        mem.call[Int](glf("glVertexAttribPointer"), 1, 2, 0x1406, 0, 16, VBUF + 8)
+        // GL_TRIANGLE_STRIP
+        mem.call[Int](glf("glDrawArrays"), 5, 0, 4)
+    }
+    mem.call[Int](glf("glDisableVertexAttribArray"), 0)
+    mem.call[Int](glf("glDisableVertexAttribArray"), 1)
+    mem.call[Int](glf("glDisable"), 0x0BE2)
+    mem.call[Int](gl(F_BIND_TEXTURE), 0x8D65, 0)
+    mem.call[Int](glf("glUseProgram"), 0)
+    jni.popFrame()
 }

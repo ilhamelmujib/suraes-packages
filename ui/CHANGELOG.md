@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+- **Video (alterians S-12): `ui.videoPlayer()` and `ui.video(player)`.**
+  - What it is: a video player is the audio player with a picture. It has the same `load`
+    (a file or an `https://` URL), `play`, `pause`, `seek`, `setRate`, `setVolume`, queue and
+    `state`, plus `setLoop(on)` and the picture's size in `state` (`videoWidth`,
+    `videoHeight`). `ui.video(player, fit:, radius:, poster:, onTap:)` shows it: cover,
+    contain or fill, rounded corners, a poster or a background until it is loaded.
+  - How it is drawn: on a layer under the canvas. The canvas paints a hole where the video is
+    (`Canvas.hole`), so the picture shows through, and whatever is painted over it (a caption
+    in a `stack`, buttons, the bar it scrolls under) stays on top. No frame passes through
+    the program.
+    - iOS and macOS: the player's `AVPlayerLayer` goes under the view's layer (`videolayer`).
+    - Android: `MediaPlayer` plays into a `SurfaceTexture`, which `androidgl` draws after the
+      screen, only where the screen's alpha is 0. This needs the OpenGL presenter, which is
+      chosen when the window is made: call `ui.prepareVideo()` or make the first video player
+      before `ui.run`. Otherwise the player fails with a message that says so. At most eight
+      videos are loaded at once.
+  - Why not through the canvas (measured 23 December 2026, Android API 36 emulator, a 1080p
+    30 fps H.264 clip): turning a frame into canvas pixels took 8.5 to 16 ms at 1080 x 608
+    (2.7 ms at 540 x 304, 1.3 ms at 360 x 202), and a picture of that size in the view tree
+    cost about 11 ms more per frame, against the 16.7 ms a frame has. With the layer, the
+    app's processor use while the clip plays was 4 to 8% of a core on the emulator. The same
+    app on the iOS simulator used 28 to 39% of a core, where the simulator decodes the video
+    inside the app's process.
+  - Fixed on the way in the player (sound too): a seek in a video goes to the very place on
+    Android 8 and later (the plain seek went to the key frame before, seconds away); a player
+    asked to play that stays still is asked again after 1.5 s (Android's can stay paused when
+    started while a seek is on its way).
+  - The Android frame loop draws the window again on each refresh while a video on screen
+    plays, without building or comparing the views on those frames.
+  - Verified 23 December 2026:
+    - `tests/video_test.sur`: three headless tests (a picture until it loads, then a hole
+      with the caption and the rounded corners kept; the box follows a list and goes when
+      scrolled out; a loop starts again).
+    - `examples/video-check`, 8 checks: a 1080p clip fetched with `std.httpclient`, played
+      from its file with its size and length, paused, sought to 4 s, looped; the same clip
+      streamed over HTTPS; a file that is no video. All pass on the iOS simulator and on the
+      Android API 36 and 34 emulators.
+    - Screenshots of all three show the picture with rounded corners, the caption over it,
+      and the video going under a bar when its list is scrolled. On the API 36 emulator the
+      video also plays on in its place after the app went to the background and came back.
+  - Not verified:
+    - a phone, and so a frame rate: the emulator's graphics go through a pipe to the host,
+      which says nothing of a phone's;
+    - a feed of several videos playing at once;
+    - macOS (it builds; nothing was run, so that no window or sound appears);
+    - sound in step with the picture by ear (the platforms' players keep them in step);
+    - a blurred or frosted view over a video (it would blur the hole, not the picture).
+
 - **A recorder with a live level and pause (alterians S-10): `ui.audioRecorder()`.**
   - What it does: an `AudioRecorder` records into a `.wav` file (16-bit PCM, one channel, at
     22 050 Hz by default, as alterians' stories send) or an `.m4a` (AAC). It pauses and resumes
