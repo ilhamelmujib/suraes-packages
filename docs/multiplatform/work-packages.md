@@ -22,7 +22,7 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | | done (22 December 2026) |
 | [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | started: `archive`, `upload` (never sent) |
 | [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | started: password files, `--aab` fails without bundletool (AAB never built) |
-| [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | **decision 5** | not started |
+| [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | phones | written, simulator and emulator (23 December 2026) |
 | [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session | not started |
 | [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | GitHub Actions working again | started: `.ci/mobile.sh`, `.github/workflows/mobile.yml` (never run in CI) |
 | [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | started |
@@ -298,6 +298,13 @@ not the output, and the release guide is not written.
 **Scope.** Panics and native crashes on iOS and Android, turned into a report with function names.
 **Out of scope.** A hosted service, analytics, session replay.
 
+**As built (23 December 2026).** The runtime writes the record itself (`suraes_crash_fd`): it owns
+the signal handlers already, knows a panic's message and place, and hands the signal on to the
+handler that was there before, so the system's own dump is still made. That gives one format on
+both systems, at the next start, on every Android version; `MXMetricManager` and the protobuf
+tombstone are not needed. `ApplicationExitInfo` is read for ANRs only, and for a crash before the
+app was watched. `app symbolicate` names functions, not lines. The design below is the first plan.
+
 **Design.**
 - Let the system catch the crash. A signal handler of our own would compete with the runtime's
   (it already uses `sigaction` and `sigaltstack`) and with the system's.
@@ -314,9 +321,9 @@ not the output, and the release guide is not written.
   report.json` turns addresses into functions and lines. For Play, put symbols in the bundle.
 
 **Done when.**
-- [ ] A panic, a null access and a stack overflow in a release build each give a report naming the suraes function, on both systems.
-- [ ] A report holds no text from a field, no token and no path of the author's machine (a test).
-- [ ] Two crashes in a row, or a crash while starting, do not stop the app from starting.
+- [x] A panic, a null access and a stack overflow in a release build each give a report naming the suraes function, on both systems (simulator and emulators).
+- [x] A report holds no text from a field, no token and no path of the author's machine (a test).
+- [x] Two crashes in a row, or a crash while starting, do not stop the app from starting.
 
 ---
 

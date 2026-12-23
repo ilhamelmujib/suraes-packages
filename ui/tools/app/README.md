@@ -28,9 +28,14 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
     app dev                                     hot reload in a desktop window
+    app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
 
 Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos}`.
+
+`build/app/symbols` holds the names of each program's functions, which `app symbolicate` needs:
+one file for each release build (keep them as long as people have that version; they are not in the
+app), and one for the last debug build of each kind.
 
 The project's `assets/` folder goes into every bundle: into the iOS `.app`, into the macOS
 `Contents/Resources` (what `ui.asset` and `useFont` read there) and into the APK's and the

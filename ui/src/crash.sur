@@ -1,0 +1,562 @@
+//! What went wrong at a user's: a panic, a crash in native code, an app that stopped answering
+//! (Android), and the errors the app reports itself. Each becomes a `CrashReport`, kept in the
+//! app's own folder until the app says it was sent; nothing is sent by this module.
+//!
+//! The suraes runtime writes the panic or the signal, with the calls that led to it, into a file
+//! as it happens (`suraes_crash_fd`); the next start of the app makes a report of it, with the
+//! last notes the app left (`note`), the app's version and the device. For a signal the system's own
+//! handling still runs after it, so Play and App Store Connect see it as well; a panic ends the
+//! app with exit code 101, which they do not count as a crash. That an Android app
+//! did not answer is read from `ApplicationExitInfo` (Android 11).
+//!
+//! A report has the places in the program as numbers from its start; `app symbolicate` gives them
+//! their names, from the unstripped program that the app tool keeps for each build.
+//!
+//! What may be in a report: the message of a panic, which is the program's own text (do not put
+//! what a user wrote in one), the notes, and the id given to `user`. Paths of the machine the app
+//! was built on are cut to the part inside the project.
+import android
+import host
+import jni
+import services
+import std.compress
+import std.fs
+import std.json
+import std.time
+import std.unsafe as mem
+
+/// One thing that went wrong.
+@derive(Json)
+public struct CrashReport {
+    /// Its name, for `forget`.
+    public id: String = ""
+    /// `panic`, `signal` (a crash in native code), `silent` (Android: the app did not answer),
+    /// or `error` (reported by the app: it went on).
+    public kind: String = ""
+    /// What the panic or the error said; for a signal its name.
+    public message: String = ""
+    /// Where in the source, when known: `src/feed.sur:42:9`.
+    public place: String = ""
+    /// Whether the app ended by it. (A panic in a background task ends only the task.)
+    public fatal: Bool = false
+    /// The calls that led to it, innermost first: how far each is from the program's start, in
+    /// hexadecimal, or `-` for code that is not the program's own.
+    public calls: [String] = []
+    /// What the app noted before it, oldest first.
+    public notes: [String] = []
+    /// The id given to `user` ("" for none).
+    public user: String = ""
+    /// When, in seconds since 1970 (for a crash: when that run of the app began).
+    public time: Double = 0.0
+    /// The app's version and build, the system and the device.
+    public app: String = ""
+    public build: String = ""
+    public system: String = ""
+    public device: String = ""
+    /// Which program it was: only the unstripped one of the same build names its calls.
+    public program: String = ""
+
+    /// The report as a JSON object, to send.
+    public fun json() -> String = encoded(self)
+}
+
+fun encoded(r: CrashReport) -> String = json.encode(r)
+
+/// The report that `json` made; nil when it is not one.
+public fun fromJson(text: String) -> CrashReport? {
+    let r = json.decode[CrashReport](text).ok() ?? return nil
+    if r.kind == "" { nil } else { some(r) }
+}
+
+@extern("suraes_crash_fd")
+unsafe fun crashFd(fd: Int)
+
+@extern("creat")
+unsafe fun cCreat(path: *UInt8, mode: Int32) -> Int32
+
+@extern("write")
+unsafe fun cWrite(fd: Int32, p: Int, n: Int) -> Int
+
+@extern("pwrite")
+unsafe fun cPwrite(fd: Int32, p: Int, n: Int, at: Int) -> Int
+
+@extern("close")
+unsafe fun cClose(fd: Int32) -> Int32
+
+// the files of this run (-1: not watching), and how many notes there were
+static var RUN: Int = -1
+static var NOTES: Int = -1
+static var COUNT: Int = 0
+static var KEPT: Int = 0
+static var DIR_REF: Int = 0
+
+// notes are kept in a file of so many places of one size, used in turn: they are there after any
+// crash, and the file does not grow. The first place is the user's.
+const PLACES = 50
+const PLACE = 240
+// reports kept when none are sent: the oldest go
+const KEEP = 20
+
+typealias Texts = [String]
+
+fun folder() -> String {
+    unsafe {
+        if DIR_REF == 0 { "" } else { mem.transmute[Texts](host.pin(DIR_REF))[0] }
+    }
+}
+
+unsafe fun create(path: String) -> Int {
+    let p = host.cstr(path)
+    // readable by the app alone
+    let fd = Int(cCreat(p, Int32(384)))
+    host.cFree(p)
+    fd
+}
+
+unsafe fun put(fd: Int, text: String, at: Int = -1) {
+    let p = host.cstr(text)
+    let a = mem.transmute[Int](p)
+    let _ = if at < 0 { cWrite(Int32(fd), a, text.bytes().count) } else { cPwrite(Int32(fd), a, text.bytes().count, at) }
+    host.cFree(p)
+}
+
+/// Begins to watch, with its files in `dir`, and gives the reports that wait there: what ended
+/// the app's last run, and those not sent yet, oldest first. Call it once, first thing.
+public fun watch(dir: String) -> [CrashReport] {
+    if unsafe { RUN } >= 0 {
+        return waiting(dir)
+    }
+    let _ = fs.mkdir(dir)
+    // the last run's file is taken away before it is read: if reading it went wrong, it would
+    // not do so at each start
+    let last = "{dir}/last.txt"
+    let text = if fs.rename("{dir}/run.txt", last).isOk() { fs.readText(last).unwrapOr("") } else { "" }
+    let notes = readNotes(fs.readText("{dir}/notes.txt").unwrapOr(""))
+    let _ = fs.remove(last)
+    let own = readRun(text, notes)
+    for r in own + unsafe { platformExits(dir, text, notes, own.any { r -> r.fatal }) } {
+        keep(dir, r)
+    }
+    unsafe {
+        let l: Texts = [dir]
+        DIR_REF = mem.transmute[Int](l)
+        NOTES = create("{dir}/notes.txt")
+        COUNT = 0
+        RUN = create("{dir}/run.txt")
+        if RUN >= 0 {
+            put(RUN, header())
+            crashFd(RUN)
+        }
+    }
+    waiting(dir)
+}
+
+/// Stops watching (tests).
+public fun stop() {
+    unsafe {
+        if RUN >= 0 {
+            crashFd(-1)
+            let _ = cClose(Int32(RUN))
+            let _ = cClose(Int32(NOTES))
+            RUN = -1
+            NOTES = -1
+        }
+        if DIR_REF != 0 {
+            let l = mem.transmute[Texts](DIR_REF)
+            DIR_REF = 0
+            let _ = l.count
+        }
+    }
+}
+
+/// The reports in `dir`, oldest first.
+fun waiting(dir: String) -> [CrashReport] {
+    var out: [CrashReport] = []
+    for f in names(dir) {
+        if let some(r) = fromJson(fs.readText("{dir}/{f}").unwrapOr("")) {
+            var x = r
+            x.id = f
+            out.push(x)
+        } else {
+            let _ = fs.remove("{dir}/{f}")
+        }
+    }
+    out
+}
+
+/// The names of the report files, oldest first (they begin with the time).
+fun names(dir: String) -> [String] {
+    var l = fs.listDir(dir).unwrapOr([]).filter { f -> f.startsWith("report-") && f.endsWith(".json") }
+    l.sort()
+    l
+}
+
+fun keep(dir: String, r: CrashReport) {
+    let now = "{Int(time.now() * 1000.0)}"
+    let n = unsafe {
+        KEPT = (KEPT + 1) % 1000
+        KEPT
+    }
+    let _ = fs.writeText("{dir}/report-{now}-{1000 + n}.json", r.json())
+    let l = names(dir)
+    for old in l[0:(l.count - KEEP).max(0)] {
+        let _ = fs.remove("{dir}/{old}")
+    }
+}
+
+/// The report was sent (or is not wanted): it does not come again.
+public fun forget(r: CrashReport) {
+    let d = folder()
+    if d != "" && r.id.startsWith("report-") && !r.id.contains("/") {
+        let _ = fs.remove("{d}/{r.id}")
+    }
+}
+
+/// Leaves a note for the reports to come ("opened the feed"): the last fifty are kept. Not what a
+/// user wrote, and no secret: it is sent with a report.
+public fun note(text: String) {
+    unsafe {
+        if NOTES < 0 {
+            return
+        }
+        COUNT += 1
+        put(NOTES, line(COUNT, "{Int(time.now())} {text}"), at=(1 + (COUNT - 1) % PLACES) * PLACE)
+    }
+}
+
+/// Names the user in the reports to come: an id that says nothing by itself, not a name or an
+/// address. "" for no one (after signing out).
+public fun user(id: String) {
+    unsafe {
+        if NOTES >= 0 {
+            put(NOTES, line(0, id), at=0)
+        }
+    }
+}
+
+/// One place of the notes' file: a number, the text on one line, and spaces to its size.
+fun line(n: Int, text: String) -> String {
+    var t = "{n} {text}".replace("\n", " ").replace("\r", " ")
+    while t.bytes().count > PLACE - 1 {
+        // a character at a time: a cut one would spoil the file
+        t = t.chars()[0:t.chars().count - (t.bytes().count - PLACE + 1).max(4) / 4].map { c -> c.toString() }.join("")
+    }
+    t + " ".repeat(PLACE - 1 - t.bytes().count) + "\n"
+}
+
+/// The user, then the notes in order.
+fun readNotes(text: String) -> (String, [String]) {
+    var who = ""
+    var l: [(Int, String)] = []
+    for raw in text.split("\n") {
+        let t = raw.replace("\0", "").trim()
+        let i = t.find(" ") ?? continue
+        let n = t[0:i].parseInt().ok() ?? continue
+        if n == 0 {
+            who = t[i + 1:]
+        } else {
+            l.push((n, t[i + 1:]))
+        }
+    }
+    l.sortBy { x -> x.0 }
+    (who, l.map { x -> x.1 })
+}
+
+/// Reports an error that the app got over, with the notes so far. `place` is where, if that helps.
+public fun report(message: String, place: String = "") {
+    let d = folder()
+    if d == "" {
+        return
+    }
+    let (who, notes) = readNotes(fs.readText("{d}/notes.txt").unwrapOr(""))
+    let about = readHeader(unsafe { header() })
+    var r = about
+    r.kind = "error"
+    r.message = message.split("\n")[0]
+    r.place = inside(place)
+    r.user = who
+    r.notes = notes
+    r.time = time.now()
+    keep(d, r)
+}
+
+/// What is known of this run before anything happens, for its file.
+unsafe fun header() -> String {
+    let d = services.deviceInfo()
+    let (base, lo, hi) = image()
+    let one = { s: String -> s.replace("\n", " ") }
+    "run {Int(time.now())}\napp {one(d.appVersion)}\nbuild {one(d.appBuild)}\nsystem {one(d.platform)} {one(d.system)}\ndevice {one(d.model)}\nimage {hex(base)} {hex(lo)} {hex(hi)}\nprogram {programId(lo, hi)}\n"
+}
+
+fun readHeader(text: String) -> CrashReport {
+    var r = CrashReport()
+    for l in text.split("\n") {
+        let i = l.find(" ") ?? continue
+        let v = l[i + 1:]
+        match l[0:i] {
+            "run" -> r.time = v.parseDouble().ok() ?? 0.0
+            "app" -> r.app = v
+            "build" -> r.build = v
+            "system" -> r.system = v
+            "device" -> r.device = v
+            "program" -> r.program = v
+            _ -> {}
+        }
+    }
+    r
+}
+
+/// What the file of a run says went wrong in it. A file cut short, or with lines that are not
+/// known, gives what it has.
+public fun readRun(text: String, notes: (String, [String])) -> [CrashReport] {
+    let about = readHeader(text)
+    var out: [CrashReport] = []
+    var image = (0, 0, 0)
+    var cur: CrashReport? = nil
+    for l in text.split("\n") {
+        if l.startsWith("image ") {
+            let p = l.split(" ")
+            if p.count == 4 {
+                image = (unhex(p[1]), unhex(p[2]), unhex(p[3]))
+            }
+        } else if l == "panic" || l.startsWith("signal ") {
+            if let some(c) = cur {
+                out.push(c)
+            }
+            var r = about
+            r.user = notes.0
+            r.notes = notes.1
+            if l == "panic" {
+                r.kind = "panic"
+            } else {
+                r.kind = "signal"
+                r.fatal = true
+                let p = l.split(" ")
+                r.message = signalName(p[1].parseInt().ok() ?? 0, r.system) + if p.count > 2 && p[2] != "0" { " at {p[2]}" } else { "" }
+            }
+            cur = some(r)
+        } else if let some(c) = cur {
+            var r = c
+            if l.startsWith("m ") {
+                r.message = l[2:]
+            } else if l.startsWith("at ") {
+                r.place = inside(l[3:])
+            } else if l.startsWith("f ") {
+                r.calls = calls(l[2:].split(" ").map { a -> unhex(a) }, image)
+            } else if l == "exit" {
+                r.fatal = true
+            }
+            cur = some(r)
+        }
+    }
+    if let some(c) = cur {
+        out.push(c)
+    }
+    // what follows the one that ended the app is its aftermath: a signal that came again while it
+    // was handled, or a system library (Android 16's) that aborts as the program closes
+    var clean: [CrashReport] = []
+    for r in out {
+        clean.push(r)
+        if r.fatal {
+            break
+        }
+    }
+    clean
+}
+
+/// Addresses as distances from the program's start; code outside it is `-`, once in a row.
+fun calls(l: [Int], image: (Int, Int, Int)) -> [String] {
+    var out: [String] = []
+    for a in l {
+        let s = if a >= image.1 && a < image.2 { hex(a - image.0) } else { "-" }
+        if out.last() != some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// A place in the source, without the folders of the machine it was built on.
+public fun inside(place: String) -> String {
+    let p = place.replace("\\", "/")
+    for mark in ["/src/", "/std/", "/tests/"] {
+        let parts = p.split(mark)
+        if parts.count > 1 {
+            return mark[1:] + parts[parts.count - 1]
+        }
+    }
+    if p.startsWith("/") || p.startsWith("..") || p.contains(":/") {
+        let parts = p.split("/")
+        return parts[parts.count - 1]
+    }
+    p
+}
+
+fun signalName(n: Int, system: String) -> String {
+    // (SIGBUS has another number on Linux, and so on Android)
+    if n == 10 || (n == 7 && !system.startsWith("ios")) {
+        return "SIGBUS (a bad memory address)"
+    }
+    match n {
+        11 -> "SIGSEGV (memory that is not the program's)"
+        6 -> "SIGABRT (stopped by a system library)"
+        4 -> "SIGILL (not an instruction)"
+        5 -> "SIGTRAP (stopped by a check)"
+        8 -> "SIGFPE (a bad division)"
+        _ -> "signal {n}"
+    }
+}
+
+fun hex(v: Int) -> String {
+    if v == 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef".chars()
+    var s = ""
+    var x = v
+    while x > 0 {
+        s = digits[x & 15].toString() + s
+        x = x >> 4
+    }
+    s
+}
+
+fun unhex(s: String) -> Int {
+    var v = 0
+    for c in s.lowercased().chars() {
+        let d = "0123456789abcdef".find(c.toString()) ?? return 0
+        // (an address has at most 16 digits, the first of them small)
+        v = (v & 0x7ffffffffffffff) * 16 + d
+    }
+    v
+}
+
+// ------------------------------------------------------------------ the program in memory
+
+@extern("dladdr")
+unsafe fun cDladdr(pc: Int, info: Int) -> Int32
+
+fun marker() -> Int = 1
+
+/// Where this program (or library) is in memory: its start, and its code from and to.
+unsafe fun image() -> (Int, Int, Int) {
+    let info = host.Mem.alloc(32)
+    if cDladdr(mem.fn_addr(marker).addr(), info.addr) == Int32(0) {
+        return (0, 0, 0)
+    }
+    let base = host.word(info.addr, 1)
+    let (lo, size) = codeOf({ at -> unsafe { host.word(base + at, 0) } })
+    if size == 0 { (0, 0, 0) } else { (base, base + lo, base + lo + size) }
+}
+
+/// Where the code is in a program, from its first bytes (`at` reads the 8 bytes at a place from
+/// the start): the Mach-O section `__text`, or the ELF segment that is executable, as its
+/// distance from the start in memory, and its size.
+public fun codeOf(at: (Int) -> Int) -> (Int, Int) {
+    let low = { v: Int -> v & 0xffffffff }
+    let head = at(0)
+    if low(head) == 0xfeedfacf {
+        var c = 32
+        var text = 0
+        for _ in 0..<low(at(16)) {
+            let cmd = low(at(c))
+            let size = (at(c) >> 32) & 0xffffffff
+            // LC_SEGMENT_64 "__TEXT": its sections, 80 bytes each, from byte 72
+            if cmd == 0x19 && at(c + 8) == 0x545845545f5f {
+                text = at(c + 24)
+                for k in 0..<low(at(c + 64)) {
+                    let sc = c + 72 + 80 * k
+                    if at(sc) == 0x747865745f5f && at(sc + 8) == 0 {
+                        return (at(sc + 32) - text, at(sc + 40))
+                    }
+                }
+            }
+            if size <= 0 {
+                break
+            }
+            c += size
+        }
+        return (0, 0)
+    }
+    if low(head) == 0x464c457f {
+        let from = at(32)
+        let size = low(at(54)) & 0xffff
+        for k in 0..<(low(at(56)) & 0xffff) {
+            let ph = from + size * k
+            // PT_LOAD, executable
+            if low(at(ph)) == 1 && ((at(ph) >> 32) & 1) != 0 {
+                return (at(ph + 16), at(ph + 40))
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Which program it is: the size of its code and a sum of the first 64 KB of it, the same for a
+/// stripped program and the unstripped one it was made from.
+unsafe fun programId(lo: Int, hi: Int) -> String {
+    if hi <= lo {
+        return ""
+    }
+    var b: [UInt8] = []
+    for i in 0..<(hi - lo).min(65536) {
+        b.push(mem.ptr[UInt8](lo + i).read())
+    }
+    idOf(b, hi - lo)
+}
+
+/// The id of a program whose code is `size` bytes and begins with `start` (at most 64 KB).
+public fun idOf(start: [UInt8], size: Int) -> String = "{hex(size)}-{hex(Int(compress.crc32(start)))}"
+
+// ------------------------------------------------------------------ Android: not answering
+
+/// What Android says of the app's earlier runs that this module could not see: that it did not
+/// answer, or that it crashed before it was watched. `known`: the last run's crash is in a report.
+@cfg("android")
+unsafe fun platformExits(dir: String, run: String, notes: (String, [String]), known: Bool) -> [CrashReport] {
+    var out: [CrashReport] = []
+    let seenFile = "{dir}/seen.txt"
+    let seen = fs.readText(seenFile).unwrapOr("").trim().parseInt().ok() ?? -1
+    let a = android.activity()
+    if a == 0 || android.sdk() < 30 {
+        return out
+    }
+    jni.setEnv(host.word(a, 2))
+    jni.pushFrame()
+    let ctx = jni.findClass("android/content/Context")
+    let am = jni.callObject(host.word(a, 3), jni.method(ctx, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"), [jni.newString("activity")])
+    let l = jni.callObject(am, jni.method(jni.findClass("android/app/ActivityManager"), "getHistoricalProcessExitReasons", "(Ljava/lang/String;II)Ljava/util/List;"), [0, 0, 8])
+    var newest = seen
+    if l != 0 && !jni.failed() {
+        let lc = jni.findClass("java/util/List")
+        let ec = jni.findClass("android/app/ApplicationExitInfo")
+        for i in 0..<jni.callInt(l, jni.method(lc, "size", "()I"), []) {
+            let e = jni.callObject(l, jni.method(lc, "get", "(I)Ljava/lang/Object;"), [i])
+            let at = jni.callLong(e, jni.method(ec, "getTimestamp", "()J"), [])
+            newest = newest.max(at)
+            // the first time, what was before is not this version's
+            if seen < 0 || at <= seen {
+                continue
+            }
+            // REASON_CRASH 4 (Java's), REASON_CRASH_NATIVE 5, REASON_ANR 6
+            let why = jni.callInt(e, jni.method(ec, "getReason", "()I"), [])
+            if why == 6 || ((why == 4 || why == 5) && !known) {
+                var r = readHeader(run)
+                r.kind = if why == 6 { "silent" } else { "signal" }
+                r.fatal = true
+                r.user = notes.0
+                r.notes = notes.1
+                r.time = Double(at) / 1000.0
+                r.message = if why == 6 { "the app did not answer" } else if why == 4 { "a crash in Java code" } else { "a crash in native code" }
+                out.push(r)
+            }
+        }
+    }
+    let _ = jni.failed()
+    jni.popFrame()
+    let _ = fs.writeText(seenFile, "{newest.max(0)}")
+    out
+}
+
+@cfg("!android")
+unsafe fun platformExits(dir: String, run: String, notes: (String, [String]), known: Bool) -> [CrashReport] = []

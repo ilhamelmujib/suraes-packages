@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Crash reports (alterians S-18, multiplatform WP-08): `ui.onCrash`.**
+  - A panic, a stack overflow or a fatal signal is written to a file in the app's folder as it
+    happens, by the suraes runtime (`suraes_crash_fd`, which needs the compiler of 23 December
+    2026 or later), with the calls that led to it. The next start makes a report of it and gives
+    it to `ui.onCrash`, until the app says with `ui.forgetCrash` that it was sent; the last
+    twenty are kept. Nothing is sent by the package.
+  - `ui.crashNote`, `ui.crashUser` and `ui.reportError` add notes, an opaque user id and errors
+    the app got over. On Android 11 and later an app that did not answer, or that crashed before
+    it was watched, is read from `ApplicationExitInfo`.
+  - A report has no text of a field and no path of the machine the app was built on. The message
+    of a panic is the program's own text: do not put what a user wrote in one.
+  - The app tool keeps the names of the functions of each release build in `build/app/symbols`
+    (a debug build replaces the one before), and `app symbolicate report.json` prints a report
+    with them: functions, and the source line of a panic only. An `.aab` carries its symbols for
+    the Play Console.
+  - A panic ends the app with exit code 101, which the stores do not count as a crash: such
+    crashes are in these reports only.
+  - Fixed: `ui.deviceInfo()` before `ui.run` had no system version on iOS.
+  - Verified 23 December 2026: `tests/crash_test.sur` (five headless tests), two tests of the
+    app tool, and `examples/crash-check`, which crashes in every way and starts again: 9 of 9 on
+    the Android API 36 and 34 emulators, 8 of 8 on the iOS 26.5 simulator, with crashes while
+    starting twice in a row; the names were read by eye on both systems.
+  - Not verified: a phone; an x86-64 device; Android below 14; an `.aab` with its symbols (no
+    bundletool here) and the Play Console's use of them; an app that iOS stops for not answering or for memory (there is no report of that).
+
 - **Signing in through the system's browser (alterians S-16): `ui.browserSession(url, callback)`.**
   - It shows a page over the app until the page goes to `callback`, an address of the app's own,
     and answers with that address, a cancel, or why it failed. Only the callback itself counts:
