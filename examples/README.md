@@ -43,7 +43,7 @@ a few ideas to the one before.
 | 4 | [**helpdesk**](helpdesk) | **The flagship:** a multi-tenant helpdesk with AI reply drafts | A modular monolith with everything below | web, websocket, postgres, redis, jwt, openai, smtp, s3, image, mcp |
 | 4 | [**helpdesk-api**](helpdesk-api) | The helpdesk's API written once: its types and a typed client, used by the server and the app | One set of types on both ends of HTTP; a client with a swappable transport | (std.http, std.json) |
 | 4 | [**helpdesk-mobile**](helpdesk-mobile) | The helpdesk's agent inbox as an iOS and Android app | Screens and a navigator, network calls off the UI thread, a password field, one codebase for iOS, Android and macOS | ui |
-| 4 | [**voice-feed**](voice-feed) | A feed of voice notes as an iOS, Android and Mac app, with its server | An app in layers, each a package; a store with a pure reducer per screen; sign-in through the browser, recording, camera, gallery, video, live comments, a feed that is there offline; one test through app and server | ui, web, websocket, oauth, sqlite |
+| 4 | [**voice-feed**](voice-feed) | A feed of voice notes as an iOS, Android and Mac app, with its server | An app in layers, each a package; a store with a pure update function per screen; sign-in through the browser, recording, camera, gallery, video, live comments, a feed that is there offline; one test through app and server | ui, web, websocket, oauth, sqlite |
 
 What **helpdesk** puts together:
 
