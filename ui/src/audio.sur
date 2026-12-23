@@ -1,0 +1,1248 @@
+//! Playing sound from a file or a stream: `ui.audioPlayer()` gives an `AudioPlayer` that
+//! loads a path or an `https://` URL (or a queue of them), plays, pauses, seeks, changes speed
+//! (0.5 to 2, the pitch kept) and volume, and keeps `state`, a signal the UI reads: loading,
+//! playing, paused, buffering, ended or failed, with the position and the length.
+//!
+//! On iOS and macOS through `AVPlayer` (the audio session is set to playback on iOS, so the
+//! silent switch does not mute it; a call pauses it, and it shows as paused); on Android
+//! through `MediaPlayer`, prepared on a thread of its own so that an error comes back as one,
+//! with audio focus asked for when it plays, and paused when a call starts. Both are read
+//! a few times a second from a timer on the UI thread, so nothing here needs code in Swift,
+//! Kotlin or Java. `nowPlaying` shows what plays on the lock screen and in the Control Centre
+//! of iOS and macOS, whose buttons then work the player.
+//!
+//! Not here: playing on while an Android app is in the background (that needs a foreground
+//! service), the Android lock screen, HLS on Android before 7.
+//!
+//! With `device.recordOnly()` (tests) each call is only noted and `fakeProbe` says what the
+//! platform's player would report.
+import android
+import anim
+import device
+import host
+import jni
+import links
+import node.{Signal}
+import objc as oc
+import photo.{floatBits}
+import std.task.{Mutex}
+import std.unsafe as mem
+import timer
+import timer.{Timer}
+
+/// What a player is doing.
+public enum AudioStatus {
+    /// Nothing loaded.
+    idle
+    /// Opening the file or the stream.
+    loading
+    /// Playing, and the position moves.
+    playing
+    /// Loaded and not playing.
+    paused
+    /// Asked to play, and waiting for more of the stream.
+    buffering
+    /// Played to its end (the last of the queue).
+    ended
+    /// Could not be opened or played: `AudioState.error` says why.
+    failed
+}
+
+/// A player's state, as `AudioPlayer.state` holds it.
+public struct AudioState {
+    /// What it does.
+    public status: AudioStatus = AudioStatus.idle
+    /// Where it plays, in seconds.
+    public position: Double = 0.0
+    /// How long it is, in seconds: 0 while it is not known yet.
+    public duration: Double = 0.0
+    /// A stream with no end (a radio): `duration` stays 0 and `seek` does nothing.
+    public live: Bool = false
+    /// The speed asked for, from 0.5 to 2.
+    public rate: Double = 1.0
+    /// From 0 to 1.
+    public volume: Double = 1.0
+    /// Which of the queue plays (from 0), and how many there are.
+    public index: Int = 0
+    /// How many sources the queue has.
+    public count: Int = 0
+    /// Why it failed (`failed` only).
+    public error: String = ""
+}
+
+/// What the platform's player says when it is read (see `fakeProbe`).
+public struct Probe {
+    /// 0 opening, 1 ready, 2 failed
+    public phase: Int = 0
+    /// seconds
+    public position: Double = 0.0
+    /// seconds; below 0 for a stream with no end
+    public duration: Double = 0.0
+    /// it plays now
+    public playing: Bool = false
+    /// asked to play and waiting for data
+    public waiting: Bool = false
+    /// why it failed (phase 2)
+    public error: String = ""
+}
+
+// what the Android thread that prepares a player has come to: 0 working, 1 ready, 2 failed,
+// 3 the player was closed while it worked (the thread then releases it)
+struct Prep {
+    state: Int = 0
+    error: String = ""
+}
+
+/// The platform's player for one source.
+class Native {
+    source: String
+    /// AVPlayer, or the MediaPlayer (a global reference)
+    obj: Int = 0
+    /// AVPlayerItem
+    item: Int = 0
+    prep: Mutex[Prep]
+    /// what is known of it once it is ready
+    started: Bool = false
+    sawPlaying: Bool = false
+    length: Double = 0.0
+    lastPos: Double = -1.0
+    movedAt: Double = 0.0
+    /// failed before it was opened (the message)
+    broken: String = ""
+    fake: Probe = Probe()
+}
+
+static var NEXT_ID: Int = 1
+// the player that `nowPlaying` named (0: none)
+static var REMOTE_ID: Int = 0
+
+const REMOTE = "audio.remote"
+const TICK = 0.2
+
+/// A player for one sound at a time, from a queue. Made with `ui.audioPlayer()`; `close`
+/// frees it.
+///
+///     let player = ui.audioPlayer()
+///     player.load("https://example.com/episode.mp3", play=true)
+///     button(if player.state.get().status == .playing { "Pause" } else { "Play" }) { player.toggle() }
+///     text("{Int(player.state.get().position)} s")
+public class AudioPlayer {
+    /// What it does now, updated several times a second while something is loaded.
+    public state: Signal[AudioState]
+    id: Int
+    sources: [String] = []
+    index: Int = 0
+    native: Native? = nil
+    wantPlay: Bool = false
+    rate: Double = 1.0
+    volume: Double = 1.0
+    ticker: Timer? = nil
+    title: String = ""
+    artist: String = ""
+    shownAt: Double = -100.0
+
+    /// Loads `source` (a file path or a URL) in place of what is loaded; plays it if `play`.
+    public fun load(source: String, play: Bool = false) {
+        self.queue([source], play=play)
+    }
+
+    /// Loads a queue: `sources[start]` now, and each next one when one ends.
+    public fun queue(sources: [String], start: Int = 0, play: Bool = false) {
+        self.sources = sources
+        self.index = start.max(0).min((sources.count - 1).max(0))
+        self.wantPlay = play
+        self.openCurrent()
+    }
+
+    /// Plays from where it is (from the start again once it ended).
+    public fun play() {
+        let s = self.state.get()
+        if s.status == AudioStatus.idle {
+            return
+        }
+        if s.status == AudioStatus.ended {
+            self.seek(0.0)
+        }
+        self.wantPlay = true
+        if let some(n) = self.native {
+            if device.recording() {
+                device.record("audio.play")
+            } else if n.started {
+                unsafe { platformPlay(n, self.rate) }
+            }
+        }
+        self.refresh()
+    }
+
+    /// Stops where it is; `play` goes on from there.
+    public fun pause() {
+        self.wantPlay = false
+        if let some(n) = self.native {
+            if device.recording() {
+                device.record("audio.pause")
+            } else if n.started {
+                unsafe { platformPause(n) }
+            }
+        }
+        self.refresh()
+    }
+
+    /// Plays if it is paused, pauses if it plays.
+    public fun toggle() {
+        if self.wantPlay {
+            self.pause()
+        } else {
+            self.play()
+        }
+    }
+
+    /// Goes to `seconds` from the start (kept within the length when it is known).
+    public fun seek(seconds: Double) {
+        let n = self.native else { return }
+        let s = self.state.get()
+        if s.live {
+            return
+        }
+        var t = seconds.max(0.0)
+        if s.duration > 0.0 {
+            t = t.min(s.duration)
+        }
+        if device.recording() {
+            device.record("audio.seek:{t}")
+            n.fake.position = t
+        } else if n.started {
+            unsafe { platformSeek(n, t) }
+        }
+        n.lastPos = -1.0
+        n.sawPlaying = false
+        var next = s
+        next.position = t
+        if s.status == AudioStatus.ended {
+            next.status = AudioStatus.paused
+        }
+        self.state.set(next)
+        self.shownAt = -100.0
+    }
+
+    /// Moves `seconds` forward (back when negative).
+    public fun skip(seconds: Double) {
+        self.seek(self.position() + seconds)
+    }
+
+    /// Plays at `rate` times its speed, from 0.5 to 2, with its pitch.
+    public fun setRate(rate: Double) {
+        self.rate = rate.max(0.5).min(2.0)
+        if let some(n) = self.native {
+            if device.recording() {
+                device.record("audio.rate:{self.rate}")
+            } else if n.started && self.wantPlay {
+                unsafe { platformPlay(n, self.rate) }
+            }
+        }
+        self.refresh()
+    }
+
+    /// From 0 (silent) to 1.
+    public fun setVolume(volume: Double) {
+        self.volume = volume.max(0.0).min(1.0)
+        if let some(n) = self.native {
+            if device.recording() {
+                device.record("audio.volume:{self.volume}")
+            } else if n.started {
+                unsafe { platformVolume(n, self.volume) }
+            }
+        }
+        self.refresh()
+    }
+
+    /// The next of the queue; false at its end.
+    public fun next() -> Bool {
+        if self.index + 1 >= self.sources.count {
+            return false
+        }
+        self.index += 1
+        self.openCurrent()
+        true
+    }
+
+    /// The one before in the queue, or the start of this one when it has played a few seconds
+    /// (as music players do); false at the queue's start.
+    public fun previous() -> Bool {
+        if self.position() > 3.0 || self.index == 0 {
+            self.seek(0.0)
+            return self.index > 0
+        }
+        self.index -= 1
+        self.openCurrent()
+        true
+    }
+
+    /// Where it plays now, read from the player (`state` has it as of the last turn).
+    public fun position() -> Double {
+        let n = self.native else { return 0.0 }
+        let p = probeOf(n)
+        if p.phase == 1 { p.position } else { self.state.get().position }
+    }
+
+    /// Shows `title` and `artist` on the lock screen and in the Control Centre (iOS, macOS),
+    /// with the position, and lets their buttons (play, pause, next, previous, a position
+    /// dragged) work this player. Nothing on Android.
+    public fun nowPlaying(title: String, artist: String = "") {
+        self.title = title
+        self.artist = artist
+        unsafe {
+            REMOTE_ID = self.id
+        }
+        if device.recording() {
+            device.record("audio.nowPlaying:{title}:{artist}")
+            return
+        }
+        unsafe { platformRemote() }
+        self.shownAt = -100.0
+    }
+
+    /// Stops it and frees the platform's player; `load` may be called again.
+    public fun close() {
+        self.dropNative()
+        if let some(t) = self.ticker {
+            t.cancel()
+        }
+        self.ticker = nil
+        self.wantPlay = false
+        self.sources = []
+        if unsafe { REMOTE_ID } == self.id {
+            unsafe {
+                REMOTE_ID = 0
+            }
+            if !device.recording() {
+                unsafe { platformClearRemote() }
+            }
+        }
+        self.state.set(AudioState(rate=self.rate, volume=self.volume))
+    }
+
+    fun dropNative() {
+        if let some(n) = self.native {
+            if device.recording() {
+                device.record("audio.close")
+            } else {
+                unsafe { platformClose(n) }
+            }
+        }
+        self.native = nil
+    }
+
+    fun openCurrent() {
+        self.dropNative()
+        if self.sources.isEmpty {
+            self.close()
+            return
+        }
+        let src = self.sources[self.index]
+        let n = Native(source=src, prep=Mutex(Prep()))
+        if device.recording() {
+            device.record("audio.open:{src}")
+        } else {
+            unsafe { platformOpen(n) }
+        }
+        self.native = some(n)
+        self.state.set(AudioState(status=AudioStatus.loading, rate=self.rate, volume=self.volume, index=self.index, count=self.sources.count))
+        if self.ticker == nil {
+            let me = self
+            self.ticker = some(timer.every(TICK, { me.turn() }))
+        }
+    }
+
+    /// Reads the player and sets `state`; called by the timer.
+    fun turn() {
+        self.remoteCommands()
+        self.refresh()
+    }
+
+    fun refresh() {
+        let n = self.native else { return }
+        let p = probeOf(n)
+        let old = self.state.get()
+        var s = old
+        s.rate = self.rate
+        s.volume = self.volume
+        s.index = self.index
+        s.count = self.sources.count
+        if p.phase == 2 {
+            s.status = AudioStatus.failed
+            s.error = p.error
+            self.wantPlay = false
+        } else if p.phase == 0 {
+            s.status = AudioStatus.loading
+        } else {
+            if !n.started {
+                n.started = true
+                if !device.recording() {
+                    unsafe {
+                        platformVolume(n, self.volume)
+                        if self.wantPlay {
+                            platformPlay(n, self.rate)
+                        }
+                    }
+                }
+            }
+            if p.playing {
+                n.sawPlaying = true
+            }
+            s.position = p.position.max(0.0)
+            s.live = p.duration < 0.0
+            s.duration = p.duration.max(0.0)
+            let atEnd = n.sawPlaying && !p.playing && s.duration > 0.0 && s.position >= s.duration - 0.5
+            if atEnd && self.wantPlay {
+                if self.index + 1 < self.sources.count {
+                    self.index += 1
+                    self.openCurrent()
+                    return
+                }
+                self.wantPlay = false
+                s.status = AudioStatus.ended
+                s.position = s.duration
+            } else if old.status == AudioStatus.ended && !self.wantPlay {
+                s.status = AudioStatus.ended
+            } else if self.wantPlay {
+                if !device.recording() && unsafe { platformInCall() } {
+                    // a call took the sound: paused, as the system does on iOS
+                    self.wantPlay = false
+                    unsafe { platformPause(n) }
+                    s.status = AudioStatus.paused
+                } else {
+                    s.status = if p.waiting || !p.playing { AudioStatus.buffering } else { AudioStatus.playing }
+                }
+            } else {
+                s.status = AudioStatus.paused
+            }
+        }
+        if !same(old, s) {
+            self.state.set(s)
+        }
+        if unsafe { REMOTE_ID } == self.id && !device.recording() {
+            // the lock screen runs its own clock from the rate: told again when that changes,
+            // and now and then
+            let now = anim.now()
+            if old.status != s.status || old.duration != s.duration || now - self.shownAt > 5.0 {
+                self.shownAt = now
+                unsafe { platformShow(self.title, self.artist, s.duration, s.position, if s.status == AudioStatus.playing { self.rate } else { 0.0 }) }
+            }
+        }
+    }
+
+    fun remoteCommands() {
+        if unsafe { REMOTE_ID } != self.id {
+            return
+        }
+        let c = links.takeSlot(REMOTE) else { return }
+        if c == "play" {
+            self.play()
+        } else if c == "pause" {
+            self.pause()
+        } else if c == "toggle" {
+            self.toggle()
+        } else if c == "next" {
+            let _ = self.next()
+        } else if c == "previous" {
+            let _ = self.previous()
+        } else if c.startsWith("seek:") {
+            self.seek(c[5:c.count].parseDouble().ok() ?? 0.0)
+        }
+    }
+}
+
+/// A new player, with nothing loaded.
+public fun player() -> AudioPlayer {
+    let id = unsafe { NEXT_ID }
+    unsafe {
+        NEXT_ID += 1
+    }
+    AudioPlayer(state=Signal(value=AudioState()), id=id)
+}
+
+/// Tests (`device.recordOnly()`): what the platform's player of `p` reports from now on.
+public fun fakeProbe(p: AudioPlayer, phase: Int, position: Double = 0.0, duration: Double = 0.0, playing: Bool = false, waiting: Bool = false, error: String = "") {
+    if let some(n) = p.native {
+        n.fake = Probe(phase=phase, position=position, duration=duration, playing=playing, waiting=waiting, error=error)
+    }
+}
+
+/// Tests: a button of the lock screen pressed ("play", "pause", "toggle", "next",
+/// "previous", "seek:<seconds>").
+public fun fakeRemote(command: String) {
+    links.putSlot(REMOTE, command)
+}
+
+fun probeOf(n: Native) -> Probe {
+    if device.recording() {
+        return n.fake
+    }
+    if n.broken != "" {
+        return Probe(phase=2, error=n.broken)
+    }
+    unsafe { platformProbe(n) }
+}
+
+fun same(a: AudioState, b: AudioState) -> Bool {
+    a.status == b.status && a.position == b.position && a.duration == b.duration && a.live == b.live && a.rate == b.rate && a.volume == b.volume && a.index == b.index && a.count == b.count && a.error == b.error
+}
+
+fun isUrl(s: String) -> Bool = s.contains("://")
+
+// ------------------------------------------------------------------ iOS and macOS
+
+static var APPLE_READY: Bool = false
+
+@cfg("macos")
+unsafe fun apple() {
+    if !APPLE_READY {
+        oc.setup(["/System/Library/Frameworks/Foundation.framework/Foundation", "/System/Library/Frameworks/AVFoundation.framework/AVFoundation", "/System/Library/Frameworks/CoreMedia.framework/CoreMedia"])
+        APPLE_READY = true
+    }
+}
+
+/// A CMTime of `seconds` (to the microsecond), in memory: value, timescale, flags, epoch.
+@cfg("macos")
+unsafe fun cmTime(seconds: Double) -> host.Mem {
+    let m = host.Mem.alloc(24)
+    mem.ptr[Int](m.addr).write(Int(seconds * 1000000.0))
+    mem.ptr[Int32](m.addr + 8).write(Int32(1000000))
+    // kCMTimeFlags_Valid
+    mem.ptr[UInt32](m.addr + 12).write(UInt32(1))
+    mem.ptr[Int](m.addr + 16).write(0)
+    m
+}
+
+/// The seconds of the CMTime that `o` answers `name` with: -1 when it is indefinite (a
+/// stream with no end), 0 when it is not valid.
+@cfg("macos")
+unsafe fun secondsOf(o: Int, name: String) -> Double {
+    let m = host.Mem.alloc(24)
+    oc.invoke(o, oc.sel(name), [], m.addr)
+    let value = mem.ptr[Int](m.addr).read()
+    let scale = Int(mem.ptr[Int32](m.addr + 8).read())
+    let flags = Int(mem.ptr[UInt32](m.addr + 12).read())
+    if flags & 1 == 0 || scale == 0 {
+        return 0.0
+    }
+    // kCMTimeFlags_Indefinite
+    if flags & 16 != 0 {
+        return -1.0
+    }
+    Double(value) / Double(scale)
+}
+
+/// The length of a ready item: -1 when it has none, indefinite (HLS live) or not valid (a
+/// radio stream in MP3 over HTTP).
+@cfg("macos")
+unsafe fun lengthOf(item: Int) -> Double {
+    let d = secondsOf(item, "duration")
+    if d == 0.0 { -1.0 } else { d }
+}
+
+/// Sends `name` with one float argument.
+@cfg("macos")
+unsafe fun sendFloat(o: Int, name: String, v: Double) {
+    let m = host.Mem.alloc(8)
+    mem.ptr[UInt32](m.addr).write(UInt32(floatBits(v)))
+    oc.invoke(o, oc.sel(name), [m.addr], 0)
+}
+
+@cfg("macos")
+unsafe fun platformOpen(n: Native) {
+    apple()
+    let session = oc.cls("AVAudioSession")
+    if session != 0 {
+        // iOS: sound that plays with the silent switch on
+        let s = oc.send0(session, oc.sel("sharedInstance"))
+        oc.send2(s, oc.sel("setCategory:error:"), oc.nsString("AVAudioSessionCategoryPlayback"), 0)
+        oc.send2(s, oc.sel("setActive:error:"), 1, 0)
+    }
+    let url = if isUrl(n.source) {
+        oc.send1(oc.cls("NSURL"), oc.sel("URLWithString:"), oc.nsString(n.source))
+    } else {
+        oc.send1(oc.cls("NSURL"), oc.sel("fileURLWithPath:"), oc.nsString(n.source))
+    }
+    if url == 0 {
+        n.broken = "not a URL: {n.source}"
+        return
+    }
+    let item = oc.send1(oc.send0(oc.cls("AVPlayerItem"), oc.sel("alloc")), oc.sel("initWithURL:"), url)
+    if item == 0 {
+        n.broken = "cannot open {n.source}"
+        return
+    }
+    // the pitch kept at every speed, at the best quality
+    let spectral = host.sym(host.open("/System/Library/Frameworks/AVFoundation.framework/AVFoundation"), "AVAudioTimePitchAlgorithmSpectral")
+    if spectral != 0 {
+        oc.send1(item, oc.sel("setAudioTimePitchAlgorithm:"), host.word(spectral, 0))
+    }
+    let p = oc.send1(oc.send0(oc.cls("AVPlayer"), oc.sel("alloc")), oc.sel("initWithPlayerItem:"), item)
+    if p == 0 {
+        oc.send0(item, oc.sel("release"))
+        n.broken = "no player"
+        return
+    }
+    n.item = item
+    n.obj = p
+}
+
+@cfg("macos")
+unsafe fun platformProbe(n: Native) -> Probe {
+    if n.obj == 0 {
+        return Probe(phase=2, error="not opened")
+    }
+    // AVPlayerItemStatus: unknown 0, readyToPlay 1, failed 2
+    let st = oc.send0(n.item, oc.sel("status")) & 0xff
+    if st == 2 || (oc.send0(n.obj, oc.sel("status")) & 0xff) == 2 {
+        var e = oc.send0(n.item, oc.sel("error"))
+        if e == 0 {
+            e = oc.send0(n.obj, oc.sel("error"))
+        }
+        let why = if e == 0 { "cannot be played" } else { oc.fromNs(oc.send0(e, oc.sel("localizedDescription"))) }
+        return Probe(phase=2, error=why)
+    }
+    if st == 0 {
+        return Probe(phase=0)
+    }
+    // AVPlayerTimeControlStatus: paused 0, waitingToPlayAtSpecifiedRate 1, playing 2
+    let tc = oc.send0(n.obj, oc.sel("timeControlStatus")) & 0xff
+    Probe(phase=1, position=secondsOf(n.obj, "currentTime"), duration=lengthOf(n.item), playing=tc == 2, waiting=tc == 1)
+}
+
+@cfg("macos")
+unsafe fun platformPlay(n: Native, rate: Double) {
+    if n.obj != 0 {
+        // with automaticallyWaitsToMinimizeStalling (the default) it waits for enough data
+        sendFloat(n.obj, "setRate:", rate)
+    }
+}
+
+@cfg("macos")
+unsafe fun platformPause(n: Native) {
+    if n.obj != 0 {
+        oc.send0(n.obj, oc.sel("pause"))
+    }
+}
+
+@cfg("macos")
+unsafe fun platformSeek(n: Native, seconds: Double) {
+    if n.obj != 0 {
+        let t = cmTime(seconds)
+        // kCMTimeZero: to the sample, not the nearest key frame
+        let zero = cmTime(0.0)
+        oc.invoke(n.obj, oc.sel("seekToTime:toleranceBefore:toleranceAfter:"), [t.addr, zero.addr, zero.addr], 0)
+    }
+}
+
+@cfg("macos")
+unsafe fun platformVolume(n: Native, v: Double) {
+    if n.obj != 0 {
+        sendFloat(n.obj, "setVolume:", v)
+    }
+}
+
+@cfg("macos")
+unsafe fun platformClose(n: Native) {
+    if n.obj != 0 {
+        oc.send0(n.obj, oc.sel("pause"))
+        oc.send0(n.obj, oc.sel("release"))
+        oc.send0(n.item, oc.sel("release"))
+        n.obj = 0
+        n.item = 0
+    }
+}
+
+@cfg("macos")
+unsafe fun platformInCall() -> Bool = false
+
+static var REMOTE_READY: Bool = false
+static var MP: Int = 0
+
+@cfg("macos")
+unsafe fun mediaPlayer() -> Int {
+    if MP == 0 {
+        MP = host.open("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer")
+    }
+    MP
+}
+
+/// The NSString of constant `name` of MediaPlayer.framework.
+@cfg("macos")
+unsafe fun mpKey(name: String) -> Int {
+    let p = host.sym(mediaPlayer(), name)
+    if p == 0 { oc.nsString(name) } else { host.word(p, 0) }
+}
+
+@cfg("macos")
+unsafe fun remoteSay(c: String) -> Int {
+    links.putSlot(REMOTE, c)
+    oc.wake()
+    // MPRemoteCommandHandlerStatusSuccess
+    0
+}
+
+@cfg("macos")
+unsafe fun remotePlay(this: Int, cmd: Int, ev: Int) -> Int = remoteSay("play")
+
+@cfg("macos")
+unsafe fun remotePause(this: Int, cmd: Int, ev: Int) -> Int = remoteSay("pause")
+
+@cfg("macos")
+unsafe fun remoteToggle(this: Int, cmd: Int, ev: Int) -> Int = remoteSay("toggle")
+
+@cfg("macos")
+unsafe fun remoteNext(this: Int, cmd: Int, ev: Int) -> Int = remoteSay("next")
+
+@cfg("macos")
+unsafe fun remotePrevious(this: Int, cmd: Int, ev: Int) -> Int = remoteSay("previous")
+
+@cfg("macos")
+unsafe fun remoteSeek(this: Int, cmd: Int, ev: Int) -> Int = remoteSay("seek:{oc.sendD(ev, oc.sel("positionTime"))}")
+
+@cfg("macos")
+unsafe fun platformRemote() {
+    apple()
+    if mediaPlayer() == 0 || REMOTE_READY {
+        return
+    }
+    REMOTE_READY = true
+    oc.defineClass("SuraesRemote", "NSObject", [], [
+        ("play:", mem.transmute[Int](mem.fn_addr(remotePlay)), "q@:@"),
+        ("pause:", mem.transmute[Int](mem.fn_addr(remotePause)), "q@:@"),
+        ("toggle:", mem.transmute[Int](mem.fn_addr(remoteToggle)), "q@:@"),
+        ("next:", mem.transmute[Int](mem.fn_addr(remoteNext)), "q@:@"),
+        ("previous:", mem.transmute[Int](mem.fn_addr(remotePrevious)), "q@:@"),
+        ("seek:", mem.transmute[Int](mem.fn_addr(remoteSeek)), "q@:@"),
+    ])
+    // kept for good: the commands hold their targets
+    let target = oc.send0(oc.send0(oc.cls("SuraesRemote"), oc.sel("alloc")), oc.sel("init"))
+    let center = oc.send0(oc.cls("MPRemoteCommandCenter"), oc.sel("sharedCommandCenter"))
+    if center == 0 {
+        return
+    }
+    for (command, action) in [("playCommand", "play:"), ("pauseCommand", "pause:"), ("togglePlayPauseCommand", "toggle:"), ("nextTrackCommand", "next:"), ("previousTrackCommand", "previous:"), ("changePlaybackPositionCommand", "seek:")] {
+        let c = oc.send0(center, oc.sel(command))
+        if c != 0 {
+            oc.send2(c, oc.sel("addTarget:action:"), target, oc.sel(action))
+            oc.send1(c, oc.sel("setEnabled:"), 1)
+        }
+    }
+}
+
+/// An NSNumber of a double.
+@cfg("macos")
+unsafe fun numberOf(v: Double) -> Int {
+    let a = host.Mem.alloc(8)
+    mem.ptr[Double](a.addr).write(v)
+    let out = host.Mem.alloc(8)
+    oc.invoke(oc.cls("NSNumber"), oc.sel("numberWithDouble:"), [a.addr], out.addr)
+    host.word(out.addr, 0)
+}
+
+@cfg("macos")
+unsafe fun platformShow(title: String, artist: String, duration: Double, position: Double, rate: Double) {
+    if mediaPlayer() == 0 {
+        return
+    }
+    let center = oc.send0(oc.cls("MPNowPlayingInfoCenter"), oc.sel("defaultCenter"))
+    if center == 0 {
+        return
+    }
+    let d = oc.send0(oc.cls("NSMutableDictionary"), oc.sel("dictionary"))
+    oc.send2(d, oc.sel("setObject:forKey:"), oc.nsString(title), mpKey("MPMediaItemPropertyTitle"))
+    if artist != "" {
+        oc.send2(d, oc.sel("setObject:forKey:"), oc.nsString(artist), mpKey("MPMediaItemPropertyArtist"))
+    }
+    if duration > 0.0 {
+        oc.send2(d, oc.sel("setObject:forKey:"), numberOf(duration), mpKey("MPMediaItemPropertyPlaybackDuration"))
+    }
+    oc.send2(d, oc.sel("setObject:forKey:"), numberOf(position), mpKey("MPNowPlayingInfoPropertyElapsedPlaybackTime"))
+    oc.send2(d, oc.sel("setObject:forKey:"), numberOf(rate), mpKey("MPNowPlayingInfoPropertyPlaybackRate"))
+    oc.send1(center, oc.sel("setNowPlayingInfo:"), d)
+}
+
+@cfg("macos")
+unsafe fun platformClearRemote() {
+    if mediaPlayer() == 0 {
+        return
+    }
+    let center = oc.send0(oc.cls("MPNowPlayingInfoCenter"), oc.sel("defaultCenter"))
+    if center != 0 {
+        oc.send1(center, oc.sel("setNowPlayingInfo:"), 0)
+    }
+}
+
+// ------------------------------------------------------------------ Android
+
+@extern("suraes_thread_attach")
+unsafe fun suraesAttach()
+
+@extern("free")
+unsafe fun freeAddr(p: Int)
+
+// the words of the block a prepare thread gets
+const W_VM = 0
+const W_PLAYER = 1
+const W_PREPARE = 2
+const W_RELEASE = 3
+const W_TO_STRING = 4
+const W_PREP = 5
+// a global reference to the URL as a Java string, for the check of an http(s) source
+const W_URL = 6
+
+// java.net classes and methods for that check, looked up once on the UI thread
+static var URL_CLASS: Int = 0
+static var URL_NEW: Int = 0
+static var URL_OPEN: Int = 0
+static var CONN_PROPERTY: Int = 0
+static var CONN_CONNECT_TIMEOUT: Int = 0
+static var CONN_READ_TIMEOUT: Int = 0
+static var CONN_CODE: Int = 0
+static var CONN_CLOSE: Int = 0
+
+static var AUDIO_MANAGER: Int = 0
+
+/// The activity, with the JNI environment set; 0 when the app is not running.
+@cfg("android")
+unsafe fun act() -> Int {
+    let a = android.activity()
+    if a == 0 {
+        return 0
+    }
+    jni.setEnv(host.word(a, 2))
+    host.word(a, 3)
+}
+
+@cfg("android")
+unsafe fun mpClass() -> Int = jni.findClass("android/media/MediaPlayer")
+
+@cfg("android")
+unsafe fun platformOpen(n: Native) {
+    if act() == 0 {
+        n.broken = "the app is not running"
+        return
+    }
+    jni.pushFrame()
+    let c = mpClass()
+    let p = if c == 0 { 0 } else { jni.newObject(c, jni.method(c, "<init>", "()V"), []) }
+    if p == 0 || jni.failed() {
+        n.broken = "no MediaPlayer"
+        jni.popFrame()
+        return
+    }
+    let g = jni.globalRef(p)
+    // AudioManager.STREAM_MUSIC
+    jni.callVoid(g, jni.method(c, "setAudioStreamType", "(I)V"), [3])
+    let _ = jni.failed()
+    jni.callVoid(g, jni.method(c, "setDataSource", "(Ljava/lang/String;)V"), [jni.newString(n.source)])
+    if jni.failed() {
+        jni.callVoid(g, jni.method(c, "release", "()V"), [])
+        let _ = jni.failed()
+        dropGlobal(g)
+        n.broken = "cannot open {n.source}"
+        jni.popFrame()
+        return
+    }
+    n.obj = g
+    // prepare() waits for the start of the stream and throws when it cannot be played: on a
+    // thread of its own, so the UI does not wait and an error is an error (prepareAsync tells
+    // of one only to a listener, which is Java code)
+    let blk = mem.transmute[Int](host.cCalloc(8, 8))
+    let put = { i: Int, v: Int -> unsafe { mem.ptr[Int](blk + 8 * i).write(v) } }
+    put(W_VM, host.word(android.activity(), 1))
+    put(W_PLAYER, g)
+    put(W_PREPARE, jni.method(c, "prepare", "()V"))
+    put(W_RELEASE, jni.method(c, "release", "()V"))
+    put(W_TO_STRING, jni.method(jni.findClass("java/lang/Object"), "toString", "()Ljava/lang/String;"))
+    let l: [Mutex[Prep]] = [n.prep]
+    put(W_PREP, host.pin(mem.transmute[Int](l)))
+    if (n.source.startsWith("http://") || n.source.startsWith("https://")) && httpClasses() {
+        put(W_URL, jni.globalRef(jni.newString(n.source)))
+    }
+    jni.popFrame()
+    let libc = host.open("libc.so")
+    let tid = host.cCalloc(1, 8)
+    let r = mem.call[Int](host.sym(libc, "pthread_create"), mem.transmute[Int](tid), 0, mem.transmute[Int](mem.fn_addr(prepareThread)), blk) & 0xffffffff
+    let thread = host.word(mem.transmute[Int](tid), 0)
+    host.cFree(tid)
+    if r != 0 {
+        n.prep.with { inout x ->
+            x.state = 2
+            x.error = "no thread to prepare the player"
+        }
+    } else {
+        let _ = mem.call[Int](host.sym(libc, "pthread_detach"), thread)
+    }
+}
+
+@cfg("android")
+unsafe fun dropGlobal(g: Int) {
+    let env = host.word(android.activity(), 2)
+    mem.call[Int](host.word(host.word(env, 0), 22), env, g)
+}
+
+/// The thread that prepares one player: JNI through its own environment.
+@cfg("android")
+fun prepareThread(blk: Int) -> Int {
+    unsafe {
+        suraesAttach()
+        let word = { i: Int -> unsafe { host.word(blk, i) } }
+        let vm = word(W_VM)
+        let prep = mem.transmute[[Mutex[Prep]]](word(W_PREP))[0]
+        let out = mem.transmute[Int](host.cCalloc(2, 8))
+        // AttachCurrentThread (JNIInvokeInterface 4)
+        let rc = mem.call[Int](host.word(host.word(vm, 0), 4), vm, out, 0) & 0xffffffff
+        let env = host.word(out, 0)
+        if rc != 0 || env == 0 {
+            prep.with { inout x ->
+                if x.state == 0 {
+                    x.state = 2
+                    x.error = "no Java thread"
+                }
+            }
+            return 0
+        }
+        let f = { i: Int -> unsafe { host.word(host.word(env, 0), i) } }
+        let none = out + 8
+        let player = word(W_PLAYER)
+        // the server is asked first: MediaPlayer tries again and again on an HTTP error, and
+        // says so only after most of a minute
+        var why = if word(W_URL) != 0 { httpCheck(env, word(W_URL), word(W_TO_STRING)) } else { "" }
+        if why == "" {
+            // CallVoidMethodA 63
+            mem.call[Int](f(63), env, player, word(W_PREPARE), none)
+            why = thrown(env, word(W_TO_STRING))
+        }
+        let closed = prep.with { inout x ->
+            if x.state == 3 {
+                true
+            } else {
+                x.state = if why == "" { 1 } else { 2 }
+                x.error = why
+                false
+            }
+        }
+        if closed {
+            // closed while it was prepared: released here (DeleteGlobalRef 22)
+            mem.call[Int](f(63), env, player, word(W_RELEASE), none)
+            mem.call[Int](f(17), env)
+            mem.call[Int](f(22), env, player)
+        }
+        // DetachCurrentThread (JNIInvokeInterface 5)
+        mem.call[Int](host.word(host.word(vm, 0), 5), vm)
+        freeAddr(out)
+        freeAddr(blk)
+    }
+    0
+}
+
+/// The Java exception waiting on `env`, as its text (cleared); "" when there is none.
+@cfg("android")
+unsafe fun thrown(env: Int, toString: Int) -> String {
+    let f = { i: Int -> unsafe { host.word(host.word(env, 0), i) } }
+    // ExceptionCheck 228
+    if mem.call[Int](f(228), env) & 255 == 0 {
+        return ""
+    }
+    // ExceptionOccurred 15, ExceptionClear 17, CallObjectMethodA 36
+    let t = mem.call[Int](f(15), env)
+    mem.call[Int](f(17), env)
+    let none = mem.transmute[Int](host.cCalloc(1, 8))
+    let s = mem.call[Int](f(36), env, t, toString, none)
+    freeAddr(none)
+    mem.call[Int](f(17), env)
+    var why = "cannot be played"
+    if s != 0 {
+        // GetStringUTFChars 169, ReleaseStringUTFChars 170, DeleteLocalRef 23
+        let chars = mem.call[Int](f(169), env, s, 0)
+        if chars != 0 {
+            why = host.ctext(chars)
+            mem.call[Int](f(170), env, s, chars)
+        }
+        mem.call[Int](f(23), env, s)
+    }
+    mem.call[Int](f(23), env, t)
+    why
+}
+
+/// Looks up what the check of an http(s) source calls; false if any is missing.
+@cfg("android")
+unsafe fun httpClasses() -> Bool {
+    if URL_CLASS == 0 {
+        let u = jni.findClass("java/net/URL")
+        let uc = jni.findClass("java/net/URLConnection")
+        let hc = jni.findClass("java/net/HttpURLConnection")
+        if u == 0 || uc == 0 || hc == 0 {
+            return false
+        }
+        URL_NEW = jni.method(u, "<init>", "(Ljava/lang/String;)V")
+        URL_OPEN = jni.method(u, "openConnection", "()Ljava/net/URLConnection;")
+        CONN_PROPERTY = jni.method(uc, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V")
+        CONN_CONNECT_TIMEOUT = jni.method(uc, "setConnectTimeout", "(I)V")
+        CONN_READ_TIMEOUT = jni.method(uc, "setReadTimeout", "(I)V")
+        CONN_CODE = jni.method(hc, "getResponseCode", "()I")
+        CONN_CLOSE = jni.method(hc, "disconnect", "()V")
+        let _ = jni.failed()
+        URL_CLASS = jni.globalRef(u)
+    }
+    true
+}
+
+/// Asks the server for the first byte of `url` (redirects followed): "" when it answers with
+/// the sound, else why not ("HTTP 404", or the exception: no network, a bad certificate).
+@cfg("android")
+unsafe fun httpCheck(env: Int, url: Int, toString: Int) -> String {
+    let f = { i: Int -> unsafe { host.word(host.word(env, 0), i) } }
+    let args = mem.transmute[Int](host.cCalloc(4, 8))
+    let arg = { i: Int, v: Int -> unsafe { mem.ptr[Int](args + 8 * i).write(v) } }
+    var why = ""
+    arg(0, url)
+    // NewObjectA 30
+    let u = mem.call[Int](f(30), env, URL_CLASS, URL_NEW, args)
+    why = thrown(env, toString)
+    var conn = 0
+    if why == "" {
+        conn = mem.call[Int](f(36), env, u, URL_OPEN, args)
+        why = thrown(env, toString)
+    }
+    if why == "" && conn != 0 {
+        // NewStringUTF 167
+        let k = host.cstr("Range")
+        let v = host.cstr("bytes=0-0")
+        let ks = mem.call[Int](f(167), env, mem.transmute[Int](k))
+        let vs = mem.call[Int](f(167), env, mem.transmute[Int](v))
+        host.cFree(k)
+        host.cFree(v)
+        arg(0, ks)
+        arg(1, vs)
+        mem.call[Int](f(63), env, conn, CONN_PROPERTY, args)
+        arg(0, 15000)
+        mem.call[Int](f(63), env, conn, CONN_CONNECT_TIMEOUT, args)
+        mem.call[Int](f(63), env, conn, CONN_READ_TIMEOUT, args)
+        let _ = thrown(env, toString)
+        // CallIntMethodA 51
+        let code = mem.call[Int](f(51), env, conn, CONN_CODE, args) & 0xffffffff
+        why = thrown(env, toString)
+        if why == "" && code >= 400 {
+            why = "HTTP {code}"
+        }
+        mem.call[Int](f(63), env, conn, CONN_CLOSE, args)
+        let _ = thrown(env, toString)
+        mem.call[Int](f(23), env, ks)
+        mem.call[Int](f(23), env, vs)
+    }
+    if conn != 0 {
+        mem.call[Int](f(23), env, conn)
+    }
+    if u != 0 {
+        mem.call[Int](f(23), env, u)
+    }
+    // DeleteGlobalRef 22
+    mem.call[Int](f(22), env, url)
+    freeAddr(args)
+    why
+}
+
+@cfg("android")
+unsafe fun platformProbe(n: Native) -> Probe {
+    let (state, error) = n.prep.with { inout x -> (x.state, x.error) }
+    if state == 0 {
+        return Probe(phase=0)
+    }
+    if state == 2 {
+        return Probe(phase=2, error=error)
+    }
+    if n.obj == 0 || act() == 0 {
+        return Probe(phase=2, error="not opened")
+    }
+    jni.pushFrame()
+    let c = mpClass()
+    let d = jni.callInt(n.obj, jni.method(c, "getDuration", "()I"), [])
+    let pos = jni.callInt(n.obj, jni.method(c, "getCurrentPosition", "()I"), [])
+    let playing = jni.callBool(n.obj, jni.method(c, "isPlaying", "()Z"), [])
+    let thrown = jni.failed()
+    jni.popFrame()
+    if n.length == 0.0 {
+        // a stream with no end answers -1
+        n.length = if d <= 0 { -1.0 } else { Double(d) / 1000.0 }
+    } else if n.length > 0.0 && d == 0 || thrown {
+        // in its error state a player answers 0 (and logs that it was asked)
+        return Probe(phase=2, error="playing stopped")
+    }
+    let p = Double(pos) / 1000.0
+    let now = anim.now()
+    if p != n.lastPos || !playing {
+        n.lastPos = p
+        n.movedAt = now
+    }
+    // MediaPlayer says it plays while it waits for the stream: a position that stands still
+    Probe(phase=1, position=p, duration=n.length, playing=playing, waiting=playing && now - n.movedAt > 0.6)
+}
+
+@cfg("android")
+unsafe fun platformPlay(n: Native, rate: Double) {
+    if n.obj == 0 || act() == 0 {
+        return
+    }
+    jni.pushFrame()
+    let c = mpClass()
+    // audio focus: other apps' sound pauses (AudioManager.STREAM_MUSIC 3, AUDIOFOCUS_GAIN 1)
+    let am = audioManager()
+    if am != 0 {
+        let amc = jni.findClass("android/media/AudioManager")
+        let _ = jni.callInt(am, jni.method(amc, "requestAudioFocus", "(Landroid/media/AudioManager$OnAudioFocusChangeListener;II)I"), [0, 3, 1])
+        let _ = jni.failed()
+    }
+    // setting the speed starts a paused player, so it is set only here (API 23)
+    let params = jni.callObject(n.obj, jni.method(c, "getPlaybackParams", "()Landroid/media/PlaybackParams;"), [])
+    if params != 0 && !jni.failed() {
+        let pc = jni.findClass("android/media/PlaybackParams")
+        let p2 = jni.callObject(params, jni.method(pc, "setSpeed", "(F)Landroid/media/PlaybackParams;"), [floatBits(rate)])
+        if p2 != 0 && !jni.failed() {
+            jni.callVoid(n.obj, jni.method(c, "setPlaybackParams", "(Landroid/media/PlaybackParams;)V"), [p2])
+        }
+    }
+    let _ = jni.failed()
+    jni.callVoid(n.obj, jni.method(c, "start", "()V"), [])
+    let _ = jni.failed()
+    n.movedAt = anim.now()
+    jni.popFrame()
+}
+
+@cfg("android")
+unsafe fun audioManager() -> Int {
+    if AUDIO_MANAGER == 0 {
+        let a = act()
+        if a == 0 {
+            return 0
+        }
+        let ctx = jni.findClass("android/content/Context")
+        let am = jni.callObject(a, jni.method(ctx, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"), [jni.newString("audio")])
+        if am != 0 && !jni.failed() {
+            AUDIO_MANAGER = jni.globalRef(am)
+        }
+    }
+    AUDIO_MANAGER
+}
+
+@cfg("android")
+unsafe fun platformPause(n: Native) {
+    if n.obj == 0 || act() == 0 {
+        return
+    }
+    jni.callVoid(n.obj, jni.method(mpClass(), "pause", "()V"), [])
+    let _ = jni.failed()
+}
+
+@cfg("android")
+unsafe fun platformSeek(n: Native, seconds: Double) {
+    if n.obj == 0 || act() == 0 {
+        return
+    }
+    jni.callVoid(n.obj, jni.method(mpClass(), "seekTo", "(I)V"), [Int(seconds * 1000.0)])
+    let _ = jni.failed()
+}
+
+@cfg("android")
+unsafe fun platformVolume(n: Native, v: Double) {
+    if n.obj == 0 || act() == 0 {
+        return
+    }
+    jni.callVoid(n.obj, jni.method(mpClass(), "setVolume", "(FF)V"), [floatBits(v), floatBits(v)])
+    let _ = jni.failed()
+}
+
+@cfg("android")
+unsafe fun platformClose(n: Native) {
+    if n.obj == 0 {
+        return
+    }
+    let working = n.prep.with { inout x ->
+        if x.state == 0 {
+            x.state = 3
+            true
+        } else {
+            false
+        }
+    }
+    // a thread still preparing it releases it when it is done
+    if !working && act() != 0 {
+        let c = mpClass()
+        jni.callVoid(n.obj, jni.method(c, "release", "()V"), [])
+        let _ = jni.failed()
+        dropGlobal(n.obj)
+    }
+    n.obj = 0
+}
+
+/// Whether a call (or a ringing phone) has the sound: AudioManager's mode.
+@cfg("android")
+unsafe fun platformInCall() -> Bool {
+    let am = audioManager()
+    if am == 0 {
+        return false
+    }
+    let mode = jni.callInt(am, jni.method(jni.findClass("android/media/AudioManager"), "getMode", "()I"), [])
+    let _ = jni.failed()
+    // MODE_RINGTONE 1, MODE_IN_CALL 2, MODE_IN_COMMUNICATION 3, MODE_CALL_SCREENING 4
+    mode >= 1 && mode <= 4
+}
+
+@cfg("android")
+unsafe fun platformRemote() {}
+
+@cfg("android")
+unsafe fun platformShow(title: String, artist: String, duration: Double, position: Double, rate: Double) {}
+
+@cfg("android")
+unsafe fun platformClearRemote() {}
+
+// ------------------------------------------------------------------ elsewhere
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformOpen(n: Native) {
+    n.broken = "no audio player on this system"
+}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformProbe(n: Native) -> Probe = Probe(phase=2, error="no audio player on this system")
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformPlay(n: Native, rate: Double) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformPause(n: Native) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformSeek(n: Native, seconds: Double) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformVolume(n: Native, v: Double) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformClose(n: Native) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformInCall() -> Bool = false
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformRemote() {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformShow(title: String, artist: String, duration: Double, position: Double, rate: Double) {}
+
+@cfg("!macos")
+@cfg("!android")
+unsafe fun platformClearRemote() {}

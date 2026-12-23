@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **An audio player for streams and files (alterians S-09): `ui.audioPlayer()`.** An
+  `AudioPlayer` loads a file path or an `https://` URL, or a queue that goes on by itself. It
+  plays, pauses, seeks, skips, changes speed (0.5 to 2, the pitch kept) and volume. Its
+  `state` is a signal the UI reads: loading, playing, paused, buffering, ended or failed (with
+  the reason), the position and the length, and whether it is a live stream. `nowPlaying(title,
+  artist:)` shows it on the lock screen and in the Control Centre of iOS and macOS, and their
+  buttons (play, pause, next, previous, a position dragged) work the player. No Swift, Kotlin
+  or Java: a timer on the UI thread reads the platform's player a few times a second.
+  - iOS and macOS use `AVPlayer`. On iOS the audio session is set to playback, so the silent
+    switch does not mute it, and a call pauses it.
+  - Android uses `MediaPlayer`, prepared on a thread of its own, so that a stream that cannot
+    play is an error and not a wait without end. That thread first asks the server for one
+    byte, because MediaPlayer keeps trying again on an HTTP error and gives up only after
+    about 50 seconds; now a 404 fails in under 3 seconds. The player asks for audio focus and
+    pauses when a call starts (the phone's mode is read, since a focus listener is Java code).
+    "Buffering" is a playing position that stands still for 0.6 s.
+  - Verified 23 December 2026:
+    - `tests/audio_test.sur`: four headless tests of the queue, the ends, failures, limits,
+      seeks and the lock-screen buttons.
+    - `examples/audio-check` (15 checks against the platform's player): files it writes, a
+      file that is not sound, a missing file, a 6-minute MP3 over HTTPS with a seek to 200 s,
+      an HTTPS 404, a redirect to a 403, a live radio stream, a queue, the lock screen's
+      pause, closing a player while it loads, speed 2, pause holding the position.
+    - All 15 pass on the iOS simulator and on the Android API 36 emulator, with no JNI
+      errors. The API 34 emulator passed the 14 checks that came before the lock-screen one.
+  - The gallery has an "Audio" screen: a 6-minute MP3 over HTTPS with a position slider,
+    ±15 s, play/pause and three speeds. It compiles; nobody has looked at it on a screen.
+  - Not verified: a phone; a real call; the lock screen as it looks (the buttons were tried
+    only through the same slot they use); macOS run by hand (it builds; the check app was not
+    run, so that no window or sound appears); playing on in the background.
+
 - **Mixed directions in rich text (W10, WP-22): bidi across the spans of `richText`.** A
   rich text with right-to-left characters, or in views laid out from the right, is put in
   order line by line: the spans are joined into paragraphs, the bidi algorithm gives each
