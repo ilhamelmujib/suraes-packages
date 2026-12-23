@@ -1,0 +1,619 @@
+//! Wayland from suraes, with no generated code: `libwayland-client` is opened with dlopen, the
+//! requests are made through `wl_proxy_marshal_flags`, the events come to listener tables of
+//! suraes functions. The core protocol's interfaces (`wl_surface_interface` and the others) are
+//! symbols of the library; the interfaces of the extension protocols (`xdg-shell`, the
+//! viewporter, fractional scale, cursor shapes, window decorations) are built here, in memory, in
+//! the shape the library reads (`struct wl_interface` and `struct wl_message`): a name, a
+//! version, and for each request and event its name, its signature and the interfaces of its
+//! object arguments. Used by `linux`; the clipboard (`wl_data_device`) is here too, so that
+//! `clipboard` can reach it without the window.
+import host
+import std.net
+import std.unsafe as mem
+
+// ------------------------------------------------------------------ the C library
+
+@extern("memfd_create")
+unsafe fun cMemfdCreate(name: *UInt8, flags: Int) -> Int32
+
+@extern("ftruncate")
+unsafe fun cFtruncate(fd: Int, size: Int) -> Int32
+
+@extern("mmap")
+unsafe fun cMmap(addr: Int, len: Int, prot: Int, flags: Int, fd: Int, off: Int) -> Int
+
+@extern("munmap")
+unsafe fun cMunmap(addr: Int, len: Int) -> Int32
+
+@extern("close")
+unsafe fun cClose(fd: Int) -> Int32
+
+@extern("pipe2")
+unsafe fun cPipe2(fds: *UInt8, flags: Int) -> Int32
+
+@extern("read")
+unsafe fun cRead(fd: Int, buf: Int, n: Int) -> Int
+
+@extern("write")
+unsafe fun cWrite(fd: Int, buf: Int, n: Int) -> Int
+
+@extern("poll")
+unsafe fun cPoll(fds: Int, n: Int, timeout: Int) -> Int32
+
+@extern("eventfd")
+unsafe fun cEventfd(init: Int, flags: Int) -> Int32
+
+/// The signed 32-bit number in the low half of `v` (what a C `int` argument or result carries;
+/// the upper half of its register is not defined).
+public fun s32(v: Int) -> Int {
+    let x = v & 0xffffffff
+    if x >= 0x80000000 { x - 0x100000000 } else { x }
+}
+
+/// A `wl_fixed_t` (24.8 fixed point) as a number.
+public fun fixed(v: Int) -> Double = Double(s32(v)) / 256.0
+
+/// Shared memory of `size` bytes: its file descriptor (-1 if it could not be made) and address.
+public unsafe fun sharedMemory(size: Int) -> (Int, Int) {
+    let name = host.cstr("suraes-ui")
+    // MFD_CLOEXEC
+    let fd = Int(cMemfdCreate(name, 1))
+    host.cFree(name)
+    if fd < 0 {
+        return (-1, 0)
+    }
+    if Int(cFtruncate(fd, size)) != 0 {
+        let _ = cClose(fd)
+        return (-1, 0)
+    }
+    // PROT_READ | PROT_WRITE, MAP_SHARED
+    let p = cMmap(0, size, 3, 1, fd, 0)
+    if p == -1 {
+        let _ = cClose(fd)
+        return (-1, 0)
+    }
+    (fd, p)
+}
+
+/// A file (the keymap the compositor sends) mapped for reading: its address, 0 if it cannot be.
+public unsafe fun mapFile(fd: Int, size: Int) -> Int {
+    // PROT_READ, MAP_PRIVATE
+    let p = cMmap(0, size, 1, 2, fd, 0)
+    if p == -1 { 0 } else { p }
+}
+
+public unsafe fun unmap(addr: Int, size: Int) {
+    let _ = cMunmap(addr, size)
+}
+
+public unsafe fun closeFd(fd: Int) {
+    let _ = cClose(fd)
+}
+
+/// A pipe, as (read end, write end); the read end is not blocking.
+public unsafe fun makePipe() -> (Int, Int) {
+    let m = host.Mem.alloc(8)
+    // O_CLOEXEC
+    if Int(cPipe2(mem.ptr[UInt8](m.addr), 0x80000)) != 0 {
+        return (-1, -1)
+    }
+    (host.int32At(m.addr, 0), host.int32At(m.addr, 4))
+}
+
+/// An eventfd that another thread may write to wake `poll`.
+public unsafe fun makeEventfd() -> Int {
+    // EFD_CLOEXEC | EFD_NONBLOCK
+    Int(cEventfd(0, 0x80000 | 0x800))
+}
+
+public unsafe fun signalFd(fd: Int) {
+    let m = host.Mem.alloc(8)
+    mem.ptr[Int](m.addr).write(1)
+    let _ = cWrite(fd, m.addr, 8)
+}
+
+public unsafe fun drainFd(fd: Int) {
+    let m = host.Mem.alloc(8)
+    let _ = cRead(fd, m.addr, 8)
+}
+
+/// Waits up to `ms` (-1: for ever) until one of `fds` can be read; the bit i of the answer is
+/// set when `fds[i]` can.
+public unsafe fun waitReadable(fds: [Int], ms: Int) -> Int {
+    let n = fds.count
+    let m = host.Mem.alloc(8 * n + 8)
+    var i = 0
+    while i < n {
+        mem.ptr[Int32](m.addr + 8 * i).write(Int32(fds[i]))
+        // POLLIN
+        mem.ptr[Int32](m.addr + 8 * i + 4).write(Int32(1))
+        i += 1
+    }
+    let r = Int(cPoll(m.addr, n, ms))
+    var bits = 0
+    if r > 0 {
+        i = 0
+        while i < n {
+            // POLLIN, POLLERR, POLLHUP
+            let re = Int(mem.ptr[Int32](m.addr + 8 * i + 6).read()) & 0xffff
+            if (re & 0x19) != 0 {
+                bits = bits | (1 << i)
+            }
+            i += 1
+        }
+    }
+    bits
+}
+
+/// Reads what is on `fd` until it ends, waiting at most `ms` milliseconds for each piece; at
+/// most `limit` bytes.
+public unsafe fun readAll(fd: Int, ms: Int, limit: Int) -> [UInt8] {
+    var out: [UInt8] = []
+    let buf = host.Mem.alloc(4096)
+    while out.count < limit {
+        let got = waitReadable([fd], ms)
+        if got == 0 {
+            break
+        }
+        let n = cRead(fd, buf.addr, 4096)
+        if n <= 0 {
+            break
+        }
+        var i = 0
+        while i < n {
+            out.push(mem.ptr[UInt8](buf.addr + i).read())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Writes all of `data` to `fd` (a pipe, from a program that reads it).
+public unsafe fun writeAll(fd: Int, data: [UInt8]) {
+    let m = host.Mem.alloc(data.count + 1)
+    var i = 0
+    for b in data {
+        mem.ptr[UInt8](m.addr + i).write(b)
+        i += 1
+    }
+    var done = 0
+    while done < data.count {
+        let n = cWrite(fd, m.addr + done, data.count - done)
+        if n <= 0 {
+            break
+        }
+        done += n
+    }
+}
+
+// ------------------------------------------------------------------ the library
+
+static var LIB: Int = 0
+static var CURSOR_LIB: Int = 0
+static var LIB_TRIED: Int = 0
+
+/// `libwayland-client` (0 if there is none).
+public unsafe fun lib() -> Int {
+    if LIB_TRIED == 0 {
+        LIB_TRIED = 1
+        LIB = host.open("libwayland-client.so.0")
+    }
+    LIB
+}
+
+/// A function of the library.
+public unsafe fun sym(name: String) -> Int = host.sym(lib(), name)
+
+/// Connects to the compositor named by WAYLAND_DISPLAY (in XDG_RUNTIME_DIR): the `wl_display`,
+/// 0 if there is none.
+public unsafe fun connect() -> Int {
+    if lib() == 0 {
+        return 0
+    }
+    mem.call[Int](sym("wl_display_connect"), 0)
+}
+
+// ------------------------------------------------------------------ interfaces
+
+/// What is kept for the whole run: the interfaces built here and what the compositor offers.
+class Reg {
+    names: [String] = []
+    ptrs: [Int] = []
+    globals: [Global] = []
+}
+
+typealias Regs = [Reg]
+
+static var REG: Int = 0
+
+unsafe fun reg() -> Reg {
+    if REG == 0 {
+        let l: Regs = [Reg()]
+        // the static takes over the list's one reference
+        REG = mem.transmute[Int](l)
+    }
+    let l = mem.transmute[Regs](host.pin(REG))
+    l[0]
+}
+
+/// The `wl_interface` called `name`: one built here, or the library's.
+public unsafe fun iface(name: String) -> Int {
+    if name == "" {
+        return 0
+    }
+    let r = reg()
+    var i = 0
+    while i < r.names.count {
+        if r.names[i] == name {
+            return r.ptrs[i]
+        }
+        i += 1
+    }
+    host.sym(lib(), "{name}_interface")
+}
+
+/// Makes room for the interfaces `list`, so that they can refer to each other.
+public unsafe fun declare(list: [String]) {
+    let r = reg()
+    for n in list {
+        // name, version, method_count, methods, event_count, events
+        let p = mem.transmute[Int](host.cCalloc(1, 40))
+        mem.ptr[Int](p).write(mem.transmute[Int](host.cstr(n)))
+        r.names.push(n)
+        r.ptrs.push(p)
+    }
+}
+
+/// How many arguments a signature has: the letters, not the version digits or `?`.
+fun argCount(sig: String) -> Int {
+    var n = 0
+    for c in sig.chars() {
+        if c != '?' && !(c >= '0' && c <= '9') {
+            n += 1
+        }
+    }
+    n
+}
+
+/// An array of messages: each as "name|signature|interface,interface" (the interfaces of the
+/// arguments, empty for the others).
+unsafe fun messages(list: [String]) -> Int {
+    let a = mem.transmute[Int](host.cCalloc(list.count + 1, 24))
+    var i = 0
+    while i < list.count {
+        let parts = list[i].split("|")
+        let sig = parts[1]
+        let n = argCount(sig)
+        let types = mem.transmute[Int](host.cCalloc(n + 1, 8))
+        let kinds = if parts.count > 2 && parts[2] != "" { parts[2].split(",") } else { [] }
+        var k = 0
+        while k < kinds.count && k < n {
+            mem.ptr[Int](types + 8 * k).write(iface(kinds[k]))
+            k += 1
+        }
+        mem.ptr[Int](a + 24 * i).write(mem.transmute[Int](host.cstr(parts[0])))
+        mem.ptr[Int](a + 24 * i + 8).write(mem.transmute[Int](host.cstr(sig)))
+        mem.ptr[Int](a + 24 * i + 16).write(types)
+        i += 1
+    }
+    a
+}
+
+public unsafe fun fill(name: String, version: Int, methods: [String], events: [String]) {
+    let p = iface(name)
+    mem.ptr[Int32](p + 8).write(Int32(version))
+    mem.ptr[Int32](p + 12).write(Int32(methods.count))
+    mem.ptr[Int](p + 16).write(messages(methods))
+    mem.ptr[Int32](p + 24).write(Int32(events.count))
+    mem.ptr[Int](p + 32).write(messages(events))
+}
+
+static var DEFINED: Int = 0
+
+/// Builds the interfaces of the extension protocols (once): xdg-shell, viewporter, fractional
+/// scale, cursor shape, xdg-decoration, text-input v3. The requests and events are in the order
+/// the protocol files give them: that order is what makes the opcodes.
+public unsafe fun defineProtocols() {
+    if DEFINED != 0 {
+        return
+    }
+    DEFINED = 1
+    declare([
+        "xdg_wm_base", "xdg_positioner", "xdg_surface", "xdg_toplevel", "xdg_popup",
+        "wp_viewporter", "wp_viewport",
+        "wp_fractional_scale_manager_v1", "wp_fractional_scale_v1",
+        "wp_cursor_shape_manager_v1", "wp_cursor_shape_device_v1",
+        "zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1",
+        "zwp_text_input_manager_v3", "zwp_text_input_v3",
+    ])
+    fill("xdg_wm_base", 6, ["destroy|", "create_positioner|n|xdg_positioner", "get_xdg_surface|no|xdg_surface,wl_surface", "pong|u"], ["ping|u"])
+    fill("xdg_positioner", 6, ["destroy|", "set_size|ii", "set_anchor_rect|iiii", "set_anchor|u", "set_gravity|u", "set_constraint_adjustment|u", "set_offset|ii", "set_reactive|3", "set_parent_size|3ii", "set_parent_configure|3u"], [])
+    fill("xdg_surface", 6, ["destroy|", "get_toplevel|n|xdg_toplevel", "get_popup|n?oo|xdg_popup,xdg_surface,xdg_positioner", "set_window_geometry|iiii", "ack_configure|u"], ["configure|u"])
+    fill("xdg_toplevel", 6, [
+        "destroy|", "set_parent|?o|xdg_toplevel", "set_title|s", "set_app_id|s", "show_window_menu|ouii|wl_seat", "move|ou|wl_seat", "resize|ouu|wl_seat",
+        "set_max_size|ii", "set_min_size|ii", "set_maximized|", "unset_maximized|", "set_fullscreen|?o|wl_output", "unset_fullscreen|", "set_minimized|",
+    ], ["configure|iia", "close|", "configure_bounds|4ii", "wm_capabilities|5a"])
+    fill("xdg_popup", 6, ["destroy|", "grab|ou|wl_seat", "reposition|3ou|xdg_positioner"], ["configure|iiii", "popup_done|", "repositioned|3u"])
+    fill("wp_viewporter", 1, ["destroy|", "get_viewport|no|wp_viewport,wl_surface"], [])
+    fill("wp_viewport", 1, ["destroy|", "set_source|ffff", "set_destination|ii"], [])
+    fill("wp_fractional_scale_manager_v1", 1, ["destroy|", "get_fractional_scale|no|wp_fractional_scale_v1,wl_surface"], [])
+    fill("wp_fractional_scale_v1", 1, ["destroy|"], ["preferred_scale|u"])
+    fill("wp_cursor_shape_manager_v1", 1, ["destroy|", "get_pointer|no|wp_cursor_shape_device_v1,wl_pointer", "get_tablet_tool_v2|no|wp_cursor_shape_device_v1,"], [])
+    fill("wp_cursor_shape_device_v1", 1, ["destroy|", "set_shape|uu"], [])
+    fill("zxdg_decoration_manager_v1", 1, ["destroy|", "get_toplevel_decoration|no|zxdg_toplevel_decoration_v1,xdg_toplevel"], [])
+    fill("zxdg_toplevel_decoration_v1", 1, ["destroy|", "set_mode|u", "unset_mode|"], ["configure|u"])
+    fill("zwp_text_input_manager_v3", 1, ["destroy|", "get_text_input|no|zwp_text_input_v3,wl_seat"], [])
+    fill("zwp_text_input_v3", 1, [
+        "destroy|", "enable|", "disable|", "set_surrounding_text|sii", "set_text_change_cause|u", "set_content_type|uu", "set_cursor_rectangle|iiii", "commit|",
+    ], ["enter|o|wl_surface", "leave|o|wl_surface", "preedit_string|?sii", "commit_string|?s", "delete_surrounding_text|uu", "done|u"])
+}
+
+// ------------------------------------------------------------------ requests
+
+/// Sends request `op` of `proxy` (a request that makes no object). `a` to `f` are its arguments:
+/// numbers, object pointers, string pointers or file descriptors, in the order of the
+/// signature; the unused ones are ignored by the library. `flags` 1 destroys the proxy.
+public unsafe fun req(proxy: Int, op: Int, a: Int = 0, b: Int = 0, c: Int = 0, d: Int = 0, e: Int = 0, f: Int = 0) {
+    let _ = mem.call[Int](sym("wl_proxy_marshal_flags"), proxy, op, 0, version(proxy), 0, a, b, c, d, e, f)
+}
+
+/// A request that ends the object (the proxy is gone after it).
+public unsafe fun destroyReq(proxy: Int, op: Int) {
+    let _ = mem.call[Int](sym("wl_proxy_marshal_flags"), proxy, op, 0, version(proxy), 1, 0, 0, 0, 0, 0, 0)
+}
+
+/// A request that makes a new object of `iface` (its place in the arguments is 0).
+public unsafe fun make(proxy: Int, op: Int, iface: Int, a: Int = 0, b: Int = 0, c: Int = 0, d: Int = 0, e: Int = 0, f: Int = 0) -> Int =
+    mem.call[Int](sym("wl_proxy_marshal_flags"), proxy, op, iface, version(proxy), 0, a, b, c, d, e, f)
+
+/// The version an object was made with.
+public unsafe fun version(proxy: Int) -> Int = mem.call[Int](sym("wl_proxy_get_version"), proxy) & 0xffffffff
+
+/// Hears the events of `proxy`: `funcs` (their addresses, in the order of the events) is its
+/// listener table.
+public unsafe fun listen(proxy: Int, funcs: [Int]) {
+    let t = mem.transmute[Int](host.cCalloc(funcs.count + 1, 8))
+    var i = 0
+    while i < funcs.count {
+        mem.ptr[Int](t + 8 * i).write(funcs[i])
+        i += 1
+    }
+    let _ = mem.call[Int](sym("wl_proxy_add_listener"), proxy, t, 0)
+}
+
+// ------------------------------------------------------------------ the registry
+
+/// What the compositor offers: (name, interface, version).
+class Global {
+    name: Int
+    iface: String
+    version: Int
+}
+
+static var REGISTRY: Int = 0
+
+unsafe fun onGlobal(data: Int, registry: Int, name: Int, ifacePtr: Int, version: Int) {
+    reg().globals.push(Global(name=name & 0xffffffff, iface=host.ctext(ifacePtr), version=version & 0xffffffff))
+}
+
+unsafe fun onGlobalRemove(data: Int, registry: Int, name: Int) {}
+
+/// Asks for the list of globals and waits until it is all there.
+public unsafe fun discover(display: Int) {
+    defineProtocols()
+    // wl_display.get_registry
+    REGISTRY = make(display, 1, iface("wl_registry"))
+    listen(REGISTRY, [mem.transmute[Int](mem.fn_addr(onGlobal)), mem.transmute[Int](mem.fn_addr(onGlobalRemove))])
+    let _ = mem.call[Int](sym("wl_display_roundtrip"), display)
+}
+
+/// Binds the global `iface` at the least of `want` and what the compositor has: 0 if it has
+/// none, else the object. `version` of the answer is `version(object)`.
+public unsafe fun bind(name: String, want: Int) -> Int {
+    for g in reg().globals {
+        if g.iface == name {
+            let v = if g.version < want { g.version } else { want }
+            let cname = host.cstr(name)
+            // wl_registry.bind: the interface is named in the arguments, as the library wants
+            let obj = mem.call[Int](sym("wl_proxy_marshal_flags"), REGISTRY, 0, iface(name), v, 0, g.name, cname, v, 0, 0, 0)
+            return obj
+        }
+    }
+    0
+}
+
+/// Whether the compositor has the global `iface`, and its version.
+public unsafe fun offered(name: String) -> Int {
+    for g in reg().globals {
+        if g.iface == name {
+            return g.version
+        }
+    }
+    0
+}
+
+// ------------------------------------------------------------------ the clipboard
+
+/// The clipboard's state, kept in one place.
+class Clip {
+    manager: Int = 0
+    device: Int = 0
+    // the offer holding the clipboard of another program now (0: none) and whether it has text
+    offer: Int = 0
+    offerText: String = ""
+    offerPlain: Bool = false
+    // the offer being told about (before `selection` says it is the clipboard)
+    pending: Int = 0
+    pendingText: String = ""
+    pendingPlain: Bool = false
+    // the source of ours
+    source: Int = 0
+    text: String = ""
+    serial: Int = 0
+    display: Int = 0
+}
+
+typealias Clips = [Clip]
+
+static var CLIP: Int = 0
+
+unsafe fun clip() -> Clip {
+    if CLIP == 0 {
+        let l: Clips = [Clip()]
+        CLIP = mem.transmute[Int](l)
+    }
+    let l = mem.transmute[Clips](host.pin(CLIP))
+    l[0]
+}
+
+// wl_data_offer.offer(mime): which kind of text the offer has
+unsafe fun onOffer(data: Int, offer: Int, mime: Int) {
+    let c = clip()
+    if offer != c.pending {
+        return
+    }
+    let m = host.ctext(mime)
+    if m == "text/plain;charset=utf-8" {
+        c.pendingText = m
+    } else if m == "UTF8_STRING" || m == "text/plain" {
+        if c.pendingText == "" {
+            c.pendingText = m
+        }
+    }
+}
+
+unsafe fun onSourceActions(data: Int, offer: Int, actions: Int) {}
+
+unsafe fun onOfferAction(data: Int, offer: Int, action: Int) {}
+
+// wl_data_device.data_offer(id): a new offer, about to be described
+unsafe fun onDataOffer(data: Int, device: Int, offer: Int) {
+    let c = clip()
+    c.pending = offer
+    c.pendingText = ""
+    listen(offer, [mem.transmute[Int](mem.fn_addr(onOffer)), mem.transmute[Int](mem.fn_addr(onSourceActions)), mem.transmute[Int](mem.fn_addr(onOfferAction))])
+}
+
+unsafe fun onEnter(data: Int, device: Int, serial: Int, surface: Int, x: Int, y: Int, offer: Int) {}
+
+unsafe fun onLeave(data: Int, device: Int) {}
+
+unsafe fun onMotion(data: Int, device: Int, time: Int, x: Int, y: Int) {}
+
+unsafe fun onDrop(data: Int, device: Int) {}
+
+// wl_data_device.selection(id): the clipboard of another program is this offer (0: nothing)
+unsafe fun onSelection(data: Int, device: Int, offer: Int) {
+    let c = clip()
+    if c.offer != 0 && c.offer != offer {
+        destroyReq(c.offer, 2)
+    }
+    c.offer = offer
+    c.offerText = if offer != 0 && offer == c.pending { c.pendingText } else { "" }
+    c.pending = 0
+}
+
+// wl_data_source: another program wants the text (send), or took the clipboard (cancelled)
+unsafe fun onSend(data: Int, source: Int, mime: Int, fd: Int) {
+    let c = clip()
+    writeAll(fd, c.text.bytes())
+    closeFd(fd)
+}
+
+unsafe fun onSourceTarget(data: Int, source: Int, mime: Int) {}
+
+unsafe fun onCancelled(data: Int, source: Int) {
+    let c = clip()
+    if c.source == source {
+        c.source = 0
+        c.text = ""
+    }
+    destroyReq(source, 1)
+}
+
+unsafe fun onDndDrop(data: Int, source: Int) {}
+
+unsafe fun onDndFinished(data: Int, source: Int) {}
+
+unsafe fun onSourceAction(data: Int, source: Int, action: Int) {}
+
+/// Starts the clipboard for `seat`, with the compositor's `wl_data_device_manager`.
+public unsafe fun clipInit(display: Int, manager: Int, seat: Int) {
+    let c = clip()
+    c.display = display
+    c.manager = manager
+    // wl_data_device_manager.get_data_device
+    c.device = make(manager, 1, iface("wl_data_device"), 0, seat)
+    listen(c.device, [
+        mem.transmute[Int](mem.fn_addr(onDataOffer)),
+        mem.transmute[Int](mem.fn_addr(onEnter)),
+        mem.transmute[Int](mem.fn_addr(onLeave)),
+        mem.transmute[Int](mem.fn_addr(onMotion)),
+        mem.transmute[Int](mem.fn_addr(onDrop)),
+        mem.transmute[Int](mem.fn_addr(onSelection)),
+    ])
+}
+
+/// The serial of the last key or button press: a clipboard may be taken only with one.
+public unsafe fun noteSerial(serial: Int) {
+    clip().serial = serial & 0xffffffff
+}
+
+/// Makes `s` the clipboard; false when there is no clipboard to put it on.
+public unsafe fun copyText(s: String) -> Bool {
+    let c = clip()
+    if c.device == 0 {
+        return false
+    }
+    if c.source != 0 {
+        destroyReq(c.source, 1)
+        c.source = 0
+    }
+    c.text = s
+    // wl_data_device_manager.create_data_source
+    let src = make(c.manager, 0, iface("wl_data_source"))
+    c.source = src
+    listen(src, [
+        mem.transmute[Int](mem.fn_addr(onSourceTarget)),
+        mem.transmute[Int](mem.fn_addr(onSend)),
+        mem.transmute[Int](mem.fn_addr(onCancelled)),
+        mem.transmute[Int](mem.fn_addr(onDndDrop)),
+        mem.transmute[Int](mem.fn_addr(onDndFinished)),
+        mem.transmute[Int](mem.fn_addr(onSourceAction)),
+    ])
+    for m in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"] {
+        let cm = host.cstr(m)
+        req(src, 0, mem.transmute[Int](cm))
+    }
+    // wl_data_device.set_selection
+    req(c.device, 1, src, c.serial)
+    let _ = mem.call[Int](sym("wl_display_flush"), c.display)
+    true
+}
+
+/// The text of the clipboard: ours, or what another program offers ("" when there is none or
+/// it does not answer within a moment).
+public unsafe fun pasteText() -> String {
+    let c = clip()
+    if c.device == 0 {
+        return ""
+    }
+    if c.source != 0 {
+        return c.text
+    }
+    if c.offer == 0 || c.offerText == "" {
+        return ""
+    }
+    let (rd, wr) = makePipe()
+    if rd < 0 {
+        return ""
+    }
+    let mime = mem.transmute[Int](host.cstr(c.offerText))
+    // wl_data_offer.receive
+    req(c.offer, 1, mime, wr)
+    let _ = mem.call[Int](sym("wl_display_flush"), c.display)
+    closeFd(wr)
+    let b = readAll(rd, 300, 4000000)
+    closeFd(rd)
+    net.text(b) ?? ""
+}

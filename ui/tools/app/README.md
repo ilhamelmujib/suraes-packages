@@ -24,6 +24,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app android run [--emulator suraes-NAME] [--port 5590] [--serial ID] [--detach]
     app macos [run] [--release] [--dmg] [--identity NAME] [--keychain-profile PROFILE]   build <Name>.app
                              (--dmg adds <Name>.dmg; --keychain-profile notarizes and staples)
+    app linux [--release] [--arch aarch64,x86_64]   build/app/linux/<Name>-<arch>/ and .tar.gz: the program, assets/, <Name>.desktop, the icon
     app run | app build                         the normal desktop `suraes run` / `suraes build`
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
@@ -31,7 +32,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
 
-Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos}`.
+Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos,linux}`.
 
 `build/app/symbols` holds the names of each program's functions, which `app symbolicate` needs:
 one file for each release build (keep them as long as people have that version; they are not in the
@@ -66,6 +67,12 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   runtime; each build of the app's code is an `.so` linked against it with the NDK's clang
   and copied into the app's files with `adb exec-in run-as` (so only a debuggable app). The
   iOS simulator, Android and the macOS desktop; not on an iPhone, which runs only signed code.
+* **Linux** (`app linux [--release] [--arch aarch64,x86_64]`): for each processor a folder
+  `<Name>-<arch>/` with the program (built with `--target <arch>-linux`, which needs a Linux `cc`
+  to link: a Linux machine, or a container, see `ui/tools/linux`), the project's `assets/` beside it
+  (`ui/src/assets.sur` looks there first), `<Name>.desktop` (Name, Exec, Icon, `StartupWMClass` =
+  the id the window carries) and the icon as `<Name>.png`; and the same folder as `<Name>-<arch>.tar.gz`.
+  The window is Wayland (`ui/src/linux.sur`). AppImage, Flatpak, .deb and .rpm are not made.
 * **macOS** (`app macos [--release]`): a universal `.app` — `aarch64-macos` and `x86_64-macos`
   joined with `lipo` — with `Contents/Info.plist` (AppKit: `NSPrincipalClass` NSApplication,
   the same usage keys as iOS, `LSMinimumSystemVersion` 11.0), the icon packed into

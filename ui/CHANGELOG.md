@@ -1342,6 +1342,19 @@
   stay `tokens.FORM` wide, the hero, testimonial, FAQ, invoice and command palette a reading
   width, stats and setting groups `tokens.BAND`; `commerce.cartSummary` has two columns from 720
   points; the names of `logoStrip` sit in the middle.
+- **Linux: a Wayland window.** `ui.run` on Linux opens an `xdg_toplevel` and paints into `wl_shm`
+  buffers, the changed part only, following the compositor's frame callbacks (no CPU when idle);
+  fractional scale; mouse, wheel, touchpad and one finger, with cursor shapes; keyboards through
+  libxkbcommon with layouts, compose and repeat (Ctrl is the shortcut key); the Wayland clipboard
+  both ways; dark mode and text size from the desktop's settings; fonts through fontconfig; a
+  title bar from the compositor or libdecor. `openUrl` (xdg-open), `notify` (notify-send),
+  `secureStorage` (secret-tool), `pickFile`/`saveFile` (zenity or kdialog), battery and network
+  work where the tool is installed; sound, camera, video, sharing and the rest answer as where
+  they are not available. `suraes app linux` makes a folder with the program, its assets and a
+  `.desktop` file. Checked by `tools/linux/check.sh` on headless sway in a container (arm64): 25
+  checks; the test suite also passes there. Not checked on GNOME, KDE or hardware; no input
+  method, screen reader (AT-SPI) or X11 yet. New: `linux.sur`, `wl.sur`, `xkb.sur`,
+  `linuxsys.sur`.
 - **Icons of our own.** `ui.icon` and every widget that takes an icon name draw 336 icons made by
   suraes (a 24 grid, round caps, soft corners, three styles) instead of the Material Symbols font.
   The font (`fonts/MaterialSymbols-subset.ttf`, its licence, `iconfont.sur`, `tools/icons/`) is

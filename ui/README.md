@@ -20,6 +20,14 @@ suraes add ui                # or ui@0.1.0
 **Status: 0.1, early.** The parts below work and are tested on the iOS simulator, the Android
 emulator and macOS. Not yet tried on real phones.
 
+**Linux, a first step.** `ui.run` opens a Wayland window (`suraes build --target aarch64-linux`
+or `x86_64-linux`): pixels through `wl_shm` with only what changed, fractional scale, mouse,
+wheel and one finger, keyboards through libxkbcommon with compose keys, the clipboard, dark mode,
+fonts through fontconfig, and a title bar through the compositor or libdecor. Checked on a
+headless compositor (sway) in a container, by `tools/linux/check.sh`; not on GNOME, KDE or a real
+machine. No input method, screen reader or X11 yet, and sound, camera and video answer "not
+available". See [`tools/linux`](tools/linux/README.md).
+
 ## Quick start
 
 ```suraes

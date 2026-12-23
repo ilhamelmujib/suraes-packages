@@ -1,0 +1,1431 @@
+//! Linux: a desktop window in suraes, on Wayland. `libwayland-client` is reached through dlopen
+//! (see `wl`), so the program needs no Wayland library at build time and runs as it is (with a
+//! message) where there is none. The window is an `xdg_toplevel`; every pixel is drawn by suraes
+//! into `wl_shm` buffers (two, taking turns: a frame paints into the one the compositor is not
+//! showing, only what changed, and tells the compositor the damaged part); the pointer, the
+//! wheel, touch and the keyboard come from `wl_seat`; keys become text and shortcuts through
+//! `libxkbcommon` (see `xkb`: layouts, compose and dead keys, key repeat done here, as Wayland
+//! leaves it to the client); the clipboard is `wl_data_device` (see `wl`); the pointer's shape
+//! is `wp_cursor_shape_v1`; a screen of any density is drawn at its own scale (`wp_viewporter`
+//! and `wp_fractional_scale_v1` where the compositor has them, else the integer scale).
+//!
+//! Frames follow the compositor: a frame is painted when something changed, and the next one
+//! only after the compositor says (`wl_surface.frame`) that it showed the last, so a busy app
+//! paints once per refresh and an idle one does not wake at all.
+import access
+import canvas.{Canvas}
+import damage.{Region, Flip}
+import edit
+import host
+import keys
+import lang
+import screen
+import screen.{Ui, Touch}
+import theme
+import wl
+import xkb
+import std.env
+import std.fs
+import std.process
+import std.unsafe as mem
+
+/// The window's title and size.
+class WinConfig {
+    title: String
+    width: Int
+    height: Int
+}
+
+typealias Configs = [WinConfig]
+
+static var CONFIG_REF: Int = 0
+
+/// The window's title and size in points (before `run`).
+public fun configure(title: String, width: Int, height: Int) {
+    let l = [WinConfig(title=title, width=width, height=height)]
+    unsafe { CONFIG_REF = host.pin(mem.transmute[Int](l)) }
+}
+
+/// What the window and its input are now.
+class L {
+    ui: Ui
+    display: Int = 0
+    compositor: Int = 0
+    shm: Int = 0
+    seat: Int = 0
+    wm: Int = 0
+    viewporter: Int = 0
+    fractionalMgr: Int = 0
+    cursorMgr: Int = 0
+    decoMgr: Int = 0
+    dataMgr: Int = 0
+    surface: Int = 0
+    xdgSurface: Int = 0
+    toplevel: Int = 0
+    viewport: Int = 0
+    fractional: Int = 0
+    decoration: Int = 0
+    pointer: Int = 0
+    keyboard: Int = 0
+    touch: Int = 0
+    cursorDevice: Int = 0
+    frameCallback: Int = 0
+    // client-side decorations through libdecor, when the compositor draws none
+    decor: Int = 0
+    frame: Int = 0
+    title: String = "suraes"
+    // the size the compositor chose, in points (0: not yet), and the one asked for at the start
+    width: Int = 0
+    height: Int = 0
+    askW: Int = 420
+    askH: Int = 760
+    // a configure that is not yet acknowledged: its serial and size
+    serial: Int = 0
+    newW: Int = 0
+    newH: Int = 0
+    configured: Bool = false
+    activated: Bool = false
+    closed: Bool = false
+    // pixels per point: the compositor's scale (fractional, else whole) and the outputs'
+    fracScale: Double = 0.0
+    intScale: Int = 0
+    outputScale: Int = 1
+    // the buffers
+    pool: Int = 0
+    mapped: Int = 0
+    mappedSize: Int = 0
+    bufA: Int = 0
+    bufB: Int = 0
+    busyA: Bool = false
+    busyB: Bool = false
+    lastBuf: Int = -1
+    bufW: Int = 0
+    bufH: Int = 0
+    bufScale: Double = 0.0
+    // the pointer
+    px: Double = 0.0
+    py: Double = 0.0
+    inside: Bool = false
+    // the surface the pointer is over: ours, or one of the decorations' (libdecor)
+    over: Int = 0
+    down: Bool = false
+    enterSerial: Int = 0
+    cursor: Int = 0
+    wheelX: Double = 0.0
+    wheelY: Double = 0.0
+    // the keyboard
+    repeatCode: Int = -1
+    repeatAt: Int = 0
+    repeatRate: Int = 25
+    repeatDelay: Int = 600
+    // the frame loop
+    pending: Bool = true
+    lastStep: Int = 0
+    lastBlink: Int = 0
+    lastFrame: Int = 0
+    // the window's colours and the system's settings, read last at
+    settingsAt: Int = 0
+    winMode: Int = -1
+}
+
+typealias Ls = [L]
+
+static var L_REF: Int = 0
+static var WAKEFD: Int = 0
+static var CONFIG_ALIVE: Int = 0
+
+unsafe fun st() -> L {
+    let l = mem.transmute[Ls](host.pin(L_REF))
+    l[0]
+}
+
+unsafe fun ui() -> Ui = st().ui
+
+fun addrOf(f: Int) -> Int = f
+
+// ------------------------------------------------------------------ asking for a frame
+
+/// Asks for the screen to be painted: the loop does it, once, from the latest state (input only
+/// records what it changed).
+unsafe fun redraw() {
+    st().pending = true
+}
+
+/// What wakes the loop from another thread (the app's background work finished).
+unsafe fun wake() {
+    if WAKEFD != 0 {
+        wl.signalFd(WAKEFD)
+    }
+}
+
+typealias Flips = [Flip]
+
+static var FLIP_REF: Int = 0
+
+unsafe fun flip() -> Flip {
+    if FLIP_REF == 0 {
+        let l = [Flip.make(2)]
+        FLIP_REF = host.pin(mem.transmute[Int](l))
+    }
+    let l = mem.transmute[Flips](host.pin(FLIP_REF))
+    l[0]
+}
+
+// ------------------------------------------------------------------ the buffers
+
+/// The scale the window is drawn at now.
+unsafe fun scale() -> Double {
+    let s = st()
+    if s.viewport != 0 && s.fractional != 0 && s.fracScale > 0.0 {
+        return s.fracScale
+    }
+    if s.intScale > 0 {
+        return Double(s.intScale)
+    }
+    Double(if s.outputScale > 0 { s.outputScale } else { 1 })
+}
+
+/// Whether the buffer is whole-numbered scale (set with `set_buffer_scale`), not scaled by the
+/// viewport.
+unsafe fun wholeScale() -> Bool {
+    let s = st()
+    !(s.viewport != 0 && s.fractional != 0 && s.fracScale > 0.0)
+}
+
+unsafe fun dropBuffers() {
+    let s = st()
+    if s.bufA != 0 {
+        wl.destroyReq(s.bufA, 0)
+    }
+    if s.bufB != 0 {
+        wl.destroyReq(s.bufB, 0)
+    }
+    if s.mapped != 0 {
+        wl.unmap(s.mapped, s.mappedSize)
+    }
+    s.bufA = 0
+    s.bufB = 0
+    s.mapped = 0
+    s.busyA = false
+    s.busyB = false
+    s.lastBuf = -1
+}
+
+/// Two buffers of `w` x `h` pixels in one shared memory pool.
+unsafe fun makeBuffers(w: Int, h: Int) -> Bool {
+    let s = st()
+    dropBuffers()
+    let stride = w * 4
+    let size = stride * h * 2
+    let (fd, addr) = wl.sharedMemory(size)
+    if fd < 0 {
+        return false
+    }
+    // wl_shm.create_pool(new_id, fd, size)
+    let pool = wl.make(s.shm, 0, wl.iface("wl_shm_pool"), 0, fd, size)
+    // wl_shm_pool.create_buffer(new_id, offset, width, height, stride, format ARGB8888 = 0)
+    s.bufA = wl.make(pool, 0, wl.iface("wl_buffer"), 0, 0, w, h, stride, 0)
+    s.bufB = wl.make(pool, 0, wl.iface("wl_buffer"), 0, stride * h, w, h, stride, 0)
+    wl.listen(s.bufA, [mem.transmute[Int](mem.fn_addr(onRelease))])
+    wl.listen(s.bufB, [mem.transmute[Int](mem.fn_addr(onRelease))])
+    // wl_shm_pool.destroy: the buffers stay
+    wl.destroyReq(pool, 1)
+    wl.closeFd(fd)
+    s.mapped = addr
+    s.mappedSize = size
+    s.bufW = w
+    s.bufH = h
+    flip().reset()
+    true
+}
+
+unsafe fun onRelease(data: Int, buffer: Int) {
+    let s = st()
+    if buffer == s.bufA {
+        s.busyA = false
+    } else if buffer == s.bufB {
+        s.busyB = false
+    }
+}
+
+/// Paints what changed into the buffer the compositor is not showing, and shows it.
+unsafe fun paintNow() {
+    let s = st()
+    let u = s.ui
+    if !s.configured || s.width <= 0 || s.height <= 0 {
+        return
+    }
+    let sc = scale()
+    let pw = Int((Double(s.width) * sc).round())
+    let ph = Int((Double(s.height) * sc).round())
+    if pw <= 0 || ph <= 0 {
+        return
+    }
+    var fresh = false
+    if pw != s.bufW || ph != s.bufH || s.bufA == 0 {
+        if !makeBuffers(pw, ph) {
+            return
+        }
+        u.invalidate()
+        fresh = true
+    }
+    s.bufScale = sc
+    syncAppearance()
+    u.resize(s.width, s.height)
+    let region = u.prepare()
+    if region.isEmpty() && !fresh {
+        finishFrame(u)
+        return
+    }
+    // the buffer the frame goes into: the other one than last
+    let target = if s.lastBuf == 0 { 1 } else { 0 }
+    if (target == 0 && s.busyA) || (target == 1 && s.busyB) {
+        // the compositor still holds it: its release asks for the frame again
+        s.pending = true
+        return
+    }
+    let plan = flip().next(region)
+    let stride = pw * 4
+    let size = stride * ph
+    let base = s.mapped + target * size
+    let fromBase = s.mapped + (if target == 0 { 1 } else { 0 }) * size
+    let c = Canvas.over(base, pw, ph, pw, true, sc)
+    let src = Canvas.over(fromBase, pw, ph, pw, true, sc)
+    c.save(0.0, 0.0, Double(pw) / sc, Double(ph) / sc)
+    u.paintMoved(c, src, plan.region)
+    c.restore()
+    s.lastBuf = target
+    present(target, region, fresh, sc)
+    finishFrame(u)
+}
+
+/// Shows the buffer and says which part of it changed.
+unsafe fun present(target: Int, region: Region, whole: Bool, sc: Double) {
+    let s = st()
+    let buf = if target == 0 { s.bufA } else { s.bufB }
+    if target == 0 {
+        s.busyA = true
+    } else {
+        s.busyB = true
+    }
+    if wholeScale() {
+        // wl_surface.set_buffer_scale
+        wl.req(s.surface, 8, Int(sc))
+    } else if s.viewport != 0 {
+        // wp_viewport.set_destination
+        wl.req(s.viewport, 2, s.width, s.height)
+    }
+    // wl_surface.attach(buffer, 0, 0)
+    wl.req(s.surface, 1, buf, 0, 0)
+    // wl_surface.damage_buffer: the part that changed, in pixels, a little wider
+    var dx = 0
+    var dy = 0
+    var dw = s.bufW
+    var dh = s.bufH
+    if !whole && !region.full && region.move == nil && !region.rects.isEmpty {
+        var x0 = 1000000000
+        var y0 = 1000000000
+        var x1 = 0
+        var y1 = 0
+        for r in region.rects {
+            x0 = x0.min(r.x)
+            y0 = y0.min(r.y)
+            x1 = x1.max(r.x + r.w)
+            y1 = y1.max(r.y + r.h)
+        }
+        dx = (Int((Double(x0) * sc).floor()) - 2).max(0)
+        dy = (Int((Double(y0) * sc).floor()) - 2).max(0)
+        dw = (Int((Double(x1) * sc).ceil()) + 2).min(s.bufW) - dx
+        dh = (Int((Double(y1) * sc).ceil()) + 2).min(s.bufH) - dy
+    }
+    wl.req(s.surface, 9, dx, dy, dw, dh)
+    if s.frameCallback == 0 {
+        // wl_surface.frame: the compositor says when it showed this one
+        s.frameCallback = wl.make(s.surface, 3, wl.iface("wl_callback"))
+        wl.listen(s.frameCallback, [mem.transmute[Int](mem.fn_addr(onFrameDone))])
+    }
+    // wl_surface.commit
+    wl.req(s.surface, 6)
+}
+
+unsafe fun onFrameDone(data: Int, callback: Int, time: Int) {
+    let s = st()
+    let _ = mem.call[Int](wl.sym("wl_proxy_destroy"), callback)
+    if s.frameCallback == callback {
+        s.frameCallback = 0
+    }
+}
+
+unsafe fun finishFrame(u: Ui) {
+    moveCaretRect()
+    if let some(f) = u.onPresented {
+        f()
+    }
+}
+
+// ------------------------------------------------------------------ the window
+
+unsafe fun onWmPing(data: Int, wm: Int, serial: Int) {
+    // xdg_wm_base.pong
+    wl.req(wm, 3, serial & 0xffffffff)
+}
+
+unsafe fun onXdgConfigure(data: Int, xdg: Int, serial: Int) {
+    let s = st()
+    // xdg_surface.ack_configure
+    wl.req(xdg, 4, serial & 0xffffffff)
+    if s.newW > 0 && s.newH > 0 && (s.newW != s.width || s.newH != s.height) {
+        s.width = s.newW
+        s.height = s.newH
+    }
+    if s.width <= 0 {
+        s.width = s.askW
+        s.height = s.askH
+    }
+    s.configured = true
+    s.pending = true
+}
+
+unsafe fun onToplevelConfigure(data: Int, top: Int, w: Int, h: Int, states: Int) {
+    let s = st()
+    s.newW = wl.s32(w)
+    s.newH = wl.s32(h)
+    // wl_array: size, alloc, data; the states are 32-bit numbers
+    let n = host.word(states, 0) / 4
+    let p = host.word(states, 2)
+    var active = false
+    var i = 0
+    while i < n {
+        // xdg_toplevel.state.activated
+        if mem.ptr[UInt32](p + 4 * i).read() == UInt32(4) {
+            active = true
+        }
+        i += 1
+    }
+    if active != s.activated {
+        s.activated = active
+        s.ui.lifecycle(if active { "active" } else { "inactive" })
+        if active {
+            s.pending = true
+            readSettings()
+        }
+    }
+}
+
+unsafe fun onToplevelClose(data: Int, top: Int) {
+    st().closed = true
+}
+
+unsafe fun onToplevelBounds(data: Int, top: Int, w: Int, h: Int) {}
+
+unsafe fun onToplevelCaps(data: Int, top: Int, caps: Int) {}
+
+unsafe fun onDecoConfigure(data: Int, deco: Int, mode: Int) {}
+
+unsafe fun onPreferredScale(data: Int, fractional: Int, scale: Int) {
+    let s = st()
+    let v = Double(scale & 0xffffffff) / 120.0
+    if v != s.fracScale {
+        s.fracScale = v
+        s.pending = true
+    }
+}
+
+unsafe fun onSurfaceEnter(data: Int, surface: Int, output: Int) {}
+
+unsafe fun onSurfaceLeave(data: Int, surface: Int, output: Int) {}
+
+unsafe fun onPreferredBufferScale(data: Int, surface: Int, factor: Int) {
+    let s = st()
+    let v = wl.s32(factor)
+    if v != s.intScale {
+        s.intScale = v
+        s.pending = true
+    }
+}
+
+unsafe fun onPreferredTransform(data: Int, surface: Int, t: Int) {}
+
+unsafe fun onShmFormat(data: Int, shm: Int, format: Int) {}
+
+// wl_output.scale: where the compositor has no preferred scale of its own
+unsafe fun onOutputGeometry(data: Int, o: Int, x: Int, y: Int, pw: Int, ph: Int, sub: Int, make: Int, model: Int, transform: Int) {}
+
+unsafe fun onOutputMode(data: Int, o: Int, flags: Int, w: Int, h: Int, refresh: Int) {}
+
+unsafe fun onOutputDone(data: Int, o: Int) {}
+
+unsafe fun onOutputScale(data: Int, o: Int, factor: Int) {
+    let s = st()
+    let v = wl.s32(factor)
+    if v > s.outputScale {
+        s.outputScale = v
+        s.pending = true
+    }
+}
+
+unsafe fun onOutputName(data: Int, o: Int, name: Int) {}
+
+unsafe fun onOutputDescription(data: Int, o: Int, name: Int) {}
+
+unsafe fun createWindow() {
+    let s = st()
+    s.surface = wl.make(s.compositor, 0, wl.iface("wl_surface"))
+    wl.listen(s.surface, [
+        mem.transmute[Int](mem.fn_addr(onSurfaceEnter)),
+        mem.transmute[Int](mem.fn_addr(onSurfaceLeave)),
+        mem.transmute[Int](mem.fn_addr(onPreferredBufferScale)),
+        mem.transmute[Int](mem.fn_addr(onPreferredTransform)),
+    ])
+    // The compositor draws the title bar (xdg-decoration, or it has none to ask for: sway, KDE) or
+    // the app does with libdecor (GNOME has no server-side decorations)
+    let wantClient = (env.var("SURAES_UI_DECORATIONS") ?? "") == "client"
+    if (s.decoMgr == 0 || wantClient) && startDecor() {
+        s.decoMgr = 0
+    } else {
+        // xdg_wm_base.get_xdg_surface(new_id, surface)
+        s.xdgSurface = wl.make(s.wm, 2, wl.iface("xdg_surface"), 0, s.surface)
+        wl.listen(s.xdgSurface, [mem.transmute[Int](mem.fn_addr(onXdgConfigure))])
+        // xdg_surface.get_toplevel
+        s.toplevel = wl.make(s.xdgSurface, 1, wl.iface("xdg_toplevel"))
+        wl.listen(s.toplevel, [
+            mem.transmute[Int](mem.fn_addr(onToplevelConfigure)),
+            mem.transmute[Int](mem.fn_addr(onToplevelClose)),
+            mem.transmute[Int](mem.fn_addr(onToplevelBounds)),
+            mem.transmute[Int](mem.fn_addr(onToplevelCaps)),
+        ])
+        let t = mem.transmute[Int](host.cstr(s.title))
+        // xdg_toplevel.set_title, set_app_id
+        wl.req(s.toplevel, 2, t)
+        wl.req(s.toplevel, 3, mem.transmute[Int](host.cstr(appId(s.title))))
+        // the smallest the window may be made
+        wl.req(s.toplevel, 8, 200, 200)
+    }
+    if s.viewporter != 0 {
+        // wp_viewporter.get_viewport(new_id, surface)
+        s.viewport = wl.make(s.viewporter, 1, wl.iface("wp_viewport"), 0, s.surface)
+    }
+    if s.fractionalMgr != 0 && s.viewport != 0 {
+        // wp_fractional_scale_manager_v1.get_fractional_scale(new_id, surface)
+        s.fractional = wl.make(s.fractionalMgr, 1, wl.iface("wp_fractional_scale_v1"), 0, s.surface)
+        wl.listen(s.fractional, [mem.transmute[Int](mem.fn_addr(onPreferredScale))])
+    }
+    if s.decoMgr != 0 && s.toplevel != 0 {
+        // zxdg_decoration_manager_v1.get_toplevel_decoration(new_id, toplevel), then set_mode(server side)
+        s.decoration = wl.make(s.decoMgr, 1, wl.iface("zxdg_toplevel_decoration_v1"), 0, s.toplevel)
+        wl.listen(s.decoration, [mem.transmute[Int](mem.fn_addr(onDecoConfigure))])
+        wl.req(s.decoration, 1, 2)
+    }
+    // wl_surface.commit with nothing attached: the compositor answers with the first configure
+    // (with libdecor the frame's `map` has made it)
+    if s.frame == 0 {
+        wl.req(s.surface, 6)
+    }
+}
+
+// ------------------------------------------------------------------ client-side decorations
+
+static var LD: Int = 0
+
+unsafe fun ldFn(name: String) -> Int = host.sym(LD, name)
+
+/// Makes the window with libdecor (title bar, buttons and resize edges drawn by the app's
+/// side, as GTK and Qt apps do on GNOME, which has no server-side decorations). False when
+/// libdecor is not installed: the window is then made without a title bar.
+unsafe fun startDecor() -> Bool {
+    let s = st()
+    LD = host.open("libdecor-0.so.0")
+    if LD == 0 {
+        return false
+    }
+    // struct libdecor_interface: error, and three that are reserved
+    let iface = mem.transmute[Int](host.cCalloc(4, 8))
+    mem.ptr[Int](iface).write(mem.transmute[Int](mem.fn_addr(onDecorError)))
+    let ctx = mem.call[Int](ldFn("libdecor_new"), s.display, iface)
+    if ctx == 0 {
+        return false
+    }
+    // struct libdecor_frame_interface: configure, close, commit, dismiss_popup, and reserved ones
+    let fi = mem.transmute[Int](host.cCalloc(8, 8))
+    mem.ptr[Int](fi).write(mem.transmute[Int](mem.fn_addr(onFrameConfigure)))
+    mem.ptr[Int](fi + 8).write(mem.transmute[Int](mem.fn_addr(onFrameClose)))
+    mem.ptr[Int](fi + 16).write(mem.transmute[Int](mem.fn_addr(onFrameCommit)))
+    mem.ptr[Int](fi + 24).write(mem.transmute[Int](mem.fn_addr(onFrameDismiss)))
+    let frame = mem.call[Int](ldFn("libdecor_decorate"), ctx, s.surface, fi, 0)
+    if frame == 0 {
+        return false
+    }
+    s.decor = ctx
+    s.frame = frame
+    let _ = mem.call[Int](ldFn("libdecor_frame_set_app_id"), frame, mem.transmute[Int](host.cstr(appId(s.title))))
+    let _ = mem.call[Int](ldFn("libdecor_frame_set_title"), frame, mem.transmute[Int](host.cstr(s.title)))
+    let _ = mem.call[Int](ldFn("libdecor_frame_set_min_content_size"), frame, 200, 200)
+    let _ = mem.call[Int](ldFn("libdecor_frame_map"), frame)
+    true
+}
+
+unsafe fun onDecorError(ctx: Int, error: Int, message: Int) {
+    print("ui.run: libdecor: {host.ctext(message)}")
+}
+
+/// The frame's size changed (or it is the first): the content is as big as libdecor says; the
+/// frame is told what it will be (`libdecor_frame_commit`), which makes it commit the surface.
+unsafe fun onFrameConfigure(frame: Int, config: Int, data: Int) {
+    let s = st()
+    let wh = host.Mem.alloc(16)
+    var cw = s.width
+    var ch = s.height
+    if (mem.call[Int](ldFn("libdecor_configuration_get_content_size"), config, frame, wh.addr, wh.addr + 4) & 0xff) != 0 {
+        let w = host.int32At(wh.addr, 0)
+        let h = host.int32At(wh.addr, 4)
+        if w > 0 && h > 0 {
+            cw = w
+            ch = h
+        }
+    }
+    if cw <= 0 {
+        cw = s.askW
+        ch = s.askH
+    }
+    let state = mem.call[Int](ldFn("libdecor_state_new"), cw, ch)
+    let _ = mem.call[Int](ldFn("libdecor_frame_commit"), frame, state, config)
+    let _ = mem.call[Int](ldFn("libdecor_state_free"), state)
+    s.width = cw
+    s.height = ch
+    s.configured = true
+    s.pending = true
+    // LIBDECOR_WINDOW_STATE_ACTIVE
+    let ws = host.Mem.alloc(8)
+    if (mem.call[Int](ldFn("libdecor_configuration_get_window_state"), config, ws.addr) & 0xff) != 0 {
+        let active = (host.int32At(ws.addr, 0) & 1) != 0
+        if active != s.activated {
+            s.activated = active
+            s.ui.lifecycle(if active { "active" } else { "inactive" })
+            if active {
+                readSettings()
+            }
+        }
+    }
+}
+
+unsafe fun onFrameClose(frame: Int, data: Int) {
+    st().closed = true
+}
+
+unsafe fun onFrameCommit(frame: Int, data: Int) {
+    // wl_surface.commit
+    wl.req(st().surface, 6)
+}
+
+unsafe fun onFrameDismiss(frame: Int, seatName: Int, data: Int) {}
+
+/// A name for the desktop to group the window by: the title in letters, digits and dashes.
+fun appId(title: String) -> String {
+    var out = ""
+    for ch in title.lower().chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            out += ch.toString()
+        } else if out != "" && !out.endsWith("-") {
+            out += "-"
+        }
+    }
+    if out == "" { "suraes" } else { out }
+}
+
+// ------------------------------------------------------------------ the seat
+
+unsafe fun onSeatCaps(data: Int, seat: Int, caps: Int) {
+    let s = st()
+    let c = caps & 0xffffffff
+    // a device that went away (its object is dead): let it go, so that the next one is bound
+    if (c & 1) == 0 && s.pointer != 0 {
+        if s.cursorDevice != 0 {
+            wl.destroyReq(s.cursorDevice, 0)
+            s.cursorDevice = 0
+        }
+        // wl_pointer.release
+        wl.destroyReq(s.pointer, 1)
+        s.pointer = 0
+        s.inside = false
+        s.down = false
+    }
+    if (c & 2) == 0 && s.keyboard != 0 {
+        // wl_keyboard.release
+        wl.destroyReq(s.keyboard, 0)
+        s.keyboard = 0
+        s.repeatCode = -1
+    }
+    if (c & 4) == 0 && s.touch != 0 {
+        // wl_touch.release
+        wl.destroyReq(s.touch, 0)
+        s.touch = 0
+    }
+    if (c & 1) != 0 && s.pointer == 0 {
+        // wl_seat.get_pointer
+        s.pointer = wl.make(seat, 0, wl.iface("wl_pointer"))
+        wl.listen(s.pointer, [
+            mem.transmute[Int](mem.fn_addr(onPtrEnter)),
+            mem.transmute[Int](mem.fn_addr(onPtrLeave)),
+            mem.transmute[Int](mem.fn_addr(onPtrMotion)),
+            mem.transmute[Int](mem.fn_addr(onPtrButton)),
+            mem.transmute[Int](mem.fn_addr(onPtrAxis)),
+            mem.transmute[Int](mem.fn_addr(onPtrFrame)),
+            mem.transmute[Int](mem.fn_addr(onPtrAxisSource)),
+            mem.transmute[Int](mem.fn_addr(onPtrAxisStop)),
+            mem.transmute[Int](mem.fn_addr(onPtrAxisDiscrete)),
+            mem.transmute[Int](mem.fn_addr(onPtrAxisValue120)),
+            mem.transmute[Int](mem.fn_addr(onPtrAxisDirection)),
+        ])
+        if s.cursorMgr != 0 {
+            // wp_cursor_shape_manager_v1.get_pointer(new_id, pointer)
+            s.cursorDevice = wl.make(s.cursorMgr, 1, wl.iface("wp_cursor_shape_device_v1"), 0, s.pointer)
+        }
+    }
+    if (c & 2) != 0 && s.keyboard == 0 {
+        // wl_seat.get_keyboard
+        s.keyboard = wl.make(seat, 1, wl.iface("wl_keyboard"))
+        wl.listen(s.keyboard, [
+            mem.transmute[Int](mem.fn_addr(onKbKeymap)),
+            mem.transmute[Int](mem.fn_addr(onKbEnter)),
+            mem.transmute[Int](mem.fn_addr(onKbLeave)),
+            mem.transmute[Int](mem.fn_addr(onKbKey)),
+            mem.transmute[Int](mem.fn_addr(onKbModifiers)),
+            mem.transmute[Int](mem.fn_addr(onKbRepeatInfo)),
+        ])
+    }
+    if (c & 4) != 0 && s.touch == 0 {
+        // wl_seat.get_touch
+        s.touch = wl.make(seat, 2, wl.iface("wl_touch"))
+        wl.listen(s.touch, [
+            mem.transmute[Int](mem.fn_addr(onTouchDown)),
+            mem.transmute[Int](mem.fn_addr(onTouchUp)),
+            mem.transmute[Int](mem.fn_addr(onTouchMotion)),
+            mem.transmute[Int](mem.fn_addr(onTouchFrame)),
+            mem.transmute[Int](mem.fn_addr(onTouchCancel)),
+            mem.transmute[Int](mem.fn_addr(onTouchShape)),
+            mem.transmute[Int](mem.fn_addr(onTouchOrientation)),
+        ])
+    }
+}
+
+unsafe fun onSeatName(data: Int, seat: Int, name: Int) {}
+
+// ------------------------------------------------------------------ the pointer
+
+/// The seconds of an event's millisecond time (the clock the compositor picked).
+fun seconds(ms: Int) -> Double = Double(ms & 0xffffffff) / 1000.0
+
+unsafe fun onPtrEnter(data: Int, p: Int, serial: Int, surface: Int, x: Int, y: Int) {
+    let s = st()
+    s.enterSerial = serial & 0xffffffff
+    s.over = surface
+    if surface != s.surface {
+        // a title bar or an edge of libdecor's: it handles the pointer itself
+        s.inside = false
+        return
+    }
+    s.px = wl.fixed(x)
+    s.py = wl.fixed(y)
+    s.inside = true
+    s.cursor = 0
+    hoverNow()
+}
+
+unsafe fun onPtrLeave(data: Int, p: Int, serial: Int, surface: Int) {
+    let s = st()
+    s.inside = false
+    if surface != s.surface {
+        return
+    }
+    if s.ui.hover(-1.0, -1.0) {
+        redraw()
+    }
+}
+
+/// The pointer is over (px, py) with no button down: the control under it, and its shape.
+unsafe fun hoverNow() {
+    let s = st()
+    let u = s.ui
+    if u.hover(s.px, s.py) {
+        redraw()
+    }
+    setCursor(u.cursor())
+}
+
+unsafe fun onPtrMotion(data: Int, p: Int, time: Int, x: Int, y: Int) {
+    let s = st()
+    if s.over != s.surface {
+        return
+    }
+    s.px = wl.fixed(x)
+    s.py = wl.fixed(y)
+    if s.down {
+        if s.ui.touch(Touch.move, s.px, s.py, seconds(time)) {
+            redraw()
+        }
+    } else {
+        hoverNow()
+    }
+}
+
+unsafe fun onPtrButton(data: Int, p: Int, serial: Int, time: Int, button: Int, state: Int) {
+    let s = st()
+    let b = button & 0xffffffff
+    let pressed = (state & 0xffffffff) == 1
+    wl.noteSerial(serial)
+    if s.over != s.surface {
+        return
+    }
+    let u = s.ui
+    // BTN_LEFT, BTN_RIGHT
+    if b == 0x110 {
+        if pressed {
+            s.down = true
+            if u.touch(Touch.down, s.px, s.py, seconds(time)) {
+                redraw()
+            }
+        } else {
+            s.down = false
+            if u.touch(Touch.up, s.px, s.py, seconds(time)) {
+                redraw()
+            }
+            hoverNow()
+        }
+    } else if b == 0x111 && pressed {
+        if u.secondary(s.px, s.py) {
+            redraw()
+        }
+    }
+}
+
+// wl_pointer.axis: the wheel or a touchpad's two-finger scroll, added up until the frame event
+unsafe fun onPtrAxis(data: Int, p: Int, time: Int, axis: Int, value: Int) {
+    let s = st()
+    if s.over != s.surface {
+        return
+    }
+    let v = wl.fixed(value)
+    if (axis & 0xffffffff) == 0 {
+        s.wheelY += v
+    } else {
+        s.wheelX += v
+    }
+}
+
+unsafe fun onPtrFrame(data: Int, p: Int) {
+    let s = st()
+    if s.wheelX != 0.0 || s.wheelY != 0.0 {
+        // down is positive on Wayland; the UI's deltas are positive when the content moves down
+        let dy = -s.wheelY
+        let dx = -s.wheelX
+        s.wheelX = 0.0
+        s.wheelY = 0.0
+        if s.ui.wheel(s.px, s.py, dy, dx=dx) {
+            redraw()
+        }
+    }
+}
+
+unsafe fun onPtrAxisSource(data: Int, p: Int, source: Int) {}
+
+unsafe fun onPtrAxisStop(data: Int, p: Int, time: Int, axis: Int) {}
+
+unsafe fun onPtrAxisDiscrete(data: Int, p: Int, axis: Int, discrete: Int) {}
+
+unsafe fun onPtrAxisValue120(data: Int, p: Int, axis: Int, v: Int) {}
+
+unsafe fun onPtrAxisDirection(data: Int, p: Int, axis: Int, d: Int) {}
+
+/// The pointer's shape, set when it changes (wp_cursor_shape_device_v1.set_shape(serial,
+/// shape): default 1, pointer 4, crosshair 8, text 9, grab 16).
+unsafe fun setCursor(shape: String) {
+    let s = st()
+    let k = if shape == "pointer" { 4 } else if shape == "text" { 9 } else if shape == "grab" { 16 } else if shape == "crosshair" { 8 } else { 1 }
+    if k == s.cursor || s.cursorDevice == 0 {
+        return
+    }
+    s.cursor = k
+    wl.req(s.cursorDevice, 1, s.enterSerial, k)
+}
+
+// ------------------------------------------------------------------ touch
+
+unsafe fun onTouchDown(data: Int, t: Int, serial: Int, time: Int, surface: Int, id: Int, x: Int, y: Int) {
+    let s = st()
+    wl.noteSerial(serial)
+    if wl.s32(id) != 0 || surface != s.surface {
+        return
+    }
+    s.px = wl.fixed(x)
+    s.py = wl.fixed(y)
+    if s.ui.touch(Touch.down, s.px, s.py, seconds(time)) {
+        redraw()
+    }
+}
+
+unsafe fun onTouchUp(data: Int, t: Int, serial: Int, time: Int, id: Int) {
+    let s = st()
+    if wl.s32(id) != 0 {
+        return
+    }
+    if s.ui.touch(Touch.up, s.px, s.py, seconds(time)) {
+        redraw()
+    }
+}
+
+unsafe fun onTouchMotion(data: Int, t: Int, time: Int, id: Int, x: Int, y: Int) {
+    let s = st()
+    if wl.s32(id) != 0 {
+        return
+    }
+    s.px = wl.fixed(x)
+    s.py = wl.fixed(y)
+    if s.ui.touch(Touch.move, s.px, s.py, seconds(time)) {
+        redraw()
+    }
+}
+
+unsafe fun onTouchFrame(data: Int, t: Int) {}
+
+unsafe fun onTouchCancel(data: Int, t: Int) {
+    let s = st()
+    if s.ui.touch(Touch.cancel, s.px, s.py, 0.0) {
+        redraw()
+    }
+}
+
+unsafe fun onTouchShape(data: Int, t: Int, id: Int, major: Int, minor: Int) {}
+
+unsafe fun onTouchOrientation(data: Int, t: Int, id: Int, o: Int) {}
+
+// ------------------------------------------------------------------ the keyboard
+
+unsafe fun onKbKeymap(data: Int, kb: Int, format: Int, fd: Int, size: Int) {
+    let f = wl.s32(fd)
+    // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+    if (format & 0xffffffff) == 1 {
+        // PROT_READ, MAP_PRIVATE
+        let p = wl.mapFile(f, size & 0xffffffff)
+        if p != 0 {
+            let _ = xkb.load(p, locale())
+            wl.unmap(p, size & 0xffffffff)
+        }
+    }
+    wl.closeFd(f)
+}
+
+/// The locale compose tables are chosen by: the environment's, as other programs read it.
+fun locale() -> String {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let v = env.var(name) ?? ""
+        if v != "" {
+            return v
+        }
+    }
+    "C"
+}
+
+unsafe fun onKbEnter(data: Int, kb: Int, serial: Int, surface: Int, keys: Int) {
+    wl.noteSerial(serial)
+}
+
+unsafe fun onKbLeave(data: Int, kb: Int, serial: Int, surface: Int) {
+    st().repeatCode = -1
+    xkb.composeReset()
+}
+
+unsafe fun onKbModifiers(data: Int, kb: Int, serial: Int, depressed: Int, latched: Int, locked: Int, group: Int) {
+    xkb.setMods(depressed & 0xffffffff, latched & 0xffffffff, locked & 0xffffffff, group & 0xffffffff)
+}
+
+unsafe fun onKbRepeatInfo(data: Int, kb: Int, rate: Int, delay: Int) {
+    let s = st()
+    s.repeatRate = wl.s32(rate)
+    s.repeatDelay = wl.s32(delay)
+}
+
+unsafe fun onKbKey(data: Int, kb: Int, serial: Int, time: Int, code: Int, state: Int) {
+    let s = st()
+    let k = code & 0xffffffff
+    wl.noteSerial(serial)
+    if (state & 0xffffffff) == 0 {
+        if s.repeatCode == k {
+            s.repeatCode = -1
+        }
+        return
+    }
+    keyDown(k)
+    if s.repeatRate > 0 && xkb.repeats(k) && xkb.keysym(k) != 0 {
+        s.repeatCode = k
+        s.repeatAt = host.nanos() + s.repeatDelay * 1000000
+    } else {
+        s.repeatCode = -1
+    }
+}
+
+const KS_BACKSPACE = 0xff08
+const KS_TAB = 0xff09
+const KS_ISO_TAB = 0xfe20
+const KS_RETURN = 0xff0d
+const KS_ESCAPE = 0xff1b
+const KS_DELETE = 0xffff
+const KS_HOME = 0xff50
+const KS_LEFT = 0xff51
+const KS_UP = 0xff52
+const KS_RIGHT = 0xff53
+const KS_DOWN = 0xff54
+const KS_PAGE_UP = 0xff55
+const KS_PAGE_DOWN = 0xff56
+const KS_END = 0xff57
+const KS_KP_ENTER = 0xff8d
+
+/// The name `Ui.key` knows a key by: "tab", "enter", "left", ... or its letter, in lower case.
+unsafe fun keyName(sym: Int, code: Int) -> String {
+    if sym == KS_TAB || sym == KS_ISO_TAB {
+        return "tab"
+    }
+    if sym == KS_RETURN || sym == KS_KP_ENTER {
+        return "enter"
+    }
+    if sym == KS_ESCAPE {
+        return "escape"
+    }
+    if sym == KS_LEFT {
+        return "left"
+    }
+    if sym == KS_RIGHT {
+        return "right"
+    }
+    if sym == KS_UP {
+        return "up"
+    }
+    if sym == KS_DOWN {
+        return "down"
+    }
+    if sym == KS_PAGE_UP {
+        return "pageup"
+    }
+    if sym == KS_PAGE_DOWN {
+        return "pagedown"
+    }
+    if sym == KS_HOME {
+        return "home"
+    }
+    if sym == KS_END {
+        return "end"
+    }
+    if sym == KS_BACKSPACE {
+        return "backspace"
+    }
+    if sym == KS_DELETE {
+        return "delete"
+    }
+    if sym == 0x20 {
+        return "space"
+    }
+    // a character: the key's own letter, whatever the layout (a shortcut is the same on all)
+    var cp = xkb.codepoint(xkb.lower(sym))
+    if cp <= 0x20 || cp > 0x7e {
+        cp = xkb.codepoint(xkb.lower(xkb.baseSym(code)))
+    }
+    if cp > 0x20 && cp <= 0x7e {
+        return Char(cp).toString()
+    }
+    ""
+}
+
+/// The modifiers held, as shortcuts are written: Ctrl is "cmd" (as on Android's keyboards), Alt
+/// is "alt".
+unsafe fun modsHeld() -> String {
+    var out: [String] = []
+    if xkb.modActive("Control") {
+        out.push("cmd")
+    }
+    if xkb.modActive("Mod1") {
+        out.push("alt")
+    }
+    if xkb.modActive("Shift") {
+        out.push("shift")
+    }
+    out.join("+")
+}
+
+/// One press of key `code` (evdev), or one repeat of it.
+unsafe fun keyDown(code: Int) {
+    let s = st()
+    let u = s.ui
+    if !xkb.ready() {
+        return
+    }
+    let sym = xkb.keysym(code)
+    let name = keyName(sym, code)
+    let mods = modsHeld()
+    let ctrl = mods.contains("cmd")
+    let alt = mods.contains("alt")
+    let shift = mods.contains("shift")
+    let wants = u.wantsKeyboard()
+    if name != "" && (!wants || keys.beforeTheField(name, mods)) {
+        // shortcuts, Tab through the controls, Space and Enter on the one ringed, the arrows,
+        // Escape to close or go back
+        if u.key(name, mods) {
+            redraw()
+            return
+        }
+        if !wants {
+            return
+        }
+    }
+    if !wants {
+        return
+    }
+    // the editing keys of a field
+    if sym == KS_BACKSPACE {
+        if ctrl {
+            let _ = u.moveCaret(-1, true, true)
+        }
+        let _ = u.backspace()
+    } else if sym == KS_DELETE {
+        if ctrl {
+            let _ = u.moveCaret(1, true, true)
+        }
+        let _ = u.deleteForward()
+    } else if sym == KS_LEFT || sym == KS_RIGHT {
+        let _ = u.moveCaret(if sym == KS_LEFT { -1 } else { 1 }, shift, ctrl)
+    } else if sym == KS_UP || sym == KS_DOWN {
+        let _ = u.moveLine(if sym == KS_UP { -1 } else { 1 }, shift)
+    } else if sym == KS_HOME || sym == KS_END {
+        if ctrl {
+            let _ = u.moveToEdge(sym == KS_END, shift)
+        } else {
+            let _ = u.moveToLineEdge(sym == KS_END, shift)
+        }
+    } else if sym == KS_RETURN || sym == KS_KP_ENTER {
+        let _ = u.submit()
+    } else if ctrl && !alt {
+        if name == "a" {
+            let _ = u.selectAll()
+        } else if name == "c" {
+            let t = u.selectedText()
+            if t != "" {
+                let _ = wl.copyText(t)
+            }
+        } else if name == "x" {
+            let t = u.cut()
+            if t != "" {
+                let _ = wl.copyText(t)
+            }
+        } else if name == "v" {
+            let t = wl.pasteText()
+            if t != "" {
+                let _ = u.type(t)
+            }
+        }
+    } else if !ctrl && !alt {
+        // text: compose sequences and dead keys first, then what the key types
+        var text = ""
+        let c = xkb.composeFeed(sym)
+        if c == 1 {
+            return
+        } else if c == 2 {
+            text = xkb.composed()
+        } else if c == 3 {
+            xkb.composeReset()
+            return
+        } else {
+            text = xkb.text(code)
+        }
+        if text != "" && !isControl(text) {
+            let _ = u.type(text)
+        }
+    }
+    redraw()
+}
+
+/// Whether `t` is a control character (Tab, Return, Escape and Delete come as keys).
+fun isControl(t: String) -> Bool {
+    if let some(c) = t.chars().first {
+        let v = Int(c)
+        return v < 0x20 || v == 0x7f
+    }
+    true
+}
+
+/// The input method's cursor rectangle (not yet: no input method).
+unsafe fun moveCaretRect() {}
+
+// ------------------------------------------------------------------ the system's settings
+
+/// Runs `script` (a shell program) and gives what it printed.
+fun capture(script: String) -> String {
+    let dir = env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let out = "{dir}/suraes-ui-{host.nanos()}.txt"
+    let _ = process.run("sh", ["-c", "( {script} ) > \"$1\" 2>/dev/null", "sh", out])
+    var text = ""
+    if let .ok(t) = fs.readText(out) {
+        text = t
+    }
+    let _ = fs.remove(out)
+    text
+}
+
+/// Reads what the desktop says of itself where that is cheap: dark mode (the portal's
+/// `org.freedesktop.appearance color-scheme`, else GNOME's `color-scheme`), the text size
+/// (GNOME's `text-scaling-factor`), animations turned off, and the languages. Asked at the start
+/// and each time the window gets the focus; the answer is no more than two small programs.
+unsafe fun readSettings() {
+    let s = st()
+    let now = host.nanos()
+    if s.settingsAt != 0 && now - s.settingsAt < 1000000000 {
+        return
+    }
+    s.settingsAt = now
+    let text = capture("gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme; echo ---; gsettings get org.gnome.desktop.interface color-scheme; echo ---; gsettings get org.gnome.desktop.interface text-scaling-factor; echo ---; gsettings get org.gnome.desktop.interface enable-animations || true")
+    let parts = text.split("---")
+    if parts.count >= 1 {
+        let portal = parts[0].trim()
+        var gs = ""
+        if parts.count >= 2 {
+            gs = parts[1].trim()
+        }
+        // the portal: 1 prefers dark, 2 prefers light, 0 has no preference
+        if portal.contains("uint32 1") || (!portal.contains("uint32") && gs.contains("prefer-dark")) {
+            theme.setSystemDark(true)
+        } else {
+            theme.setSystemDark(false)
+        }
+    }
+    if parts.count >= 3 {
+        let f = parts[2].trim()
+        if let .ok(v) = f.parseDouble() {
+            theme.setTextScale(v)
+        }
+    }
+    if parts.count >= 4 {
+        theme.setReduceMotion(parts[3].trim() == "false")
+    }
+    readLanguages()
+    if s.ui.needsPaint() {
+        redraw()
+    }
+}
+
+/// The user's languages from the environment (LANGUAGE, LC_ALL, LC_MESSAGES, LANG), as
+/// "id-ID".
+@allow(slow)
+unsafe fun readLanguages() {
+    var tags: [String] = []
+    var region = ""
+    var list = ""
+    for name in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        let v = env.var(name) ?? ""
+        if v != "" && v != "C" && v != "POSIX" {
+            list += (if list == "" { "" } else { ":" }) + v
+        }
+    }
+    for item in list.split(":") {
+        // "id_ID.UTF-8@euro" is "id-ID"
+        var t = item
+        if let some(i) = t.find(".") {
+            t = t[0:i]
+        }
+        if let some(i) = t.find("@") {
+            t = t[0:i]
+        }
+        t = t.replace("_", "-")
+        if t != "" && t != "C" && t != "POSIX" && !tags.contains(t) {
+            tags.push(t)
+        }
+    }
+    if !tags.isEmpty {
+        let (l, r) = lang.parseTag(tags[0])
+        let _ = l
+        region = r
+    }
+    lang.setSystem(tags, region=region)
+    lang.refresh()
+}
+
+/// The window's own theme: nothing to set (the title bar is the compositor's).
+unsafe fun syncAppearance() {}
+
+// ------------------------------------------------------------------ running
+
+/// The one step of the frame loop: flings move on, the caret blinks, and what changed is
+/// painted. Returns whether another frame is wanted soon.
+unsafe fun step() -> Bool {
+    let s = st()
+    let u = s.ui
+    if screen.lifecycleState() == "background" {
+        return false
+    }
+    let t = host.nanos()
+    let dt = if s.lastFrame == 0 { 1.0 / 60.0 } else { (Double(t - s.lastFrame) / 1000000000.0).min(0.1) }
+    s.lastFrame = t
+    var ticking = false
+    if let some(f) = u.onTick {
+        ticking = f()
+    }
+    var again = u.tick(dt) || ticking
+    if t - s.lastBlink > 500000000 {
+        s.lastBlink = t
+        again = u.blink() || again
+    }
+    if again || s.pending || u.needsPaint() {
+        s.pending = false
+        paintNow()
+    }
+    again || s.pending || u.needsFrames()
+}
+
+/// Prints why there is no window.
+fun say(why: String) {
+    print("ui.run: {why}")
+}
+
+/// Runs `u` as the app in a window (see `configure`) on Wayland, and ends the program when the
+/// window is closed. Returns false, with nothing done, when there is no Wayland compositor to
+/// show it.
+public unsafe fun run(u: Ui) -> Bool {
+    let display = wl.connect()
+    if display == 0 {
+        say("no screen: Wayland is not there (no libwayland-client, or WAYLAND_DISPLAY is not set; X11 is not supported yet)")
+        return true
+    }
+    u.mouse = true
+    var title = "suraes"
+    var width = 420
+    var height = 760
+    if CONFIG_REF != 0 {
+        let cl = mem.transmute[Configs](host.pin(CONFIG_REF))
+        let c = cl[0]
+        title = c.title
+        width = c.width
+        height = c.height
+    }
+    let me = L(ui=u, display=display, title=title, askW=width, askH=height)
+    let l: Ls = [me]
+    L_REF = host.pin(mem.transmute[Int](l))
+    wl.discover(display)
+    let s = me
+    s.compositor = wl.bind("wl_compositor", 6)
+    s.shm = wl.bind("wl_shm", 1)
+    s.wm = wl.bind("xdg_wm_base", 5)
+    if s.compositor == 0 || s.shm == 0 || s.wm == 0 {
+        say("the compositor lacks wl_compositor, wl_shm or xdg_wm_base: no window can be made")
+        return true
+    }
+    wl.listen(s.wm, [mem.transmute[Int](mem.fn_addr(onWmPing))])
+    wl.listen(s.shm, [mem.transmute[Int](mem.fn_addr(onShmFormat))])
+    s.viewporter = wl.bind("wp_viewporter", 1)
+    s.fractionalMgr = wl.bind("wp_fractional_scale_manager_v1", 1)
+    s.cursorMgr = wl.bind("wp_cursor_shape_manager_v1", 1)
+    s.decoMgr = wl.bind("zxdg_decoration_manager_v1", 1)
+    s.dataMgr = wl.bind("wl_data_device_manager", 3)
+    s.seat = wl.bind("wl_seat", 5)
+    if s.seat != 0 {
+        wl.listen(s.seat, [mem.transmute[Int](mem.fn_addr(onSeatCaps)), mem.transmute[Int](mem.fn_addr(onSeatName))])
+        if s.dataMgr != 0 {
+            wl.clipInit(display, s.dataMgr, s.seat)
+        }
+    }
+    let o = wl.bind("wl_output", 3)
+    if o != 0 {
+        wl.listen(o, [
+            mem.transmute[Int](mem.fn_addr(onOutputGeometry)),
+            mem.transmute[Int](mem.fn_addr(onOutputMode)),
+            mem.transmute[Int](mem.fn_addr(onOutputDone)),
+            mem.transmute[Int](mem.fn_addr(onOutputScale)),
+            mem.transmute[Int](mem.fn_addr(onOutputName)),
+            mem.transmute[Int](mem.fn_addr(onOutputDescription)),
+        ])
+    }
+    WAKEFD = wl.makeEventfd()
+    host.setWake(mem.transmute[Int](mem.fn_addr(wake)))
+    createWindow()
+    // the globals' first events (the keymap, the scale) and the first configure
+    let _ = mem.call[Int](wl.sym("wl_display_roundtrip"), display)
+    let _ = mem.call[Int](wl.sym("wl_display_roundtrip"), display)
+    readSettings()
+    u.lifecycle(if s.activated { "active" } else { "inactive" })
+    eventLoop()
+    true
+}
+
+/// Waits for events and paints, until the window is closed.
+unsafe fun eventLoop() {
+    let s = st()
+    let d = s.display
+    let wlfd = mem.call[Int](wl.sym("wl_display_get_fd"), d) & 0xffffffff
+    var wanting = true
+    while !s.closed {
+        // events already read
+        let _ = mem.call[Int](wl.sym("wl_display_dispatch_pending"), d)
+        if s.closed {
+            break
+        }
+        let now = host.nanos()
+        // key repeat: a held key types again
+        if s.repeatCode >= 0 && now >= s.repeatAt {
+            keyDown(s.repeatCode)
+            s.repeatAt += (1000000000 / s.repeatRate)
+            if s.repeatAt < now {
+                s.repeatAt = now + 1000000000 / s.repeatRate
+            }
+        }
+        // a frame, unless the compositor has not yet shown the last
+        var timeout = -1
+        if s.frameCallback == 0 || !s.pending {
+            if s.frameCallback == 0 && (wanting || s.pending) {
+                wanting = step()
+                s.lastStep = host.nanos()
+            }
+        }
+        if wanting || s.pending {
+            if s.frameCallback == 0 {
+                // another frame in a sixtieth of a second
+                let due = 16000000 - (host.nanos() - s.lastStep)
+                timeout = if due <= 0 { 0 } else { due / 1000000 + 1 }
+            }
+            // with a frame callback out, its `done` wakes the loop
+        }
+        if s.repeatCode >= 0 {
+            let r = (s.repeatAt - host.nanos()) / 1000000 + 1
+            if timeout < 0 || r < timeout {
+                timeout = r.max(0)
+            }
+        }
+        // read what the compositor sent, waiting for it (and for the wake of another thread)
+        while mem.call[Int](wl.sym("wl_display_prepare_read"), d) & 0xffffffff != 0 {
+            let _ = mem.call[Int](wl.sym("wl_display_dispatch_pending"), d)
+        }
+        let flushed = mem.call[Int](wl.sym("wl_display_flush"), d)
+        let _ = flushed
+        var ldfd = -1
+        if s.decor != 0 {
+            ldfd = wl.s32(mem.call[Int](ldFn("libdecor_get_fd"), s.decor))
+        }
+        let bits = if ldfd >= 0 { wl.waitReadable([wlfd, WAKEFD, ldfd], timeout) } else { wl.waitReadable([wlfd, WAKEFD], timeout) }
+        if (bits & 1) != 0 {
+            let _ = mem.call[Int](wl.sym("wl_display_read_events"), d)
+        } else {
+            let _ = mem.call[Int](wl.sym("wl_display_cancel_read"), d)
+        }
+        if s.decor != 0 {
+            let _ = mem.call[Int](ldFn("libdecor_dispatch"), s.decor, 0)
+        }
+        if (bits & 2) != 0 {
+            wl.drainFd(WAKEFD)
+            s.pending = true
+            wanting = true
+        }
+        if s.pending || (bits & 5) != 0 {
+            wanting = true
+        }
+        let err = mem.call[Int](wl.sym("wl_display_get_error"), d) & 0xffffffff
+        if err != 0 {
+            print("ui.run: the connection to the compositor broke (error {err})")
+            break
+        }
+    }
+    process.exit(0)
+}
