@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Reading a video file, and writing JPEG (alterians S-14, first part): `ui.readVideo` and
+  `Image.toJpeg`.**
+  - `ui.readVideo(path)` gives a video's upright size, its length and whether it has sound.
+    `still(seconds, maxSize:, exact:)` reads a picture from it: the nearest key frame, or with
+    `exact` the very frame. It runs on a thread of its own, one request at a time, and answers
+    on the UI thread. A closed file answers what is left with nil.
+  - iOS and macOS use `AVAssetImageGenerator`, Android `MediaMetadataRetriever` with
+    `libjnigraphics`.
+  - `Image.toJpeg(quality)` is a baseline encoder in suraes (4:2:0, the standard's tables, on
+    white where the picture is transparent). At quality 95 it is as large and as close to the
+    picture as libjpeg: 3,189 bytes and 1.30 off on average for a 160 x 96 picture, against
+    libjpeg's 3,229 and 1.32. A 1080p still takes about 65 ms on an Apple silicon Mac.
+  - Verified 23 December 2026: `tests/videofile_test.sur` and `tests/jpegenc_test.sur` (five
+    headless tests); `examples/video-check`, now 10 checks, on the iOS simulator and the
+    Android API 36 and 34 emulators; three clips read on macOS, one of them filmed sideways and
+    turned by its file. There a small still took 8 to 14 ms once warm and an exact 1080p one 40
+    to 75 ms.
+  - Not verified: a phone; HDR and HEVC video; Android before 8.1 (another call is used); an
+    Intel Mac (drawing a still passes its rectangle in another way there).
+  - Not here: writing video.
+
 - **A live camera (alterians S-13): `ui.camera()` and `ui.cameraPreview(cam)`.**
   - What it does: the back or front camera (`start(front:)`, `flip`), the flash (a torch while
     a clip records), JPEG photos (`takePhoto(path)`), and MP4 clips of H.264 and AAC, 720p
