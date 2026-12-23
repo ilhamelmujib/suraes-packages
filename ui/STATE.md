@@ -43,7 +43,7 @@ stay cheap: it builds a description of the screen, and `ui` paints only what cha
 `ui.background` and keep the *result* in a signal. That is rule 3, not an exception to
 rule 2.
 
-The kit's parts (`pkg.ui.kit.*`) follow the same rule: each is a function that shows the
+The components' parts (`pkg.ui.components.*`) follow the same rule: each is a function that shows the
 value it is given and calls back with the next one; none keeps a signal of its own.
 
 ## The words
