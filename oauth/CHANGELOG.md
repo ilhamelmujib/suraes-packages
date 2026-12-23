@@ -1,7 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+- **Signing in from an app on a phone (RFC 8252).** `redirectUri` may be an address of the app's
+  own, a private-use scheme with a dot and no host (`com.example.app:/signed-in`), beside `https`
+  and `http` on this machine. `client.finishLoginAt(req, callbackUrl)` takes the whole address
+  the browser came back to, and refuses one that is not the redirect URI. The ui package's
+  `ui.browserSession` shows the page and brings that address.
+- Google does not accept such an address for an **Android** client ("Custom URI schemes are no
+  longer supported on Android"): there the page has to go to an `https` address of a server of
+  yours first. An iOS client takes `com.googleusercontent.apps.<id>:/oauth2redirect`.
+- The fake provider answers connections side by side (a real browser opens some that it leaves
+  silent), can show a page with a link instead of redirecting (`Behavior.page`), and takes any
+  address of an app's own for its public client.
+- Works with suraes 0.7.
 - ES256 ID tokens are checked about 15 times faster (ahead of go-oidc), through the `jwt`
   package's prepared EC keys. No change in this package's code.
 

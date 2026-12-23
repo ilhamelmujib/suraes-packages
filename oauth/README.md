@@ -1,7 +1,7 @@
 # oauth
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/oauth-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/oauth-v0.2.0-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="specs" src="https://img.shields.io/badge/RFC-6749%20%C2%B7%207636%20%C2%B7%208628%20%C2%B7%207009%20%C2%B7%207662-0e1512?style=flat-square">
@@ -21,7 +21,7 @@ layer you get when you give it an `issuer`.
 ## Install
 
 ```sh
-suraes add oauth                # or oauth@0.1.0
+suraes add oauth                # or oauth@0.2.0
 ```
 
 It needs suraes 0.6 and brings the `jwt` package with it (ID tokens are checked by
@@ -62,6 +62,26 @@ provider when no issuer is set, and signs in. The other examples:
 [`client_credentials.sur`](examples/client_credentials.sur) (a service calling an API, four
 tasks, one token request), [`device_flow.sur`](examples/device_flow.sur) (a command-line tool
 that shows a code) and [`refresh_and_userinfo.sur`](examples/refresh_and_userinfo.sur).
+
+### From an app on a phone
+
+The page opens in the system's browser and comes back to an address of the app's own (RFC 8252);
+the app is a public client, without a secret, and PKCE protects the code:
+
+```suraes
+let client = oauth.connect(oauth.googleIssuer(), clientId, redirectUri="com.googleusercontent.apps.…:/oauth2redirect",
+    scopes=["openid", "email", "profile"])?
+let login = client.authRequest(oauth.AuthOptions(prompt="select_account"))?
+ui.browserSession(login.url, client.config.redirectUri) { r ->       // the ui package
+    if let .done(url) = r {
+        ui.background({ client.finishLoginAt(login, url) }, { token -> signedIn(token) })
+    }
+}
+```
+
+`connect` and `finishLoginAt` use the network: run them in the background. Google takes such an
+address for iOS clients only; for Android, have it send the user to an `https` page of your
+server, which exchanges the code there and sends the app a one-time code of its own.
 
 ## What it does
 

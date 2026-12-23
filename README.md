@@ -249,7 +249,7 @@
       <br><br>
       <b>RS256 ID tokens checked 9% faster than go-oidc</b> and 3.5× faster than the Rust <code>openidconnect</code> crate; ES256 is 8× slower than go-oidc.
       <br><br>
-      <code>v0.1.0</code> · <a href="oauth/#benchmarks">benchmarks</a> · <a href="oauth/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="oauth/#benchmarks">benchmarks</a> · <a href="oauth/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-otel.svg?v=3" width="48" align="left" alt="">
