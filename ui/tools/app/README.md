@@ -57,8 +57,8 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
 * **Hot reload** (`dev`): builds a dev host once, the ui package with the whole runtime
   (bundle id `<id>.dev`, so it sits beside the app), and the app's own code on its own
   (`suraes build --lib`) into a library the host loads. It then watches `src/`: each save
-  builds the code again (measured 8.1 s median for the todo example, 22 December 2026 — the
-  same compile step as `app mcp`; see
+  builds the code again (a reload took 1.8 s median for the todo example, 23 December 2026,
+  measured through `app mcp`, which has the same compile step; see
   [docs/multiplatform/benchmarks.md](../../../docs/multiplatform/benchmarks.md)) and the
   running app takes it. A save that does not compile prints the errors and leaves the app as it was. The app's
   state starts again from what its code sets up (as Flutter's hot restart, without starting

@@ -27,6 +27,24 @@
     axis); the order of the three is chosen when the app starts, and on Android before the
     system's languages are known, so Simplified Chinese shapes come first there.
 
+- **Hot reload in 1.8 s, from 8.1 (alterians S-03, WP-03).** Most of it is the compiler, which now uses
+  every core. In `ui`:
+  - The dev host on macOS and in the iOS simulator maps the new library itself (`devload`), because
+    macOS scans every new library for 0.5 to 0.8 s when `dlopen` first opens it. When a library
+    does not look as expected it still goes through `dlopen`.
+  - `app mcp`'s `reload` answers as soon as nothing on the screen moves.
+  - `bench/reload/soak.py`: 50 reloads, each with another shape of the app's type, end on the screen a
+    fresh build shows; the host's memory goes from 9.0 to 11.0 MB.
+  - Verified 23 December 2026: the todo example, `examples/helpdesk-mobile` and an app of 60,000 lines
+    (5.2 s) headless; todo in the iOS simulator. Not verified: `app dev` in a window, Android.
+- **Carets and lengths by Unicode's rules (alterians S-01).** Fields move, delete and count
+  (`maxLength`) with `std.unicode` instead of a table of `ui`'s own: a Hindi conjunct with its vowel
+  sign is one character, and so are the marks of scripts the table did not know. `edit.isExtend` is gone.
+  Needs a suraes main with `std.unicode` (`3cfddf21` or later).
+- **An app of 200 screens (alterians S-04).** `bench/large/make.py` writes one of 60,213 lines. It
+  builds in 4.9 s; the iOS program is 20.9 MB, the APK 23.5 MB ([bench/README.md](bench/README.md)).
+- The library of the todo example grew 6.3% since 22 December: audio, video, camera, gallery, browser login, push, crash reports and Unicode's tables.
+
 - **App bundles checked, store builds signed right, CI for phones (alterians S-19).**
   - `app android --aab` was run for the first time and works. The bundle now also says that
     libraries stay uncompressed and aligned to 16 KB pages. `tools/aab-check.sh` builds one with a

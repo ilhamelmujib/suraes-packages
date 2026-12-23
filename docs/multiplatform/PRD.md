@@ -29,21 +29,21 @@ piece of that work without having seen the project before, an AI agent included.
 
 | Gate | Lines ticked | What holds it back |
 |---|---|---|
-| Alpha: a developer can trust the loop | 1 of 5 | hot reload (WP-03, compiler work); no phone run yet (WP-04, decision 2); assets and back not yet seen on a simulator or an emulator |
-| Beta: a developer can ship to testers | 0 of 6 | no upload to either store (decision 3), crash reports not tried on phones (WP-08), the phone builds do not run in CI yet (no published build of suraes main, WP-10) |
+| Alpha: a developer can trust the loop | 2 of 5 | no phone run yet (WP-04, decision 2); assets and back not yet seen on a simulator or an emulator |
+| Beta: a developer can ship to testers | 0 of 6 | no upload to either store (decision 3), crash reports not tried on phones (WP-08), CI has no speed or size gate yet (WP-10, WP-11) |
 | 1.0: a stranger can depend on it | 0 of 6 | everything above |
 
 | Work packages | Count | Which |
 |---|---|---|
 | done | 1 | WP-05 |
 | started | 13 | WP-01, 02, 06, 07, 08, 10, 11, 13, 14, 15, 16, 21, 22 |
-| not started | 8 | WP-03, 04, 09, 12, 17 to 20 |
+| not started | 7 | WP-04, 09, 12, 17 to 20 |
 
 **The next three steps**, in order:
 
 1. The owner answers decisions 2 and 3: phones and store accounts unblock most of what is left.
-2. WP-03: hot reload under two seconds. This is compiler work and needs no phone.
-3. WP-04: the device session, which also finishes WP-01 and WP-02.
+2. WP-04: the device session, which also finishes WP-01 and WP-02.
+3. WP-09: smaller libraries. This is compiler work and needs no phone.
 
 ## 1. The goal
 
@@ -126,8 +126,8 @@ untested. Treat it as one run of an early build, and nothing since. WP-04 replac
 | Accessibility | simulated in part | VoiceOver, TalkBack and macOS trees exist; no full pass with a screen reader |
 | Packaging for the stores | written, headless | `.ipa`, privacy manifest, icon catalog, upload command (headless); the `.aab` built, checked and run on an emulator from its own APKs; nothing sent to a store (section 4) |
 | Crash reports | simulated | `ui.onCrash` and `app symbolicate`; not on a phone (WP-08) |
-| CI for mobile targets | run on a Mac | `.ci/mobile.sh` passes; `.github/workflows/mobile.yml` is skipped until `.ci/compiler.txt` names a build of suraes main |
-| Speed and size gates | headless | `ui/bench/gate.sh` refuses today on purpose: reload 8.3 s against a 2 s limit |
+| CI for mobile targets | in CI in part | `.ci/mobile.sh` passes on a Mac; in `.github/workflows/mobile.yml` the Android job passed, the macOS jobs waited for a machine (23 December 2026) |
+| Speed and size gates | headless | `ui/bench/gate.sh` passes on a quiet Mac (23 December 2026); not in CI |
 | Public API | written | 1,555 signatures in `ui/API.txt`, checked by `ui/tools/api.sh --check`; not yet read by the owner |
 
 ## 4. What stops a release today
@@ -139,7 +139,7 @@ struck-through blocker is fixed in the code and waits for the proof named after 
 |---|---|---|---|
 | 1 | ~~**Files in `assets/` never reach a phone.**~~ Packaged since 22 December (headless check of the `.app` and the APK); still to be seen on a simulator and an emulator | the packager copied nothing from `assets/` | WP-01 |
 | 2 | **Back leaves the app on Android 16.** With target SDK 36 the system takes the back key before native code sees it. The manifest opts out since 22 December; not yet seen on an emulator | AOSP `ViewRootImpl.NativePreImeInputStage`; our only handling is key code 4 in `ui/src/android.sur` | WP-02 |
-| 3 | **Hot reload takes 8 s, not under one.** Each save compiles the whole `ui` package again | measured, median 8.1 s, quiet machine; `ui/bench` gate 8.3 s | WP-03 |
+| 3 | ~~**Hot reload takes 8 s.**~~ 1.8 s since 23 December 2026 | measured, median of ten, quiet machine ([benchmarks.md](benchmarks.md#hot-reload)) | WP-03 |
 | 4 | **Nothing has gone to the App Store.** Since 22 December `app ios archive` makes an `.ipa` (asset catalog through `actool`, privacy manifest, encryption key, store keys, distribution profile check) and `app ios upload` calls `altool`; neither has met App Store Connect | `archive` and `upload` in `ui/tools/app/src/main.sur`; no Apple account here | WP-06, decision 3 |
 | 5 | **Nothing has gone to Google Play.** Since 23 December the `.aab` is built, passes bundletool and runs on an emulator | `ui/tools/aab-check.sh` | WP-07, decision 3 |
 | 6 | **A crash at a user's is invisible** | solved 23 December 2026 with `ui.onCrash` (simulator and emulators); before that nothing in `ui/src` | WP-08 |
@@ -162,7 +162,7 @@ Details and sources are in [evidence.md](evidence.md).
 |---|---|---|---|---|
 | Path to both stores | written, never used | yes | yes | yes, and hosted builds (EAS) |
 | Second language for a platform API | never | none needed for much of it: ffigen and jnigen; otherwise Swift, Kotlin | Swift for what Kotlin cannot reach | Swift, Kotlin |
-| Hot reload | 8 s; iOS simulator, Android, macOS | stateful, on devices | desktop target | Fast Refresh |
+| Hot reload | 1.8 s (5.2 s at 60,000 lines); iOS simulator, Android, macOS | stateful, on devices | desktop target | Fast Refresh |
 | An AI agent can drive the app | yes, `app mcp` | yes | yes, experimental, desktop | yes, experimental |
 | Desktop | macOS, `.app` and `.dmg`, not notarized | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS (separate projects) |
 | Web | no | yes | yes | yes |
@@ -174,7 +174,7 @@ screen, and an agent that can drive it.
 
 **What not to claim yet:**
 
-- hot reload "well under a second": wrong today ([benchmarks.md](benchmarks.md));
+- hot reload "under a second": it takes 1.8 s ([benchmarks.md](benchmarks.md));
 - an APK of 2.2 MB: wrong today ([benchmarks.md](benchmarks.md));
 - a path to the stores: written but never used;
 - being faster than anyone on a phone: measured on a simulator and an emulator only.
@@ -189,7 +189,7 @@ line in the same commit as its proof, and write the date and the commit after it
 
 - [ ] An app with an image and a font in `assets/` shows both on the iOS simulator and the Android emulator (WP-01).
 - [ ] Back closes the keyboard, then a dialog, then a screen, then the app, on an Android 16 emulator, by gesture and by button (WP-02).
-- [ ] Median hot reload of the todo example is 2 s or less on the reference machine (WP-03).
+- [x] Median hot reload of the todo example is 2 s or less on the reference machine (WP-03).
 - [ ] `gallery` and `helpdesk-mobile` ran through the [device script](work-packages.md#the-device-script) on one real iPhone and one real Android phone; each failure has an issue (WP-04).
 - [x] `ui/README.md` and `ui/ROADMAP.md` state only current, measured facts (WP-05). 22 December 2026.
 
@@ -226,7 +226,7 @@ W7, W8, W9 (features): in parallel, never ahead of an open alpha item
 **Why features come second.** suraes already has more widgets than a first app needs. Nobody
 can publish with it. Each feature added before WP-04 is one more thing never touched by a finger.
 
-**What can go on without the owner.** WP-03 (with the compiler session), WP-08's design and its
+**What can go on without the owner.** WP-09 (with the compiler session), WP-08's design and its
 headless parts, WP-11 scope 4 (120 Hz, written and headless), WP-17, WP-21, WP-22. Everything else
 waits for decision 2 or 3.
 
@@ -235,7 +235,7 @@ waits for decision 2 or 3.
 | Risk | Likelihood | Effect | What to do |
 |---|---|---|---|
 | The device session finds problems in touch, keyboard or scrolling that the headless tests cannot see | high | weeks of fixes | do WP-04 before more gestures are written |
-| Fast reload needs separate compilation, a large compiler change | high | the main promise stays unmet | WP-03 has a cheaper first step: compile `ui` once, the app against it |
+| Reload grows with the app: 5.2 s at 60,000 lines, 16 s at 168,000, as nothing is kept between builds | high | large apps feel slow to work on | compile `ui` once and the app against it (WP-03, steps 3 and 4) |
 | Android scrolling stays behind Compose because each frame is copied from the CPU | medium | the comparison is lost on one row | WP-11 measures on a phone first; only then a GPU path |
 | A store rejects an app made without Xcode or Gradle for a reason nobody foresaw | medium | beta slips | upload a trivial app in the first days of WP-06 and WP-07; the archive code is written, so this is now the first step |
 | Some Android APIs need a Java subclass (push, a delayed notification) | certain | those features stay out | decision 4 |
@@ -256,7 +256,7 @@ it blocks.
 | 3 | Which store accounts are used? | An organization account on Play if there is a legal entity: a personal account made after 13 November 2023 needs 12 testers for 14 days first | WP-06, WP-07 | open |
 | 4 | May the packager generate a small dex for APIs that only call back into Java (push, live location)? | Yes, generated by suraes and off by default | WP-18 | allowed for accessibility only, so far |
 | 5 | Where do crash reports go? | To an address the app's developer sets; no suraes service, nothing sent by default | WP-08 | built as recommended: `ui.onCrash` gives the report to the app |
-| 6 | Who does the reload speed and the library size? | The compiler sessions, with WP-03 first: both are compiler changes | WP-03, WP-09 | open |
+| 6 | Who does the reload speed and the library size? | The compiler sessions: WP-03 is done, WP-09 is next | WP-03, WP-09 | open |
 | 7 | Which app is the one that goes live? | A small one with no server to run, so that a review does not depend on a backend. `helpdesk-mobile` second | 1.0 | open |
 
 ## 10. How to work here

@@ -17,14 +17,14 @@ Whoever changes a status updates this table and the block in the same commit.
 |---|---|---|---|---|---|---|
 | [WP-01](#wp-01-assets-in-phone-builds) | Assets in phone builds | alpha | S | | | started (2e785d1) |
 | [WP-02](#wp-02-back-on-android-16) | Back on Android 16 | alpha | S | | an API 36 emulator | started (2e785d1) |
-| [WP-03](#wp-03-hot-reload-under-two-seconds) | Hot reload under two seconds | alpha | L | | the compiler session | not started |
+| [WP-03](#wp-03-hot-reload-under-two-seconds) | Hot reload under two seconds | alpha | L | | the compiler session | done (23 December 2026) |
 | [WP-04](#wp-04-the-device-session) | The device session | alpha | M | 01, 02 | **decision 2**, two phones | not started |
 | [WP-05](#wp-05-documents-that-tell-the-truth) | Documents that tell the truth | alpha | S | | | done (22 December 2026) |
 | [WP-06](#wp-06-the-app-store) | The App Store | beta | L | 01, 04 | **decision 3**, an Apple account | started: `archive`, `upload`, [release guide](release-guide.md) (never sent) |
 | [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | started: the `.aab` is built and checked, its APKs ran on an emulator (23 December 2026); never sent |
 | [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | phones | written, simulator and emulator (23 December 2026) |
 | [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session | not started |
-| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | a published build of suraes main | started: passes on a Mac (23 December 2026); skipped in CI until `.ci/compiler.txt` names a compiler |
+| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | a published build of suraes main | started: `mobile.yml` runs in CI with a published build of suraes main (23 December 2026); Android passed there, the macOS jobs waited for a machine |
 | [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | started |
 | [WP-12](#wp-12-accessibility) | Accessibility | beta | L | 04 | two phones | not started |
 | [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | | started (22 December 2026) |
@@ -130,10 +130,16 @@ promise an agent and a person feel most, and the README claims a tenth of it.
 4. Keep the parsed and checked form of unchanged packages between runs, or keep the compiler running.
 
 **Done when.**
-- [ ] The todo example reloads in 2 s or less at the median of ten on the reference machine; `helpdesk-mobile` in 3 s.
-- [ ] A change to a type used by `ui`'s generic functions reloads correctly (a test).
-- [ ] An app reloaded 50 times shows what a fresh build shows, and its memory does not keep growing.
-- [ ] The three documents that promise "under a second" give the measured time.
+- [x] The todo example reloads in 2 s or less at the median of ten on the reference machine; `helpdesk-mobile` in 3 s. (1.8 s and 1.8 s.)
+- [x] A change to a type used by `ui`'s generic functions reloads correctly (a test). (`ui/bench/reload/soak.py`, by hand.)
+- [x] An app reloaded 50 times shows what a fresh build shows, and its memory does not keep growing. (9.0 to 11.0 MB.)
+- [x] The three documents that promise "under a second" give the measured time.
+
+**State (23 December 2026).** None of steps 2 to 4 was needed. The compiler (suraes `3cfddf21`) parses,
+optimizes and generates code on every core, and builds the same code as before; a build of todo went
+from 4.2 s to 1.6 s. On macOS and in the iOS simulator the dev host maps the new library itself, since `dlopen`
+waits for the system to scan it. Not tried: Android with the new compiler, the desktop window. An app of
+60,000 lines takes 5.2 s; to go lower, steps 3 and 4 are still there.
 
 **Risk.** High for step 3: the two halves must agree on layouts, reference counts and type keys. Step
 2 alone may reach alpha.
@@ -329,9 +335,16 @@ the same tests, an Android build. Artifacts: the APK and the `.app`.
 **23 December.** GitHub Actions runs again. `mobile.yml` has three jobs side by side (tests and the
 iOS build on macOS, Android and the app bundle on Linux), no secret, pinned actions. The compiler
 comes from `.ci/compiler.txt`, which names a commit of suraes, an address and a SHA-256
-(`.ci/install-suraes.sh`). There is no such file yet: suraes main has no published build, and
-publishing one is the owner's decision. Until then `mobile.yml` is skipped with a warning, and `ci.yml`
-uses the latest release and skips what needs a newer one.
+(`.ci/install-suraes.sh`). The builds are
+pre-releases of the public suraes repository, tagged `main-<commit>`; the owner agreed to publish them
+on 23 December. To move to a newer one: build the four archives from a pushed commit, publish them,
+and write the commit and the checksums in that file. Without the file `mobile.yml` is skipped with a
+warning, and `ci.yml` uses the latest release and skips what needs a newer one.
+
+The first run with it found what no Mac had shown: a panic in the runtime when a folder is read as a
+file on ext4 (fixed in suraes `b84517a1`), three examples whose tests needed a `build/` folder that a
+fresh checkout does not have, and a `ui` test that read a pixel outside its canvas on x86-64.
+
 On a Mac all of it takes 2 min 2 s, Android and the bundle included. A copy with an error in
 Android-only code failed `mobile.sh android` and passed `mobile.sh ios`.
 
@@ -362,8 +375,7 @@ Android-only code failed `mobile.sh android` and passed `mobile.sh ios`.
 **State (22 December 2026).** Scope 1 and 2 are in `ui/bench`: the headless frame workloads
 (`frames/`), the hot reload driver (`reload/`) and `gate.sh` + `gate.py` with `baseline.txt`
 (refuses 15% slower than the baseline, 3% larger without a note in `ui/CHANGELOG.md`, and over
-the Alpha limits of benchmarks.md — today `reload_ms` 8.3 s against 2 s, refused on purpose
-until WP-03 lands). Not done: scopes 3 to 5, 120 Hz on a phone, the 5%-with-a-note path (the
+the Alpha limits of benchmarks.md). Not done: scopes 3 to 5, 120 Hz on a phone, the 5%-with-a-note path (the
 size rule is 3%), and the gate has never run in CI (WP-10).
 
 ---

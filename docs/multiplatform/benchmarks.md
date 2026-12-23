@@ -1,7 +1,7 @@
 # Benchmarks and performance targets
 
 Part of the [multiplatform PRD](PRD.md). Everything under "Measured" was run on 22 December
-2026. No figure here comes from a phone, a simulator or an emulator.
+2026, unless it says 23 December. No figure here comes from a phone, a simulator or an emulator.
 
 **Reference machine:** Apple M5, 10 cores, 16 GB, macOS 26.6.2, Xcode 27.3, Android NDK 28.2,
 build-tools 36.0.0. Compiler: suraes 0.7.0-dev at `c0e2a914`. Package: `71c1e7c` (one commit
@@ -13,6 +13,25 @@ before fonts and drag and drop). Load average 1.5 to 3 for the rows marked *quie
 
 The todo example under `app mcp`, the headless agent host. *Quiet.*
 
+**23 December 2026** (suraes `3cfddf21`):
+
+| | Result |
+|---|---|
+| A reload of todo, ten in a row | 1,693 to 1,889 ms; **median 1.8 s** |
+| A reload of `examples/helpdesk-mobile`, five in a row | 1,796 to 1,928 ms; median 1.8 s |
+| A reload of an app of 200 screens, 60,213 lines, three in a row | 5,163 to 5,259 ms; median 5.2 s |
+| The same with 560 screens, 168,483 lines, three in a row | 15.2 to 16.8 s; median 16.3 s |
+| Of which compiling todo | about 1.6 s |
+| Memory of the host after 50 reloads | 11.0 MB, from 9.0 |
+
+The compiler uses every core and does less work twice. The rest came from macOS, which scans each
+new library for 0.5 to 0.8 s when it is first opened: the dev host now maps it itself
+(`ui/src/devload.sur`). And the agent host stops waiting when nothing on the screen moves. In the iOS
+simulator the app tool said 1.6 to 1.7 s for a build. The large app, its build times and its sizes
+are in [ui/bench/README.md](../../ui/bench/README.md#a-large-app-large).
+
+**22 December 2026**, before that work:
+
 | Step | Result |
 |---|---|
 | From nothing to the first answer (host, runtime and app are built) | 19.2 s |
@@ -22,9 +41,7 @@ The todo example under `app mcp`, the headless agent host. *Quiet.*
 | Reading the screen, then a screenshot (first call each) | 365 ms, 410 ms |
 
 The compiler accounts for about 7 of the 8 seconds: `ui` (39,000 lines) is compiled again on each
-save. `ui/README.md`, the packager's README and the changelog say "well under a second", which
-was true of a much smaller package. The windowed, simulator and Android `dev` commands were not
-timed; they use the same compile step.
+save. The windowed and Android `dev` commands were not timed; they use the same compile step.
 
 ### Size
 
@@ -116,7 +133,7 @@ place suraes was behind is Android scrolling: about 40 ms for the slowest 1% of 
 
 | | Now | Alpha | 1.0 |
 |---|---|---|---|
-| Hot reload, todo, median | 8.1 s | 2 s | 1 s |
+| Hot reload, todo, median | 1.8 s | 2 s | 1 s |
 | Android library, todo, stripped | 6.23 MB | no growth | 4.2 MB (as iOS now) |
 | Android library, todo, `gzip -9` | 1.80 MB | no growth | 1.5 MB |
 | Counter's size as a share of gallery's | 99% | - | 60% or less |
@@ -184,9 +201,8 @@ higher and the two are not the same measurement.
 
 `ui/bench/gate.sh` compares a run with `ui/bench/baseline.txt` and refuses a tree that is 15%
 slower, over an Alpha limit of this page, or 3% larger with no line in `ui/CHANGELOG.md`.
-On 22 December 2026 it refuses the tree it was written on: hot reload is 8.3 s against the
-2 s Alpha limit (WP-03). The gate is run by hand, not in CI.
+The gate is run by hand, not in CI.
 
 **Not measured, and needed:** anything on a phone; a store's own download size; a release APK;
-memory with a window open; the windowed, simulator and Android reload; Compose, Flutter and React
+memory with a window open; the windowed and Android reload; Compose, Flutter and React
 Native beside suraes on the same phones.

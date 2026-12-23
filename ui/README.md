@@ -68,10 +68,9 @@ suraes app android dev      # the same on an Android device or emulator
 
 With `dev`, each save builds only the app's own code and the running
 app loads it, on the iOS simulator, an Android device or emulator, or in a macOS window. A
-save took 8.1 s median for the todo example on 22 December 2026 (measured through `app mcp`,
-which uses the same compile step; see
-[benchmarks](../docs/multiplatform/benchmarks.md) — under 2 s is
-[WP-03](../docs/multiplatform/work-packages.md)). The
+reload took 1.8 s median for the todo example, 1.8 s for the helpdesk app and 5.2 s for an app of
+60,000 lines on 23 December 2026 (Apple M5, measured through `app mcp`, which uses the same
+compile step; see [benchmarks](../docs/multiplatform/benchmarks.md)). The
 screens the app opened by name (`nav.route`, `nav.go`) are opened again by the new code, so it
 stays on the screen it was on, and the signals keep their values. A signal made where the
 app sets itself up, or where a named screen is built, is matched with the one the code before

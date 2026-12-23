@@ -1,0 +1,227 @@
+//! Loads a freshly built library into a dev host on macOS and the iOS simulator, without
+//! `dlopen`: macOS scans every new program file the first time it is opened, which takes half a
+//! second or more, whatever its size, and a hot reload makes a new file each time.
+//!
+//! The library is one the app tool linked from suraes code alone (`suraes build --lib`), so what
+//! dyld would do for it is little: its segments go into memory of this process, and the
+//! pointers to what the host defines, which the symbol table lists, are filled in. Anything
+//! that does not look like that is left to `dlopen`. Only for development: it needs a process
+//! without the hardened runtime, as dev builds are.
+import std.unsafe as mem
+import host
+
+@extern("open")
+@cfg("macos")
+unsafe fun cOpen(path: *UInt8, flags: Int32) -> Int32
+
+@extern("read")
+@cfg("macos")
+unsafe fun cRead(fd: Int32, to: Int, n: Int) -> Int
+
+@extern("close")
+@cfg("macos")
+unsafe fun cClose(fd: Int32) -> Int32
+
+@extern("lseek")
+@cfg("macos")
+unsafe fun cSeek(fd: Int32, at: Int, from: Int32) -> Int
+
+@extern("mmap")
+@cfg("macos")
+unsafe fun cMmap(at: Int, n: Int, prot: Int32, flags: Int32, fd: Int32, off: Int) -> Int
+
+@extern("munmap")
+@cfg("macos")
+unsafe fun cMunmap(at: Int, n: Int) -> Int32
+
+@extern("mprotect")
+@cfg("macos")
+unsafe fun cMprotect(at: Int, n: Int, prot: Int32) -> Int32
+
+@extern("memcpy")
+@cfg("macos")
+unsafe fun cCopy(to: Int, from: Int, n: Int) -> Int
+
+@extern("sys_icache_invalidate")
+@cfg("macos")
+unsafe fun cFlushCode(at: Int, n: Int)
+
+@extern("dlsym")
+@cfg("macos")
+unsafe fun cFind(h: Int, name: Int) -> Int
+
+@cfg("macos")
+unsafe fun word32(p: Int) -> Int = Int(mem.ptr[UInt32](p).read())
+
+@cfg("macos")
+unsafe fun word64(p: Int) -> Int = mem.ptr[Int](p).read()
+
+// Mach-O (mach-o/loader.h)
+const MAGIC_64 = 0xFEEDFACF
+const LC_SEGMENT_64 = 0x19
+const LC_SYMTAB = 0x2
+const LC_DYSYMTAB = 0xB
+const LC_CHAINED_FIXUPS = 0x80000034
+// section types: pointers to symbols, and code that sets itself up (nothing suraes makes)
+const NON_LAZY_POINTERS = 6
+const LAZY_POINTERS = 7
+const INIT_POINTERS = 9
+const FIRST_THREAD_LOCAL = 0x11
+const LAST_THREAD_LOCAL = 0x15
+// a pointer of the library's own, already an address in it
+const LOCAL = 0x80000000
+
+/// The address of function `name` of the library in `file`, loaded into this process; 0 when
+/// it is not a library this can load.
+@cfg("macos")
+public unsafe fun load(file: String, name: String) -> Int {
+    let path = host.cstr(file)
+    let fd = cOpen(path, Int32(0))
+    host.cFree(path)
+    if Int(fd) < 0 {
+        return 0
+    }
+    let size = cSeek(fd, 0, Int32(2))
+    let _ = cSeek(fd, 0, Int32(0))
+    // private, anonymous memory, to read and write
+    let f = cMmap(0, size.max(4096), Int32(3), Int32(0x1002), Int32(-1), 0)
+    var got = 0
+    while f != -1 && got < size {
+        let n = cRead(fd, f + got, size - got)
+        if n <= 0 {
+            break
+        }
+        got += n
+    }
+    if f == -1 {
+        let _ = cClose(fd)
+        return 0
+    }
+    let main = if got == size && size > 4096 { place(f, fd, name) } else { 0 }
+    let _ = cClose(fd)
+    let _ = cMunmap(f, size.max(4096))
+    main
+}
+
+@cfg("!macos")
+public unsafe fun load(file: String, name: String) -> Int = 0
+
+/// Places the library whose file is at `f`; the address of its function `name`, or 0.
+@cfg("macos")
+unsafe fun place(f: Int, fd: Int32, name: String) -> Int {
+    if word32(f) != MAGIC_64 {
+        return 0
+    }
+    var segments: [Int] = []
+    var symtab = 0
+    var dysym = 0
+    var end = 0
+    var c = f + 32
+    for _ in 0..<word32(f + 16) {
+        let kind = word32(c)
+        if kind == LC_SEGMENT_64 {
+            segments.append(c)
+            end = end.max(word64(c + 24) + word64(c + 32))
+        } else if kind == LC_SYMTAB {
+            symtab = c
+        } else if kind == LC_DYSYMTAB {
+            dysym = c
+        } else if kind == LC_CHAINED_FIXUPS {
+            return 0
+        }
+        c += word32(c + 4)
+    }
+    if symtab == 0 || dysym == 0 || end == 0 || word64(segments[0] + 24) != 0 {
+        return 0
+    }
+    let at = cMmap(0, end, Int32(3), Int32(0x1002), Int32(-1), 0)
+    if at == -1 {
+        return 0
+    }
+    let main = fill(f, fd, at, segments, symtab, dysym, name)
+    if main == 0 {
+        let _ = cMunmap(at, end)
+        return 0
+    }
+    for s in segments {
+        // code can be run, and no longer written
+        if (word32(s + 60) & 4) != 0 {
+            cFlushCode(at + word64(s + 24), word64(s + 32))
+            if Int(cMprotect(at + word64(s + 24), word64(s + 32), Int32(5))) != 0 {
+                let _ = cMunmap(at, end)
+                return 0
+            }
+        }
+    }
+    main
+}
+
+/// Copies the segments of the file at `f` to `at` and fills in the pointers to symbols.
+@cfg("macos")
+unsafe fun fill(f: Int, fd: Int32, at: Int, segments: [Int], symtab: Int, dysym: Int, name: String) -> Int {
+    let syms = f + word32(symtab + 8)
+    let strs = f + word32(symtab + 16)
+    let indirect = f + word32(dysym + 56)
+    let binder = "dyld_stub_binder".bytes()
+    for s in segments {
+        let to = at + word64(s + 24)
+        if (word32(s + 60) & 4) != 0 {
+            // code stays in the file: only the pages that run take memory (an app reloaded many
+            // times keeps all its libraries)
+            if cMmap(to, word64(s + 48), Int32(1), Int32(0x12), fd, word64(s + 40)) != to {
+                return 0
+            }
+        } else if (word32(s + 60) & 2) != 0 {
+            let _ = cCopy(to, f + word64(s + 40), word64(s + 48))
+        }
+    }
+    for s in segments {
+        for k in 0..<word32(s + 64) {
+            let x = s + 72 + 80 * k
+            let kind = word32(x + 64) & 255
+            if kind == INIT_POINTERS || (kind >= FIRST_THREAD_LOCAL && kind <= LAST_THREAD_LOCAL) {
+                return 0
+            }
+            if kind != NON_LAZY_POINTERS && kind != LAZY_POINTERS {
+                continue
+            }
+            let to = at + word64(x + 32)
+            for i in 0..<word64(x + 40) / 8 {
+                let p = mem.ptr[Int](to + 8 * i)
+                let n = word32(indirect + 4 * (word32(x + 68) + i))
+                if (n & LOCAL) != 0 {
+                    p.write(p.read() + at)
+                    continue
+                }
+                let sym = syms + 16 * n
+                // defined here (N_SECT), or by the host; C names start with `_`
+                let own = (Int(mem.ptr[UInt8](sym + 4).read()) & 14) == 14
+                let v = if own { at + word64(sym + 8) } else { cFind(-2, strs + word32(sym) + 1) }
+                // dyld's own helper, for pointers filled in at their first use: none are left
+                if v == 0 && !same(strs + word32(sym), binder) {
+                    return 0
+                }
+                p.write(v)
+            }
+        }
+    }
+    let want = "_{name}".bytes()
+    for i in 0..<word32(symtab + 12) {
+        let sym = syms + 16 * i
+        if (Int(mem.ptr[UInt8](sym + 4).read()) & 14) == 14 && same(strs + word32(sym), want) {
+            return at + word64(sym + 8)
+        }
+    }
+    0
+}
+
+/// Whether the C string at `p` is `want`.
+@cfg("macos")
+unsafe fun same(p: Int, want: [UInt8]) -> Bool {
+    for (i, b) in want.enumerate() {
+        if mem.ptr[UInt8](p + i).read() != b {
+            return false
+        }
+    }
+    Int(mem.ptr[UInt8](p + want.count).read()) == 0
+}

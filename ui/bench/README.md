@@ -47,6 +47,41 @@ Each line is `name median_ms p99_ms frames`. `SURAES_FRAMES` sets the frame coun
 speaks MCP on its standard input, edits `src/main.sur` (a comment) and calls `reload`,
 timing each call. It prints `reload_ms median p99 n` and the raw times. `RELOADS` sets how
 many (5). This measures the same thing a coding agent waits for, compiler and load included.
+`python3 reload/driver.py APP PROJECT N` does the same for another project; it edits
+`src/main.sur`, so give it a copy.
+
+`python3 reload/soak.py APP PROJECT 50` reloads a copy of the todo example 50 times (about two
+minutes). Each edit changes the title and the fields of the type its signal and list hold, and must
+show at once; at the end a host started afresh must show the same screen. It prints the host's
+memory: 9.0 MB before, 11.0 MB after 50 reloads (23 December 2026).
+
+## A large app (`large/`)
+
+`python3 large/make.py FOLDER 200` writes an app of 200 screens, 60,213 lines: each screen a
+feature with its model, store, list and form. 23 December 2026, Apple M5:
+
+| | Time | Peak memory |
+|---|---|---|
+| `suraes check` | 1.8 s | |
+| `suraes build --lib`, clean | 4.9 s | 3.1 GB |
+| the same after a one-line change (nothing is kept between builds) | 5.0 s | 3.0 GB |
+| the same with the compiler before 23 December | 15.1 s | 2.0 GB |
+| a hot reload (`app mcp`), median of three | 5.2 s | |
+
+| Program | Size | `gzip -9` |
+|---|---|---|
+| iOS (simulator, release) | 20.9 MB | 7.2 MB |
+| Android APK (arm64, debug) | 23.5 MB | 7.7 MB |
+| macOS (arm64, release) | 20.8 MB | |
+
+All of it grows with the app. 560 screens, 168,483 lines: a build takes 13.2 s and 4.7 GB, a hot reload
+16.3 s, and the iOS program is 48.6 MB (17.1 MB with `gzip -9`).
+
+```sh
+python3 large/make.py /tmp/large 200 && cd /tmp/large
+/usr/bin/time -l $SURAES build --lib -o large.o
+$APP ios --sim --release ; $APP android ; $APP macos --release     # APP: ui/tools/app/build/app
+```
 
 ## The gate (`gate.sh`)
 
@@ -63,8 +98,8 @@ refuses (exit 1) when a value is 15% slower than `baseline.txt`, over an Alpha l
 with no note in `ui/CHANGELOG.md`. `SKIP_RELOAD=1` and `SKIP_SIZE=1` leave those out for a
 quick run.
 
-On 22 December 2026 the gate refuses the tree it was written on: hot reload medians 8.3 to
-8.7 s against the Alpha limit of 2 s (WP-03, the compiler).
+Run it on a quiet machine: with other work going on, a reload goes over its limit of 2 s
+(1.8 s quiet, 2.1 s at a load of 30).
 
 The text screens use Roboto Regular (`../fonts`), kerning, and four glyph positions between
 pixels, like a UI would. The reference for the numbers in the changelog was a C program of
