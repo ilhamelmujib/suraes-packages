@@ -17,12 +17,16 @@
   - Verified 23 December 2026: the todo example in the iOS 27.0 simulator, by eye, with "☐", "☑",
     "✕", "✓ ★ →", Chinese, Japanese, Korean, Arabic and Devanagari, regular and bold; on macOS the
     same example through `app mcp`'s screenshot and a test that paints with `systemText()`.
+  - On Android 16 the system's Noto Sans CJK is a variable PostScript (CFF2) font, which `ui`
+    cannot read yet: Noto Serif CJK stands in, so Chinese, Japanese and Korean show there with
+    serifs. Fixed with it: "☑" and "✔" drew nothing on Android 14 and later, because the emoji
+    font there (COLR pictures, which `ui` cannot draw) took them with empty glyphs before the
+    symbol font was asked; such an emoji font is now left out. Emoji still do not show there.
+  - Verified 23 December 2026 on an Android 16 emulator, by eye: the same texts as on iOS.
   - Not verified: a phone or tablet (the simulator's paths without its root are assumed); the
     macOS window itself by eye (a screen capture was refused); `app ios dev`; the iOS 26.5
-    simulator (its files and font numbers were read, the app not run). Android and Linux were
-    not run at all: the Android files are named in the API 36 system image, and its Noto Sans CJK
-    may be a variable PostScript (CFF2) font, which `ui` cannot read, so Chinese, Japanese and
-    Korean may still be missing there; the Linux paths are Debian's and Arch's.
+    simulator (its files and font numbers were read, the app not run); Android before 16; Linux,
+    which was not run at all (its paths are Debian's and Arch's).
   - Limits: the fallback fonts have no bold of their own (it is thickened, or the font's weight
     axis); the order of the three is chosen when the app starts, and on Android before the
     system's languages are known, so Simplified Chinese shapes come first there.
