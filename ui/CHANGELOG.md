@@ -25,6 +25,8 @@
   Playwright's Chromium, Firefox and WebKit only; not on a phone or with a real screen reader. The
   size class follows the window (`widthClass`, `twoPane` react to a resize). `Ui.busyFrames`,
   `Ui.shortcutList` and `Navigator.topArg` are new. See `web/README.md`.
+- Fixed: newer emoji (🥹, 🫶, 🫠) were blank at some text sizes on macOS. Apple's font leaves them out
+  of some of its sizes, and `ui` looked only in the size it liked best; now in the best that has them.
 - `ui.holdPicker(child, labels, onPick:) { i, isUnder -> … }`: a bar of options over a control, as for
   reactions. A tap opens it; so does holding, from where the finger slides on to an option and lets go.
 - `ScrollRef.row`: the first row of a list that shows, as `offset()` says how far it is scrolled.
