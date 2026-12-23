@@ -23,30 +23,38 @@ case "$(uname -s)-$(uname -m)" in
     Darwin-x86_64) target=x86_64-macos ;;
     Linux-aarch64 | Linux-arm64) target=aarch64-linux ;;
     Linux-x86_64) target=x86_64-linux ;;
+    MINGW*-x86_64 | MSYS*-x86_64) target=x86_64-windows ;;
     *) echo "no suraes for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
+# (the archive for Windows is a .zip)
+ext=tar.gz
+[ $target != x86_64-windows ] || ext=zip
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
 if [ -f .ci/compiler.txt ]; then
-    url=$(sed -n 's/^url //p' .ci/compiler.txt | sed "s/%TARGET%/$target/")
+    url=$(sed -n 's/^url //p' .ci/compiler.txt | sed "s/%TARGET%/$target/; s/\.tar\.gz$/.$ext/")
     sum=$(sed -n "s/^sha256 $target //p" .ci/compiler.txt)
     [ -n "$url" ] && [ -n "$sum" ] || { echo ".ci/compiler.txt has no build for $target" >&2; exit 1; }
     echo "suraes main $(sed -n 's/^commit //p' .ci/compiler.txt)" >&2
 else
     base=https://github.com/$repo/releases/latest/download
     curl -fsSL --retry 3 "$base/SHA256SUMS" -o "$dir/SHA256SUMS"
-    line=$(grep -- "-$target.tar.gz$" "$dir/SHA256SUMS")
+    line=$(grep -- "-$target.$ext$" "$dir/SHA256SUMS")
     sum=${line%% *}
     url=$base/${line##* }
     echo "suraes, the latest release" >&2
 fi
-curl -fsSL --retry 3 "$url" -o "$dir/suraes.tar.gz"
+curl -fsSL --retry 3 "$url" -o "$dir/suraes.$ext"
 if command -v sha256sum >/dev/null; then
-    echo "$sum  $dir/suraes.tar.gz" | sha256sum -c - >&2
+    echo "$sum  $dir/suraes.$ext" | sha256sum -c - >&2
 else
-    echo "$sum  $dir/suraes.tar.gz" | shasum -a 256 -c - >&2
+    echo "$sum  $dir/suraes.$ext" | shasum -a 256 -c - >&2
 fi
-tar xzf "$dir/suraes.tar.gz" -C "$dir"
+if [ $ext = zip ]; then
+    unzip -q "$dir/suraes.$ext" -d "$dir"
+else
+    tar xzf "$dir/suraes.$ext" -C "$dir"
+fi
 for bin in "$dir"/suraes-*/bin; do
-    echo "$bin"
+    if [ $ext = zip ]; then cygpath -w "$bin"; else echo "$bin"; fi
 done
