@@ -1,0 +1,1274 @@
+// The Android backend. Android keeps its libsqlite private (an app's `dlopen` of it fails),
+// so the package runs SQL through the platform's own `android.database.sqlite` classes,
+// over JNI, on one thread of its own: the SQLite thread.
+//
+// Why one thread: the framework ties a transaction to the Java thread that began it,
+// and a suraes task may run on another worker after each wait; Java code also checks
+// the stack it runs on, which a task's stack is not. So every call into Java happens on
+// a thread this file makes with `pthread_create` and attaches to the virtual machine;
+// the tasks send it requests (`Req`) and wait for its answer (`Rep`). It holds every
+// connection of the process, which is one connection each to SQLite: the framework's
+// pool keeps a single connection when write-ahead logging is not turned on through Java.
+//
+// What runs there: a statement's values go into its text as literals (sqltext.sur: the
+// framework binds only strings to a query), it runs through `rawQuery` and its rows come
+// back a batch at a time, so the tasks read the columns of a row without asking the
+// thread. BEGIN, COMMIT, END and ROLLBACK are sent behind a comment (`/**/BEGIN`): the
+// framework acts on statements that start with those words itself, and would tie the
+// transaction to its Java thread's session. Whether a transaction is open is then
+// followed here (the `tx` of a connection) from the statements that succeed.
+
+import jvm
+import sqltext
+import sqltext.{Cell, Shape}
+import std.fs
+import std.time
+import std.task.{Channel, Mutex}
+import std.unsafe as mem
+
+@extern("pthread_create")
+unsafe fun cPthreadCreate(t: Int, attr: Int, f: Int, arg: Int) -> Int32
+
+@extern("malloc")
+unsafe fun cMalloc(n: Int) -> Int
+
+@extern("getuid")
+unsafe fun cGetuid() -> Int32
+
+@extern("suraes_thread_attach")
+unsafe fun suraesAttach()
+
+@extern("sr_list_share")
+unsafe fun listShare(p: Int) -> Int
+
+// result codes (sqlite3.h)
+const OK = 0
+const ERROR = 1
+const MISUSE = 21
+const RANGE = 25
+const ROW = 100
+const DONE = 101
+
+// how many rows one answer of the thread holds
+const FIRST_BATCH = 256
+const BATCH = 1024
+// how long `soon` looks before it waits, in seconds
+const SPIN = 0.0002
+
+// ---------- what the SQLite thread is asked, and answers ----------
+
+/// A request to the SQLite thread.
+enum Req {
+    open(path: String, flags: Int, reply: Channel[Rep])
+    close(db: Int, reply: Channel[Rep])
+    columns(db: Int, sql: String, reply: Channel[Rep])
+    run(db: Int, sql: String, batch: Int, reply: Channel[Rep])
+    write(db: Int, sql: String, reply: Channel[Rep])
+    script(db: Int, sql: [String], reply: Channel[Rep])
+    more(cursor: Int, batch: Int, reply: Channel[Rep])
+    drop(cursor: Int, reply: Channel[Rep])
+}
+
+/// What the SQLite thread answers.
+struct Rep {
+    rc: Int = 0
+    msg: String = ""
+    /// A connection (open) or an open cursor (run, more: 0 once its rows are all read).
+    handle: Int = 0
+    cols: [String] = []
+    rows: [[Cell]] = []
+    /// After a statement ran to its end: `changes()`, `last_insert_rowid()`, `total_changes()`
+    /// (`hasMeta` false when not read).
+    hasMeta: Bool = false
+    changes: Int = 0
+    rowid: Int = 0
+    total: Int = 0
+    /// The file of a connection (open), the version of SQLite (open).
+    text: String = ""
+    version: String = ""
+    /// How many statements of a script ran (script).
+    ran: Int = 0
+}
+
+// ---------- the SQLite thread ----------
+
+/// The framework's classes and methods the thread calls (global references, method ids).
+struct Java {
+    dbClass: Int
+    open: Int
+    rawQuery: Int
+    getPath: Int
+    dbClose: Int
+    next: Int
+    names: Int
+    type: Int
+    long: Int
+    double: Int
+    string: Int
+    blob: Int
+    cClose: Int
+    compile: Int
+    update: Int
+    long1: Int
+    sClose: Int
+}
+
+/// A connection on the thread: the database object, and two compiled statements that read
+/// `last_insert_rowid()` and `total_changes()` without a cursor (global references).
+struct Conn {
+    db: Int
+    rowid: Int
+    total: Int
+}
+
+/// The requests the thread reads; made, with the thread, on first use.
+static let JOBS: Channel[Req] = startThread()
+
+fun startThread() -> Channel[Req] {
+    let jobs = Channel[Req](capacity=64)
+    unsafe {
+        let l: [Channel[Req]] = [jobs]
+        let arg = listShare(mem.transmute[Int](l))
+        let t = cMalloc(8)
+        let rc = cPthreadCreate(t, 0, mem.fn_addr(serve).addr(), arg)
+        if rc != Int32(0) {
+            // no thread: the requests are answered by no one, so close the channel and let
+            // every request fail at once (`ask`)
+            jobs.close()
+        }
+    }
+    jobs
+}
+
+/// The thread: attaches to the runtime and to the virtual machine, then answers requests.
+fun serve(arg: Int) -> Int {
+    unsafe {
+        suraesAttach()
+    }
+    let jobs = unsafe { mem.transmute[[Channel[Req]]](arg) }[0]
+    let attached = jvm.attach()
+    let j = if attached { javaClasses() } else { nil }
+    var dbs: [Int: Conn] = [:]
+    var cursors: [Int: (Int, Int)] = [:]
+    var next = 1
+    loop {
+        let some(r) = soon(jobs) else { break }
+        let some(java) = j else {
+            let why = if attached { "the classes of android.database.sqlite were not found" } else {
+                "no Java virtual machine: before Android 12 call sqlite.useJavaVM(vm) with the app's JavaVM first"
+            }
+            reply(r, Rep(rc=ERROR, msg=why))
+            continue
+        }
+        jvm.pushFrame(64)
+        when r {
+            .open(path, flags, reply) -> {
+                let rep = openDb(java, path, flags, next)
+                if rep.rc == OK {
+                    dbs[next] = Conn(db=rep.handle, rowid=compiled(java, rep.handle, "select last_insert_rowid()"),
+                        total=compiled(java, rep.handle, "select total_changes()"))
+                    next += 1
+                    reply.send(Rep(rc=OK, handle=next - 1, text=rep.text, version=rep.version))
+                } else {
+                    reply.send(rep)
+                }
+            }
+            .close(db, reply) -> {
+                if let some(c) = dbs.get(db) {
+                    for st in [c.rowid, c.total] {
+                        if st != 0 {
+                            jvm.callVoid(st, java.sClose, [])
+                            let _ = jvm.takeException()
+                            jvm.dropGlobal(st)
+                        }
+                    }
+                    jvm.callVoid(c.db, java.dbClose, [])
+                    let _ = jvm.takeException()
+                    jvm.dropGlobal(c.db)
+                    dbs.remove(db)
+                }
+                reply.send(Rep())
+            }
+            .columns(db, sql, reply) -> {
+                let some(o) = dbs.get(db) else {
+                    reply.send(Rep(rc=MISUSE, msg="the connection is closed"))
+                    continue
+                }
+                reply.send(columnsOf(java, o.db, sql))
+            }
+            .run(db, sql, batch, reply) -> {
+                let some(o) = dbs.get(db) else {
+                    reply.send(Rep(rc=MISUSE, msg="the connection is closed"))
+                    continue
+                }
+                var rep = runQuery(java, o.db, sql, batch)
+                if rep.handle != 0 {
+                    // rows remain: keep the cursor (its global reference) under a number
+                    cursors[next] = (rep.handle, rep.cols.count)
+                    rep.handle = next
+                    next += 1
+                }
+                reply.send(rep)
+            }
+            .script(db, sql, reply) -> {
+                let some(o) = dbs.get(db) else {
+                    reply.send(Rep(rc=MISUSE, msg="the connection is closed"))
+                    continue
+                }
+                reply.send(runScript(java, o.db, sql))
+            }
+            .write(db, sql, reply) -> {
+                let some(o) = dbs.get(db) else {
+                    reply.send(Rep(rc=MISUSE, msg="the connection is closed"))
+                    continue
+                }
+                reply.send(runWrite(java, o, sql))
+            }
+            .more(c, batch, reply) -> {
+                let some((cur, n)) = cursors.get(c) else {
+                    reply.send(Rep(rc=MISUSE, msg="the statement has no rows left"))
+                    continue
+                }
+                let (rows, ended, fail) = readRows(java, cur, n, batch)
+                if let some(f) = fail {
+                    closeCursor(java, cur)
+                    cursors.remove(c)
+                    reply.send(f)
+                    continue
+                }
+                if ended {
+                    closeCursor(java, cur)
+                    cursors.remove(c)
+                    reply.send(Rep(rows=rows, handle=0))
+                } else {
+                    reply.send(Rep(rows=rows, handle=c))
+                }
+            }
+            .drop(c, reply) -> {
+                if let some((cur, _)) = cursors.get(c) {
+                    closeCursor(java, cur)
+                    cursors.remove(c)
+                }
+                reply.send(Rep())
+            }
+        }
+        jvm.popFrame()
+    }
+    0
+}
+
+/// Answers a request with `rep` (when the thread cannot do anything else).
+fun reply(r: Req, rep: Rep) {
+    when r {
+        .open(_, _, c) -> c.send(rep)
+        .close(_, c) -> c.send(rep)
+        .columns(_, _, c) -> c.send(rep)
+        .run(_, _, _, c) -> c.send(rep)
+        .write(_, _, c) -> c.send(rep)
+        .script(_, _, c) -> c.send(rep)
+        .more(_, _, c) -> c.send(rep)
+        .drop(_, c) -> c.send(rep)
+    }
+}
+
+/// Finds the framework's classes and methods (nil when one is missing).
+fun javaClasses() -> Java? {
+    let dbc = jvm.findClass("android/database/sqlite/SQLiteDatabase")
+    let cc = jvm.findClass("android/database/Cursor")
+    let sc = jvm.findClass("android/database/sqlite/SQLiteStatement")
+    if dbc == 0 || cc == 0 || sc == 0 {
+        return nil
+    }
+    let j = Java(
+        dbClass=jvm.globalRef(dbc),
+        open=jvm.staticMethod(dbc, "openDatabase", "(Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)Landroid/database/sqlite/SQLiteDatabase;"),
+        rawQuery=jvm.method(dbc, "rawQuery", "(Ljava/lang/String;[Ljava/lang/String;)Landroid/database/Cursor;"),
+        getPath=jvm.method(dbc, "getPath", "()Ljava/lang/String;"),
+        dbClose=jvm.method(dbc, "close", "()V"),
+        next=jvm.method(cc, "moveToNext", "()Z"),
+        names=jvm.method(cc, "getColumnNames", "()[Ljava/lang/String;"),
+        type=jvm.method(cc, "getType", "(I)I"),
+        long=jvm.method(cc, "getLong", "(I)J"),
+        double=jvm.method(cc, "getDouble", "(I)D"),
+        string=jvm.method(cc, "getString", "(I)Ljava/lang/String;"),
+        blob=jvm.method(cc, "getBlob", "(I)[B"),
+        cClose=jvm.method(cc, "close", "()V"),
+        compile=jvm.method(dbc, "compileStatement", "(Ljava/lang/String;)Landroid/database/sqlite/SQLiteStatement;"),
+        update=jvm.method(sc, "executeUpdateDelete", "()I"),
+        long1=jvm.method(sc, "simpleQueryForLong", "()J"),
+        sClose=jvm.method(sc, "close", "()V"),
+    )
+    if j.open == 0 || j.rawQuery == 0 || j.next == 0 || j.blob == 0 || j.compile == 0 || j.update == 0 || j.long1 == 0 {
+        return nil
+    }
+    some(j)
+}
+
+/// The error of the Java exception that waits, as SQLite's result code and message; nil
+/// when none waits.
+fun failure() -> Rep? {
+    let some((msg, cls)) = jvm.takeException() else { return nil }
+    let (code, text) = codeOf(msg, cls)
+    some(Rep(rc=code, msg=text))
+}
+
+/// SQLite's extended result code and message in a framework exception: its message ends
+/// with `(code 2067 SQLITE_CONSTRAINT_UNIQUE)` (older versions add lines after it); without
+/// one, the class says which.
+public fun codeOf(msg: String, cls: String) -> (Int, String) {
+    if let some(at) = msg.find(" (code ") {
+        let rest = msg[at + 7:]
+        var digits = ""
+        for c in rest.chars() {
+            if c >= '0' && c <= '9' {
+                digits = digits + c.toString()
+            } else {
+                break
+            }
+        }
+        if let ok(n) = digits.parseInt() {
+            return (n, msg[:at])
+        }
+    }
+    let text = if msg == "" { cls } else { msg }
+    let code = if cls.endsWith("SQLiteConstraintException") {
+        19
+    } else if cls.endsWith("SQLiteCantOpenDatabaseException") {
+        14
+    } else if cls.endsWith("SQLiteDatabaseCorruptException") {
+        11
+    } else if cls.endsWith("SQLiteFullException") {
+        13
+    } else if cls.endsWith("SQLiteDatabaseLockedException") {
+        5
+    } else if cls.endsWith("SQLiteReadOnlyDatabaseException") {
+        8
+    } else if cls.endsWith("SQLiteMisuseException") || cls.endsWith("IllegalStateException") {
+        MISUSE
+    } else {
+        ERROR
+    }
+    (code, text)
+}
+
+/// The directory of the app's databases (`Context.getDatabasePath`'s), made when missing:
+/// `/data/user/<user>/<package>/databases`. A relative path opens there, not in the
+/// working directory (the root, which an app cannot write).
+fun databasesDir() -> String {
+    let cmd = fs.readText("/proc/self/cmdline").unwrapOr("")
+    var pkg = ""
+    for c in cmd.chars() {
+        if c == '\0' || c == ':' {
+            break
+        }
+        pkg = pkg + c.toString()
+    }
+    let user = unsafe { Int(cGetuid()) } / 100000
+    let dir = "/data/user/{user}/{pkg}/databases"
+    if !fs.exists(dir) {
+        let _ = fs.mkdir(dir)
+    }
+    dir
+}
+
+fun openDb(j: Java, path: String, flags: Int, id: Int) -> Rep {
+    var file = path
+    if path != ":memory:" && path != "" && !path.startsWith("/") && !path.startsWith("file:") {
+        file = "{databasesDir()}/{path}"
+    }
+    if path == "" {
+        file = ":memory:"
+    }
+    let o = jvm.callStaticObject(j.dbClass, j.open, [jvm.newString(file), 0, flags])
+    if let some(f) = failure() {
+        return Rep(rc=f.rc, msg="{f.msg}: {path}")
+    }
+    let g = jvm.globalRef(o)
+    let file2 = jvm.text(jvm.callObject(g, j.getPath, []))
+    let _ = jvm.takeException()
+    // the library's version, once for each connection (it is the same for all)
+    var version = ""
+    let (vrows, _, _) = queryAll(j, g, "select sqlite_version()")
+    if vrows.count > 0 && vrows[0].count > 0 {
+        if let .text(v) = vrows[0][0] {
+            version = v
+        }
+    }
+    let _ = id
+    Rep(rc=OK, handle=g, text=file2, version=version)
+}
+
+fun closeCursor(j: Java, cur: Int) {
+    jvm.callVoid(cur, j.cClose, [])
+    let _ = jvm.takeException()
+    jvm.dropGlobal(cur)
+}
+
+/// The columns of a statement, from a cursor that is made but not moved: the framework
+/// prepares the statement (so its errors come back here, as from `sqlite3_prepare`) and
+/// runs it only when the cursor moves.
+fun columnsOf(j: Java, db: Int, sql: String) -> Rep {
+    let cur = jvm.callObject(db, j.rawQuery, [jvm.newString(sql), 0])
+    if let some(f) = failure() {
+        return f
+    }
+    let cols = jvm.texts(jvm.callObject(cur, j.names, []))
+    let fail = failure()
+    jvm.callVoid(cur, j.cClose, [])
+    let _ = jvm.takeException()
+    if let some(f) = fail {
+        return f
+    }
+    Rep(rc=OK, cols=cols)
+}
+
+/// Reads up to `batch` rows of a cursor with `n` columns: the rows, whether the cursor
+/// has no more, and the error of a row that failed.
+fun readRows(j: Java, cur: Int, n: Int, batch: Int) -> ([[Cell]], Bool, Rep?) {
+    var rows: [[Cell]] = []
+    while rows.count < batch {
+        let moved = jvm.callBool(cur, j.next, [])
+        if let some(f) = failure() {
+            return (rows, true, some(f))
+        }
+        if !moved {
+            return (rows, true, nil)
+        }
+        var row: [Cell] = []
+        for i in 0..<n {
+            let t = jvm.callInt(cur, j.type, [i])
+            let c = if t == 1 {
+                Cell.int(jvm.callLong(cur, j.long, [i]))
+            } else if t == 2 {
+                Cell.real(jvm.callDouble(cur, j.double, [i]))
+            } else if t == 3 {
+                let s = jvm.callObject(cur, j.string, [i])
+                let v = jvm.text(s)
+                jvm.dropLocal(s)
+                Cell.text(v)
+            } else if t == 4 {
+                let b = jvm.callObject(cur, j.blob, [i])
+                let v = jvm.bytesOf(b)
+                jvm.dropLocal(b)
+                Cell.blob(v)
+            } else {
+                Cell.null
+            }
+            row.append(c)
+        }
+        if let some(f) = failure() {
+            return (rows, true, some(f))
+        }
+        rows.append(row)
+    }
+    (rows, false, nil)
+}
+
+/// A compiled statement of `sql` on `db` (a global reference; 0 when it failed).
+fun compiled(j: Java, db: Int, sql: String) -> Int {
+    let st = jvm.callObject(db, j.compile, [jvm.newString(sql)])
+    if failure() != nil {
+        return 0
+    }
+    jvm.globalRef(st)
+}
+
+/// Runs a statement that returns no rows through a compiled statement (no cursor, no
+/// window of rows): `executeUpdateDelete` gives `changes()`, the connection's two compiled
+/// statements the rest.
+fun runWrite(j: Java, c: Conn, sql: String) -> Rep {
+    let st = jvm.callObject(c.db, j.compile, [jvm.newString(sql)])
+    if let some(f) = failure() {
+        return f
+    }
+    let n = jvm.callInt(st, j.update, [])
+    let fail = failure()
+    jvm.callVoid(st, j.sClose, [])
+    let _ = jvm.takeException()
+    jvm.dropLocal(st)
+    if let some(f) = fail {
+        return f
+    }
+    var r = Rep(rc=OK, hasMeta=true, changes=n)
+    if c.rowid != 0 {
+        r.rowid = jvm.callLong(c.rowid, j.long1, [])
+        let _ = jvm.takeException()
+    }
+    if c.total != 0 {
+        r.total = jvm.callLong(c.total, j.long1, [])
+        let _ = jvm.takeException()
+    }
+    r
+}
+
+/// Runs a statement and reads all its rows (for the thread's own small queries).
+fun queryAll(j: Java, db: Int, sql: String) -> ([[Cell]], [String], Rep?) {
+    let cur = jvm.callObject(db, j.rawQuery, [jvm.newString(sql), 0])
+    if let some(f) = failure() {
+        return ([], [], some(f))
+    }
+    let cols = jvm.texts(jvm.callObject(cur, j.names, []))
+    let (rows, _, fail) = readRows(j, cur, cols.count, 1000000)
+    jvm.callVoid(cur, j.cClose, [])
+    let _ = jvm.takeException()
+    (rows, cols, fail)
+}
+
+/// `changes()`, `last_insert_rowid()`, `total_changes()` of the connection, into `rep`.
+fun withMeta(j: Java, db: Int, rep: Rep) -> Rep {
+    var r = rep
+    let (rows, _, fail) = queryAll(j, db, "select changes(), last_insert_rowid(), total_changes()")
+    if fail == nil && rows.count == 1 && rows[0].count == 3 {
+        r.hasMeta = true
+        if let .int(a) = rows[0][0] {
+            r.changes = a
+        }
+        if let .int(b) = rows[0][1] {
+            r.rowid = b
+        }
+        if let .int(c) = rows[0][2] {
+            r.total = c
+        }
+    }
+    r
+}
+
+/// Runs a statement (its values already in its text) and reads its first `batch` rows; the
+/// cursor stays open (as `handle`, a global reference) when more rows may follow.
+fun runQuery(j: Java, db: Int, sql: String, batch: Int) -> Rep {
+    let cur = jvm.callObject(db, j.rawQuery, [jvm.newString(sql), 0])
+    if let some(f) = failure() {
+        return f
+    }
+    let cols = jvm.texts(jvm.callObject(cur, j.names, []))
+    let (rows, ended, fail) = readRows(j, cur, cols.count, batch)
+    if let some(f) = fail {
+        jvm.callVoid(cur, j.cClose, [])
+        let _ = jvm.takeException()
+        return f
+    }
+    if ended {
+        jvm.callVoid(cur, j.cClose, [])
+        let _ = jvm.takeException()
+        return withMeta(j, db, Rep(rc=OK, cols=cols, rows=rows))
+    }
+    Rep(rc=OK, cols=cols, rows=rows, handle=jvm.globalRef(cur))
+}
+
+/// Runs the statements of a script in order, each to its end, until one fails.
+fun runScript(j: Java, db: Int, sql: [String]) -> Rep {
+    var ran = 0
+    for s in sql {
+        let cur = jvm.callObject(db, j.rawQuery, [jvm.newString(s), 0])
+        if let some(f) = failure() {
+            var r = withMeta(j, db, f)
+            r.rc = f.rc
+            r.ran = ran
+            return r
+        }
+        var fail: Rep? = nil
+        loop {
+            let moved = jvm.callBool(cur, j.next, [])
+            if let some(f) = failure() {
+                fail = some(f)
+                break
+            }
+            if !moved {
+                break
+            }
+        }
+        jvm.callVoid(cur, j.cClose, [])
+        let _ = jvm.takeException()
+        jvm.dropLocal(cur)
+        if let some(f) = fail {
+            var r = withMeta(j, db, f)
+            r.rc = f.rc
+            r.ran = ran
+            return r
+        }
+        ran += 1
+    }
+    var r = withMeta(j, db, Rep(rc=OK))
+    r.ran = ran
+    r
+}
+
+// ---------- the tasks' side: connections and statements ----------
+
+/// A connection, as the tasks see it.
+struct ADb {
+    path: String = ""
+    /// The thread's number for it.
+    tid: Int = 0
+    alive: Bool = true
+    rc: Int = 0
+    msg: String = "not an error"
+    changes: Int = 0
+    rowid: Int = 0
+    total: Int = 0
+    /// Whether a transaction is open, whether a savepoint began it, and the savepoints open.
+    tx: Bool = false
+    spTx: Bool = false
+    sps: [String] = []
+}
+
+/// A prepared statement, as the tasks see it: its rows come from the thread a batch at
+/// a time.
+struct AStmt {
+    db: Int = 0
+    alive: Bool = false
+    shape: Shape? = nil
+    cols: [String] = []
+    binds: [Cell?] = []
+    rows: [[Cell]] = []
+    /// The row being read (-1 before the first).
+    at: Int = -1
+    /// The thread's cursor for the rows that remain (0: none).
+    cursor: Int = 0
+    /// 0 not run since the last reset, 1 has rows, 2 done, 3 failed.
+    phase: Int = 0
+    rc: Int = 0
+}
+
+struct Reg {
+    dbs: [ADb] = []
+    stmts: [AStmt] = []
+    freeStmts: [Int] = []
+    version: String = ""
+}
+
+static let REG: Mutex[Reg] = Mutex(Reg())
+
+/// Sends `r` to the thread and waits for its answer.
+fun ask(r: Req, reply: Channel[Rep]) -> Rep {
+    if JOBS.isClosed() {
+        return Rep(rc=ERROR, msg="the SQLite thread could not be started")
+    }
+    JOBS.send(r)
+    soon(reply) ?? Rep(rc=ERROR, msg="the SQLite thread stopped")
+}
+
+/// The next item of `ch`, looked for again and again for a moment before waiting: a
+/// request and its answer follow each other closely, and waking a thread that sleeps
+/// costs far more than the moment (on an emulator, 1000 inserts through one prepared
+/// statement took 126 ms waiting at once, 19 ms looking first).
+fun soon[T](ch: Channel[T]) -> T? {
+    let until = time.now() + SPIN
+    while time.now() < until {
+        if let some(v) = ch.receive(timeout=0.0) {
+            return some(v)
+        }
+    }
+    ch.receive()
+}
+
+/// The version of the framework's SQLite (once a connection was opened; else "").
+public fun version() -> String = REG.with { inout r -> r.version }
+
+/// Opens `path` with SQLite open `flags` (sqlite3.h): the result code and the connection's
+/// number (also when it failed, for its message).
+public fun open(path: String, flags: Int) -> (Int, Int) {
+    // the framework's flags: OPEN_READONLY 1, CREATE_IF_NECESSARY 0x10000000, and
+    // NO_LOCALIZED_COLLATORS 0x10, so that it adds no android_metadata table
+    var jf = 0x10
+    if (flags & 1) != 0 {
+        jf = jf | 1
+    } else if (flags & 4) != 0 {
+        jf = jf | 0x10000000
+    }
+    let reply = Channel[Rep](capacity=1)
+    let rep = ask(Req.open(path=path, flags=jf, reply=reply), reply)
+    // the connection's number is its place in `dbs` plus one
+    REG.with { inout r ->
+        if rep.rc == OK {
+            r.dbs.append(ADb(path=rep.text, tid=rep.handle))
+            if rep.version != "" {
+                r.version = rep.version
+            }
+        } else {
+            r.dbs.append(ADb(alive=false, rc=rep.rc, msg=rep.msg))
+        }
+        (rep.rc, r.dbs.count)
+    }
+}
+
+/// The thread's number for connection `db` (0 once it is closed).
+fun threadId(db: Int) -> Int = REG.with { inout r ->
+    if db >= 1 && db <= r.dbs.count && r.dbs[db - 1].alive { r.dbs[db - 1].tid } else { 0 }
+}
+
+/// Closes connection `db`.
+public fun close(db: Int) -> Int {
+    let id = threadId(db)
+    if id != 0 {
+        let reply = Channel[Rep](capacity=1)
+        let _ = ask(Req.close(db=id, reply=reply), reply)
+    }
+    REG.with { inout r ->
+        if db >= 1 && db <= r.dbs.count {
+            r.dbs[db - 1].alive = false
+        }
+    }
+    OK
+}
+
+/// Records the result `rc` and message of connection `db`.
+fun setError(db: Int, rc: Int, msg: String) {
+    REG.with { inout r ->
+        if db >= 1 && db <= r.dbs.count {
+            r.dbs[db - 1].rc = rc
+            r.dbs[db - 1].msg = if rc == OK { "not an error" } else { msg }
+        }
+    }
+}
+
+/// The message of the last failure on connection `db`.
+public fun errmsg(db: Int) -> String = REG.with { inout r ->
+    if db >= 1 && db <= r.dbs.count { r.dbs[db - 1].msg } else { "bad connection" }
+}
+
+/// The extended result code of the last call on connection `db`.
+public fun errcode(db: Int) -> Int = REG.with { inout r ->
+    if db >= 1 && db <= r.dbs.count { r.dbs[db - 1].rc } else { MISUSE }
+}
+
+/// The file of connection `db`.
+public fun filename(db: Int) -> String = REG.with { inout r ->
+    if db >= 1 && db <= r.dbs.count { r.dbs[db - 1].path } else { "" }
+}
+
+/// `changes()`, `last_insert_rowid()`, `total_changes()` of connection `db`.
+public fun meta(db: Int) -> (Int, Int, Int) = REG.with { inout r ->
+    if db >= 1 && db <= r.dbs.count {
+        let d = r.dbs[db - 1]
+        (d.changes, d.rowid, d.total)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+/// Whether connection `db` is outside a transaction.
+public fun autocommit(db: Int) -> Bool = REG.with { inout r ->
+    if db >= 1 && db <= r.dbs.count { !r.dbs[db - 1].tx } else { true }
+}
+
+/// Follows the transaction state of connection `db` after statement `s` succeeded.
+fun track(db: Int, s: Shape) {
+    let k = s.keyword
+    if k != "BEGIN" && k != "COMMIT" && k != "END" && k != "ROLLBACK" && k != "SAVEPOINT" && k != "RELEASE" {
+        return
+    }
+    // the words after the keyword, upper case, without comments
+    let words = s.sql.replace("\n", " ").replace("\t", " ").split(" ").filter { w -> w != "" }.map { w -> w.uppercased() }
+    REG.with { inout r ->
+        if db < 1 || db > r.dbs.count {
+            return
+        }
+        var d = r.dbs[db - 1]
+        if k == "BEGIN" {
+            d.tx = true
+            d.spTx = false
+        } else if k == "COMMIT" || k == "END" {
+            d.tx = false
+            d.sps = []
+        } else if k == "ROLLBACK" {
+            if words.contains("TO") {
+                // ROLLBACK TO a savepoint: it stays open, and so does the transaction
+            } else {
+                d.tx = false
+                d.sps = []
+            }
+        } else if k == "SAVEPOINT" {
+            if !d.tx {
+                d.tx = true
+                d.spTx = true
+            }
+            d.sps.append(words.last ?? "")
+        } else {
+            // RELEASE [SAVEPOINT] name: it and those opened after it end
+            let name = words.last ?? ""
+            while let some(top) = d.sps.removeLast() {
+                if top == name {
+                    break
+                }
+            }
+            if d.sps.isEmpty && d.spTx {
+                d.tx = false
+                d.spTx = false
+            }
+        }
+        r.dbs[db - 1] = d
+    }
+}
+
+/// Prepares the first statement of `sql` on connection `db`: the result code, the
+/// statement's number (0 for an empty statement) and whether more than blanks follow.
+public fun prepare(db: Int, sql: String) -> (Int, Int, Bool) {
+    let s = sqltext.shape(sql)
+    if s.sql == "" {
+        setError(db, OK, "")
+        return (OK, 0, s.more)
+    }
+    let id = threadId(db)
+    if id == 0 {
+        setError(db, MISUSE, "the connection is closed")
+        return (MISUSE, 0, s.more)
+    }
+    let reply = Channel[Rep](capacity=1)
+    let rep = ask(Req.columns(db=id, sql=s.sql, reply=reply), reply)
+    if rep.rc != OK {
+        setError(db, rep.rc, rep.msg)
+        return (rep.rc, 0, s.more)
+    }
+    setError(db, OK, "")
+    let st = REG.with { inout r ->
+        let a = AStmt(db=db, alive=true, shape=some(s), cols=rep.cols, binds=unbound(s.count))
+        if let some(i) = r.freeStmts.removeLast() {
+            r.stmts[i] = a
+            i + 1
+        } else {
+            r.stmts.append(a)
+            r.stmts.count
+        }
+    }
+    (OK, st, s.more)
+}
+
+/// `n` parameters with no value.
+fun unbound(n: Int) -> [Cell?] {
+    var b: [Cell?] = []
+    for _ in 0..<n {
+        b.append(nil)
+    }
+    b
+}
+
+/// Lets go of statement `st`.
+public fun finalize(st: Int) {
+    let cur = REG.with { inout r ->
+        if st < 1 || st > r.stmts.count || !r.stmts[st - 1].alive {
+            return 0
+        }
+        let c = r.stmts[st - 1].cursor
+        r.stmts[st - 1] = AStmt()
+        r.freeStmts.append(st - 1)
+        c
+    }
+    dropCursor(cur)
+}
+
+fun dropCursor(cur: Int) {
+    if cur != 0 {
+        let reply = Channel[Rep](capacity=1)
+        let _ = ask(Req.drop(cursor=cur, reply=reply), reply)
+    }
+}
+
+/// Binds `c` to parameter `i` (from 1) of statement `st`.
+public fun bind(st: Int, i: Int, c: Cell) -> Int = REG.with { inout r ->
+    if st < 1 || st > r.stmts.count || !r.stmts[st - 1].alive {
+        return MISUSE
+    }
+    if i < 1 || i > r.stmts[st - 1].binds.count {
+        return RANGE
+    }
+    r.stmts[st - 1].binds[i - 1] = some(c)
+    OK
+}
+
+/// Unbinds every parameter of statement `st`.
+public fun clearBindings(st: Int) {
+    REG.with { inout r ->
+        if st >= 1 && st <= r.stmts.count && r.stmts[st - 1].alive {
+            let n = r.stmts[st - 1].binds.count
+            r.stmts[st - 1].binds = unbound(n)
+        }
+    }
+}
+
+/// How many parameters statement `st` has.
+public fun parameterCount(st: Int) -> Int = REG.with { inout r ->
+    if st >= 1 && st <= r.stmts.count {
+        if let some(s) = r.stmts[st - 1].shape { s.count } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// The number of the parameter named `name` (with its `:`, `@` or `$`) of statement `st`, or 0.
+public fun parameterIndex(st: Int, name: String) -> Int = REG.with { inout r ->
+    if st >= 1 && st <= r.stmts.count {
+        if let some(s) = r.stmts[st - 1].shape {
+            for (n, i) in s.names {
+                if n == name {
+                    return i
+                }
+            }
+        }
+    }
+    0
+}
+
+/// The name of parameter `i` of statement `st` ("" for a `?` one).
+public fun parameterName(st: Int, i: Int) -> String = REG.with { inout r ->
+    if st >= 1 && st <= r.stmts.count {
+        if let some(s) = r.stmts[st - 1].shape {
+            for (n, x) in s.names {
+                if x == i {
+                    return n
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// The column names of statement `st`.
+public fun columns(st: Int) -> [String] = REG.with { inout r ->
+    if st >= 1 && st <= r.stmts.count { r.stmts[st - 1].cols } else { [] }
+}
+
+/// Runs statement `st` to its next row: ROW, DONE or an error code.
+public fun step(st: Int) -> Int {
+    // what to do, decided under the lock: 0 answered here, 1 run a query, 2 ask for more
+    // rows, 3 run a statement without rows
+    let (todo, rc, db, sql, cur, shape) = REG.with { inout r ->
+        if st < 1 || st > r.stmts.count || !r.stmts[st - 1].alive {
+            return (0, MISUSE, 0, "", 0, Shape(sql="", more=false, keyword="", params=[], count=0, names=[]))
+        }
+        var a = r.stmts[st - 1]
+        let none = Shape(sql="", more=false, keyword="", params=[], count=0, names=[])
+        if a.phase == 1 {
+            if a.at + 1 < a.rows.count {
+                a.at += 1
+                r.stmts[st - 1] = a
+                return (0, ROW, a.db, "", 0, none)
+            }
+            if a.cursor != 0 {
+                return (2, 0, a.db, "", a.cursor, none)
+            }
+            a.phase = 2
+            a.rows = []
+            a.at = -1
+            r.stmts[st - 1] = a
+            return (0, DONE, a.db, "", 0, none)
+        }
+        // not run yet, or run before (SQLite starts again when a finished statement is
+        // stepped)
+        let some(s) = a.shape else { return (0, MISUSE, a.db, "", 0, none) }
+        // a statement without columns returns no rows: it runs without a cursor
+        let how = if a.cols.isEmpty { 3 } else { 1 }
+        var text = sqltext.render(s, a.binds)
+        let k = s.keyword
+        if k == "BEGIN" || k == "COMMIT" || k == "END" || k == "ROLLBACK" {
+            text = "/**/" + text
+        }
+        (how, 0, a.db, text, 0, s)
+    }
+    if todo == 0 {
+        return rc
+    }
+    let id = threadId(db)
+    if id == 0 {
+        setError(db, MISUSE, "the connection is closed")
+        return MISUSE
+    }
+    let reply = Channel[Rep](capacity=1)
+    let rep = if todo == 1 {
+        ask(Req.run(db=id, sql=sql, batch=FIRST_BATCH, reply=reply), reply)
+    } else if todo == 3 {
+        ask(Req.write(db=id, sql=sql, reply=reply), reply)
+    } else {
+        ask(Req.more(cursor=cur, batch=BATCH, reply=reply), reply)
+    }
+    if rep.rc != OK {
+        REG.with { inout r ->
+            r.stmts[st - 1].phase = 3
+            r.stmts[st - 1].cursor = 0
+            r.stmts[st - 1].rows = []
+            r.stmts[st - 1].at = -1
+            r.stmts[st - 1].rc = rep.rc
+        }
+        setError(db, rep.rc, rep.msg)
+        return rep.rc
+    }
+    if todo == 1 || todo == 3 {
+        track(db, shape)
+    }
+    if rep.hasMeta {
+        REG.with { inout r ->
+            if db >= 1 && db <= r.dbs.count {
+                r.dbs[db - 1].changes = rep.changes
+                r.dbs[db - 1].rowid = rep.rowid
+                r.dbs[db - 1].total = rep.total
+            }
+        }
+    }
+    setError(db, OK, "")
+    REG.with { inout r ->
+        var a = r.stmts[st - 1]
+        a.rows = rep.rows
+        a.cursor = rep.handle
+        a.rc = OK
+        if rep.rows.isEmpty {
+            a.phase = 2
+            a.at = -1
+            a.cursor = 0
+            r.stmts[st - 1] = a
+            return DONE
+        }
+        a.phase = 1
+        a.at = 0
+        r.stmts[st - 1] = a
+        ROW
+    }
+}
+
+/// Puts statement `st` back to before its first row (its bindings stay); the code of the
+/// step that failed, as `sqlite3_reset` gives it.
+public fun reset(st: Int) -> Int {
+    let (cur, rc) = REG.with { inout r ->
+        if st < 1 || st > r.stmts.count || !r.stmts[st - 1].alive {
+            return (0, MISUSE)
+        }
+        var a = r.stmts[st - 1]
+        let c = a.cursor
+        let code = if a.phase == 3 { a.rc } else { OK }
+        a.cursor = 0
+        a.rows = []
+        a.at = -1
+        a.phase = 0
+        a.rc = OK
+        r.stmts[st - 1] = a
+        (c, code)
+    }
+    dropCursor(cur)
+    rc
+}
+
+/// Column `k` of the row statement `st` is on (NULL when there is none).
+public fun cell(st: Int, k: Int) -> Cell = REG.with { inout r ->
+    if st < 1 || st > r.stmts.count {
+        return Cell.null
+    }
+    let a = r.stmts[st - 1]
+    if a.phase != 1 || a.at < 0 || a.at >= a.rows.count || k < 0 || k >= a.rows[a.at].count {
+        return Cell.null
+    }
+    a.rows[a.at][k]
+}
+
+/// Runs a script on connection `db`: each statement to its end, until one fails.
+public fun exec(db: Int, sql: String) -> Int {
+    let id = threadId(db)
+    if id == 0 {
+        setError(db, MISUSE, "the connection is closed")
+        return MISUSE
+    }
+    var parts: [String] = []
+    var shapes: [Shape] = []
+    for s in sqltext.statements(sql) {
+        let sh = sqltext.shape(s)
+        shapes.append(sh)
+        let k = sh.keyword
+        parts.append(if k == "BEGIN" || k == "COMMIT" || k == "END" || k == "ROLLBACK" { "/**/" + sh.sql } else { sh.sql })
+    }
+    if parts.isEmpty {
+        return OK
+    }
+    let reply = Channel[Rep](capacity=1)
+    let rep = ask(Req.script(db=id, sql=parts, reply=reply), reply)
+    for i in 0..<rep.ran {
+        track(db, shapes[i])
+    }
+    if rep.hasMeta {
+        REG.with { inout r ->
+            if db >= 1 && db <= r.dbs.count {
+                r.dbs[db - 1].changes = rep.changes
+                r.dbs[db - 1].rowid = rep.rowid
+                r.dbs[db - 1].total = rep.total
+            }
+        }
+    }
+    setError(db, rep.rc, rep.msg)
+    rep.rc
+}
+
+/// Runs one statement of connection `db` and reads all its rows (PRAGMAs of the package).
+public fun queryRows(db: Int, sql: String) -> (Int, [[Cell]]) {
+    let (rc, st, _) = prepare(db, sql)
+    if rc != OK || st == 0 {
+        return (rc, [])
+    }
+    var rows: [[Cell]] = []
+    var n = 0
+    REG.with { inout r -> n = r.stmts[st - 1].cols.count }
+    loop {
+        let s = step(st)
+        if s == ROW {
+            var row: [Cell] = []
+            for k in 0..<n {
+                row.append(cell(st, k))
+            }
+            rows.append(row)
+        } else {
+            finalize(st)
+            return (if s == DONE { OK } else { s }, rows)
+        }
+    }
+    (OK, rows)
+}
+
+/// The message for result code `rc` (`sqlite3_errstr`).
+public fun errstr(rc: Int) -> String {
+    let c = rc & 255
+    if c == 0 {
+        "not an error"
+    } else if c == 1 {
+        "SQL logic error"
+    } else if c == 5 {
+        "database is locked"
+    } else if c == 8 {
+        "attempt to write a readonly database"
+    } else if c == 11 {
+        "database disk image is malformed"
+    } else if c == 13 {
+        "database or disk is full"
+    } else if c == 14 {
+        "unable to open database file"
+    } else if c == 19 {
+        "constraint failed"
+    } else if c == 21 {
+        "bad parameter or other API misuse"
+    } else if c == 25 {
+        "column index out of range"
+    } else if c == 100 {
+        "another row available"
+    } else if c == 101 {
+        "no more rows available"
+    } else {
+        "unknown error"
+    }
+}
+
+// ---------- for the library's functions (native.sur) ----------
+
+/// A feature the framework's classes do not give: the connection's error says so.
+public fun unavailable(db: Int, what: String) -> Int {
+    setError(db, ERROR, "{what} is not available on Android (the platform's SQLite runs through its Java classes)")
+    ERROR
+}
+
+/// Records an error on connection `db` (for native.sur).
+public fun fail(db: Int, rc: Int, msg: String) {
+    setError(db, rc, msg)
+}
+
+/// The value handle of column `k` of statement `st`'s row (what `sqlite3_column_value`
+/// would give): the statement and the column in one word.
+public fun valueHandle(st: Int, k: Int) -> Int = (st << 16) | (k & 65535)
+
+/// The value a handle from [valueHandle] names.
+public fun valueOf(v: Int) -> Cell = cell(v >> 16, v & 65535)
+
+/// SQLite's type code of `c` (1 integer, 2 real, 3 text, 4 blob, 5 null).
+public fun cellType(c: Cell) -> Int = when c {
+    .int(_) -> 1
+    .real(_) -> 2
+    .text(_) -> 3
+    .blob(_) -> 4
+    .null -> 5
+}
+
+/// `c` as an integer, converted as SQLite converts it (a text's leading number).
+public fun cellInt(c: Cell) -> Int = when c {
+    .int(v) -> v
+    .real(v) -> Int(v)
+    .text(v) -> leadingNumber(v).0
+    .blob(v) -> leadingNumber(sqltext.slice(v, 0, v.count)).0
+    .null -> 0
+}
+
+/// `c` as a real, converted as SQLite converts it.
+public fun cellDouble(c: Cell) -> Double = when c {
+    .int(v) -> Double(v)
+    .real(v) -> v
+    .text(v) -> leadingNumber(v).1
+    .blob(v) -> leadingNumber(sqltext.slice(v, 0, v.count)).1
+    .null -> 0.0
+}
+
+/// `c` as text.
+public fun cellText(c: Cell) -> String = when c {
+    .int(v) -> "{v}"
+    .real(v) -> "{v}"
+    .text(v) -> v
+    .blob(v) -> sqltext.slice(v, 0, v.count)
+    .null -> ""
+}
+
+/// `c` as bytes.
+public fun cellBlob(c: Cell) -> [UInt8] = when c {
+    .blob(v) -> v
+    .null -> []
+    else -> cellText(c).bytes()
+}
+
+/// The number a text starts with (after blanks), as an integer and as a real; 0 for none.
+fun leadingNumber(s: String) -> (Int, Double) {
+    let t = s.trim()
+    var end = 0
+    var seenDigit = false
+    var dot = false
+    var exp = false
+    let b = t.bytes()
+    while end < b.count {
+        let c = Int(b[end])
+        if c >= 48 && c <= 57 {
+            seenDigit = true
+        } else if (c == 43 || c == 45) && (end == 0 || Int(b[end - 1]) == 101 || Int(b[end - 1]) == 69) {
+        } else if c == 46 && !dot && !exp {
+            dot = true
+        } else if (c == 101 || c == 69) && seenDigit && !exp {
+            exp = true
+        } else {
+            break
+        }
+        end += 1
+    }
+    if !seenDigit {
+        return (0, 0.0)
+    }
+    let num = sqltext.slice(b, 0, end)
+    let d = num.parseDouble().unwrapOr(0.0)
+    let i = if dot || exp { Int(d) } else { num.parseInt().unwrapOr(Int(d)) }
+    (i, d)
+}
+
+/// The version as one number (3044003 for 3.44.3).
+public fun versionNumber() -> Int {
+    let parts = version().split(".")
+    var n = 0
+    var scale = 1000000
+    for p in parts {
+        n += p.parseInt().unwrapOr(0) * scale
+        scale = scale / 1000
+        if scale == 0 {
+            break
+        }
+    }
+    n
+}
+
+/// `PRAGMA wal_checkpoint(mode)` on connection `db`: the result code, and the frames in
+/// the log and the frames checkpointed.
+public fun checkpoint(db: Int, mode: Int) -> (Int, Int, Int) {
+    let m = if mode == 1 { "FULL" } else if mode == 2 { "RESTART" } else if mode == 3 { "TRUNCATE" } else { "PASSIVE" }
+    let (rc, rows) = queryRows(db, "PRAGMA wal_checkpoint({m})")
+    if rc != OK || rows.isEmpty || rows[0].count < 3 {
+        return (rc, -1, -1)
+    }
+    let busy = cellInt(rows[0][0])
+    let code = if busy != 0 && mode > 0 { 5 } else { OK }
+    (code, cellInt(rows[0][1]), cellInt(rows[0][2]))
+}

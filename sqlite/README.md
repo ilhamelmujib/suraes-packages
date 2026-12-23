@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.4.0" src="https://img.shields.io/badge/sqlite-v0.4.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.5.0" src="https://img.shields.io/badge/sqlite-v0.5.0-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/libsqlite3-loaded%20at%20run%20time-0e1512?style=flat-square">
   <img alt="no headers" src="https://img.shields.io/badge/sqlite3.h-not%20needed-0e1512?style=flat-square">
@@ -126,15 +126,18 @@ Homebrew's `sqlite`); the method and the other tables are in [bench/RESULTS.md](
 ## Install
 
 ```sh
-suraes add sqlite            # or sqlite@0.4.0
+suraes add sqlite            # or sqlite@0.5.0
 ```
 
 With suraes 0.3, which cannot add by name yet:
 `suraes add sqlite --git https://github.com/ilhamelmujib/suraes-packages.git --tag sqlite-v0.2.0 --dir sqlite`.
 
-The package needs a `libsqlite3` **at run time**, not to build: macOS has one
+sqlite 0.5 needs suraes 0.7; with suraes 0.6 use sqlite 0.4.0.
+
+The package needs a `libsqlite3` **at run time**, not to build: macOS and iOS have one
 (`/usr/lib/libsqlite3.dylib`); on Linux install it (`apt install libsqlite3-0`,
-`apk add sqlite-libs`, `dnf install sqlite-libs`). A program that cannot find it gets an
+`apk add sqlite-libs`, `dnf install sqlite-libs`). On Android it uses the platform's own
+SQLite, through its Java classes ([Android](#android)). A program that cannot find it gets an
 error that says so, from `sqlite.open` (see [Which SQLite it uses](#which-sqlite-it-uses)).
 
 ## Quick start
@@ -375,9 +378,44 @@ one task at a time, which every threading mode but 0 allows. A library built sin
 (`SQLITE_THREADSAFE=0`, rare) cannot be shared by threads: `sqlite.pool` refuses it
 (`db.threadMode()` says 0).
 
+### Android
+
+Android keeps its `libsqlite.so` private: an app's `dlopen` of it fails. There the package
+runs SQL through the platform's `android.database.sqlite` classes, over JNI, with the same
+API: `sqlite.open`, statements, rows into structs, transactions and savepoints, migrations,
+errors with SQLite's extended codes, and pools. Nothing is added to the app, and no Java
+code is written.
+
+- **Where files go.** A relative path opens in the app's own databases folder
+  (`/data/user/0/<package>/databases/`, what `Context.getDatabasePath` gives); `:memory:`
+  and absolute paths work as elsewhere.
+- **One thread.** The framework ties a transaction to the Java thread that began it, so the
+  package keeps one thread of its own for every call into Java; tasks send it their work and
+  wait for the answer. Connections are used one statement at a time there, so a pool's
+  readers do not read in parallel on Android.
+- **Values are written into the statement.** The framework binds only strings to a query, so
+  each value goes into the text as a SQL literal, with its type kept (an integer stays an
+  integer, a blob a blob, `-0.0` and the largest integers as they are). The framework's
+  cache of compiled statements helps less, since the text changes with the values.
+- **The Java virtual machine.** From Android 12 the package finds it itself. Before, give it
+  once before the first `open`: `sqlite.useJavaVM(vm)` with the app's `JavaVM*` (the `ui`
+  package's activity has it, word 1 of `ANativeActivity`).
+- **Not there:** functions written in suraes (`createFunction`), the backup API, and
+  incremental blob reading (`openBlob`) return an error that says so; `VACUUM INTO` works.
+  Whether a transaction is open (`inTransaction`) is followed from the statements that
+  succeed, which is right unless SQLite rolls one back by itself (a full disk, an
+  `ON CONFLICT ROLLBACK` constraint).
+
+Measured on emulators (23 December 2026, `examples/android-check`, a debug build): Android 16
+(API 36, SQLite 3.44.3) about 17 µs an insert once the runtime has warmed up, 3000 rows read
+in 6 ms; Android 14 (API 34, SQLite 3.39.2) about 100 µs an insert, 3000 rows in 13 ms. The
+first few thousand statements of a debug build run slower while Android's runtime compiles
+its code. Not measured yet on a phone.
+
 ## Limits
 
-- **macOS and Linux**; not Windows or WebAssembly (no `dlopen` there).
+- **macOS, Linux, iOS and Android** ([Android](#android) goes through the platform's Java
+  classes); not Windows or WebAssembly (no `dlopen` there).
 - **SQLite 3.20 or newer** (2017); the blob and checkpoint functions are optional.
 - **Scalar functions only**: no aggregate or window functions, collations, virtual tables, hooks
   (`update_hook`, `progress_handler`, …), extension loading, or `sqlite3_serialize`.

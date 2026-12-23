@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0
+
+Needs suraes 0.7 (`suraes = ">=0.7, <0.8"`).
+
+- **Android.** Android keeps its libsqlite private (an app's `dlopen` of it fails), so the
+  package now runs SQL there through the platform's `android.database.sqlite` classes over
+  JNI, with the same API. One thread of the package's own makes every call into Java (the
+  framework ties a transaction to its Java thread); tasks send it their work. Values go into
+  each statement's text as SQL literals with their types kept (the framework binds only
+  strings to a query); scripts are split into statements as `sqlite3_complete` splits them,
+  triggers whole. A relative path opens in the app's databases folder. `sqlite.useJavaVM(vm)`
+  gives the Java virtual machine before Android 12; from 12 the package finds it.
+  `createFunction`, the backup API and `openBlob` return an error there.
+- Checked on emulators with `examples/android-check` (13 checks: values of each type,
+  scripts with triggers, 3000 rows across batches, rows into structs, named parameters,
+  transactions and savepoints, constraint and syntax errors, a statement used again, a file
+  database, migrations, 320 KB of text and 300 KB of blob, six tasks with their own
+  connections, a pool): all pass on Android 16 (API 36, SQLite 3.44.3) and Android 14 (API 34,
+  SQLite 3.39.2). About 17 µs an insert warm on API 36, 100 µs on API 34. The SQL text reader
+  is tested on macOS against SQLite itself: each literal reads back as the value bound.
+- macOS, Linux and iOS still call the C library directly. `bench/suraes` against 0.4.0 on
+  macOS, four rounds in turns: every workload within the spread between rounds.
+- iOS: the package runs on the iOS simulator with the system's `/usr/lib/libsqlite3.dylib`
+  (3.51.0); no change was needed.
+- Not checked: an Android phone, Android before 14 (and so `useJavaVM`, which only Android 11
+  and older need), an iPhone.
+
 ## 0.4.0
 
 Needs suraes 0.6 (`RecordReader.hasField`).
