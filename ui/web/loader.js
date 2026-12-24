@@ -13,7 +13,7 @@ const ctx = cv.getContext('2d', { alpha: false });
 const ta = document.getElementById('keys');
 const live = document.getElementById('say');
 const tree = document.getElementById('tree');
-let mem, buf = 0, half = 0, ready = false, fetched = null;
+let mem, buf = 0, half = 0, ready = false;
 const u8 = () => new Uint8Array(mem.buffer);
 const dv = () => new DataView(mem.buffer);
 const text = (p, n) => dec.decode(new Uint8Array(mem.buffer, p, n));
@@ -164,6 +164,39 @@ function wait(mode, ms) {
     waiter = done;
     if (ms >= 0) timer = setTimeout(done, ms);
   });
+}
+
+// ---------- the network: `fetch` for the app's http (the contract of runtime/net.sur and std/httpclient.sur) ----------
+// A request is a handle; the app asks for its head (`http_status`), its headers and the pieces of its
+// body as they arrive (`http_chunk`), and waits for the next news with `http_wait`. The browser
+// follows redirects, sends no cookies unless asked, and says only "network error" for a refused name,
+// a refused connection and a CORS refusal alike.
+const reqs = new Map();
+let nextReq = 1;
+const NETWORK = 'network error (the server cannot be reached, the name is unknown, or the browser did not let this page read the answer: CORS, mixed content)';
+const give = (s, p, cap) => { const b = enc.encode(s); if (b.length <= cap) u8().set(b, p); return b.length; };
+function httpStart(method, url, lines, body, ms, flags) {
+  const r = { q: [], head: null, done: false, err: '', waiters: [], ctl: new AbortController(), timer: 0 };
+  const poke = () => { const w = r.waiters; r.waiters = []; w.forEach((f) => f()); };
+  const arm = () => { clearTimeout(r.timer); if (ms > 0 && !r.done) r.timer = setTimeout(() => { r.err = `timed out after ${(ms / 1000).toFixed(1)} seconds`; r.ctl.abort(); poke(); }, ms); };
+  const headers = new Headers();
+  for (const l of lines.split('\n')) { const i = l.indexOf(': '); if (i > 0) try { headers.append(l.slice(0, i), l.slice(i + 2)); } catch (e) { /* a header the browser refuses */ } }
+  arm();
+  fetch(url, { method, headers, body: body.length ? body : undefined, credentials: flags & 1 ? 'include' : 'omit', signal: r.ctl.signal, cache: 'no-store' }).then(async (resp) => {
+    r.head = { status: resp.status, lines: [...resp.headers].map(([k, v]) => `${k}: ${v}`).join('\n') };
+    poke();
+    const rd = resp.body && resp.body.getReader();
+    for (;;) {
+      arm();
+      const { done, value } = rd ? await rd.read() : { done: true };
+      if (done) break;
+      r.q.push(value);
+      poke();
+    }
+    r.done = true; clearTimeout(r.timer); poke();
+  }).catch(() => { clearTimeout(r.timer); r.err ||= r.ctl.signal.aborted ? 'cancelled' : NETWORK; poke(); });
+  reqs.set(nextReq, r);
+  return nextReq++;
 }
 
 // ---------- the screen ----------
@@ -560,13 +593,20 @@ async function start() {
     parse_f64: (p, n) => { const s = text(p, n).trim(); const m = /^([+-]?)(inf|infinity|nan)$/i.exec(s); if (m) return m[2].toLowerCase() === 'nan' ? NaN : m[1] === '-' ? -Infinity : Infinity; const v = Number(s); return Number.isNaN(v) ? parseFloat(s) : v; },
     web_init: (p, n) => { buf = p; half = n >> 1; ready = true; },
     web_wait: new WebAssembly.Suspending(wait),
-    // a fetch waits for the answer; the bytes are then read with web_fetched
-    web_fetch: new WebAssembly.Suspending(async (p, n) => {
-      const r = await fetch(text(p, n)).catch(() => null);
-      fetched = r && r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
-      return fetched ? fetched.length : -1;
-    }),
-    web_fetched: (p) => { u8().set(fetched, p); fetched = null; },
+    // set by the program for a compiler whose runtime has no yield hook: nothing to do
+    sr_wasm_set_yield: () => {},
+    http_start: (m, ml, u, ul, hs, hl, b, bl, ms, flags) => httpStart(text(m, ml), text(u, ul), text(hs, hl), u8().slice(b, b + bl), ms, flags),
+    http_status: (h) => { const r = reqs.get(h); return r ? (r.head ? r.head.status : r.err ? -1 : 0) : -1; },
+    http_headers: (h, p, cap) => give(reqs.get(h)?.head?.lines ?? '', p, cap),
+    http_chunk: (h, p, cap) => {
+      const r = reqs.get(h);
+      if (!r) return -1;
+      if (r.q.length) { const c = r.q[0], n = Math.min(c.length, cap); u8().set(c.subarray(0, n), p); n < c.length ? r.q[0] = c.subarray(n) : r.q.shift(); return n; }
+      return r.err ? -1 : r.done ? 0 : -2;
+    },
+    http_wait: new WebAssembly.Suspending((h) => new Promise((ok) => { const r = reqs.get(h); r ? r.waiters.push(ok) : ok(); })),
+    http_close: (h) => { const r = reqs.get(h); if (r) { clearTimeout(r.timer); r.ctl.abort(); reqs.delete(h); } },
+    http_error: (h, p, cap) => give(reqs.get(h)?.err || NETWORK, p, cap),
     web_present: present,
     web_call: call,
   };

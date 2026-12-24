@@ -4,6 +4,7 @@
 #
 #     SURAES=/path/to/suraes sh tools/web/check.sh [--browsers chromium,firefox,webkit]
 #
+# The network scenes need a compiler with the browser-http std (WEB_NET=0 skips them).
 # Needs Node (v20 or later). Playwright and pngjs are installed into tools/web/.rig, a test
 # rig only: the app and the page use no Node and no npm package. Set PLAYWRIGHT_DIR to a folder
 # that has them to skip the install.
@@ -55,4 +56,15 @@ echo hello > "$sites/api/assets/note.txt"
 site storage web-storage-check
 # a second app of the same program on the same origin, with its own id
 mkdir -p "$sites/storage2" && cp -R "$sites/storage/." "$sites/storage2/" && sed 's/"storage"/"storage2"/' "$sites/storage/files.json" > "$sites/storage2/files.json"
+# the network scenes need a compiler whose std reaches the browser's fetch (WEB_NET=0 leaves them out)
+if [ "${WEB_NET:-1}" != 0 ]; then
+    site net web-net-check
+    # a real package against the fake endpoint: the openai client reading a chat stream (the package is
+    # pinned to an older suraes, hence SURAES_ALLOW_NEWER)
+    if [ -d "$ui/../openai" ]; then
+        cp -R "$sites/net/." "$sites/ai/" 2>/dev/null || { mkdir -p "$sites/ai" && cp -R "$sites/net/." "$sites/ai/"; }
+        (cd "$here/ai-app" && SURAES_ALLOW_NEWER=1 "$SURAES" build --target wasm32-wasi -o "$sites/ai/app.wasm") || exit 1
+        sed 's/"net"/"ai"/' "$sites/net/files.json" > "$sites/ai/files.json"
+    fi
+fi
 exec node "$here/check.mjs" "$sites" --out "$ui/build/web-check-out" "$@"

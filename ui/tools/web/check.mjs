@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from './serve.mjs';
+import { netServer } from './netserver.mjs';
 
 const require = createRequire(path.join(process.env.PLAYWRIGHT_DIR || '.', 'x.js'));
 const playwright = require('playwright');
@@ -19,7 +20,7 @@ const { PNG } = require('pngjs');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.resolve(here, '../..');
 const args = process.argv.slice(2);
-const root = path.resolve(args[0]);       // a folder with a site for each scene: check, api, storage, storage2
+const root = path.resolve(args[0]);       // a folder with a site for each scene: check, api, storage, storage2, net
 const site = path.join(root, 'check');
 const apiSite = path.join(root, 'api');
 const has = (name) => fs.existsSync(path.join(root, name, 'app.wasm'));
@@ -382,6 +383,61 @@ async function main() {
           await ctx.close();
         }
         sizes.push(`first frame with data kept: ${firsts.join(', ')}`);
+      }
+      // 12. the network from an app: the answers, an error, a stream, and frames while a request waits
+      if (has('net') && process.env.WEB_NET !== '0') {
+        const ns = await netServer(8210);
+        const text = (page) => page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).filter((t) => /^(status|line|ticks):/.test(t)).join(' | '));
+        const press = async (page, label) => { await page.getByRole('button', { name: label, exact: true }).dispatchEvent('click'); };
+        const { ctx, page } = await open(browser, `${base}/net/`, { dpr: 1, height: 760 });
+        const status = async (label, wantRe, ms = 1200) => {
+          await press(page, label); await wait(ms);
+          const t = await text(page);
+          const m = /status: (.*?) \| ticks/.exec(t);
+          note(name, `network: ${label}`, !!m && wantRe.test(m[1]), m ? m[1].slice(0, 110) : t.slice(0, 110));
+        };
+        await status('Get', /^200 24 yes \{"hello":"world","n":42\}$/);
+        await status('Post', /^200 .*"method":"POST".*"type":"application\/json".*"test":"yes".*"cookie":"".*"body":"\{\\"a\\":1\}"/);
+        await status('Error status', /^503 false \{"error":"on purpose"\}$/);
+        await status('Redirect', /^200 \{"hello":"world","n":42\}$/);
+        await status('No CORS', /^error: GET http:\/\/localhost:8210\/nocors: network error .*CORS/);
+        await status('Nothing there', /^error: GET http:\/\/localhost:9\/: network error/);
+        // a stream: the lines of the event stream come one by one to the app's function
+        await press(page, 'Stream'); await wait(2500);
+        const streamed = await text(page);
+        const nlines = (streamed.match(/line: /g) || []).length;
+        note(name, 'network: an event stream is read piece by piece (6 lines)', /status: streamed/.test(streamed) && nlines === 6 && /\{"i":4\}/.test(streamed) && /DONE/.test(streamed), `${nlines} lines`);
+        // a slow answer: the screen keeps moving while the app waits
+        await press(page, 'Slow'); await wait(300);
+        await page.evaluate(() => { window.__frames.length = 0; });
+        await wait(1200);
+        const during = await page.evaluate(() => window.__frames.length);
+        const waiting = /status: waiting/.test(await text(page));
+        await wait(1500);
+        const done = /status: 200 \{"slow":true\}/.test(await text(page));
+        sizes.push(`a slow request: ${during} frames in 1.2 s while it waited`);
+        note(name, 'network: frames keep coming while a request waits (an animation moves), and the answer comes', waiting && during >= 12 && done, `${during} frames in 1.2 s`);
+        // offline: a visible error
+        await ctx.setOffline(true);
+        await status('Get', /^error: GET http:\/\/localhost:8210\/json: network error/);
+        await ctx.setOffline(false);
+        note(name, 'network: the server saw no cookie and the requests it should have', ns.log.includes('POST /echo') && ns.log.filter((l) => l === 'GET /json').length >= 1, ns.log.length + ' requests');
+        await ctx.close();
+        ns.close();
+      }
+      // 13. a real client package (openai) reads a chat stream from the fake endpoint, the screen moving meanwhile
+      if (has('ai') && process.env.WEB_NET !== '0') {
+        const ns = await netServer(8210);
+        const { ctx, page } = await open(browser, `${base}/ai/`, { dpr: 1, height: 300 });
+        await page.getByRole('button', { name: 'Ask', exact: true }).dispatchEvent('click');
+        await wait(300);
+        await page.evaluate(() => { window.__frames.length = 0; });
+        await wait(1500);
+        const moving = await page.evaluate(() => window.__frames.length);
+        const answer = await page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).find((t) => /^answer:/.test(t)) || '');
+        note(name, 'the openai package reads a streamed chat answer in the browser, frames moving meanwhile', /Hello from the fake model \(5 chunks\)/.test(answer) && moving >= 8, `${answer}; ${moving} frames in 1.5 s`);
+        await ctx.close();
+        ns.close();
       }
       // 10. a browser without JavaScript Promise Integration gets a message, not a blank canvas
       {

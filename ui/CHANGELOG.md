@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `KeyShortcut` knows "backspace" and "delete" (Windows codes not run on Windows).
+- **The web: the network.** `http.get`/`post`/`request` and `std.httpclient` work in a browser through `fetch`
+  (needs a compiler whose std has the browser's http, `docs/web-host.md` there; CORS, cookies and headers as
+  a browser has them). The `anthropic` and `openai` clients stream through it, and `ui.background` work
+  waits for the network while the loop keeps painting. `webpage.fetch` is gone (`http.get` does that now).
 - **The web: storage that lasts.** What an app writes under its home folder (`ui.storage`, `dataFolder`,
   `cacheFolder`) is kept in IndexedDB, one database for each app (`app web` writes the project id into
   `files.json`), and is there after a reload; a refused or full store leaves the app running and fails

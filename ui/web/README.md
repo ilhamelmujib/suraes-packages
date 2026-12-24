@@ -74,15 +74,44 @@ and after the tab is closed.
   separate piece of work). A database file written through the same calls would be stored like any
   file, in pieces.
 
+## The network from an app
+
+`http.get`, `http.post`, `http.request` and `std.httpclient`'s `Client` (every method, headers, JSON, form
+and multipart bodies, `onUpload`, `onDownload`, `toFile`, `Call`) work in a browser: the program asks the
+page, which makes the request with `fetch` (the contract is in `docs/web-host.md` of the compiler's
+repository). This needs a compiler with that standard library (a program compiled by an older one
+fails on its first request with a message that says so). A new argument, `onData`, gives a client's
+answer piece by piece as it arrives, which is how an event stream (`text/event-stream`) is read.
+
+What a browser decides and a program cannot:
+
+- **CORS.** A page can only read an answer if the server allows it (`Access-Control-Allow-Origin`),
+  and a request with its own headers (anything but a few) is first asked about by a "preflight". A
+  server that does not allow it looks to the app like a server that cannot be reached: one error,
+  `network error (the server cannot be reached, the name is unknown, or the browser did not let this
+  page read the answer: CORS, mixed content)`. The browser's console says which.
+- **Headers** the browser owns (`Host`, `Cookie`, `Content-Length`, `Connection`, `Accept-Encoding`...)
+  are dropped. **Cookies** are not sent unless `Client(credentials=true)`, and then the server must
+  allow credentials. **Redirects** are followed by the browser. **Certificates** are the browser's.
+- An **https** page cannot fetch `http://` URLs (mixed content), except `http://localhost`.
+- **Cancelling** a `Call` is looked at while the app waits (it stops the wait); a request cannot be
+  cancelled from another task, since there is none.
+
+Frames while a request waits: `ui.background { ... }` does not run its work inside the frame that asked
+(a task runs when it is made in WebAssembly). The page's loop runs it between frames and, while the work
+waits for the network, keeps painting and answering events (an animation keeps moving; checked). What the
+work does not wait for is another job: one job runs at a time, the next after it. The work still
+must not touch signals, as on any platform.
+
 ## What does not work yet
 
-**The network** (`http.get`, `std.httpclient`, `std.net`): `std` has no sockets in a browser; the fetch bridge is a separate patch. Pictures from a URL work (they use the page's `fetch` directly). **WebSocket** (the `websocket` package) does not work yet: it frames RFC 6455 over `std.net` sockets, which
+**WebSocket** (the `websocket` package) does not work yet: it frames RFC 6455 over `std.net` sockets, which
 a browser has not. The page's own `WebSocket` can carry it with a contract of the same shape as the
 network's (`ws_open(url, protocols) -> handle`, `ws_state`, `ws_send(kind, bytes)`, `ws_recv(into) -> n`
 or -2 for none yet, `ws_wait`, `ws_close(code, reason)`), and `WebSocket` would hold a handle in place of
 a `net.Conn` (its `conn` field is not optional today) and send and receive whole messages through it;
 `Live` (reconnecting) needs a task that waits for the connection, which a browser build cannot run
-beside the loop. That is a change to the package, not to ui.
+beside the loop (see the frames paragraph above). That is a change to the package, not to ui.
 
 See the table in `docs/multiplatform/work-packages.md` (WP-20): camera, audio and
 video, notifications, file pickers, and fonts for emoji, Chinese, Japanese and Korean (too big to
@@ -93,9 +122,17 @@ Roboto lacks these characters that ui's own code and examples draw as text: `⌘
 widgets draw their own icons. The month and day names of `formats.sur` need Arabic, Chinese, Japanese
 and Korean letters, the sample in `lib.sur` Japanese ones.
 
+## Other packages' HTTP
+
+The `anthropic` and `openai` clients write HTTP/1.1 text to a socket of their own. In a browser their
+`Wire` has a third kind, `browser` (`src/browser.sur`), which reads the request text, makes it with the
+page's `fetch` and hands the answer back as HTTP/1.1 text, chunked, as it arrives: a streamed chat answer
+comes piece by piece (checked: `openai`'s `chatStream` against a fake endpoint, with the screen moving
+meanwhile). A client in another package that has its own wire can do the same.
+
 ## The check
 
-`sh tools/web/check.sh` builds `examples/web-check.sur` (and the storage scenes), drives them in Chromium, Firefox and WebKit
+`sh tools/web/check.sh` builds `examples/web-check.sur` (and the storage and network scenes), drives them in Chromium, Firefox and WebKit
 with Playwright (a test tool, installed in `tools/web/.rig`; never part of an app) and compares
 the canvas with the same tree painted natively (`suraes run examples/web-check.sur -- reference ...`):
 the pixels are the same.
