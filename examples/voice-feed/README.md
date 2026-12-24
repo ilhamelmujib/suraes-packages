@@ -35,6 +35,26 @@ sh smoke.sh                     # starts a server of its own and walks through t
 Needs **suraes 0.7** or newer. Until 0.7 is released, build the compiler from its main branch and
 set `SURAES_ALLOW_NEWER=1`: `web` is not marked as checked with 0.7 yet.
 
+## In a browser
+
+```sh
+cd server && VOICE_WEB=http://localhost:8080/ suraes run   # the page that may sign in and call the server
+cd ../app && app web run                                   # http://localhost:8080 (needs a suraes from
+                                                           # main-1d8651f0c48c on, for SQLite)
+```
+
+`VOICE_WEB` lists the addresses of the app in a browser, separated by commas: the sign-in code goes to
+exactly these and to the phone's app, and their origins may call the server. For a page that is not on
+`localhost`, write its address in `app/assets/server.txt` too (`page = https://feed.example.com/`), beside
+`server`.
+
+Checked on 24 December 2026 in Playwright's Chromium, Firefox and WebKit: signing in as one of the demo's
+people, the feed, and signing in again after a reload. Not tried in a browser: Google's own
+sign-in page, recording, the camera, publishing and live comments. What differs from a phone:
+
+- A page has no safe place for a secret, so a reload asks to sign in again.
+- The gallery grid is empty: a browser has no photo library to list.
+
 ## How it is built
 
 Each folder is a package, so a layer can only reach what its `suraes.toml` names, and the
@@ -83,6 +103,7 @@ address with `pages = http://…`.
 | `VOICE_DATA` | the folder for the database and the files | `data` |
 | `VOICE_PUBLIC_URL` | the address the browser sees | `http://` + `VOICE_ADDR` |
 | `VOICE_CLIENT_ID`, `VOICE_CLIENT_SECRET` | a client of Google's; without them, the demo's people | |
+| `VOICE_WEB` | the addresses of the app in a browser | |
 | `VOICE_ISSUER` | another OpenID provider | Google |
 
 The redirect address to register with the provider is `VOICE_PUBLIC_URL` + `/auth/callback`.
