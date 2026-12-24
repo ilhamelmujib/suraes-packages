@@ -13,6 +13,8 @@
   elements there between two looks. Looked at with `uiautomator dump` on an Android 16 emulator, names that came
   later and names after a new activity included, and in the iOS simulator; macOS was only built. The web, Windows
   and Linux do not tell the names yet. `examples/ids-check` shows them.
+- Android: text that a service writes into a field (Voice Access, UiAutomator's `setText`) reaches the app; it
+  stayed in the view the system sees. Seen with Appium on an emulator only.
 - **The web: the device services.** In a browser `pickFile`, `saveFile` (the Save dialog where there is one,
   else a download), `pickPhoto` (a JPEG at `maxSize`), `share`, `locate`, `permission` and `askPermission`
   (location, camera, microphone, notifications; a refusal is `blocked`), `notify` and `cancelNotification`
