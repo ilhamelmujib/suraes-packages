@@ -19,12 +19,16 @@ const { PNG } = require('pngjs');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.resolve(here, '../..');
 const args = process.argv.slice(2);
-const site = path.resolve(args[0]);
-const apiSite = args[1] && !args[1].startsWith('--') ? path.resolve(args[1]) : null;
+const root = path.resolve(args[0]);       // a folder with a site for each scene: check, api, storage, storage2
+const site = path.join(root, 'check');
+const apiSite = path.join(root, 'api');
+const has = (name) => fs.existsSync(path.join(root, name, 'app.wasm'));
 const flag = (name, dflt) => (args.includes(name) ? args[args.indexOf(name) + 1] : dflt);
 const browsers = flag('--browsers', 'chromium,firefox,webkit').split(',');
 const out = path.resolve(flag('--out', path.join(here, 'out')));
 fs.mkdirSync(out, { recursive: true });
+// pictures of an earlier run are not this run's references
+for (const f of fs.readdirSync(out)) if (f.startsWith('ref-')) fs.unlinkSync(path.join(out, f));
 
 const SUR = process.env.SURAES || 'suraes';
 
@@ -112,8 +116,9 @@ async function compare(browserName, label, page, w, h, dpr, steps, crop) {
 }
 
 async function main() {
-  const server = await serve(site);
-  const url = `http://localhost:${server.address().port}/`;
+  const server = await serve(root);
+  const base = `http://localhost:${server.address().port}`;
+  const url = `${base}/check/`;
   for (const name of browsers) {
     const type = playwright[name];
     const browser = await type.launch();
@@ -256,9 +261,10 @@ async function main() {
         const touch = (type, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: 200, y }] });
         await touch('touchStart', 560);
         for (let y = 560; y >= 330; y -= 23) { await touch('touchMove', y); await wait(16); }
-        const lifted = await shot(page, 'chromium-touch-lifted');
+        // the finger lifts at once: ui's fling takes the speed of the last 100 ms
         await page.evaluate(() => { window.__frames.length = 0; });
         await touch('touchEnd', 0);
+        const lifted = await shot(page, 'chromium-touch-lifted');
         await wait(1200);
         const after = await shot(page, 'chromium-touch-after');
         const frames = await page.evaluate(() => window.__frames.length);
@@ -303,6 +309,79 @@ async function main() {
         note(name, 'twoPane: one pane at 420 wide, two at 900 (a browser resize)', narrow === 'First pane' && wide === 'First pane|Second pane', `${narrow} -> ${wide}`);
         await ctx.close();
         api.close();
+      }
+      // 11. storage that lasts: what an app writes is there after a reload and after the tab is closed
+      if (has('storage')) {
+        const text = (page) => page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).filter((t) => /^(storage|file|big|cache|status|ticks):/.test(t)).join(' | '));
+        const press = async (page, label) => { await page.getByRole('button', { name: label, exact: true }).dispatchEvent('click'); };
+        const ctx = await browser.newContext({ viewport: { width: 420, height: 640 } });
+        const page = await ctx.newPage();
+        await page.addInitScript(probe);
+        await page.goto(`${base}/storage/`); await wait(1500);
+        const fresh = await text(page);
+        await press(page, 'Save'); await wait(500);
+        await press(page, 'Cache'); await wait(500);
+        // a write of 5 MB: the frames around its flush to the database
+        const t0 = await page.evaluate(() => performance.now());
+        await press(page, 'Save 5 MB');
+        await page.waitForFunction(() => /saved big/.test(document.querySelector('#tree').textContent), null, { timeout: 30000 });
+        const made = await page.evaluate(() => performance.now());
+        await page.evaluate(() => { window.__frames.length = 0; });
+        await wait(2500); // the flush goes out 300 ms after the write
+        const gaps = await page.evaluate(() => { const f = window.__frames; let m = 0; for (let i = 1; i < f.length; i++) m = Math.max(m, f[i] - f[i - 1]); return [f.length, Math.round(m)]; });
+        sizes.push(`5 MB write: the app made and wrote it in ${Math.round(made - t0)} ms; in the 2.5 s after, ${gaps[0]} frames, the longest gap ${gaps[1]} ms`);
+        note(name, 'a 5 MB write does not stop the frames (no gap over 200 ms while it is flushed)', gaps[1] < 200 && gaps[0] > 20, `${gaps[0]} frames, longest gap ${gaps[1]} ms`);
+        await page.reload(); await wait(2000);
+        const after = await text(page);
+        note(name, 'storage, a file, a 5 MB file and a cache file are there after a reload', /storage: hello/.test(after) && /file: file-hello/.test(after) && /big: 5242880/.test(after) && /cache: 100000/.test(after), `${fresh.slice(0, 60)} -> ${after.slice(0, 90)}`);
+        await page.close();
+        const again = await ctx.newPage();
+        await again.goto(`${base}/storage/`); await wait(1500);
+        note(name, 'and after the tab was closed and opened again', /storage: hello/.test(await text(again)), '');
+        // another app on the same origin has its own files
+        const other = await ctx.newPage();
+        await other.goto(`${base}/storage2/`); await wait(1500);
+        const seen = await text(other);
+        note(name, 'a second app on the same origin sees none of it', /storage: none/.test(seen) && /file: none/.test(seen) && /big: -1/.test(seen), seen.slice(0, 60));
+        // storage that refuses (a private window, a full disk): the app runs and says the write failed
+        const refused = await browser.newContext({ viewport: { width: 420, height: 640 } });
+        const rp = await refused.newPage();
+        await rp.addInitScript(() => { Object.defineProperty(window, 'indexedDB', { get() { throw new DOMException('refused', 'SecurityError'); } }); });
+        await rp.goto(`${base}/storage/`); await wait(1500);
+        await press(rp, 'Save'); await wait(800);
+        const t1 = await text(rp);
+        await wait(500);
+        const t2 = await text(rp);
+        const tick = (t) => +(/ticks: (\d+)/.exec(t) || [0, 0])[1];
+        note(name, 'storage refused: the app keeps running and says the write failed', /status: failed/.test(t1) && tick(t2) > tick(t1), `${t1.slice(0, 120)}`);
+        await refused.close();
+        await ctx.close();
+      }
+      // 11b. how long the first frame takes with 0, 1 and 20 MB kept (everything is read before the app starts)
+      if (has('storage')) {
+        const firsts = [];
+        for (const mb of [0, 1, 20]) {
+          const ctx = await browser.newContext({ viewport: { width: 420, height: 640 } });
+          const seed = await ctx.newPage();
+          await seed.goto(`${base}/storage/`); await wait(1000);
+          await seed.evaluate(async (mb) => {
+            const db = await new Promise((ok) => { const r = indexedDB.open('suraes:storage@/storage/'); r.onsuccess = () => ok(r.result); });
+            const tx = db.transaction(['meta', 'chunks'], 'readwrite');
+            const p = '/home/.local/share/pad.bin', size = mb << 20, CH = 65536;
+            if (mb) tx.objectStore('meta').put({ path: p, dir: false, size, t: Date.now() });
+            for (let i = 0; mb && i * CH < size; i++) tx.objectStore('chunks').put(new Uint8Array(Math.min(CH, size - i * CH)), [p, i]);
+            await new Promise((ok) => { tx.oncomplete = ok; });
+            db.close();
+          }, mb);
+          await seed.close();
+          const page = await ctx.newPage();
+          await page.addInitScript(probe);
+          await page.goto(`${base}/storage/`);
+          await page.waitForFunction(() => window.__frames.length > 0, null, { timeout: 30000 });
+          firsts.push(`${mb} MB: ${Math.round(await page.evaluate(() => window.__frames[0]))} ms`);
+          await ctx.close();
+        }
+        sizes.push(`first frame with data kept: ${firsts.join(', ')}`);
       }
       // 10. a browser without JavaScript Promise Integration gets a message, not a blank canvas
       {

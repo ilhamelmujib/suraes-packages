@@ -36,6 +36,95 @@ const put = (path, bytes) => {
   for (let d = parent(path); d !== '/'; d = parent(d)) dirs.add(d);
   files.set(path, bytes);
 };
+// a file grows by doubling its buffer: the array is a view of the length the file has
+const grown = (a, need) => {
+  if (a.buffer.byteLength >= a.byteOffset + need) return new Uint8Array(a.buffer, a.byteOffset, need);
+  const b = new Uint8Array(Math.max(need, a.length * 2, 1024));
+  b.set(a);
+  return b.subarray(0, need);
+};
+
+// ---------- storage that lasts: what is written under /home is kept in IndexedDB ----------
+// One database for each app (its id in files.json and the page's folder). `meta` has a record
+// for each file or folder, `chunks` the files in pieces of 64 KiB, so that a database file of
+// megabytes is not written again whole for one page that changed. Everything is read before the
+// app starts (it reads files without waiting); writes go out 300 ms after they happen, when the
+// page is hidden, and when the app asks for them (`fsync`: the call waits and tells if it failed).
+const HOME = '/home', CACHE = '/home/.cache', CHUNK = 65536, CAP = 64 << 20, NOTSUP = 58;
+let db = null, failed = false, timer = 0, saving = Promise.resolve(), asked = false;
+const dirty = new Map(); // path -> the chunks that changed, or true for all of it
+const mtime = new Map();
+const kept = (p) => p === HOME || p.startsWith(HOME + '/');
+const done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+function touch(p, from = -1, to = 0) { // bytes from..to of p changed (from -1: all of it)
+  if (!kept(p)) return;
+  mtime.set(p, Date.now());
+  let d = dirty.get(p);
+  if (from < 0) dirty.set(p, true);
+  else if (d !== true) { d ??= dirty.set(p, new Set()).get(p); for (let i = Math.floor(from / CHUNK); i <= Math.floor((to - 1) / CHUNK); i++) d.add(i); }
+  if (db && !timer) timer = setTimeout(() => { timer = 0; save(); }, 300);
+}
+// the cache folder may be emptied: past 64 MB the oldest files go
+function evict() {
+  let total = 0;
+  const cached = [...files].filter(([p]) => p.startsWith(CACHE + '/')).map(([p, a]) => { total += a.length; return [p, a.length]; });
+  cached.sort((x, y) => (mtime.get(x[0]) ?? 0) - (mtime.get(y[0]) ?? 0));
+  for (const [p, n] of cached) if (total > CAP) { total -= n; files.delete(p); dirty.set(p, true); }
+}
+function save() {
+  saving = saving.then(async () => {
+    if (!db || failed || !dirty.size) return;
+    const batch = [...dirty];
+    dirty.clear();
+    evict();
+    try {
+      const tx = db.transaction(['meta', 'chunks'], 'readwrite');
+      const meta = tx.objectStore('meta'), chunks = tx.objectStore('chunks');
+      for (const [p, what] of batch) {
+        const a = files.get(p);
+        if (what === true) chunks.delete(IDBKeyRange.bound([p, 0], [p, Infinity]));
+        if (!a && !dirs.has(p)) { meta.delete(p); continue; }
+        meta.put({ path: p, dir: !a, size: a ? a.length : 0, t: mtime.get(p) ?? Date.now() });
+        if (!a) continue;
+        const last = Math.floor((a.length - 1) / CHUNK);
+        for (const i of what === true ? Array.from({ length: last + 1 }, (_, k) => k) : what) if (i <= last) chunks.put(a.slice(i * CHUNK, (i + 1) * CHUNK), [p, i]);
+      }
+      await new Promise((ok, no) => { tx.oncomplete = ok; tx.onerror = tx.onabort = () => no(tx.error); });
+      if (!asked) { asked = true; navigator.storage?.persist?.().catch(() => {}); }
+    } catch (e) {
+      failed = true;
+      console.warn('suraes: storage is full or refused, what is written now is kept in memory only:', e);
+    }
+  });
+  return saving;
+}
+async function restore(name) {
+  try {
+    db = await new Promise((ok, no) => {
+      const r = indexedDB.open(name, 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore('meta', { keyPath: 'path' }); r.result.createObjectStore('chunks'); };
+      r.onsuccess = () => ok(r.result);
+      r.onerror = r.onblocked = () => no(r.error);
+    });
+    const tx = db.transaction(['meta', 'chunks']);
+    const [metas, keys, vals] = await Promise.all([done(tx.objectStore('meta').getAll()), done(tx.objectStore('chunks').getAllKeys()), done(tx.objectStore('chunks').getAll())]);
+    const by = new Map();
+    keys.forEach((k, i) => { if (!by.has(k[0])) by.set(k[0], []); by.get(k[0]).push([k[1], vals[i]]); });
+    for (const m of metas) {
+      mtime.set(m.path, m.t);
+      if (m.dir) { dirs.add(m.path); continue; }
+      const a = new Uint8Array(m.size);
+      for (const [i, c] of by.get(m.path) ?? []) a.set(c.subarray(0, Math.max(0, Math.min(c.length, m.size - i * CHUNK))), i * CHUNK);
+      put(m.path, a);
+    }
+    evict();
+  } catch (e) {
+    db = null;
+    console.warn('suraes: no storage in this browser or window (a private window?), files are kept in memory only:', e);
+  }
+}
+addEventListener('pagehide', () => save());
+document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && save());
 
 // ---------- events ----------
 const queue = [];
@@ -279,7 +368,7 @@ addEventListener('online', () => push(10, 1));
 addEventListener('offline', () => push(10, 0));
 
 // ---------- WASI: the part the runtime uses ----------
-const ERR = { acces: 2, badf: 8, exist: 20, inval: 28, noent: 44, notdir: 54 };
+const ERR = { acces: 2, badf: 8, exist: 20, inval: 28, noent: 44, notdir: 54, notsup: NOTSUP };
 class Exit extends Error { constructor(code) { super(`exit ${code}`); this.code = code; } }
 function wasi(args, env) {
   const strings = (list, ptrs, b) => { let p = b; list.forEach((s, i) => { dv().setUint32(ptrs + 4 * i, p, true); const e = enc.encode(s + '\0'); u8().set(e, p); p += e.length; }); return 0; };
@@ -305,10 +394,9 @@ function wasi(args, env) {
         } else {
           const f = fds.get(fd);
           if (!f || f.dir) return ERR.badf;
-          const old = files.get(f.path) ?? new Uint8Array();
-          const next = new Uint8Array(Math.max(old.length, f.pos + len));
-          next.set(old); next.set(bytes, f.pos);
-          files.set(f.path, next); f.pos += len;
+          let a = files.get(f.path) ?? new Uint8Array();
+          if (f.pos + len > a.length) files.set(f.path, a = grown(a, f.pos + len));
+          a.set(bytes, f.pos); touch(f.path, f.pos, f.pos + len); f.pos += len;
         }
         total += len;
       }
@@ -328,7 +416,7 @@ function wasi(args, env) {
       return fd === 0 || (f && !f.dir) ? 0 : ERR.badf;
     },
     fd_close: (fd) => (fds.delete(fd) ? 0 : ERR.badf),
-    fd_sync: (fd) => (fds.has(fd) ? 0 : ERR.badf),
+    fd_sync: (fd) => (fds.has(fd) ? 0 : ERR.badf), // start() makes it wait for the flush
     fd_seek: (fd, off, whence, out) => {
       const f = fds.get(fd);
       if (!f || f.dir) return ERR.badf;
@@ -342,7 +430,7 @@ function wasi(args, env) {
       if (!f || f.dir) return ERR.badf;
       const next = new Uint8Array(Number(size));
       next.set((files.get(f.path) ?? new Uint8Array()).subarray(0, next.length));
-      files.set(f.path, next);
+      files.set(f.path, next); touch(f.path);
       return 0;
     },
     path_open: (dirfd, _fl, p, n, oflags, _r, _i, fdflags, out) => {
@@ -352,8 +440,8 @@ function wasi(args, env) {
       if (st && oflags & 1 && oflags & 4) return ERR.exist;
       if (!st && !(oflags & 1)) return ERR.noent;
       if (oflags & 2 && st && !st.dir) return ERR.notdir;
-      if (!st) { if (!dirs.has(parent(at))) return ERR.noent; put(at, new Uint8Array()); }
-      else if (oflags & 8 && !st.dir) files.set(at, new Uint8Array());
+      if (!st) { if (!dirs.has(parent(at))) return ERR.noent; put(at, new Uint8Array()); touch(at); }
+      else if (oflags & 8 && !st.dir) { files.set(at, new Uint8Array()); touch(at); }
       const fd = nextFd++;
       fds.set(fd, { path: at, dir: dirs.has(at), pos: fdflags & 1 ? files.get(at)?.length ?? 0 : 0 });
       dv().setUint32(out, fd, true);
@@ -364,14 +452,14 @@ function wasi(args, env) {
       if (!at) return ERR.badf;
       if (stat(at)) return ERR.exist;
       if (!dirs.has(parent(at))) return ERR.noent;
-      dirs.add(at);
+      dirs.add(at); touch(at);
       return 0;
     },
-    path_unlink_file: (dirfd, p, n) => { const at = path(dirfd, p, n); return at && files.delete(at) ? 0 : ERR.noent; },
+    path_unlink_file: (dirfd, p, n) => { const at = path(dirfd, p, n); if (!at || !files.delete(at)) return ERR.noent; touch(at); return 0; },
     path_rename: (dirfd, p, n, to, q, m) => {
       const a = path(dirfd, p, n), b = path(to, q, m);
       if (!a || !b || !files.has(a)) return ERR.noent;
-      put(b, files.get(a)); files.delete(a);
+      put(b, files.get(a)); files.delete(a); touch(a); touch(b);
       return 0;
     },
     path_filestat_get: (dirfd, _f, p, n, out) => {
@@ -437,10 +525,12 @@ async function start() {
   }
   const manifest = await fetch('files.json').then((r) => (r.ok ? r.json() : {}), () => ({}));
   Object.assign(lazy, manifest.lazy);
+  const kind = location.pathname.replace(/[^/]*$/, '');
+  const restoring = restore(`suraes:${manifest.app ?? ''}@${kind}`);
   const loading = Object.entries(manifest.files ?? manifest).filter(([k]) => k !== 'lazy').map(async ([path, url]) => put(path, new Uint8Array(await (await fetch(url)).arrayBuffer())));
   const bytes = fetch('app.wasm').then((r) => r.arrayBuffer());
   const module = await WebAssembly.compile(await bytes);
-  await Promise.all(loading);
+  await Promise.all([...loading, restoring]);
   ['/home', '/home/.local', '/home/.local/share', '/home/.cache', '/tmp'].forEach((d) => dirs.add(d));
   const env = ['HOME=/home', 'TMPDIR=/tmp', `LANG=${navigator.language || 'en'}`];
   const w = wasi(['app'], env);
@@ -456,6 +546,14 @@ async function start() {
       return inner(dirfd, flags, p, n, ...rest);
     });
   }
+  // fsync waits until what was written is in the database, and says if it could not be
+  const syncing = w.fd_sync;
+  w.fd_sync = new WebAssembly.Suspending(async (fd) => {
+    const f = fds.get(fd);
+    if (!f || !kept(f.path)) return syncing(fd);
+    await save();
+    return db && !failed ? 0 : ERR.notsup;
+  });
   const math = { fmod: (a, b) => a % b, ln: Math.log, round: (x) => (x < 0 ? -Math.round(-x) : Math.round(x)), fmin: Math.min, fmax: Math.max };
   const host = {
     fmt_f64: (mode, prec, v, b, cap) => { const e = enc.encode(formatFloat(mode, prec, v)); if (cap > 0) { const k = Math.min(e.length, cap - 1); u8().set(e.subarray(0, k), b); u8()[b + k] = 0; } return e.length; },

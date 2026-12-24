@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The web: storage that lasts.** What an app writes under its home folder (`ui.storage`, `dataFolder`,
+  `cacheFolder`) is kept in IndexedDB, one database for each app (`app web` writes the project id into
+  `files.json`), and is there after a reload; a refused or full store leaves the app running and fails
+  `fsync` (so `storage().set` returns an error). `ui.secureStorage` stays not available.
+  `web/README.md` has the limits.
 - `Themed("dark") { … }`: a part of the screen in a colour scheme of its own, whatever the app's is (a
   photo viewer that is always dark). Roles, colour pairs and `isDark()` follow it in all of the part,
   in what it builds later (list rows, menus) and in its dialogs and sheets too.

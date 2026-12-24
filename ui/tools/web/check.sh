@@ -17,31 +17,42 @@ if [ ! -d "$rig/node_modules/playwright" ]; then
     (cd "$rig" && npm init -y >/dev/null && npm install playwright pngjs && npx playwright install chromium firefox webkit)
 fi
 export PLAYWRIGHT_DIR=$rig
-site=$ui/build/web-check
-rm -rf "$site"
-mkdir -p "$site/fonts"
-(cd "$ui/examples" && "$SURAES" build web-check.sur --target wasm32-wasi -o "$site/app.wasm")
-cp "$ui/web/index.html" "$ui/web/loader.js" "$site/"
-cp "$ui/fonts/"*.ttf "$site/fonts/"
-# the symbol fonts the scene's "☐ ✕" need are not shipped in ui/fonts yet: use the ones named by
-# SYMBOL_FONTS (two files, Noto Sans Symbols and Symbols 2) when given
+# one folder with a site for each scene: the app's wasm, the page, its fonts and files.json, whose
+# "app" is the id that keeps the storage of two apps on one origin apart
+sites=$ui/build/web-sites
+rm -rf "$sites"
+mkdir -p "$sites"
 n=/usr/share/fonts/truetype/noto
 files="\"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\": \"fonts/Roboto-Regular.ttf\", \"$n/NotoSansArabic-Regular.ttf\": \"fonts/NotoSansArabic-Regular.ttf\", \"$n/NotoSansDevanagari-Regular.ttf\": \"fonts/NotoSansDevanagari-Regular.ttf\""
+# the symbol fonts the scene's "☐ ✕" need are not shipped in ui/fonts yet: use the ones named by
+# SYMBOL_FONTS (two files, Noto Sans Symbols and Symbols 2) when given
+symbols=""
 if [ -n "${SYMBOL_FONTS:-}" ]; then
     set -- $SYMBOL_FONTS "$@"
-    cp "$1" "$site/fonts/NotoSansSymbols-Regular.ttf"
-    cp "$2" "$site/fonts/NotoSansSymbols2-Regular.ttf"
+    symbols="$1 $2"
     shift 2
     files="$files, \"$n/NotoSansSymbols-Regular.ttf\": \"fonts/NotoSansSymbols-Regular.ttf\", \"$n/NotoSansSymbols2-Regular.ttf\": \"fonts/NotoSansSymbols2-Regular.ttf\""
 fi
-printf '{"files": {%s}}\n' "$files" > "$site/files.json"
-# the public API's answers in a browser
-api=$ui/build/web-api-check
-rm -rf "$api"
-mkdir -p "$api/assets"
-(cd "$ui/examples" && "$SURAES" build web-api-check.sur --target wasm32-wasi -o "$api/app.wasm")
-cp "$site/index.html" "$site/loader.js" "$site/files.json" "$api/"
-cp -R "$site/fonts" "$api/fonts"
-echo hello > "$api/assets/note.txt"
-printf '%s' "$(sed 's/}}$/}, "lazy": {"\/assets\/note.txt": "assets\/note.txt"}}/' "$site/files.json")" > "$api/files.json"
-exec node "$here/check.mjs" "$site" "$api" --out "$ui/build/web-check-out" "$@"
+# site NAME EXAMPLE [EXTRA JSON]: builds examples/EXAMPLE.sur into $sites/NAME
+site() {
+    name=$1; example=$2; extra=${3:-}
+    d=$sites/$name
+    mkdir -p "$d/fonts"
+    (cd "$ui/examples" && "$SURAES" build "$example.sur" --target wasm32-wasi -o "$d/app.wasm") || exit 1
+    cp "$ui/web/index.html" "$ui/web/loader.js" "$d/"
+    cp "$ui/fonts/"*.ttf "$d/fonts/"
+    if [ -n "$symbols" ]; then
+        set -- $symbols
+        cp "$1" "$d/fonts/NotoSansSymbols-Regular.ttf"
+        cp "$2" "$d/fonts/NotoSansSymbols2-Regular.ttf"
+    fi
+    printf '{"app": "%s", "files": {%s}%s}\n' "$name" "$files" "$extra" > "$d/files.json"
+}
+site check web-check
+site api web-api-check ', "lazy": {"/assets/note.txt": "assets/note.txt"}'
+mkdir -p "$sites/api/assets"
+echo hello > "$sites/api/assets/note.txt"
+site storage web-storage-check
+# a second app of the same program on the same origin, with its own id
+mkdir -p "$sites/storage2" && cp -R "$sites/storage/." "$sites/storage2/" && sed 's/"storage"/"storage2"/' "$sites/storage/files.json" > "$sites/storage2/files.json"
+exec node "$here/check.mjs" "$sites" --out "$ui/build/web-check-out" "$@"

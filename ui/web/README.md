@@ -42,12 +42,50 @@ uses no time. The page needs no cross-origin isolation headers, no workers and n
 | Screen readers | a tree of elements made from `Ui.accessibility()`, a moment after the screen settles; activating one presses the control; `ui.announce` is a live region |
 | Appearance | `prefers-color-scheme` and `prefers-reduced-motion`; the page being hidden or unfocused is the app's lifecycle |
 
+## Storage that lasts
+
+What an app writes under its home folder (`/home` in the page's file system: `ui.storage`,
+`ui.dataFolder()`, `ui.cacheFolder()`) is kept in the browser's IndexedDB and is there after a reload
+and after the tab is closed.
+
+- **How.** One database for each app, named from its id (`"app"` in `files.json`, which `app web`
+  writes from the project's id) and the folder of the page, so two apps on one origin do not see each
+  other's files, and neither does another origin. Files are stored in pieces of 64 KiB, so a database
+  file of megabytes is not written again whole for one page that changed. Everything is read before the
+  app starts (it reads files without waiting); writes go out 300 ms after they happen, when the page is
+  hidden or closed, and at once when the app calls `fsync` (`ui.storage` does, and the call waits for
+  the database and says if it failed). A write never waits for the database, so frames keep coming
+  (a 5 MB write: no gap over 70 ms in the frames around its flush, in Chromium).
+- **Why IndexedDB.** It is asynchronous (the app's own file calls are synchronous, so the page keeps the
+  files in memory and writes behind), it holds binary data without encoding (localStorage holds text,
+  about 5 MB), and it works in every browser. OPFS has synchronous handles only in workers, which this
+  page does not use. The first write asks `navigator.storage.persist()` once, so that a browser that
+  can will not empty it when the disk runs short (Firefox may ask the user). Safari empties the
+  storage of a site that was not visited for 7 days unless the app is added to the Home Screen.
+- **The cache folder** (`/home/.cache`) may be emptied and is kept to 64 MB: past that the oldest
+  files go.
+- **Refused or full.** In a private window, or with storage blocked or full, the app keeps running and
+  keeps its files in memory for the session; `fsync` then fails, so `ui.storage().set` returns an error
+  ("Operation not supported": the file is not kept) while the value stays readable until the tab closes.
+- **`ui.secureStorage` stays not available** in a browser: there is no keychain, a script of the page can
+  read anything the page can store, and calling site storage "secure" would be a lie. Keep a sign-in
+  token in an `HttpOnly` cookie the server sets, or in `ui.storage` knowing it is ordinary site storage.
+- **The sqlite package**: not tried on wasm (it links the C library of SQLite; a wasm build of it is a
+  separate piece of work). A database file written through the same calls would be stored like any
+  file, in pieces.
+
 ## What does not work yet
 
-See the table in `docs/multiplatform/work-packages.md` (WP-20): network calls (`std.net` has no
-sockets in a browser; a `fetch` bridge is not written), camera, audio and video, notifications,
-file pickers, secure storage beyond the page's memory, a persistent `ui.storage`
-(it lives in the page's memory), and fonts for emoji, Chinese, Japanese and Korean (too big to
+**The network** (`http.get`, `std.httpclient`, `std.net`): `std` has no sockets in a browser; the fetch bridge is a separate patch. Pictures from a URL work (they use the page's `fetch` directly). **WebSocket** (the `websocket` package) does not work yet: it frames RFC 6455 over `std.net` sockets, which
+a browser has not. The page's own `WebSocket` can carry it with a contract of the same shape as the
+network's (`ws_open(url, protocols) -> handle`, `ws_state`, `ws_send(kind, bytes)`, `ws_recv(into) -> n`
+or -2 for none yet, `ws_wait`, `ws_close(code, reason)`), and `WebSocket` would hold a handle in place of
+a `net.Conn` (its `conn` field is not optional today) and send and receive whole messages through it;
+`Live` (reconnecting) needs a task that waits for the connection, which a browser build cannot run
+beside the loop. That is a change to the package, not to ui.
+
+See the table in `docs/multiplatform/work-packages.md` (WP-20): camera, audio and
+video, notifications, file pickers, and fonts for emoji, Chinese, Japanese and Korean (too big to
 fetch for everyone: `files.json` may name them).
 
 Roboto lacks these characters that ui's own code and examples draw as text: `⌘` (U+2318, the key cap in
@@ -57,7 +95,7 @@ and Korean letters, the sample in `lib.sur` Japanese ones.
 
 ## The check
 
-`sh tools/web/check.sh` builds `examples/web-check.sur`, drives it in Chromium, Firefox and WebKit
+`sh tools/web/check.sh` builds `examples/web-check.sur` (and the storage scenes), drives them in Chromium, Firefox and WebKit
 with Playwright (a test tool, installed in `tools/web/.rig`; never part of an app) and compares
 the canvas with the same tree painted natively (`suraes run examples/web-check.sur -- reference ...`):
 the pixels are the same.
