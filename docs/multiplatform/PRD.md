@@ -108,7 +108,7 @@ Four levels of evidence are used in all these documents:
 | macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image, ad hoc signed; a minimized window counts as in the background | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had suraes |
 | Linux | simulated | a Wayland window on headless sway in a container (`ui/tools/linux/check.sh`, 25 checks): input, typing, clipboard, scale, dark mode | any real desktop (GNOME, KDE) or machine; an input method, AT-SPI, X11, packages; sound, camera, video |
 | Windows | simulated | a Win32 window under Wine in a container (`ui/tools/windows/check.sh`, 25 checks): input, typing, clipboard, DPI, dark mode | Windows itself; an input method, UI Automation, touch, installers; sound, camera, video |
-| Web | simulated | a canvas page in Playwright's Chromium, Firefox and WebKit (`ui/tools/web/check.sh`, 71 checks), frames equal to the native ones; needs JSPI | a phone browser, a real screen reader; network from apps, storage that lasts, symbol and emoji fonts; sound, camera, video |
+| Web | simulated | a canvas page in Playwright's Chromium, Firefox and WebKit (`ui/tools/web/check.sh`, 71 checks), frames equal to the native ones; needs JSPI | a phone browser, a real screen reader; network from apps, storage that lasts, symbol and emoji fonts; sound, camera and video on a phone's browser and with real devices (the checks use fake ones, muted) |
 
 **A contradiction to settle.** The project's notes record a run on an iPhone 11 on 20 December
 2026 (tap to frame 3.4 to 4.6 ms median, scrolling p95 5.1 ms). `ui/README.md` says the package

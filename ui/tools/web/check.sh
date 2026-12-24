@@ -18,6 +18,8 @@ if [ ! -d "$rig/node_modules/playwright" ]; then
     (cd "$rig" && npm init -y >/dev/null && npm install playwright pngjs && npx playwright install chromium firefox webkit)
 fi
 export PLAYWRIGHT_DIR=$rig
+# a loader that does not parse opens no page at all: say so before the builds, not as a timeout after them
+node --check "$ui/web/loader.js"
 # one folder with a site for each scene: the app's wasm, the page, its fonts and files.json, whose
 # "app" is the id that keeps the storage of two apps on one origin apart
 sites=$ui/build/web-sites
@@ -57,6 +59,13 @@ site storage web-storage-check
 # the device services: a page, and the sign-in callback page (a copy of the loader's page: it tells the app's window and closes)
 site services web-services-check
 mkdir -p "$sites/services/callback" && cp "$ui/web/index.html" "$ui/web/loader.js" "$sites/services/callback/"
+
+# media: sound, video, recording and the camera (the test clip and tone are in tools/web/media, made with ffmpeg:
+# a 3 s VP8 + Opus clip of 128x72 and a 3 s 440 Hz tone at 8 kHz; the tone is a file of the app, the clip an asset)
+site media web-media-check ', "lazy": {"/assets/clip.webm": "assets/clip.webm"}'
+mkdir -p "$sites/media/assets"
+cp "$here/media/clip.webm" "$here/media/tone.wav" "$sites/media/assets/"
+sed 's|"files": {|"files": {"/home/tone.wav": "assets/tone.wav", |' "$sites/media/files.json" > "$sites/media/files.tmp" && mv "$sites/media/files.tmp" "$sites/media/files.json"
 # a second app of the same program on the same origin, with its own id
 mkdir -p "$sites/storage2" && cp -R "$sites/storage/." "$sites/storage2/" && sed 's/"storage"/"storage2"/' "$sites/storage/files.json" > "$sites/storage2/files.json"
 # the network scenes need a compiler whose std reaches the browser's fetch (WEB_NET=0 leaves them out)
@@ -77,4 +86,18 @@ if [ "${WEB_NET:-1}" != 0 ]; then
         sed 's/"net"/"ai"/' "$sites/net/files.json" > "$sites/ai/files.json"
     fi
 fi
-exec node "$here/check.mjs" "$sites" --out "$ui/build/web-check-out" "$@"
+# with arguments: one run as asked. Without: the three browsers side by side, each with ports, sites and
+# pictures of its own; what they said is printed browser by browser
+[ $# -eq 0 ] || exec node "$here/check.mjs" "$sites" --out "$ui/build/web-check-out" "$@"
+n=0
+for b in chromium firefox webkit; do
+    n=$((n + 100))
+    (r=0; node "$here/check.mjs" "$sites" --browsers $b --ports $n --out "$ui/build/web-check-out-$b" > "$sites/$b.log" 2>&1 || r=$?; echo $r > "$sites/$b.exit") &
+done
+wait
+r=0
+for b in chromium firefox webkit; do
+    cat "$sites/$b.log"
+    [ "$(cat "$sites/$b.exit")" = 0 ] || { echo "$b: failed"; r=1; }
+done
+exit $r

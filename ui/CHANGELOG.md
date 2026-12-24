@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The web: sound, video, recording and the camera.** The same API as on the phones works in a browser:
+  `audioPlayer` (a URL, an asset or a file of the data folder; play, pause, seek, rate, volume, loop, queue,
+  `nowPlaying` and the lock screen's buttons through `MediaSession`), `playSound`, `speak` (`speechSynthesis`),
+  `videoPlayer` and `Video` (a `<video>` the page puts under the canvas, which has a hole at the box ui reports,
+  following scrolls and resizes, with `fit` and `place`), `audioRecorder` and `startRecording` (`.wav` made from the
+  microphone's samples; `.m4a` by `MediaRecorder`, mp4 or webm as the browser has it, and `Recording.mime` says
+  which), `camera`/`CameraPreview` (`getUserMedia`, front and back, `takePhoto` as a JPEG, clips, the torch where
+  there is one) and `permission`/`askPermission` for the camera and microphone. The page part is one marked section
+  of `web/loader.js` (`web_call` 20) and the app part is the `!macos`/`!android` branch of `audio`, `sound`,
+  `recorder`, `livecamera` and `permissions`; the canvas is no longer opaque (`alpha: true`) so that a hole shows
+  the video. `Rec` has `mime` and `dropped`, `Camera` a `clipMime`. See `web/README.md` ("Media") for what each browser does.
 - `Pressable(isOn:)`: a control of your own that turns something on and off is told to screen readers as a
   switch with its state. On Android switches and checkboxes are a `Switch` and a `CheckBox` to the system now
   (they were buttons with the state in their name), so TalkBack says what they are; not heard with TalkBack.

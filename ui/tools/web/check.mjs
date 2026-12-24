@@ -2,7 +2,7 @@
 // a test tool only, never shipped) and compares what the canvas shows with the same tree painted
 // natively by the same Ui and rasteriser (`suraes run examples/web-check.sur -- reference ...`).
 //
-//     node check.mjs SITE_FOLDER [--browsers chromium,firefox,webkit] [--out FOLDER]
+//     node check.mjs SITE_FOLDER [--browsers chromium,firefox,webkit] [--ports N] [--out FOLDER]
 //
 // Playwright and pngjs are found from $PLAYWRIGHT_DIR (a folder with node_modules); check.sh makes it.
 import { createRequire } from 'node:module';
@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { serve } from './serve.mjs';
 import { netServer } from './netserver.mjs';
 import { wsServer } from './wsserver.mjs';
+import { mediaScenes } from './media-check.mjs';
 
 const require = createRequire(path.join(process.env.PLAYWRIGHT_DIR || '.', 'x.js'));
 const playwright = require('playwright');
@@ -21,11 +22,32 @@ const { PNG } = require('pngjs');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.resolve(here, '../..');
 const args = process.argv.slice(2);
-const root = path.resolve(args[0]);       // a folder with a site for each scene: check, api, storage, storage2, net
+let root = path.resolve(args[0]);         // a folder with a site for each scene: check, api, storage, storage2, net
+const flag = (name, dflt) => (args.includes(name) ? args[args.indexOf(name) + 1] : dflt);
+// `--ports 100` moves the fixed ports of the example apps (8197, 8199, 8210, 8220) up by 100, so checks can
+// run side by side: this run gets a copy of the sites whose wasm has the other numbers, as long as the old ones
+const moved = +flag('--ports', '0');
+const port = (n) => n + moved;
+if (moved) {
+  if (!(moved > 0 && moved < 1700)) throw new Error('--ports takes 1 to 1699: a port has to keep its four digits');
+  const copy = `${root}-${moved}`;
+  fs.rmSync(copy, { recursive: true, force: true });
+  fs.cpSync(root, copy, { recursive: true });
+  for (const name of fs.readdirSync(copy)) {
+    const file = path.join(copy, name, 'app.wasm');
+    if (!fs.existsSync(file)) continue;
+    const wasm = fs.readFileSync(file);
+    for (const n of [8197, 8199, 8210, 8220]) {
+      const was = Buffer.from(`localhost:${n}`), now = Buffer.from(`localhost:${port(n)}`);
+      for (let i = wasm.indexOf(was); i >= 0; i = wasm.indexOf(was, i + 1)) now.copy(wasm, i);
+    }
+    fs.writeFileSync(file, wasm);
+  }
+  root = copy;
+}
 const site = path.join(root, 'check');
 const apiSite = path.join(root, 'api');
 const has = (name) => fs.existsSync(path.join(root, name, 'app.wasm'));
-const flag = (name, dflt) => (args.includes(name) ? args[args.indexOf(name) + 1] : dflt);
 const browsers = flag('--browsers', 'chromium,firefox,webkit').split(',');
 const out = path.resolve(flag('--out', path.join(here, 'out')));
 fs.mkdirSync(out, { recursive: true });
@@ -132,8 +154,8 @@ const stubs = ({ share = true, save = false, permission = 'default', answer = 'g
 })();`;
 
 async function services(name, browser) {
-  const server = await serve(root, 8197);
-  const base = 'http://localhost:8197';
+  const server = await serve(root, port(8197));
+  const base = `http://localhost:${port(8197)}`;
   const kind = browser.browserType().name();
   const ok = (label, pass, detail = '') => note(name, `services: ${label}`, pass, detail);
   const make = async (opts = {}, perms = []) => {
@@ -509,8 +531,8 @@ async function main() {
         const png = new PNG({ width: 64, height: 64 });
         for (let i = 0; i < 64 * 64; i++) png.data.set([255, 0, 0, 255], i * 4);
         fs.writeFileSync(path.join(apiSite, 'pic.png'), PNG.sync.write(png));
-        const api = await serve(apiSite, 8199);
-        const { ctx, page } = await open(browser, `http://localhost:8199/`, { dpr: 1 });
+        const api = await serve(apiSite, port(8199));
+        const { ctx, page } = await open(browser, `http://localhost:${port(8199)}/`, { dpr: 1 });
         await wait(2500);
         const img = read(await shot(page, `${name}-api`));
         let red = 0;
@@ -610,7 +632,7 @@ async function main() {
       }
       // 12. the network from an app: the answers, an error, a stream, and frames while a request waits
       if (has('net') && process.env.WEB_NET !== '0') {
-        const ns = await netServer(8210);
+        const ns = await netServer(port(8210));
         const text = (page) => page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).filter((t) => /^(status|line|ticks):/.test(t)).join(' | '));
         const press = async (page, label) => { await page.getByRole('button', { name: label, exact: true }).dispatchEvent('click'); };
         const { ctx, page } = await open(browser, `${base}/net/`, { dpr: 1, height: 760 });
@@ -624,7 +646,7 @@ async function main() {
         await status('Post', /^200 .*"method":"POST".*"type":"application\/json".*"test":"yes".*"cookie":"".*"body":"\{\\"a\\":1\}"/);
         await status('Error status', /^503 false \{"error":"on purpose"\}$/);
         await status('Redirect', /^200 \{"hello":"world","n":42\}$/);
-        await status('No CORS', /^error: GET http:\/\/localhost:8210\/nocors: network error .*CORS/);
+        await status('No CORS', new RegExp(`^error: GET http://localhost:${port(8210)}/nocors: network error .*CORS`));
         await status('Nothing there', /^error: GET http:\/\/localhost:9\/: network error/);
         // a stream: the lines of the event stream come one by one to the app's function
         await press(page, 'Stream'); await wait(2500);
@@ -643,7 +665,7 @@ async function main() {
         note(name, 'network: frames keep coming while a request waits (an animation moves), and the answer comes', waiting && during >= 12 && done, `${during} frames in 1.2 s`);
         // offline: a visible error
         await ctx.setOffline(true);
-        await status('Get', /^error: GET http:\/\/localhost:8210\/json: network error/);
+        await status('Get', new RegExp(`^error: GET http://localhost:${port(8210)}/json: network error`));
         await ctx.setOffline(false);
         note(name, 'network: the server saw no cookie and the requests it should have', ns.log.includes('POST /echo') && ns.log.filter((l) => l === 'GET /json').length >= 1, ns.log.length + ' requests');
         await ctx.close();
@@ -651,8 +673,8 @@ async function main() {
       }
       // 14. WebSocket from an app: the websocket package's client over the page's own WebSocket
       if (has('ws') && process.env.WEB_NET !== '0') {
-        const ns = await netServer(8210);
-        const wss = await wsServer(8220);
+        const ns = await netServer(port(8210));
+        const wss = await wsServer(port(8220));
         const { ctx, page } = await open(browser, `${base}/ws/`, { dpr: 1, height: 900 });
         const read = () => page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).filter((t) => /^(status|ticks|a:|b:)/.test(t)).join(' | '));
         const press = async (label, ms = 600) => { await page.getByRole('button', { name: label, exact: true }).dispatchEvent('click'); await wait(ms); return read(); };
@@ -683,8 +705,8 @@ async function main() {
         note(name, 'websocket: the client closes with a code and a reason', has(t, /status: a closed 1000 done/), t.slice(0, 80));
         await pressUntil('Connect', /status: connected a/); t = await press('Bad close');
         note(name, 'websocket: a close code a browser cannot send is refused with a clear text', has(t, /status: close: websocket: protocol error: a browser sends only the close code 1000 or 3000 to 4999, not 1001/), t.slice(0, 120));
-        t = await pressUntil('Refused', /status: error: websocket: cannot connect: localhost:8220: /);
-        note(name, 'websocket: a refused handshake is an error the app shows', has(t, /status: error: websocket: cannot connect: localhost:8220: /), t.slice(0, 120));
+        t = await pressUntil('Refused', new RegExp(`status: error: websocket: cannot connect: localhost:${port(8220)}: `));
+        note(name, 'websocket: a refused handshake is an error the app shows', has(t, new RegExp(`status: error: websocket: cannot connect: localhost:${port(8220)}: `)), t.slice(0, 120));
         t = await pressUntil('No server', /status: error: websocket: cannot connect: localhost:9: /);
         note(name, 'websocket: no server is an error the app shows', has(t, /status: error: websocket: cannot connect: localhost:9: /), t.slice(0, 120));
         t = await pressUntil('Headers', /a browser cannot set headers/);
@@ -709,7 +731,7 @@ async function main() {
       }
       // 13. a real client package (openai) reads a chat stream from the fake endpoint, the screen moving meanwhile
       if (has('ai') && process.env.WEB_NET !== '0') {
-        const ns = await netServer(8210);
+        const ns = await netServer(port(8210));
         const { ctx, page } = await open(browser, `${base}/ai/`, { dpr: 1, height: 300 });
         await page.getByRole('button', { name: 'Ask', exact: true }).dispatchEvent('click');
         await wait(300);
@@ -723,6 +745,8 @@ async function main() {
       }
       // 14. the device services (ui/src/files.sur, geo.sur, notify.sur ... in a page): see services() below
       if (has('services')) await services(name, browser);
+      // media: sound, video, recording and the camera (media-check.mjs; its own browser, started with a fake microphone and camera)
+      if (has('media')) await mediaScenes({ playwright, name, base, note });
       // 10. a browser without JavaScript Promise Integration gets a message, not a blank canvas
       {
         const ctx = await browser.newContext({ viewport: { width: 420, height: 300 } });

@@ -167,10 +167,61 @@ scheduled and push notifications (a push service, keys on the server, the user's
 installed app), and Chrome on Android notifications. It costs a second JavaScript file of ours (about 60
 lines for caching), a registration, and a way to update it; not done.
 
+## Media
+
+Sound, video, recording and the camera have the same API as on the phones; an app does not change. The page's side
+is one marked section of `loader.js` ("media", reached through `web_call` 20, one text verb at a time) and the app's side
+is the `!macos`/`!android` branch of `audio.sur`, `sound.sur`, `recorder.sur`, `livecamera.sur` and `permissions.sur`.
+Each player, recorder and camera is a handle; the app reads what it does a few times a second, as on the phones.
+(A program that calls media before `ui.run` has started gets "not available": the page is not there yet.)
+
+| | In a browser |
+|---|---|
+| `audioPlayer` | one `<audio>` element each: a URL (the server must allow CORS only if the app reads the data; playing needs none), an asset, or a file of the app's folders (a Blob URL made from the page's copy of it). Play, pause, seek, rate (pitch kept), volume, loop, queue (the next track when one ends), position, length, buffering, an error with a reason. One audio element is kept and used again for the next track: iOS lets an element that a tap started go on without another tap |
+| `playSound`, `stopSound` | an audio element too; one at a time, as elsewhere |
+| `nowPlaying` | `MediaSession`: title, artist, position; the lock screen's and the headset's play, pause, previous, next and seek come back as the commands of `nowPlaying` on the other platforms |
+| `speak`, `stopSpeaking` | `speechSynthesis` (a language tag sets the voice's language; false where the browser has none) |
+| `videoPlayer`, `Video` | a `<video>` that the page puts under the canvas. Where a video shows, ui punches a hole in the canvas (`node.videoBoxes`, as on the phones), so what ui paints over the picture (captions, buttons, rounded corners, the bar it scrolls under) stays over it; the page moves the element to the box at each frame that changes it (scroll, resize, an animation), with `fit` (`object-fit`) and `place` (position, size, turn, mirror), and hides it when its node is gone. `poster` and the controls are ui's. The canvas is not opaque for that reason (`alpha: true`) |
+| `audioRecorder`, `startRecording` | a `.wav` is made from the microphone's samples (an `AudioWorklet`, mono 16-bit, at the rate asked for), the same file as on the phones. An `.m4a` is recorded by `MediaRecorder`: **mp4/AAC** where the browser has it (Safari; Chromium 126 or later), else **webm/Opus** (Firefox, older Chromium) or ogg; the file keeps the name the app gave, `Recording.mime` says what is in it (`audio/mp4`, `audio/webm`, `audio/ogg`, `audio/wav`), so an upload should send that and not trust the extension. The file is written into the app's file system (kept in IndexedDB when under the home folder) when the recorder stops. `level` comes from an `AnalyserNode`; pause and resume work; `cancel` leaves no file |
+| `camera`, `CameraPreview` | `getUserMedia` into a `<video>` under the canvas (same hole), front (mirrored in the preview, not in the photo) or back (`facingMode: ideal`); the preview's size is what the stream gives (1280x720 asked) |
+| `takePhoto` of a camera | a frame of the stream drawn on a canvas and stored as a JPEG (quality 0.92, at the stream's size, upright: browsers give upright frames; no EXIF) in the path asked for |
+| a clip (`startRecording`, `stopRecording` of a camera) | `MediaRecorder` of the stream, with the microphone's sound when asked and allowed: mp4 where the browser can, else webm; `Recording.mime` says |
+| flash | the torch where the track has one (Android Chrome); `hasFlash` says |
+| `permission`, `askPermission` | `camera` and `microphone`: `ask` before, then `getUserMedia` asks and the stream is let go at once; `granted`; **`denied`** when the user refused just now (it may be asked again; the browser may or may not show its dialog again); **`blocked`** when the browser already remembers a "no" (`navigator.permissions`), where only the browser's own site settings help (`openSettings` is false). Without a permission `start` fails with "no permission to use the camera" and the state `failed` |
+
+**Not available** (they answer as elsewhere on a system without them): `readVideo`/`still` (reading frames from a video file), the
+photo library (`gallery`, `mediaPicker`, `pickPhoto`, `ui.takePhoto` of the system's camera app: the file-picker part), HLS in browsers that
+do not play it (Chromium, Firefox), the hardware's flash for photos, playing on while the tab is in the background on a phone (the browser's rule),
+`nowPlaying` where the browser has no `MediaSession`, and the microphone and camera on a page that is not `https` or `localhost` (`navigator.mediaDevices` does not exist: the call fails with
+a message that says so).
+
+**What a browser decides.**
+- **A sound needs a tap.** Chromium, Firefox and Safari do not play sound before the user has touched the page. ui asks to play, the browser may refuse, and the next tap, key or click
+  starts what was asked for (the page keeps what the app wants playing and tries again then); the `AudioContext` is resumed there too. An app should start its first sound from a tap. Safari on iOS needs the `play()` of
+  an element to come from a tap, once for the element: the kept audio element makes that once for all tracks of a queue.
+- **One element for each video**; on iOS a video plays inline (`playsinline`), not full screen.
+- **Codecs.** A browser plays what it plays: MP3, AAC, WAV and Opus in all three; mp4/H.264 in Safari, Chrome and (by the system's codecs) Firefox, but not in Playwright's Chromium and Firefox; WebM (VP8/VP9) in Chromium and Firefox and in current Safari. Give a `video` the format the browsers of your users share.
+- **Recording codecs:** see the table (mp4 or webm). The `.wav` path does not depend on the browser.
+- **The microphone and camera are asked for by the browser**, always with its own dialog, and on iOS Safari again at each page load unless the user says "always".
+
+**What was checked** (`tools/web/media-check.mjs`, on `examples/web-media-check.sur`; every browser of the check is started silent: Chromium with `--mute-audio`, Firefox with `media.volume_scale` 0, and
+in all three the elements are muted by the check page before they play, and `speechSynthesis` is a stub; the clip and the tone are the files of `tools/web/media`, a 3 s VP8/Opus clip and a 3 s WAV, made with ffmpeg):
+
+| | Chromium | Firefox | WebKit (Playwright's) |
+|---|---|---|---|
+| sound: load, play after a tap, pause, seek, rate, volume, end, queue, a missing track, `playSound`, now playing, lock-screen commands | yes | yes | yes |
+| speech: the utterance reaches `speechSynthesis` | yes (stub) | yes (stub) | yes (stub) |
+| video under the canvas: the hole at the element's box, pixels inside it, scroll, resize, pause, close | yes | yes | yes |
+| microphone and camera with a fake device, a granted permission | yes | yes | no: Playwright's WebKit has no fake device; asking is answered "denied" by the browser itself, and that is what is checked |
+| recording `.wav` and `.m4a`, levels, pause, cancel | yes | yes | not run |
+| camera preview with moving pixels, a JPEG photo that decodes, a clip, front camera, stop | yes | yes | not run |
+| a refused permission is `denied` | stubbed `NotAllowedError` (headless Chromium answers `NotSupportedError` when there is no dialog) | not run (it would open a dialog) | the browser's own refusal |
+
+Not tried: a phone's browser, a real microphone and camera, real speakers (the checks are silent on purpose), Safari itself (WebKit in Playwright is not Safari: the autoplay rules and the audio session of iOS are untried), MediaSession's buttons on a real lock screen (the handlers are called by the check).
+
 ## What does not work yet
 
-See the table in `docs/multiplatform/work-packages.md` (WP-20): camera, audio and
-video, and fonts for emoji, Chinese, Japanese and Korean (too big to
+See the table in `docs/multiplatform/work-packages.md` (WP-20): scheduled notifications and push, the photo library, and fonts for emoji, Chinese, Japanese and Korean (too big to
 fetch for everyone: `files.json` may name them).
 
 Roboto lacks these characters that ui's own code and examples draw as text: `⌘` (U+2318, the key cap in
