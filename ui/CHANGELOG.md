@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Words are values, not text (breaking).** Every option with a fixed set of words is an enum of the new
+  module `words`, passed on by `pkg.ui`, so a wrong word does not compile:
+  `Button("Delete", tone=.danger, style=.soft, size=.sm, icon=.trash)`, `Column(align=.center)`,
+  `Field(keyboard=.email, returnKey=.done)`, `Image(fit=.cover)`, `Align(at=.right)`, `Icon(.heart)`,
+  `askPermission(.camera) { s -> if s == .granted { ... } }`, `widthClass(w) == .sm`. To move code:
+  `tone="danger"` becomes `tone=.danger`, and so on for `style`, `size`, `shape`, `trend`, `gap` and
+  `padding` words, `align`, `at`, `fit`, `keyboard`, `returnKey`, `from`/`to` of `Appear`, `haptic`,
+  `theme`, `lockOrientation`, `formatDate(style)`, `ErrorPage`, `FileInfo(kind)`, `Avatar(status)`,
+  and the style of `Tabs`, `Panel`, `ListGroup` and `PlainButton`. An option that is not there is `nil`,
+  not `""`. Icons are `IconName` (the meanings the components knew and every drawing of the set, so
+  `.plus` and `.add` both draw): `Icon(.heart)`, `IconButton(.trash, "Delete")`, `BottomNav([(.home,
+  "Home")], ...)`; a name in text (from data, `iconNames()`, an old Material name) goes to the new
+  `IconNamed("arrow_back")`. Still text, on purpose: `Text(style=)` (an app adds its own with
+  `textStyle`), colours and fonts.
 - **The web: sound, video, recording and the camera.** The same API as on the phones works in a browser:
   `audioPlayer` (a URL, an asset or a file of the data folder; play, pause, seek, rate, volume, loop, queue,
   `nowPlaying` and the lock screen's buttons through `MediaSession`), `playSound`, `speak` (`speechSynthesis`),
