@@ -52,6 +52,8 @@
   of `web/loader.js` (`web_call` 20) and the app part is the `!macos`/`!android` branch of `audio`, `sound`,
   `recorder`, `livecamera` and `permissions`; the canvas is no longer opaque (`alpha: true`) so that a hole shows
   the video. `Rec` has `mime` and `dropped`, `Camera` a `clipMime`. See `web/README.md` ("Media") for what each browser does.
+- A loaded audio player that stands still no longer has the whole screen painted again five times a second.
+  On a realme RMX3561 (Android 14) an app with paused stories went from 65% of a core at rest to under 20%.
 - `Pressable(isOn:)`: a control of your own that turns something on and off is told to screen readers as a
   switch with its state. On Android switches and checkboxes are a `Switch` and a `CheckBox` to the system now
   (they were buttons with the state in their name), so TalkBack says what they are; not heard with TalkBack.
