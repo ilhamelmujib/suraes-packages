@@ -203,7 +203,7 @@ function httpStart(method, url, lines, body, ms, flags) {
 // A socket is a handle; its news (open, a message, close, a failure) come as events the app asks for:
 // `ws_state`, `ws_recv` (the next whole message, text or binary), and `ws_wait` for the next news.
 const socks = new Map();
-let nextSock = 1, pumped = false;
+let nextSock = 1;
 function wsOpen(url, protocols) {
   const r = { q: [], state: 0, code: 0, reason: '', err: '', sub: '', waiters: [], ws: null };
   const poke = () => { const w = r.waiters; r.waiters = []; w.forEach((f) => f()); };
@@ -372,7 +372,6 @@ function call(op, p, n) {
     case 16: out = [matchMedia('(prefers-color-scheme: dark)').matches ? 1 : 0, matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0, /Mac|iPhone|iPad/.test(navigator.platform) ? 1 : 0, location.hash.slice(1)].join(' '); break;
     case 17: download(a[0], a[1], p + enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length, n - enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length); break;
     case 18: console.log(s); break;
-    case 19: pumped = s === '1'; break;
     default: return -1;
   }
   const bytes = enc.encode(out);
@@ -637,8 +636,6 @@ async function start() {
     parse_f64: (p, n) => { const s = text(p, n).trim(); const m = /^([+-]?)(inf|infinity|nan)$/i.exec(s); if (m) return m[2].toLowerCase() === 'nan' ? NaN : m[1] === '-' ? -Infinity : Infinity; const v = Number(s); return Number.isNaN(v) ? parseFloat(s) : v; },
     web_init: (p, n) => { buf = p; half = n >> 1; ready = true; },
     web_wait: new WebAssembly.Suspending(wait),
-    // set by the program for a compiler whose runtime has no yield hook: nothing to do
-    sr_wasm_set_yield: () => {},
     // started once the caller waits (V8 keeps a piece of stack for each one started inside a call)
     task_start: new WebAssembly.Suspending(async (s) => {
       if (s === 0) return 1;
@@ -670,8 +667,15 @@ async function start() {
       r.q.shift(); u8().set(b, p >>> 0); dv().setUint32(meta >>> 0, kind, true);
       return b.length;
     },
-    // a program that keeps its screen alive while it waits (the yield hook) asks only for a look; else it waits
-    ws_wait: new WebAssembly.Suspending((h) => new Promise((ok) => { const r = socks.get(h); r && !pumped ? r.waiters.push(ok) : ok(); })),
+    // ends at the next news of the socket, or after `ms` milliseconds (below 0: no limit)
+    ws_wait: new WebAssembly.Suspending((h, ms) => new Promise((ok) => {
+      const r = socks.get(h);
+      if (!r || ended) return r ? undefined : ok();
+      let timer;
+      const go = () => { clearTimeout(timer); const k = r.waiters.indexOf(go); if (k >= 0) r.waiters.splice(k, 1); if (!ended) ok(); };
+      r.waiters.push(go);
+      if (ms >= 0) timer = setTimeout(go, Math.min(ms, 2 ** 31 - 1));
+    })),
     ws_close: (h, code, p, n) => { const r = socks.get(h); if (r && r.state < 2) { try { r.ws.close(code, text(p, n)); } catch (e) { r.err = String(e); } } },
     ws_code: (h) => socks.get(h)?.code ?? 0,
     ws_info: (h, what, p, cap) => { const r = socks.get(h); return give(!r ? '' : what === 0 ? r.sub : what === 1 ? r.reason : r.err, p, cap); },

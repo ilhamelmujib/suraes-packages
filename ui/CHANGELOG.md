@@ -2,13 +2,17 @@
 
 ## Unreleased
 
+- **The web: tasks.** A program in a page has real tasks now (a compiler with tasks in WebAssembly, suraes
+  main from 9d9f2588; the loader has had `task_start`, `task_wait`, `task_wake` since the entry below).
+  `Background` runs its work in a task there too, as on every platform: several pieces of work wait for
+  the network at the same time while the screen paints. The one-job queue of the browser's loop and the
+  yield hook are gone (`work.takeLater`, `webpage.setYieldHook`, `webpage.PUMP`). `ws_wait` of the loader
+  takes a time limit. A web app has to be built again with `suraes app web` to get this loader.
 - `suraes app` on Windows (the packager, `tools/app`): paths with a drive letter and `\\` are understood for `--project`, the tool and the ui folder; `app web`, `app windows`, `app build` and `app run` go on, and `ios`, `macos`, `linux`, `android`, `dev` and `mcp` stop with a message that says why. Not run on Windows yet: the proof is the windows job, with the next compiler.
 - **The web: WebSocket.** The `websocket` package works in a browser through the page's own `WebSocket`
   (`ws_*` host calls in `web/loader.js`): connect, send and receive text and binary messages, close
   codes, subprotocols, several sockets, an HTTP request while one is open. A browser cannot set handshake
-  headers or send pings, and says so; `Live` waits for tasks on a browser build. A program that keeps its
-  screen alive while it waits (the yield hook) tells the page, which then answers a wait for a socket at
-  once. See the package's README.
+  headers or send pings, and says so. See the package's README.
 
 - `KeyShortcut` knows "backspace" and "delete" (Windows codes not run on Windows).
 - **The web: the network.** `http.get`/`post`/`request` and `std.httpclient` work in a browser through `fetch`

@@ -8,8 +8,10 @@
   What a browser cannot do fails with a clear error: handshake `headers` (and so `Live.setHeaders`),
   `tlsInsecure` and `tlsRoots`, `ping`, and close codes other than 1000 and 3000 to 4999. `close` does not
   wait for the server's close frame (`wait` is ignored): the answer comes through `receive`.
-  `maxMessage` is not enforced. `live()` needs a task of its own, which a browser build does not have yet:
-  it sends `.waiting` with that reason and `.closed`. See the README.
+  `maxMessage` is not enforced. `receive` with a time limit waits on the socket and gives way to the
+  program's other tasks meanwhile, and `live()` keeps its connection in a task of its own, as elsewhere
+  (a compiler with tasks in WebAssembly, suraes main from 9d9f2588); in a page it sends no heartbeat
+  pings and does not take silence for a lost connection. See the README.
 - `WebSocket.conn` is optional inside the package (a socket of the page has none); the native code is as
   it was.
 

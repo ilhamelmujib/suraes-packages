@@ -156,10 +156,12 @@ and what a browser cannot do fails with a message that says so, never silently d
 | a connection lost (code 1006) | `receive` gives `err(.io)`; a close the server made gives `nil` and its code and reason |
 | `maxMessage`, `lastHeard()`, `abort()` | `maxMessage` is not enforced; `lastHeard()` works; `abort()` closes with 1000 |
 | `server`, `accept`, `handshake` | not available (they need a socket) |
-| `live(...)` | not yet: it needs a task of its own, which a browser build does not have; it sends `.waiting` with that reason and `.closed`. Connect with `connect` and read from a timer |
+| `live(...)` | works: it keeps the connection in a task of its own and connects again when it is lost. It sends no heartbeat pings (a page cannot) and does not take silence for a lost connection: the browser tells when it is lost |
 
-A program that has no tasks reads a connection from a timer, between frames (`ui.every(0.05) { … ws.receive(timeout=0.0) … }`)
-and connects with `ui.background { websocket.connect(url) }`. An HTTP request can be made while a socket is open.
+A task that calls `receive` waits on the socket and gives way meanwhile, so the screen and the other tasks go
+on (it needs a compiler with tasks in WebAssembly, suraes main from 9d9f2588). A `ui` app can also read
+from a timer, between frames (`ui.every(0.05) { … ws.receive(timeout=0.0) … }`), and connects with
+`ui.Background { websocket.connect(url) }`. An HTTP request can be made while a socket is open.
 
 ## Limits
 

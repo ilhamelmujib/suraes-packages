@@ -94,18 +94,24 @@ What a browser decides and a program cannot:
   are dropped. **Cookies** are not sent unless `Client(credentials=true)`, and then the server must
   allow credentials. **Redirects** are followed by the browser. **Certificates** are the browser's.
 - An **https** page cannot fetch `http://` URLs (mixed content), except `http://localhost`.
-- **Cancelling** a `Call` is looked at while the app waits (it stops the wait); a request cannot be
-  cancelled from another task, since there is none.
+- **Cancelling** a `Call` is looked at while the request waits (it stops the wait), from the task that
+  waits or from another.
 
-Frames while a request waits: `ui.background { ... }` does not run its work inside the frame that asked
-(a task runs when it is made in WebAssembly). The page's loop runs it between frames and, while the work
-waits for the network, keeps painting and answering events (an animation keeps moving; checked). What the
-work does not wait for is another job: one job runs at a time, the next after it. The work still
-must not touch signals, as on any platform.
+Tasks: a program in a page has real tasks (`spawn`, `scope`, channels, `select`, `sleep`, generators),
+each on a stack of its own that the browser keeps while it waits (JavaScript Promise Integration;
+`task_start`, `task_wait` and `task_wake` in the loader). `ui.Background { ... }` runs its work in one, as
+on every platform, so the screen keeps painting and answering while the work waits for the network, and
+several pieces of work wait at the same time. Tasks take turns: one gives way when it waits (the network,
+a sleep, a channel, a socket). Work that only computes for a long time holds the page still, as it would
+hold one thread; let it wait now and then (a short `time.sleep`), or do it in steps. The work must not touch signals, as on
+any platform. It needs a compiler with tasks in WebAssembly (suraes main from 9d9f2588); a program built
+with an older one runs its tasks one after the other, inside the frame that asked.
+
+**WebSocket** (the `websocket` package) works through the page's own `WebSocket`; see its README ("In a
+browser"). A task that receives waits on the socket and gives way meanwhile; the reconnecting `Live` runs
+in a task of its own, as elsewhere.
 
 ## What does not work yet
-
-**WebSocket** (the `websocket` package) works through the page's own `WebSocket`; see its README ("In a browser"). Reading goes from a timer with `receive(timeout=0.0)`; the reconnecting `Live` waits for tasks on a browser build.
 
 See the table in `docs/multiplatform/work-packages.md` (WP-20): camera, audio and
 video, notifications, file pickers, and fonts for emoji, Chinese, Japanese and Korean (too big to

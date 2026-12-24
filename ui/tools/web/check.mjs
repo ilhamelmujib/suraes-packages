@@ -333,8 +333,11 @@ async function main() {
         const gaps = await page.evaluate(() => { const f = window.__frames; let m = 0; for (let i = 1; i < f.length; i++) m = Math.max(m, f[i] - f[i - 1]); return [f.length, Math.round(m)]; });
         sizes.push(`5 MB write: the app made and wrote it in ${Math.round(made - t0)} ms; in the 2.5 s after, ${gaps[0]} frames, the longest gap ${gaps[1]} ms`);
         note(name, 'a 5 MB write does not stop the frames (no gap over 200 ms while it is flushed)', gaps[1] < 200 && gaps[0] > 20, `${gaps[0]} frames, longest gap ${gaps[1]} ms`);
-        await page.reload(); await wait(2000);
-        const after = await text(page);
+        await page.reload();
+        // the app shows what it kept once it has started and read it: wait for that, up to 10 s (a loaded
+        // machine or a slow first frame is not a lost file; a lost file still fails here)
+        let after = '';
+        for (let w = 0; w < 10000; w += 250) { await wait(250); after = await text(page).catch(() => ''); if (/storage: hello/.test(after) && /big: 5242880/.test(after)) break; }
         note(name, 'storage, a file, a 5 MB file and a cache file are there after a reload', /storage: hello/.test(after) && /file: file-hello/.test(after) && /big: 5242880/.test(after) && /cache: 100000/.test(after), `${fresh.slice(0, 60)} -> ${after.slice(0, 90)}`);
         await page.close();
         const again = await ctx.newPage();
@@ -468,8 +471,18 @@ async function main() {
         note(name, 'websocket: handshake headers are refused with a clear text', has(t, /a browser cannot set headers on a WebSocket handshake/), t.slice(0, 120));
         t = await pressUntil('Subprotocol', /status: subprotocol: chat/);
         note(name, 'websocket: a subprotocol is offered and chosen', has(t, /status: subprotocol: chat/) && wss.log.some((l) => l === '/sub chat'), t.slice(0, 60));
-        t = await pressUntil('Live', /status: live: /);
-        note(name, 'websocket: Live (reconnecting) says it needs tasks, which come later (turn this scene on then: reconnect after the server drops)', has(t, /status: live: waiting: a reconnecting connection needs a task of its own/), t.slice(0, 100));
+        t = await pressUntil('Live', /status: live: opened 1/);
+        const liveOpen = has(t, /status: live: opened 1/);
+        t = await pressUntil('Live send', /got over live/);
+        note(name, 'websocket: a reconnecting connection (Live) opens in a task of its own and messages go both ways', liveOpen && has(t, /status: live: opened 1, got over live/), t.slice(0, 70));
+        await page.evaluate(() => { window.__frames.length = 0; });
+        t = await pressUntil('Live drop', /status: live: opened 2/);
+        const liveFrames = await page.evaluate(() => window.__frames.length);
+        note(name, 'websocket: Live connects again after the server drops it, frames coming meanwhile', has(t, /status: live: opened 2/) && liveFrames >= 5, `${t.slice(0, 40)}; ${liveFrames} frames`);
+        t = await pressUntil('Live send', /opened 2, got over live/);
+        note(name, 'websocket: Live sends and receives on the new connection', has(t, /status: live: opened 2, got over live/), t.slice(0, 70));
+        t = await pressUntil('Live close', /status: live: closed after 2/);
+        note(name, 'websocket: Live closes when asked', has(t, /status: live: closed after 2/), t.slice(0, 70));
         await ctx.close();
         wss.close(); ns.close();
         for (const s of wss.sockets) s.destroy();
