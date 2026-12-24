@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `suraes app` on Windows (the packager, `tools/app`): paths with a drive letter and `\\` are understood for `--project`, the tool and the ui folder; `app web`, `app windows`, `app build` and `app run` go on, and `ios`, `macos`, `linux`, `android`, `dev` and `mcp` stop with a message that says why. Not run on Windows yet: the proof is the windows job, with the next compiler.
 - **The web: WebSocket.** The `websocket` package works in a browser through the page's own `WebSocket`
   (`ws_*` host calls in `web/loader.js`): connect, send and receive text and binary messages, close
   codes, subprotocols, several sockets, an HTTP request while one is open. A browser cannot set handshake
