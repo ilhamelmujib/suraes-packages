@@ -117,6 +117,223 @@ async function compare(browserName, label, page, w, h, dpr, steps, crop) {
   note(browserName, label, d.size === undefined && d.n === 0, d.size ? d.size : `${d.n} pixels differ (max ${d.max})`);
 }
 
+// ---------- the device services (examples/web-services-check.sur: a button for each, its answer as a line of text) ----------
+const sumOf = (b) => { let a = 1, s = 0; for (const x of b) { a = (a + x) % 65521; s = (s + a) % 65521; } return s * 65536 + a; };
+const stubs = ({ share = true, save = false, permission = 'default', answer = 'granted' } = {}) => `(() => {
+  window.__log = []; const L = (...a) => window.__log.push(a);
+  Object.defineProperty(navigator, 'share', { value: ${share} ? async (d) => { L('share', d); } : undefined, configurable: true });
+  class N { constructor(t, o) { L('notification', t, o); N.last = this; this.t = t; } close() { L('close', this.t); } static get permission() { return N.p; } static async requestPermission() { L('requestPermission'); N.p = ${JSON.stringify(answer)}; return N.p; } }
+  N.p = ${JSON.stringify(permission)};
+  Object.defineProperty(window, 'Notification', { value: N, configurable: true, writable: true });
+  window.__locks = [];
+  Object.defineProperty(navigator, 'wakeLock', { value: { request: async (t) => { L('wake', t); const s = { fire: [], addEventListener(n, f) { s.fire.push(f); }, release: async () => L('wakeRelease') }; window.__locks.push(s); return s; } }, configurable: true });
+  navigator.setAppBadge = async (n) => L('badge', n); navigator.clearAppBadge = async () => L('badge', 0);
+  ${save ? "window.showSaveFilePicker = async (o) => { L('picker', o.suggestedName); return { name: o.suggestedName, createWritable: async () => ({ write: async (b) => { window.__saved = Array.from(new Uint8Array(await new Blob([b]).arrayBuffer())); }, close: async () => {} }) }; };" : 'delete window.showSaveFilePicker;'}
+})();`;
+
+async function services(name, browser) {
+  const server = await serve(root, 8197);
+  const base = 'http://localhost:8197';
+  const kind = browser.browserType().name();
+  const ok = (label, pass, detail = '') => note(name, `services: ${label}`, pass, detail);
+  const make = async (opts = {}, perms = []) => {
+    const ctx = await browser.newContext({ viewport: { width: 420, height: 1500 }, permissions: perms, geolocation: opts.geolocation, acceptDownloads: true });
+    await ctx.route('**/fake-provider/**', (r) => r.fulfill({ status: 200, contentType: 'text/html', body: `<script>location.replace('${base}/services/callback/?code=abc&state=s1')</script>` }));
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.addInitScript(stubs(opts));
+    await page.addInitScript(probe);
+    await page.goto(`${base}/services/`);
+    await page.waitForFunction(() => window.__frames.length > 0, null, { timeout: 20000 });
+    await page.getByRole('button', { name: 'Sign in', exact: true }).waitFor({ timeout: 10000 });
+    await wait(800);
+    page.errors = errors;
+    return { ctx, page };
+  };
+  const shown = (page) => page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).join('\n'));
+  const until = async (page, re, ms = 6000) => { for (let t = 0; t < ms; t += 100) { const m = re.exec(await shown(page)); if (m) return m; await wait(100); } return null; };
+  const tap = async (page, label) => { let b = null; for (let i = 0; i < 20 && !b; i++) { b = await page.getByRole('button', { name: label, exact: true }).boundingBox({ timeout: 1000 }).catch(() => null); if (!b) await wait(150); } if (!b) throw new Error('no button ' + label); await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2); };
+  const log = (page) => page.evaluate(() => window.__log);
+  const text = Buffer.from('hello notes');
+  const bin = Buffer.from(Array.from({ length: 300 }, (_, i) => (i * 7) % 256));
+  try {
+    {
+      const { ctx, page } = await make();
+      // 1. a file chosen after a tap arrives with its name, size and bytes
+      let [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null), tap(page, 'Pick file')]);
+      if (chooser) await chooser.setFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: text });
+      let m = chooser && await until(page, /picked: (\S+) (\d+) (\d+)/);
+      ok('pickFile: the chooser opens from a tap; name, size and checksum arrive', !!m && m[1] === 'notes.txt' && +m[2] === text.length && +m[3] === sumOf(text), m ? m[0] : 'no chooser');
+      // 2. a second pick (another file) does not touch the first
+      [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null), tap(page, 'Pick any')]);
+      if (chooser) await chooser.setFiles({ name: 'b.bin', mimeType: 'application/octet-stream', buffer: bin });
+      m = chooser && await until(page, /picked: b\.bin (\d+) (\d+)/);
+      const first = await page.evaluate(() => [...files.keys()].filter((k) => k.startsWith('/tmp/picked/')).sort());
+      ok('pickFile: a second file has its own place and the first stays', !!m && +m[1] === 300 && +m[2] === sumOf(bin) && first.length === 2, `${m ? m[0] : 'none'}; ${first.join(' ')}`);
+      // 3. cancel
+      [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null), tap(page, 'Pick any')]);
+      if (chooser) await chooser.setFiles([]);
+      m = chooser && await until(page, /picked: none/, 4000);
+      ok('pickFile: cancelling answers ""', !!m, m ? '' : 'the browser did not report the cancel to the page');
+      // 4. a photo: a JPEG of the right size
+      const png = new PNG({ width: 200, height: 100 });
+      for (let i = 0; i < png.data.length; i += 4) { png.data[i] = 200; png.data[i + 1] = (i / 4) % 256; png.data[i + 2] = 50; png.data[i + 3] = 255; }
+      [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null), tap(page, 'Pick photo')]);
+      if (chooser) await chooser.setFiles({ name: 'pic.png', mimeType: 'image/png', buffer: PNG.sync.write(png) });
+      m = chooser && await until(page, /photo: (\S+) (\d+)/);
+      const dims = m && await page.evaluate(async () => { const k = [...files.keys()].find((x) => x.endsWith('.jpg')); const b = files.get(k); const bmp = await createImageBitmap(new Blob([b], { type: 'image/jpeg' })); return [b[0], b[1], bmp.width, bmp.height]; });
+      ok('pickPhoto: a JPEG whose longer side is at most maxSize (200x100 -> 64x32)', !!dims && dims[0] === 255 && dims[1] === 216 && dims[2] === 64 && dims[3] === 32, m ? `${m[1]} ${JSON.stringify(dims)}` : 'no chooser');
+      // 5. save as a download
+      const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 5000 }).catch(() => null), tap(page, 'Save')]);
+      const body = dl && fs.readFileSync(await dl.path(), 'utf8');
+      ok('saveFile: a download named report.csv with the bytes the app gave', !!dl && dl.suggestedFilename() === 'report.csv' && body === 'a,b\n1,2\n', dl ? `${dl.suggestedFilename()} ${JSON.stringify(body)}` : 'no download');
+      ok('saveFile: the app is told where it went', !!(await until(page, /saved: report\.csv/)));
+      // 6. share with a stub: the text and subject, then clean fallback where there is none
+      await tap(page, 'Share');
+      const shared = await until(page, /share: true/);
+      const sh = (await log(page)).filter((e) => e[0] === 'share');
+      ok('share: navigator.share gets text and subject, the app is told true', sh.length === 1 && sh[0][1].text === 'hello' && sh[0][1].title === 'Hi' && !!shared, JSON.stringify(sh));
+      // 7. the app's own device facts
+      await tap(page, 'Device');
+      m = await until(page, /device: web\|([^|]*)\|([^|]*)\|\|/);
+      const want = { chromium: /Chrom|Google|Microsoft/, firefox: /Firefox/, webkit: /Safari/ }[kind];
+      ok('deviceInfo: platform web, the browser and the system by name', !!m && want.test(m[1]) && /macOS|Linux|Windows|iOS|Android/.test(m[2]), m ? m[0] : 'none');
+      await tap(page, 'Network');
+      m = await until(page, /network: true (\w+)/);
+      ok('network: online, the kind where the browser knows it ("other" elsewhere)', !!m, m ? m[0] : 'none');
+      await tap(page, 'Battery');
+      m = await until(page, /battery: (\S+) (true|false)/);
+      ok(kind === 'chromium' ? 'battery: Chromium gives a level' : 'battery: Firefox and Safari have no Battery Status API: -1', !!m && (kind === 'chromium' ? +m[1] >= 0 : +m[1] === -1), m ? m[0] : 'none');
+      await tap(page, 'Orientation');
+      m = await until(page, /orientation: (true|false)/);
+      ok('lockOrientation: answers true or false without a crash (a desktop browser refuses)', !!m, m ? m[0] : 'none');
+      await tap(page, 'Authenticate');
+      ok('canAuthenticate: false (WebAuthn is not a local owner check)', !!(await until(page, /authenticate: false/)));
+      ok('no page error in the whole scene', page.errors.length === 0, page.errors.join('; ').slice(0, 200));
+      await ctx.close();
+    }
+    {
+      // the File System Access API where there is one: the app's bytes reach the file the user chose
+      const { ctx, page } = await make({ save: true });
+      await tap(page, 'Save');
+      const m = await until(page, /saved: report\.csv/);
+      const [saved, lg] = await Promise.all([page.evaluate(() => window.__saved), log(page)]);
+      ok('saveFile: the Save dialog (showSaveFilePicker, stubbed) gets the suggested name and writes the bytes', !!m && lg.some((e) => e[0] === 'picker' && e[1] === 'report.csv') && saved && Buffer.from(saved).toString() === 'a,b\n1,2\n', JSON.stringify(lg));
+      await ctx.close();
+    }
+    {
+      // no tap, no dialog: said at once (the app gets "") instead of a chooser that never opens
+      const { ctx, page } = await make();
+      const live = await page.evaluate(() => !!navigator.userActivation && navigator.userActivation.isActive);
+      await page.getByRole('button', { name: 'Pick any', exact: true }).dispatchEvent('click');
+      const m = await until(page, /picked: none/, 4000);
+      // (Playwright's Firefox starts a page with an activation, so there the page cannot tell it from a tap)
+      ok('pickFile: without a tap the browser would refuse; the app gets "" at once', !!m || live, live ? 'this browser says the page is activated without a tap: not exercised' : '');
+      await ctx.close();
+    }
+    {
+      const { ctx, page } = await make({ share: false });
+      await tap(page, 'Share');
+      ok('share: where the browser has none the app is told false', !!(await until(page, /share: false/)));
+      await ctx.close();
+    }
+    {
+      // location: asked, then a fix
+      const { ctx, page } = await make({ geolocation: { latitude: -6.2, longitude: 106.8, accuracy: 25 } }, ['geolocation']);
+      await tap(page, 'Ask location');
+      let m = await until(page, /permission location: (\w+)/);
+      await tap(page, 'Locate');
+      const f = await until(page, /location: (-?[\d.]+),(-?[\d.]+),([\d.]+)/);
+      ok('permission + locate: granted, then the coordinates of the set position', !!m && m[1] === 'granted' && !!f && Math.abs(+f[1] + 6.2) < 1e-6 && Math.abs(+f[2] - 106.8) < 1e-6, `${m && m[0]}; ${f && f[0]}`);
+      await ctx.close();
+    }
+    {
+      const { ctx, page } = await make({});
+      await tap(page, 'Ask location');
+      const m = await until(page, /permission location: (\w+)/, 15000);
+      await tap(page, 'Locate');
+      const f = await until(page, /location: none/);
+      ok('permission + locate: refused is "blocked" and locate gives none', !!m && m[1] === 'blocked' && !!f, `${m && m[0]}; ${f && f[0]}`);
+      await ctx.close();
+    }
+    {
+      // notifications: asked, shown, cancelled; a later one is not shown (no service worker); a badge
+      const { ctx, page } = await make();
+      await tap(page, 'Notify');
+      ok('notify: before permission nothing is shown, the app gets ""', !!(await until(page, /notify: $/m)) && !(await log(page)).some((e) => e[0] === 'notification'));
+      await tap(page, 'Ask notifications');
+      const m = await until(page, /permission notifications: (\w+)/);
+      await tap(page, 'Notify');
+      await tap(page, 'Notify later');
+      await tap(page, 'Badge');
+      await tap(page, 'Cancel notification');
+      await until(page, /notify: t1/);
+      await wait(300);
+      const lg = await log(page);
+      const n = lg.filter((e) => e[0] === 'notification');
+      ok('notify: after the permission a Notification is made with title, body and tag; a later one is not; cancel closes it', !!m && m[1] === 'granted' && n.length === 1 && n[0][1] === 'Hello' && n[0][2].body === 'World' && n[0][2].tag === 't1' && lg.some((e) => e[0] === 'close' && e[1] === 'Hello') && !!(await until(page, /notify later: $/m)), JSON.stringify(lg));
+      ok('setBadge: the Badging API gets the number', lg.some((e) => e[0] === 'badge' && e[1] === 3), '');
+      await ctx.close();
+    }
+    {
+      const { ctx, page } = await make({ answer: 'denied' });
+      await tap(page, 'Ask notifications');
+      const m = await until(page, /permission notifications: (\w+)/);
+      await tap(page, 'Notify');
+      const k = await until(page, /notify: $/m);
+      ok('notify: refused permission is "blocked" and nothing is shown', !!m && m[1] === 'blocked' && !!k && !(await log(page)).some((e) => e[0] === 'notification'), m ? m[0] : '');
+      await ctx.close();
+    }
+    {
+      // the screen kept awake, and taken again when the page is shown after the browser let it go
+      const { ctx, page } = await make();
+      await tap(page, 'Awake on');
+      const m = await until(page, /awake: true/);
+      await page.evaluate(() => { window.__locks[0].fire.forEach((f) => f()); Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
+      await wait(300);
+      await tap(page, 'Awake off');
+      const k = await until(page, /asleep: true/);
+      const lg = await log(page);
+      ok('keepScreenOn: requests a screen wake lock, takes it again when the page is shown, releases it', !!m && !!k && lg.filter((e) => e[0] === 'wake').length === 2 && lg.some((e) => e[0] === 'wakeRelease'), JSON.stringify(lg));
+      await ctx.close();
+    }
+    {
+      // signing in: the popup goes to the provider, comes back to the callback, the app gets the whole address
+      const { ctx, page } = await make();
+      await tap(page, 'Sign in');
+      const m = await until(page, /signin: (done|failed|cancelled)(.*)/, 10000);
+      ok('browserSession: the sign-in window returns the callback address with its query to the app', !!m && m[0] === `signin: done ${base}/services/callback/?code=abc&state=s1`, m ? m[0] : 'no answer');
+      await wait(600);
+      ok('browserSession: the window is closed afterwards', ctx.pages().length === 1, `${ctx.pages().length} windows`);
+      await ctx.close();
+    }
+    {
+      // the window closed by the user is a cancel
+      const { ctx, page } = await make();
+      await ctx.route('**/fake-provider/**', (r) => r.fulfill({ status: 200, contentType: 'text/html', body: 'sign in' }));
+      const [popup] = await Promise.all([page.waitForEvent('popup', { timeout: 8000 }).catch(() => null), tap(page, 'Sign in')]);
+      if (popup) { await wait(500); await popup.close(); }
+      const m = popup && await until(page, /signin: (done|failed|cancelled)/, 6000);
+      ok('browserSession: closing the sign-in window is a cancel', !!m && m[1] === 'cancelled', m ? m[0] : 'no popup');
+      await ctx.close();
+    }
+    {
+      // a link in the address opens its screen (the phones' deep link): `?link=` with the app's link
+      const ctx = await browser.newContext({ viewport: { width: 420, height: 640 } });
+      const page = await ctx.newPage();
+      await page.addInitScript(probe);
+      await page.goto(`${base}/check/?link=${encodeURIComponent('helpdesk://detail/42')}`);
+      await page.waitForFunction(() => window.__frames.length > 0, null, { timeout: 20000 });
+      const m = await until(page, /Detail 42/);
+      ok('deep link: ?link=helpdesk://detail/42 opens the Detail 42 screen', !!m);
+      await ctx.close();
+    }
+  } finally {
+    server.close();
+  }
+}
+
 async function main() {
   const server = await serve(root);
   const base = `http://localhost:${server.address().port}`;
@@ -125,6 +342,7 @@ async function main() {
     const type = playwright[name];
     const browser = await type.launch();
     try {
+      if (flag('--only', '') === 'services') { await services(name, browser); continue; }
       const sizes = [];
       // 1. the first frame, at four pixel densities
       for (const dpr of [1, 2, 1.5]) {
@@ -329,7 +547,7 @@ async function main() {
         await page.waitForFunction(() => /saved big/.test(document.querySelector('#tree').textContent), null, { timeout: 30000 });
         const made = await page.evaluate(() => performance.now());
         await page.evaluate(() => { window.__frames.length = 0; });
-        await wait(2500); // the flush goes out 300 ms after the write
+        await wait(2500); // the flush goes out as soon as the app waits for its next frame
         const gaps = await page.evaluate(() => { const f = window.__frames; let m = 0; for (let i = 1; i < f.length; i++) m = Math.max(m, f[i] - f[i - 1]); return [f.length, Math.round(m)]; });
         sizes.push(`5 MB write: the app made and wrote it in ${Math.round(made - t0)} ms; in the 2.5 s after, ${gaps[0]} frames, the longest gap ${gaps[1]} ms`);
         note(name, 'a 5 MB write does not stop the frames (no gap over 200 ms while it is flushed)', gaps[1] < 200 && gaps[0] > 20, `${gaps[0]} frames, longest gap ${gaps[1]} ms`);
@@ -341,12 +559,14 @@ async function main() {
         note(name, 'storage, a file, a 5 MB file and a cache file are there after a reload', /storage: hello/.test(after) && /file: file-hello/.test(after) && /big: 5242880/.test(after) && /cache: 100000/.test(after), `${fresh.slice(0, 60)} -> ${after.slice(0, 90)}`);
         await page.close();
         const again = await ctx.newPage();
-        await again.goto(`${base}/storage/`); await wait(1500);
-        note(name, 'and after the tab was closed and opened again', /storage: hello/.test(await text(again)), '');
+        await again.goto(`${base}/storage/`);
+        // the app shows what it kept once it has started (see above: wait for the app, not for a clock)
+        const shown = async (pg) => { let t = ''; for (let w = 0; w < 10000; w += 250) { await wait(250); t = await text(pg).catch(() => ''); if (/storage: /.test(t)) break; } return t; };
+        note(name, 'and after the tab was closed and opened again', /storage: hello/.test(await shown(again)), '');
         // another app on the same origin has its own files
         const other = await ctx.newPage();
-        await other.goto(`${base}/storage2/`); await wait(1500);
-        const seen = await text(other);
+        await other.goto(`${base}/storage2/`);
+        const seen = await shown(other);
         note(name, 'a second app on the same origin sees none of it', /storage: none/.test(seen) && /file: none/.test(seen) && /big: -1/.test(seen), seen.slice(0, 60));
         // storage that refuses (a private window, a full disk): the app runs and says the write failed
         const refused = await browser.newContext({ viewport: { width: 420, height: 640 } });
@@ -501,6 +721,8 @@ async function main() {
         await ctx.close();
         ns.close();
       }
+      // 14. the device services (ui/src/files.sur, geo.sur, notify.sur ... in a page): see services() below
+      if (has('services')) await services(name, browser);
       // 10. a browser without JavaScript Promise Integration gets a message, not a blank canvas
       {
         const ctx = await browser.newContext({ viewport: { width: 420, height: 300 } });

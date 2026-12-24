@@ -54,6 +54,9 @@ site api web-api-check ', "lazy": {"/assets/note.txt": "assets/note.txt"}'
 mkdir -p "$sites/api/assets"
 echo hello > "$sites/api/assets/note.txt"
 site storage web-storage-check
+# the device services: a page, and the sign-in callback page (a copy of the loader's page: it tells the app's window and closes)
+site services web-services-check
+mkdir -p "$sites/services/callback" && cp "$ui/web/index.html" "$ui/web/loader.js" "$sites/services/callback/"
 # a second app of the same program on the same origin, with its own id
 mkdir -p "$sites/storage2" && cp -R "$sites/storage/." "$sites/storage2/" && sed 's/"storage"/"storage2"/' "$sites/storage/files.json" > "$sites/storage2/files.json"
 # the network scenes need a compiler whose std reaches the browser's fetch (WEB_NET=0 leaves them out)

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **The web: the device services.** In a browser `pickFile`, `saveFile` (the Save dialog where there is one,
+  else a download), `pickPhoto` (a JPEG at `maxSize`), `share`, `locate`, `permission` and `askPermission`
+  (location, camera, microphone, notifications; a refusal is `blocked`), `notify` and `cancelNotification`
+  (the Notification API; no scheduled ones, no push), `setBadge`, `keepScreenOn` (Screen Wake Lock, taken again
+  when the page is shown), `battery` (Chromium), `network` (the kind where the browser tells it), `deviceInfo`
+  (browser and system by name, the app's version), `lockOrientation` and `browserSession` (a sign-in pop-up that
+  comes back to an address of the site, for the `oauth` package; `http://localhost` callbacks are accepted in a
+  page) answer as on the phones. A page opened with `?link=...` opens that link. Things a browser starts only
+  from a tap are started from the tap the app is handling. `canAuthenticate` stays false (WebAuthn is not an
+  owner check), `secureStorage` and the media grid stay not available. `app web` writes
+  `manifest.webmanifest` and icons (`sips`), and `version`/`build` into `files.json`. A web app has to be built
+  again with `suraes app web`. `web/README.md` has the table, the limits and what a service worker would add.
+- The web: a file written to the data folder goes to the browser's database as soon as the program
+  gives way, not 300 ms later. A page reloaded within those 300 ms lost the write in Chromium, Firefox
+  and WebKit (the flush at `pagehide` did not get through); now a reload 50 ms after a 5 MB write keeps it.
 - **The web: tasks.** A program in a page has real tasks now (a compiler with tasks in WebAssembly, suraes
   main from 9d9f2588; the loader has had `task_start`, `task_wait`, `task_wake` since the entry below).
   `Background` runs its work in a task there too, as on every platform: several pieces of work wait for

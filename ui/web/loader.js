@@ -48,7 +48,7 @@ const grown = (a, need) => {
 // One database for each app (its id in files.json and the page's folder). `meta` has a record
 // for each file or folder, `chunks` the files in pieces of 64 KiB, so that a database file of
 // megabytes is not written again whole for one page that changed. Everything is read before the
-// app starts (it reads files without waiting); writes go out 300 ms after they happen, when the
+// app starts (it reads files without waiting); writes go out as soon as the program gives way, when the
 // page is hidden, and when the app asks for them (`fsync`: the call waits and tells if it failed).
 const HOME = '/home', CACHE = '/home/.cache', CHUNK = 65536, CAP = 64 << 20, NOTSUP = 58;
 let db = null, failed = false, timer = 0, saving = Promise.resolve(), asked = false;
@@ -62,7 +62,9 @@ function touch(p, from = -1, to = 0) { // bytes from..to of p changed (from -1: 
   let d = dirty.get(p);
   if (from < 0) dirty.set(p, true);
   else if (d !== true) { d ??= dirty.set(p, new Set()).get(p); for (let i = Math.floor(from / CHUNK); i <= Math.floor((to - 1) / CHUNK); i++) d.add(i); }
-  if (db && !timer) timer = setTimeout(() => { timer = 0; save(); }, 300);
+  // as soon as the program gives way (the next frame's wait): a page that is reloaded or closed keeps
+  // what was written, but for a write still on its way to the database at that moment
+  if (db && !timer) timer = setTimeout(() => { timer = 0; save(); }, 0);
 }
 // the cache folder may be emptied: past 64 MB the oldest files go
 function evict() {
@@ -372,7 +374,12 @@ function call(op, p, n) {
     case 16: out = [matchMedia('(prefers-color-scheme: dark)').matches ? 1 : 0, matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0, /Mac|iPhone|iPad/.test(navigator.platform) ? 1 : 0, location.hash.slice(1)].join(' '); break;
     case 17: download(a[0], a[1], p + enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length, n - enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length); break;
     case 18: console.log(s); break;
-    default: return -1;
+    default: { // a browser API that throws (private mode, blocked storage) is "not here", not a trap of the app
+      let r;
+      try { r = services(op, s, a, p, n); } catch (e) { console.warn('suraes: service ' + op + ' failed: ' + e); }
+      if (r === undefined) return -1;
+      out = r;
+    }
   }
   const bytes = enc.encode(out);
   const room = Math.min(bytes.length, half);
@@ -442,6 +449,194 @@ addEventListener('blur', life);
 addEventListener('popstate', () => push(9, history.state?.d ?? 1, 0, 0, 0, 0, 0, location.hash.slice(1)));
 addEventListener('online', () => push(10, 1));
 addEventListener('offline', () => push(10, 0));
+
+// ---------- services: file pickers, saving, location, notifications, wake lock, battery, sign-in (ui/web/README.md) ----------
+// What a browser lets a page do only after a tap, or a question to the user. An operation that takes time is a
+// job: the app starts it (`web_call` 20 and up) and gets a number, asks for its state a frame at a time (op 21),
+// or waits for a short one (`svc_wait`). One that needs a tap is started from the tap the app is handling: the
+// app's loop reads a tap right after the browser event, and the browser's activation lasts a few seconds, so
+// it is still valid then; `activated` says if it is not, instead of a dialog that never opens.
+const jobs = new Map();
+let nextJob = 1, manifestInfo = {};
+const newJob = () => { jobs.set(nextJob, { state: 0, out: '', waiters: [] }); return nextJob++; };
+const finish = (id, state, out = '') => { const j = jobs.get(id); if (j && !j.state) { j.state = state; j.out = String(out); j.waiters.forEach((f) => f()); } };
+const svcWait = (id, ms) => new Promise((ok) => {
+  const j = jobs.get(id);
+  if (!j || j.state) return ok(j ? j.state : 2);
+  j.waiters.push(() => ok(j.state));
+  setTimeout(() => ok(j.state), ms);
+});
+const activated = () => !navigator.userActivation || navigator.userActivation.isActive;
+const US = '\u001f';
+const perm = {}; // Permissions API name -> 'granted' | 'prompt' | 'denied', kept because the app asks without waiting
+for (const name of ['geolocation', 'camera', 'microphone']) {
+  navigator.permissions?.query({ name }).then((s) => { perm[name] = s.state; s.onchange = () => { perm[name] = s.state; }; }, () => {});
+}
+let bat = null;
+navigator.getBattery?.().then((b) => { bat = b; }, () => {});
+// what the user picked, put in /tmp for the app to read; with `max` a picture becomes a JPEG at most that wide or tall
+async function received(id, list, max) {
+  const paths = [];
+  for (const f of list) {
+    let name = String(f.name).replace(/[\/\\:\u0000-\u001f]/g, '-').trim() || 'file', bytes;
+    if (max) {
+      const bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
+      const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+      const c = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * k)), Math.max(1, Math.round(bmp.height * k)));
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/jpeg', quality: 0.9 })).arrayBuffer());
+      name = name.replace(/\.[^.]*$/, '') + '.jpg';
+    } else bytes = new Uint8Array(await f.arrayBuffer());
+    const dir = `/tmp/picked/${id}-${paths.length}`;
+    dirs.add('/tmp/picked'); dirs.add(dir);
+    put(`${dir}/${name}`, bytes);
+    paths.push(`${dir}/${name}`);
+  }
+  return paths;
+}
+// the file chooser: `accept` as in <input accept>, `multiple`, `max` for a picture
+function pick(accept, multiple, max) {
+  const id = newJob();
+  if (!activated()) { finish(id, 2, 'needs a tap'); return id; }
+  const el = document.createElement('input');
+  el.type = 'file'; el.accept = accept; el.multiple = multiple; el.style.display = 'none';
+  document.body.appendChild(el);
+  el.addEventListener('change', () => {
+    if (el.files.length) received(id, [...el.files], max).then((p) => finish(id, 1, p.join('\n')), (e) => finish(id, 2, 'cannot read it: ' + e));
+    else finish(id, 2, 'cancelled');
+    setTimeout(() => el.remove(), 0);
+  });
+  el.addEventListener('cancel', () => { finish(id, 2, 'cancelled'); el.remove(); });
+  el.click();
+  return id;
+}
+// a file for the user to keep: the Save dialog where the browser has one, else a download
+async function saveTo(id, name, type, bytes) {
+  if (window.showSaveFilePicker && activated()) {
+    try {
+      const h = await showSaveFilePicker({ suggestedName: name });
+      const w = await h.createWritable();
+      await w.write(bytes); await w.close();
+      return finish(id, 1, h.name);
+    } catch (e) { if (e.name === 'AbortError') return finish(id, 2, 'cancelled'); }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([bytes], { type }));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  finish(id, 1, name);
+}
+const here = (id) => navigator.geolocation.getCurrentPosition((p) => { perm.geolocation = 'granted'; finish(id, 1, [p.coords.latitude, p.coords.longitude, p.coords.accuracy, Math.max(0, (Date.now() - p.timestamp) / 1000)].join(',')); },
+  (e) => { if (e.code === 1) perm.geolocation = 'denied'; finish(id, 2, e.code === 1 ? 'denied' : 'unavailable'); }, { timeout: 20000, maximumAge: 0 });
+// the status words of ui/src/permissions.sur: a browser's refusal is for good (only its site settings undo it)
+const word = { granted: 'granted', prompt: 'ask', denied: 'blocked', default: 'ask' };
+function status(kind) {
+  if (kind === 'notifications') return typeof Notification === 'undefined' ? 'blocked' : word[Notification.permission];
+  const name = { location: 'geolocation', camera: 'camera', microphone: 'microphone' }[kind];
+  return name ? word[perm[name]] || 'ask' : 'granted'; // photos, media, contacts: the picker is the permission
+}
+function ask(kind) {
+  const id = newJob(), done = () => finish(id, 1, status(kind));
+  if (kind === 'notifications' && typeof Notification !== 'undefined') Promise.resolve(Notification.requestPermission()).then(done, done);
+  else if (kind === 'location' && navigator.geolocation) navigator.geolocation.getCurrentPosition(() => { perm.geolocation = 'granted'; done(); }, (e) => { if (e.code === 1) perm.geolocation = 'denied'; done(); }, { timeout: 20000 });
+  else if ((kind === 'camera' || kind === 'microphone') && navigator.mediaDevices) {
+    navigator.mediaDevices.getUserMedia({ [kind === 'camera' ? 'video' : 'audio']: true }).then((m) => { m.getTracks().forEach((t) => t.stop()); perm[kind] = 'granted'; done(); }, () => { perm[kind] = 'denied'; done(); });
+  } else done();
+  return id;
+}
+const shown = new Map(); // tag -> Notification
+function notify(title, body, link, tag) {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+  try {
+    shown.get(tag)?.close();
+    const n = new Notification(title, { body, tag });
+    n.onclick = () => { window.focus(); if (link) push(11, 0, 0, 0, 0, 0, 0, link); n.close(); };
+    n.onclose = () => { if (shown.get(tag) === n) shown.delete(tag); };
+    shown.set(tag, n);
+    return true;
+  } catch (e) { return false; } // Chrome on Android shows notifications only through a service worker
+}
+let wake = null, wantAwake = false;
+const holdAwake = () => navigator.wakeLock.request('screen').then((w) => { wake = w; w.addEventListener('release', () => { if (wake === w) wake = null; }); return true; }, () => false);
+document.addEventListener('visibilitychange', () => { if (wantAwake && !wake && document.visibilityState === 'visible') holdAwake(); }); // the browser lets go of it when the page is hidden
+function awake(on) {
+  const id = newJob();
+  if (!navigator.wakeLock) { finish(id, 2, 'unavailable'); return id; }
+  wantAwake = on;
+  if (on) holdAwake().then((ok) => finish(id, ok ? 1 : 2, ok ? '' : 'refused'));
+  else { const w = wake; wake = null; Promise.resolve(w && w.release()).then(() => finish(id, 1), () => finish(id, 1)); }
+  return id;
+}
+function orient(to) {
+  const id = newJob(), o = screen.orientation;
+  if (!o) { finish(id, 2, 'unavailable'); return id; }
+  if (to === 'any') { try { o.unlock(); finish(id, 1); } catch (e) { finish(id, 2); } return id; }
+  Promise.resolve().then(() => o.lock(to)).then(() => finish(id, 1), () => finish(id, 2, 'refused'));
+  return id;
+}
+// signing in: the provider's page in a popup; it comes back to an address of this site (the callback), and
+// that page tells this window through a BroadcastChannel (a popup may have lost its link to this window)
+const bare = (u) => { const a = new URL(u, location.href); return a.origin + a.pathname.replace(/\/$/, ''); };
+function session(url, callback) {
+  const id = newJob();
+  let cb;
+  try { cb = new URL(callback); } catch (e) { finish(id, 2, 'the callback is not an address'); return id; }
+  if (cb.origin !== location.origin) { finish(id, 2, 'a browser sign-in comes back to an address of this site, not ' + cb.origin); return id; }
+  const w = window.open(url, 'suraes-auth', 'popup,width=520,height=720');
+  if (!w) { finish(id, 2, 'the browser blocked the sign-in window (it opens only from a tap)'); return id; }
+  localStorage.setItem('suraes:auth', JSON.stringify({ callback, opener: bare(location.href) }));
+  const ch = new BroadcastChannel('suraes-auth');
+  let timer;
+  const end = (state, out) => { clearInterval(timer); ch.close(); localStorage.removeItem('suraes:auth'); try { w.close(); } catch (e) { /* gone */ } finish(id, state, out); };
+  ch.onmessage = (e) => e.data && e.data.url && bare(e.data.url) === bare(callback) && end(1, e.data.url);
+  timer = setInterval(() => { if (w.closed) end(2, 'cancelled'); }, 300);
+  return id;
+}
+// this window is the popup the provider sent back: tell the app's window and close
+function authReturn() {
+  let p;
+  try { p = JSON.parse(localStorage.getItem('suraes:auth') || 'null'); } catch (e) { return false; }
+  if (!p || bare(location.href) !== bare(p.callback) || (bare(location.href) === p.opener && window.name !== 'suraes-auth')) return false;
+  const ch = new BroadcastChannel('suraes-auth');
+  ch.postMessage({ url: location.href });
+  ch.close();
+  document.body.textContent = 'You can close this window.';
+  window.close();
+  return true;
+}
+function browserName() {
+  const b = navigator.userAgentData?.brands?.find((x) => !/Not.?A.?Brand|Chromium/i.test(x.brand));
+  if (b) return `${b.brand} ${b.version}`;
+  const m = /(Edg|Firefox|Version|Chrome)\/(\d+)/.exec(navigator.userAgent);
+  return m ? `${{ Edg: 'Edge', Version: 'Safari' }[m[1]] || m[1]} ${m[2]}` : 'browser';
+}
+function osName() {
+  const ua = navigator.userAgent, id = (navigator.userAgentData?.platform || '') + ua;
+  if (/iPhone|iPad|iPod/.test(ua) || (/Mac/.test(ua) && navigator.maxTouchPoints > 1)) return 'iOS';
+  return /Android/.test(id) ? 'Android' : /Win/.test(id) ? 'Windows' : /Mac/.test(id) ? 'macOS' : /CrOS/.test(id) ? 'ChromeOS' : /Linux/.test(id) ? 'Linux' : '';
+}
+// `web_call` ops 20 and up (undefined: not here)
+function services(op, s, a, p, n) {
+  switch (op) {
+    case 20: return String(pick(a[0], a[1] === '1', +a[2] || 0));
+    case 21: { const j = jobs.get(+s); if (!j) return `2${US}gone`; if (j.state) jobs.delete(+s); return j.state + US + j.out; }
+    case 22: { const h = enc.encode(a[0] + US + a[1] + US).length, id = newJob(); saveTo(id, a[0], a[1], u8().slice((p >>> 0) + h, (p >>> 0) + n)); return String(id); }
+    case 23: { const id = newJob(); if (navigator.geolocation) here(id); else finish(id, 2, 'unavailable'); return String(id); }
+    case 24: return status(s);
+    case 25: return String(ask(s));
+    case 26: return notify(a[0], a[1], a[2], a[3]) ? '1' : undefined;
+    case 27: for (const [t, x] of [...shown]) if (!s || t === s) x.close(); return '';
+    case 28: if (!navigator.setAppBadge) return undefined; (+s > 0 ? navigator.setAppBadge(+s) : navigator.clearAppBadge()).catch(() => {}); return '';
+    case 29: return String(awake(s === '1'));
+    case 30: return bat ? `${bat.level}${US}${bat.charging ? 1 : 0}` : undefined;
+    case 31: return String({ none: 1, wifi: 2, cellular: 3, ethernet: 4 }[navigator.connection?.type] || 5);
+    case 32: return [browserName(), osName(), manifestInfo.version || '', manifestInfo.build || ''].join(US);
+    case 33: return String(orient(s));
+    case 34: return String(session(a[0], a[1]));
+    case 35: return new URLSearchParams(location.search).get('link') || ''; // the link the page was opened with
+    default: return undefined;
+  }
+}
 
 // ---------- WASI: the part the runtime uses ----------
 const ERR = { acces: 2, badf: 8, exist: 20, inval: 28, noent: 44, notdir: 54, notsup: NOTSUP };
@@ -601,6 +796,7 @@ async function start() {
   }
   const manifest = await fetch('files.json').then((r) => (r.ok ? r.json() : {}), () => ({}));
   Object.assign(lazy, manifest.lazy);
+  manifestInfo = manifest;
   const kind = location.pathname.replace(/[^/]*$/, '');
   const restoring = restore(`suraes:${manifest.app ?? ''}@${kind}`);
   const loading = Object.entries(manifest.files ?? manifest).filter(([k]) => k !== 'lazy').map(async ([path, url]) => put(path, new Uint8Array(await (await fetch(url)).arrayBuffer())));
@@ -684,6 +880,7 @@ async function start() {
     http_wait: new WebAssembly.Suspending((h) => new Promise((ok) => { const r = reqs.get(h); r ? r.waiters.push(ok) : ok(); })),
     http_close: (h) => { const r = reqs.get(h); if (r) { clearTimeout(r.timer); r.ctl.abort(); reqs.delete(h); } },
     http_error: (h, p, cap) => give(reqs.get(h)?.err || NETWORK, p, cap),
+    svc_wait: new WebAssembly.Suspending(svcWait),
     web_present: present,
     web_call: call,
   };
@@ -705,4 +902,4 @@ async function start() {
     if (!(e instanceof Exit && e.code === 0)) fail(`The app stopped: ${e instanceof Exit ? 'exit ' + e.code : e.stack || e}`);
   }
 }
-start().catch((e) => fail(`The app did not start: ${e.stack || e}`));
+authReturn() || start().catch((e) => fail(`The app did not start: ${e.stack || e}`));
