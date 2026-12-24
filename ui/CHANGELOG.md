@@ -10,6 +10,9 @@
   under one that covers it.
 - `HoldPicker(onOpen:)`: told when its bar opens and closes, so that what plays behind it can wait.
 - `TapArea(label:)`: an empty area with a label is read by screen readers as a button.
+- `Video(place:)`: where the picture lies in its box (`VideoPlace`: its middle, its size, a turn and
+  mirrored), for an editor that crops, turns or tilts a video while it plays. On iOS and macOS the
+  layer's geometry was checked without a window; on Android it was only compiled, no device yet.
 - A drag past the end of a view goes on to what is around it: past the last (or first) of `Pages` to a
   `Draggable(axis: "x")`, and past the end of a long text to the `VerticalPages` it is in. A wheel does
   the last too, once it has rested: the glide to the end turns no page.
