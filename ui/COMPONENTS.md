@@ -20,8 +20,8 @@ fun app() -> () -> Node {
     return {
         Column([
             Input(email.get(), label="Email", hint="We never share it", keyboard="email") { s -> email.set(s) },
-            Button("Create account", size="lg", block=true) { create(email.get()) },
-            Button("Not now", style="ghost", tone="neutral", block=true) { skip() },
+            Button("Create account", size=.lg, block=true) { create(email.get()) },
+            Button("Not now", style=.ghost, tone=.neutral, block=true) { skip() },
         ], gap=16, padding=24, bg=currentTheme().page)
     }
 }
@@ -51,7 +51,9 @@ at twice the size). Not yet looked at on a phone or in a window by a person.
 
 ## One model
 
-Three words, the same in every part that has them:
+Three words, the same in every part that has them. They are values of the enums `Tone`,
+`Style` and `Size` (`src/words.sur`), not text, so a wrong word does not compile; icons are
+values of `IconName` in the same way (`icon=.trash`):
 
 | Word | Values |
 |---|---|
@@ -59,7 +61,7 @@ Three words, the same in every part that has them:
 | `style` | solid, soft, outline, ghost, link |
 | `size` | xs, sm, md, lg, xl |
 
-`actions.Button("Delete", tone="danger", style="soft", size="sm", icon="trash")`. A tone and a
+`Button("Delete", tone=.danger, style=.soft, size=.sm, icon=.trash)`. A tone and a
 style are independent, so there is no list of "danger-soft"-like names to learn. Space, type,
 radius and elevation are words too (`tokens.space("cosy")`, `tokens.type("heading")`); see
 [docs/components/design.md](docs/components/design.md).
