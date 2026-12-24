@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `Themed("dark") { … }`: a part of the screen in a colour scheme of its own, whatever the app's is (a
+  photo viewer that is always dark). Roles, colour pairs and `isDark()` follow it in all of the part,
+  in what it builds later (list rows, menus) and in its dialogs and sheets too.
+- `Pressable(onDoubleTapAt:)`: a double tap that is told where it was, from the top left of the view.
+- A drag past the end of a view goes on to what is around it: past the last (or first) of `Pages` to a
+  `Draggable(axis: "x")`, and past the end of a long text to the `VerticalPages` it is in. A wheel does
+  the last too, once it has rested: the glide to the end turns no page.
 - **Breaking: one module and one rule of names.** `import pkg.ui.{Node, Button, Column, Text}`: the
   building blocks and the styled components are in one module now (`pkg.ui.components` and `pkg.ui.kit`
   are gone), and what draws something is named like a type, what answers or does something like a
