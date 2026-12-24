@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Dark mode: the background of a navigator.** `Navigator.bg` was a fixed white, so in dark mode a screen
+  without a background of its own had the theme's light text on white, on every platform. It is the theme's
+  `background` now: still white in light mode, dark in dark mode. An app that set `nav.bg` keeps its colour.
 - **The web: `media.js`.** Sound, video, recording and the camera moved out of `web/loader.js` into a second file
   that the page fetches the first time an app uses one of them; an app without media loads about 6 KB less
   (compressed). The first such call waits for the file. A web app has to be built again with

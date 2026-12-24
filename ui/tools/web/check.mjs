@@ -487,6 +487,8 @@ async function main() {
         const dark = await shot(page, `${name}-dark`);
         const d2 = diff(read(dark), read(reference(420, 640, 1, ['dark:1'])));
         note(name, 'dark mode follows prefers-color-scheme (same as the native dark frame)', d2.n === 0, `${d2.n} pixels differ`);
+        const back = [...read(dark).data.subarray(0, 3)]; // (the native frame may be wrong the same way)
+        note(name, 'dark mode has a dark background', Math.max(...back) < 60, back.join(','));
         await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' }); await wait(300);
         await wait(500);
         const tree = await page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => `${e.getAttribute('role') || e.tagName.toLowerCase()}:${e.getAttribute('aria-label') || e.textContent}`));
