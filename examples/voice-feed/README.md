@@ -50,8 +50,9 @@ exactly these and to the phone's app, and their origins may call the server. For
 
 Checked on 24 December 2026 in Playwright's Chromium, Firefox and WebKit: signing in as one of the demo's
 people, the feed, and signing in again after a reload; and in Chrome on an Android phone: signing in, the
-feed, a voice note, likes, writing a comment and one that arrives live. Not tried in a browser: Google's
-own sign-in page, recording, the camera and publishing. What differs from a phone:
+feed, a voice note, likes, writing a comment and one that arrives live, publishing text, recording a voice
+note, and taking a photo and a clip with sound. Not tried in a browser: Google's own sign-in page, and
+publishing a recording, a photo or a clip. What differs from a phone:
 
 - A page has no safe place for a secret, so a reload asks to sign in again.
 - The gallery grid is empty: a browser has no photo library to list.
