@@ -82,8 +82,10 @@ for pkg in "$@"; do
     for ex in "$dir"/examples/*.sur; do
         [ -f "$ex" ] || continue
         name=$(basename "$ex" .sur)
-        proj="$WORK/${pkg}_$name"
-        (cd "$WORK" && "$SURAES" new "${pkg}_$name" >/dev/null) &&
+        # (a project name has no `-`)
+        new=$(printf '%s' "${pkg}_$name" | tr - _)
+        proj="$WORK/$new"
+        (cd "$WORK" && "$SURAES" new "$new" >/dev/null) &&
             rm -f "$proj/src/greet.sur" "$proj/tests/greet_test.sur" &&
             cp "$ex" "$proj/src/main.sur" &&
             (cd "$proj" && "$SURAES" add "$pkg" --path "$dir" >/dev/null && "$SURAES" build >/dev/null) &&
