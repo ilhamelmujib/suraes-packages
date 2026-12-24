@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The web: `media.js`.** Sound, video, recording and the camera moved out of `web/loader.js` into a second file
+  that the page fetches the first time an app uses one of them; an app without media loads about 6 KB less
+  (compressed). The first such call waits for the file. A web app has to be built again with
+  `suraes app web`; if you copy the page's files yourself, copy `media.js` too.
 - **The web: SQLite.** A page's program can have the `sqlite` package (its README, "In a browser"): the loader
   gives a database file to one tab at a time (Web Locks), and SQLite's `fsync` waits until the browser's
   database has the file. Nothing is watched for crashes in a page (`crash.sur` asked for calls a page does not
@@ -49,7 +53,7 @@
   microphone's samples; `.m4a` by `MediaRecorder`, mp4 or webm as the browser has it, and `Recording.mime` says
   which), `camera`/`CameraPreview` (`getUserMedia`, front and back, `takePhoto` as a JPEG, clips, the torch where
   there is one) and `permission`/`askPermission` for the camera and microphone. The page part is one marked section
-  of `web/loader.js` (`web_call` 20) and the app part is the `!macos`/`!android` branch of `audio`, `sound`,
+  of `web/loader.js` (`web_call` 40; now `web/media.js`) and the app part is the `!macos`/`!android` branch of `audio`, `sound`,
   `recorder`, `livecamera` and `permissions`; the canvas is no longer opaque (`alpha: true`) so that a hole shows
   the video. `Rec` has `mime` and `dropped`, `Camera` a `clipMime`. See `web/README.md` ("Media") for what each browser does.
 - A loaded audio player that stands still no longer has the whole screen painted again five times a second.

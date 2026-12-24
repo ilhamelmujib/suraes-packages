@@ -20,6 +20,7 @@ fi
 export PLAYWRIGHT_DIR=$rig
 # a loader that does not parse opens no page at all: say so before the builds, not as a timeout after them
 node --check "$ui/web/loader.js"
+node --check "$ui/web/media.js"
 # one folder with a site for each scene: the app's wasm, the page, its fonts and files.json, whose
 # "app" is the id that keeps the storage of two apps on one origin apart
 sites=$ui/build/web-sites
@@ -42,7 +43,7 @@ site() {
     d=$sites/$name
     mkdir -p "$d/fonts"
     (cd "$ui/examples" && "$SURAES" build "$example.sur" --target wasm32-wasi -o "$d/app.wasm") || exit 1
-    cp "$ui/web/index.html" "$ui/web/loader.js" "$d/"
+    cp "$ui/web/index.html" "$ui/web/loader.js" "$ui/web/media.js" "$d/"
     cp "$ui/fonts/"*.ttf "$d/fonts/"
     if [ -n "$symbols" ]; then
         set -- $symbols

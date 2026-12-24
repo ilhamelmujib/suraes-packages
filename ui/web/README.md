@@ -2,7 +2,7 @@
 
 An app made with `ui` runs in a browser tab: a `wasm32-wasi` module and a page of ours.
 
-    app web              build/app/web: index.html, loader.js, app.wasm, files.json, fonts/, assets/
+    app web              build/app/web: index.html, loader.js, media.js, app.wasm, files.json, fonts/, assets/
     app web run          the same, then serves it on http://localhost:8080 (--port N)
 
 (`app` is `tools/app`; see its README.) Any static server does for the folder, and it works
@@ -10,11 +10,13 @@ from a copy on a disk behind one.
 
 ## What is in the page
 
-`loader.js` is the one file that is not suraes, the same for every app: it starts the module,
+`loader.js` is not suraes, and the same for every app: it starts the module,
 gives it a file system in memory (filled from `files.json`) and a few functions to draw and hear
 (`env.web_*`), and passes the browser's events on. It has no logic of its own and no framework, no
 build step, and nothing is fetched from another site. `index.html` has the canvas, a hidden text field and an
-element for screen readers.
+element for screen readers. `media.js` (sound, video, recording, the camera) is the page's second file, also
+the same for every app: it is fetched the first time an app uses one of them, and never by an app that does
+not. The two are about 23 and 7 KB compressed. Put both on the server, from the same build.
 
 Everything else is `src/web.sur` and `src/webpage.sur`: the same layout, painting (into the module's
 own memory, then `putImageData` of the part that changed), touch and key logic as on the phones.
@@ -309,7 +311,8 @@ lines for caching), a registration, and a way to update it; not done.
 ## Media
 
 Sound, video, recording and the camera have the same API as on the phones; an app does not change. The page's side
-is one marked section of `loader.js` ("media", reached through `web_call` 20, one text verb at a time) and the app's side
+is `media.js`, reached through `web_call` 40, one text verb at a time; the first call waits until the page has
+fetched it (8 seconds at most; when it cannot be had the call fails, and the next one tries again), and the app's side
 is the `!macos`/`!android` branch of `audio.sur`, `sound.sur`, `recorder.sur`, `livecamera.sur` and `permissions.sur`.
 Each player, recorder and camera is a handle; the app reads what it does a few times a second, as on the phones.
 (A program that calls media before `ui.run` has started gets "not available": the page is not there yet.)

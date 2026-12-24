@@ -50,7 +50,7 @@ const site = path.join(root, 'check');
 const apiSite = path.join(root, 'api');
 const has = (name) => fs.existsSync(path.join(root, name, 'app.wasm'));
 const browsers = flag('--browsers', 'chromium,firefox,webkit').split(',');
-// `--only a11y`: just the accessibility scenes (they need no fixed port, so they can run beside another check)
+// `--only a11y`, `--only media`: just those scenes (they need no fixed port, so they can run beside another check)
 const only = flag('--only', '');
 const out = path.resolve(flag('--out', path.join(here, 'out')));
 fs.mkdirSync(out, { recursive: true });
@@ -370,6 +370,10 @@ async function main() {
   for (const name of browsers) {
     const type = playwright[name];
     const browser = await type.launch(SILENT[name]);
+    if (only === 'media') {
+      try { await mediaScenes({ playwright, name, base, note }); } finally { await browser.close(); }
+      continue;
+    }
     if (only === 'a11y') {
       try { await a11y({ browser, name, note, wait, open, diff, read, shot, out, siteUrl: (s) => `${base}/${s}/` }); } finally { await browser.close(); }
       continue;

@@ -21,6 +21,8 @@ export async function mediaScenes({ playwright, name, base, note }) {
     const page = await ctx.newPage();
     page.errors = [];
     page.on('pageerror', (e) => page.errors.push(e.message));
+    page.fetched = 0; // how often the page asked for media.js
+    page.on('request', (q) => { if (/\/media\.js$/.test(q.url())) page.fetched++; });
     // what the lock screen's buttons would call
     await page.addInitScript(() => {
       window.__acts = {};
@@ -63,6 +65,19 @@ export async function mediaScenes({ playwright, name, base, note }) {
     const { ctx, page } = await open(browser);
     const info = [];
     note(name, 'media: a page with media starts, no page errors', page.errors.length === 0, page.errors.join(' | '));
+
+    // ---- media.js, the page's second file: not before the app uses media, though it has players, a recorder and a camera
+    // and shows the permissions; without it the app goes on, and the next use asks for it again
+    await wait(500);
+    note(name, 'media.js: an app that has not used media does not fetch it', page.fetched === 0, `${page.fetched} requests; ${(await lines(page)).perm}`);
+    await page.route('**/media.js', (q) => q.abort());
+    await tap(page, 'Sound');
+    let said = await until(page, 'txt', /^sound/);
+    note(name, 'media.js: when it cannot be fetched the call says no and the app goes on', said === 'sound false', `${said}; ${page.fetched} requests`);
+    await page.unroute('**/media.js');
+    await tap(page, 'Sound');
+    said = await until(page, 'txt', /^sound true/);
+    note(name, 'media.js: the next use fetches it, and the same call works', said === 'sound true' && page.fetched === 2, `${said}; ${page.fetched} requests`);
 
     // ---- sound: a file of the app's, played after a tap
     await tap(page, 'Load');
@@ -230,6 +245,7 @@ export async function mediaScenes({ playwright, name, base, note }) {
       await tap(page, 'Cam start', 800);
       info.push(`webkit: starting the camera -> ${(await lines(page)).cam}`);
     }
+    note(name, 'media.js: fetched once, however much is played after it', page.fetched === 2, `${page.fetched} requests`);
     note(name, 'media: no page errors after all of it', page.errors.length === 0, page.errors.join(' | '));
     await ctx.close();
     if (info.length) console.log(`      ${name} media: ${info.join('; ')}`);
