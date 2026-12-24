@@ -45,6 +45,9 @@
   "Home")], ...)`; a name in text (from data, `iconNames()`, an old Material name) goes to the new
   `IconNamed("arrow_back")`. Still text, on purpose: `Text(style=)` (an app adds its own with
   `textStyle`), colours and fonts.
+- `PasswordField` with a strength meter keeps the keyboard: the field moved in the tree when the meter
+  appeared, so typing stopped after the first letter. `Tabs` that share the width have their titles in the
+  middle in every style, and the count of a `ChatRow` is as wide as its number.
 - **The web: sound, video, recording and the camera.** The same API as on the phones works in a browser:
   `audioPlayer` (a URL, an asset or a file of the data folder; play, pause, seek, rate, volume, loop, queue,
   `nowPlaying` and the lock screen's buttons through `MediaSession`), `playSound`, `speak` (`speechSynthesis`),
