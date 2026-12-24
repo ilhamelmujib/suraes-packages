@@ -39,8 +39,8 @@ uses no time. The page needs no cross-origin isolation headers, no workers and n
 | Fonts | `fonts/` of the page, fetched before the app starts and kept where the runtime looks for a Linux machine's (`files.json`) |
 | Assets | `assets/` of the project, fetched when the app first opens a file |
 | Address | `#/screen/argument` of the navigator's top screen, as a history entry for each screen pushed; back and forward move the navigator; a link opens its screen |
-| Screen readers | a tree of elements made from `Ui.accessibility()`, a moment after the screen settles; activating one presses the control; `ui.announce` is a live region |
-| Appearance | `prefers-color-scheme` and `prefers-reduced-motion`; the page being hidden or unfocused is the app's lifecycle |
+| Screen readers | a tree of elements with structure, roles and states made from `Ui.accessTree()`, a moment after the screen settles; the page's focus and ui's are one; activating an element presses the control; `ui.announce` and `ui.announceNow` are live regions (see "Accessibility") |
+| Appearance | `prefers-color-scheme`, `prefers-reduced-motion`, `prefers-contrast`, `forced-colors` and the browser's text size; the page being hidden or unfocused is the app's lifecycle |
 
 ## Storage that lasts
 
@@ -113,6 +113,135 @@ with an older one runs its tasks one after the other, inside the frame that aske
 browser"). A task that receives waits on the socket and gives way meanwhile; the reconnecting `Live` runs
 in a task of its own, as elsewhere.
 
+## Accessibility
+
+A canvas says nothing to assistive technology, so the page keeps a second layer: a tree of real elements
+(`<main id="tree">`) at the places of the things they stand for, invisible, with the roles and states
+WAI-ARIA names. A screen reader, a switch or voice control, and the browser's own find and tab keys work
+on that tree; the canvas is `aria-hidden`. The tree is made from `Ui.accessTree()` (`src/access.sur`), the
+same walk that gives VoiceOver, TalkBack and the Mac their flat list (`Ui.accessibility()`, unchanged),
+with the groups the things are in, and is sent as lines of text to `renderTree` in `loader.js`, which
+makes each element once and then changes it in place.
+
+**What a person gets**
+
+- *Structure.* Headings with levels (`Heading(level:)`, an `AppBar` or `Navbar` title is level 1), lists
+  and their rows (`ListView`, with the place of each row, `aria-posinset` of `aria-setsize`, though only the
+  rows built are in the tree), tab lists and tabs, radio groups, tables (`table`, `row`, `columnheader`,
+  `cell`, `aria-sort`), menus, navigation landmarks (`BottomNav`, `Sidebar`, `Breadcrumb`), a toolbar, an
+  alert, dialogs and sheets (`role=dialog`, `aria-modal`, named by their title). The page is one `main`.
+- *Every widget by its role.* See the table below.
+- *Names.* A pressable has the name the app gave (`label`) or the text in it; a field has its label (the
+  hidden `textarea` takes it over while the field is edited); a picture has its `label` or is left out; a
+  tappable picture with no label is left out too, so **give it a `label`**. `Unspoken` parts are left out.
+- *Values that change.* Sliders and progress bars carry `aria-valuenow` and `aria-valuetext`, switches and
+  checkboxes `aria-checked`, tabs `aria-selected`, collapsed sections `aria-expanded`, the current place
+  `aria-current`; a field's text, caret and selection are in the hidden `textarea` while it is edited (as
+  before, so browsers edit, input methods compose and phones show their keyboard).
+- *Real places.* Each element is at its box, with the scroll applied, so touch exploration (VoiceOver on
+  an iPhone, TalkBack) and switch access land on the right thing. Things scrolled out of view are in the tree
+  at their places, so a reader moves over the whole page; a lazy list has only the rows it built.
+- *Form errors.* A field with an error is `aria-invalid` and `aria-describedby` its error text (the error is
+  not also read as the end of the name).
+
+| Kind | Role and state | Keys (the app's own, the page passes them on) |
+|---|---|---|
+| Button, pressable | `button` | Space or Return |
+| Checkbox, `Checkbox` | `checkbox`, `aria-checked` | Space |
+| Switch, `Toggle`, `SwitchRow` | `switch`, `aria-checked` | Space |
+| `RadioGroup`, `Segmented` | `radiogroup` with `radio`, `aria-checked` | arrows move within the group, Space chooses |
+| `Slider`, `RangeField` | `slider`, `aria-valuenow` 0 to 100 (the place on the track) and `aria-valuetext` (the value as the app says it) | arrows by a step |
+| `Tabs` | `tablist` with `tab`, `aria-selected` (the panel is the app's own content) | arrows move between tabs, Space selects |
+| `ListView` | `list` with `listitem`, `aria-posinset`, `aria-setsize` | arrows scroll |
+| `Table` | `table`, `row`, `columnheader` (`aria-sort`), `cell` | Tab on a sortable header |
+| `Dialog`, `Modal`, `Confirm`, `Sheet`, `Drawer` | `dialog`, `aria-modal`, named | Tab wraps inside, Escape closes |
+| `MenuButton`, `Menu`, runtime menus | `menu` with `menuitem`, the button `aria-haspopup` | Return opens, Tab or arrows move, Return picks, Escape closes |
+| `Collapse`, `Accordion` | button with `aria-expanded` | Space or Return |
+| `ProgressBar`, `ProgressRing`, `Progress` | `progressbar`, `aria-valuenow` | |
+| `Spinner` | `progressbar` with no value | |
+| `Heading`, bold text of 20 points or more | `heading`, `aria-level` | |
+| `Alert` of tone danger or warning | `alert` | |
+| `Field`, `Input`, `Textarea` | `textbox` (`aria-multiline`, `aria-readonly`, `aria-required`, `aria-invalid`) | typing |
+| `BottomNav`, `Sidebar` | `navigation`, the chosen place `aria-current` | |
+
+Not there yet: a combobox role for `Dropdown` and `Autocomplete` (they are buttons that open menus and
+fields), tree and grid roles, a real `link` role for links inside rich text, `aria-controls`, Home and End on
+sliders, and the selected tab's panel (`tabpanel`) because the panel is whatever the app draws.
+
+**Focus is one thing.** The keyboard focus of ui (its ring) and the page's focus are the same:
+
+- An element that takes the page's focus (Tab, a screen reader's cursor, a click on it) tells the app
+  (event 20), which puts its ring on that control, scrolls to it and, for a field, opens it for typing.
+- Where the app's focus goes (an arrow in a row of tabs, a dialog opening) the page's follows, a moment
+  after the screen settles.
+- Tab and Shift+Tab move through the controls in ui's order (`Ui.focusables`: the same list the native
+  platforms' Tab walks), and leave the page at either end, so the keyboard is never trapped; in a dialog
+  they wrap. A dialog takes the focus when it opens and gives it back to what had it when it closes. A new
+  screen (a new address) puts the focus on its first heading.
+- Space and Return press the control with the focus; the browser's own Tab, Ctrl and Cmd shortcuts are left
+  alone except the shortcuts the app registered (`KeyShortcut`).
+- A field being edited is the hidden `textarea`, over the field's box (not the caret), with the field's name;
+  its element in the tree is hidden meanwhile, so a reader meets it once.
+
+**Announcements.** `ui.announce(text)` goes to a polite live region (`role=status`), `ui.announceNow(text)`
+to an assertive one (`role=alert`); a toast is said once, politely; form errors are said when they appear
+(as on the phones) and are the field's description.
+
+**Zoom and preferences**
+
+- *Browser zoom* changes the page's size in CSS pixels and `devicePixelRatio`; the canvas is made again with
+  one canvas pixel to each device pixel and everything is painted again at that size, with no blur (the check
+  runs three zoom levels). Zoom that is a pinch of the visual viewport is the browser's own.
+- *Text size.* ui's text scale is the browser's default font size over 16 (`font-size` of the root as
+  computed): a person who sets "Large" in Chrome or Firefox gets text 1.25 times as large in the canvas, as
+  an iOS or Android user does. Page zoom does not enter into it (it is the canvas getting more or fewer
+  pixels). It is read at load and when the window changes size; a change made in the browser's settings
+  needs a reload, as for any page.
+- *Reduced motion* (`prefers-reduced-motion`) as before.
+- *More contrast* (`prefers-contrast: more`): the built-in colours go to the ends of their range and the
+  components' palette uses its text colour for secondary text and edges (`ui.theme.contrast()`, `setContrast`).
+- *Forced colours* (`forced-colors: active`, Windows high contrast): a canvas cannot take the system's colours
+  by itself, so the page reads `Canvas`, `CanvasText` and `Highlight` and ui paints its background, text, edges
+  and focus ring with them (`theme.setForcedColors`). This is a theme switch, not the browser's own
+  treatment: an image stays as it is, and an app that set a colour on purpose keeps it.
+- *Focus always visible*: ui's ring follows the focus (it is painted whenever the ring is on a control, and
+  taken away by a pointer press); the browser's own outline is off on the invisible elements.
+
+**Cost.** The tree is made from the screen a moment after it settles (30 ms after the keyboard moved, 150 ms
+otherwise), only when its text changed, and elements are changed in place, only the attributes that differ.
+Measured in Chromium (`tools/web/a11y.mjs`, a list of a thousand rows scrolled with the wheel): a tree update takes 0.4 ms in the page (worst 0.8) in Chromium and 1 to 2 ms in Firefox and WebKit, the tree for the list screen is 2.8 KB, and frames keep their pace (taken on a busy machine, load above 40, so read them as an upper bound). The app's own part, `Ui.accessTree()` over the same screen, is about 0.01 ms (46 items) and 0.08 ms for 200 buttons all in the tree (`tests/access_cost_test.sur`).
+
+**What a person still has to judge.** The checks above are what a machine can say: the browser's own
+accessibility tree, axe-core, and keys. Only a person with a screen reader can say whether it is pleasant
+and complete: whether the order reads right, whether names are good, whether a dialog is announced as one,
+whether touch exploration on a phone lands where it should. The script below is for that.
+
+**A script by hand (a few minutes).** Open the `a11y` scene (`suraes app web run examples/web-a11y-check.sur`,
+or any app). Safari with VoiceOver on a Mac, then NVDA with Firefox or Chrome on Windows:
+
+1. *VoiceOver (macOS)*: Cmd+F5 to turn it on, open the page in Safari. Press VO+Right until it reads
+   "Account, heading level 1". You should hear the heading, then "tab group" and "Profile, tab, selected".
+2. VO+Right to "Name, edit text, required". VO+Shift+Down (interact), type "Ana", VO+Shift+Up. Then VO+Right
+   to Email, type "ana", VO+Shift+Up: it should say the field is invalid and read "Enter an address like
+   name@example.com".
+3. Move to "Subscribe to news, checkbox, unticked" and press VO+Space: "ticked". The same on "Alerts,
+   switch".
+4. Move to "Volume, slider, 50%"; VO+Shift+Up/Down (or arrow keys in interact mode) changes it and it says
+   "60%".
+5. Move to "Delete…, button" and press VO+Space: it should say a dialog opened ("Delete the account?,
+   dialog") and the focus should be on its first button. Tab around: it stays in the dialog. Escape: back
+   on "Delete…".
+6. Press "Toast": it should say "Reply sent" without the focus moving. Press "Urgent": "Connection lost"
+   cutting in.
+7. Press "Inbox": the focus goes to "Inbox, heading level 1"; the web rotor (VO+U) should list a list of
+   rows with "1 of 1000" read for a row.
+8. On an iPhone: the same page, turn VoiceOver on, drag a finger over the screen: each thing under the
+   finger is read at the place it is drawn.
+9. *NVDA (Windows)*: open the page in Firefox. Arrow Down in browse mode reads the headings, tabs and the
+   fields; Tab goes through the controls in the same order as in Safari; Enter on a field turns on focus
+   mode (you hear the sound) and typing works; NVDA+F7 lists headings and links, and a list of controls.
+   Turn on High Contrast (Alt+Left Shift+PrtSc): the page should repaint in the system colours.
+10. Report anything that was read in a surprising order, twice, not at all, or that you could not reach.
 ## Device services
 
 The calls that need the device or the user (`ui.pickFile`, `saveFile`, `pickPhoto`, `locate`, `notify`, `keepScreenOn`, ...) have the

@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { serve } from './serve.mjs';
 import { netServer } from './netserver.mjs';
 import { wsServer } from './wsserver.mjs';
+import { a11y } from './a11y.mjs';
 import { mediaScenes } from './media-check.mjs';
 
 const require = createRequire(path.join(process.env.PLAYWRIGHT_DIR || '.', 'x.js'));
@@ -49,6 +50,8 @@ const site = path.join(root, 'check');
 const apiSite = path.join(root, 'api');
 const has = (name) => fs.existsSync(path.join(root, name, 'app.wasm'));
 const browsers = flag('--browsers', 'chromium,firefox,webkit').split(',');
+// `--only a11y`: just the accessibility scenes (they need no fixed port, so they can run beside another check)
+const only = flag('--only', '');
 const out = path.resolve(flag('--out', path.join(here, 'out')));
 fs.mkdirSync(out, { recursive: true });
 // pictures of an earlier run are not this run's references
@@ -107,7 +110,7 @@ const probe = `
     WebAssembly.instantiate = async function (...a) { const r = await inst.apply(this, a); const i = r.instance || r; window.__mem = i.exports.memory; return r; };
   })();`;
 
-async function open(browser, url, { width = 420, height = 640, dpr = 1, touch = false, dark = false } = {}) {
+async function open(browser, url, { width = 420, height = 640, dpr = 1, touch = false, dark = false, init = '' } = {}) {
   const ctx = await browser.newContext({
     viewport: { width, height }, deviceScaleFactor: dpr, hasTouch: touch, colorScheme: dark ? 'dark' : 'light',
     permissions: browser.browserType().name() === 'chromium' ? ['clipboard-read', 'clipboard-write'] : [],
@@ -117,6 +120,7 @@ async function open(browser, url, { width = 420, height = 640, dpr = 1, touch = 
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   await page.addInitScript(probe);
+  if (init) await page.addInitScript(init);
   await page.goto(url);
   await page.waitForFunction(() => window.__frames.length > 0, null, { timeout: 20000 });
   await wait(300);
@@ -363,6 +367,10 @@ async function main() {
   for (const name of browsers) {
     const type = playwright[name];
     const browser = await type.launch();
+    if (only === 'a11y') {
+      try { await a11y({ browser, name, note, wait, open, diff, read, shot, out, siteUrl: (s) => `${base}/${s}/` }); } finally { await browser.close(); }
+      continue;
+    }
     try {
       if (flag('--only', '') === 'services') { await services(name, browser); continue; }
       const sizes = [];
@@ -745,6 +753,10 @@ async function main() {
       }
       // 14. the device services (ui/src/files.sur, geo.sur, notify.sur ... in a page): see services() below
       if (has('services')) await services(name, browser);
+      // 9b. accessibility: the browser's own tree, axe-core, the keyboard, dialogs, live regions, a long list, preferences
+      if (has('a11y')) {
+        await a11y({ browser, name, note, wait, open, diff, read, shot, out, siteUrl: (s) => `${base}/${s}/` });
+      }
       // media: sound, video, recording and the camera (media-check.mjs; its own browser, started with a fake microphone and camera)
       if (has('media')) await mediaScenes({ playwright, name, base, note });
       // 10. a browser without JavaScript Promise Integration gets a message, not a blank canvas

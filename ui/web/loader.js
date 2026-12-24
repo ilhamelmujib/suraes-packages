@@ -12,6 +12,7 @@ const cv = document.getElementById('screen');
 const ctx = cv.getContext('2d');
 const ta = document.getElementById('keys');
 const live = document.getElementById('say');
+const liveNow = document.getElementById('sayNow');
 const tree = document.getElementById('tree');
 let mem, buf = 0, half = 0, ready = false;
 const u8 = () => new Uint8Array(mem.buffer);
@@ -264,7 +265,9 @@ function measure() {
   push(2, r.width, r.height, dpr, pw, ph, 0,
     ['top', 'left', 'bottom', 'right'].map((s) => inset('--sa-' + s)).join(' '));
 }
-new ResizeObserver(measure).observe(cv);
+new ResizeObserver(() => { measure(); if (typeof sentScale === 'number' && sentScale && textScale() !== sentScale) theme(); }).observe(cv);
+// a change of pixel density with the same size (a window moved to another screen) is a new size for the app
+(function watchDensity() { const m = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`); m.addEventListener('change', () => { measure(); watchDensity(); }, { once: true }); })();
 
 // ---------- the pointer, the wheel, the keyboard ----------
 const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
@@ -313,6 +316,11 @@ function keyEvent(e) {
   if (e.isComposing || e.keyCode === 229) return;
   const name = names[e.key] ?? e.key.toLowerCase();
   const down = e.type === 'keydown';
+  const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
+  // Tab moves through the elements of the tree (accessibility section); the app hears of it by the focus that follows
+  if (name === 'tab' && plain && down && tabMove(e)) return;
+  if (!down && (name === 'space' || name === 'enter') && inTree(document.activeElement)) { e.preventDefault(); return; }
+  if (down && (name === 'space' || name === 'enter') && inTree(document.activeElement)) keyPressed = performance.now();
   push(4, down ? 1 : 0, e.repeat ? 1 : 0, 0, 0, 0, 0, `${name}\u001f${combo(e)}`);
   if (!down) return;
   const command = e.metaKey || e.ctrlKey || e.altKey;
@@ -364,7 +372,7 @@ function call(op, p, n) {
     case 6: window.open(a[0], a[1] || '_blank', 'noopener'); break;
     case 7: if (!navigator.share) return -1; navigator.share({ text: a[0], title: a[1] }).catch(() => {}); break;
     case 8: if (!navigator.vibrate) return -1; navigator.vibrate(+a[0] || 10); break;
-    case 9: live.textContent = ''; setTimeout(() => { live.textContent = s; }, 20); break;
+    case 9: announce(s); break;
     case 10: history[a[0] === 'push' ? 'pushState' : 'replaceState']({ d: +a[2] }, '', '#' + a[1]); break;
     case 11: history.go(-(+s || 1)); break;
     case 12: renderTree(s); break;
@@ -398,43 +406,225 @@ function download(name, type, p, n) {
 // then the caret's rectangle (x, y, width, height) in CSS pixels
 function setField([mode, value, from, to, back, kindName, enter, auto, x, y, w, h]) {
   field = +mode;
-  if (!field) { ta.inputMode = 'none'; if (!composing) ta.value = ''; return; }
+  if (!field) { ta.inputMode = 'none'; if (!composing) ta.value = ''; labelField(); return; }
   ta.readOnly = field === 3;
   ta.inputMode = field === 3 ? 'none' : { number: 'numeric', phone: 'tel', email: 'email', url: 'url', decimal: 'decimal', search: 'search' }[kindName] || 'text';
   ta.enterKeyHint = enter || 'enter';
   ta.autocomplete = auto || 'off';
-  ta.style.cssText = `left:${x}px;top:${y}px;width:${Math.max(w, 2)}px;height:${Math.max(h, 16)}px`;
+  caretBox = `left:${x}px;top:${y}px;width:${Math.max(w, 2)}px;height:${Math.max(h, 16)}px`;
+  ta.style.cssText = caretBox;
+  labelField();
   // text the person typed that the app has not read yet is newer than what it says now
   if (composing || queue.some((e) => e[0] === 5)) return;
   if (ta.value !== value) ta.value = value;
   if (ta.selectionStart !== +from || ta.selectionEnd !== +to) ta.setSelectionRange(+from, +to, +back ? 'backward' : 'forward');
   if (document.activeElement !== ta) ta.focus({ preventScroll: true });
 }
-// the screen reader's view: one element for each item, built from lines of
-// depth, role, label, value, state, x, y, w, h, path (the app sends it when the screen changes)
-function renderTree(s) {
-  tree.textContent = '';
-  const stack = [tree];
-  for (const line of s.split('\n')) {
-    if (!line) continue;
-    const [depth, role, label, value, state, x, y, w, h, path] = line.split('\u001f');
-    const el = document.createElement(role === 'button' ? 'button' : 'div');
-    const aria = { link: 'link', heading: 'heading', image: 'img', textfield: 'textbox', switch: 'switch', checkbox: 'checkbox', slider: 'slider', list: 'list', listitem: 'listitem', tab: 'tab', dialog: 'dialog' }[role];
-    if (aria) el.setAttribute('role', aria);
-    if (label) el.setAttribute('aria-label', label);
-    el.textContent = value || (role === 'text' || role === 'heading' || role === 'button' ? label : '');
-    for (const st of (state || '').split(',')) {
-      if (st === 'checked') el.setAttribute('aria-checked', 'true');
-      if (st === 'selected' || st === 'expanded') el.setAttribute('aria-' + st, 'true');
-      if (st === 'disabled') el.setAttribute('aria-disabled', 'true');
-    }
-    el.style.cssText = `left:${x}px;top:${y}px;width:${w}px;height:${h}px`;
-    el.tabIndex = role === 'button' || role === 'link' || role === 'textfield' ? 0 : -1;
-    el.addEventListener('click', () => push(6, 0, 0, 0, 0, 0, 0, path || ''));
-    stack.length = Math.max(1, +depth + 1);
-    stack[stack.length - 1].appendChild(el);
-    stack.push(el);
+// ---------- accessibility: the tree of elements, the focus, the live regions ----------
+// The canvas says nothing to assistive technology, so the page keeps a tree of elements made from what the
+// app sends (`sendTree` in src/web.sur): groups and the things a screen reader lands on, at their real boxes,
+// with WAI-ARIA roles and states. The elements are made once and updated in place (keeping the focus). The
+// page's focus and the app's are one thing: an element that takes the focus tells the app (event 20); where
+// the app's own focus goes (an arrow in a row of tabs, a dialog opening) the page's follows. Tab moves through
+// the elements in the app's order and leaves the page at either end (a dialog wraps it). While a field is
+// edited the hidden `textarea` is the field to a screen reader, over the field's box.
+const SEPARATOR = '\u001f';
+const NAMED = new Set(['dialog', 'list', 'table', 'navigation', 'region', 'group', 'tablist', 'radiogroup', 'menu', 'toolbar']);
+const BUTTONS = new Set(['button', 'tab', 'radio', 'menuitem']);
+const els = new Map();   // key -> element
+let order = [];          // the elements the keyboard reaches, in order
+let focusSeen = null;    // where the app said its focus was, in the last tree
+let focusAsked = null;   // the path this page asked the app to focus, until the app says so
+let focusTimer = 0, routeSeen = -1, hadModal = false, opener = '', caretBox = '', keyPressed = -1e9;
+const inTree = (el) => !!el && tree.contains(el);
+const idOf = (key) => 'ui-' + key.replace(/\s+/g, '_');
+
+function announce(s) {
+  const region = s[0] === '!' ? liveNow : live;
+  if (region === liveNow) s = s.slice(1);
+  region.textContent = '';
+  setTimeout(() => { region.textContent = s; }, 20);
+}
+
+// one line of the tree: depth, role, name, text, states, level, place, of, now, readout, x, y, w, h, path, described by, flags
+function parseLine(line) {
+  const f = line.split(SEPARATOR);
+  const t = (v) => v.replace(/\u001e/g, '\n');
+  return { depth: +f[0], role: f[1], name: t(f[2]), text: t(f[3]), states: new Set(f[4] ? f[4].split(',') : []), level: +f[5], pos: +f[6], of: +f[7], now: f[8], readout: t(f[9]),
+    x: +f[10], y: +f[11], w: +f[12], h: +f[13], path: f[14], desc: f[15], flags: f[16] || '', id: f[17] || '', children: [] };
+}
+
+function make(n) {
+  const el = document.createElement(BUTTONS.has(n.role) && !n.flags.includes('g') ? 'button' : 'div');
+  if (el.tagName === 'BUTTON') el.type = 'button';
+  el.addEventListener('click', (e) => {
+    // a key already pressed it (Space and Enter are the app's); a click that follows must not press again
+    if (e.detail === 0 && performance.now() - keyPressed < 400) return;
+    if (el._path) push(6, 0, 0, 0, 0, 0, 0, el._path);
+  });
+  return el;
+}
+
+function attr(el, name, value) {
+  const have = el._attrs || (el._attrs = {});
+  if (value === null || value === undefined || value === false) {
+    if (have[name] !== undefined) { el.removeAttribute(name); delete have[name]; }
+  } else if (have[name] !== String(value)) { el.setAttribute(name, value); have[name] = String(value); }
+}
+
+function update(el, n, key) {
+  const sig = JSON.stringify([n.role, n.name, n.text, [...n.states], n.level, n.pos, n.of, n.now, n.readout, n.x, n.y, n.w, n.h, n.desc, n.flags, n.id]);
+  el._path = n.path; el._key = key; el._name = n.name; el._desc = n.desc; el._box = [n.x, n.y, n.w, n.h];
+  const focusable = n.flags.includes('f');
+  el._focusable = focusable;
+  el._trap = n.states.has('trap');
+  if (el._sig === sig) return;
+  el._sig = sig;
+  const r = n.role, st = n.states, group = n.flags.includes('g');
+  const tag = el.tagName === 'BUTTON';
+  if (r !== 'text' && !(tag && r === 'button')) attr(el, 'role', r === 'text' ? null : r); else attr(el, 'role', null);
+  // a name for UI tests (`ui.showTestIds()`) is the element's own id, as the Appium suites look it up; ours are prefixed
+  attr(el, 'id', n.id || idOf(key));
+  const named = group ? NAMED.has(r) : !['text', 'heading', 'alert'].includes(r);
+  attr(el, 'aria-label', named && n.name ? n.name : null);
+  if (!group && (r === 'text' || r === 'heading' || BUTTONS.has(r) || r === 'textbox' || r === 'alert') ) { if (el.textContent !== n.text) el.textContent = n.text; }
+  else if (!group && el.textContent) el.textContent = '';
+  attr(el, 'aria-level', r === 'heading' ? n.level || 2 : null);
+  attr(el, 'aria-posinset', n.pos > 0 && n.of > 0 ? n.pos : null);
+  attr(el, 'aria-setsize', n.pos > 0 && n.of > 0 ? n.of : null);
+  const checkable = r === 'checkbox' || r === 'switch' || r === 'radio';
+  attr(el, 'aria-checked', checkable ? String(st.has('checked')) : null);
+  attr(el, 'aria-selected', r === 'tab' || st.has('selected') ? String(st.has('selected')) : null);
+  attr(el, 'aria-expanded', st.has('expanded') ? 'true' : st.has('collapsed') ? 'false' : null);
+  attr(el, 'aria-disabled', st.has('disabled') ? 'true' : null);
+  attr(el, 'aria-invalid', st.has('invalid') ? 'true' : null);
+  attr(el, 'aria-required', st.has('required') ? 'true' : null);
+  attr(el, 'aria-current', st.has('current') ? 'page' : null);
+  attr(el, 'aria-busy', st.has('busy') ? 'true' : null);
+  attr(el, 'aria-haspopup', st.has('haspopup') ? 'menu' : null);
+  attr(el, 'aria-readonly', st.has('readonly') ? 'true' : null);
+  attr(el, 'aria-modal', st.has('modal') ? 'true' : null);
+  attr(el, 'aria-sort', st.has('sortasc') ? 'ascending' : st.has('sortdesc') ? 'descending' : null);
+  attr(el, 'aria-multiline', r === 'textbox' && n.flags.includes('m') ? 'true' : null);
+  const ranged = r === 'slider' || (r === 'progressbar' && n.now !== '');
+  attr(el, 'aria-valuemin', ranged ? 0 : null);
+  attr(el, 'aria-valuemax', ranged ? 100 : null);
+  attr(el, 'aria-valuenow', ranged ? Math.round(parseFloat(n.now) * 100) : null);
+  attr(el, 'aria-valuetext', ranged && n.readout ? n.readout : null);
+  attr(el, 'aria-hidden', n.path === 'toast' ? 'true' : null);
+  attr(el, 'tabindex', focusable ? 0 : tag ? -1 : null);
+  const s = el.style;
+  s.left = n.x + 'px'; s.top = n.y + 'px'; s.width = n.w + 'px'; s.height = n.h + 'px';
+}
+
+// puts `nodes` under `parent`, in order, reusing the elements it has
+function axPlace(parent, nodes, seen) {
+  let ref = parent.firstChild;
+  for (const n of nodes) {
+    let key = n.path, k = 1;
+    while (seen.has(key)) key = n.path + '~' + k++;
+    seen.add(key);
+    let el = els.get(key);
+    if (!el) { el = make(n); els.set(key, el); }
+    update(el, n, key);
+    if (el === ref) ref = ref.nextSibling; else parent.insertBefore(el, ref);
+    // (a leaf's own text is its content, not a child to remove)
+    if (n.children.length || n.flags.includes('g')) axPlace(el, n.children, seen);
   }
+  while (ref) { const next = ref.nextSibling; ref.remove(); ref = next; }
+}
+
+function renderTree(s) {
+  const lines = s.split('\n');
+  const head = lines[0].split(SEPARATOR);
+  const top = [];
+  const stack = [{ children: top, depth: -1 }];
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i]) continue;
+    const n = parseLine(lines[i]);
+    while (stack.length > 1 && stack[stack.length - 1].depth >= n.depth) stack.pop();
+    stack[stack.length - 1].children.push(n);
+    stack.push(n);
+  }
+  const seen = new Set();
+  const active = document.activeElement;
+  axPlace(tree, top, seen);
+  for (const k of [...els.keys()]) if (!seen.has(k)) els.delete(k);
+  order = [...tree.querySelectorAll('[tabindex="0"]')].filter((e) => e._focusable);
+  const modal = trapped();
+  const focus = head[1] || '';
+  // a dialog came: the focus goes into it, and comes back to where it was when it goes
+  if (modal && !hadModal) { opener = inTree(active) ? active._path || '' : lastFocus(); const first = modal.querySelector('[tabindex="0"]'); if (first) first.focus({ preventScroll: true }); else { modal.tabIndex = -1; modal.focus({ preventScroll: true }); } }
+  else if (!modal && hadModal && opener) { const back = [...els.values()].find((e) => e._path === opener && e._focusable); if (back) back.focus({ preventScroll: true }); opener = ''; }
+  hadModal = !!modal;
+  // a new screen: the reader is taken to its heading
+  const route = +head[2] || 0;
+  if (routeSeen >= 0 && route !== routeSeen) {
+    const h = (modal || tree).querySelector('[role="heading"]');
+    if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
+  }
+  routeSeen = route;
+  // what describes what (the target's own id: a test id, or ours)
+  for (const e of els.values()) { const t = e._desc && els.get(e._desc); attr(e, 'aria-describedby', t ? t.id : null); }
+  syncFocus(focus);
+  labelField();
+}
+const lastFocus = () => focusSeen || '';
+// the group that holds the focus while it is open (a dialog, a sheet or a menu), if there is one
+const trapped = () => { for (const e of els.values()) if (e._trap && e.isConnected) return e; return null; };
+
+// the app's focus moved: the page's follows, unless the page moved it first
+function syncFocus(path) {
+  if (path === focusSeen) return;
+  focusSeen = path;
+  if (focusAsked !== null) { if (path === focusAsked) focusAsked = null; return; }
+  const a = document.activeElement;
+  if (!path) { if (inTree(a) && a._focusable) a.blur(); return; }
+  const el = [...els.values()].find((e) => e._path === path && e._focusable);
+  if (!el || a === el) return;
+  // a field being edited has the focus in the hidden field already
+  if (a === ta && (field === 1 || field === 2)) return;
+  el.focus({ preventScroll: true });
+}
+tree.addEventListener('focusin', (e) => {
+  const el = e.target;
+  if (!el._focusable || !ready) return;
+  if (el._path === focusSeen && focusAsked === null) return;
+  focusAsked = el._path;
+  clearTimeout(focusTimer);
+  focusTimer = setTimeout(() => { focusAsked = null; }, 600);
+  push(20, 0, 0, 0, 0, 0, 0, el._path);
+});
+
+// Tab: the next element of the app's order, wrapping inside a dialog and leaving the page at the ends
+function tabMove(e) {
+  if (!order.length) return false;
+  const back = e.shiftKey;
+  const act = document.activeElement;
+  let i = order.indexOf(act);
+  if (i < 0 && act === ta) i = order.findIndex((x) => x._path === focusSeen);
+  const j = i < 0 ? (back ? order.length - 1 : 0) : i + (back ? -1 : 1);
+  if (j >= 0 && j < order.length) { e.preventDefault(); order[j].focus({ preventScroll: true }); return true; }
+  if (trapped()) { e.preventDefault(); order[back ? order.length - 1 : 0].focus({ preventScroll: true }); return true; }
+  // past the end: the browser goes on from the last element (it is where the focus must be for that)
+  if (act === ta || !inTree(act)) order[back ? 0 : order.length - 1].focus({ preventScroll: true });
+  return true;
+}
+
+// the hidden field is the field's own element to a screen reader while it is edited
+function labelField() {
+  const editing = field === 1 || field === 2;
+  const el = editing ? [...els.values()].find((e) => e._path === focusSeen) : null;
+  for (const e of els.values()) if (e._hid && e !== el) { e.removeAttribute('aria-hidden'); e._hid = false; }
+  if (!editing) { ta.setAttribute('aria-hidden', 'true'); ta.removeAttribute('aria-label'); ta.removeAttribute('aria-describedby'); ta.removeAttribute('aria-invalid'); ta.tabIndex = -1; return; }
+  ta.removeAttribute('aria-hidden');
+  ta.tabIndex = -1;
+  ta.setAttribute('aria-label', el ? el._name : '');
+  const target = el && el._desc && els.get(el._desc);
+  if (target) ta.setAttribute('aria-describedby', target.id); else ta.removeAttribute('aria-describedby');
+  if (el && el.getAttribute('aria-invalid')) ta.setAttribute('aria-invalid', 'true'); else ta.removeAttribute('aria-invalid');
+  if (el) { el.setAttribute('aria-hidden', 'true'); el._hid = true; const [x, y, w, h] = el._box; ta.style.cssText = `left:${x}px;top:${y}px;width:${Math.max(w, 2)}px;height:${Math.max(h, 16)}px`; }
+  else if (caretBox) ta.style.cssText = caretBox;
 }
 
 // ---------- media: sound, video, recording and the camera (ui/src/audio.sur, sound.sur, recorder.sur, livecamera.sur) ----------
@@ -662,9 +852,20 @@ function media_(a) {
 // ---------- the system: appearance, focus, the address ----------
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
-const theme = () => push(7, dark.matches ? 1 : 0, calm.matches ? 1 : 0);
-dark.addEventListener('change', theme);
-calm.addEventListener('change', theme);
+const more = matchMedia('(prefers-contrast: more)');
+const forced = matchMedia('(forced-colors: active)');
+// the browser's own text size over its default of 16 px: the app's text scale (page zoom is the
+// canvas getting more or fewer pixels, not this)
+const textScale = () => (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16;
+const hex = (css) => { const m = css.match(/\d+(\.\d+)?/g) || [0, 0, 0]; return '#' + m.slice(0, 3).map((v) => (+v | 0).toString(16).padStart(2, '0')).join(''); };
+const systemColor = (name, prop) => { const d = document.createElement('div'); d.style[prop] = name; document.body.appendChild(d); const c = getComputedStyle(d)[prop]; d.remove(); return hex(c); };
+let sentScale = 0;
+const theme = () => {
+  sentScale = textScale();
+  push(7, dark.matches ? 1 : 0, calm.matches ? 1 : 0, more.matches ? 1 : 0, forced.matches ? 1 : 0, sentScale, 0,
+    forced.matches ? [systemColor('Canvas', 'backgroundColor'), systemColor('CanvasText', 'color'), systemColor('Highlight', 'backgroundColor')].join(' ') : '');
+};
+for (const m of [dark, calm, more, forced]) m.addEventListener('change', theme);
 const life = () => push(8, document.visibilityState === 'hidden' ? 2 : document.hasFocus() ? 0 : 1);
 document.addEventListener('visibilitychange', life);
 addEventListener('focus', life);

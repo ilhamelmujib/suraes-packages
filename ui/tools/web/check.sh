@@ -15,7 +15,7 @@ export SURAES=${SURAES:-suraes}
 rig=${PLAYWRIGHT_DIR:-$here/.rig}
 if [ ! -d "$rig/node_modules/playwright" ]; then
     mkdir -p "$rig"
-    (cd "$rig" && npm init -y >/dev/null && npm install playwright pngjs && npx playwright install chromium firefox webkit)
+    (cd "$rig" && npm init -y >/dev/null && npm install playwright pngjs axe-core && npx playwright install chromium firefox webkit)
 fi
 export PLAYWRIGHT_DIR=$rig
 # a loader that does not parse opens no page at all: say so before the builds, not as a timeout after them
@@ -51,6 +51,15 @@ site() {
     fi
     printf '{"app": "%s", "files": {%s}%s}\n' "$name" "$files" "$extra" > "$d/files.json"
 }
+only=""
+case " $* " in *" --only a11y "*) only=a11y ;; esac
+# the accessibility scenes: a form with every kind of widget, then the two galleries (their pictures are not
+# there: a picture without a label is left out of the tree)
+site a11y web-a11y-check
+site gallery gallery
+site components components-gallery
+site ids web-ids-check
+if [ "$only" != a11y ]; then
 site check web-check
 site api web-api-check ', "lazy": {"/assets/note.txt": "assets/note.txt"}'
 mkdir -p "$sites/api/assets"
@@ -85,6 +94,7 @@ if [ "${WEB_NET:-1}" != 0 ]; then
         (cd "$here/ai-app" && SURAES_ALLOW_NEWER=1 "$SURAES" build --target wasm32-wasi -o "$sites/ai/app.wasm") || exit 1
         sed 's/"net"/"ai"/' "$sites/net/files.json" > "$sites/ai/files.json"
     fi
+fi
 fi
 # with arguments: one run as asked. Without: the three browsers side by side, each with ports, sites and
 # pictures of its own; what they said is printed browser by browser

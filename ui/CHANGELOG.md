@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **The web: a screen reader and the keyboard.** The page's tree for assistive technology has structure now
+  (`Ui.accessTree()`: groups with depth, `main`, headings with levels, lists with the place of each row,
+  tab lists, radio groups, tables, menus, dialogs that are `aria-modal`, navigation, alerts), the right
+  WAI-ARIA role and state for each kind of widget, values that change (`aria-valuenow`, `aria-checked`,
+  `aria-selected`, `aria-expanded`, `aria-current`), elements at their real boxes (also for what is
+  scrolled out of view; a lazy list has the rows it built), and the error under a field as its
+  description (`aria-invalid`, `aria-describedby`). It is made once and changed in place. The keyboard
+  focus of ui and the page's are one: Tab, a screen reader's cursor or a click on an element moves ui's
+  ring (`Ui.focusAt`), and where ui moves it (arrows in tabs and radios, a dialog opening) the page's
+  follows; a dialog, sheet or menu keeps the focus in it and gives it back; Tab leaves the page at either
+  end; a new screen puts the focus on its heading; the hidden `textarea` is the field, named, while it
+  is edited. New: `ui.announceNow` (an assertive live region; `ui.announce` is polite; toasts are said
+  once), `theme.setContrast` and `theme.setForcedColors` (`prefers-contrast: more`, Windows high contrast
+  in a browser), the browser's default font size as ui's text scale, and `Node.role` (an `AccessRole`:
+  `.tab`), `level`, `states` (`[.selected]`), `name`, `readout` for a component that says what it is (the phones and the Mac read `label` as
+  before; the flat `Ui.accessibility()` is the same). `Tabs`, `Segmented`, `RadioGroup`, `Slider`, `Table`,
+  `ListView`, `Menu`, `Dialog`, `ProgressBar`, `Heading`, `Navbar`, `BottomNav`, `Alert` and the rest say
+  their roles. The page's `<div role="application">` is gone (it switched a reader's browse mode off).
+  Checked in Chromium, Firefox and WebKit against the browser's own accessibility tree, with axe-core,
+  and with keys alone (`tools/web/a11y.mjs`); see `web/README.md`, "Accessibility", for what a person with a
+  screen reader still has to judge. A web app has to be built again to get the new loader.
 - **Words are values, not text (breaking).** Every option with a fixed set of words is an enum of the new
   module `words`, passed on by `pkg.ui`, so a wrong word does not compile:
   `Button("Delete", tone=.danger, style=.soft, size=.sm, icon=.trash)`, `Column(align=.center)`,
@@ -36,8 +57,8 @@
   before that elements have no name), and as the accessibility identifier on iOS and macOS. Containers with a
   name and the named parts of a card that is read as one are elements of their own then, and Android keeps its
   elements there between two looks. Looked at with `uiautomator dump` on an Android 16 emulator, names that came
-  later and names after a new activity included, and in the iOS simulator; macOS was only built. The web, Windows
-  and Linux do not tell the names yet. `examples/ids-check` shows them.
+  later and names after a new activity included, and in the iOS simulator; macOS was only built. The web tells them as the
+  elements' `id` (see the accessibility entry); Windows and Linux do not tell the names yet. `examples/ids-check` shows them.
 - Android: text that a service writes into a field (Voice Access, UiAutomator's `setText`) reaches the app; it
   stayed in the view the system sees. Seen with Appium on an emulator only.
 - **The web: the device services.** In a browser `pickFile`, `saveFile` (the Save dialog where there is one,

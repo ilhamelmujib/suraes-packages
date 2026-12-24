@@ -108,7 +108,7 @@ Four levels of evidence are used in all these documents:
 | macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image, ad hoc signed; a minimized window counts as in the background | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had suraes |
 | Linux | simulated | a Wayland window on headless sway in a container (`ui/tools/linux/check.sh`, 25 checks): input, typing, clipboard, scale, dark mode | any real desktop (GNOME, KDE) or machine; an input method, AT-SPI, X11, packages; sound, camera, video |
 | Windows | simulated | a Win32 window under Wine in a container (`ui/tools/windows/check.sh`, 25 checks): input, typing, clipboard, DPI, dark mode | Windows itself; an input method, UI Automation, touch, installers; sound, camera, video |
-| Web | simulated | a canvas page in Playwright's Chromium, Firefox and WebKit (`ui/tools/web/check.sh`, 71 checks), frames equal to the native ones; needs JSPI | a phone browser, a real screen reader; network from apps, storage that lasts, symbol and emoji fonts; sound, camera and video on a phone's browser and with real devices (the checks use fake ones, muted) |
+| Web | simulated | a canvas page in Playwright's Chromium, Firefox and WebKit (`ui/tools/web/check.sh`), frames equal to the native ones, a tree for screen readers with roles, states and shared focus checked against each engine's own accessibility tree, axe-core and keyboard-only runs (`tools/web/a11y.mjs`); needs JSPI | a phone browser, a real screen reader (VoiceOver, NVDA, TalkBack: a script is in `ui/web/README.md`); network from apps, storage that lasts, symbol and emoji fonts; sound, camera and video on a phone's browser and with real devices (the checks use fake ones, muted) |
 
 **A contradiction to settle.** The project's notes record a run on an iPhone 11 on 20 December
 2026 (tap to frame 3.4 to 4.6 ms median, scrolling p95 5.1 ms). `ui/README.md` says the package
@@ -124,7 +124,7 @@ untested. Treat it as one run of an early build, and nothing since. WP-04 replac
 | Gestures, selection, drag and drop | headless | selection, sheet dragging and drag and drop never touched by a finger |
 | Life cycle and resizing | headless | `ui.OnLifecycle`, state kept through resizing; iOS from the scene delegate (WP-13) |
 | Phone services (phase 2 of the roadmap) | written | "to be run on the phones" in the roadmap |
-| Accessibility | simulated in part | VoiceOver, TalkBack and macOS trees exist; no full pass with a screen reader |
+| Accessibility | simulated in part | VoiceOver, TalkBack and macOS trees exist; the web has a structured tree, shared focus, live regions, contrast and forced-colours themes, checked by machine in three browsers; no full pass with a screen reader on any platform |
 | Packaging for the stores | written, headless | `.ipa`, privacy manifest, icon catalog, upload command (headless); the `.aab` built, checked and run on an emulator from its own APKs; nothing sent to a store (section 4) |
 | Crash reports | simulated | `ui.onCrash` and `app symbolicate`; not on a phone (WP-08) |
 | CI for mobile targets | in CI in part | `.ci/mobile.sh` passes on a Mac; in `.github/workflows/mobile.yml` the Android job passed, the macOS jobs waited for a machine (23 December 2026) |
