@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `Pressable(isOn:)`: a control of your own that turns something on and off is told to screen readers as a
+  switch with its state. On Android switches and checkboxes are a `Switch` and a `CheckBox` to the system now
+  (they were buttons with the state in their name), so TalkBack says what they are; not heard with TalkBack.
+- **Names for UI tests.** `TestId(child, "SendButton")` gives a node a name that people never see or hear, and
+  `ui.showTestIds()` (for a build that tests drive) tells the system those names: as the `resource-id` that
+  UiAutomator reads on Android, with no Java code and no resources made at build time (Android 11 and later;
+  before that elements have no name), and as the accessibility identifier on iOS and macOS. Containers with a
+  name and the named parts of a card that is read as one are elements of their own then, and Android keeps its
+  elements there between two looks. Looked at with `uiautomator dump` on an Android 16 emulator, names that came
+  later and names after a new activity included, and in the iOS simulator; macOS was only built. The web, Windows
+  and Linux do not tell the names yet. `examples/ids-check` shows them.
 - **The web: the device services.** In a browser `pickFile`, `saveFile` (the Save dialog where there is one,
   else a download), `pickPhoto` (a JPEG at `maxSize`), `share`, `locate`, `permission` and `askPermission`
   (location, camera, microphone, notifications; a refusal is `blocked`), `notify` and `cancelNotification`
