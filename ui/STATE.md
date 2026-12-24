@@ -1,7 +1,11 @@
 # State in a ui app
 
 How an app made with [`ui`](README.md) keeps what it knows, and where each piece goes. This is
-the standard for apps in suraes: the packages, the examples and the templates follow it.
+the standard for apps in suraes: every new project, example and template follows it.
+
+In a few words: **each screen is MVI** (`Intent` → `reduce` → `State`, and work as an `Effect`), **the layers
+follow Clean Architecture** (`app → feature → domain ← data → core`), and **data that screens share has one
+source**, the repository, which tells every screen when something changed.
 
 There is one rule, and three ways to write a screen. Start with the first, and move on only when
 the screen asks for it:
@@ -299,6 +303,47 @@ fun typingWaits() {
 }
 ```
 
+## What several screens show
+
+A story is on Home, on its author's profile and in a search. Each of those screens has its own list, so a
+story that is edited on one would be old on the others. A callback from each screen to each other one
+does not hold: the next screen is forgotten.
+
+The repository is the one that knows. It makes the change, so it says so, once, and every screen that shows
+the thing follows:
+
+```
+repository ── writes down ──▶ log ── ui.changes ──▶ store.follow ──▶ .storyChanged(c) ──▶ reduce
+```
+
+1. **What can change is an enum in `domain`,** with what it does to a value:
+   `enum StoryChange { edited(Story), deleted(id: String), commented(id: String, by: Int) }`.
+2. **The repository writes a change down when the server has agreed to it,** in a log that all repositories
+   share. They run off the UI thread, so the log is a list in a `Mutex`.
+3. **The app makes one `Changes` from the log** and delivers it after each piece of work. A screen hears of
+   a change before it hears that its own request is done:
+
+   ```suraes
+   let changes = ui.changes({ log.take() })
+   let work = ui.work({ changes.deliver() })
+   ```
+4. **A screen that shows the thing follows,** and stops by itself when its store is closed:
+
+   ```suraes
+   store.follow(changes) { c -> .storyChanged(c) }
+   ```
+5. **`reduce` puts it into the state,** like anything else that happens. It is pure, so a test sends the
+   intent and looks: which page is on show when the story before it goes is a rule of that screen.
+
+Pages that are on their way while something changes may still have the old value: the repository asks the log
+where it is before the request, and puts what came after into the answer. Counts are left out there, since
+the server may have counted already.
+
+What a person does and should see at once (a like) is put on the screen before the answer, and taken back
+when the server refuses. That belongs in one shared object for all screens, not in each of them.
+
+This is for what more than one screen shows. A form has no need of it.
+
 ## Rules for intents, effects and state
 
 1. **An intent is something that happened, not a value to set:** `retryPressed`, `typed(words)`,
@@ -374,6 +419,7 @@ each call. [voice-feed](../examples/voice-feed) has these layers but for `domain
 - [ ] What is fetched is a `Load`, and the view shows all four: nothing yet, loading, there, failed
       with a way to try again. An empty list says so.
 - [ ] A slow answer cannot land on a newer one (`latest`), and nothing is heard after `close`.
+- [ ] What other screens show too is followed (`store.follow`), and changed by its repository alone.
 - [ ] `reduce` has a test for each intent that decides something, and for a failure.
 - [ ] One test goes through the screen itself (`Ui.make`, `tap`).
 
@@ -401,6 +447,10 @@ None of this is new, and `ui` did not invent it.
 - **Effects as values, and dropping the one before,** is how
   [The Composable Architecture](https://github.com/pointfreeco/swift-composable-architecture) does it
   (`cancellable(id:cancelInFlight:)`). It also warns against sending an intent for every frame.
+- **One source that tells the screens** is the repository of
+  [Android's guide](https://developer.android.com/topic/architecture/data-layer), where a screen collects a
+  stream. The other way, a cache of every object by its id (Apollo, Relay), makes the state of a screen a list of
+  ids, and a `reduce` then no longer sees what it decides about.
 - **Intents are events, not setters,** and `reduce` minds the state it is in: the
   [Redux style guide](https://redux.js.org/style-guide).
 - **No one-off events to the view:** [Android's guide](https://developer.android.com/topic/architecture/ui-layer/events).
