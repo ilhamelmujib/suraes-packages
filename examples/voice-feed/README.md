@@ -49,11 +49,14 @@ exactly these and to the phone's app, and their origins may call the server. For
 `server`.
 
 Checked on 24 December 2026 in Playwright's Chromium, Firefox and WebKit: signing in as one of the demo's
-people, the feed, and signing in again after a reload. Not tried in a browser: Google's own
-sign-in page, recording, the camera, publishing and live comments. What differs from a phone:
+people, the feed, and signing in again after a reload; and in Chrome on an Android phone: signing in, the
+feed, a voice note, likes, writing a comment and one that arrives live. Not tried in a browser: Google's
+own sign-in page, recording, the camera and publishing. What differs from a phone:
 
 - A page has no safe place for a secret, so a reload asks to sign in again.
 - The gallery grid is empty: a browser has no photo library to list.
+- A browser can set no header on a WebSocket, so on every platform the session goes with the subprotocols the
+  live line offers (`liveOffer` in `core/contract`), not into the address, which servers write to their logs.
 
 ## How it is built
 
