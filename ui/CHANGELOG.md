@@ -8,6 +8,8 @@
 - `Pressable(onDoubleTapAt:)`: a double tap that is told where it was, from the top left of the view.
 - `Unspoken(child, on:)`: a part that screen readers and the keyboard's focus pass by, such as the page
   under one that covers it.
+- `HoldPicker(onOpen:)`: told when its bar opens and closes, so that what plays behind it can wait.
+- `TapArea(label:)`: an empty area with a label is read by screen readers as a button.
 - A drag past the end of a view goes on to what is around it: past the last (or first) of `Pages` to a
   `Draggable(axis: "x")`, and past the end of a long text to the `VerticalPages` it is in. A wheel does
   the last too, once it has rested: the glide to the end turns no page.
