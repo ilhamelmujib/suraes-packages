@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **The web: WebSocket.** The `websocket` package works in a browser through the page's own `WebSocket`
+  (`ws_*` host calls in `web/loader.js`): connect, send and receive text and binary messages, close
+  codes, subprotocols, several sockets, an HTTP request while one is open. A browser cannot set handshake
+  headers or send pings, and says so; `Live` waits for tasks on a browser build. A program that keeps its
+  screen alive while it waits (the yield hook) tells the page, which then answers a wait for a socket at
+  once. See the package's README.
+
 - `KeyShortcut` knows "backspace" and "delete" (Windows codes not run on Windows).
 - **The web: the network.** `http.get`/`post`/`request` and `std.httpclient` work in a browser through `fetch`
   (needs a compiler whose std has the browser's http, `docs/web-host.md` there; CORS, cookies and headers as

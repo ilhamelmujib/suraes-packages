@@ -105,13 +105,7 @@ must not touch signals, as on any platform.
 
 ## What does not work yet
 
-**WebSocket** (the `websocket` package) does not work yet: it frames RFC 6455 over `std.net` sockets, which
-a browser has not. The page's own `WebSocket` can carry it with a contract of the same shape as the
-network's (`ws_open(url, protocols) -> handle`, `ws_state`, `ws_send(kind, bytes)`, `ws_recv(into) -> n`
-or -2 for none yet, `ws_wait`, `ws_close(code, reason)`), and `WebSocket` would hold a handle in place of
-a `net.Conn` (its `conn` field is not optional today) and send and receive whole messages through it;
-`Live` (reconnecting) needs a task that waits for the connection, which a browser build cannot run
-beside the loop (see the frames paragraph above). That is a change to the package, not to ui.
+**WebSocket** (the `websocket` package) works through the page's own `WebSocket`; see its README ("In a browser"). Reading goes from a timer with `receive(timeout=0.0)`; the reconnecting `Live` waits for tasks on a browser build.
 
 See the table in `docs/multiplatform/work-packages.md` (WP-20): camera, audio and
 video, notifications, file pickers, and fonts for emoji, Chinese, Japanese and Korean (too big to

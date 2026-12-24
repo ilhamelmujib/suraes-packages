@@ -61,6 +61,13 @@ if [ "${WEB_NET:-1}" != 0 ]; then
     site net web-net-check
     # a real package against the fake endpoint: the openai client reading a chat stream (the package is
     # pinned to an older suraes, hence SURAES_ALLOW_NEWER)
+    # the websocket package against a server written by hand in the rig (wsserver.mjs)
+    if [ -d "$ui/../websocket" ]; then
+        mkdir -p "$sites/ws"
+        cp -R "$sites/net/." "$sites/ws/"
+        (cd "$here/ws-app" && SURAES_ALLOW_NEWER=1 "$SURAES" build --target wasm32-wasi -o "$sites/ws/app.wasm") || exit 1
+        sed 's/"net"/"ws"/' "$sites/net/files.json" > "$sites/ws/files.json"
+    fi
     if [ -d "$ui/../openai" ]; then
         cp -R "$sites/net/." "$sites/ai/" 2>/dev/null || { mkdir -p "$sites/ai" && cp -R "$sites/net/." "$sites/ai/"; }
         (cd "$here/ai-app" && SURAES_ALLOW_NEWER=1 "$SURAES" build --target wasm32-wasi -o "$sites/ai/app.wasm") || exit 1

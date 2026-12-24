@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **In a browser** (a `wasm32-wasi` program run by a page, such as a `ui` app on the web): `connect` opens
+  the page's own `WebSocket`; `send`, `sendBytes`, `receive` (also `receive(timeout=0.0)` to look without
+  waiting), `close`, `isOpen`, `closeCode`, `closeReason` and `subprotocol` work with the API they have.
+  What a browser cannot do fails with a clear error: handshake `headers` (and so `Live.setHeaders`),
+  `tlsInsecure` and `tlsRoots`, `ping`, and close codes other than 1000 and 3000 to 4999. `close` does not
+  wait for the server's close frame (`wait` is ignored): the answer comes through `receive`.
+  `maxMessage` is not enforced. `live()` needs a task of its own, which a browser build does not have yet:
+  it sends `.waiting` with that reason and `.closed`. See the README.
+- `WebSocket.conn` is optional inside the package (a socket of the page has none); the native code is as
+  it was.
+
 ## 0.3.0
 
 Works with suraes 0.4 to 0.7 (`suraes = ">=0.4, <0.8"`).

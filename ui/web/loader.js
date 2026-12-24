@@ -16,7 +16,7 @@ const tree = document.getElementById('tree');
 let mem, buf = 0, half = 0, ready = false;
 const u8 = () => new Uint8Array(mem.buffer);
 const dv = () => new DataView(mem.buffer);
-const text = (p, n) => dec.decode(new Uint8Array(mem.buffer, p, n));
+const text = (p, n) => dec.decode(new Uint8Array(mem.buffer, p >>> 0, n));
 
 // ---------- files: a file system in memory ----------
 const files = new Map();
@@ -149,7 +149,7 @@ function flush() {
     view.setUint32(at, type, true);
     view.setUint32(at + 4, bytes.length, true);
     [a, b, c, d, e, f].forEach((v, i) => view.setFloat64(at + 8 + 8 * i, v, true));
-    u8().set(bytes, at + 56);
+    u8().set(bytes, (at + 56) >>> 0);
     at += size;
   }
   return at - buf;
@@ -174,7 +174,7 @@ function wait(mode, ms) {
 const reqs = new Map();
 let nextReq = 1;
 const NETWORK = 'network error (the server cannot be reached, the name is unknown, or the browser did not let this page read the answer: CORS, mixed content)';
-const give = (s, p, cap) => { const b = enc.encode(s); if (b.length <= cap) u8().set(b, p); return b.length; };
+const give = (s, p, cap) => { const b = enc.encode(s); if (b.length <= cap) u8().set(b, p >>> 0); return b.length; };
 function httpStart(method, url, lines, body, ms, flags) {
   const r = { q: [], head: null, done: false, err: '', waiters: [], ctl: new AbortController(), timer: 0 };
   const poke = () => { const w = r.waiters; r.waiters = []; w.forEach((f) => f()); };
@@ -199,13 +199,56 @@ function httpStart(method, url, lines, body, ms, flags) {
   return nextReq++;
 }
 
+// ---------- WebSocket: the page's own, for the websocket package (contract: docs/web-host.md `ws_*`) ----------
+// A socket is a handle; its news (open, a message, close, a failure) come as events the app asks for:
+// `ws_state`, `ws_recv` (the next whole message, text or binary), and `ws_wait` for the next news.
+const socks = new Map();
+let nextSock = 1, pumped = false;
+function wsOpen(url, protocols) {
+  const r = { q: [], state: 0, code: 0, reason: '', err: '', sub: '', waiters: [], ws: null };
+  const poke = () => { const w = r.waiters; r.waiters = []; w.forEach((f) => f()); };
+  try { r.ws = protocols.length ? new WebSocket(url, protocols) : new WebSocket(url); } catch (e) { return -1; }
+  r.ws.binaryType = 'arraybuffer';
+  // WebKit closes a socket to a port it blocks without an event: look once it has had its chance
+  const look = () => { if (r.state !== 0) return; if (r.ws.readyState === 3) { r.state = -1; r.err = r.err || 'the browser closed the socket at once (a port it does not allow?)'; poke(); } else setTimeout(look, 100); };
+  setTimeout(look, 50);
+  r.ws.onopen = () => { r.state = 1; r.sub = r.ws.protocol; poke(); };
+  r.ws.onmessage = (e) => { r.q.push(typeof e.data === 'string' ? [0, enc.encode(e.data)] : [1, new Uint8Array(e.data)]); poke(); };
+  r.ws.onerror = () => { r.err = 'the browser could not keep the connection (the server is not there, refused the handshake or the subprotocol, or the page is https and the URL ws://)'; poke(); };
+  r.ws.onclose = (e) => { r.state = r.state ? 2 : -1; r.code = e.code; r.reason = e.reason; poke(); };
+  socks.set(nextSock, r);
+  return nextSock++;
+}
+
+// ---------- tasks (docs/web-host.md): each runs on a stack of its own, which JavaScript Promise Integration leaves at a wait ----------
+// A program of a compiler with tasks imports `task_start` (the host starts `sr_wasm_task_run` for stack
+// `s` on a stack of its own, once the caller waits), `task_wait` and `task_wake`; others never call them.
+let runTask = null, ended = null, endTasks;
+const taskWaits = new Map(); // stack -> what ends its wait
+const failedTasks = new Promise((_, no) => { endTasks = no; });
+failedTasks.catch(() => {});
+const endAll = (e) => { if (!ended) { ended = e; endTasks(e); } }; // after a trap or an exit nothing goes on
+let turn = performance.now();
+const later = (f, ms) => setTimeout(() => { turn = performance.now(); f(); }, ms);
+const taskWait = (s, ms) => new Promise((ok) => {
+  s >>>= 0;
+  let timer;
+  const go = () => { if (!ended) ok(0); };
+  taskWaits.set(s, () => {
+    taskWaits.delete(s); clearTimeout(timer);
+    // tasks that wake each other all the time must not keep timers and painting from running
+    if (performance.now() - turn > 10) later(go, 0); else go();
+  });
+  if (ms >= 0) timer = later(() => { taskWaits.delete(s); go(); }, Math.min(ms, 2 ** 31 - 1));
+});
+
 // ---------- the screen ----------
 let image = null, imageKey = '';
 function present(p, pw, ph, x, y, w, h) {
   if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
   const key = `${mem.buffer.byteLength}/${p}/${pw}/${ph}`;
   if (key !== imageKey) {
-    image = new ImageData(new Uint8ClampedArray(mem.buffer, p, pw * ph * 4), pw, ph);
+    image = new ImageData(new Uint8ClampedArray(mem.buffer, p >>> 0, pw * ph * 4), pw, ph);
     imageKey = key;
   }
   ctx.putImageData(image, 0, 0, x, y, w, h);
@@ -329,16 +372,17 @@ function call(op, p, n) {
     case 16: out = [matchMedia('(prefers-color-scheme: dark)').matches ? 1 : 0, matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0, /Mac|iPhone|iPad/.test(navigator.platform) ? 1 : 0, location.hash.slice(1)].join(' '); break;
     case 17: download(a[0], a[1], p + enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length, n - enc.encode(a[0] + '\u001f' + a[1] + '\u001f').length); break;
     case 18: console.log(s); break;
+    case 19: pumped = s === '1'; break;
     default: return -1;
   }
   const bytes = enc.encode(out);
   const room = Math.min(bytes.length, half);
-  u8().set(bytes.subarray(0, room), buf + half);
+  u8().set(bytes.subarray(0, room), (buf + half) >>> 0);
   return room;
 }
 function download(name, type, p, n) {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([u8().slice(p, p + n)], { type }));
+  a.href = URL.createObjectURL(new Blob([u8().slice(p >>> 0, (p >>> 0) + n)], { type }));
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -404,21 +448,21 @@ addEventListener('offline', () => push(10, 0));
 const ERR = { acces: 2, badf: 8, exist: 20, inval: 28, noent: 44, notdir: 54, notsup: NOTSUP };
 class Exit extends Error { constructor(code) { super(`exit ${code}`); this.code = code; } }
 function wasi(args, env) {
-  const strings = (list, ptrs, b) => { let p = b; list.forEach((s, i) => { dv().setUint32(ptrs + 4 * i, p, true); const e = enc.encode(s + '\0'); u8().set(e, p); p += e.length; }); return 0; };
-  const sizes = (list, c, s) => { dv().setUint32(c, list.length, true); dv().setUint32(s, list.reduce((n, x) => n + enc.encode(x).length + 1, 0), true); return 0; };
+  const strings = (list, ptrs, b) => { let p = b; list.forEach((s, i) => { dv().setUint32((ptrs + 4 * i) >>> 0, p, true); const e = enc.encode(s + '\0'); u8().set(e, p >>> 0); p += e.length; }); return 0; };
+  const sizes = (list, c, s) => { dv().setUint32(c >>> 0, list.length, true); dv().setUint32(s >>> 0, list.reduce((n, x) => n + enc.encode(x).length + 1, 0), true); return 0; };
   const stat = (p) => dirs.has(p) ? { dir: true, size: 0 } : files.has(p) ? { dir: false, size: files.get(p).length } : null;
   const lineBuf = ['', ''];
   return {
     args_sizes_get: (c, s) => sizes(args, c, s), args_get: (p, b) => strings(args, p, b),
     environ_sizes_get: (c, s) => sizes(env, c, s), environ_get: (p, b) => strings(env, p, b),
-    proc_exit: (code) => { throw new Exit(code); },
-    clock_time_get: (id, _p, out) => { dv().setBigUint64(out, BigInt(Math.round((id === 0 ? Date.now() : performance.now()) * 1e6)), true); return 0; },
-    random_get: (p, n) => { crypto.getRandomValues(u8().subarray(p, p + n)); return 0; },
+    proc_exit: (code) => { const e = new Exit(code); endAll(e); throw e; },
+    clock_time_get: (id, _p, out) => { dv().setBigUint64(out >>> 0, BigInt(Math.round((id === 0 ? Date.now() : performance.now()) * 1e6)), true); return 0; },
+    random_get: (p, n) => { crypto.getRandomValues(u8().subarray(p >>> 0, (p >>> 0) + n)); return 0; },
     fd_write: (fd, iovs, n, written) => {
       let total = 0;
       for (let i = 0; i < n; i++) {
-        const p = dv().getUint32(iovs + 8 * i, true), len = dv().getUint32(iovs + 8 * i + 4, true);
-        const bytes = u8().slice(p, p + len);
+        const p = dv().getUint32((iovs + 8 * i) >>> 0, true), len = dv().getUint32((iovs + 8 * i + 4) >>> 0, true);
+        const bytes = u8().slice(p >>> 0, (p >>> 0) + len);
         if (fd === 1 || fd === 2) {
           lineBuf[fd - 1] += dec.decode(bytes, { stream: true });
           const lines = lineBuf[fd - 1].split('\n');
@@ -433,19 +477,19 @@ function wasi(args, env) {
         }
         total += len;
       }
-      dv().setUint32(written, total, true);
+      dv().setUint32(written >>> 0, total, true);
       return 0;
     },
     fd_read: (fd, iovs, n, nread) => {
       const f = fds.get(fd);
       let total = 0;
       for (let i = 0; i < n && f && !f.dir; i++) {
-        const p = dv().getUint32(iovs + 8 * i, true), len = dv().getUint32(iovs + 8 * i + 4, true);
+        const p = dv().getUint32((iovs + 8 * i) >>> 0, true), len = dv().getUint32((iovs + 8 * i + 4) >>> 0, true);
         const chunk = (files.get(f.path) ?? new Uint8Array()).subarray(f.pos, f.pos + len);
-        u8().set(chunk, p); f.pos += chunk.length; total += chunk.length;
+        u8().set(chunk, p >>> 0); f.pos += chunk.length; total += chunk.length;
         if (chunk.length < len) break;
       }
-      dv().setUint32(nread, total, true);
+      dv().setUint32(nread >>> 0, total, true);
       return fd === 0 || (f && !f.dir) ? 0 : ERR.badf;
     },
     fd_close: (fd) => (fds.delete(fd) ? 0 : ERR.badf),
@@ -455,7 +499,7 @@ function wasi(args, env) {
       if (!f || f.dir) return ERR.badf;
       const at = (whence === 0 ? 0 : whence === 1 ? f.pos : (files.get(f.path) ?? []).length) + Number(off);
       if (at < 0) return ERR.inval;
-      f.pos = at; dv().setBigUint64(out, BigInt(at), true);
+      f.pos = at; dv().setBigUint64(out >>> 0, BigInt(at), true);
       return 0;
     },
     fd_filestat_set_size: (fd, size) => {
@@ -477,7 +521,7 @@ function wasi(args, env) {
       else if (oflags & 8 && !st.dir) { files.set(at, new Uint8Array()); touch(at); }
       const fd = nextFd++;
       fds.set(fd, { path: at, dir: dirs.has(at), pos: fdflags & 1 ? files.get(at)?.length ?? 0 : 0 });
-      dv().setUint32(out, fd, true);
+      dv().setUint32(out >>> 0, fd, true);
       return 0;
     },
     path_create_directory: (dirfd, p, n) => {
@@ -498,8 +542,8 @@ function wasi(args, env) {
     path_filestat_get: (dirfd, _f, p, n, out) => {
       const at = path(dirfd, p, n), st = at && stat(at);
       if (!st) return ERR.noent;
-      u8().fill(0, out, out + 64);
-      dv().setUint8(out + 16, st.dir ? 3 : 4); dv().setBigUint64(out + 32, BigInt(st.size), true);
+      u8().fill(0, out >>> 0, (out >>> 0) + 64);
+      dv().setUint8((out + 16) >>> 0, st.dir ? 3 : 4); dv().setBigUint64((out + 32) >>> 0, BigInt(st.size), true);
       return 0;
     },
     fd_readdir: (fd, b, len, cookie, used) => {
@@ -513,9 +557,9 @@ function wasi(args, env) {
         v.setBigUint64(0, BigInt(i + 1), true); v.setUint32(16, name.length, true);
         v.setUint8(20, dirs.has(prefix + names[i]) ? 3 : 4); entry.set(name, 24);
         const k = Math.min(entry.length, len - at);
-        u8().set(entry.subarray(0, k), b + at); at += k;
+        u8().set(entry.subarray(0, k), (b + at) >>> 0); at += k;
       }
-      dv().setUint32(used, at, true);
+      dv().setUint32(used >>> 0, at, true);
       return 0;
     },
   };
@@ -589,21 +633,50 @@ async function start() {
   });
   const math = { fmod: (a, b) => a % b, ln: Math.log, round: (x) => (x < 0 ? -Math.round(-x) : Math.round(x)), fmin: Math.min, fmax: Math.max };
   const host = {
-    fmt_f64: (mode, prec, v, b, cap) => { const e = enc.encode(formatFloat(mode, prec, v)); if (cap > 0) { const k = Math.min(e.length, cap - 1); u8().set(e.subarray(0, k), b); u8()[b + k] = 0; } return e.length; },
+    fmt_f64: (mode, prec, v, b, cap) => { const e = enc.encode(formatFloat(mode, prec, v)); if (cap > 0) { const k = Math.min(e.length, cap - 1); u8().set(e.subarray(0, k), b >>> 0); u8()[b + k] = 0; } return e.length; },
     parse_f64: (p, n) => { const s = text(p, n).trim(); const m = /^([+-]?)(inf|infinity|nan)$/i.exec(s); if (m) return m[2].toLowerCase() === 'nan' ? NaN : m[1] === '-' ? -Infinity : Infinity; const v = Number(s); return Number.isNaN(v) ? parseFloat(s) : v; },
     web_init: (p, n) => { buf = p; half = n >> 1; ready = true; },
     web_wait: new WebAssembly.Suspending(wait),
     // set by the program for a compiler whose runtime has no yield hook: nothing to do
     sr_wasm_set_yield: () => {},
-    http_start: (m, ml, u, ul, hs, hl, b, bl, ms, flags) => httpStart(text(m, ml), text(u, ul), text(hs, hl), u8().slice(b, b + bl), ms, flags),
+    // started once the caller waits (V8 keeps a piece of stack for each one started inside a call)
+    task_start: new WebAssembly.Suspending(async (s) => {
+      if (s === 0) return 1;
+      await null;
+      if (ended) return new Promise(() => {});
+      runTask(BigInt(s >>> 0)).catch((e) => endAll(e));
+      return 1;
+    }),
+    task_wait: new WebAssembly.Suspending(taskWait),
+    task_wake: (s) => taskWaits.get(s >>> 0)?.(),
+    http_start: (m, ml, u, ul, hs, hl, b, bl, ms, flags) => httpStart(text(m, ml), text(u, ul), text(hs, hl), u8().slice(b >>> 0, (b >>> 0) + bl), ms, flags),
     http_status: (h) => { const r = reqs.get(h); return r ? (r.head ? r.head.status : r.err ? -1 : 0) : -1; },
     http_headers: (h, p, cap) => give(reqs.get(h)?.head?.lines ?? '', p, cap),
     http_chunk: (h, p, cap) => {
       const r = reqs.get(h);
       if (!r) return -1;
-      if (r.q.length) { const c = r.q[0], n = Math.min(c.length, cap); u8().set(c.subarray(0, n), p); n < c.length ? r.q[0] = c.subarray(n) : r.q.shift(); return n; }
+      if (r.q.length) { const c = r.q[0], n = Math.min(c.length, cap); u8().set(c.subarray(0, n), p >>> 0); n < c.length ? r.q[0] = c.subarray(n) : r.q.shift(); return n; }
       return r.err ? -1 : r.done ? 0 : -2;
     },
+    ws_open: (u, ul, p, pl) => wsOpen(text(u, ul), pl ? text(p, pl).split(',') : []),
+    ws_state: (h) => socks.get(h)?.state ?? -1,
+    ws_send: (h, kind, p, n) => { const r = socks.get(h); if (!r || r.state !== 1) return -1; r.ws.send(kind ? u8().slice(p >>> 0, (p >>> 0) + n) : text(p, n)); return 0; },
+    ws_recv: (h, p, cap, meta) => {
+      const r = socks.get(h);
+      if (!r) return -1;
+      if (!r.q.length) return r.state === 1 || r.state === 0 ? -2 : -1;
+      const [kind, b] = r.q[0];
+      if (b.length > cap) return b.length;
+      r.q.shift(); u8().set(b, p >>> 0); dv().setUint32(meta >>> 0, kind, true);
+      return b.length;
+    },
+    // a program that keeps its screen alive while it waits (the yield hook) asks only for a look; else it waits
+    ws_wait: new WebAssembly.Suspending((h) => new Promise((ok) => { const r = socks.get(h); r && !pumped ? r.waiters.push(ok) : ok(); })),
+    ws_close: (h, code, p, n) => { const r = socks.get(h); if (r && r.state < 2) { try { r.ws.close(code, text(p, n)); } catch (e) { r.err = String(e); } } },
+    ws_code: (h) => socks.get(h)?.code ?? 0,
+    ws_info: (h, what, p, cap) => { const r = socks.get(h); return give(!r ? '' : what === 0 ? r.sub : what === 1 ? r.reason : r.err, p, cap); },
+    ws_buffered: (h) => socks.get(h)?.ws.bufferedAmount ?? 0,
+    ws_release: (h) => { const r = socks.get(h); if (r) { try { r.ws.close(); } catch (e) { /* closed */ } socks.delete(h); } },
     http_wait: new WebAssembly.Suspending((h) => new Promise((ok) => { const r = reqs.get(h); r ? r.waiters.push(ok) : ok(); })),
     http_close: (h) => { const r = reqs.get(h); if (r) { clearTimeout(r.timer); r.ctl.abort(); reqs.delete(h); } },
     http_error: (h, p, cap) => give(reqs.get(h)?.err || NETWORK, p, cap),
@@ -620,8 +693,11 @@ async function start() {
   theme();
   life();
   try {
-    await WebAssembly.promising(instance.exports._start)();
+    if (instance.exports.sr_wasm_task_run) runTask = WebAssembly.promising(instance.exports.sr_wasm_task_run);
+    await Promise.race([WebAssembly.promising(instance.exports._start)(), failedTasks]);
   } catch (e) {
+    // what the program wrote before it stopped
+    try { instance.exports.sr_wasm_flush?.(); } catch (x) { /* it stopped while it wrote */ }
     if (!(e instanceof Exit && e.code === 0)) fail(`The app stopped: ${e instanceof Exit ? 'exit ' + e.code : e.stack || e}`);
   }
 }

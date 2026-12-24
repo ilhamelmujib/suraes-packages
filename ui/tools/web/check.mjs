@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from './serve.mjs';
 import { netServer } from './netserver.mjs';
+import { wsServer } from './wsserver.mjs';
 
 const require = createRequire(path.join(process.env.PLAYWRIGHT_DIR || '.', 'x.js'));
 const playwright = require('playwright');
@@ -424,6 +425,54 @@ async function main() {
         note(name, 'network: the server saw no cookie and the requests it should have', ns.log.includes('POST /echo') && ns.log.filter((l) => l === 'GET /json').length >= 1, ns.log.length + ' requests');
         await ctx.close();
         ns.close();
+      }
+      // 14. WebSocket from an app: the websocket package's client over the page's own WebSocket
+      if (has('ws') && process.env.WEB_NET !== '0') {
+        const ns = await netServer(8210);
+        const wss = await wsServer(8220);
+        const { ctx, page } = await open(browser, `${base}/ws/`, { dpr: 1, height: 900 });
+        const read = () => page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).filter((t) => /^(status|ticks|a:|b:)/.test(t)).join(' | '));
+        const press = async (label, ms = 600) => { await page.getByRole('button', { name: label, exact: true }).dispatchEvent('click'); await wait(ms); return read(); };
+        const has = (t, re) => re.test(t);
+        // presses and waits (the connection jobs run one after the other) until the page shows `re`
+        const pressUntil = async (label, re, max = 12000) => { await page.getByRole('button', { name: label, exact: true }).dispatchEvent('click'); let r = await read(); for (let w = 0; w < max && !re.test(r); w += 200) { await wait(200); r = await read(); } return r; };
+        let t = await press('Connect');
+        note(name, 'websocket: connect', has(t, /status: connected a/), '');
+        await press('Send text'); await press('Send emoji');
+        t = await press('Send 1 MB', 1500);
+        note(name, 'websocket: text, text with emoji and a 1 MB binary message come back whole', has(t, /a: hello/) && has(t, /a: héllo 😀 世界/) && has(t, /a: binary 1048576/), t.slice(0, 120));
+        t = await press('Ping');
+        note(name, 'websocket: a ping is refused with a clear text', has(t, /status: ping: websocket: protocol error: a browser cannot send a ping/), t.slice(0, 110));
+        await press('Connect b'); await press('Send b'); t = await press('Send text');
+        note(name, 'websocket: two sockets are open at once and each gets its own messages', has(t, /b: from b/) && (t.match(/a: hello/g) || []).length === 2, t.slice(0, 150));
+        t = await press('Http', 900);
+        const httpOk = has(t, /status: http: 200/);
+        t = await press('Send b');
+        note(name, 'websocket: an HTTP request while sockets are open, and they go on', httpOk && (t.match(/b: from b/g) || []).length === 2, `${httpOk}`);
+        await page.evaluate(() => { window.__frames.length = 0; });
+        await press('Stream', 900);
+        const frames = await page.evaluate(() => window.__frames.length);
+        t = await read();
+        note(name, 'websocket: messages arrive while the screen moves (12 ticks, frames keep coming)', has(t, /a: tick 11/) && frames >= 12, `${frames} frames in 0.9 s`);
+        t = await press('Server close', 900);
+        note(name, 'websocket: the server closes with a code and a reason, the app shows them', has(t, /status: a closed 4001 bye/), t.slice(0, 80));
+        await pressUntil('Connect', /status: connected a/); t = await pressUntil('Close', /status: a closed 1000/);
+        note(name, 'websocket: the client closes with a code and a reason', has(t, /status: a closed 1000 done/), t.slice(0, 80));
+        await pressUntil('Connect', /status: connected a/); t = await press('Bad close');
+        note(name, 'websocket: a close code a browser cannot send is refused with a clear text', has(t, /status: close: websocket: protocol error: a browser sends only the close code 1000 or 3000 to 4999, not 1001/), t.slice(0, 120));
+        t = await pressUntil('Refused', /status: error: websocket: cannot connect: localhost:8220: /);
+        note(name, 'websocket: a refused handshake is an error the app shows', has(t, /status: error: websocket: cannot connect: localhost:8220: /), t.slice(0, 120));
+        t = await pressUntil('No server', /status: error: websocket: cannot connect: localhost:9: /);
+        note(name, 'websocket: no server is an error the app shows', has(t, /status: error: websocket: cannot connect: localhost:9: /), t.slice(0, 120));
+        t = await pressUntil('Headers', /a browser cannot set headers/);
+        note(name, 'websocket: handshake headers are refused with a clear text', has(t, /a browser cannot set headers on a WebSocket handshake/), t.slice(0, 120));
+        t = await pressUntil('Subprotocol', /status: subprotocol: chat/);
+        note(name, 'websocket: a subprotocol is offered and chosen', has(t, /status: subprotocol: chat/) && wss.log.some((l) => l === '/sub chat'), t.slice(0, 60));
+        t = await pressUntil('Live', /status: live: /);
+        note(name, 'websocket: Live (reconnecting) says it needs tasks, which come later (turn this scene on then: reconnect after the server drops)', has(t, /status: live: waiting: a reconnecting connection needs a task of its own/), t.slice(0, 100));
+        await ctx.close();
+        wss.close(); ns.close();
+        for (const s of wss.sockets) s.destroy();
       }
       // 13. a real client package (openai) reads a chat stream from the fake endpoint, the screen moving meanwhile
       if (has('ai') && process.env.WEB_NET !== '0') {

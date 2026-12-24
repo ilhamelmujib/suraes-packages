@@ -138,6 +138,29 @@ server chooses none of them: pass the ones you speak in `protocols=`.
 | `live.send(text)`, `live.sendBytes(data)`, `live.sendMessage(m)`, `live.queued()` | send now or queue |
 | `live.status()`, `live.retryNow()`, `live.setHeaders(h)`, `live.close()` | |
 
+## In a browser
+
+In a `wasm32-wasi` program run by a page (a `ui` app on the web, see `ui/web/README.md`) a connection is
+the page's own `WebSocket`: the browser does the framing, the TLS and the pings. The calls are the same,
+and what a browser cannot do fails with a message that says so, never silently differently:
+
+| | in a browser |
+|---|---|
+| `connect(url, protocols, timeout)` | waits for the handshake (a refused handshake, no server, `ws://` from an `https://` page: an error with the browser's reason) |
+| `connect(headers: ...)` | error: a browser cannot set headers on a handshake (put what they carry in the URL, a subprotocol or the first message) |
+| `tlsInsecure`, `tlsRoots` | error: the browser checks certificates itself |
+| `send`, `sendBytes`, `sendMessage` | go out at once (messages of a megabyte too); there is no back-pressure: `bufferedAmount` is not read |
+| `ping` | error: a browser cannot send ping frames (it answers the server's pings itself) |
+| `receive(timeout)` | text and binary messages; `receive(timeout=0.0)` looks without waiting |
+| `close(code, reason)` | the codes a browser sends: 1000 and 3000 to 4999 (else an error); it does not wait for the server's close frame: `isOpen()` is false at once and the end comes through `receive` (`nil`, with `closeCode()` and `closeReason()`) |
+| a connection lost (code 1006) | `receive` gives `err(.io)`; a close the server made gives `nil` and its code and reason |
+| `maxMessage`, `lastHeard()`, `abort()` | `maxMessage` is not enforced; `lastHeard()` works; `abort()` closes with 1000 |
+| `server`, `accept`, `handshake` | not available (they need a socket) |
+| `live(...)` | not yet: it needs a task of its own, which a browser build does not have; it sends `.waiting` with that reason and `.closed`. Connect with `connect` and read from a timer |
+
+A program that has no tasks reads a connection from a timer, between frames (`ui.every(0.05) { … ws.receive(timeout=0.0) … }`)
+and connects with `ui.background { websocket.connect(url) }`. An HTTP request can be made while a socket is open.
+
 ## Limits
 
 - No extensions yet (permessage-deflate is planned); a server that picks one is refused.
