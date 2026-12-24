@@ -6,6 +6,8 @@
   photo viewer that is always dark). Roles, colour pairs and `isDark()` follow it in all of the part,
   in what it builds later (list rows, menus) and in its dialogs and sheets too.
 - `Pressable(onDoubleTapAt:)`: a double tap that is told where it was, from the top left of the view.
+- `Unspoken(child, on:)`: a part that screen readers and the keyboard's focus pass by, such as the page
+  under one that covers it.
 - A drag past the end of a view goes on to what is around it: past the last (or first) of `Pages` to a
   `Draggable(axis: "x")`, and past the end of a long text to the `VerticalPages` it is in. A wheel does
   the last too, once it has rested: the glide to the end turns no page.
