@@ -129,6 +129,34 @@ async function restore(name) {
 addEventListener('pagehide', () => save());
 document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && save());
 
+// ---------- locks between tabs of one app (the sqlite package: a database file is opened by one tab) ----------
+// Every tab reads the files into its own memory and writes whole pieces back, so two tabs that write
+// the same file would undo each other's pages: a database must have one tab. `web_lock_try(path)` asks
+// the browser's Web Locks for `name` without waiting (1: this tab has it, 0: another tab of the same
+// origin holds it, or the browser has no Web Locks and nothing can be said); it is held until
+// `web_lock_release(path)` (as many releases as tries) or until the tab goes. The lock's name is
+// the app's id and the file's path.
+let lockScope = '';
+const held = new Map(); // name -> { n, free }
+function lockTry(path) {
+  const name = `${lockScope}:${path}`;
+  const mine = held.get(name);
+  if (mine) { mine.n++; return Promise.resolve(1); }
+  if (!navigator.locks) return Promise.resolve(1);
+  return new Promise((resolve) => {
+    navigator.locks.request(`suraes:${name}`, { ifAvailable: true }, (lock) => {
+      if (!lock) { resolve(0); return undefined; }
+      resolve(1);
+      return new Promise((free) => held.set(name, { n: 1, free }));
+    }).catch(() => resolve(1));
+  });
+}
+function lockRelease(path) {
+  const name = `${lockScope}:${path}`;
+  const mine = held.get(name);
+  if (mine && --mine.n === 0) { held.delete(name); mine.free(); }
+}
+
 // ---------- events ----------
 const queue = [];
 let waiter = null;
@@ -1222,6 +1250,7 @@ async function start() {
   Object.assign(lazy, manifest.lazy);
   manifestInfo = manifest;
   const kind = location.pathname.replace(/[^/]*$/, '');
+  lockScope = `${manifest.app ?? ''}@${kind}`;
   const restoring = restore(`suraes:${manifest.app ?? ''}@${kind}`);
   const loading = Object.entries(manifest.files ?? manifest).filter(([k]) => k !== 'lazy').map(async ([path, url]) => put(path, new Uint8Array(await (await fetch(url)).arrayBuffer())));
   const bytes = fetch('app.wasm').then((r) => r.arrayBuffer());
@@ -1256,6 +1285,8 @@ async function start() {
     parse_f64: (p, n) => { const s = text(p, n).trim(); const m = /^([+-]?)(inf|infinity|nan)$/i.exec(s); if (m) return m[2].toLowerCase() === 'nan' ? NaN : m[1] === '-' ? -Infinity : Infinity; const v = Number(s); return Number.isNaN(v) ? parseFloat(s) : v; },
     web_init: (p, n) => { buf = p; half = n >> 1; ready = true; },
     web_wait: new WebAssembly.Suspending(wait),
+    web_lock_try: new WebAssembly.Suspending(async (p, n) => lockTry(text(p, n))),
+    web_lock_release: (p, n) => lockRelease(text(p, n)),
     // started once the caller waits (V8 keeps a piece of stack for each one started inside a call)
     task_start: new WebAssembly.Suspending(async (s) => {
       if (s === 0) return 1;

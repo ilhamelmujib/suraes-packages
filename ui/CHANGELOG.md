@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The web: SQLite.** A page's program can have the `sqlite` package (its README, "In a browser"): the loader
+  gives a database file to one tab at a time (Web Locks), and SQLite's `fsync` waits until the browser's
+  database has the file. Nothing is watched for crashes in a page (`crash.sur` asked for calls a page does not
+  have, which kept such a program from starting). The web check opens every browser without sound.
 - **The web: a screen reader and the keyboard.** The page's tree for assistive technology has structure now
   (`Ui.accessTree()`: groups with depth, `main`, headings with levels, lists with the place of each row,
   tab lists, radio groups, tables, menus, dialogs that are `aria-modal`, navigation, alerts), the right

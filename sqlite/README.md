@@ -27,6 +27,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#what-it-does">Features</a> ·
   <a href="#guides">Guides</a> ·
+  <a href="#in-a-browser">In a browser</a> ·
   <a href="#limits">Limits</a> ·
   <a href="bench/">Run the benchmarks</a>
 </p>
@@ -412,10 +413,60 @@ in 6 ms; Android 14 (API 34, SQLite 3.39.2) about 100 µs an insert, 3000 rows i
 first few thousand statements of a debug build run slower while Android's runtime compiles
 its code. Not measured yet on a phone.
 
+## In a browser
+
+A browser has no `libsqlite3` to load, so for a program built with `--target wasm32-wasi` (a `ui` app
+on the web) the package carries SQLite itself: [`wasm/sqlite3.o`](wasm/) is the SQLite amalgamation
+(3.55.0, public domain) compiled to a relocatable WebAssembly object, with a small file system for it
+(`wasm/vfs.c`). The package's `suraes.toml` lists it (`[link] wasm32 = ["wasm/sqlite3.o"]`) and
+`suraes build --target wasm32-wasi` links it into the program, so the API is the one above and
+`sqlite.open(path)` needs nothing else. It adds about 730 KB to the program (the object, with its
+linking tables, is 410 KB compressed; the linked code compresses to less). [`wasm/README.md`](wasm/README.md) says how it is built and why it is a file in the package.
+
+```sh
+suraes build --target wasm32-wasi     # a project that depends on `sqlite`
+app web                               # a ui app: build/app/web (the ui package's tool)
+```
+
+What a page gives a database file:
+
+- **It lasts.** A file under the app's data folder (`ui.dataFolder()`) is kept by the page's loader in
+  IndexedDB, in pieces of 64 KiB, and read back before the app starts (ui/web/README.md, "Storage
+  that lasts"). A transaction that committed is there after a reload and after the tab is closed;
+  SQLite's `fsync` waits until what it wrote is in the database of the browser, journal first, so
+  a tab that is closed in the middle of a transaction leaves a database that the next start rolls back
+  to the last commit (checked: `ui/tools/web/check.sh`, "sqlite" scenes, Chromium, Firefox and WebKit).
+  `:memory:` works as everywhere. Use a path under the data folder: anything else is lost.
+- **Rollback journal, no WAL.** The journal mode is `DELETE` (a `PRAGMA journal_mode = WAL` stays on
+  `delete`): write-ahead logging needs shared memory between connections, and a page has one thread.
+  A [Pool](#a-pool-for-tasks) works (its tasks take turns; a task that waits for a lock lets the others
+  run), without the parallel readers of WAL.
+- **One tab to a database file.** Every tab keeps the files in its own memory and writes whole
+  pieces back, so two tabs that write one file would undo each other's pages. `sqlite.open` takes a
+  lock of the page (Web Locks) on the path and `close` gives it back; a second tab that opens the same
+  file gets `err(.open(5, "the database is open in another tab of this app …"))` and the first goes
+  on. The lock goes with the tab (a tab that is closed or crashes frees it). A browser without Web
+  Locks (an insecure page that is not `localhost`) opens it anyway: do not open two tabs there.
+- **Locks inside the page.** Connections of different tasks keep out of each other's way (`SQLITE_BUSY`,
+  the busy timeout sleeps and lets the other tasks run).
+- **Size.** A file is kept whole in memory, and the page's storage is the browser's quota (often a
+  fraction of the free disk; Safari empties a site not visited for seven days). A few MB are
+  comfortable: in the check a 4 MB transaction commits and the frames go on after it.
+- **Not available** (an error from the call): functions written in suraes (`createFunction`: a function
+  of the program and a function of the C code have different types in WebAssembly), `PRAGMA`
+  `journal_mode = WAL`, loading another library (`library=`), and `useJavaVM`. The backup API, blobs and
+  the rest of the API work.
+- **Tasks.** Run the queries of a task in `ui.background` with a [Pool](#a-pool-for-tasks), as on
+  every platform; a `Database` cannot be shared by tasks (the compiler refuses it). SQLite's own
+  work runs between two waits of the program, so a long query holds the page still as long as it
+  runs (it is as fast as native code of the same kind): split a big job in steps. Another
+  task can enter SQLite while one waits for a lock (the busy timeout): the C code runs on the stack of the
+  task that calls it, which needs 128 KiB free.
+
 ## Limits
 
 - **macOS, Linux, iOS and Android** ([Android](#android) goes through the platform's Java
-  classes); not Windows or WebAssembly (no `dlopen` there).
+  classes) and [a browser](#in-a-browser) (SQLite is linked into the program); not Windows.
 - **SQLite 3.20 or newer** (2017); the blob and checkpoint functions are optional.
 - **Scalar functions only**: no aggregate or window functions, collations, virtual tables, hooks
   (`update_hook`, `progress_handler`, …), extension loading, or `sqlite3_serialize`.

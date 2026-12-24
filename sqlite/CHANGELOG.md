@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **In a browser.** A program built for `wasm32-wasi` (a `ui` app on the web) has SQLite: the package ships
+  the SQLite 3.55.0 amalgamation compiled to a WebAssembly object (`wasm/sqlite3.o`, built by
+  `wasm/build.sh`; about 730 KB added to a program) and lists it in `suraes.toml` (`[link]`), and the
+  compiler links it in. The API is the same. A database file in the data folder lasts (the ui
+  loader keeps it in IndexedDB); journal mode `DELETE`; one tab to a file (a second tab's `open`
+  returns an error); no functions written in suraes, no WAL. Needs a suraes that links WebAssembly
+  objects (`--link`, `[link]`); with an older one the program builds and `open` says SQLite is not
+  there. `Pool` works on single-threaded SQLite when the program is WebAssembly.
+
 - The fields and methods of `Rows`, `PoolStats` and `Migration` that programs use are marked
   `public`. suraes now refuses the use of a private one from another package, so programs
   need this version with the next suraes. No change in behaviour.

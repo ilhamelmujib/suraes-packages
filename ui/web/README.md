@@ -72,9 +72,19 @@ and after the tab is closed.
 - **`ui.secureStorage` stays not available** in a browser: there is no keychain, a script of the page can
   read anything the page can store, and calling site storage "secure" would be a lie. Keep a sign-in
   token in an `HttpOnly` cookie the server sets, or in `ui.storage` knowing it is ordinary site storage.
-- **The sqlite package**: not tried on wasm (it links the C library of SQLite; a wasm build of it is a
-  separate piece of work). A database file written through the same calls would be stored like any
-  file, in pieces.
+- **The sqlite package** works: SQLite is linked into the program (the package's `wasm/sqlite3.o`; see its
+  README, "In a browser") and a database file under the data folder is stored like any file, in pieces
+  of 64 KiB. The program's `fsync` (SQLite calls it at each commit, journal first) waits until the
+  pieces are in IndexedDB, so a commit is there after a reload, and a tab closed in the middle of a
+  transaction leaves a journal that the next start rolls back (checked in all three browsers).
+  A write that is not synced goes out at the next turn of the page (`setTimeout` 0), not after a delay.
+- **Two tabs of one app** would each keep the files in their own memory and write whole pieces
+  back, undoing one another. The loader offers a lock for the sqlite package, which opens a database
+  file in one tab only: `web_lock_try(path) -> 1/0` takes the browser's Web Lock `suraes:<app id>@<folder>:<path>`
+  without waiting (0: another tab holds it) and `web_lock_release(path)` gives it back (counted: as
+  many releases as tries; the tab's end frees all). A browser without Web Locks (an insecure page) says
+  1 and protects nothing. Other files of the data folder are not protected: an app that writes the
+  same file from two tabs keeps the last writer's pieces.
 
 ## The network from an app
 

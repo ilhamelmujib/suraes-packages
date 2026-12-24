@@ -360,13 +360,16 @@ async function services(name, browser) {
   }
 }
 
+// no sound from any scene (WebKit has no such switch)
+const SILENT = { chromium: { args: ['--mute-audio'] }, firefox: { firefoxUserPrefs: { 'media.volume_scale': '0.0' } } };
+
 async function main() {
   const server = await serve(root);
   const base = `http://localhost:${server.address().port}`;
   const url = `${base}/check/`;
   for (const name of browsers) {
     const type = playwright[name];
-    const browser = await type.launch();
+    const browser = await type.launch(SILENT[name]);
     if (only === 'a11y') {
       try { await a11y({ browser, name, note, wait, open, diff, read, shot, out, siteUrl: (s) => `${base}/${s}/` }); } finally { await browser.close(); }
       continue;
@@ -759,6 +762,80 @@ async function main() {
       }
       // media: sound, video, recording and the camera (media-check.mjs; its own browser, started with a fake microphone and camera)
       if (has('media')) await mediaScenes({ playwright, name, base, note });
+      // 15. SQLite in a page (the sqlite package, SQLite linked into the program): a database file in the data folder
+      if (has('sqlite')) {
+        const text = (page) => page.evaluate(() => [...document.querySelectorAll('#tree *')].map((e) => e.textContent).filter((t) => /^(opened|open failed|added|committed|tx failed|rows|latest|ticks|left open|big|queried|query failed|check|closed|add failed|idle)/.test(t)).join(' | '));
+        const press = async (page, label) => { await page.getByRole('button', { name: label, exact: true }).dispatchEvent('click'); };
+        const until = async (page, re, max = 15000) => { let t = ''; for (let w = 0; w < max; w += 200) { t = await text(page).catch(() => ''); if (re.test(t)) return t; await wait(200); } return t; };
+        const ctx = await browser.newContext({ viewport: { width: 420, height: 760 } });
+        const page = await ctx.newPage();
+        const errors = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        await page.addInitScript(probe);
+        await page.goto(`${base}/sqlite/`);
+        let t = await until(page, /opened 3\.55/);
+        note(name, 'sqlite: the database opens in the page (SQLite 3.55 linked into the program)', /opened 3\.55/.test(t) && /rows: 0/.test(t), t.slice(0, 80));
+        await press(page, 'Add'); await wait(200); await press(page, 'Add'); await wait(200); await press(page, 'Commit three');
+        t = await until(page, /rows: 5/);
+        note(name, 'sqlite: rows are added and a transaction commits', /rows: 5/.test(t) && /latest: tx 2/.test(t), t.slice(0, 100));
+        await press(page, 'Check');
+        t = await until(page, /check ok/);
+        note(name, 'sqlite: integrity_check is ok, journal mode delete', /check ok 5 delete/.test(t), t.slice(0, 100));
+        await page.reload();
+        t = await until(page, /rows: 5/);
+        note(name, 'sqlite: what was committed is there after a reload', /rows: 5/.test(t) && /latest: tx 2/.test(t), t.slice(0, 100));
+        // a transaction left open, the tab closed in the middle of it
+        await press(page, 'Leave open');
+        t = await until(page, /left open/);
+        await wait(1200);
+        // what the browser has now: the database and its journal (SQLite wrote pages to the file before it committed)
+        const kept = await page.evaluate(async () => { const db = await new Promise((ok) => { const r = indexedDB.open('suraes:sqlite@/sqlite/'); r.onsuccess = () => ok(r.result); }); const keys = await new Promise((ok) => { const r = db.transaction('meta').objectStore('meta').getAllKeys(); r.onsuccess = () => ok(r.result); }); db.close(); return keys.filter((k) => /notes\.db/.test(k)); });
+        await page.close();
+        const again = await ctx.newPage();
+        await again.addInitScript(probe);
+        await again.goto(`${base}/sqlite/`);
+        t = await until(again, /opened 3\.55/);
+        await press(again, 'Check');
+        t = await until(again, /check /);
+        note(name, 'sqlite: a tab closed in the middle of a transaction: the database is not corrupt and the rows are the committed ones', /check ok 5 delete/.test(t) && /rows: 5/.test(t) && kept.some((k) => /-journal$/.test(k)), `${t.slice(0, 90)}; kept: ${kept.map((k) => k.replace(/.*\//, '')).join(', ')}`);
+        // two tabs: the second is refused with a message, and gets in after the first is gone
+        const second = await ctx.newPage();
+        await second.goto(`${base}/sqlite/`);
+        t = await until(second, /open failed/);
+        note(name, 'sqlite: a second tab of the app is refused with a clear message, the first goes on', /open failed: .*another tab/.test(t) && /rows: 5/.test(await text(again)), t.slice(0, 120));
+        await second.close();
+        await press(again, 'Close'); await wait(300);
+        const third = await ctx.newPage();
+        await third.addInitScript(probe);
+        await third.goto(`${base}/sqlite/`);
+        t = await until(third, /opened 3\.55/);
+        note(name, 'sqlite: after the first tab closed its database, another tab can open it', /opened 3\.55/.test(t) && /rows: 5/.test(t), t.slice(0, 100));
+        await again.close();
+        // about 4 MB in one transaction: frames around it, then after a reload it is all there
+        await third.evaluate(() => { window.__frames = []; });
+        const b0 = await third.evaluate(() => performance.now());
+        await press(third, 'Big');
+        t = await until(third, /big done/, 30000);
+        const b1 = await third.evaluate(() => performance.now());
+        await third.evaluate(() => { window.__frames.length = 0; });
+        await wait(2500);
+        const gaps = await third.evaluate(() => { const f = window.__frames; let m = 0; for (let i = 1; i < f.length; i++) m = Math.max(m, f[i] - f[i - 1]); return [f.length, Math.round(m)]; });
+        sizes.push(`sqlite 4 MB transaction: ${Math.round(b1 - b0)} ms to commit (the program waits for the flush); in the 2.5 s after, ${gaps[0]} frames, the longest gap ${gaps[1]} ms`);
+        note(name, 'sqlite: a 4 MB transaction commits and the frames go on after it (no gap over 200 ms)', /big done/.test(t) && gaps[1] < 200 && gaps[0] > 20, `${gaps[0]} frames, longest gap ${gaps[1]} ms`);
+        // a query in a task while the screen paints
+        const tk = (s) => +(/ticks: (\d+)/.exec(s) || [0, 0])[1];
+        const before = tk(await text(third));
+        await press(third, 'Query in task');
+        t = await until(third, /queried \d+/);
+        note(name, 'sqlite: queries in a task (ui.background) while the screen goes on', /queried 160000000/.test(t) && tk(t) > before, `${before} -> ${tk(t)} ticks; ${t.slice(0, 60)}`);
+        await third.reload();
+        t = await until(third, /opened 3\.55/);
+        await press(third, 'Check');
+        t = await until(third, /check /);
+        note(name, 'sqlite: after the big transaction and a reload the database is whole', /check ok 5 delete/.test(t), t.slice(0, 80));
+        note(name, 'sqlite: no error in the page', errors.length === 0, errors.join(' | ').slice(0, 120));
+        await ctx.close();
+      }
       // 10. a browser without JavaScript Promise Integration gets a message, not a blank canvas
       {
         const ctx = await browser.newContext({ viewport: { width: 420, height: 300 } });

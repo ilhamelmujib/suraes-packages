@@ -77,6 +77,13 @@ cp "$here/media/clip.webm" "$here/media/tone.wav" "$sites/media/assets/"
 sed 's|"files": {|"files": {"/home/tone.wav": "assets/tone.wav", |' "$sites/media/files.json" > "$sites/media/files.tmp" && mv "$sites/media/files.tmp" "$sites/media/files.json"
 # a second app of the same program on the same origin, with its own id
 mkdir -p "$sites/storage2" && cp -R "$sites/storage/." "$sites/storage2/" && sed 's/"storage"/"storage2"/' "$sites/storage/files.json" > "$sites/storage2/files.json"
+# SQLite in the page: the sqlite package (next to ui in suraes-packages) with its SQLite linked into the program
+if [ -d "$ui/../sqlite/wasm" ]; then
+    mkdir -p "$sites/sqlite"
+    cp -R "$sites/storage/." "$sites/sqlite/"
+    (cd "$here/sqlite-app" && SURAES_ALLOW_NEWER=1 "$SURAES" build --target wasm32-wasi -o "$sites/sqlite/app.wasm") || exit 1
+    sed 's/"storage"/"sqlite"/' "$sites/storage/files.json" > "$sites/sqlite/files.json"
+fi
 # the network scenes need a compiler whose std reaches the browser's fetch (WEB_NET=0 leaves them out)
 if [ "${WEB_NET:-1}" != 0 ]; then
     site net web-net-check
