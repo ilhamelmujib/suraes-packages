@@ -323,39 +323,49 @@ fun typingWaits() {
 
 ## Where the files go
 
-**One file for one screen**, with its state, intents, effects, `reduce`, store and view, in that
-order from the top. Do not make a file for the state, one for the intents and one for the view:
-they change together, and a function that both `reduce` and the view call belongs to neither.
-
-A file may be long. Split it when a part *stands on its own*, along what it is about: something with
-a state of its own (what the search tab shows before a search, beside the search), a view that other
-screens use, rules that have grown a set of tests. Modules cannot import each other, so the part
-gets what it needs as values and functions.
+A small screen is one file. Once it has a `Store` it is **a folder named for the screen, with one file for
+each kind of work**, the same names in every folder, so that the second screen you open reads like the
+first:
 
 ```
 src/
-  main.sur          the window, what is made once, the routes
-  cart.sur          the cart screen, all of it
-  search.sur        the search screen, all of it
-  rating.sur        a view that both use
-  api.sur           the calls to the server
+  main.sur             the window, what is made once, the routes
+  settings.sur         a small screen: signals and the view
+  search/
+    contract.sur       SearchState, SearchIntent, SearchEffect
+    reducer.sur        what each intent makes of the state; it only computes
+    store.sur          the store, and what does its effects
+    view.sur           the page
+    components/        its parts: the field, a row, the empty page
+  api.sur              the calls to the server
 tests/
-  cart_test.sur
   search_test.sur
 ```
 
+Imports go one way: `contract` ← `reducer` ← `store` ← `components` ← `view`. (Modules cannot import each
+other.) A part that has a state of its own is a screen of its own, with its own folder. What two screens
+use belongs to neither. This is the layout of a suraes project
+([project-layout.md](https://github.com/ilhamelmujib/suraes/blob/main/docs/project-layout.md)) for screens. The
+examples on this page are in one piece only so that they can be read in one go.
+
+When `reduce` grows past what one can take in, each intent gets a function of its own and the `when` only
+says which.
+
 An app with several products or people working on it makes each layer a package, so that the
-compiler refuses an import that goes the wrong way: `app → feature → data → core`. Then:
+compiler refuses an import that goes the wrong way: `app → feature → domain ← data → core`. Then:
 
 - `app` makes everything once and hands it down (`graph.sur`); nothing else makes a client or a
   repository.
-- `feature` has the screens. It sees repositories as protocols, and never what the server's JSON
-  looks like.
-- `data` has the repositories. Each call returns a `Result`, never a panic, and gives the app's own
-  types.
+- `domain` is what the app is about: its types and the rules about them, and what the screens may ask
+  for, as protocols. It imports no `ui`, no network and no database. A protocol holds what its users
+  need, no more.
+- `feature` has the screens. It knows `domain`, and never what the server's JSON looks like.
+- `data` answers the protocols: the calls, the cache, and turning JSON into the types of `domain`. Each
+  call returns a `Result`, never a panic.
 - `core` has what all of them use: the API's types, the HTTP client, the app's looks.
 
-[voice-feed](../examples/voice-feed) is built this way.
+A function for a use case is worth it when several screens share the logic or it joins repositories, not for
+each call. [voice-feed](../examples/voice-feed) has these layers but for `domain`: its protocols are still in `data`.
 
 ## Before you call a screen done
 
@@ -380,8 +390,14 @@ None of this is new, and `ui` did not invent it.
 - **Intents and `reduce`** are [The Elm Architecture](https://guide.elm-lang.org/architecture/)
   (its messages and `update`), which Redux, Iced (Rust), Bubble Tea (Go), and Lustre
   (Gleam) also follow, under the names that MVI gave them. In Elm the whole app is one
-  model; here it is a pattern for the screens that need it. That a screen is one module, not three,
-  is [Elm's advice](https://guide.elm-lang.org/webapps/structure) too.
+  model; here it is a pattern for the screens that need it. Elm and Redux keep a page's logic in one file;
+  `ui` does not.
+- **A folder for each screen, its logic apart from its view,** is how the sample apps of Flutter
+  ([Compass](https://github.com/flutter/samples/tree/main/compass_app)) and
+  [Bloc](https://github.com/felangel/bloc/tree/master/examples) are laid out.
+- **`domain` in the middle** is the dependency rule of
+  [Clean Architecture](https://blog.cleancoder.com/uncle-bob/2012/08/13/the-clean-architecture.html), and what Android's guide calls
+  [dependency inversion](https://developer.android.com/topic/modularization/patterns).
 - **Effects as values, and dropping the one before,** is how
   [The Composable Architecture](https://github.com/pointfreeco/swift-composable-architecture) does it
   (`cancellable(id:cancelInFlight:)`). It also warns against sending an intent for every frame.

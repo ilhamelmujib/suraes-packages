@@ -16,7 +16,7 @@
   either, and `close()` ends all of it. `Load` is `idle`, `loading`, `ready` or `failed`, with the value from before
   kept. `Work` runs an app's requests with something done after each. A request that is dropped still runs to its
   end. `STATE.md` is now the standard for apps: when signals are enough, when an enum and a `reduce`, when a
-  `Store`; one file for one screen; and the rules for naming. `examples/search.sur` shows it, and `voice-feed` uses it
+  `Store`; a folder for each screen; the layers of a large app; and the rules for naming. `examples/search.sur` shows it, and `voice-feed` uses it
   in place of a `Store` of its own. Tried in tests on macOS only.
 - **The web: SQLite.** A page's program can have the `sqlite` package (its README, "In a browser"): the loader
   gives a database file to one tab at a time (Web Locks), and SQLite's `fsync` waits until the browser's
