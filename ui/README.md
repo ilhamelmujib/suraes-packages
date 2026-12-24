@@ -54,7 +54,7 @@ fun app() -> () -> Node {
         Column([
             Text("Count: {count.get()}", size=28, bold=true),
             Row([
-                Button("−", style="soft") { count.set(count.get() - 1) },
+                Button("−", style=.soft) { count.set(count.get() - 1) },
                 Button("+") { count.set(count.get() + 1) },
             ], gap=8),
             Field(draft.get(), placeholder="What needs doing?") { s -> draft.set(s) },

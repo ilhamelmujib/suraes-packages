@@ -19,7 +19,7 @@ fun app() -> () -> Node {
     chooseTheme("harbor")
     return {
         Column([
-            Input(email.get(), label="Email", hint="We never share it", keyboard="email") { s -> email.set(s) },
+            Input(email.get(), label="Email", hint="We never share it", keyboard=.email) { s -> email.set(s) },
             Button("Create account", size=.lg, block=true) { create(email.get()) },
             Button("Not now", style=.ghost, tone=.neutral, block=true) { skip() },
         ], gap=16, padding=24, bg=currentTheme().page)
