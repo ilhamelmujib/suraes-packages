@@ -1,7 +1,18 @@
 # State in a ui app
 
-How an app made with [`ui`](README.md) keeps what it knows, and where each piece goes.
-There is one rule, four words, and one optional pattern for screens that grow.
+How an app made with [`ui`](README.md) keeps what it knows, and where each piece goes. This is
+the standard for apps in suraes: the packages, the examples and the templates follow it.
+
+There is one rule, and three ways to write a screen. Start with the first, and move on only when
+the screen asks for it:
+
+| The screen | Write it with | Example |
+|---|---|---|
+| shows and changes a few values | **signals** | settings, a sign-in form |
+| changes the same data in many ways, at once | **intents**: an enum and a pure `reduce` | a cart, an editor |
+| starts work whose answer comes later | a **`Store`**: intents, and effects | a feed, a search, a chat |
+
+One app has all three. A screen is not better for having a `Store`.
 
 ## The rule
 
@@ -15,7 +26,7 @@ There is one rule, four words, and one optional pattern for screens that grow.
 3. **Work that waits goes through `ui.background`,** and its answer is `set` into a
    signal. Signals are written in three places only: where the user did something, in
    a timer, and where such an answer arrives.
-4. **What more than one screen reads lives in one place,** a store, which is made once
+4. **What more than one screen reads lives in one place,** an object which is made once
    and handed to each screen.
 
 The second point is the one that matters. A copy has to be kept in step with its source
@@ -50,28 +61,30 @@ value it is given and calls back with the next one; none keeps a signal of its o
 
 | Word | What it is | In code |
 |---|---|---|
-| **screen** | A function that returns a render function. One per file once they grow | `fun cartScreen(store: Store) -> () -> Node` |
+| **screen** | A function that returns a render function. One per file once they grow | `fun cartScreen(cart: Cart) -> () -> Node` |
 | **signal** | One value that the screen shows and the user can change | `let busy = signal(false)` |
-| **store** | The signals that more than one screen reads, in one class, made once | `class Store { items: Signal[[Item]] … }` |
-| **rules** | Plain functions and types with no `ui` in them: what a total is, what a tap does to the data | `fun total(items: [Item]) -> Int` |
+| **shared object** | The signals that more than one screen reads, in one class, made once and named for what it holds | `class Cart { items: Signal[[Item]] … }` |
+| **rules** | Plain functions and types: what a total is, what a tap does to the data | `fun total(items: [Item]) -> Int` |
+| **intent** | Something that happened, as a value of an enum | `.retryPressed`, `.searched(answer)` |
+| **effect** | Something to be done, as a value of an enum | `.search("batik")` |
+| **`Store`** | What holds one screen's state and runs its effects | `ui.store(SearchState(), reduce, { e, to -> … })` |
 
 A module that talks to a server is named for what it reaches (`api.sur` in
 [helpdesk-mobile](../examples/helpdesk-mobile)), and its functions simply wait. The
 screen decides that they run in the background.
 
-These words are plain on purpose. An app made with `ui` has no view models, no state
-holders, no reducers, and no dependency container to learn: a function, a few values, and
-a class to pass around.
+There are no view models, state holders or dependency container to learn: a function, a few
+values, and a class to pass around.
 
-## A whole screen
+## A screen with signals
 
 ```suraes
 import pkg.ui
 import pkg.ui.{Node, Signal, signal, Column, Row, Text, PlainButton, Field}
-import cart.{Item, total, reduce}
+import rules.{Item, total, reduce}
 
 /// What more than one screen reads: made once in `uiMain`, handed to each screen.
-class Store {
+class Cart {
     items: Signal[[Item]]
     coupon: Signal[String]
 }
@@ -81,12 +94,12 @@ fun couponValue(code: String) -> Result[Int, String] {
     if code == "WELCOME" { ok(500) } else { err("no such coupon") }
 }
 
-fun cartScreen(store: Store) -> () -> Node {
+fun cartScreen(cart: Cart) -> () -> Node {
     let discount = signal(0)
     let busy = signal(false)
     let problem = signal("")
     let apply = {
-        let code = store.coupon.get()
+        let code = cart.coupon.get()
         busy.set(true)
         ui.background({ couponValue(code) }) { answer ->
             busy.set(false)
@@ -97,17 +110,17 @@ fun cartScreen(store: Store) -> () -> Node {
         }
     }
     return {
-        let items = store.items.get()
+        let items = cart.items.get()
         let due = total(items) - discount.get()
         Column([
             Text("{items.count} items"),
             Text("To pay: {due} cents", size=22, bold=true),
-            Field(store.coupon.get(), placeholder="Coupon") { s -> store.coupon.set(s) },
+            Field(cart.coupon.get(), placeholder="Coupon") { s -> cart.coupon.set(s) },
             PlainButton(if busy.get() { "Checking…" } else { "Apply" }) { apply() },
             Text(problem.get(), color="danger"),
             Row([
-                PlainButton("Add tea") { store.items.update { reduce(it, .add(Item(name="tea", cents=450))) } },
-                PlainButton("Empty") { store.items.update { reduce(it, .clear) } },
+                PlainButton("Add tea") { cart.items.update { reduce(it, .add(Item(name="tea", cents=450))) } },
+                PlainButton("Empty") { cart.items.update { reduce(it, .clear) } },
             ], gap=8),
         ], gap=10, padding=16)
     }
@@ -115,8 +128,8 @@ fun cartScreen(store: Store) -> () -> Node {
 
 @export("suraes_ui_main")
 public unsafe fun uiMain() {
-    let store = Store(items=signal([Item(name="mug", cents=1200)]), coupon=signal(""))
-    ui.run(cartScreen(store))
+    let cart = Cart(items=signal([Item(name="mug", cents=1200)]), coupon=signal(""))
+    ui.run(cartScreen(cart))
 }
 
 fun main() {
@@ -125,13 +138,13 @@ fun main() {
 ```
 
 Three signals belong to the screen (`discount`, `busy`, `problem`), two belong to the
-store, and `due`, the item count, and the button's label are worked out.
+cart, and `due`, the item count, and the button's label are worked out.
 
 ## When a screen grows: intents
 
 A screen with many buttons ends up with many small pieces of code that each change the
 data a little. Gather them. Write down everything the user can do as an `enum`, and put
-what each one does to the data in one function, in a module without `ui`:
+what each one does to the data in one function:
 
 ```suraes
 /// One line of the cart.
@@ -163,7 +176,7 @@ The screen then says *what happened* (`reduce(it, .clear)`) and not how the data
 no fake:
 
 ```suraes
-import cart.{Item, total, reduce}
+import rules.{Item, total, reduce}
 
 @test
 fun removesByName() {
@@ -175,32 +188,184 @@ fun removesByName() {
 The compiler checks that `reduce` covers every intent, so a new button cannot be
 forgotten there.
 
-The [voice-feed](../examples/voice-feed) example takes this one step further: its
-`reduce` also returns the work to start (*effects*, as values), and a small `Store`
-runs them and sends what comes of them back as intents.
-
 Use this when a screen has earned it. A sign-in form with three fields is clearer with
 three signals.
 
+## When work waits: a `Store`
+
+Once a screen asks a server for something, more can go wrong than a wrong value: the answer to an
+old question arrives after the newer one, the screen is gone when it comes, "loading" stays on
+after a failure. A `Store` takes care of those. Its `reduce` returns the next state *and* what is
+to be done, as values (*effects*); the store runs them, and what comes of them is sent back as
+intents. This is the whole of [`examples/search.sur`](examples/search.sur) but for its list of
+cities:
+
+```suraes
+/// All the screen knows.
+struct SearchState {
+    words: String = ""
+    found: Load[[String], String] = .idle
+}
+
+/// Everything that can happen to it.
+enum SearchIntent {
+    typed(String)
+    typingPaused
+    retryPressed
+    searched(Result[[String], String])
+}
+
+/// What it can ask to be done.
+enum SearchEffect {
+    waitForPause
+    search(String)
+    stop
+}
+
+fun reduce(s: SearchState, i: SearchIntent) -> (SearchState, [SearchEffect]) {
+    var n = s
+    when i {
+        .typed(words) -> {
+            n.words = words
+            if words.trim() == "" {
+                n.found = .idle
+                return (n, [.stop])
+            }
+            return (n, [.waitForPause])
+        }
+        .typingPaused | .retryPressed -> {
+            n.found = s.found.started()
+            return (n, [.search(s.words.trim())])
+        }
+        .searched(answer) -> n.found = s.found.ended(answer)
+    }
+    (n, [])
+}
+
+/// The screen. `find` waits for its answer, so it runs off the UI thread.
+fun searchScreen(work: Work, take find: (String) -> Result[[String], String]) -> () -> Node {
+    let store = ui.store(SearchState(), reduce, { e: SearchEffect, to ->
+        when e {
+            .waitForPause -> to.after("search", 0.4, .typingPaused)
+            .search(words) -> to.latest("search", work, { find(words) }) { r -> .searched(r) }
+            .stop -> to.drop("search")
+        }
+    })
+    return {
+        let s = store.now()
+        Column([
+            Field(s.words, placeholder="A city", label="Search cities", key="words") { t -> store.send(.typed(t)) },
+            when s.found {
+                .idle -> Text("Search for a city.")
+                .loading(nil) -> Spinner(label="Searching")
+                .failed(problem, _) -> Column([Text(problem), PlainButton("Try again") { store.send(.retryPressed) }], gap=8)
+                // (one on its way leaves what was found on the screen)
+                .loading(some(l)) | .ready(l) -> if l.isEmpty { Text("No city by that name.") } else { ListView(l.count, itemHeight=44) { i -> Text(l[i]) } }
+            },
+        ], gap=12, padding=16)
+    }
+}
+```
+
+What the store does for the screen:
+
+| | |
+|---|---|
+| `to.latest("search", work, { job }) { r -> intent }` | Runs `job` off the UI thread. Only the newest thing by that name counts: a late answer to an older one is dropped |
+| `to.after("search", 0.4, intent)` | Sends `intent` later, unless something else by that name comes first. Typing that goes on starts the wait again |
+| `to.drop("search")` | What is on its way by that name is not heard of. The request itself runs to its end |
+| `store.close()` | The screen is gone: nothing is heard any more, and what its effects held is freed. Call it in `nav.onClose` |
+
+A request that has to be heard whatever comes after it (a like, a message that is sent) goes
+through `work.run({ job }) { r -> to.send(…) }`, without a name.
+
+`Work` is made once for the whole app and handed to each screen. `ui.work { … }` takes a function
+that runs after each piece of work and before its screen hears of it: the place to keep a sign-in
+that a request renewed, or to leave when it is over.
+
+`Load` is one value for something that is fetched: `idle`, `loading`, `ready` or `failed`. Three
+fields (`isLoading`, `problem`, `result`) can say "loading" and "failed" at once; one `Load` cannot.
+`started()` and `ended(result)` move it on, and `value()` is what there is to show, also while it is
+asked for again.
+
+The test is as plain as before. What is asked for is a value too, so nothing has to be faked:
+
+```suraes
+@test
+fun typingWaits() {
+    let (s, asked) = reduce(SearchState(), .typed("ban"))
+    assertEq(s.words, "ban")
+    assertEq("{asked}", "[waitForPause]")
+}
+```
+
+## Rules for intents, effects and state
+
+1. **An intent is something that happened, not a value to set:** `retryPressed`, `typed(words)`,
+   `searched(answer)`; not `setLoading`, `updateWords`. What a person does is named for the act
+   (`likePressed`, `cancelPressed`), an answer for what came (`searched`, `storiesLoaded`).
+2. **An effect is an order:** `search(words)`, `waitForPause`, `openStory(id)`.
+3. **`reduce` only computes.** No request, no clock, no random number, no signal. When it needs the
+   time, the intent brings it.
+4. **It looks at the state before it answers.** `endReached` while a page is on its way asks for
+   nothing.
+5. **No messages to the view that must be caught once.** "Show an error" is state
+   (`problem: String`), and an intent takes it away (`messageTimedOut`). Going to another screen or
+   putting the cursor in a field is an effect.
+6. **What cannot both be true is one enum,** not two `Bool`s.
+7. **Logic that two intents share is a function** that both call, not a third intent sent from an
+   effect.
+8. **What changes with every frame stays out:** a scroll position, a finger on a slider, what the
+   mouse is over. Those are signals beside the store; send an intent when it matters (the finger is
+   up).
+9. **Text that is typed** can stay in a signal when nothing but the final text counts (a form). It
+   goes through the store when each letter does something, as in a search.
+
 ## Where the files go
+
+**One file for one screen**, with its state, intents, effects, `reduce`, store and view, in that
+order from the top. Do not make a file for the state, one for the intents and one for the view:
+they change together, and a function that both `reduce` and the view call belongs to neither.
+
+A file may be long. Split it when a part *stands on its own*, along what it is about: something with
+a state of its own (what the search tab shows before a search, beside the search), a view that other
+screens use, rules that have grown a set of tests. Modules cannot import each other, so the part
+gets what it needs as values and functions.
 
 ```
 src/
-  main.sur          the window, the store, the routes
-  store.sur         the Store class
-  cart/
-    screen.sur      cartScreen
-    rules.sur       Item, Intent, total, reduce
-  orders/
-    screen.sur
-    rules.sur
+  main.sur          the window, what is made once, the routes
+  cart.sur          the cart screen, all of it
+  search.sur        the search screen, all of it
+  rating.sur        a view that both use
   api.sur           the calls to the server
 tests/
-  cart_test.sur     tests of cart/rules.sur
+  cart_test.sur
+  search_test.sur
 ```
 
-Folders are named for what the app does (`cart`, `orders`), not for kinds of code
-(`screens`, `models`). A small app needs none of them: helpdesk-mobile is three files.
+An app with several products or people working on it makes each layer a package, so that the
+compiler refuses an import that goes the wrong way: `app → feature → data → core`. Then:
+
+- `app` makes everything once and hands it down (`graph.sur`); nothing else makes a client or a
+  repository.
+- `feature` has the screens. It sees repositories as protocols, and never what the server's JSON
+  looks like.
+- `data` has the repositories. Each call returns a `Result`, never a panic, and gives the app's own
+  types.
+- `core` has what all of them use: the API's types, the HTTP client, the app's looks.
+
+[voice-feed](../examples/voice-feed) is built this way.
+
+## Before you call a screen done
+
+- [ ] It is written the simplest of the three ways that fits.
+- [ ] Nothing in its state can be worked out from the rest.
+- [ ] What is fetched is a `Load`, and the view shows all four: nothing yet, loading, there, failed
+      with a way to try again. An empty list says so.
+- [ ] A slow answer cannot land on a newer one (`latest`), and nothing is heard after `close`.
+- [ ] `reduce` has a test for each intent that decides something, and for a failure.
+- [ ] One test goes through the screen itself (`Ui.make`, `tap`).
 
 ## Prior art
 
@@ -215,6 +380,14 @@ None of this is new, and `ui` did not invent it.
 - **Intents and `reduce`** are [The Elm Architecture](https://guide.elm-lang.org/architecture/)
   (its messages and `update`), which Redux, Iced (Rust), Bubble Tea (Go), and Lustre
   (Gleam) also follow, under the names that MVI gave them. In Elm the whole app is one
-  model; here it is a pattern for the screens that need it.
-- **Rules without `ui` in them** is the old advice to keep decisions apart from input and
+  model; here it is a pattern for the screens that need it. That a screen is one module, not three,
+  is [Elm's advice](https://guide.elm-lang.org/webapps/structure) too.
+- **Effects as values, and dropping the one before,** is how
+  [The Composable Architecture](https://github.com/pointfreeco/swift-composable-architecture) does it
+  (`cancellable(id:cancelInFlight:)`). It also warns against sending an intent for every frame.
+- **Intents are events, not setters,** and `reduce` minds the state it is in: the
+  [Redux style guide](https://redux.js.org/style-guide).
+- **No one-off events to the view:** [Android's guide](https://developer.android.com/topic/architecture/ui-layer/events).
+- **`Load`** is Elm's `RemoteData`, with the value from before kept.
+- **A `reduce` that only computes** is the old advice to keep decisions apart from input and
   output, so that they can be tested alone.

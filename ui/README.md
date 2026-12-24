@@ -107,12 +107,14 @@ made at the same place (the same screen, the same position, the same type down t
 fields). From the first one that changed, that screen's signals start again from what the
 new code sets up, as with React Native's Fast Refresh and Flutter's stateful hot reload.
 
-How an app keeps its state, and where each piece goes, is in [STATE.md](STATE.md).
+How an app keeps its state, how a screen is written, and where each piece goes, is in
+[STATE.md](STATE.md): the standard for apps in suraes.
 
 ## Examples
 
 - [`examples/counter.sur`](examples/counter.sur): a signal and two buttons.
 - [`examples/todo.sur`](examples/todo.sur): a text field and a `ListView` of todos.
+- [`examples/search.sur`](examples/search.sur): a screen with a `Store`: typing that pauses, loading, late answers.
 - [`examples/gallery.sur`](examples/gallery.sur): screens with `navigatorFrom` and pictures from the app's assets.
 - [`examples/helpdesk-mobile`](../examples/helpdesk-mobile): a whole app, the agent inbox of the
   helpdesk example. It signs in with a password field, talks to a server with `background`, and

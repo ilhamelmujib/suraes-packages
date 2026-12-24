@@ -69,13 +69,13 @@ feature/          the screens. Each has a state, intents, effects, and a pure re
 data/             repositories: the API first, SQLite for when it does not answer
 core/contract/    what the app and the server say to each other, written once
 core/network/     the HTTP client and the errors a screen has to know
-core/platform/    the Store, one player for many clips, files fetched when first seen
+core/platform/    one player for many clips, files fetched when first seen
 core/design/      the looks the screens share
 server/           the API, the sign-in, the live comments
 e2e/              one person's way through all of it
 ```
 
-A screen works like this: whatever happens is an *intent*; `reduce(state, intent)` gives the next
+A screen works as [ui's guide to state](../../ui/STATE.md) says: whatever happens is an *intent*; `reduce(state, intent)` gives the next
 state and a list of *effects*; the effects run off the UI thread and send what comes of them back
 as intents. `reduce` touches nothing, so
 [its tests](feature/tests/reduce_test.sur) are plain values in and out.
@@ -83,7 +83,7 @@ as intents. `reduce` touches nothing, so
 Three things worth copying:
 
 - **`nav.onClose`** ends what a screen started: its request, its live line, its recording.
-  Closing the `Store` also lets go of its effects; otherwise a screen that another one can call
+  Closing the `Store` (`ui.store`) also lets go of its effects; otherwise a screen that another one can call
   (the feed hears of new posts) would never be freed.
 - **The contract is a package.** A field that changes on the server does not compile in the app.
 - **The end-to-end test fails on a leak**, as every suraes test does. It found the one above.

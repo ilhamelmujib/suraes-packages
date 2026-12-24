@@ -9,6 +9,15 @@
   that the page fetches the first time an app uses one of them; an app without media loads about 6 KB less
   (compressed). The first such call waits for the file. A web app has to be built again with
   `suraes app web`; if you copy the page's files yourself, copy `media.js` too.
+- **The logic of a screen: `store`, `Load`, `work`.** `ui.store(start, reduce, run)` makes the `Store` of a screen
+  whose work is answered later: its state is one value, `reduce` is pure and returns the next state and what is to
+  be done, and the store runs that. `latest(name, …)` drops the answer to an older request of the same name,
+  `after(name, seconds, intent)` starts its wait again when it is called again, `drop(name)` stops hearing of
+  either, and `close()` ends all of it. `Load` is `idle`, `loading`, `ready` or `failed`, with the value from before
+  kept. `Work` runs an app's requests with something done after each. A request that is dropped still runs to its
+  end. `STATE.md` is now the standard for apps: when signals are enough, when an enum and a `reduce`, when a
+  `Store`; one file for one screen; and the rules for naming. `examples/search.sur` shows it, and `voice-feed` uses it
+  in place of a `Store` of its own. Tried in tests on macOS only.
 - **The web: SQLite.** A page's program can have the `sqlite` package (its README, "In a browser"): the loader
   gives a database file to one tab at a time (Web Locks), and SQLite's `fsync` waits until the browser's
   database has the file. Nothing is watched for crashes in a page (`crash.sur` asked for calls a page does not
