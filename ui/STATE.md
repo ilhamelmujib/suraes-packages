@@ -26,7 +26,7 @@ A value that is worked out cannot disagree with anything.
 // Wrong: `due` is a copy. Every place that changes the items or the discount must
 // remember to set it too.
 let due = signal(0)
-button("Add tea") {
+PlainButton("Add tea") {
     items.update { it + [tea] }
     due.set(total(items.get()) - discount.get())
 }
@@ -34,7 +34,7 @@ button("Add tea") {
 // Right: `due` is worked out where it is shown.
 return {
     let due = total(items.get()) - discount.get()
-    text("To pay: {due} cents")
+    Text("To pay: {due} cents")
 }
 ```
 
@@ -43,7 +43,7 @@ stay cheap: it builds a description of the screen, and `ui` paints only what cha
 `ui.background` and keep the *result* in a signal. That is rule 3, not an exception to
 rule 2.
 
-The components (`pkg.ui.components`) follow the same rule: each is a function that shows the
+The components (`pkg.ui.Button`, `pkg.ui.Input`, …) follow the same rule: each is a function that shows the
 value it is given and calls back with the next one; none keeps a signal of its own.
 
 ## The words
@@ -67,7 +67,7 @@ a class to pass around.
 
 ```suraes
 import pkg.ui
-import pkg.ui.{Node, Signal, signal, column, row, text, button, field}
+import pkg.ui.{Node, Signal, signal, Column, Row, Text, PlainButton, Field}
 import cart.{Item, total, reduce}
 
 /// What more than one screen reads: made once in `uiMain`, handed to each screen.
@@ -99,15 +99,15 @@ fun cartScreen(store: Store) -> () -> Node {
     return {
         let items = store.items.get()
         let due = total(items) - discount.get()
-        column([
-            text("{items.count} items"),
-            text("To pay: {due} cents", size=22, bold=true),
-            field(store.coupon.get(), placeholder="Coupon") { s -> store.coupon.set(s) },
-            button(if busy.get() { "Checking…" } else { "Apply" }) { apply() },
-            text(problem.get(), color="danger"),
-            row([
-                button("Add tea") { store.items.update { reduce(it, .add(Item(name="tea", cents=450))) } },
-                button("Empty") { store.items.update { reduce(it, .clear) } },
+        Column([
+            Text("{items.count} items"),
+            Text("To pay: {due} cents", size=22, bold=true),
+            Field(store.coupon.get(), placeholder="Coupon") { s -> store.coupon.set(s) },
+            PlainButton(if busy.get() { "Checking…" } else { "Apply" }) { apply() },
+            Text(problem.get(), color="danger"),
+            Row([
+                PlainButton("Add tea") { store.items.update { reduce(it, .add(Item(name="tea", cents=450))) } },
+                PlainButton("Empty") { store.items.update { reduce(it, .clear) } },
             ], gap=8),
         ], gap=10, padding=16)
     }

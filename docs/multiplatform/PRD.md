@@ -122,7 +122,7 @@ untested. Treat it as one run of an early build, and nothing since. WP-04 replac
 | Widgets (the catalog, 96 rows) | headless, mostly simulated | complete against the roadmap's list |
 | Text: shaping, Arabic and Hebrew, emoji, app fonts | headless | Arabic matches HarfBuzz glyph for glyph; no Indic scripts |
 | Gestures, selection, drag and drop | headless | selection, sheet dragging and drag and drop never touched by a finger |
-| Life cycle and resizing | headless | `ui.onLifecycle`, state kept through resizing; iOS from the scene delegate (WP-13) |
+| Life cycle and resizing | headless | `ui.OnLifecycle`, state kept through resizing; iOS from the scene delegate (WP-13) |
 | Phone services (phase 2 of the roadmap) | written | "to be run on the phones" in the roadmap |
 | Accessibility | simulated in part | VoiceOver, TalkBack and macOS trees exist; no full pass with a screen reader |
 | Packaging for the stores | written, headless | `.ipa`, privacy manifest, icon catalog, upload command (headless); the `.aab` built, checked and run on an emulator from its own APKs; nothing sent to a store (section 4) |
@@ -288,7 +288,7 @@ tools/app/build/app android --project ../examples/helpdesk-mobile
 
 | To change | Look in `ui/src/` |
 |---|---|
-| the public API | `lib.sur` |
+| the public API | `lib.sur` (passes on the names of `foundation.sur` and `parts/`) |
 | layout, painting, what is repainted | `layout.sur`, `paint.sur`, `damage.sur` |
 | touch, focus, scrolling, modals, selection, life cycle | `screen.sur` (class `Ui`) |
 | text | `font.sur`, `fonts.sur`, `shape.sur`, `bidi.sur`, `raster.sur` |

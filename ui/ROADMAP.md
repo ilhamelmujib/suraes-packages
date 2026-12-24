@@ -70,18 +70,18 @@ plan below): done, W1 to W5.
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| `column`, `row`, `spacer`, flex, gap, padding | one above the other, side by side | Column, Row / Column, Row / VStack, HStack | done |
-| `scroll`, `list` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
-| `stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done: layers placed by alignment and margin, or at an x, y of their own (`positioned`) |
-| `safeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | done: `drawUnderBars` and `safeArea` (checked on the Android 16 emulator and the iOS simulator) |
+| `Column`, `Row`, `Spacer`, flex, gap, padding | one above the other, side by side | Column, Row / Column, Row / VStack, HStack | done |
+| `Scroll`, `ListView` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
+| `Stack` | children on top of each other, placed by alignment or offsets | Stack, Positioned / Box / ZStack, overlay | done: layers placed by alignment and margin, or at an x, y of their own (`Positioned`) |
+| `SafeArea` | the whole UI already keeps out of the bars, the notch and the keyboard; this lets a screen draw under them (a photo to the top edge) and pad what must stay clear | SafeArea / WindowInsets / safeAreaInset | done: `drawUnderBars` and `SafeArea` (checked on the Android 16 emulator and the iOS simulator) |
 | row alignment | children of a row at the top, middle, bottom or baseline | crossAxisAlignment / verticalAlignment / alignment | done: stretch, center, top, bottom and baseline (texts) |
-| `wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | done |
-| `grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | done: `grid` (fixed or adaptive) and `lazyGrid` (fixed columns) |
-| horizontal `list` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `hscroll`, and the lazy `hlist` (items of one width) |
-| `aspect`, `center`, `align`, `sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | done |
-| sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | done: `stickyHeader` in a `scroll`, `list(headers:)` in a lazy list |
-| `pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | done, with `pageDots`; `verticalPages` up and down |
-| `splitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | done (one at a time when narrower than `minWidth`) |
+| `Wrap` | flows to the next line when full (tags, chips) | Wrap / FlowRow / (Layout) | done |
+| `Grid`, lazy grid | fixed or adaptive columns | GridView / LazyVerticalGrid / LazyVGrid, Grid | done: `Grid` (fixed or adaptive) and `LazyGrid` (fixed columns) |
+| horizontal `ListView` | sideways scrolling rows (carousels of cards) | ListView horizontal / LazyRow / ScrollView(.horizontal) | done: `Hscroll`, and the lazy `Hlist` (items of one width) |
+| `Aspect`, `Center`, `Align`, `Sized` | size and position helpers | AspectRatio, Center, Align, SizedBox / Modifier / aspectRatio, frame | done |
+| sticky headers | section headers that stay at the top | SliverPersistentHeader / stickyHeader / Section in List | done: `StickyHeader` in a `Scroll`, `List(headers:)` in a lazy list |
+| `Pages` | swipe between full pages | PageView / HorizontalPager / TabView(.page) | done, with `PageDots`; `VerticalPages` up and down |
+| `SplitView` | list and detail side by side on wide screens | (adaptive) / ListDetailPaneScaffold / NavigationSplitView | done (one at a time when narrower than `minWidth`) |
 
 ### Look
 
@@ -89,119 +89,119 @@ plan below): done, W1 to W5.
 |---|---|---|---|
 | `bg`, `radius` | background and round corners | Container, ClipRRect / background, clip / background, clipShape | done |
 | `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | done: `border`, `shadow` and two-colour linear `gradient` on columns and rows |
-| `opacity`, `transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | done: `opacity`, and `transform` (move, scale, rotate; taps follow it) |
-| `icon` | an icon from our own set, drawn by suraes (336 icons, three styles; docs/icons.md) | Icon / Icon / Image(systemName:) | done |
-| `divider` | a thin line | Divider / HorizontalDivider / Divider | done |
-| `card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered, or raised with `shadow`) |
-| `avatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |
-| `badge` | a count or dot on an icon | Badge / Badge / badge() | done |
+| `Opacity`, `Transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | done: `Opacity`, and `Transform` (move, scale, rotate; taps follow it) |
+| `Icon` | an icon from our own set, drawn by suraes (336 icons, three styles; docs/icons.md) | Icon / Icon / Image(systemName:) | done |
+| `PlainDivider` | a thin line | Divider / HorizontalDivider / Divider | done |
+| `Card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered, or raised with `shadow`) |
+| `PlainAvatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |
+| `CountBadge` | a count or dot on an icon | Badge / Badge / badge() | done |
 | theme | colors, text styles, light and dark | ThemeData / MaterialTheme / environment | done: colour roles, light and dark, accent, system text size, text styles |
-| `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | done: `drawing` with a `Pen` (lines, polylines, rectangles, circles, filled polygons, arcs, wedges, text) |
+| `canvas` | free drawing with lines, shapes and text | CustomPaint / Canvas / Canvas | done: `Drawing` with a `Pen` (lines, polylines, rectangles, circles, filled polygons, arcs, wedges, text) |
 
 ### Buttons and actions
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| `button` | text button, filled with `bg` | TextButton, FilledButton / Button / Button | done |
+| `PlainButton` | text button, filled with `bg` | TextButton, FilledButton / Button / Button | done |
 | button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | done |
-| `iconButton` | a tappable icon | IconButton / IconButton / Button(Image) | done |
-| `fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | done |
-| `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | done: `menuButton`, and the menu under `dropdown` |
-| context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | done: `contextMenu` (at the finger) |
-| swipe actions | actions behind a row, swipe to dismiss | Dismissible / SwipeToDismissBox / swipeActions | done: `swipeable` dismisses, `swipeActions` opens on buttons |
-| `link` | text that opens a URL | (Text + url_launcher) / LinkAnnotation / Link | done: `link`, `openUrl` (iOS, Android, macOS; not yet run on a device) |
-| share button | opens the system share sheet | (share_plus) / (Intent) / ShareLink | done: `shareButton`, `share` (not yet run on a phone) |
+| `PlainIconButton` | a tappable icon | IconButton / IconButton / Button(Image) | done |
+| `Fab` | floating action button, round or with a label | FloatingActionButton / FloatingActionButton / (overlay button) | done |
+| `menu` | a popup list of actions from a button | PopupMenuButton, MenuAnchor / DropdownMenu / Menu | done: `MenuButton`, and the menu under `PlainDropdown` |
+| context menu | the same on a long press | (long press + menu) / (combinedClickable) / contextMenu | done: `ContextMenu` (at the finger) |
+| swipe actions | actions behind a row, swipe to dismiss | Dismissible / SwipeToDismissBox / swipeActions | done: `Swipeable` dismisses, `SwipeActions` opens on buttons |
+| `Link` | text that opens a URL | (Text + url_launcher) / LinkAnnotation / Link | done: `Link`, `openUrl` (iOS, Android, macOS; not yet run on a device) |
+| share button | opens the system share sheet | (share_plus) / (Intent) / ShareLink | done: `ShareButton`, `share` (not yet run on a phone) |
 
 ### Input
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| `field` (one line, many lines, password, keyboards) | text input | TextField / TextField / TextField, SecureField, TextEditor | done |
-| `checkbox` | tick box | Checkbox / Checkbox / Toggle(.checkbox) | done |
-| `toggle` | switch | Switch / Switch / Toggle | done |
-| `radio` | one of several | Radio / RadioButton / Picker(.radioGroup) | done: `radio`, `radioGroup` |
-| `segmented` | one of a few, side by side | SegmentedButton / SegmentedButton / Picker(.segmented) | done |
-| `slider`, range slider | a value on a track | Slider, RangeSlider / Slider, RangeSlider / Slider | done: `slider`, `rangeSlider` |
-| `stepper` | minus and plus around a number | (custom) / (custom) / Stepper | done |
-| `select` | pick one from a list that drops down | DropdownButton, DropdownMenu / ExposedDropdownMenuBox / Picker(.menu) | done: `dropdown` (`select` is a word of the language) |
-| `datePicker`, `timePicker` | calendar and clock | showDatePicker, showTimePicker / DatePicker, TimePicker / DatePicker | done: `dateField` (a calendar, weeks from Monday), `timeField` (hour and minute) |
-| `searchBar` | a search field with suggestions | SearchBar, SearchAnchor / SearchBar / searchable | done |
-| `autocomplete` | a field that suggests as you type | Autocomplete / (ExposedDropdownMenu) / searchSuggestions | done (the list shows under the field, not floating) |
-| `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | done: `chip` (pick, tick, remove); put them in a `wrap` |
-| `form`, `section` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | done |
-| validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | done: `formField` shows an error (red edge, text) or help under a field; the checks are the app's |
-| `colorPicker` | pick a color | (package) / (custom) / ColorPicker | done: swatches, and `colorMixer` for any colour |
-| `rating` | stars to give a score | (package) / (custom) / (custom) | done: `rating` (tap or slide), `stars` shows halves |
-| `pinField` | a one-time code or PIN in boxes | (package) / (custom) / (custom) | done (digits only by default, dots with `secure`, `onComplete`) |
-| `tagsField` | tags typed into one box | (InputChip in a field) / (custom) / (TextField tokens, macOS) | done (comma or return adds, the cross removes) |
-| `signaturePad` | sign with a finger | (package) / (custom) / (PencilKit) | done (strokes as points; draw them back or send them) |
+| `Field` (one line, many lines, password, keyboards) | text input | TextField / TextField / TextField, SecureField, TextEditor | done |
+| `PlainCheckbox` | tick box | Checkbox / Checkbox / Toggle(.checkbox) | done |
+| `Toggle` | switch | Switch / Switch / Toggle | done |
+| `PlainRadio` | one of several | Radio / RadioButton / Picker(.radioGroup) | done: `PlainRadio`, `PlainRadioGroup` |
+| `PlainSegmented` | one of a few, side by side | SegmentedButton / SegmentedButton / Picker(.segmented) | done |
+| `Slider`, range slider | a value on a track | Slider, RangeSlider / Slider, RangeSlider / Slider | done: `Slider`, `RangeSlider` |
+| `Stepper` | minus and plus around a number | (custom) / (custom) / Stepper | done |
+| `select` | pick one from a list that drops down | DropdownButton, DropdownMenu / ExposedDropdownMenuBox / Picker(.menu) | done: `PlainDropdown` (`select` is a word of the language) |
+| `datePicker`, `timePicker` | calendar and clock | showDatePicker, showTimePicker / DatePicker, TimePicker / DatePicker | done: `DateField` (a calendar, weeks from Monday), `TimeField` (hour and minute) |
+| `SearchBar` | a search field with suggestions | SearchBar, SearchAnchor / SearchBar / searchable | done |
+| `Autocomplete` | a field that suggests as you type | Autocomplete / (ExposedDropdownMenu) / searchSuggestions | done (the list shows under the field, not floating) |
+| `chips` | filter, choice and input chips | FilterChip, ChoiceChip, InputChip / FilterChip, InputChip / (custom) | done: `PlainChip` (pick, tick, remove); put them in a `Wrap` |
+| `Form`, `RowGroup` | grouped rows of settings with labels | (ListTile groups) / (custom) / Form, Section | done |
+| validation | an error under a field, a form that checks itself | Form, TextFormField / supportingText, isError / (custom) | done: `PlainFormField` shows an error (red edge, text) or help under a field; the checks are the app's |
+| `ColorPicker` | pick a color | (package) / (custom) / ColorPicker | done: swatches, and `ColorMixer` for any colour |
+| `Rating` | stars to give a score | (package) / (custom) / (custom) | done: `Rating` (tap or slide), `Stars` shows halves |
+| `PinField` | a one-time code or PIN in boxes | (package) / (custom) / (custom) | done (digits only by default, dots with `secure`, `onComplete`) |
+| `TagsField` | tags typed into one box | (InputChip in a field) / (custom) / (TextField tokens, macOS) | done (comma or return adds, the cross removes) |
+| `SignaturePad` | sign with a finger | (package) / (custom) / (PencilKit) | done (strokes as points; draw them back or send them) |
 
 ### Showing state
 
 | W5 | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| `calendar` | a month to look at, days marked | TableCalendar (package) / (custom) / (custom) | done (`onMonth` adds the arrows; `marked` days get a dot) |
-| `timeline` | steps of a history or a delivery | (package) / (custom) / (custom) | done (done, current, to come) |
-| `treeView` | folders that open | TreeView (package) / (custom) / OutlineGroup | done (`expanded` ids, `toggled` helper) |
-| `pagination`, `breadcrumbs` | pages of results, where you are | (custom) / (custom) / (custom) | done |
-| `avatarGroup` | faces overlapping, "+3" | (custom) / (custom) / (custom) | done |
-| `chatView` | message bubbles kept at the bottom, by day | (package) / (custom) / (custom) | done (with `chatComposer`; opens at the newest and stays there) |
-| `kanban` | cards dragged between columns | (package) / (custom) / (custom) | done (`kanbanMoved` applies a move; the board scrolls from headers and backgrounds) |
-| `countdown` | time left, ticking | (custom) / (custom) / Text(timerInterval:) | done (`onDone` once at zero) |
+| `Calendar` | a month to look at, days marked | TableCalendar (package) / (custom) / (custom) | done (`onMonth` adds the arrows; `marked` days get a dot) |
+| `Timeline` | steps of a history or a delivery | (package) / (custom) / (custom) | done (done, current, to come) |
+| `TreeView` | folders that open | TreeView (package) / (custom) / OutlineGroup | done (`expanded` ids, `toggled` helper) |
+| `PlainPagination`, `Breadcrumbs` | pages of results, where you are | (custom) / (custom) / (custom) | done |
+| `AvatarGroup` | faces overlapping, "+3" | (custom) / (custom) / (custom) | done |
+| `ChatView` | message bubbles kept at the bottom, by day | (package) / (custom) / (custom) | done (with `ChatComposer`; opens at the newest and stays there) |
+| `Kanban` | cards dragged between columns | (package) / (custom) / (custom) | done (`kanbanMoved` applies a move; the board scrolls from headers and backgrounds) |
+| `PlainCountdown` | time left, ticking | (custom) / (custom) / Text(timerInterval:) | done (`onDone` once at zero) |
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| `spinner` | indeterminate progress | CircularProgressIndicator / CircularProgressIndicator / ProgressView | done |
-| `progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | done |
+| `Spinner` | indeterminate progress | CircularProgressIndicator / CircularProgressIndicator / ProgressView | done |
+| `Progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | done |
 | `toast` | a short message | SnackBar / Snackbar / (custom) | done |
-| snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | done: `snackbar` |
-| `skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | done: `skeleton`, `skeletonItem` (with a shimmer) |
-| `tooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | done: on a long press |
-| `gauge` | a value on a dial | (package) / (custom) / Gauge | done |
-| empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | done: `emptyState`, `errorState` |
+| snackbar with an action | a message with "Undo" | SnackBarAction / Snackbar(action) / (custom) | done: `Snackbar` |
+| `Skeleton` | grey placeholders while loading | (shimmer package) / (placeholder) / redacted | done: `Skeleton`, `SkeletonItem` (with a shimmer) |
+| `PlainTooltip` | a hint on hover or long press | Tooltip / TooltipBox / help | done: on a long press |
+| `Gauge` | a value on a dial | (package) / (custom) / Gauge | done |
+| empty and error states | an icon, a sentence and a retry button | (custom) / (custom) / ContentUnavailableView | done: `PlainEmptyState`, `ErrorState` |
 
 ### Navigation
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| `navigator`, `appBar` | a stack of screens, slide, edge swipe, back | Navigator / NavHost / NavigationStack | done |
-| `tabs`, `tabBar` | bottom navigation, top tabs | NavigationBar, TabBar / NavigationBar, TabRow / TabView | done |
-| `dialog`, `sheet` | over the screen | AlertDialog, showModalBottomSheet / AlertDialog, ModalBottomSheet / alert, sheet | done |
+| `navigatorFrom`, `AppBar` | a stack of screens, slide, edge swipe, back | Navigator / NavHost / NavigationStack | done |
+| `tabScreens`, `TabBar` | bottom navigation, top tabs | NavigationBar, TabBar / NavigationBar, TabRow / TabView | done |
+| `Dialog`, `Sheet` | over the screen | AlertDialog, showModalBottomSheet / AlertDialog, ModalBottomSheet / alert, sheet | done |
 | tabs with a stack each | each tab its own navigator | (nested Navigator) / (nested NavHost) / TabView + NavigationStack | done: `tabNavigator` |
-| large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | done: `largeTitleScreen` (the large title scrolls under the bar, whose small title fades in) |
-| `drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | done (opened by the app, or by a swipe from the left edge with `drawerSwipe`) |
-| `navigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | done |
-| full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | done: `fullScreenSheet`, `popover` |
-| confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | done: `actionSheet` |
-| `expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | done (opens with a slide; closes at once) |
-| `wizard` | numbered steps | Stepper / (custom) / (custom) | done |
+| large and collapsing app bar, actions, search in it | the title shrinks as you scroll | SliverAppBar / LargeTopAppBar / navigationTitle(.large) | done: `LargeTitleScreen` (the large title scrolls under the bar, whose small title fades in) |
+| `Drawer` | a side menu | Drawer / ModalNavigationDrawer / (custom) | done (opened by the app, or by a swipe from the left edge with `DrawerSwipe`) |
+| `NavigationRail` | side tabs on tablets and desktops | NavigationRail / NavigationRail / sidebar | done |
+| full-screen sheet, popover | a cover over the whole screen; a bubble on wide screens | fullscreenDialog / (Dialog) / fullScreenCover, popover | done: `FullScreenSheet`, `PlainPopover` |
+| confirmation dialog (action sheet) | a list of choices from the bottom | CupertinoActionSheet / (sheet) / confirmationDialog | done: `ActionSheet` |
+| `Expandable` | a header that opens to show more | ExpansionTile / (AnimatedVisibility) / DisclosureGroup | done (opens with a slide; closes at once) |
+| `Wizard` | numbered steps | Stepper / (custom) / (custom) | done |
 | deep links, state restoration | open a screen from a link; come back after the app was killed | go_router, RestorationMixin / deepLinks, rememberSaveable / onOpenURL, SceneStorage | done: a link's first part names a `route` (`nav.openLink`, `nav.onLink`); `[app.links]` schemes and hosts (App Links, universal links); the named screens kept by the system and opened again (`stateText`, `restoreState`); not yet run on a phone |
 
 ### Lists and content
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
-| pull to refresh | `onRefresh` on `scroll` and `list` | RefreshIndicator / PullToRefreshBox / refreshable | done |
-| `listItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
-| reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `reorderableList` (by a handle; scrolls at the edges; a screen reader moves rows with the handles) |
-| infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `list(onEnd:)` |
-| `richText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `richText` (bold, sizes, colours, highlight, underline, strikethrough, links; italic made from the upright font; links not yet reachable one by one with a screen reader), `selectableText` (words selected by finger or mouse; one text at a time), clipboard on all three systems |
-| `markdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | done (pictures as their description) |
-| `table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | done (sorts numbers as numbers; built whole, not lazily) |
-| `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `lineChart`, `barChart` (a finger reads them with `onPick`), `pieChart` |
-| `zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | done (pinch, pan when zoomed, double tap; on devices once tested) |
-| `carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch or a trackpad scroll) |
+| pull to refresh | `onRefresh` on `Scroll` and `ListView` | RefreshIndicator / PullToRefreshBox / refreshable | done |
+| `ListItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
+| reorderable list | drag rows to reorder | ReorderableListView / (library) / onMove | done: `ReorderableList` (by a handle; scrolls at the edges; a screen reader moves rows with the handles) |
+| infinite list | load more at the end | (ScrollController) / (LazyListState) / onAppear | done: `ListView(onEnd:)` |
+| `RichText`, selectable text | styled spans, links, select and copy | RichText, SelectableText / AnnotatedString, SelectionContainer / Text + AttributedString, textSelection | done: `RichText` (bold, sizes, colours, highlight, underline, strikethrough, links; italic made from the upright font; links not yet reachable one by one with a screen reader), `SelectableText` (words selected by finger or mouse; one text at a time), clipboard on all three systems |
+| `MarkdownView` | Markdown shown as text (the markdown package) | (flutter_markdown) / (library) / Text(markdown) | done (pictures as their description) |
+| `Table` | rows and columns with headers, sortable | DataTable, Table / (custom) / Table | done (sorts numbers as numbers; built whole, not lazily) |
+| `charts` | line, bar, pie | (fl_chart) / (Vico) / Charts | done: `PlainLineChart`, `PlainBarChart` (a finger reads them with `onPick`), `PieChart` |
+| `Zoomable` | pinch to zoom and pan (photos, maps) | InteractiveViewer / (transformable) / MagnifyGesture | done (pinch, pan when zoomed, double tap; on devices once tested) |
+| `Carousel` | cards that snap as they scroll | CarouselView / HorizontalMultiBrowseCarousel / (ScrollView + paging) | done (lazy; snaps after a touch or a trackpad scroll) |
 
 ### Motion and gestures
 
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | animated values | a size, color or position that eases to its new value (`animated`, `mixColor`) | AnimatedContainer, TweenAnimationBuilder / animate*AsState / withAnimation | done |
-| enter and leave | fade and slide in and out | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | done: dialogs and sheets in and out; any view in and out (`appear(from:, to:)`) |
-| shared element | a picture that flies from a list to its detail | Hero / SharedTransitionLayout / matchedGeometryEffect | done: `hero` (with the navigator's push and pop) |
-| long press, double tap | more gestures (`pressable`) | GestureDetector / combinedClickable / onLongPressGesture | done |
-| drag | move things with a finger (`draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
-| pinch, rotate | two fingers | ScaleGestureDetector / transformable / MagnifyGesture, RotateGesture | done: `pinchable` (two fingers on Android and iOS, the trackpad on macOS; not yet run on a device) |
+| enter and leave | fade and slide in and out | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | done: dialogs and sheets in and out; any view in and out (`Appear(from:, to:)`) |
+| shared element | a picture that flies from a list to its detail | Hero / SharedTransitionLayout / matchedGeometryEffect | done: `SharedElement` (with the navigator's push and pop) |
+| long press, double tap | more gestures (`Pressable`) | GestureDetector / combinedClickable / onLongPressGesture | done |
+| drag | move things with a finger (`Draggable`) | Draggable, GestureDetector / draggable / DragGesture | done |
+| pinch, rotate | two fingers | ScaleGestureDetector / transformable / MagnifyGesture, RotateGesture | done: `Pinchable` (two fingers on Android and iOS, the trackpad on macOS; not yet run on a device) |
 | haptics | a tap felt | HapticFeedback / HapticFeedback / sensoryFeedback | done: `haptic` (not yet run on a phone) |
 
 ## What was still missing (22 December 2026)
@@ -216,27 +216,27 @@ do, and services of the phone.
 
 | suraes | What it is | Flutter / Compose / React Native |
 |---|---|---|
-| `text(align:, maxLines:, lineHeight:)` | lines at the start, middle or end; cut with an ellipsis; spaced | textAlign, maxLines + overflow, height / textAlign, maxLines, lineHeight / textAlign, numberOfLines, lineHeight |
-| `text(italic:, underline:, strike:)`, `span(italic:)` | leaning letters (made from the upright font), lines; `markdownView` shows emphasis | TextStyle / SpanStyle / fontStyle, textDecorationLine |
-| `field(autofocus:, ref:, onFocus:)`, `fieldRef` | the focus given, moved and heard of; Tab and a "next" return key go on by themselves | FocusNode / FocusRequester / ref.focus(), onFocus, onBlur |
-| `field(maxLength:, filter:, enabled:)` | a limit, a shape for what is typed, turned off | maxLength, inputFormatters, enabled / InputTransformation, enabled / maxLength, editable |
+| `Text(align:, maxLines:, lineHeight:)` | lines at the start, middle or end; cut with an ellipsis; spaced | textAlign, maxLines + overflow, height / textAlign, maxLines, lineHeight / textAlign, numberOfLines, lineHeight |
+| `Text(italic:, underline:, strike:)`, `span(italic:)` | leaning letters (made from the upright font), lines; `MarkdownView` shows emphasis | TextStyle / SpanStyle / fontStyle, textDecorationLine |
+| `Field(autofocus:, ref:, onFocus:)`, `fieldRef` | the focus given, moved and heard of; Tab and a "next" return key go on by themselves | FocusNode / FocusRequester / ref.focus(), onFocus, onBlur |
+| `Field(maxLength:, filter:, enabled:)` | a limit, a shape for what is typed, turned off | maxLength, inputFormatters, enabled / InputTransformation, enabled / maxLength, editable |
 | `scrollRef`, `onScroll` | scroll to a place, a row or the end; hear where it is | ScrollController / LazyListState / scrollTo, onScroll |
-| `adaptive` | a view built for the width it gets | LayoutBuilder / BoxWithConstraints / useWindowDimensions, onLayout |
-| `interceptBack` | ask before a screen is left | PopScope / BackHandler / BackHandler |
+| `Adaptive` | a view built for the width it gets | LayoutBuilder / BoxWithConstraints / useWindowDimensions, onLayout |
+| `InterceptBack` | ask before a screen is left | PopScope / BackHandler / BackHandler |
 | `after`, `every` | timers on the UI thread | Timer / LaunchedEffect + delay / setTimeout, setInterval |
 
 ### W7: views and gestures (started)
 
-Done: `sheet` is dragged down to close, and with `stops` rests at heights in between; text is
+Done: `Sheet` is dragged down to close, and with `stops` rests at heights in between; text is
 selected by finger (a long press or a double tap, two grips, a menu to cut, copy, paste and
-select all) in fields and in `selectableText`, and with the mouse on a Mac; views are dragged
-onto others (`dragSource`, `dropTarget`); the app has its own fonts (`useFont`, `.ttf` and `.otf`,
+select all) in fields and in `SelectableText`, and with the mouse on a Mac; views are dragged
+onto others (`DragSource`, `DropTarget`); the app has its own fonts (`useFont`, `.ttf` and `.otf`,
 weights 100 to 900, italics) and letter spacing; gradients of many colours, at an angle and
 round, clipping to a shape, blurred views and frosted glass (`linearGradient`, `radialGradient`,
-`clip`, `blurred`, `frosted`), a wheel picker and a range of days (`wheelPicker`,
-`dateRangeField`, with earliest and latest days), and rows that slide when a list changes
-(`animateChanges`), less motion when the system asks for it (`reduceMotion`), the mouse pointer
-on a Mac (hover, cursors, `hoverable`, tooltips on rest), words said aloud (`announce`),
+`Clip`, `Blurred`, `Frosted`), a wheel picker and a range of days (`WheelPicker`,
+`DateRangeField`, with earliest and latest days), and rows that slide when a list changes
+(`AnimateChanges`), less motion when the system asks for it (`reduceMotion`), the mouse pointer
+on a Mac (hover, cursors, `Hoverable`, tooltips on rest), words said aloud (`announce`),
 shortcuts and the keyboard through every control; headless only. Still to do:
 
 | What it is | Flutter / Compose / React Native |
@@ -251,7 +251,7 @@ subclasses stays out until there is a way without Java, as for the ones in phase
 Done (headless, and read on a Mac): the app going to the background and back (WP-13), the
 device and the app's version, the battery, online or not and over what, keeping the screen on,
 the status bar's style, asking for a review (`services.sur`), picking and saving a file on iOS
-and macOS (`files.sur`), autofill for passwords and codes (`field(autofill:)`), text read
+and macOS (`files.sur`), autofill for passwords and codes (`Field(autofill:)`), text read
 aloud, a sound played and sound recorded (`sound.sur`), the accelerometer, and locking the
 orientation. Still to do, when an app needs them: contacts, calendar, printing.
 
@@ -271,7 +271,7 @@ orientation. Still to do, when an app needs them: contacts, calendar, printing.
 | What it is | Flutter / Compose / React Native |
 |---|---|
 | the system's language and region; texts by language, with plurals | flutter_localizations, intl / stringResource, pluralStringResource / expo-localization |
-| numbers, money and dates as the region writes them; the week's first day in `dateField` | intl / (platform) / Intl |
+| numbers, money and dates as the region writes them; the week's first day in `DateField` | intl / (platform) / Intl |
 | rows from the right for right-to-left apps, the caret in right-to-left fields; Indic scripts | Directionality / LayoutDirection / I18nManager |
 
 Done (headless, and read on a Mac): the system's language and region, which rebuild the views
@@ -288,11 +288,11 @@ the checks by eye (the gallery mirrored, a native reader on the Arabic screens).
 | What it is | Flutter / Compose / React Native |
 |---|---|
 | Devanagari shaped as HarfBuzz shapes it; then the other Indic scripts | HarfBuzz in each |
-| bidi across the spans of `richText` | (the platform's text engine) |
+| bidi across the spans of `RichText` | (the platform's text engine) |
 
 Done (headless): Devanagari (`indic.sur`), the same glyphs and positions as `hb-shape` for 120
 texts in Noto Sans Devanagari and in Kohinoor, and Devanagari in the system's fonts; bidi
-across the spans of `richText` (each line's words in the bidi order, right-to-left
+across the spans of `RichText` (each line's words in the bidi order, right-to-left
 paragraphs on the right). Next: Bengali, Gurmukhi, Gujarati, Tamil and the others on the
 same shaper.
 
@@ -331,7 +331,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
 2. Safe areas, the keyboard pushing content up, edge-to-edge on Android 15 and 16 (done: the
    insets come from the window, the focused field scrolls into view, target SDK 36).
 3. Animations: animated values, enter and leave transitions (dialogs, sheets, the switch) (done;
-   enter and leave for any view are done in W1 (`appear`)).
+   enter and leave for any view are done in W1 (`Appear`)).
 4. Gestures: long press, swipe to dismiss, horizontal drag and scrolling (done; a lazy sideways
    list and buttons behind a swiped row are done in W1).
 5. Theming: light and dark mode, the system's text size (done: colour roles and light/dark
@@ -343,7 +343,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
    `secureStorage`; checked on the iOS simulator and the Android emulator; the macOS Keychain
    path is built but was not run here, to keep tests out of the user's login keychain).
 8. Widgets W1: the layout, look, buttons and lists that every screen is built from (icons
-   first: tabs, buttons and list rows all need them; `icon`, `iconButton`, `card`, `divider`, `avatar`, `badge`, `progress`, button styles, `listItem`, `stack`, `positioned`, `fab`, `wrap`, `grid`, borders, shadows, gradients, text styles, `opacity`, `transform`, `swipeActions`, `hlist`, `lazyGrid`, `appear`, `align`, `center`, `sized`, `aspect`, `list(onEnd:)`, `tabNavigator`, `drawUnderBars`, `safeArea` and rotation are done: W1 is complete).
+   first: tabs, buttons and list rows all need them; `Icon`, `PlainIconButton`, `Card`, `PlainDivider`, `PlainAvatar`, `CountBadge`, `Progress`, button styles, `ListItem`, `Stack`, `Positioned`, `Fab`, `Wrap`, `Grid`, borders, shadows, gradients, text styles, `Opacity`, `Transform`, `SwipeActions`, `Hlist`, `LazyGrid`, `Appear`, `Align`, `Center`, `Sized`, `Aspect`, `List(onEnd:)`, `tabNavigator`, `drawUnderBars`, `SafeArea` and rotation are done: W1 is complete).
 9. Run on a real iPhone and a real Android phone; release builds for both stores.
 
 ### Phase 2: the platform, without plugins, and forms

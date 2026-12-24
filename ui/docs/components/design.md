@@ -71,30 +71,39 @@ the control, and names it for a screen reader.
 - Everything pressed is at least 44 points tall: a control drawn smaller (xs, sm, chips) gets
   a transparent hit area of 44. Where text is scaled up to 1.25x or more, controls grow with
   it instead (nothing has a fixed height that text can overflow).
-- Focus is `ui`'s: the ring is the accent, and `pressable` shows it for the keyboard.
+- Focus is `ui`'s: the ring is the accent, and `Pressable` shows it for the keyboard.
 - Every icon-only control has a `label`; icons beside text are decorative.
 - Text scale 2.0, right-to-left languages and reduced motion are drawn in the sweep test
   (`tests/components_sweep_test.sur`): nothing may be wider than the screen.
 - Icons are asked for by a meaning of the components' (`"close"`, `"chevronDown"`) and drawn in one
   place, `src/parts/glyph.sur`. Changing the icon set changes one table.
 
-## Names, next to `ui`'s
+## Names: one rule for all of `ui`
 
-`ui` already has `button`, `card`, `badge`, `avatar`, `dialog`... A component that draws
-something is named like a type: `Button(...)`, `Badge(...)`, `Input(...)`, `Modal(...)`. That
-is how components are written in the declarative toolkits people come from (SwiftUI, Compose,
-Flutter, React, QML), and it tells a component from `ui`'s own building blocks at a glance:
-`ui.button` is the plain one, `Button` the styled one, as in JSX small letters are the
-platform's elements and capitals are components. What only answers a question (`chooseTheme`,
-`passwordStrength`, `iconOf`) is named like any function. This is a rule of the components,
-not of the language: suraes's own guide still writes functions in small letters.
+What draws something is named like a type; what answers or does something is named like a
+function. So every function of `pkg.ui` that returns a `Node` is written with a capital:
+`Column`, `Row`, `Text`, `ListView`, `Image`, and the styled parts `Button(...)`, `Badge(...)`,
+`Input(...)`, `Modal(...)`. That is how views are written in the declarative toolkits people
+come from (SwiftUI, Compose, Flutter, React, QML), and it tells a view from a call that does
+something (`signal`, `run`, `theme`, `haptic`, `after`, `byWidth`, `chooseTheme`) at a glance.
+This is a rule of `ui`, not of the language: suraes's own guide still writes functions in small
+letters.
 
-They come through one module, `pkg.ui.components` (by name, or all with `.*`). No two parts
-share a name: the door has one name for one thing, and the script that writes it refuses a
-second. Behind the door the parts are written by area in `src/parts`: `actions`, `display`,
-`feedback`, `forms`, `navigation`, `overlays`, `layout`, and the blocks `marketing`,
-`accounts`, `commerce`, `apps`; plus `theme`, `tokens`, `color`, `glyph`. The values parts
-take (a plan, a product) are in `partdata`.
+Where a styled part and a plain building block share a word, the part has the short name
+(`Button`) and the plain block it restyles has `Plain` before it (`PlainButton`, `PlainBadge`);
+the parts call the plain ones. Where the two are different things that only share a word, the
+building block has a name that says what it is: `SharedElement` (the old `hero`), `KeyShortcut`
+(the old `shortcut`), `RowGroup` (the old `section`), `CountBadge`. The complete list is in
+[names.md](names.md). No two public names of `pkg.ui` differ only in case, apart from a type and
+the function that makes one (`Camera`, `camera()`).
+
+Everything comes through one module, `pkg.ui` (by name, or all with `.*`): the building blocks,
+the parts, the values parts take (`Plan`, `Product`, `SignInForm`), the theme and the tokens.
+Behind it the building blocks are in `src/foundation.sur` and the parts are written by area in
+`src/parts`: `actions`, `display`, `feedback`, `forms`, `navigation`, `overlays`, `layout`, and
+the blocks `marketing`, `accounts`, `commerce`, `apps`; plus `theme`, `tokens`, `color`, `glyph`.
+The values parts take are in `partdata`. `src/lib.sur` passes their names on with `public import`;
+a helper that is not part of the API is `internal` there.
 
 ## Prior art
 

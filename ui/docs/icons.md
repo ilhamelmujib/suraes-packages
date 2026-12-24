@@ -2,12 +2,12 @@
 
 ![All the icons, line style](icons/sheet.png)
 
-`ui.icon(name, size, color, label)` draws one of 336 icons of our own, in any colour. Every icon
+`ui.Icon(name, size, color, label)` draws one of 336 icons of our own, in any colour. Every icon
 is built from lines, arcs, circles, soft rectangles and béziers on a 24 by 24 grid, in one visual
 language, and drawn by suraes (`src/icons.sur`, `iconprogram.sur`, `iconstroke.sur`; the drawings
 are text in `src/icondata.sur`). No font and no file is read.
 
-- **Styles.** Set `node.style` on the node `icon` returns to `"soft"` (the line over a light tint
+- **Styles.** Set `node.style` on the node `Icon` returns to `"soft"` (the line over a light tint
   of its colour) or `"solid"` (filled, details cut out); the default is `"line"`.
   `examples/iconsheet.sur` shows all of them with a search box.
 - **Names.** `iconNames()` lists our names (plain English, lowerCamelCase, the thing first:

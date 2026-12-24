@@ -29,7 +29,7 @@ this repository is refused for billing today).
 
 ## Frames, without a window (`frames/`)
 
-`frames/src/main.sur` builds a screen the way an app does — a header, a field and a `list` of
+`frames/src/main.sur` builds a screen the way an app does — a header, a field and a `List` of
 1,000 rows (a text and a button each) — makes a `Ui`, resizes it to 390 × 844, and times each
 frame as a host times one: `prepare()` (layout and the damaged region), then `paint()` into a
 `Surface` at scale 3. No window, no GPU, no copy to a screen.

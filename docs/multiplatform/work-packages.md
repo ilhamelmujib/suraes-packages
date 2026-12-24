@@ -99,7 +99,7 @@ documentation; **first see it happen** on an API 36 emulator.
 **Done when.**
 - [ ] The manifest test covers the attribute.
 - [ ] On API 34 and 36 emulators, back closes in turn: the keyboard, a menu, a dialog, a sheet, a screen, the app.
-- [ ] `interceptBack` is asked before a screen with changes is left.
+- [ ] `InterceptBack` is asked before a screen with changes is left.
 - [ ] The notes of the run (what was pressed, what happened) are in the commit or its issue.
 
 **Risk.** The opt-out may not work in this path. If so, raise decision 4 at once.
@@ -422,7 +422,7 @@ those restart the activity, and only named screens come back.
   to `configChanges` and handle each in `onConfigChanged`. Test that density reaches the text cache.
 - iOS: `makeSurface` depends on the size and scale; check it is remade while dragging a window's
   edge. `mainScreen` is still read once for the traits (`ui/src/ios.sur`): use the window's.
-- `ui.onLifecycle { state -> }` with active, inactive and background (the first row of W8).
+- `ui.OnLifecycle { state -> }` with active, inactive and background (the first row of W8).
   Android's `onPause` and `onStop` are not hooked at all today. Stop drawing in the background.
 - What a user typed must survive a restart by the system. Decide what is kept beyond the
   navigator's screens (`stateText`), and write it down.
@@ -436,7 +436,7 @@ those restart the activity, and only named screens come back.
 **Status, 22 December 2026.** In the code: `configChanges` in `gen.sur` now names
 `orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|layoutDirection|locale`,
 so split screen, a resize, rotation and a density change come to the running activity;
-`ui.onLifecycle { state -> }` (a zero-size node, as `interceptBack`, so the tree owns the
+`ui.OnLifecycle { state -> }` (a zero-size node, as `InterceptBack`, so the tree owns the
 listener) hears `active`, `inactive` and `background` from `Ui.lifecycle`; the platforms call it
 from `onStart`/`onPause`/`onStop` (Android), `applicationDidBecomeActive:`/`WillResignActive:`/
 `DidEnterBackground:`/`WillEnterForeground:` (iOS) and the same on macOS; `Ui.frame`, Android's
@@ -477,7 +477,7 @@ None of this was run by hand.
 | play and record sound; read text aloud | after | `AVAudioPlayer`, `AVSpeechSynthesizer`; `AAudio`, `TextToSpeech` |
 | motion sensors, contacts, calendar, printing | after | one at a time, when an app needs it |
 
-**Rules for each.** One function in `lib.sur`; a fake for tests; an answer that says "not on this
+**Rules for each.** One function in `foundation.sur` (`lib.sur` passes it on); a fake for tests; an answer that says "not on this
 platform" and never a crash; the permission and its reason in `[app.permissions]`; a line in the
 README's table; for iOS, its effect on the privacy manifest.
 
@@ -490,7 +490,7 @@ passed on both phones.
 screen on, the status bar's style, ask for a review; the gallery's System screen. On this Mac
 the model, system, battery and network were read for real. Then `pickFile` and `saveFile`
 (`files.sur`; iOS document picker, macOS panels; Android answers "" until WP-18) and
-`field(autofill:)` (iOS content types, Android autofill hints). **Still open:** files on
+`Field(autofill:)` (iOS content types, Android autofill hints). **Still open:** files on
 Android, the device script, and everything on the phones. Of the "after" rows, speech, playing
 a sound, recording sound, the accelerometer and locking the orientation are written too
 (`sound.sur`, `services.sur`); contacts, calendar and printing wait for an app that needs them
@@ -626,18 +626,18 @@ Two commits; each can be done without the other. The rest of W7 is finished.
 | Item | Design |
 |---|---|
 | Gradients: more colours, an angle, round | `paintGradient` in `paint.sur` draws two colours in strips from a text, "a,b" or "a,b,across". Keep reading that form; add stops, an angle and a centre. Make a table of 256 colours once and look each pixel up |
-| `clip(child, radius / shape)` | copy what is under the area, paint the child, put the copy back outside a mask with soft edges. Touches outside the shape do not hit |
-| `blurred(child, radius)`, `frosted(...)` | paint into a layer, blur with three box passes. `frosted` reads only pixels inside its own rectangle; when anything in it changes, all of it is repainted (`damage.sur`) |
-| `animateChanges(container)` | children with keys slide from their old place, new ones fade in, removed ones fade out if the container is still there. In lazy lists only moves. Not on a resize, nor in `reorderableList` |
-| a date range | a third kind of the popup behind `dateField`; two days in one Int; earliest and latest day |
-| `wheelPicker` | a lazy list that snaps. `startSnap` in `screen.sur` works sideways only: make it work both ways, with the stride `itemHeight + gap` |
+| `Clip(child, radius / shape)` | copy what is under the area, paint the child, put the copy back outside a mask with soft edges. Touches outside the shape do not hit |
+| `Blurred(child, radius)`, `Frosted(...)` | paint into a layer, blur with three box passes. `Frosted` reads only pixels inside its own rectangle; when anything in it changes, all of it is repainted (`damage.sur`) |
+| `AnimateChanges(container)` | children with keys slide from their old place, new ones fade in, removed ones fade out if the container is still there. In lazy lists only moves. Not on a resize, nor in `ReorderableList` |
+| a date range | a third kind of the popup behind `DateField`; two days in one Int; earliest and latest day |
+| `WheelPicker` | a lazy list that snaps. `startSnap` in `screen.sur` works sideways only: make it work both ways, with the stride `itemHeight + gap` |
 
 ### Part B: how it is used
 
 | Item | Design |
 |---|---|
-| hover, pointer shapes | `NSTrackingArea` and `NSCursor` in `macos.sur`; one hovered path in `Ui`; `tooltip` opens on hover too |
-| `shortcut("cmd+s") { }` | a node, so that it lives as long as its screen; the innermost screen wins; typing in a field comes first |
+| hover, pointer shapes | `NSTrackingArea` and `NSCursor` in `macos.sur`; one hovered path in `Ui`; `PlainTooltip` opens on hover too |
+| `KeyShortcut("cmd+s") { }` | a node, so that it lives as long as its screen; the innermost screen wins; typing in a field comes first |
 | the keyboard everywhere | Tab goes through every control and not only fields, with a ring that shows where; Space and Enter press, arrows move inside a group, Escape closes. Also with a keyboard attached to a phone or tablet |
 | less motion | `reduceMotion()` as a bit of the theme, so views rebuild when it changes. `UIAccessibilityIsReduceMotionEnabled`; `accessibilityDisplayShouldReduceMotion`; `animator_duration_scale` = 0. Slides become fades; the shimmer stops |
 | `announce(text)` | notification 1008 with the text on iOS; `NSAccessibilityAnnouncementRequestedNotification`; `announceForAccessibility` through JNI. Toasts and form errors use it |
@@ -645,25 +645,25 @@ Two commits; each can be done without the other. The rest of W7 is finished.
 **Done when.**
 - [x] Every item meets the roadmap's definition of a finished widget, and has a page in the gallery (written and headless).
 - [ ] Damage tests: a change repaints its own area, and fails when the fix is taken out (each compares with a full repaint; not yet checked by taking the fix out).
-- [x] `frosted` over a scrolling list, headless: 3 ms a frame or less for a bar of 390 × 90 points (2.4 ms).
+- [x] `Frosted` over a scrolling list, headless: 3 ms a frame or less for a bar of 390 × 90 points (2.4 ms).
 - [ ] The gallery can be used from start to end without a mouse on a Mac (headless with a gallery-shaped app; not yet by hand).
 
 **Status, 22 December 2026.** Part A, first half, written and headless: gradients (stops, an
-angle, round; one table of 256 colours), `clip` (rounded corners or an oval, smooth edge,
-touches cut to the shape), `blurred` and `frosted` with their damage rules, the gallery's
-Effects screen, and `tests/effects_test.sur`. `frosted` over a scrolling list: 2.4 ms a frame,
-median, at 3x (`frames_frosted_scroll`), under the 3 ms of the line above. Then `wheelPicker`
-(snapping up and down) and `dateRangeField` with earliest and latest days, in the gallery's
-Pickers screen (`tests/wheel_test.sur`, `tests/pickers_test.sur`). Then `animateChanges`
+angle, round; one table of 256 colours), `Clip` (rounded corners or an oval, smooth edge,
+touches cut to the shape), `Blurred` and `Frosted` with their damage rules, the gallery's
+Effects screen, and `tests/effects_test.sur`. `Frosted` over a scrolling list: 2.4 ms a frame,
+median, at 3x (`frames_frosted_scroll`), under the 3 ms of the line above. Then `WheelPicker`
+(snapping up and down) and `DateRangeField` with earliest and latest days, in the gallery's
+Pickers screen (`tests/wheel_test.sur`, `tests/pickers_test.sur`). Then `AnimateChanges`
 (`tests/motion_test.sur`), which finishes part A. Part B: `reduceMotion` read on the three
 platforms, with fades in place of slides and no shimmer (`tests/reducemotion_test.sur`).
-Then hover, cursors, `hoverable`, tooltips on rest (macOS) and `announce` with spoken
+Then hover, cursors, `Hoverable`, tooltips on rest (macOS) and `announce` with spoken
 snackbars and toasts, in the gallery's Pointer screen (`tests/hover_test.sur`). Then
-`shortcut`, Tab through every control with a ring, Space and Return, arrows in groups and on
+`KeyShortcut`, Tab through every control with a ring, Space and Return, arrows in groups and on
 sliders, Escape, keys on an iPad and Android keyboard, form errors said aloud
 (`tests/keyboard_test.sur`, with a gallery-shaped app used by keys alone). **WP-21 is written
 and headless.** **Still open:** the pointer on an iPad and on Android; none of it seen on a simulator, an emulator, a phone or by hand
-on a Mac. A `clip` of any other shape (a path) is not offered; the wheel is offered to a screen
+on a Mac. A `Clip` of any other shape (a path) is not offered; the wheel is offered to a screen
 reader as its rows, not as one adjustable control.
 
 ---
@@ -674,11 +674,11 @@ reader as its rows, not as one adjustable control.
 |---|---|---|
 | the system's language and region | yes | `NSLocale.preferredLanguages`; `LocaleList` through JNI; changes while running |
 | texts by language, with plurals | yes | files in `assets/` (after WP-01), checked when building: a missing key is an error with its name. Plural rules generated from CLDR as `ucd.sur` is from Unicode |
-| numbers, money, dates; the first day of the week | yes | tables from CLDR for the languages an app names, so others cost nothing. `dateField` starts on Monday for everyone today |
+| numbers, money, dates; the first day of the week | yes | tables from CLDR for the languages an app names, so others cost nothing. `DateField` starts on Monday for everyone today |
 | layout from the right | yes | rows, padding, back arrows, swipes and progress mirrored by one flag in `layout.sur`, not in each widget |
 | the caret in right-to-left fields | yes | places by the bidi order; arrows move as they look |
 | Indic scripts | after | Devanagari first in `shape.sur`, compared with `hb-shape` glyph for glyph, as Arabic was. Devanagari done (W10, `indic.sur`) |
-| bidi across the spans of `richText` | after | done (W10): the words of each line in the bidi order (`tests/richbidi_test.sur`) |
+| bidi across the spans of `RichText` | after | done (W10): the words of each line in the bidi order (`tests/richbidi_test.sur`) |
 
 **Status, 22 December 2026.** Written: the system's language and region (`ui/src/lang.sur`;
 `NSLocale` with its change notification on iOS and macOS, `LocaleList` with the other settings
@@ -688,12 +688,12 @@ are written by hand from CLDR for the languages listed in the CHANGELOG, not gen
 `tests/i18n_test.sur`. Then numbers, money, dates, times and the week's first day
 (`ui/src/formats.sur`, `tests/formats_test.sur`): tables copied by hand from CLDR for eleven
 languages, built in rather than generated for the languages an app names, as the design
-asked; `dateField` starts on the region's first day. Then layout from the right: one flag
+asked; `DateField` starts on the region's first day. Then layout from the right: one flag
 (`node.fromRight`) and one place in `layout.sur` mirror every child, and the widgets that point
-a way turn (`tests/mirror_test.sur`); `hscroll`, menus and `drawing` are not mirrored yet.
+a way turn (`tests/mirror_test.sur`); `Hscroll`, menus and `Drawing` are not mirrored yet.
 Then the caret in one-line fields by the bidi order (`tests/caret_test.sur`), and
 `examples/helpdesk-mobile` in English, Indonesian and Arabic (`assets/texts/`, its
-`tests/languages_test.sur`); the gallery's System screen switches to Arabic. Then `hscroll`, `hlist` and menus from the right (`node.acrossShift`). Then the caret in multi-line fields, line by line. After 1.0, begun (W10): Devanagari, glyph for glyph as `hb-shape` for 120 texts (`tests/indic_test.sur`), and bidi across the spans of `richText`. **Still open:** the done-when boxes, which need a
+`tests/languages_test.sur`); the gallery's System screen switches to Arabic. Then `Hscroll`, `Hlist` and menus from the right (`node.acrossShift`). Then the caret in multi-line fields, line by line. After 1.0, begun (W10): Devanagari, glyph for glyph as `hb-shape` for 120 texts (`tests/indic_test.sur`), and bidi across the spans of `RichText`. **Still open:** the done-when boxes, which need a
 phone (the language changed in the system's settings), eyes on the mirrored gallery, and a
 native reader.
 

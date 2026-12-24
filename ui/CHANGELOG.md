@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Breaking: one module and one rule of names.** `import pkg.ui.{Node, Button, Column, Text}`: the
+  building blocks and the styled components are in one module now (`pkg.ui.components` and `pkg.ui.kit`
+  are gone), and what draws something is named like a type, what answers or does something like a
+  function. Every function that returns a `Node` is `PascalCase`: `column(` is `Column(`, `text(` is
+  `Text(`, `list(` is `ListView(`, `image(` is `Image(`; `signal`, `run`, `theme`, `haptic`, `after`,
+  `byWidth` and the rest keep small letters. Special cases:
+  - the 18 building blocks that share a word with a styled component get `Plain` before it
+    (`PlainButton`, `PlainDivider`, `PlainAvatar`, `PlainCheckbox`, `PlainRadio`, `PlainRadioGroup`,
+    `PlainSegmented`, `PlainChip`, `PlainPagination`, `PlainCountdown`, `PlainDropdown`, `PlainTooltip`,
+    `PlainEmptyState`, `PlainFormField`, `PlainIconButton`,
+    `PlainLineChart`, `PlainBarChart`, `PlainPopover`), and the styled one keeps the short name;
+  - where the two only share a word, the block is named for what it is: `hero` is `SharedElement`,
+    `shortcut` is `KeyShortcut`, `section` is `RowGroup`, `badge` is `CountBadge`; `tabs` (it returns a
+    render function) is `tabScreens`;
+  - the types `Text` and `Image` are `TextEngine` and `ImageData`; `navigator(root)` is
+    `navigatorFrom(root)` (the type `Navigator` stays);
+  - `TOUCH`, `READING`, `FORM` and `BAND` are `TOUCH_SIZE`, `READING_WIDTH`, `FORM_WIDTH`, `BAND_WIDTH`;
+  - no name is the same as one of the language: the list is `ListView` and the labelled slider
+    `RangeField`, since `List` and `Range` are types of suraes.
+
+  The building blocks moved from `src/lib.sur` to `src/foundation.sur`; `src/lib.sur` is a few lines
+  of `public import` that pass on the names of the foundation, of the eleven modules of `src/parts`
+  and of `partdata` (and the theme and tokens as `chooseTheme`, `spacePoints`…), and `src/components.sur`
+  is gone. The helper `initials` of `parts.display` is `internal`. Every
+  old and new name is in [docs/names.md](docs/names.md); `python3 tools/rename/pascal.py path/to/app`
+  (`--dry-run` shows the change) rewrites an app, and the older names of the week before with it
+  (`pkg.ui.components`, `look=`, lowerCamel parts, `SignIn`/`SignUp`/`CartLine`, width classes
+  `narrow`…`ultraWide`).
+
 - **Windows, a first step.** `ui.run` opens a Win32 window on `x86_64-windows` (`src/windows.sur`,
   system calls in `src/winapi.sur`, through `LoadLibraryA` and `GetProcAddress`): per-monitor DPI v2,
   a DIB section painted with only the damaged rectangles, a 60 Hz timer that stops when idle, mouse,

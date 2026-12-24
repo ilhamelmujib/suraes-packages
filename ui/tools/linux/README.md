@@ -44,7 +44,7 @@ signature and the interfaces of its object arguments.
 | `pickFile`, `saveFile` | work with `zenity` or `kdialog`, started in the background; "" (cancelled) without one |
 | `permission`, `askPermission` | "granted" (a desktop asks for nothing) |
 | `haptic`, `share`, `keepScreenOn`, `statusBarStyle`, `requestReview`, `lockOrientation`, `motion`, `openAppSettings` | false, as other platforms answer when they cannot |
-| `speak`, `playSound`, `startRecording`, `audioPlayer`, `audioRecorder`, `camera`, `video` | not available: they answer "no audio player on this system" and the like |
+| `speak`, `playSound`, `startRecording`, `audioPlayer`, `audioRecorder`, `camera`, `Video` | not available: they answer "no audio player on this system" and the like |
 | `pickPhoto`, `takePhoto`, `mediaPicker`, `readVideo` | "" / nil (cancelled) |
 | `canAuthenticate`, `authenticate` | false, "unavailable" |
 | `locate`, `registerForPush`, `browserSession` | nil, "", a "no browser session" failure |

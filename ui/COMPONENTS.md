@@ -12,14 +12,13 @@ fields, lists, charts); the components give them a design.
 
 ```suraes
 import pkg.ui
-import pkg.ui.{Node, signal, column}
-import pkg.ui.components.{Button, Input, chooseTheme, currentTheme}
+import pkg.ui.{Node, signal, Column, Button, Input, chooseTheme, currentTheme}
 
 fun app() -> () -> Node {
     let email = signal("")
     chooseTheme("harbor")
     return {
-        column([
+        Column([
             Input(email.get(), label="Email", hint="We never share it", keyboard="email") { s -> email.set(s) },
             Button("Create account", size="lg", block=true) { create(email.get()) },
             Button("Not now", style="ghost", tone="neutral", block=true) { skip() },
@@ -32,19 +31,20 @@ Every part is a plain function that returns a `ui` Node. It keeps no state: the 
 values in signals, as in [ui/STATE.md](STATE.md), and a part shows the value it is given
 and calls back with the next one.
 
-**One door, and names like types.** `import pkg.ui.components.{Button, Alert}` (or
-`pkg.ui.components.*` for all of them) gives every part under its own name: `Button(...)`,
-`Hero(...)`, `PricingTable(...)`. A part that draws something is written like a type, as
-components are in SwiftUI, Compose, Flutter and React; `ui`'s own building blocks stay small
-letters (`column`, `text`, `ui.button`), so `Button` is the styled one and `ui.button` the
-plain one. The values parts take come through the same door (`Plan`, `Product`,
-`SignInForm`), with the theme (`chooseTheme`, `currentTheme`, `themeFromAccent`,
-`themeNames`) and the tokens (`spacePoints`, `TOUCH`, `READING`). The parts are written in
-the modules of `src/parts` (`actions`, `display`, `feedback`, `forms`, `navigation`,
-`overlays`, `layout`, `marketing`, `accounts`, `commerce`, `apps`), which the catalogue
-below names; `src/components.sur` is written from them by `python3 tools/components/door.py`
-(run it after changing a public function there; `--check` says whether it is in step). The
-modules can be imported on their own too (`pkg.ui.parts.forms`).
+**One module, and names like types.** `import pkg.ui.{Button, Alert}` (or `pkg.ui.*` for all of
+them) gives every part under its own name: `Button(...)`, `Hero(...)`, `PricingTable(...)`, in
+the same module as the building blocks (`Column`, `Text`, `Image`). One rule of names covers
+all of `pkg.ui`: what draws something is written like a type, as components are in SwiftUI,
+Compose, Flutter and React; what answers or does something is written like a function
+(`signal`, `run`, `chooseTheme`). Where a styled part and a plain building block share a word,
+the part has the short name (`Button`) and the plain one `PlainButton`; ui/docs/names.md lists
+every name that changed. The values parts take come through the same module (`Plan`, `Product`,
+`SignInForm`), with the theme (`chooseTheme`, `currentTheme`, `themeFromAccent`, `themeNames`)
+and the tokens (`spacePoints`, `TOUCH_SIZE`, `READING_WIDTH`). The parts are written in the
+modules of `src/parts` (`actions`, `display`, `feedback`, `forms`, `navigation`, `overlays`,
+`layout`, `marketing`, `accounts`, `commerce`, `apps`), which the catalogue below names, and the
+building blocks in `src/foundation.sur`; `src/lib.sur` passes their names on (`public import`).
+The modules can be imported on their own too (`pkg.ui.parts.forms`).
 
 **Status: 0.1, early.** Drawn and tested headlessly (layout, contrast, taps, right-to-left, text
 at twice the size). Not yet looked at on a phone or in a window by a person.
@@ -84,7 +84,7 @@ Colours are worked out in OKLCH and every pair that carries text is moved until 
 
 ## Catalogue
 
-About 145 parts, by the module they are written in (all come through `pkg.ui.components`). One line each; every one is in the gallery
+About 145 parts, by the module they are written in (all come through `pkg.ui`). One line each; every one is in the gallery
 (`examples/components-gallery.sur`) and in `pkg.ui.parts.showcase`.
 
 **`actions`** — `Button` (tone, style, size, icon, loading, block, shape), `IconButton`,
@@ -101,7 +101,7 @@ About 145 parts, by the module they are written in (all come through `pkg.ui.com
 
 **`forms`** — `FormField`, `Input` (hint, error, prefix, suffix, sizes), `Textarea` (counter),
 `SearchField`, `PasswordField` (strength meter), `Dropdown`, `Combobox`, `Checkbox`, `Radio`,
-`RadioGroup`, `SwitchRow`, `ChoiceCard`, `Segmented`, `Range`, `Quantity`, `OtpField`, `Swatches`,
+`RadioGroup`, `SwitchRow`, `ChoiceCard`, `Segmented`, `RangeField`, `Quantity`, `OtpField`, `Swatches`,
 `DropZone`, `FormSection`, `FormActions`, `ValidationSummary`.
 
 **`navigation`** — `Tabs` (underline, pill, boxed), `Breadcrumb`, `Pagination`, `Steps`,
@@ -140,7 +140,7 @@ a tablet, a desktop window and a browser:
   `tokens.BAND` (880). All are centred in what is left.
 - `commerce.CartSummary` puts the summary and the button beside the lines from 720 points.
 - `layout.Page`, `Container`, `Responsive`, `SidebarLayout` and `MasterDetail` are for whole
-  screens; `ui.widthClass` ("sm" to "xxl"), `ui.byWidth`, `ui.forSpace`, `ui.twoPane` and `ui.navigationFrame`
+  screens; `ui.widthClass` ("sm" to "xxl"), `ui.byWidth`, `ui.ForSpace`, `ui.TwoPane` and `ui.NavigationFrame`
   (see the README of `ui`) for the rest, folds included.
 
 The tests draw every section of the showcase at 390, 600, 840, 960 and 1280 points and fail
@@ -157,7 +157,7 @@ reading direction (`ui` mirrors them).
 
 - The dropdown and the slider of `ui` draw their own fill; the components frames them (label, hint,
   error) but in dark the dropdown's fill is `ui`'s surface, not the theme's. Fields are filled
-  with the theme's surface (`field` honours a `bg`).
+  with the theme's surface (`Field` honours a `bg`).
 - Parts that are as wide as their content hug in a row and stretch in a column; put them in
   `layout.Start`, `layout.End` or `layout.Centered` to keep their own width.
 - Icons are `ui`'s own set ([docs/icons.md](docs/icons.md)); the components asks for them by a meaning
