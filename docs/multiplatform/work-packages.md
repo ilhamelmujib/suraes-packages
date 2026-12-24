@@ -33,8 +33,8 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-16](#wp-16-a-stable-api) | A stable API | 1.0 | M | beta | the owner's review | started: `ui/API.md`, `ui/API.txt`, `ui/tools/api.sh` (not yet read by the owner) |
 | [WP-17](#wp-17-reaching-the-system-from-an-app) | Reaching the system from an app | 1.0 | M | 16 | | not started |
 | [WP-18](#wp-18-android-callbacks-and-push) | Android callbacks and push | after 1.0 | L | 07 | **decision 4** | not started |
-| [WP-19](#wp-19-linux-and-windows) | Linux and Windows | after 1.0 | L | 16 | **decision 1** | a first step written for both. Linux: a Wayland window, input, clipboard; checked on headless sway only. Windows: a Win32 window, input, clipboard, DPI, dark mode; checked under Wine only, never on Windows itself. Neither has an input method, a screen reader or packages |
-| [WP-20](#wp-20-the-web) | The web | after 1.0 | L | 16 | **decision 1** | a first step written: a canvas page with one fixed loader of ours (JavaScript, 490 lines), input, typing, clipboard, hash addresses, a reader tree; needs JSPI in the browser; checked in Playwright's Chromium, Firefox and WebKit only; no network from apps, no kept storage, no symbol or emoji font |
+| [WP-19](#wp-19-linux-and-windows) | Linux and Windows | 1.0 | L | 16 | **decision 1** | a first step written for both. Linux: a Wayland window, input, clipboard; checked on headless sway only. Windows: a Win32 window, input, clipboard, DPI, dark mode; checked under Wine only, never on Windows itself. Neither has an input method, a screen reader or packages |
+| [WP-20](#wp-20-the-web) | The web | 1.0 | L | 16 | **decision 1** | a first step written: a canvas page with one fixed loader of ours (JavaScript, 490 lines), input, typing, clipboard, hash addresses, a reader tree; needs JSPI in the browser; checked in Playwright's Chromium, Firefox and WebKit only; no network from apps, no kept storage, no symbol or emoji font |
 | [WP-21](#wp-21-what-is-left-of-w7) | What is left of W7 | 1.0 | L | | | started: parts A and B written (headless); by hand on a Mac, the pointer on iPad and Android open |
 | [WP-22](#wp-22-languages-w9) | Languages (W9) | 1.0, in part | L | | | started: every "yes" row written (headless; read on a Mac); the checks by eye open |
 
@@ -590,7 +590,7 @@ possible on Android.
 
 ## WP-19: Linux and Windows
 
-**After 1.0**, by decision 1. The drawing, layout and text do not change; what is missing is a window
+**In 1.0**, by decision 1 (all six platforms, 24 December 2026). The drawing, layout and text do not change; what is missing is a window
 and what the user does to it.
 
 - **Linux:** Wayland first through `libwayland-client`, X11 only if asked for; keyboard layouts with
@@ -606,7 +606,7 @@ exist (AppImage or Flatpak; MSI or MSIX).
 
 ## WP-20: The web
 
-**After 1.0**, by decision 1. The compiler makes `wasm32-wasi` programs; the todo app compiles to
+**In 1.0**, by decision 1 (all six platforms, 24 December 2026). The compiler makes `wasm32-wasi` programs; the todo app compiles to
 1.3 MB and has no screen. It needs a host page that shows the pixels in a canvas and passes events, a
 hidden field for typing, a DOM tree for screen readers, links as addresses, and fonts (a browser
 gives no access to the system's). "No JavaScript" cannot hold: the loader is a small fixed file of

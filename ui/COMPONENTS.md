@@ -13,27 +13,35 @@ fields, lists, charts); the components give them a design.
 ```suraes
 import pkg.ui
 import pkg.ui.{Node, signal, column}
-import pkg.ui.components.actions
-import pkg.ui.components.forms
-import pkg.ui.components.theme
+import pkg.ui.components
 
 fun app() -> () -> Node {
     let email = signal("")
-    theme.choose("harbor")
+    components.chooseTheme("harbor")
     return {
         column([
-            forms.input(email.get(), label="Email", hint="We never share it", keyboard="email") { s -> email.set(s) },
-            actions.button("Create account", size="lg", block=true) { create(email.get()) },
-            actions.button("Not now", look="ghost", tone="neutral", block=true) { skip() },
-        ], gap=16, padding=24, bg=theme.now().page)
+            components.input(email.get(), label="Email", hint="We never share it", keyboard="email") { s -> email.set(s) },
+            components.button("Create account", size="lg", block=true) { create(email.get()) },
+            components.button("Not now", style="ghost", tone="neutral", block=true) { skip() },
+        ], gap=16, padding=24, bg=components.currentTheme().page)
     }
 }
 ```
 
 Every part is a plain function that returns a `ui` Node. It keeps no state: the screen keeps
 values in signals, as in [ui/STATE.md](STATE.md), and a part shows the value it is given
-and calls back with the next one. Parts are called through their module (`actions.button`, not
-`button`), because `ui` has a `button` too.
+and calls back with the next one.
+
+**One door.** `import pkg.ui.components` gives every part as `components.<name>`
+(`components.button`, `components.hero`), the types they take (`components.Plan`), the theme
+(`chooseTheme`, `currentTheme`, `themeFromAccent`, `themeNames`) and the tokens (`spacePoints`,
+`TOUCH`, `READING`). `ui` has a `button` too; the module's name tells the two apart. The parts
+are written in the modules of `src/parts` (`actions`, `display`, `feedback`, `forms`,
+`navigation`, `overlays`, `layout`, `marketing`, `accounts`, `commerce`, `apps`), which the
+catalogue below names; `src/components.sur` is written from them by
+`python3 tools/components/door.py` (run it after changing a public function there; `--check`
+says whether it is in step). The modules can be imported on their own too
+(`pkg.ui.parts.forms`).
 
 **Status: 0.1, early.** Drawn and tested headlessly (layout, contrast, taps, right-to-left, text
 at twice the size). Not yet looked at on a phone or in a window by a person.
@@ -45,11 +53,11 @@ Three words, the same in every part that has them:
 | Word | Values |
 |---|---|
 | `tone` | neutral, accent, success, warning, danger, info |
-| `look` | solid, soft, outline, ghost, link |
+| `style` | solid, soft, outline, ghost, link |
 | `size` | xs, sm, md, lg, xl |
 
-`actions.button("Delete", tone="danger", look="soft", size="sm", icon="trash")`. A tone and a
-look are independent, so there is no list of "danger-soft"-like names to learn. Space, type,
+`actions.button("Delete", tone="danger", style="soft", size="sm", icon="trash")`. A tone and a
+style are independent, so there is no list of "danger-soft"-like names to learn. Space, type,
 radius and elevation are words too (`tokens.space("cosy")`, `tokens.type("heading")`); see
 [docs/components/design.md](docs/components/design.md).
 
@@ -74,9 +82,9 @@ Colours are worked out in OKLCH and every pair that carries text is moved until 
 ## Catalogue
 
 About 145 parts, by module. One line each; every one is in the gallery
-(`examples/components-gallery.sur`) and in `components.showcase`.
+(`examples/components-gallery.sur`) and in `pkg.ui.parts.showcase`.
 
-**`actions`** — `button` (tone, look, size, icon, loading, block, shape), `iconButton`,
+**`actions`** — `button` (tone, style, size, icon, loading, block, shape), `iconButton`,
 `buttonGroup`, `splitButton`, `toggleButton`, `floatingAction`, `chip`.
 
 **`display`** — `heading`, `paragraph`, `overline`, `caption`; `badge`, `dot`, `counter`, `tag`,
@@ -129,7 +137,7 @@ a tablet, a desktop window and a browser:
   `tokens.BAND` (880). All are centred in what is left.
 - `commerce.cartSummary` puts the summary and the button beside the lines from 720 points.
 - `layout.page`, `container`, `responsive`, `sidebarLayout` and `masterDetail` are for whole
-  screens; `ui.widthClass`, `ui.byWidth`, `ui.forSpace`, `ui.twoPane` and `ui.navigationFrame`
+  screens; `ui.widthClass` ("sm" to "xxl"), `ui.byWidth`, `ui.forSpace`, `ui.twoPane` and `ui.navigationFrame`
   (see the README of `ui`) for the rest, folds included.
 
 The tests draw every section of the showcase at 390, 600, 840, 960 and 1280 points and fail
@@ -150,7 +158,7 @@ reading direction (`ui` mirrors them).
 - Parts that are as wide as their content hug in a row and stretch in a column; put them in
   `layout.start`, `layout.end` or `layout.centered` to keep their own width.
 - Icons are `ui`'s own set ([docs/icons.md](docs/icons.md)); the components asks for them by a meaning
-  of its own and `src/components/glyph.sur` is the one table that names the icon for each.
+  of its own and `src/parts/glyph.sur` is the one table that names the icon for each.
 
 ## Prior art
 

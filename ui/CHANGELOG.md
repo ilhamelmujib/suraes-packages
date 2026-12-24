@@ -1342,14 +1342,13 @@
   (a compiler bug lost it).
 
 - **Every size of screen.** `ui.widthClass` and `ui.heightClass` name the room there is (narrow,
-  medium, wide, extraWide from 600, 840 and 1200 points; short, medium, tall), `ui.byWidth` picks a
+  "sm", "md", "lg", "xl", "xxl" from 600, 840, 1200 and 1600 points, the short names CSS frameworks made common; short, medium, tall), `ui.byWidth` picks a
   value by it, and `ui.forSpace { space -> … }` builds a view for its own width, the size of the
   screen or window and where the screen folds (`Space`, `Fold`). `ui.twoPane(first, second)`:
   side by side when wide, one at a time when narrow, and one pane on each side of a hinge or of
   a screen that stands bent (left and right, or above and below). `ui.navigationFrame`: tabs
   under the content on a phone, on a short screen (a phone on its side) and on one that stands
-  bent with a top and a bottom, a rail down the side otherwise. A fifth width, ultraWide, starts
-  at 1600 points (the numbers are Android's and Material's for windows). A view is told only
+  bent with a top and a bottom, a rail down the side otherwise. The numbers are Android's and Material's for windows. A view is told only
   the part of the fold that crosses it, from its own top left (`Fold.within`), so `twoPane` works
   under an app bar or beside a rail, and from the right in right-to-left layouts.
 - **The fold is read from the device.** Android (11 and later): the strip from the system's
@@ -1391,9 +1390,11 @@
   styles. An unknown name draws a soft square with a dot. Drawing and rules: `docs/icons.md`.
   Differences you may notice: `share` is now a box with an arrow (the three-node drawing is
   `shareNodes`), and the drawings are lighter than the font's.
-- **Components.** About 145 ready, styled parts in `pkg.ui.components.*` (`actions`, `display`,
+- **Components.** About 150 ready, styled parts through one module (`import pkg.ui.components`,
+  then `components.button`, `components.hero`, `components.Plan`, `components.chooseTheme`),
+  written by area in `src/parts` (`actions`, `display`,
   `feedback`, `forms`, `navigation`, `overlays`, `layout`, and the blocks `marketing`,
-  `accounts`, `commerce`, `apps`), with one model of `tone`, `look` and `size`, six computed
+  `accounts`, `commerce`, `apps`), with one model of `tone`, `style` and `size`, six computed
   themes in light and dark (`components.theme`: `choose`, `use`, `fromAccent`, `make`), tokens
   (`components.tokens`), contrast checked in every theme (WCAG AA), 44 point touch targets, a
   showcase (`components.showcase`) and `examples/components-gallery.sur`. See COMPONENTS.md.

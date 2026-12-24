@@ -30,7 +30,7 @@ sizes and not a multiplier of a base unit).
 A theme is made from a **seed** (`theme.Seed`): the hue and vividness of the accent, the hue
 and tint of the greys, the corner radius. `theme.make` turns it into a `Palette`:
 
-- Colours are chosen in **OKLCH** (lightness, vividness, hue), so equal steps look equal and a
+- Colours are chosen in **OKLCH** (lightness, vividness, hue), so equal steps style equal and a
   green is as light as a blue of the same step. The ramps are computed, not tabulated: the
   palette holds no list of hex values from any other system.
 - Six **tones**: neutral, accent, success, warning, danger, info. Each has `solid` and
@@ -55,11 +55,11 @@ and tint of the greys, the corner radius. `theme.make` turns it into a `Palette`
 Three words, the same in every component that has them:
 
 - **tone**: neutral, accent, success, warning, danger, info
-- **look**: solid, soft, outline, ghost, link (badges: solid, soft, outline)
+- **style**: solid, soft, outline, ghost, link (badges: solid, soft, outline)
 - **size**: xs, sm, md, lg, xl (forms and bars use sm, md, lg)
 
-and a **shape** word where corners matter (`shape="pill"`). A tone and a look are independent:
-"soft danger" is `tone="danger", look="soft"`, not a new name. An unknown word falls back to
+and a **shape** word where corners matter (`shape="pill"`). A tone and a style are independent:
+"soft danger" is `tone="danger", style="soft"`, not a new name. An unknown word falls back to
 the default (accent, solid, md) instead of failing.
 
 A part that holds a value is **controlled**: it shows the value it is given and calls back with
@@ -76,17 +76,21 @@ the control, and names it for a screen reader.
 - Text scale 2.0, right-to-left languages and reduced motion are drawn in the sweep test
   (`tests/components_sweep_test.sur`): nothing may be wider than the screen.
 - Icons are asked for by a meaning of the components' (`"close"`, `"chevronDown"`) and drawn in one
-  place, `src/components/glyph.sur`. Changing the icon set changes one table.
+  place, `src/parts/glyph.sur`. Changing the icon set changes one table.
 
 ## Names, next to `ui`'s
 
-`ui` already has `button`, `card`, `badge`, `avatar`, `dialog`... The components' parts are
-**always called through their module**: `actions.button(...)`, `display.badge(...)`,
-`forms.input(...)`, `overlays.modal(...)`. Never import a components name bare. When a part
-restyles something `ui` has, it has the same name (`components.actions.button` is `ui.button` with the
-three words); when it is new it has a name `ui` does not use. The modules are the areas:
-`actions`, `display`, `feedback`, `forms`, `navigation`, `overlays`, `layout`, and the blocks
-`marketing`, `accounts`, `commerce`, `apps`; plus `theme`, `tokens`, `color`, `glyph`.
+`ui` already has `button`, `card`, `badge`, `avatar`, `dialog`... The components come
+through one module, `components`: `components.button(...)`, `components.badge(...)`,
+`components.input(...)`, `components.modal(...)`, so the module's name tells a component from
+`ui`'s own part of the same name. Never import a component's name bare. When a part restyles
+something `ui` has, it has the same name (`components.button` is `ui.button` with the three
+words); when it is new it has a name `ui` does not use. No two parts share a name: the door
+has one name for one thing, and the script that writes it refuses a second. Behind the door
+the parts are written by area in `src/parts`: `actions`, `display`, `feedback`, `forms`,
+`navigation`, `overlays`, `layout`, and the blocks `marketing`, `accounts`, `commerce`, `apps`;
+plus `theme`, `tokens`, `color`, `glyph`. The values parts take (a plan, a product) are in
+`partdata`.
 
 ## Prior art
 
@@ -98,15 +102,15 @@ and for mobile Forui, shadcn_flutter, React Native Paper, Tamagui, NativeWind, g
 Material 3 in Compose.
 
 What was **adopted** because every good system converges on it: three independent axes (tone,
-look, size) instead of one flat list of variants; three to five named sizes with `md` as the
+style, size) instead of one flat list of variants; three to five named sizes with `md` as the
 default; a role plus an on-role colour (`solid`/`onSolid`); a soft container colour per role;
 one base radius from which the others derive (shadcn) split by kind of thing (daisyUI); ramps in
 a perceptual colour space (Tailwind, Open Props); WCAG contrast as a rule, 44 points as the
-touch floor; behaviour kept apart from look, parts controlled by their caller (Radix, Headless).
+touch floor; behaviour kept apart from style, parts controlled by their caller (Radix, Headless).
 
 What was **changed** for suraes:
 
-- The words are the components' own and read as sentences (`tone="danger", look="soft"`), not class
+- The words are the components' own and read as sentences (`tone="danger", style="soft"`), not class
   strings and not another framework's names; the scales are words (cosy, roomy) rather than
   numbers.
 - Contrast is **enforced when the theme is made**, not left to the person who picks a colour,
