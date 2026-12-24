@@ -1362,9 +1362,9 @@
   region of the kind that divides, active while the phone stands partly open; it builds and
   runs on older simulators, and was not run on a Duo (its simulator needs the iOS 27.1 runtime).
 - Components on wide screens: grids never have more columns than cells and can keep their cells
-  to a `maxWidth` (`layout.fitGrid`, `gridOf(maxWidth:)`); sign-in, sign-up, reset and code forms
+  to a `maxWidth` (`layout.FitGrid`, `gridOf(maxWidth:)`); sign-in, sign-up, reset and code forms
   stay `tokens.FORM` wide, the hero, testimonial, FAQ, invoice and command palette a reading
-  width, stats and setting groups `tokens.BAND`; `commerce.cartSummary` has two columns from 720
+  width, stats and setting groups `tokens.BAND`; `commerce.CartSummary` has two columns from 720
   points; the names of `logoStrip` sit in the middle.
 - **Linux: a Wayland window.** `ui.run` on Linux opens an `xdg_toplevel` and paints into `wl_shm`
   buffers, the changed part only, following the compositor's frame callbacks (no CPU when idle);
@@ -1390,8 +1390,9 @@
   styles. An unknown name draws a soft square with a dot. Drawing and rules: `docs/icons.md`.
   Differences you may notice: `share` is now a box with an arrow (the three-node drawing is
   `shareNodes`), and the drawings are lighter than the font's.
-- **Components.** About 150 ready, styled parts through one module (`import pkg.ui.components`,
-  then `components.button`, `components.hero`, `components.Plan`, `components.chooseTheme`),
+- **Components.** About 150 ready, styled parts through one module, named like types
+  (`import pkg.ui.components.{Button, Hero, Plan, chooseTheme}`, or `.*` for all; `ui`'s own
+  building blocks keep small letters, so `Button` is the styled one and `ui.button` the plain),
   written by area in `src/parts` (`actions`, `display`,
   `feedback`, `forms`, `navigation`, `overlays`, `layout`, and the blocks `marketing`,
   `accounts`, `commerce`, `apps`), with one model of `tone`, `style` and `size`, six computed

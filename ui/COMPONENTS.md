@@ -13,17 +13,17 @@ fields, lists, charts); the components give them a design.
 ```suraes
 import pkg.ui
 import pkg.ui.{Node, signal, column}
-import pkg.ui.components
+import pkg.ui.components.{Button, Input, chooseTheme, currentTheme}
 
 fun app() -> () -> Node {
     let email = signal("")
-    components.chooseTheme("harbor")
+    chooseTheme("harbor")
     return {
         column([
-            components.input(email.get(), label="Email", hint="We never share it", keyboard="email") { s -> email.set(s) },
-            components.button("Create account", size="lg", block=true) { create(email.get()) },
-            components.button("Not now", style="ghost", tone="neutral", block=true) { skip() },
-        ], gap=16, padding=24, bg=components.currentTheme().page)
+            Input(email.get(), label="Email", hint="We never share it", keyboard="email") { s -> email.set(s) },
+            Button("Create account", size="lg", block=true) { create(email.get()) },
+            Button("Not now", style="ghost", tone="neutral", block=true) { skip() },
+        ], gap=16, padding=24, bg=currentTheme().page)
     }
 }
 ```
@@ -32,16 +32,19 @@ Every part is a plain function that returns a `ui` Node. It keeps no state: the 
 values in signals, as in [ui/STATE.md](STATE.md), and a part shows the value it is given
 and calls back with the next one.
 
-**One door.** `import pkg.ui.components` gives every part as `components.<name>`
-(`components.button`, `components.hero`), the types they take (`components.Plan`), the theme
-(`chooseTheme`, `currentTheme`, `themeFromAccent`, `themeNames`) and the tokens (`spacePoints`,
-`TOUCH`, `READING`). `ui` has a `button` too; the module's name tells the two apart. The parts
-are written in the modules of `src/parts` (`actions`, `display`, `feedback`, `forms`,
-`navigation`, `overlays`, `layout`, `marketing`, `accounts`, `commerce`, `apps`), which the
-catalogue below names; `src/components.sur` is written from them by
-`python3 tools/components/door.py` (run it after changing a public function there; `--check`
-says whether it is in step). The modules can be imported on their own too
-(`pkg.ui.parts.forms`).
+**One door, and names like types.** `import pkg.ui.components.{Button, Alert}` (or
+`pkg.ui.components.*` for all of them) gives every part under its own name: `Button(...)`,
+`Hero(...)`, `PricingTable(...)`. A part that draws something is written like a type, as
+components are in SwiftUI, Compose, Flutter and React; `ui`'s own building blocks stay small
+letters (`column`, `text`, `ui.button`), so `Button` is the styled one and `ui.button` the
+plain one. The values parts take come through the same door (`Plan`, `Product`,
+`SignInForm`), with the theme (`chooseTheme`, `currentTheme`, `themeFromAccent`,
+`themeNames`) and the tokens (`spacePoints`, `TOUCH`, `READING`). The parts are written in
+the modules of `src/parts` (`actions`, `display`, `feedback`, `forms`, `navigation`,
+`overlays`, `layout`, `marketing`, `accounts`, `commerce`, `apps`), which the catalogue
+below names; `src/components.sur` is written from them by `python3 tools/components/door.py`
+(run it after changing a public function there; `--check` says whether it is in step). The
+modules can be imported on their own too (`pkg.ui.parts.forms`).
 
 **Status: 0.1, early.** Drawn and tested headlessly (layout, contrast, taps, right-to-left, text
 at twice the size). Not yet looked at on a phone or in a window by a person.
@@ -56,7 +59,7 @@ Three words, the same in every part that has them:
 | `style` | solid, soft, outline, ghost, link |
 | `size` | xs, sm, md, lg, xl |
 
-`actions.button("Delete", tone="danger", style="soft", size="sm", icon="trash")`. A tone and a
+`actions.Button("Delete", tone="danger", style="soft", size="sm", icon="trash")`. A tone and a
 style are independent, so there is no list of "danger-soft"-like names to learn. Space, type,
 radius and elevation are words too (`tokens.space("cosy")`, `tokens.type("heading")`); see
 [docs/components/design.md](docs/components/design.md).
@@ -81,43 +84,43 @@ Colours are worked out in OKLCH and every pair that carries text is moved until 
 
 ## Catalogue
 
-About 145 parts, by module. One line each; every one is in the gallery
+About 145 parts, by the module they are written in (all come through `pkg.ui.components`). One line each; every one is in the gallery
 (`examples/components-gallery.sur`) and in `pkg.ui.parts.showcase`.
 
-**`actions`** — `button` (tone, style, size, icon, loading, block, shape), `iconButton`,
-`buttonGroup`, `splitButton`, `toggleButton`, `floatingAction`, `chip`.
+**`actions`** — `Button` (tone, style, size, icon, loading, block, shape), `IconButton`,
+`ButtonGroup`, `SplitButton`, `ToggleButton`, `FloatingAction`, `Chip`.
 
-**`display`** — `heading`, `paragraph`, `overline`, `caption`; `badge`, `dot`, `counter`, `tag`,
-`kbd`, `shortcut`; `avatar` (status, shape), `avatarStack`; `progressBar`, `progressRing`,
-`progressSteps`; `stat`, `countdown`; `panel`, `divider` (with a label), `listGroup`, `item`,
-`mediaObject`, `facts`; `codeBlock`, `inlineCode`, `quote`, `diff`; `skeletonText`, `skeletonRow`,
-`skeletonCard`, `emptyState`, `indicator`, `swap`.
+**`display`** — `Heading`, `Paragraph`, `Overline`, `Caption`; `Badge`, `Dot`, `Counter`, `Tag`,
+`Kbd`, `Shortcut`; `Avatar` (status, shape), `AvatarStack`; `ProgressBar`, `ProgressRing`,
+`ProgressSteps`; `Stat`, `Countdown`; `Panel`, `Divider` (with a label), `ListGroup`, `Item`,
+`MediaObject`, `Facts`; `CodeBlock`, `inlineCode`, `Quote`, `Diff`; `SkeletonText`, `SkeletonRow`,
+`SkeletonCard`, `EmptyState`, `Indicator`, `Swap`.
 
-**`feedback`** — `alert` (soft, outline, solid), `banner`, `callout`, `inlineMessage`,
-`notification`, `snack`, `loader`, `typing`.
+**`feedback`** — `Alert` (soft, outline, solid), `Banner`, `Callout`, `InlineMessage`,
+`Notification`, `Snack`, `Loader`, `Typing`.
 
-**`forms`** — `formField`, `input` (hint, error, prefix, suffix, sizes), `textarea` (counter),
-`searchField`, `passwordField` (strength meter), `dropdown`, `combobox`, `checkbox`, `radio`,
-`radioGroup`, `switchRow`, `choiceCard`, `segmented`, `range`, `quantity`, `otpField`, `swatches`,
-`dropZone`, `formSection`, `formActions`, `validationSummary`.
+**`forms`** — `FormField`, `Input` (hint, error, prefix, suffix, sizes), `Textarea` (counter),
+`SearchField`, `PasswordField` (strength meter), `Dropdown`, `Combobox`, `Checkbox`, `Radio`,
+`RadioGroup`, `SwitchRow`, `ChoiceCard`, `Segmented`, `Range`, `Quantity`, `OtpField`, `Swatches`,
+`DropZone`, `FormSection`, `FormActions`, `ValidationSummary`.
 
-**`navigation`** — `tabs` (underline, pill, boxed), `breadcrumb`, `pagination`, `steps`,
-`navbar`, `bottomNav`, `sidebar`, `toolbar`, `pageHeader`, `sectionHeader`, `menu`, `collapse`,
-`accordion`.
+**`navigation`** — `Tabs` (underline, pill, boxed), `Breadcrumb`, `Pagination`, `Steps`,
+`Navbar`, `BottomNav`, `Sidebar`, `Toolbar`, `PageHeader`, `SectionHeader`, `Menu`, `Collapse`,
+`Accordion`.
 
-**`overlays`** — `modal`, `confirm`, `bottomSheet`, `sideDrawer`, `tooltip`, `popover`.
+**`overlays`** — `Modal`, `Confirm`, `BottomSheet`, `SideDrawer`, `Tooltip`, `Popover`.
 
-**`layout`** — `vstack`, `hstack`, `cluster`, `gridOf`, `start`, `end`, `centered`, `container`,
-`responsive`, `sidebarLayout`, `masterDetail`, `page`, `section`, `equal`, `space`.
+**`layout`** — `Vstack`, `Hstack`, `Cluster`, `GridOf`, `Start`, `End`, `Centered`, `Container`,
+`Responsive`, `SidebarLayout`, `MasterDetail`, `Page`, `Section`, `Equal`, `Gap`.
 
-**Blocks** — `marketing`: `hero`, `featureGrid`, `pricingCard`, `pricingTable`, `statsRow`,
-`testimonial`, `faq`, `cta`, `teamGrid`, `logoStrip`. `accounts`: `signIn`, `signUp`,
-`forgotPassword`, `verifyCode`, `settingRow`, `settingsGroup`, `profileHeader`,
-`notificationItem`, `chatRow`, `comment`, `commentThread`, `activityFeed`. `commerce`:
-`productCard`, `productGrid`, `cartLine`, `orderSummary`, `cartSummary`, `orderStatus`,
-`invoice`. `apps`: `dashboardCard`, `lineChart`, `barChart`, `agenda`, `fileList`,
-`commandPalette`, `onboardingPage`, `onboarding`, `errorPage` (404, offline, 403, failed),
-`consentBar`, `mediaCard`, `articleCard`, `board`.
+**Blocks** — `marketing`: `Hero`, `FeatureGrid`, `PricingCard`, `PricingTable`, `StatsRow`,
+`Testimonial`, `Faq`, `Cta`, `TeamGrid`, `LogoStrip`. `accounts`: `SignIn`, `SignUp`,
+`ForgotPassword`, `VerifyCode`, `SettingRow`, `SettingsGroup`, `ProfileHeader`,
+`NotificationItem`, `ChatRow`, `Comment`, `CommentThread`, `ActivityFeed`. `commerce`:
+`ProductCard`, `ProductGrid`, `CartLine`, `OrderSummary`, `CartSummary`, `OrderStatus`,
+`Invoice`. `apps`: `DashboardCard`, `LineChart`, `BarChart`, `Agenda`, `FileList`,
+`CommandPalette`, `OnboardingPage`, `Onboarding`, `ErrorPage` (404, offline, 403, failed),
+`ConsentBar`, `MediaCard`, `ArticleCard`, `Board`.
 
 ![buttons, plum, dark](docs/components/buttons-plum-dark.png) ![display, plum, dark](docs/components/display-plum-dark.png)
 
@@ -128,15 +131,15 @@ About 145 parts, by module. One line each; every one is in the gallery
 The parts take the width they are given, so one screen serves a phone, a phone that unfolds,
 a tablet, a desktop window and a browser:
 
-- Grids (`marketing.featureGrid`, `pricingTable`, `teamGrid`, `layout.gridOf`, `layout.fitGrid`)
+- Grids (`marketing.FeatureGrid`, `PricingTable`, `TeamGrid`, `layout.GridOf`, `layout.FitGrid`)
   have as many columns as fit and never more than they have cells; with a `maxWidth` the cells
   stop growing and the grid stays in the middle.
-- A form a person fills in alone (`accounts.signIn`, `signUp`, `forgotPassword`, `verifyCode`)
-  stays `tokens.FORM` (420) points wide; text meant to be read (`testimonial`, `faq`, `hero`)
-  stays a reading width; bands and boxes of rows (`statsRow`, `settingsGroup`) stop at
+- A form a person fills in alone (`accounts.SignIn`, `SignUp`, `ForgotPassword`, `VerifyCode`)
+  stays `tokens.FORM` (420) points wide; text meant to be read (`Testimonial`, `Faq`, `Hero`)
+  stays a reading width; bands and boxes of rows (`StatsRow`, `SettingsGroup`) stop at
   `tokens.BAND` (880). All are centred in what is left.
-- `commerce.cartSummary` puts the summary and the button beside the lines from 720 points.
-- `layout.page`, `container`, `responsive`, `sidebarLayout` and `masterDetail` are for whole
+- `commerce.CartSummary` puts the summary and the button beside the lines from 720 points.
+- `layout.Page`, `Container`, `Responsive`, `SidebarLayout` and `MasterDetail` are for whole
   screens; `ui.widthClass` ("sm" to "xxl"), `ui.byWidth`, `ui.forSpace`, `ui.twoPane` and `ui.navigationFrame`
   (see the README of `ui`) for the rest, folds included.
 
@@ -156,7 +159,7 @@ reading direction (`ui` mirrors them).
   error) but in dark the dropdown's fill is `ui`'s surface, not the theme's. Fields are filled
   with the theme's surface (`field` honours a `bg`).
 - Parts that are as wide as their content hug in a row and stretch in a column; put them in
-  `layout.start`, `layout.end` or `layout.centered` to keep their own width.
+  `layout.Start`, `layout.End` or `layout.Centered` to keep their own width.
 - Icons are `ui`'s own set ([docs/icons.md](docs/icons.md)); the components asks for them by a meaning
   of its own and `src/parts/glyph.sur` is the one table that names the icon for each.
 

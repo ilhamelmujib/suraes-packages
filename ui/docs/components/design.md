@@ -80,17 +80,21 @@ the control, and names it for a screen reader.
 
 ## Names, next to `ui`'s
 
-`ui` already has `button`, `card`, `badge`, `avatar`, `dialog`... The components come
-through one module, `components`: `components.button(...)`, `components.badge(...)`,
-`components.input(...)`, `components.modal(...)`, so the module's name tells a component from
-`ui`'s own part of the same name. Never import a component's name bare. When a part restyles
-something `ui` has, it has the same name (`components.button` is `ui.button` with the three
-words); when it is new it has a name `ui` does not use. No two parts share a name: the door
-has one name for one thing, and the script that writes it refuses a second. Behind the door
-the parts are written by area in `src/parts`: `actions`, `display`, `feedback`, `forms`,
-`navigation`, `overlays`, `layout`, and the blocks `marketing`, `accounts`, `commerce`, `apps`;
-plus `theme`, `tokens`, `color`, `glyph`. The values parts take (a plan, a product) are in
-`partdata`.
+`ui` already has `button`, `card`, `badge`, `avatar`, `dialog`... A component that draws
+something is named like a type: `Button(...)`, `Badge(...)`, `Input(...)`, `Modal(...)`. That
+is how components are written in the declarative toolkits people come from (SwiftUI, Compose,
+Flutter, React, QML), and it tells a component from `ui`'s own building blocks at a glance:
+`ui.button` is the plain one, `Button` the styled one, as in JSX small letters are the
+platform's elements and capitals are components. What only answers a question (`chooseTheme`,
+`passwordStrength`, `iconOf`) is named like any function. This is a rule of the components,
+not of the language: suraes's own guide still writes functions in small letters.
+
+They come through one module, `pkg.ui.components` (by name, or all with `.*`). No two parts
+share a name: the door has one name for one thing, and the script that writes it refuses a
+second. Behind the door the parts are written by area in `src/parts`: `actions`, `display`,
+`feedback`, `forms`, `navigation`, `overlays`, `layout`, and the blocks `marketing`,
+`accounts`, `commerce`, `apps`; plus `theme`, `tokens`, `color`, `glyph`. The values parts
+take (a plan, a product) are in `partdata`.
 
 ## Prior art
 
