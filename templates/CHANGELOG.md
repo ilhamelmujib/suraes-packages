@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **A run writes through a cursor**: after the one check of the room, a run keeps the
+  address of the next byte in a local and stores the length once at the end
+  (`cursor`, `wordAt`, `putAt`, `finish`; `Render` gains `renderAt`, with a default), and
+  a `for` whose whole body is one run keeps the cursor and the end of the room in locals
+  for all its iterations (`limit`, `fits`). Text up to 64 bytes and `{% if %}text{% endif %}`
+  are part of a run. Regenerate your views to get it; old generated files keep working.
+- **Escaping finds the next character to escape with bit tricks** and stores whole words,
+  instead of a byte loop for every word that has one.
+- **`text` makes the page without validating it again** when all of it is ASCII (read
+  eight bytes at a time), one copy and no UTF-8 validation.
+- `bound` returns a large negative number (`NO_BOUND`, not -1) for a value without a bound,
+  so a sum of bounds with such a value can never look like room; a type whose `maxBytes`
+  returns -1 or any other negative number is read the same way.
 - **Runs of text and values check the room once**: text and `{{ … }}` values that
   follow each other are written after one check of the room they need (`Render` gains
   `maxBytes()` and `renderIn`, with defaults; `Int` and `String` have bounds), or the
