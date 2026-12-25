@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Uses zstd 0.2.0. Nothing else changes: blocks are still written at level 1.
+
 ## 0.2.0
 
 Needs suraes 0.7.

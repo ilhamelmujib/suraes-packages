@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Uses zstd 0.2.0. `zstdLevel` goes up to 12 (it was 4): smaller batches for more
+  processor time.
+
 ## 0.3.0
 
 Needs suraes 0.7.

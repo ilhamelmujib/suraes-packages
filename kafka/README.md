@@ -8,7 +8,7 @@
 ## Install
 
 ```sh
-suraes add kafka               # or kafka@0.3.0
+suraes add kafka               # or kafka@0.3.1
 ```
 
 Needs suraes 0.7 and a broker of Kafka 2.1 or later (checked on 3.9).
@@ -44,7 +44,7 @@ More in [examples/](examples/): [produce.sur](examples/produce.sur), [group.sur]
 | | |
 |---|---|
 | Cluster | several bootstrap addresses; metadata cache; leader moves, `NOT_LEADER`, lost connections and coordinator moves are retried after a refresh |
-| Producer | batches per partition, `linger`, a sender task per broker with 5 requests in flight, `acks` 0/1/all, idempotence (producer id, sequences, in-order retries), keys hashed with the Java client's murmur2 (same partitions), sticky or round-robin without a key, headers, gzip / snappy / lz4 / zstd (through the [zstd](../zstd/) package; `zstdLevel` 1 to 4), `send` (waits) and `produce` (returns), `flush`, backpressure |
+| Producer | batches per partition, `linger`, a sender task per broker with 5 requests in flight, `acks` 0/1/all, idempotence (producer id, sequences, in-order retries), keys hashed with the Java client's murmur2 (same partitions), sticky or round-robin without a key, headers, gzip / snappy / lz4 / zstd (through the [zstd](../zstd/) package; `zstdLevel` 1 to 12), `send` (waits) and `produce` (returns), `flush`, backpressure |
 | Consumer | fetch task per broker, `assign`, `seek`, `position`, `pause`; groups with `range` or `roundRobin` assignor, heartbeats, static membership, auto and manual commit, `autoOffsetReset`; records point into the response until `value()` is called |
 | Admin | create / delete / list / describe topics, brokers, offset at a time |
 | Security | TLS (system roots or a PEM file), SASL PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 |
