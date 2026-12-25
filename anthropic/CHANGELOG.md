@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Streams are read about twice as fast (text deltas, the input of a streamed tool call) and
+  batch results about 20% faster: an event's data is read in place without making its name
+  and id into strings, and a line of batch results is read where it lies when it is whole.
+  No change in the API.
+
 ## 0.1.0
 
 First release. Needs suraes 0.6.
