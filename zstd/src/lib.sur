@@ -16,9 +16,12 @@
 
 import raw
 import frame
-import frame.{Header, Reader}
+import frame.{Header, Frames}
 import encode
 import encode.{Encoder}
+import decode
+import dict
+import stream
 
 /// Why data could not be decoded.
 public enum ZstdError: Error {
@@ -34,6 +37,8 @@ public enum ZstdError: Error {
     dictionary(Int)
     /// the content does not have the checksum the frame ends with
     checksum
+    /// the frame needs a window of this many bytes, more than the reader allows
+    window(Int)
 
     public fun message() -> String = when self {
         .notZstd -> "zstd: not a Zstandard frame"
@@ -42,6 +47,7 @@ public enum ZstdError: Error {
         .tooLarge(n) -> "zstd: the result is larger than {n} bytes"
         .dictionary(id) -> "zstd: the frame needs the dictionary {id}"
         .checksum -> "zstd: the checksum does not match the content"
+        .window(n) -> "zstd: the frame needs a window of {n} bytes, more than is allowed"
     }
 }
 
@@ -52,6 +58,8 @@ public class Compressor {
     public level: Int = 3
     /// whether each frame ends with a checksum of its content, which every reader checks
     public checksum: Bool = false
+    /// a dictionary the frames reach back into; the reader needs the same one
+    public dictionary: Dictionary? = nil
     enc: Encoder = Encoder()
 
     /// `data` as one Zstandard frame.
@@ -68,21 +76,45 @@ public class Compressor {
         if unsafe { raw.bytesAt(out) } == 0 {
             out = if out.isEmpty { raw.empty() } else { raw.solid(out) }
         }
-        enc.run(src, from, to, &out, level, checksum)
+        enc.run(src, from, to, &out, level, checksum, dc=dictionary)
     }
 }
 
 /// `data` as one Zstandard frame. `level` 1 is the quickest and 3 the default; with
 /// `checksum` the frame ends with a checksum of the content, which every reader checks.
-public fun compress(data: [UInt8], level: Int = 3, checksum: Bool = false) -> [UInt8] = Compressor(level=level, checksum=checksum).compress(data)
+/// With a `dictionary` the frame reaches back into it, and the reader needs the same one.
+public fun compress(data: [UInt8], level: Int = 3, checksum: Bool = false, dictionary: Dictionary? = nil) -> [UInt8] = Compressor(level=level, checksum=checksum, dictionary=dictionary).compress(data)
 
 /// The most bytes that `n` bytes compress to.
 public fun bound(n: Int) -> Int = encode.bound(n)
 
+/// A dictionary: see [dictionary].
+public typealias Dictionary = dict.Dictionary
+
+/// Makes a dictionary from the bytes of a dictionary file (`zstd --train` writes one), or
+/// from any bytes that look like the data to come: frames made with it reach back into it,
+/// so many small messages that are alike compress far better than each alone. The
+/// reader needs the same dictionary. It is worked out once and never changes: one
+/// dictionary serves every `Compressor`, `Decompressor` and task.
+public fun dictionary(bytes: [UInt8]) -> Result[Dictionary, ZstdError] {
+    let b = raw.solid(bytes)
+    let some(parts) = decode.readDictionary(b) else {
+        return err(ZstdError.corrupt("the dictionary is broken"))
+    }
+    let content = raw.solid(b[parts.contentAt:])
+    let index = encode.indexContent(content)
+    ok(dict.Dictionary(id=parts.id, content=content, rep1=parts.rep1, rep2=parts.rep2, rep3=parts.rep3, entropy=parts.entropy,
+        hufTable=parts.hufTable, hufBits=parts.hufBits, llTable=parts.llTable, ofTable=parts.ofTable, mlTable=parts.mlTable,
+        llLog=parts.ll.log, ofLog=parts.of.log, mlLog=parts.ml.log, hufCodes=parts.hufCodes, ll=parts.ll, of=parts.of, ml=parts.ml,
+        hash=index.hash, hashLog=index.log, chain=index.chain))
+}
+
 /// Decodes Zstandard data, and keeps its tables and buffers for the next call: use one
 /// for many small messages. Not for two tasks at once.
 public class Decompressor {
-    reader: Reader = Reader()
+    /// the dictionary the frames were made with, when they were made with one
+    public dictionary: Dictionary? = nil
+    reader: Frames = Frames()
 
     /// The bytes that `data` decodes to: one frame or several one after the other.
     /// `maxSize` is the most bytes the result may have (-1: no limit), so that a small
@@ -101,7 +133,7 @@ public class Decompressor {
         if unsafe { raw.bytesAt(out) } == 0 {
             out = if out.isEmpty { raw.empty() } else { raw.solid(out) }
         }
-        let n = reader.run(src, from, to, &out, maxSize)
+        let n = reader.run(src, from, to, &out, maxSize, dictionary=dictionary)
         if n >= 0 {
             return ok(n)
         }
@@ -127,7 +159,8 @@ public class Decompressor {
 /// The bytes that `data` decodes to: one frame or several one after the other. `maxSize`
 /// is the most bytes the result may have (-1: no limit), so that a small input that
 /// expands to gigabytes is refused.
-public fun decompress(data: [UInt8], maxSize: Int = -1) -> Result[[UInt8], ZstdError] = Decompressor().decompress(data, maxSize=maxSize)
+/// `dictionary` is the one the frames were made with, when they were made with one.
+public fun decompress(data: [UInt8], maxSize: Int = -1, dictionary: Dictionary? = nil) -> Result[[UInt8], ZstdError] = Decompressor(dictionary=dictionary).decompress(data, maxSize=maxSize)
 
 /// Whether `data` starts with a Zstandard frame.
 public fun isFrame(data: [UInt8]) -> Bool = data.count >= 4 && data[0] == 0x28 && data[1] == 0xB5 && data[2] == 0x2F && data[3] == 0xFD
@@ -141,4 +174,158 @@ public fun contentSize(data: [UInt8]) -> Int? {
         return nil
     }
     some(h.contentSize)
+}
+
+/// Reads Zstandard data that comes in pieces, as from a socket or a large file: give it
+/// the bytes as they arrive and it gives back what they decode to. It keeps only the last
+/// bytes a match can still reach (the frame's window), so a stream of any length is read
+/// in memory that does not grow.
+///
+/// ```suraes
+/// let r = zstd.Reader()
+/// while let some(chunk) = nextChunk() {
+///     use(r.read(chunk)?)
+/// }
+/// if !r.atEnd() { … }       // the stream stopped inside a frame
+/// ```
+public class Reader {
+    /// the dictionary the frames were made with, when they were made with one
+    public dictionary: Dictionary? = nil
+    /// the largest window a frame may ask for: 128 MB, as the `zstd` program allows
+    public maxWindow: Int = 134217728
+    s: stream.Stream = stream.Stream()
+    failed: Bool = false
+
+    /// Takes the next bytes of the stream and returns what they decode to, which may be
+    /// nothing yet. After an error the reader cannot go on.
+    public fun read(data: [UInt8]) -> Result[[UInt8], ZstdError] {
+        var out: [UInt8] = raw.empty()
+        let _ = readTo(data, 0, data.count, &out)?
+        ok(out)
+    }
+
+    /// Takes `data[from..<to]` and puts what it decodes to on the end of `out`; returns
+    /// how many bytes that were.
+    public fun readTo(data: [UInt8], from: Int, to: Int, inout out: [UInt8]) -> Result[Int, ZstdError] {
+        assert(from >= 0 && from <= to && to <= data.count, "zstd.Reader.readTo: range out of bounds")
+        if failed {
+            return err(ZstdError.corrupt("the stream was broken before"))
+        }
+        if unsafe { raw.bytesAt(out) } == 0 {
+            out = if out.isEmpty { raw.empty() } else { raw.solid(out) }
+        }
+        let before = out.count
+        let r = s.feed(raw.solid(data), from, to, &out, dictionary, maxWindow)
+        if r >= 0 {
+            return ok(out.count - before)
+        }
+        failed = true
+        out.truncate(before)
+        if r == frame.F_DICTIONARY {
+            return err(ZstdError.dictionary(s.wanted))
+        }
+        if r == frame.F_WINDOW {
+            return err(ZstdError.window(s.wanted))
+        }
+        if r == frame.F_CHECKSUM {
+            return err(ZstdError.checksum)
+        }
+        if r == frame.F_NOT_ZSTD {
+            return err(ZstdError.notZstd)
+        }
+        err(ZstdError.corrupt("the data is broken"))
+    }
+
+    /// Whether the stream ended where a frame ends: false while a frame is not whole,
+    /// and before the first one.
+    public fun atEnd() -> Bool = s.atEnd()
+}
+
+/// Writes Zstandard data in pieces, as to a socket or a large file: give it bytes as you
+/// have them and it gives back compressed bytes to send on, in memory that does not grow.
+/// It writes a frame for every `frameSize` bytes; any reader takes frames one after the
+/// other as one stream.
+///
+/// ```suraes
+/// let w = zstd.Writer(level=3)
+/// while let some(chunk) = nextChunk() {
+///     send(w.write(chunk))
+/// }
+/// send(w.finish())
+/// ```
+public class Writer {
+    public level: Int = 3
+    public checksum: Bool = false
+    public dictionary: Dictionary? = nil
+    /// how many bytes a frame holds at most: more is smaller output and more memory
+    public frameSize: Int = 4194304
+    enc: Encoder = Encoder()
+    pending: [UInt8] = []
+    wrote: Bool = false
+
+    /// Takes bytes and returns the compressed bytes that are ready, which may be none.
+    public fun write(data: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = raw.empty()
+        let _ = writeTo(data, 0, data.count, &out)
+        out
+    }
+
+    /// Takes `data[from..<to]` and puts the compressed bytes that are ready on the end of
+    /// `out`; returns how many.
+    public fun writeTo(data: [UInt8], from: Int, to: Int, inout out: [UInt8]) -> Int {
+        assert(from >= 0 && from <= to && to <= data.count, "zstd.Writer.writeTo: range out of bounds")
+        assert(frameSize > 0, "zstd.Writer: frameSize must be above 0")
+        if unsafe { raw.bytesAt(out) } == 0 {
+            out = if out.isEmpty { raw.empty() } else { raw.solid(out) }
+        }
+        let src = raw.solid(data)
+        var made = 0
+        var at = from
+        // what was kept is filled up to a frame first
+        if !pending.isEmpty {
+            let part = (frameSize - pending.count).min(to - at)
+            pending.addAll(src[at:at + part])
+            at += part
+            if pending.count < frameSize {
+                return 0
+            }
+            made += frameOf(pending, 0, pending.count, &out)
+            pending = []
+        }
+        // whole frames straight from the data
+        while to - at >= frameSize {
+            made += frameOf(src, at, at + frameSize, &out)
+            at += frameSize
+        }
+        if at < to {
+            pending = raw.solid(src[at:to])
+        }
+        made
+    }
+
+    /// Ends the frame that is being filled and returns its bytes: what was written so far
+    /// can then be read by the other side. More can be written after.
+    public fun flush() -> [UInt8] {
+        var out: [UInt8] = raw.empty()
+        if !pending.isEmpty {
+            let _ = frameOf(pending, 0, pending.count, &out)
+            pending = []
+        }
+        out
+    }
+
+    /// Ends the stream: the bytes of the last frame (an empty frame when nothing was
+    /// written at all, so that the result is always Zstandard data).
+    public fun finish() -> [UInt8] {
+        var out = flush()
+        if !wrote {
+            let _ = frameOf([], 0, 0, &out)
+        }
+        out
+    }
+
+    fun frameOf(src: [UInt8], from: Int, to: Int, inout out: [UInt8]) -> Int {
+        wrote = true
+        enc.run(raw.solid(src), from, to, &out, level, checksum, dc=dictionary)
+    }
 }

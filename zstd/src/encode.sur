@@ -11,6 +11,7 @@ import huf
 import decode
 import xxh
 import frame
+import dict.{Dictionary, Coding}
 
 /// The most bytes of input a block takes.
 const BLOCK = 131072
@@ -71,6 +72,94 @@ unsafe fun startState(bitsA: Int, findA: Int, statesA: Int, sym: Int) -> Int {
     ld64(statesA + (((value >> nb) + ld64(findA + (sym << 3))) << 3))
 }
 
+/// Where each 4 bytes of a dictionary's content were last seen (`hash`, of `1 << log`
+/// entries of 4 bytes) and where the same hash was seen before that (`chain`, an entry
+/// for each position); position 0 stands for "nowhere".
+public struct DictIndex {
+    public hash: [UInt8] = []
+    public log: Int = 0
+    public chain: [UInt8] = []
+}
+
+/// Indexes the content of a dictionary for the match finder.
+public fun indexContent(content: [UInt8]) -> DictIndex {
+    let n = content.count
+    let log = (highBit(n.max(2) - 1) + 1).max(6).min(17)
+    var x = DictIndex(hash=List.filled((4 << log) + 8, UInt8(0)), log=log, chain=List.filled(4 * n + 8, UInt8(0)))
+    if n < 8 {
+        return x
+    }
+    unsafe {
+        let sb = raw.bytesAt(content)
+        let th = raw.bytesAt(x.hash)
+        let tc = raw.bytesAt(x.chain)
+        var pos = 1
+        while pos + 4 <= n {
+            let h = th + (hashOf(ld32(sb + pos), 32, PRIME4, 64 - log) << 2)
+            st32(tc + (pos << 2), ld32(h))
+            st32(h, pos)
+            pos += 1
+        }
+    }
+    x
+}
+
+/// The longest match for the bytes at `ip` among the earlier positions with the same hash:
+/// the newest is in the hash table slot at `slot`, and each one's chain entry (at `tc`,
+/// by the position's low bits under `cmask`) names the one before it. At most `tries` are
+/// looked at, none further back than `maxDist`. With a dictionary (`dth` its hash table
+/// of `1 << dlog` entries, `dtc` its chains; 0 without one) its positions come after. Returns the length (4 or more) in the bits
+/// from 32 and the distance below, or 0.
+unsafe fun chainBest(sb: Int, ip: Int, end: Int, slot: Int, tc: Int, cmask: Int, maxDist: Int, tries: Int, dth: Int, dlog: Int, dtc: Int) -> Int {
+    var cand = ld32(slot)
+    var best = 3
+    var bestOff = 0
+    let lim = if ip - maxDist > 1 { ip - maxDist } else { 1 }
+    let minChain = if ip > cmask { ip - cmask } else { 0 }
+    // how many bytes are left from `ip`: a match cannot be longer
+    let room = end - sb - ip
+    var left = tries
+    while cand >= lim && left > 0 {
+        left -= 1
+        if ld8(sb.wrappingAdd(cand).wrappingAdd(best)) == ld8(sb.wrappingAdd(ip).wrappingAdd(best)) {
+            let len = matchLen(sb + ip, sb + cand, end)
+            if len > best {
+                best = len
+                bestOff = ip - cand
+                if len >= room {
+                    break
+                }
+            }
+        }
+        if cand <= minChain {
+            break
+        }
+        cand = ld32(tc.wrappingAdd((cand & cmask) << 2))
+    }
+    if dth != 0 && left > 0 && best < room {
+        // then the dictionary, which lies before the data and has chains of its own
+        cand = ld32(dth + (hashOf(ld32(sb + ip), 32, PRIME4, 64 - dlog) << 2))
+        while cand >= lim && left > 0 {
+            left -= 1
+            if ld8(sb + cand + best) == ld8(sb + ip + best) {
+                let len = matchLen(sb + ip, sb + cand, end)
+                if len > best {
+                    best = len
+                    bestOff = ip - cand
+                    if len >= room {
+                        break
+                    }
+                }
+            }
+            cand = ld32(dtc + (cand << 2))
+        }
+    }
+    if best < 4 {
+        return 0
+    }
+    (best << 32) | bestOff
+}
+
 /// Compresses frames, and keeps its tables and buffers for the next call.
 public class Encoder {
     coder: huf.Coder = huf.Coder()
@@ -81,10 +170,28 @@ public class Encoder {
     llDyn: fse.CTable = fse.CTable()
     ofDyn: fse.CTable = fse.CTable()
     mlDyn: fse.CTable = fse.CTable()
-    /// which table each kind writes with: false the default, true its own
-    llOwn: Bool = false
-    ofOwn: Bool = false
-    mlOwn: Bool = false
+    /// which table each kind writes with: 0 the default, 1 its own, 2 the dictionary's
+    llSel: Int = 0
+    ofSel: Int = 0
+    mlSel: Int = 0
+    /// with a dictionary that has tables: whether the reader still has its Huffman tree
+    /// and its table of each kind (until a block writes another one)
+    hufKept: Bool = false
+    llKept: Bool = false
+    ofKept: Bool = false
+    mlKept: Bool = false
+    dHuf: [Int] = []
+    dLL: Coding = Coding()
+    dOF: Coding = Coding()
+    dML: Coding = Coding()
+    /// the dictionary's index for the match finder: addresses, 0 without a dictionary
+    dictHash: Int = 0
+    dictLog: Int = 0
+    dictChain: Int = 0
+    dictHold: Dictionary? = nil
+    /// with a dictionary: its content and, after it, the data being compressed
+    dbuf: [UInt8] = []
+    dbufKey: Int = 0
     ready: Bool = false
     /// two words a sequence: what stands for the distance, then the literals' length and
     /// (from bit 32) the match's
@@ -114,6 +221,15 @@ public class Encoder {
     rep2: Int = 4
     // what the level asks for, for the frame being written
     double: Bool = false
+    /// levels 5 and up: a chain of the earlier positions with the same hash is searched,
+    /// `tries` of them, and a match waits `lazy` positions (0 to 2) for a better one
+    chained: Bool = false
+    chainLog: Int = 16
+    tries: Int = 4
+    lazy: Int = 0
+    tabC: [UInt8] = []
+    /// the next position to put in the chains
+    chainNext: Int = 0
     hashLog: Int = 14
     shortLog: Int = 13
     mls: Int = 6
@@ -173,7 +289,7 @@ public class Encoder {
 
     /// Sets the match finder for `level` and an input of `n` bytes: libzstd's tables, cut
     /// down to what an input of that size can use.
-    fun setLevel(level: Int, n: Int) {
+    fun setLevel(level: Int, n: Int, withDict: Bool) {
         let small = n <= 16384
         let mid = n <= 262144
         if level <= 1 {
@@ -192,16 +308,38 @@ public class Encoder {
             hashLog = if small { 15 } else if mid { 16 } else { 17 }
             shortLog = if small { 13 } else { 16 }
             mls = if mid && !small { 4 } else { 5 }
-        } else {
+        } else if level == 4 {
             double = true
             windowLog = 21
             hashLog = if small { 15 } else if mid { 17 } else { 18 }
             shortLog = if small { 14 } else if mid { 16 } else { 18 }
             mls = if mid && !small { 4 } else { 5 }
+        } else {
+            // libzstd's greedy (5), lazy (6, 7) and lazy2 (8 to 12) rows
+            double = false
+            let l = level.min(12)
+            windowLog = if l >= 9 { 22 } else { 21 }
+            hashLog = if l <= 6 { 19 } else if l <= 8 { 20 } else if l == 9 { 21 } else if l <= 11 { 22 } else { 23 }
+            chainLog = if l <= 6 { 18 } else if l <= 8 { 19 } else if l == 9 { 20 } else if l <= 11 { 21 } else { 22 }
+            tries = if l <= 6 { 8 } else if l <= 9 { 16 } else if l == 10 { 32 } else { 64 }
+            lazy = if l == 5 { 0 } else if l <= 7 { 1 } else { 2 }
+            mls = if mid { 4 } else { 5 }
+        }
+        chained = level >= 5
+        if withDict && level < 5 {
+            // with a dictionary every level searches chains, which reach into it
+            chained = true
+            double = false
+            hashLog = 17
+            chainLog = 16
+            tries = if level <= 1 { 2 } else if level == 4 { 8 } else { 4 }
+            lazy = if level >= 3 { 1 } else { 0 }
+            mls = 4
         }
         let most = (highBit(n.max(2) - 1) + 1).max(6)
         hashLog = hashLog.min(most)
         shortLog = shortLog.min(most)
+        chainLog = chainLog.min(most)
     }
 
     /// A table of `4 << log` zero bytes in `t`.
@@ -215,8 +353,9 @@ public class Encoder {
     }
 
     /// Compresses `src[from..<to]` at `level` to the end of `out`, with a checksum of the
-    /// content when `checksum`; returns how many bytes it added.
-    public fun run(src: [UInt8], from: Int, to: Int, inout out: [UInt8], level: Int, checksum: Bool) -> Int {
+    /// content when `checksum`, and with `dc` as the dictionary when there is one; returns
+    /// how many bytes it added.
+    public fun run(src: [UInt8], from: Int, to: Int, inout out: [UInt8], level: Int, checksum: Bool, dc: Dictionary? = nil) -> Int {
         prepare()
         let base = out.count
         let total = to - from
@@ -227,29 +366,88 @@ public class Encoder {
         var w = base
         loop {
             let n = (to - pos).min(FRAME_MAX)
-            w += unsafe { frameOut(sb + pos, n, ob + w, level, checksum) }
+            if let some(d) = dc {
+                // the dictionary's content and the data, one after the other
+                let size = d.content.count
+                let key = unsafe { raw.bytesAt(d.content) }
+                if dbufKey != key || dbuf.count < size + n + 64 {
+                    dbuf = List.filled(size + n + n / 4 + 4096, UInt8(0))
+                    unsafe { raw.copy(raw.bytesAt(dbuf), key, size) }
+                    dbufKey = key
+                }
+                let db = unsafe { raw.bytesAt(dbuf) }
+                unsafe { raw.copy(db + size, sb + pos, n) }
+                w += unsafe { frameOut(db, size, n, ob + w, level, checksum, dc) }
+            } else {
+                w += unsafe { frameOut(sb + pos, 0, n, ob + w, level, checksum, nil) }
+            }
             pos += n
             if pos >= to {
                 break
             }
         }
+        dictHold = nil
         unsafe { raw.setCount(out, w) }
         w - base
     }
 
-    /// Writes one frame for the `n` bytes at `sb` to `d`; how many bytes it wrote.
-    unsafe fun frameOut(sb: Int, n: Int, d: Int, level: Int, checksum: Bool) -> Int {
-        setLevel(level, n)
+    /// Writes one frame for the `n` bytes at `sb + first` to `d`; how many bytes it wrote.
+    /// With a dictionary, its content is the `first` bytes at `sb`.
+    unsafe fun frameOut(sb: Int, first: Int, n: Int, d: Int, level: Int, checksum: Bool, dc: Dictionary?) -> Int {
+        setLevel(level, n, dc != nil)
         let single = n <= (1 << windowLog)
-        let maxDist = if single { n } else { 1 << windowLog }
+        let maxDist = if single { n + first } else { 1 << windowLog }
+        // what the dictionary gives: its index, and the tables the reader starts with
+        dictHash = 0
+        dictLog = 0
+        dictChain = 0
+        hufKept = false
+        llKept = false
+        ofKept = false
+        mlKept = false
+        var dictId = 0
+        rep1 = 1
+        rep2 = 4
+        if let some(dd) = dc {
+            dictHold = dc
+            dictId = dd.id
+            if first >= 8 {
+                dictHash = raw.bytesAt(dd.hash)
+                dictLog = dd.hashLog
+                dictChain = raw.bytesAt(dd.chain)
+            }
+            if dd.entropy {
+                dHuf = dd.hufCodes
+                dLL = dd.ll
+                dOF = dd.of
+                dML = dd.ml
+                hufKept = true
+                llKept = true
+                ofKept = true
+                mlKept = true
+                rep1 = dd.rep1
+                rep2 = dd.rep2
+            }
+        }
         // the header
         raw.st32(d, frame.MAGIC)
         var op = d + 5
         let code = if n < 256 { 0 } else if n < 65536 + 256 { 1 } else if n < (1 << 32) { 2 } else { 3 }
-        st8(d + 4, (code << 6) | (if single { 32 } else { 0 }) | (if checksum { 4 } else { 0 }))
+        let idCode = if dictId == 0 { 0 } else if dictId < 256 { 1 } else if dictId < 65536 { 2 } else { 3 }
+        st8(d + 4, (code << 6) | (if single { 32 } else { 0 }) | (if checksum { 4 } else { 0 }) | idCode)
         if !single {
             st8(op, (windowLog - 10) << 3)
             op += 1
+        }
+        if idCode == 1 {
+            st8(op, dictId)
+            op += 1
+        } else if idCode == 2 {
+            st16(op, dictId)
+            op += 2
+        } else if idCode == 3 {
+            st32(op, dictId)
+            op += 4
         }
         if code == 0 {
             if single {
@@ -280,8 +478,10 @@ public class Encoder {
         if double {
             clearTable(&tabS, shortLog)
         }
-        rep1 = 1
-        rep2 = 4
+        if chained {
+            clearTable(&tabC, chainLog)
+            chainNext = 0
+        }
         if n == 0 {
             // an empty block, the last one
             st8(op, 1)
@@ -290,13 +490,18 @@ public class Encoder {
             op += 3
         }
         let bb = raw.bytesAt(blk)
-        var pos = 0
-        while pos < n {
-            let len = (n - pos).min(BLOCK)
-            let last = if pos + len == n { 1 } else { 0 }
+        let stop = first + n
+        var pos = first
+        while pos < stop {
+            let len = (stop - pos).min(BLOCK)
+            let last = if pos + len == stop { 1 } else { 0 }
             let saved1 = rep1
             let saved2 = rep2
-            if pos > 0 && len > 1 && matchLen(sb + pos + 1, sb + pos, sb + pos + len) == len - 1 {
+            let keptHuf = hufKept
+            let keptLL = llKept
+            let keptOF = ofKept
+            let keptML = mlKept
+            if pos > first && len > 1 && matchLen(sb + pos + 1, sb + pos, sb + pos + len) == len - 1 {
                 // one byte, repeated: a block of its own kind (not the first block, which
                 // the readers of old versions do not take)
                 let h = last | 2 | (len << 3)
@@ -309,7 +514,9 @@ public class Encoder {
             }
             nseq = 0
             nlit = 0
-            if double {
+            if chained {
+                findChain(sb, pos, pos + len, maxDist)
+            } else if double {
                 findDouble(sb, pos, pos + len, maxDist)
             } else {
                 findFast(sb, pos, pos + len, maxDist)
@@ -330,11 +537,15 @@ public class Encoder {
                 op += 3 + len
                 rep1 = saved1
                 rep2 = saved2
+                hufKept = keptHuf
+                llKept = keptLL
+                ofKept = keptOF
+                mlKept = keptML
             }
             pos += len
         }
         if checksum {
-            st32(op, xxh.xxh64At(sb, n) & 0xffffffff)
+            st32(op, xxh.xxh64At(sb + first, n) & 0xffffffff)
             op += 4
         }
         op - d
@@ -601,6 +812,162 @@ public class Encoder {
         rep2 = if r2 != 0 { r2 } else { saved2 }
     }
 
+    /// Finds the matches of `[bStart, bEnd)` as libzstd's greedy and lazy strategies do:
+    /// every position is put in a chain of the positions with the same hash, the longest
+    /// match of a chain is taken, and with `lazy` above 0 the next one or two positions
+    /// are tried too, since a match that starts a byte later is often much longer.
+    unsafe fun findChain(sb: Int, bStart: Int, bEnd: Int, maxDist: Int) {
+        let th = raw.bytesAt(tabL)
+        let tc = raw.bytesAt(tabC)
+        let cmask = (1 << chainLog) - 1
+        let dth = dictHash
+        let dlog = dictLog
+        let dtc = dictChain
+        let shift = 64 - 8 * mls
+        let prime = if mls == 4 { PRIME4 } else { PRIME5 }
+        let drop = 64 - hashLog
+        let sq = raw.wordsAt(seq)
+        let la = raw.bytesAt(lits)
+        let end = sb + bEnd
+        var k = 0
+        var nl = 0
+        var r1 = rep1
+        var r2 = rep2
+        var ip = if bStart == 0 { 1 } else { bStart }
+        var saved1 = 0
+        var saved2 = 0
+        if r2 > ip {
+            saved2 = r2
+            r2 = 0
+        }
+        if r1 > ip {
+            saved1 = r1
+            r1 = 0
+        }
+        var anchor = bStart
+        var next = if chainNext < bStart { bStart } else { chainNext }
+        if next == 0 {
+            next = 1
+        }
+        let ilimit = bEnd - 8
+        while ip < ilimit {
+            var ml = 0
+            var offBase = 0
+            var start = ip
+            // the last distance, a byte ahead: the cheapest match to write
+            if r1 > 0 && ld32(sb + ip + 1 - r1) == ld32(sb + ip + 1) {
+                ml = 4 + matchLen(sb + ip + 5, sb + ip + 5 - r1, end)
+                offBase = 1
+                start = ip + 1
+            }
+            if !(lazy == 0 && ml > 0) {
+                // the chains know every position before this one
+                if ip - next > 512 {
+                    next = ip - 64
+                }
+                while next < ip {
+                    let h = th + (hashOf(ld64(sb + next), shift, prime, drop) << 2)
+                    st32(tc + ((next & cmask) << 2), ld32(h))
+                    st32(h, next)
+                    next += 1
+                }
+                let found = chainBest(sb, ip, end, th + (hashOf(ld64(sb + ip), shift, prime, drop) << 2), tc, cmask, maxDist, tries, dth, dlog, dtc)
+                if (found >> 32) > ml {
+                    ml = found >> 32
+                    offBase = (found & 0xffffffff) + 3
+                    start = ip
+                }
+            }
+            if ml < 4 {
+                ip += ((ip - anchor) >> 8) + 1
+                continue
+            }
+            // a match is found: is there a better one at the next position, or the one after?
+            var wait = lazy
+            while wait > 0 && ip < ilimit {
+                ip += 1
+                var better = false
+                var deeper = 0
+                loop {
+                    // (`deeper` is 0 for the next position and 1 for the one after it)
+                    if offBase != 1 && r1 > 0 && ld32(sb + ip) == ld32(sb + ip - r1) {
+                        let len = 4 + matchLen(sb + ip + 4, sb + ip + 4 - r1, end)
+                        let gainNew = len * (3 + deeper)
+                        let gainOld = ml * (3 + deeper) - highBit(offBase) + 1
+                        if gainNew > gainOld {
+                            ml = len
+                            offBase = 1
+                            start = ip
+                            better = true
+                        }
+                    }
+                    while next < ip {
+                        let h = th + (hashOf(ld64(sb + next), shift, prime, drop) << 2)
+                        st32(tc + ((next & cmask) << 2), ld32(h))
+                        st32(h, next)
+                        next += 1
+                    }
+                    let found = chainBest(sb, ip, end, th + (hashOf(ld64(sb + ip), shift, prime, drop) << 2), tc, cmask, maxDist, tries, dth, dlog, dtc)
+                    if found != 0 {
+                        let len = found >> 32
+                        let ob = (found & 0xffffffff) + 3
+                        let gainNew = len * 4 - highBit(ob)
+                        let gainOld = ml * 4 - highBit(offBase) + (if deeper == 0 { 4 } else { 7 })
+                        if gainNew > gainOld {
+                            ml = len
+                            offBase = ob
+                            start = ip
+                            better = true
+                        }
+                    }
+                    if better || deeper == 1 || wait < 2 || ip >= ilimit {
+                        break
+                    }
+                    ip += 1
+                    deeper = 1
+                }
+                if !better {
+                    break
+                }
+            }
+            if offBase > 3 {
+                // a new distance: the match may start earlier than where it was found
+                let off = offBase - 3
+                while start > anchor && start - off > 0 && ld8(sb + start - 1) == ld8(sb + start - off - 1) {
+                    start -= 1
+                    ml += 1
+                }
+                r2 = r1
+                r1 = off
+            }
+            let ll = start - anchor
+            putSeq(sq + (k << 4), la + nl, sb + anchor, ll, offBase, ml)
+            k += 1
+            nl += ll
+            ip = start + ml
+            anchor = ip
+            while ip <= ilimit && r2 > 0 && ld32(sb + ip) == ld32(sb + ip - r2) {
+                let rl = 4 + matchLen(sb + ip + 4, sb + ip + 4 - r2, end)
+                let t = r2
+                r2 = r1
+                r1 = t
+                putSeq(sq + (k << 4), la + nl, sb + ip, 0, 1, rl)
+                k += 1
+                ip += rl
+                anchor = ip
+            }
+        }
+        chainNext = next
+        raw.copy(la + nl, sb + anchor, bEnd - anchor)
+        nlit = nl + bEnd - anchor
+        nseq = k
+        if saved1 != 0 && r1 != 0 {
+            saved2 = saved1
+        }
+        rep1 = if r1 != 0 { r1 } else { saved1 }
+        rep2 = if r2 != 0 { r2 } else { saved2 }
+    }
+
     /// Picks the table for one kind of code (0 literal lengths, 1 offsets, 2 match
     /// lengths) from the codes at `cb`, writes its description to `d`, and returns the
     /// mode for the block's header; `took` is the size of the description.
@@ -632,6 +999,8 @@ public class Encoder {
         took = 0
         var useOwn = false
         var mode = 0
+        // what the choice costs, in 1/256 of a bit
+        var cost = 0
         if largest == nseq {
             if !(defaultFits && nseq <= 2) {
                 // one code for every sequence
@@ -640,6 +1009,10 @@ public class Encoder {
                 own.single(top)
                 useOwn = true
                 mode = 1
+                cost = 8 * 256
+            } else {
+                let q = if defNorm[top] < 0 { 1 } else { defNorm[top] }
+                cost = nseq * (defLog * 256 - log2[q])
             }
         } else {
             let log = fse.tableLogFor(maxLog, nseq, top)
@@ -659,7 +1032,9 @@ public class Encoder {
                     }
                 }
             }
+            cost = costDefault
             if !defaultFits || costOwn < costDefault {
+                cost = costOwn
                 for i in 0..<(top + 1) {
                     work.norm[i] = norm[i]
                 }
@@ -675,19 +1050,50 @@ public class Encoder {
                 }
             }
         }
+        var sel = if useOwn { 1 } else { 0 }
+        // the table of the dictionary, which the reader still has: nothing to describe
+        let kept = if kind == 0 { llKept } else if kind == 1 { ofKept } else { mlKept }
+        if kept {
+            let c = if kind == 0 { dLL } else if kind == 1 { dOF } else { dML }
+            var costKept = -1
+            if top <= c.maxSym {
+                costKept = 0
+                for i in 0..<(top + 1) {
+                    if hist[i] > 0 {
+                        let q = c.norm[i]
+                        if q == 0 {
+                            costKept = -1
+                            break
+                        }
+                        costKept += hist[i] * (c.log * 256 - log2[if q < 0 { 1 } else { q }])
+                    }
+                }
+            }
+            if costKept >= 0 && costKept <= cost {
+                took = 0
+                sel = 2
+                mode = 3
+            }
+        }
         if kind == 0 {
-            llOwn = useOwn
+            llSel = sel
+            llKept = sel == 2
         } else if kind == 1 {
-            ofOwn = useOwn
+            ofSel = sel
+            ofKept = sel == 2
         } else {
-            mlOwn = useOwn
+            mlSel = sel
+            mlKept = sel == 2
         }
         mode
     }
 
     /// Writes the block of the sequences and literals that were found to `d`; its size.
     unsafe fun writeBlock(d: Int) -> Int {
-        var op = d + coder.literals(raw.bytesAt(lits), nlit, d)
+        var op = d + coder.literals(raw.bytesAt(lits), nlit, d, if hufKept { raw.wordsAt(dHuf) } else { 0 })
+        if coder.lastKind == 2 {
+            hufKept = false
+        }
         let n = nseq
         if n < 128 {
             st8(op, n)
@@ -729,18 +1135,18 @@ public class Encoder {
         op += took
         st8(modesAt, (llMode << 6) | (ofMode << 4) | (mlMode << 2))
         // the stream of bits, the last sequence first
-        let llT = if llOwn { llDyn } else { llDef }
-        let ofT = if ofOwn { ofDyn } else { ofDef }
-        let mlT = if mlOwn { mlDyn } else { mlDef }
-        let lls = raw.wordsAt(llT.states)
-        let llb = raw.wordsAt(llT.bits)
-        let llf = raw.wordsAt(llT.find)
-        let ofs = raw.wordsAt(ofT.states)
-        let ofb = raw.wordsAt(ofT.bits)
-        let off = raw.wordsAt(ofT.find)
-        let mls_ = raw.wordsAt(mlT.states)
-        let mlb = raw.wordsAt(mlT.bits)
-        let mlf = raw.wordsAt(mlT.find)
+        let lls = raw.wordsAt(if llSel == 2 { dLL.states } else if llSel == 1 { llDyn.states } else { llDef.states })
+        let llb = raw.wordsAt(if llSel == 2 { dLL.bits } else if llSel == 1 { llDyn.bits } else { llDef.bits })
+        let llf = raw.wordsAt(if llSel == 2 { dLL.find } else if llSel == 1 { llDyn.find } else { llDef.find })
+        let llLogNow = if llSel == 2 { dLL.log } else if llSel == 1 { llDyn.log } else { llDef.log }
+        let ofs = raw.wordsAt(if ofSel == 2 { dOF.states } else if ofSel == 1 { ofDyn.states } else { ofDef.states })
+        let ofb = raw.wordsAt(if ofSel == 2 { dOF.bits } else if ofSel == 1 { ofDyn.bits } else { ofDef.bits })
+        let off = raw.wordsAt(if ofSel == 2 { dOF.find } else if ofSel == 1 { ofDyn.find } else { ofDef.find })
+        let ofLogNow = if ofSel == 2 { dOF.log } else if ofSel == 1 { ofDyn.log } else { ofDef.log }
+        let mls_ = raw.wordsAt(if mlSel == 2 { dML.states } else if mlSel == 1 { mlDyn.states } else { mlDef.states })
+        let mlb = raw.wordsAt(if mlSel == 2 { dML.bits } else if mlSel == 1 { mlDyn.bits } else { mlDef.bits })
+        let mlf = raw.wordsAt(if mlSel == 2 { dML.find } else if mlSel == 1 { mlDyn.find } else { mlDef.find })
+        let mlLogNow = if mlSel == 2 { dML.log } else if mlSel == 1 { mlDyn.log } else { mlDef.log }
         let lbase = raw.wordsAt(llBase)
         let lbits = raw.wordsAt(llBits)
         let mbase = raw.wordsAt(mlBase)
@@ -806,12 +1212,12 @@ public class Encoder {
             acc = acc >> (cnt & 56)
             cnt = cnt & 7
         }
-        acc = acc | ((mlState & ((1 << mlT.log) - 1)) << cnt)
-        cnt += mlT.log
-        acc = acc | ((ofState & ((1 << ofT.log) - 1)) << cnt)
-        cnt += ofT.log
-        acc = acc | ((llState & ((1 << llT.log) - 1)) << cnt)
-        cnt += llT.log
+        acc = acc | ((mlState & ((1 << mlLogNow) - 1)) << cnt)
+        cnt += mlLogNow
+        acc = acc | ((ofState & ((1 << ofLogNow) - 1)) << cnt)
+        cnt += ofLogNow
+        acc = acc | ((llState & ((1 << llLogNow) - 1)) << cnt)
+        cnt += llLogNow
         // the mark of the end
         acc = acc | (1 << cnt)
         cnt += 1

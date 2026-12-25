@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+- **Levels 5 to 12**: libzstd's greedy (5), lazy (6, 7) and lazy2 (8 to 12) match finders,
+  over chains of the earlier positions with the same hash, with its settings for each
+  level. Sizes within 1.5% of `zstd` at the same level. A level above 12 is taken as 12
+  (it was 4).
+- **Dictionaries**: `zstd.dictionary(bytes)` reads a dictionary of `zstd --train` or takes
+  any bytes as one; `Compressor`, `Decompressor`, `compress` and `decompress` take
+  `dictionary=`. Frames reach back into it and start with its tables and distances, and
+  the frame carries its number. A frame made with another dictionary, or read without
+  one, gives `ZstdError.dictionary(number)` as before.
+- **In pieces**: `zstd.Reader` decodes a stream as its bytes arrive, in memory bounded by
+  the frame's window (`maxWindow`, and the new `ZstdError.window`); `zstd.Writer` writes a
+  frame for every `frameSize` bytes, with `flush` and `finish`.
+- A block's tables may now be the ones the reader already has (from the dictionary), and
+  its literals may be written with the reader's Huffman tree.
+- `Compressor` has a `dictionary` field, and `ZstdError` a `window` case: a `when` over
+  every case of `ZstdError` needs it.
+
 ## 0.1.0
 
 The first version: Zstandard (RFC 8878) in suraes, with no C library.
@@ -15,4 +34,4 @@ The first version: Zstandard (RFC 8878) in suraes, with no C library.
   the end of a list; `contentSize`, `isFrame`, `bound`.
 - `ZstdError`: `notZstd`, `truncated`, `corrupt`, `tooLarge`, `dictionary`, `checksum`.
 
-Not done yet: dictionaries, levels above 4, reading and writing in pieces, WebAssembly.
+Not done in 0.1.0: dictionaries, levels above 4, reading and writing in pieces, WebAssembly.

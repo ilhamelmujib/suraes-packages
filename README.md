@@ -345,11 +345,11 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-zstd.svg?v=3" width="48" align="left" alt="">
       <h3><a href="zstd/">zstd</a></h3>
-      Zstandard (RFC 8878) without a C library: reads every frame the <code>zstd</code> program writes, writes levels 1 to 4 that every other implementation reads, with a size limit for data from someone else and an optional checksum.
+      Zstandard (RFC 8878) without a C library: reads every frame the <code>zstd</code> program writes, writes levels 1 to 12 that every other implementation reads, with dictionaries, reading and writing in pieces, a size limit for data from someone else and an optional checksum.
       <br><br>
-      <b>The sizes of libzstd at the same level, and 2–3× as fast as ruzstd in both directions</b> (an early run); libzstd and klauspost/compress are faster: it compresses at 53–75% and decompresses at 69–84% of libzstd's speed.
+      <b>Within 1.5% of the sizes of <code>zstd</code> at every level, and 2–3× as fast as ruzstd in both directions</b> (an early run); libzstd and klauspost/compress are faster: it compresses at 53–75% and decompresses at 69–84% of libzstd's speed.
       <br><br>
-      <code>v0.1.0</code> · <a href="zstd/#benchmarks">benchmarks</a> · <a href="zstd/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="zstd/#benchmarks">benchmarks</a> · <a href="zstd/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top"></td>
   </tr>
