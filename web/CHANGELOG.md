@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Bodies are read on demand.** A body over 64 KB is read when the handler asks for it, after
+  the middleware: a request that is refused is answered before its file is sent.
+  - `req.maxBody`: the limit of this request, for a route that takes more (or less) than `app.maxBody`.
+  - `req.read()`, `req.save(path)`: the body in pieces, or into a file; `req.length()`: the size
+    the client declared.
+  - `req.parts()`: the parts of a multipart form one after the other, each with `read`, `bytes`,
+    `text` and `save(path)`. A server that took a 100 MB upload used 3 MB of memory.
+  - `413` now comes when a handler reads a body that is too large, through `app.onError`, and no
+    longer for a body that nobody reads. `100 Continue` is sent when the body is read.
+- **`server.stop(grace=20.0)`** stops gracefully: no new connections, idle ones closed, and the
+  requests being answered get their responses. `stop()` cuts them off, as before, and the port is
+  now free at once.
 - Faster responses: each connection keeps the bytes of its response head (the status line,
   `Date`, `Content-Length` and repeated headers) and reuses them instead of rebuilding them
   for each response, and the query string is parsed in one pass, with no decoding for a

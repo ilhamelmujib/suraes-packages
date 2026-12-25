@@ -224,7 +224,34 @@ app.get("/ticks") { req -> ok(web.events { s ->
 ```
 
 The stream stays open while the function runs; `send` returns false once the client has
-gone away.
+gone away or the server is stopping.
+
+### Large bodies and uploads
+
+A body is read when the handler asks for it (one of up to 64 KB comes with the request), so a
+middleware that refuses a request does so before a large file is sent. `req.maxBody` is
+the limit for this request; it starts as `app.maxBody`, and a handler sets another before
+it reads:
+
+```suraes
+app.post("/videos") { req ->
+    req.maxBody = 210 * 1048576
+    let parts = req.parts()?                    // multipart/form-data, one part after the other
+    while let some(part) = parts.next()? {
+        when part.name {
+            "title" -> title = part.text()?
+            "video" -> size = part.save("incoming/{id}.mp4")?      // to the disk, piece by piece
+            else -> {}                          // skipped
+        }
+    }
+    ok(web.status(201))
+}
+```
+
+`req.save(path)` does the same with a body that is the file itself, and `req.read()` gives
+the next piece of it. `req.length()` is the size the client declared. `req.body`, `text`,
+`json`, `form` and `multipart` read all of it into memory. Too much is answered with `413`
+(through `app.onError`), a body that breaks off with `400`, and no half-written file is left.
 
 ### Serving
 
@@ -240,8 +267,25 @@ scope {
 }
 ```
 
+`stop` cuts off what is being answered. A server that is replaced by a new version stops
+gracefully instead: `stop(grace=20.0)` refuses new connections, closes those that wait for
+a request, and gives the requests being answered up to 20 seconds. With `std.signal`
+(suraes 0.7), at Ctrl-C and when a service manager says so:
+
+```suraes
+let server = app.bind("0.0.0.0:8080")?
+scope {
+    spawn {
+        let _ = signal.wait()
+        server.stop(grace=20.0)
+    }
+    app.serve(server)
+}
+// every request has its answer: close the database here
+```
+
 A unix socket path (`/run/app.sock`) is an address too, for a proxy in front. Settings:
-`app.maxBody` (10 MB; `413` above it), `app.maxHead` (64 KB; `431`), `app.idleTimeout`
+`app.maxBody` (10 MB; `413` when more is read), `app.maxHead` (64 KB; `431`), `app.idleTimeout`
 (60 s a connection may wait for its next request).
 
 ### Behind a proxy
@@ -274,7 +318,8 @@ Requests that arrive together on a connection (pipelining) are answered together
   smuggling); response headers with CR, LF or NUL are not sent (no response splitting).
 - Routing with `:params` and `*rest`, `405` with `Allow`, automatic `OPTIONS`, mounted apps.
 - Middleware; `logger`, `accessLog` (`std.log` events), `requestId` and `cors` built in.
-- Bodies: text, JSON into any `Json` type, forms, multipart uploads.
+- Bodies: text, JSON into any `Json` type, forms, multipart uploads; read on demand, in
+  pieces or to a file, with a limit for each route.
 - Cookies (read, and set with every attribute), redirects, files with entity tags and
   ranges, server-sent events.
 - Tests without a socket: `app.handle(web.request("GET", "/notes?page=2"))` returns the

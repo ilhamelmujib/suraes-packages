@@ -35,6 +35,7 @@ import std.task.{Mutex, Channel}
 import std.time
 import std.log as logs
 import std.uuid
+import std.file.{File}
 import std.fs
 import std.json as js
 import codec
@@ -54,8 +55,15 @@ public class Request {
     public let path: String
     /// The query string after `?`, without the `?` (still encoded).
     public let rawQuery: String
-    /// The body.
-    public let body: [UInt8]
+    /// The most bytes of the body that are read; more is an error of status 413. It starts
+    /// as [App.maxBody]: a handler, or a middleware before it, sets another limit before the
+    /// body is read, for the one route that takes a large file.
+    public maxBody: Int = 10485760
+    // the bytes read so far that [Request.body] gives, and the rest, still on its way
+    held: [UInt8] = []
+    incoming: Incoming? = nil
+    // the body could not be read by [Request.body], which has no error to give
+    unread: Error? = nil
     /// The values of the route's `:params` and `*rest`, decoded.
     public params: [String: String] = [:]
     /// The status that an error returned by the handler becomes; 0: 500.
@@ -164,9 +172,87 @@ public class Request {
         j.get(name)
     }
 
+    /// The body.
+    ///
+    /// A large body is on its way while the handler already runs, and is read here the first time (all of
+    /// it is then in memory). When it is longer than [Request.maxBody], or breaks off, the
+    /// value is empty and the request is answered with 413 or 400 whatever the handler
+    /// returns. [Request.read], [Request.save] and [Request.parts] take it piece by piece.
+    public var body: [UInt8] {
+        if incoming != nil {
+            if let err(e) = load() {
+                unread = some(e)
+                return []
+            }
+        }
+        held
+    }
+
+    /// How long the client says the body is, or `nil` when it does not say (a chunked
+    /// body). Nothing is read for it.
+    public fun length() -> Int? {
+        if let some(i) = incoming {
+            return if i.chunked { nil } else { some(i.length) }
+        }
+        some(held.count)
+    }
+
+    /// Reads the whole body into `held`.
+    fun load() -> Result[(), Error] {
+        if incoming == nil {
+            return ok(())
+        }
+        var all = held
+        loop {
+            let piece = read()?
+            if piece.isEmpty {
+                break
+            }
+            all.addAll(piece)
+        }
+        held = all
+        incoming = nil
+        ok(())
+    }
+
+    /// The next piece of the body, at most `max` bytes; empty at its end. A handler that
+    /// passes a large body on, or writes it somewhere, holds one piece at a time.
+    ///
+    /// An error of status 413 when the body is longer than [Request.maxBody], 400 when it
+    /// breaks off.
+    public fun read(max: Int = 65536) -> Result[[UInt8], Error] {
+        let some(i) = incoming else {
+            // (a small body came with the head)
+            let n = held.count.min(max)
+            let piece = held[:n]
+            held = held[n:]
+            return ok(piece)
+        }
+        if !i.chunked && i.length > maxBody {
+            return err(fail(413, "the body is too large"))
+        }
+        when i.next(max) {
+            ok(piece) -> {
+                if i.taken > maxBody {
+                    return err(fail(413, "the body is too large"))
+                }
+                ok(piece)
+            }
+            err(e) -> err(fail(400, e.message()))
+        }
+    }
+
+    /// Writes the body to a new file at `path`, piece by piece (one that is there is
+    /// replaced). When it fails, no file is left.
+    ///
+    /// @return its size in bytes, or an error of status 413 or 400 as [Request.read] gives
+    ///   it, or of the file.
+    public fun save(path: String) -> Result[Int, Error] = toFile(path) { read() }
+
     /// The body as text; an error of status 400 when it is not UTF-8.
     public fun text() -> Result[String, Error] {
-        let some(t) = net.text(body) else {
+        load()?
+        let some(t) = net.text(held) else {
             return err(fail(400, "the body is not UTF-8"))
         }
         ok(t)
@@ -195,9 +281,40 @@ public class Request {
         ok(out)
     }
 
-    /// The parts of a `multipart/form-data` body (a form with file inputs), in order; an
-    /// error of status 400 when the body is not one.
+    /// The parts of a `multipart/form-data` body (a form with file inputs), in order, all in
+    /// memory; an error of status 400 when the body is not one. For large files:
+    /// [Request.parts].
     public fun multipart() -> Result[[Part], Error] {
+        let boundary = boundary()?
+        load()?
+        let some(parts) = parseMultipart(held, boundary) else {
+            return err(fail(400, "a bad multipart/form-data body"))
+        }
+        ok(parts)
+    }
+
+    /// The parts of a `multipart/form-data` body one after the other, as they come: a file
+    /// goes to the disk without being in memory.
+    ///
+    /// ```
+    /// app.post("/videos") { req ->
+    ///     req.maxBody = 210 * 1048576
+    ///     let parts = req.parts()?
+    ///     while let some(part) = parts.next()? {
+    ///         if part.name == "video" {
+    ///             let size = part.save("incoming/video.mp4")?
+    ///         }
+    ///     }
+    ///     ok(web.status(201))
+    /// }
+    /// ```
+    public fun parts() -> Result[Parts, Error] {
+        let boundary = boundary()?
+        // (the line end before the first boundary may be missing)
+        ok(Parts(req=self, delim="\r\n--{boundary}".bytes(), buf="\r\n".bytes()))
+    }
+
+    fun boundary() -> Result[String, Error] {
         let ct = headers().get("content-type") ?? ""
         if !ct.lowercased().startsWith("multipart/form-data") {
             return err(fail(415, "the body is not multipart/form-data"))
@@ -215,10 +332,7 @@ public class Request {
         if boundary.isEmpty {
             return err(fail(400, "multipart/form-data without a boundary"))
         }
-        let some(parts) = parseMultipart(body, boundary) else {
-            return err(fail(400, "a bad multipart/form-data body"))
-        }
-        ok(parts)
+        ok(boundary)
     }
 
     /// An error that the server answers with `status` and `message` (as text).
@@ -295,6 +409,205 @@ fun dispositionParam(header: String, key: String) -> String? {
     nil
 }
 
+/// The name, file name and media type in the head `b[from:to]` of a part, or `nil` when it
+/// is not text.
+fun partHead(b: [UInt8], from: Int, to: Int) -> (String, String?, String)? {
+    var name = ""
+    var filename: String? = nil
+    var ctype = "text/plain"
+    var bad = false
+    let headText = net.textOr(b, from, to, &bad)
+    if bad {
+        return nil
+    }
+    for line in headText.split("\r\n") {
+        let some((k, v)) = line.splitOnce(":") else { continue }
+        let key = k.trim().lowercased()
+        if key == "content-disposition" {
+            name = dispositionParam(v, "name") ?? ""
+            filename = dispositionParam(v, "filename")
+        } else if key == "content-type" {
+            ctype = v.trim()
+        }
+    }
+    some((name, filename, ctype))
+}
+
+/// Writes the pieces that `next` gives, until an empty one, to a new file at `path`; the
+/// number of bytes. No file is left when it fails.
+fun toFile(path: String, next: () -> Result[[UInt8], Error]) -> Result[Int, Error] {
+    let r = writeFile(path, next)
+    if r.isErr() {
+        let _ = fs.remove(path)
+    }
+    r
+}
+
+fun writeFile(path: String, next: () -> Result[[UInt8], Error]) -> Result[Int, Error] {
+    let f = File.open(path)?
+    f.truncate(0)?
+    var at = 0
+    loop {
+        let piece = next()?
+        if piece.isEmpty {
+            break
+        }
+        f.writeAt(at, piece)?
+        at += piece.count
+    }
+    ok(at)
+}
+
+// the longest head of a part
+const PART_HEAD = 16384
+
+/// The parts of a `multipart/form-data` body as they come, from [Request.parts].
+public class Parts {
+    let req: Request
+    // what ends a part: the line end, `--` and the boundary
+    let delim: [UInt8]
+    buf: [UInt8]
+    pos: Int = 0
+    // which part is being read (0: what comes before the first), and whether it has ended
+    at: Int = 0
+    ended: Bool = false
+    finished: Bool = false
+
+    /// The next part, or `nil` after the last one. What was not read of the part before is
+    /// skipped.
+    ///
+    /// @return an error of status 400 when the body is not well formed or breaks off, 413
+    ///   when it is longer than [Request.maxBody].
+    public fun next() -> Result[Upload?, Error] {
+        while !ended {
+            let _ = piece()?
+        }
+        if finished {
+            return ok(nil)
+        }
+        // after a delimiter: `--` ends the body, a line end starts a part
+        while buf.count - pos < 2 {
+            more()?
+        }
+        if buf[pos] == 45 && buf[pos + 1] == 45 {
+            finished = true
+            return ok(nil)
+        }
+        if buf[pos] != 13 || buf[pos + 1] != 10 {
+            return err(bad())
+        }
+        pos += 2
+        let blank = "\r\n\r\n".bytes()
+        var end = indexOf(buf, blank, pos)
+        while end < 0 {
+            if buf.count - pos > PART_HEAD {
+                return err(bad())
+            }
+            more()?
+            end = indexOf(buf, blank, pos)
+        }
+        let some((name, filename, ctype)) = partHead(buf, pos, end) else {
+            return err(bad())
+        }
+        pos = end + 4
+        at += 1
+        ended = false
+        ok(some(Upload(name=name, filename=filename, contentType=ctype, parts=self, number=at)))
+    }
+
+    /// The next bytes of the part being read; empty at its end.
+    fun piece() -> Result[[UInt8], Error] {
+        while !ended {
+            let i = indexOf(buf, delim, pos)
+            if i == pos {
+                pos += delim.count
+                ended = true
+                break
+            }
+            // without the whole delimiter, the last bytes may be the start of one
+            let end = if i > 0 { i } else { buf.count - delim.count + 1 }
+            if end > pos {
+                let out = buf[pos:end]
+                pos = end
+                return ok(out)
+            }
+            more()?
+        }
+        ok([])
+    }
+
+    fun more() -> Result[(), Error] {
+        if pos > 0 {
+            // (the same buffer all the time: what is left is a few bytes)
+            let rest = buf[pos:]
+            buf.clear()
+            buf.addAll(rest)
+            pos = 0
+        }
+        let got = req.read()?
+        if got.isEmpty {
+            return err(bad())
+        }
+        buf.addAll(got)
+        ok(())
+    }
+
+    fun bad() -> Error = req.fail(400, "a bad multipart/form-data body")
+}
+
+/// A part of a `multipart/form-data` body that is on its way, from [Parts.next]: a field,
+/// or a file. It is read before the next part is asked for.
+public class Upload {
+    /// The name of the form field.
+    public let name: String
+    /// The name of the file as the client gave it, for a file input. Do not use it as a
+    /// path: it may hold `../`.
+    public let filename: String?
+    /// The media type the client claims (`text/plain` when it does not say).
+    public let contentType: String
+    let parts: Parts
+    let number: Int
+
+    /// The next piece of the part; empty at its end.
+    public fun read() -> Result[[UInt8], Error] {
+        if parts.at != number {
+            return err(Error.msg("the part `{name}` was read after the next one was asked for"))
+        }
+        parts.piece()
+    }
+
+    /// All of the part, in memory; an error of status 413 when it is longer than `max`.
+    public fun bytes(max: Int = 1048576) -> Result[[UInt8], Error] {
+        var all: [UInt8] = []
+        loop {
+            let piece = read()?
+            if piece.isEmpty {
+                break
+            }
+            if all.count + piece.count > max {
+                return err(parts.req.fail(413, "the part `{name}` is too large"))
+            }
+            all.addAll(piece)
+        }
+        ok(all)
+    }
+
+    /// The part as text (a field of the form); an error of status 400 when it is not UTF-8,
+    /// 413 when it is longer than `max` bytes.
+    public fun text(max: Int = 65536) -> Result[String, Error] {
+        let some(t) = net.text(bytes(max=max)?) else {
+            return err(parts.req.fail(400, "the part `{name}` is not UTF-8"))
+        }
+        ok(t)
+    }
+
+    /// Writes the part to a new file at `path`, piece by piece (one that is there is
+    /// replaced). When it fails, no file is left.
+    ///
+    /// @return its size in bytes.
+    public fun save(path: String) -> Result[Int, Error] = toFile(path) { read() }
+}
+
 /// The parts of a multipart body with `boundary`; `nil` when it is not well formed.
 fun parseMultipart(body: [UInt8], boundary: String) -> [Part]? {
     let dash = "--{boundary}".bytes()
@@ -318,24 +631,7 @@ fun parseMultipart(body: [UInt8], boundary: String) -> [Part]? {
         if headEnd < 0 {
             return nil
         }
-        var name = ""
-        var filename: String? = nil
-        var ctype = "text/plain"
-        var bad = false
-        let headText = net.textOr(body, at, headEnd, &bad)
-        if bad {
-            return nil
-        }
-        for line in headText.split("\r\n") {
-            let some((k, v)) = line.splitOnce(":") else { continue }
-            let key = k.trim().lowercased()
-            if key == "content-disposition" {
-                name = dispositionParam(v, "name") ?? ""
-                filename = dispositionParam(v, "filename")
-            } else if key == "content-type" {
-                ctype = v.trim()
-            }
-        }
+        let (name, filename, ctype) = partHead(body, at, headEnd)?
         let start = headEnd + 4
         let end = indexOf(body, delim, start)
         if end < 0 {
@@ -361,7 +657,7 @@ public fun request(method: String, target: String, body: String = "", headers: [
     for (k, v) in headers {
         hs[k.lowercased()] = v
     }
-    Request(method=method, path=path, rawQuery=query, body=body.bytes(), parsed=some(hs), remote=remoteAddr)
+    Request(method=method, path=path, rawQuery=query, held=body.bytes(), parsed=some(hs), remote=remoteAddr)
 }
 
 /// What a response carries.
@@ -625,7 +921,8 @@ public struct App {
     routes: [Route] = []
     exact: [String: Int] = [:]
     middleware: [Middleware] = []
-    /// The largest body accepted (413 above it).
+    /// The largest body read (413 above it), for a handler that does not set
+    /// [Request.maxBody].
     public maxBody: Int = 10485760
     /// The largest head (request line and headers) accepted (431 above it).
     public maxHead: Int = 65536
@@ -744,7 +1041,9 @@ public struct App {
             req.proxies = trustedProxies
         }
         let result = if middleware.isEmpty { dispatch(self, req) } else { chained(req) }
-        when result {
+        // the handler had no way to see that the body it asked for could not be read
+        let real = if let some(e) = req.unread { err(e) } else { result }
+        when real {
             ok(resp) -> resp
             err(e) -> {
                 let st = if req.failStatus >= 400 && req.failStatus <= 599 { req.failStatus } else { 500 }
@@ -1050,9 +1349,11 @@ public class Events {
     let conn: net.Conn
     broken: Atomic[Bool]
     lock: Mutex[Int] = Mutex(0)
+    // [Server.stop] was called
+    stopping: Atomic[Bool]
 
     /// Sends an event: `data` (each line a `data:` line), with a name and an id when
-    /// given. False once the client has gone away.
+    /// given. False once the client has gone away, or the server is stopping.
     public fun send(data: String, event: String = "", id: String = "") -> Bool {
         var s = ""
         if !event.isEmpty {
@@ -1065,15 +1366,15 @@ public class Events {
             s += "data: {line}\n"
         }
         s += "\n"
-        chunk(s)
+        chunk(s) && !stopping.load()
     }
 
     /// Sends a comment, which keeps a quiet stream open through proxies.
     public fun comment(text: String = "") -> Bool = chunk(":{text}\n\n")
 
-    /// Whether the client is still there.
+    /// Whether the client is still there, and the server is not stopping.
     public fun connected() -> Bool {
-        if broken.load() {
+        if broken.load() || stopping.load() {
             return false
         }
         let (r, _) = conn.wait(read=true, seconds=0.0).unwrapOr((true, false))
@@ -1108,14 +1409,43 @@ public class Server {
     public let address: String
     let wake: String
     stopped: Atomic[Bool]
-    open: Mutex[[Int: net.Conn]] = Mutex([:])
+    open: Mutex[[Int: Live]] = Mutex([:])
     next: Atomic[Int] = Atomic(0)
     active: Atomic[Int] = Atomic(0)
+    // when the requests being answered are cut off (`time.now()`)
+    until: Mutex[Double] = Mutex(0.0)
 
-    /// Stops serving: [App.serve] returns once the open connections have ended (each
-    /// is shut down; a request being answered is cut off).
-    public fun stop() {
-        if stopped.load() {
+    /// Stops serving: no new connection is taken, connections that wait for a request are
+    /// closed, and [App.serve] returns once the requests being answered have their
+    /// responses. This returns at once.
+    ///
+    /// A service manager says with a signal that the program has to go, and `std.signal`
+    /// waits for one:
+    ///
+    /// ```
+    /// let server = app.bind("0.0.0.0:8080")?
+    /// scope {
+    ///     spawn {
+    ///         let _ = signal.wait()
+    ///         server.stop(grace=20.0)
+    ///     }
+    ///     app.serve(server)
+    /// }
+    /// ```
+    ///
+    /// @param grace the most seconds that requests being answered may still take; those
+    ///   that take longer are cut off, and so are WebSockets then. With 0, all are cut off now.
+    ///   Called again, the shorter time counts.
+    public fun stop(grace: Double = 0.0) {
+        let end = time.now() + grace
+        let first = until.with { inout u ->
+            let new = u == 0.0
+            if new || end < u {
+                u = end
+            }
+            new
+        }
+        if !first {
             return
         }
         stopped.store(true)
@@ -1123,11 +1453,24 @@ public class Server {
         if let ok(c) = net.connect(wake, timeout=1.0) {
             c.close()
         }
+        shut(idle=true)
+    }
+
+    /// Ends the connections that wait for a request (`idle`), or all of them.
+    fun shut(idle: Bool) {
         let all = open.get()
-        for (_, conn) in all {
-            conn.shutdown()
+        for (_, l) in all {
+            if !idle || !l.busy.load() {
+                l.conn.shutdown()
+            }
         }
     }
+}
+
+/// An open connection, and whether a request on it is being answered.
+class Live {
+    let conn: net.Conn
+    let busy: Atomic[Bool]
 }
 
 /// The tasks that serve `server`: a pool that takes the connections (a finished task
@@ -1173,22 +1516,23 @@ fun serveAll(app: App, server: Server) {
                 }
             }
         }
-        let all = server.open.get()
-        for (_, c) in all {
-            c.shutdown()
-        }
+        // from now on a client is refused at once, and tries another server
+        server.listener.close()
         jobs.close()
+        while server.active.load() > 0 {
+            if time.now() >= server.until.get() {
+                server.shut(idle=false)
+            }
+            time.sleep(0.002)
+        }
     }
-    while server.active.load() > 0 {
-        time.sleep(0.002)
-    }
-    server.listener.close()
 }
 
 fun track(app: App, server: Server, conn: net.Conn) {
     let id = server.next.add(1)
-    server.open.with { inout m -> m[id] = conn }
-    serveConn(app, conn)
+    let live = Live(conn=conn, busy=Atomic(false))
+    server.open.with { inout m -> m[id] = live }
+    serveConn(app, live, server.stopped)
     server.open.with { inout m -> m.remove(id) }
 }
 
@@ -1266,6 +1610,20 @@ class Reader {
         ok(out)
     }
 
+    /// The size of the chunk whose first line is next.
+    fun chunkSize() -> Result[Int, Error] {
+        compact()
+        let line = readLine()?
+        var size = line
+        if let some((a, _)) = line.splitOnce(";") {
+            size = a
+        }
+        let some(n) = codec.parseHex(size.trim()) else {
+            return err(Error.msg("a bad chunk size"))
+        }
+        ok(n)
+    }
+
     fun readLine() -> Result[String, Error] {
         var from = pos
         loop {
@@ -1290,36 +1648,98 @@ class Reader {
         }
         ok("")
     }
+}
 
-    /// A chunked body; `nil` when it is longer than `limit`.
-    fun readChunked(limit: Int) -> Result[[UInt8]?, Error] {
-        var out: [UInt8] = []
-        loop {
-            let line = readLine()?
-            var size = line
-            if let some((a, _)) = line.splitOnce(";") {
-                size = a
-            }
-            let some(n) = codec.parseHex(size.trim()) else {
-                return err(Error.msg("a bad chunk size"))
-            }
-            if n == 0 {
-                loop {
-                    let l = readLine()?
-                    if l.isEmpty {
-                        break
-                    }
-                }
-                return ok(some(out))
-            }
-            if out.count + n > limit {
-                return ok(nil)
-            }
-            let data = readExact(n)?
-            out.addAll(data)
-            let _ = readLine()?
+// a body up to this size is read before the handler runs
+const SMALL_BODY = 65536
+// a body that the handler did not read is read to its end when no more than this is left
+const SKIP_BODY = 262144
+
+/// A body that is read when the handler asks for it.
+class Incoming {
+    let rd: Reader
+    let chunked: Bool
+    let length: Int = 0
+    /// the client waits for `100 Continue` before it sends the body
+    expect: Bool
+    /// how many bytes were given out
+    taken: Int = 0
+    /// what is left of the chunk being read
+    chunk: Int = 0
+    ended: Bool = false
+    /// the request was answered: the connection's bytes are no longer this body's
+    over: Bool = false
+    failed: Bool = false
+
+    /// The next bytes, at most `max`; empty at the end.
+    fun next(max: Int) -> Result[[UInt8], Error] {
+        if over || failed {
+            return err(Error.msg("the body cannot be read any more"))
         }
-        ok(some(out))
+        let r = piece(max.max(1))
+        if r.isErr() {
+            failed = true
+        }
+        r
+    }
+
+    fun piece(max: Int) -> Result[[UInt8], Error] {
+        if expect {
+            rd.conn.writeText("HTTP/1.1 100 Continue\r\n\r\n")?
+            expect = false
+        }
+        if ended {
+            return ok([])
+        }
+        if chunked && chunk == 0 {
+            chunk = rd.chunkSize()?
+            if chunk == 0 {
+                while !(rd.readLine()?).isEmpty {}
+                ended = true
+                return ok([])
+            }
+        }
+        let left = if chunked { chunk } else { length - taken }
+        if rd.available() == 0 {
+            rd.compact()
+            if !rd.fill()? {
+                return err(Error.msg("the connection closed in the middle of a body"))
+            }
+        }
+        let n = left.min(max).min(rd.available())
+        let out = rd.buf[rd.pos:rd.pos + n]
+        rd.pos += n
+        taken += n
+        if chunked {
+            chunk -= n
+            if chunk == 0 {
+                let _ = rd.readLine()?
+            }
+        } else if taken == length {
+            ended = true
+        }
+        ok(out)
+    }
+
+    /// Reads what is left when that is little; whether the body is at its end.
+    fun skip() -> Bool {
+        if ended {
+            return true
+        }
+        if failed || expect || !chunked && length - taken > SKIP_BODY {
+            return false
+        }
+        let stop = taken + SKIP_BODY
+        while taken <= stop {
+            let some(b) = next(65536).ok() else { return false }
+            if b.isEmpty {
+                return true
+            }
+            if ended {
+                return true
+            }
+        }
+        false
     }
 }
 
@@ -1536,7 +1956,8 @@ fun parseHeaderLines(b: [UInt8], from: Int, to: Int) -> [String: String] {
 }
 
 /// Serves the requests of one connection, in order, until it closes or must close.
-fun serveConn(app: App, conn: net.Conn) {
+fun serveConn(app: App, live: Live, stopped: Atomic[Bool]) {
+    let conn = live.conn
     conn.setTimeout(app.idleTimeout)
     let rd = Reader(conn=conn)
     let names = Names()
@@ -1547,7 +1968,16 @@ fun serveConn(app: App, conn: net.Conn) {
     var dateAt = -1
     var date = ""
     var dateBytes: [UInt8] = []
+    // the client still sends a body that nobody wants
+    var sending = false
     loop {
+        if rd.available() == 0 {
+            live.busy.store(false)
+            // (looked at after `busy`: [Server.stop] sets them the other way round)
+            if stopped.load() {
+                break
+            }
+        }
         let e = rd.headEnd(app.maxHead)
         if e < 0 {
             if e == -2 {
@@ -1555,6 +1985,7 @@ fun serveConn(app: App, conn: net.Conn) {
             }
             break
         }
+        live.busy.store(true)
         names.fill()
         let head = parseHead(rd.buf, rd.pos, e + 2, names) else {
             out.addAll(plain(400, "a bad request head").bytes())
@@ -1565,7 +1996,9 @@ fun serveConn(app: App, conn: net.Conn) {
             out.addAll(plain(505, "only HTTP/1.1 and HTTP/1.0").bytes())
             break
         }
+        // a small body is read here; a larger one when the handler asks for it
         var body: [UInt8] = []
+        var incoming: Incoming? = nil
         let te = head.transferEncoding
         let cl = head.contentLength
         if te != nil && cl != nil {
@@ -1581,44 +2014,29 @@ fun serveConn(app: App, conn: net.Conn) {
                 out.addAll(plain(501, "only the chunked transfer coding").bytes())
                 break
             }
-            if expect {
-                out.addAll("HTTP/1.1 100 Continue\r\n\r\n".bytes())
-                let _ = conn.write(out)
-                out.clear()
-            }
-            let got = when rd.readChunked(app.maxBody) {
-                ok(b) -> b
-                err(_) -> {
-                    out.addAll(plain(400, "a bad chunked body").bytes())
-                    break
-                }
-            }
-            let some(b) = got else {
-                out.addAll(plain(413, "the body is too large").bytes())
-                break
-            }
-            body = b
+            incoming = some(Incoming(rd=rd, chunked=true, expect=expect))
         } else if let some(c) = cl {
             let n = c.parseInt().ok() ?? -1
             if n < 0 {
                 out.addAll(plain(400, "a bad Content-Length").bytes())
                 break
             }
-            if n > app.maxBody {
-                out.addAll(plain(413, "the body is too large").bytes())
-                break
-            }
-            if n > 0 {
-                if expect {
-                    out.addAll("HTTP/1.1 100 Continue\r\n\r\n".bytes())
-                    let _ = conn.write(out)
-                    out.clear()
-                }
+            if n > SMALL_BODY || n > app.maxBody || n > 0 && expect {
+                incoming = some(Incoming(rd=rd, chunked=false, length=n, expect=expect))
+            } else if n > 0 {
                 body = when rd.readExact(n) {
                     ok(b) -> b
                     err(_) -> break
                 }
             }
+        }
+        if incoming != nil && !out.isEmpty {
+            // reading the body may take long: the answers before it go now
+            if let err(_) = conn.write(out) {
+                out.clear()
+                break
+            }
+            out.clear()
         }
         var keep = head.version == "HTTP/1.1"
         if let some(c) = head.connection {
@@ -1632,8 +2050,19 @@ fun serveConn(app: App, conn: net.Conn) {
             query = b
         }
         let lines = if head.linesTo > head.linesFrom { rd.buf[head.linesFrom:head.linesTo] } else { [] }
-        let req = Request(method=head.method, path=path, rawQuery=query, body=body, lines=lines, conn=some(conn))
+        let req = Request(method=head.method, path=path, rawQuery=query, held=body, maxBody=app.maxBody, incoming=incoming, lines=lines, conn=some(conn))
         let resp = app.handle(req)
+        if let some(i) = incoming {
+            // the next request comes after the rest of this body
+            if !i.skip() {
+                keep = false
+                sending = !i.expect
+            }
+            i.over = true
+        }
+        if stopped.load() {
+            keep = false
+        }
         let now = time.now()
         if Int(now) != dateAt {
             dateAt = Int(now)
@@ -1679,7 +2108,7 @@ fun serveConn(app: App, conn: net.Conn) {
                 }
                 out.clear()
                 if !isHead {
-                    let ev = Events(conn=conn, broken=Atomic(false))
+                    let ev = Events(conn=conn, broken=Atomic(false), stopping=stopped)
                     write(ev)
                     if ev.broken.load() {
                         break
@@ -1737,6 +2166,19 @@ fun serveConn(app: App, conn: net.Conn) {
     }
     if !out.isEmpty {
         let _ = conn.write(out)
+    }
+    if sending {
+        // closing now would take the answer away from a client that is still sending: it is
+        // given a moment to read it and stop
+        let until = time.now() + 2.0
+        conn.setTimeout(0.5)
+        while time.now() < until {
+            rd.pos = rd.buf.count
+            rd.compact()
+            if !(rd.fill().ok() ?? false) {
+                break
+            }
+        }
     }
     conn.close()
 }
