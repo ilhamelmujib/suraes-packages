@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Structs and lists inside a `@derive(Record)` struct** (with the suraes after 0.6, whose
+  derive has them): `findAllRecords` and `allRecords` read a document in a document into a
+  struct field and an array into a list field, with no JSON on the way. Reading 10,000
+  documents with a nested document and a list into structs takes about a fifth of the time of
+  `findAllAs` (measured with all three on one loaded machine: 14.6 ms, the Rust driver 16.9 ms,
+  the Go driver 35 ms).
+- **`RecordDecoder[T]`** and **`decodeRecord[T]`**: a `@derive(Record)` struct from BSON bytes.
+- The reader of records finds the elements of a document once and reads through the address of
+  the bytes, after checking that every element ends inside them.
 - The fields and methods of `Bson`, `MongoError`, `ReadPreference` and `InsertManyResult` that programs use are marked
   `public`. suraes now refuses the use of a private one from another package, so programs
   need this version with the next suraes. No change in behaviour.

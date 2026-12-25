@@ -37,6 +37,7 @@ import std.record
 import std.task
 import std.time
 import std.tls
+import std.unsafe as mem
 import std.uuid
 import std.x509
 import bson
@@ -1537,24 +1538,28 @@ public class Cursor: Drop {
     }
 
     /// All the documents that are left, as values of `T`, a struct with `@derive(Record)`
-    /// (fields of text, integer, number or boolean type, or optionals of them): the
-    /// fastest way to read, as no text is made on the way.
+    /// (fields of text, integer, number or boolean type, other such structs, lists of
+    /// these, or optionals of them): the fastest way to read, as no text is made on the
+    /// way.
     public fun allRecords[T: record.Record]() -> Result[[T], MongoError] {
         var out: [T] = []
-        let rd = BsonRecord(buf=[])
+        let rd = BsonRecord(src=Bytes())
         loop {
             if self.idx < self.starts.count {
-                rd.buf = self.buf
+                rd.src.set(self.buf)
                 out.reserveCapacity(out.count + self.starts.count - self.idx)
                 while self.idx < self.starts.count {
-                    rd.setDoc(self.starts[self.idx])
+                    rd.setDoc(self.starts[self.idx], rd.src.count)
                     self.idx += 1
+                    if rd.broken {
+                        return err(MongoError.decode("a document of the answer does not make sense"))
+                    }
                     when T.fromRecord(rd) {
                         ok(v) -> out.append(v)
                         err(e) -> return err(MongoError.decode(e.message()))
                     }
                 }
-                rd.buf = []
+                rd.src.clear()
             }
             if !self.refill()? {
                 break
@@ -1576,74 +1581,255 @@ public class Cursor: Drop {
 
 // ---------- flat structs, without JSON ----------
 
+/// The empty list that a reader holds between documents (one list, not a new one each
+/// time).
+const NO_BYTES: [UInt8] = []
+
+@extern("sr_list_release")
+unsafe fun listRelease(l: Int) -> Bool
+
+/// The address of the first byte of a list whose elements are stored as bytes; 0 for
+/// another list.
+unsafe fun bytesAt(l: [UInt8]) -> Int {
+    let p = mem.transmute[Int](l)
+    let flags = mem.ptr[Int](p + 24).read()
+    let data = mem.ptr[Int](p + 16).read()
+    // the word took a reference of its own: given back (the caller's keeps the list)
+    let _ = listRelease(p)
+    if (flags & 2) == 0 {
+        return 0
+    }
+    data
+}
+
+/// The bytes that a reader and the readers inside it read: the list, which keeps them
+/// alive, and the address of its first byte. The readers read through the address: a
+/// document is looked at byte by byte several times, and reading a list that a class
+/// holds costs a count of its references for every look. What makes that safe: `set`
+/// keeps the list for as long as the address is used, and a reader checks once, when it
+/// is set on a document, that the document and each of its elements end inside the
+/// bytes; after that it reads only inside the elements it found.
+class Bytes {
+    b: [UInt8] = []
+    at: Int = 0
+    count: Int = 0
+
+    fun set(bytes: [UInt8]) {
+        var a = unsafe { bytesAt(bytes) }
+        if a == 0 && !bytes.isEmpty {
+            // not stored as bytes: a copy that is
+            self.b = bytes[0:bytes.count]
+            a = unsafe { bytesAt(self.b) }
+        } else {
+            self.b = bytes
+        }
+        self.at = a
+        self.count = if a == 0 { 0 } else { bytes.count }
+    }
+
+    /// Whether `bytes` is the list held now (the same bytes at the same place).
+    fun holds(bytes: [UInt8]) -> Bool = self.at != 0 && bytes.count == self.count && unsafe { bytesAt(bytes) } == self.at
+
+    fun clear() {
+        self.b = NO_BYTES
+        self.at = 0
+        self.count = 0
+    }
+}
+
+/// The byte at `p` of the bytes at address `a`.
+@inline
+fun r8(a: Int, p: Int) -> Int = Int(unsafe { mem.ptr[UInt8](a + p).read() })
+
+/// The 32-bit number at `p`, as the specification writes a length (signed).
+@inline
+fun r32(a: Int, p: Int) -> Int = Int(unsafe { mem.ptr[Int32](a + p).read() })
+
+/// The 64-bit number at `p`.
+@inline
+fun r64(a: Int, p: Int) -> Int = unsafe { mem.ptr[Int](a + p).read() }
+
+/// The position after the value of type `t` that starts at `v`, which must not be after
+/// `end`; -1 for a type that cannot be skipped or a value that does not fit.
+fun skipIn(a: Int, t: Int, v: Int, end: Int) -> Int {
+    var after = -1
+    when t {
+        1 | 9 | 17 | 18 -> { after = v + 8 }
+        7 -> { after = v + 12 }
+        8 -> { after = v + 1 }
+        16 -> { after = v + 4 }
+        19 -> { after = v + 16 }
+        6 | 10 | 127 | 255 -> { after = v }
+        2 | 13 | 14 | 3 | 4 | 15 | 5 -> {
+            if v + 4 > end {
+                return -1
+            }
+            let n = r32(a, v)
+            if n < 0 {
+                return -1
+            }
+            // a string has its length after the 4 bytes (and ends with a 0: at least 1), a
+            // document counts them in, binary data has a byte of its kind as well
+            after = if t == 2 || t == 13 || t == 14 { if n < 1 { -1 } else { v + 4 + n } } else if t == 5 { v + 5 + n } else { if n < 5 { -1 } else { v + n } }
+        }
+        11 -> {
+            var q = v
+            for _ in 0..<2 {
+                while q < end && r8(a, q) != 0 {
+                    q += 1
+                }
+                q += 1
+            }
+            after = q
+        }
+        else -> {}
+    }
+    if after < 0 || after > end { -1 } else { after }
+}
+
 /// A document read into a struct with `@derive(Record)`: each field from the element of
-/// its name, with no text made on the way.
+/// its name, with no text made on the way. The elements of a document are found once,
+/// when the reader is set on it (where each name starts, how long it is, the type; the
+/// value starts after the name); a field is then looked for among them from the one after
+/// the field found last, as the fields of a document mostly come in the order of the
+/// struct's. A list (a BSON array) is read the same way, its items by position.
 class BsonRecord: record.RecordReader {
-    buf: [UInt8]
+    /// the bytes that hold the document: one holder for a reader and the readers inside
+    /// it, so that only one of them is given the bytes of a new document
+    let src: Bytes
     /// the byte after the document's length, where its first element starts
     first: Int = 0
     end: Int = 0
-    /// the bytes of the names of the struct's fields, by position
-    names: [[UInt8]] = []
+    /// the names of the struct's fields, one after the other, and where the name of the
+    /// field at each position starts and how long it is (-1: not asked for yet)
+    names: [UInt8] = []
+    nameFrom: [Int] = []
+    nameSize: [Int] = []
+    /// the elements of the document, one number each: where the name starts after
+    /// `first` (24 bits), its length (16 bits) and the type (8 bits)
+    elems: [Int] = []
+    /// the element after the one found last
+    next: Int = 0
+    /// the document's bytes do not make sense (a length that does not fit, a type that
+    /// is not known)
+    broken: Bool = false
+    /// a list: its items are read by position
+    isList: Bool = false
+    /// the readers of the documents and lists inside this one, by the position of the
+    /// field (one reader for all the items of a list): made once and used for every
+    /// document that this reader reads
+    kids: [BsonRecord?] = []
 
-    fun setDoc(at: Int) {
-        let n = Int(self.buf[at]) | (Int(self.buf[at + 1]) << 8) | (Int(self.buf[at + 2]) << 16) | (Int(self.buf[at + 3]) << 24)
+    /// Sets the reader on the document that starts at `at` and ends at or before `limit`.
+    fun setDoc(at: Int, limit: Int) {
+        let a = self.src.at
+        self.elems.truncate(0)
+        self.next = 0
+        self.broken = true
+        if a == 0 || at < 0 || at + 5 > limit {
+            return
+        }
+        let n = r32(a, at)
+        // (a document is at most 16 MiB: the places fit 24 bits)
+        if n < 5 || at + n > limit || n > 16777216 + 16384 || r8(a, at + n - 1) != 0 {
+            return
+        }
         self.first = at + 4
         self.end = at + n - 1
-    }
-
-    /// The type of the element called `name` and the position of its value; -1 when the
-    /// document has no such element.
-    fun locate(at: Int, name: String) -> (Int, Int) {
-        while self.names.count <= at {
-            self.names.append([])
-        }
-        if self.names[at].isEmpty {
-            self.names[at] = name.bytes()
-        }
-        let want = self.names[at]
-        let buf = self.buf
+        let end = self.end
         var p = self.first
-        while p < self.end {
-            let t = Int(buf[p])
-            let k = p + 1
-            var q = k
-            while buf[q] != 0 {
+        while p < end {
+            let t = r8(a, p)
+            var q = p + 1
+            while q < end && r8(a, q) != 0 {
                 q += 1
             }
-            var same = q - k == want.count
-            if same {
-                var i = 0
-                while i < want.count {
-                    if buf[k + i] != want[i] {
-                        same = false
-                        break
-                    }
-                    i += 1
-                }
+            let after = skipIn(a, t, q + 1, end)
+            if after < 0 || q - p > 65535 {
+                return
             }
-            if same {
-                return (t, q + 1)
-            }
-            p = skipValue(buf, t, q + 1)
-            if p < 0 {
+            self.elems.append((p + 1 - self.first) | ((q - p - 1) << 24) | (t << 40))
+            p = after
+        }
+        self.broken = false
+    }
+
+    /// The reader for the document or list whose bytes start at `v`, the value of field
+    /// `at`; `nil` when its bytes do not make sense.
+    fun kid(at: Int, v: Int, list: Bool) -> BsonRecord? {
+        let slot = if self.isList { 0 } else { at }
+        while self.kids.count <= slot {
+            self.kids.append(nil)
+        }
+        let c = self.kids[slot] ?? BsonRecord(src=self.src)
+        if self.kids[slot] == nil {
+            self.kids[slot] = some(c)
+        }
+        c.isList = list
+        c.setDoc(v, self.end)
+        if c.broken {
+            return nil
+        }
+        some(c)
+    }
+
+    /// The type of the element called `name` (in a list: of item `at`) and the position
+    /// of its value; -1 when the document has no such element.
+    fun locate(at: Int, name: String) -> (Int, Int) {
+        let count = self.elems.count
+        if self.isList {
+            if at >= count {
                 return (-1, 0)
             }
+            let x = self.elems[at]
+            return (x >> 40, self.first + (x & 16777215) + ((x >> 24) & 65535) + 1)
+        }
+        while self.nameFrom.count <= at {
+            self.nameFrom.append(0)
+            self.nameSize.append(-1)
+        }
+        if self.nameSize[at] < 0 {
+            let b = name.bytes()
+            self.nameFrom[at] = self.names.count
+            self.nameSize[at] = b.count
+            self.names.addAll(b)
+        }
+        let n = self.nameSize[at]
+        let from = self.nameFrom[at]
+        let a = self.src.at
+        var e = self.next
+        for _ in 0..<count {
+            if e >= count {
+                e = 0
+            }
+            let x = self.elems[e]
+            if (x >> 24) & 65535 == n {
+                let k = self.first + (x & 16777215)
+                var i = 0
+                while i < n && r8(a, k + i) == Int(self.names[from + i]) {
+                    i += 1
+                }
+                if i == n {
+                    self.next = e + 1
+                    return (x >> 40, k + n + 1)
+                }
+            }
+            e += 1
         }
         (-1, 0)
     }
 
     fun fieldInt(at: Int, name: String) -> Result[Int, Error] {
         let (t, v) = self.locate(at, name)
+        let a = self.src.at
         if t == 16 {
-            let x = Int(self.buf[v]) | (Int(self.buf[v + 1]) << 8) | (Int(self.buf[v + 2]) << 16) | (Int(self.buf[v + 3]) << 24)
-            return ok(if x >= 2147483648 { x - 4294967296 } else { x })
+            return ok(r32(a, v))
         }
         if t == 18 || t == 9 {
-            return ok(le64(self.buf, v))
+            return ok(r64(a, v))
         }
         if t == 1 {
-            let d = Double.fromBits(le64(self.buf, v))
+            let d = Double.fromBits(r64(a, v))
             if d == d.floor() && d.abs() < 9.0e18 {
                 return ok(Int(d))
             }
@@ -1653,14 +1839,15 @@ class BsonRecord: record.RecordReader {
 
     fun fieldDouble(at: Int, name: String) -> Result[Double, Error] {
         let (t, v) = self.locate(at, name)
+        let a = self.src.at
         if t == 1 {
-            return ok(Double.fromBits(le64(self.buf, v)))
+            return ok(Double.fromBits(r64(a, v)))
         }
         if t == 16 {
-            return ok(Double(self.fieldInt(at, name)?))
+            return ok(Double(r32(a, v)))
         }
         if t == 18 {
-            return ok(Double(le64(self.buf, v)))
+            return ok(Double(r64(a, v)))
         }
         err(Error.msg("field {name} is not a number"))
     }
@@ -1668,7 +1855,7 @@ class BsonRecord: record.RecordReader {
     fun fieldBool(at: Int, name: String) -> Result[Bool, Error] {
         let (t, v) = self.locate(at, name)
         if t == 8 {
-            return ok(self.buf[v] != 0)
+            return ok(r8(self.src.at, v) != 0)
         }
         err(Error.msg("field {name} is not a boolean"))
     }
@@ -1676,16 +1863,16 @@ class BsonRecord: record.RecordReader {
     fun fieldText(at: Int, name: String) -> Result[String, Error] {
         let (t, v) = self.locate(at, name)
         if t == 2 {
-            let n = Int(self.buf[v]) | (Int(self.buf[v + 1]) << 8) | (Int(self.buf[v + 2]) << 16) | (Int(self.buf[v + 3]) << 24)
+            let n = r32(self.src.at, v)
             var bad = false
-            let s = net.textOr(self.buf, v + 4, v + 4 + n - 1, &bad)
+            let s = net.textOr(self.src.b, v + 4, v + 4 + n - 1, &bad)
             if bad {
                 return err(Error.msg("field {name} is not UTF-8"))
             }
             return ok(s)
         }
         if t == 7 {
-            return ok(crypto.hex(self.buf[v:v + 12]))
+            return ok(crypto.hex(self.src.b[v:v + 12]))
         }
         err(Error.msg("field {name} is not text"))
     }
@@ -1700,6 +1887,74 @@ class BsonRecord: record.RecordReader {
         let (t, _) = self.locate(at, name)
         t != -1
     }
+
+    /// The document inside this one at the field: a struct inside a struct.
+    fun fieldRecord(at: Int, name: String) -> Result[BsonRecord, Error] {
+        let (t, v) = self.locate(at, name)
+        if t == 3 {
+            if let some(c) = self.kid(at, v, false) {
+                return ok(c)
+            }
+        }
+        err(Error.msg("field {name} is not a document"))
+    }
+
+    /// The array at the field: its items by position.
+    fun fieldList(at: Int, name: String) -> Result[BsonRecord, Error] {
+        let (t, v) = self.locate(at, name)
+        if t == 4 {
+            if let some(c) = self.kid(at, v, true) {
+                return ok(c)
+            }
+        }
+        err(Error.msg("field {name} is not an array"))
+    }
+
+    fun itemCount() -> Int = self.elems.count
+}
+
+/// Reads documents in BSON bytes into values of `T`, a struct with `@derive(Record)`:
+/// each field from the element of its name, a struct or a list inside from the document
+/// or array there, with no text made on the way. A decoder keeps what it learned of the
+/// fields of `T`, so make one and use it for every document. It holds the list of the
+/// document read last until the next one (or until it is dropped).
+///
+/// ```
+/// @derive(Record)
+/// struct User {
+///     name: String
+///     tags: [String]
+/// }
+///
+/// let d = mongodb.RecordDecoder[User]()
+/// let u = d.read(bytes)?
+/// ```
+public class RecordDecoder[T: record.Record] {
+    rd: BsonRecord = BsonRecord(src=Bytes())
+
+    /// The document that starts at `at` of `bson`.
+    public fun read(bson: [UInt8], at: Int = 0) -> Result[T, MongoError] {
+        // (documents read one after the other from one list: the list is taken once)
+        if !self.rd.src.holds(bson) {
+            self.rd.src.set(bson)
+        }
+        self.rd.setDoc(at, self.rd.src.count)
+        if self.rd.broken {
+            return err(MongoError.decode("the bytes are not a document"))
+        }
+        let r = T.fromRecord(self.rd)
+        when r {
+            ok(v) -> ok(v)
+            err(e) -> err(MongoError.decode(e.message()))
+        }
+    }
+}
+
+/// The document that starts at `at` of the BSON bytes `bson`, as a `T`, a struct with
+/// `@derive(Record)`. For many documents make a [RecordDecoder] and use it for all.
+public fun decodeRecord[T: record.Record](bson: [UInt8], at: Int = 0) -> Result[T, MongoError] {
+    let d = RecordDecoder[T]()
+    d.read(bson, at)
 }
 
 fun le32(buf: [UInt8], v: Int) -> Int {
@@ -1718,12 +1973,11 @@ fun le64(buf: [UInt8], v: Int) -> Int {
 /// The position after the value of type `t` that starts at `v`; -1 for a type that
 /// cannot be skipped.
 fun skipValue(buf: [UInt8], t: Int, v: Int) -> Int {
-    let n = le32(buf, v)
     when t {
         1 | 9 | 17 | 18 -> v + 8
-        2 | 13 | 14 -> v + 4 + n
-        3 | 4 | 15 -> v + n
-        5 -> v + 5 + n
+        2 | 13 | 14 -> v + 4 + le32(buf, v)
+        3 | 4 | 15 -> v + le32(buf, v)
+        5 -> v + 5 + le32(buf, v)
         6 | 10 | 127 | 255 -> v
         7 -> v + 12
         8 -> v + 1

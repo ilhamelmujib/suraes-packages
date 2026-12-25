@@ -127,9 +127,13 @@ let cursor = users.find()?
 while let some(u) = cursor.nextAs[User]()? { print(u.name) }
 ```
 
-A struct whose fields are all text, integers, numbers, booleans or optionals of them can be
-`@derive(Record)` instead, and read with `findAllRecords[T]()`, with no JSON on the way; an ObjectId
-field is read as its hex text.
+A struct can be `@derive(Record)` instead, and read with `findAllRecords[T]()`, with no JSON on
+the way: the fastest way to read. Its fields may be text, integers, numbers, booleans, other
+`@derive(Record)` structs (a document in the document), lists of any of these (an array), or
+optionals of them; an ObjectId field is read as its hex text. Structs and lists inside need the
+suraes after 0.6; flat structs work with 0.6. `mongodb.RecordDecoder[T]()` reads such a struct
+from BSON bytes you have (`decoder.read(bytes)`), and `mongodb.decodeRecord[T](bytes)` one
+document.
 
 A text field named `_id` of 24 hex digits is stored as an ObjectId, and an ObjectId is read
 as such text; dates are milliseconds (`Int`), binary data is base64 text, a nested struct, a
@@ -163,7 +167,8 @@ let orders = db.collection("orders")
 | `find(filter, projection, sort, skip, limit, batchSize, hint, maxTimeMs, allowDiskUse, comment, collation)` | a `Cursor` |
 | `findOne(filter, projection, sort, skip)`, `findOneAs[T](…)` | `Doc?`, `T?` |
 | `findAllAs[T](filter, projection, sort, skip, limit, batchSize)` | `[T]` |
-| `findAllRecords[T](…)`, `Cursor.allRecords[T]()` | `[T]`, for a flat `@derive(Record)` struct: read from the bytes, without JSON (the fastest) |
+| `findAllRecords[T](…)`, `Cursor.allRecords[T]()` | `[T]`, for a `@derive(Record)` struct: read from the bytes, without JSON (the fastest) |
+| `RecordDecoder[T]().read(bytes, at)`, `decodeRecord[T](bytes)` | a `@derive(Record)` struct from the BSON bytes of a document |
 | `updateOne(filter, update, upsert=, arrayFilters=)`, `updateMany(…)`, `replaceOne(filter, doc, upsert=)`, `replaceOneAs` | `UpdateResult(matchedCount, modifiedCount, upsertedId, upsertedCount)` |
 | `deleteOne(filter)`, `deleteMany(filter)` | `DeleteResult(deletedCount)` |
 | `countDocuments(filter, skip, limit)`, `estimatedDocumentCount()` | `Int` |

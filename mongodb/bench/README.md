@@ -15,7 +15,7 @@ takes the time of the process (user + system CPU), its peak memory and the start
 | insert_one_c32_6400 | 32 tasks (goroutines, tokio tasks) each inserting 200 of them |
 | insert_many_10k | one `insertMany` of 10,000 documents (built before the clock starts), then the collection is dropped |
 | find_one_by_id_c1_3000 | 3,000 `findOne` by `_id` into a struct, one at a time |
-| find_10k_struct | `find` of 10,000 documents into a struct with the 7 fields, the nested document and the list |
+| find_10k_struct | `find` of 10,000 documents into a struct with the 7 fields, the nested document and the list (suraes: `@derive(Record)`, `findAllRecords`) |
 | find_10k_flat | the same into a struct of the 5 flat fields (suraes: `@derive(Record)`, `findAllRecords`) |
 | find_10k_doc | the same into untyped documents (`bson.D`, `Document`, `[Doc]`) |
 | bson_encode_100k | 100,000 encodings of the document to BSON bytes (no server) |
