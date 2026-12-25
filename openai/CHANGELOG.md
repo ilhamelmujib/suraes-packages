@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Embeddings answers are read faster (numbers as text about 30%): fewer checks for each digit,
+  and a 32-bit float of the base64 form becomes a number in line.
+
 ## 0.2.2
 
 - Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
