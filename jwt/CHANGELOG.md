@@ -9,7 +9,14 @@
 - ES256 verification 2.4 times faster (about 15 µs, ahead of Rust's jsonwebtoken and Go's
   golang-jwt): an EC key keeps a prepared verifier (`std.crypto.ec.verifier`), made when the
   key is read, which also does the on-curve check. A key whose `point` is changed afterwards
-  is verified as before. Reading a JWKS set costs about 20 µs more for each P-256 key.
+  is verified as before.
+- Reading a key set (JWKS) is about 8 times faster: what a key needs only to verify (the
+  Montgomery context of an RSA modulus, the tables of an EC point) is made by the first
+  verification, once per key and shared by its copies, not when the key is read. The point of
+  an EC key is still checked to be on its curve when it is read. In the package's own modules:
+  `ecdsa.Group.curve` is now a method (`curve()`), and `rsasign.signPkcs1` and `signPss` no
+  longer take the public context.
+- An RSA key with an empty modulus is refused as an invalid key (it stopped the program).
 - Faster verification: a token whose header is the one `sign` writes (`alg` and `typ`
   JWT) for an accepted algorithm skips decoding and parsing the header; the dots are
   found 8 bytes at a time; the JSON scanner reads the bytes in place, keeps the keys of
