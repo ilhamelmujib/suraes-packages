@@ -1,0 +1,588 @@
+//! Decoding the blocks of a frame (RFC 8878 §3.1.1.2 and on): the literals, the tables of
+//! the sequences, and the sequences themselves, which copy literals and earlier output.
+//! The layout follows libzstd's `zstd_decompress_block.c`: one word per state of a table,
+//! with everything a sequence needs from it, and copies that write whole words into room
+//! the caller left past the end.
+//!
+//! Every length and distance that the data names is checked against the input and the
+//! output before it is used, so broken or hostile data gives an error and never reads or
+//! writes out of bounds.
+
+import raw
+import raw.{ld8, ld16, ld32, ld64, st8, st64}
+import fse
+import huf
+
+/// The most bytes a block decodes to.
+public const BLOCK_MAX = 131072
+/// The room past the end of the output that the copies may write into.
+public const SLACK = 32
+
+/// The data is broken.
+public const E_CORRUPT = -1
+/// The output does not fit in the room it was given.
+public const E_ROOM = -2
+
+const LL_BASE = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,
+    8192, 16384, 32768, 65536,
+]
+const LL_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const ML_BASE = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539,
+]
+const ML_BITS = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+]
+/// The tables a block may use without describing them (RFC 8878 §3.1.1.3.2.2).
+const LL_DEFAULT = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const ML_DEFAULT = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+]
+const OF_DEFAULT = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+/// The largest offset code: offsets below 2^31.
+const OF_MAX = 31
+/// Distances of 1 to 7 as a multiple of themselves that is 8 or more, for copies by words.
+const SPREAD = [8, 8, 8, 9, 8, 10, 12, 14]
+
+/// The literal lengths' default counts.
+public fun llDefault() -> [Int] = LL_DEFAULT
+
+/// The match lengths' default counts.
+public fun mlDefault() -> [Int] = ML_DEFAULT
+
+/// The offsets' default counts.
+public fun ofDefault() -> [Int] = OF_DEFAULT
+
+/// What a literal length code starts at.
+public fun llBase() -> [Int] = LL_BASE
+
+/// How many more bits a literal length code reads.
+public fun llBits() -> [Int] = LL_BITS
+
+/// What a match length code starts at.
+public fun mlBase() -> [Int] = ML_BASE
+
+/// How many more bits a match length code reads.
+public fun mlBits() -> [Int] = ML_BITS
+
+@inline
+fun bitsAt(c: Int, used: Int, n: Int) -> Int = (c << (used & 63)).shrU(1).shrU(63 - n)
+
+/// The state of a frame being decoded: its tables, which the next block may use again, and
+/// the last three distances.
+public class Decoder {
+    tree: huf.Tree = huf.Tree()
+    hasTree: Bool = false
+    work: fse.Work = fse.Work()
+    tmp: [Int] = List.filled(512, 0)
+    llDef: [Int] = List.filled(64, 0)
+    ofDef: [Int] = List.filled(32, 0)
+    mlDef: [Int] = List.filled(64, 0)
+    llDyn: [Int] = List.filled(512, 0)
+    ofDyn: [Int] = List.filled(256, 0)
+    mlDyn: [Int] = List.filled(512, 0)
+    /// which table each kind uses: 0 none yet, 1 the default, 2 its own
+    llUse: Int = 0
+    ofUse: Int = 0
+    mlUse: Int = 0
+    llLog: Int = 0
+    ofLog: Int = 0
+    mlLog: Int = 0
+    lit: [UInt8] = List.filled(BLOCK_MAX + SLACK, UInt8(0))
+    rep1: Int = 1
+    rep2: Int = 4
+    rep3: Int = 8
+    ready: Bool = false
+
+    /// Before the first block of a frame: no tables from the frame before, and the first
+    /// three distances.
+    public fun startFrame() {
+        if !ready {
+            setNorm(LL_DEFAULT)
+            let a = sequenceTable(0, 35, 6, &llDef)
+            setNorm(OF_DEFAULT)
+            let b = sequenceTable(1, 28, 5, &ofDef)
+            setNorm(ML_DEFAULT)
+            let c = sequenceTable(2, 52, 6, &mlDef)
+            assert(a && b && c, "zstd: the default tables")
+            ready = true
+        }
+        hasTree = false
+        llUse = 0
+        ofUse = 0
+        mlUse = 0
+        rep1 = 1
+        rep2 = 4
+        rep3 = 8
+    }
+
+    fun setNorm(counts: [Int]) {
+        for i in 0..<counts.count {
+            work.norm[i] = counts[i]
+        }
+    }
+
+    /// Builds the table of one kind of code (0 literal lengths, 1 offsets, 2 match lengths)
+    /// from `work.norm`: one word per state with what the code starts at in bits 0 to 31,
+    /// how many more bits it reads in bits 32 to 39, how many bits the state reads in bits
+    /// 40 to 47, and what is added to them for the next state from bit 48.
+    fun sequenceTable(kind: Int, maxSymbol: Int, log: Int, inout table: [Int]) -> Bool {
+        if !work.decodeTable(maxSymbol, log, &tmp) {
+            return false
+        }
+        let size = 1 << log
+        for u in 0..<size {
+            let e = tmp[u]
+            let sym = e & 255
+            var base = 0
+            var more = 0
+            if kind == 0 {
+                base = LL_BASE[sym]
+                more = LL_BITS[sym]
+            } else if kind == 1 {
+                base = 1 << sym
+                more = sym
+            } else {
+                base = ML_BASE[sym]
+                more = ML_BITS[sym]
+            }
+            table[u] = base | (more << 32) | (((e >> 8) & 255) << 40) | ((e >> 16) << 48)
+        }
+        true
+    }
+
+    /// Sets the table of one kind as the block's header says (`mode`), reading its
+    /// description from the `n` bytes at `s`; how many bytes that took, or -1.
+    unsafe fun setTable(kind: Int, mode: Int, s: Int, n: Int) -> Int {
+        let maxSymbol = if kind == 0 { 35 } else if kind == 1 { OF_MAX } else { 52 }
+        let maxLog = if kind == 1 { 8 } else { 9 }
+        var took = 0
+        var which = 0
+        var log = 0
+        if mode == 0 {
+            which = 1
+            log = if kind == 1 { 5 } else { 6 }
+        } else if mode == 1 {
+            // one symbol for every sequence: a table of one state that reads no bits
+            if n < 1 {
+                return -1
+            }
+            let sym = ld8(s)
+            if sym > maxSymbol {
+                return -1
+            }
+            for i in 0..<(maxSymbol + 1) {
+                work.norm[i] = 0
+            }
+            work.norm[sym] = 1
+            let good = if kind == 0 { sequenceTable(0, maxSymbol, 0, &llDyn) } else if kind == 1 { sequenceTable(1, maxSymbol, 0, &ofDyn) } else { sequenceTable(2, maxSymbol, 0, &mlDyn) }
+            if !good {
+                return -1
+            }
+            took = 1
+            which = 2
+        } else if mode == 2 {
+            took = work.readCounts(s, n, maxSymbol, maxLog)
+            if took < 0 {
+                return -1
+            }
+            log = work.log
+            let good = if kind == 0 { sequenceTable(0, work.maxSym, log, &llDyn) } else if kind == 1 { sequenceTable(1, work.maxSym, log, &ofDyn) } else { sequenceTable(2, work.maxSym, log, &mlDyn) }
+            if !good {
+                return -1
+            }
+            which = 2
+        } else {
+            // the table of the block before
+            which = if kind == 0 { llUse } else if kind == 1 { ofUse } else { mlUse }
+            if which == 0 {
+                return -1
+            }
+            return 0
+        }
+        if kind == 0 {
+            llUse = which
+            llLog = log
+        } else if kind == 1 {
+            ofUse = which
+            ofLog = log
+        } else {
+            mlUse = which
+            mlLog = log
+        }
+        took
+    }
+
+    /// Decodes the compressed block of `n` bytes at `s` to `op`. `base` is where the output
+    /// that distances may reach starts, `oend` where this block's output must end at the
+    /// latest (with `SLACK` bytes of room after it), and `srcEnd` the end of the memory `s`
+    /// is in. Returns where the output ends now, or `E_CORRUPT` or `E_ROOM`.
+    public unsafe fun block(s: Int, n: Int, base: Int, op0: Int, oend: Int, srcEnd: Int) -> Int {
+        if n < 2 {
+            return E_CORRUPT
+        }
+        // ---- the literals ----
+        let b0 = ld8(s)
+        let kind = b0 & 3
+        let format = (b0 >> 2) & 3
+        var lp = 0
+        var litLen = 0
+        // up to where 16 bytes may be read at once from the literals
+        var litWild = 0
+        var ip = 0
+        if kind < 2 {
+            var head = 1
+            if format == 1 {
+                head = 2
+                litLen = ld16(s) >> 4
+            } else if format == 3 {
+                head = 3
+                if n < 3 {
+                    return E_CORRUPT
+                }
+                litLen = (ld16(s) | (ld8(s + 2) << 16)) >> 4
+            } else {
+                litLen = b0 >> 3
+            }
+            if litLen > BLOCK_MAX {
+                return E_CORRUPT
+            }
+            if kind == 0 {
+                if head + litLen > n {
+                    return E_CORRUPT
+                }
+                lp = s + head
+                litWild = srcEnd
+                ip = head + litLen
+            } else {
+                if head + 1 > n {
+                    return E_CORRUPT
+                }
+                lp = raw.bytesAt(lit)
+                raw.fill(lp, ld8(s + head), litLen)
+                litWild = lp + BLOCK_MAX + SLACK
+                ip = head + 1
+            }
+        } else {
+            var head = 3
+            var csize = 0
+            var streams = 4
+            if n < 5 {
+                return E_CORRUPT
+            }
+            let h = ld32(s)
+            if format < 2 {
+                litLen = (h >> 4) & 0x3ff
+                csize = (h >> 14) & 0x3ff
+                if format == 0 {
+                    streams = 1
+                }
+            } else if format == 2 {
+                head = 4
+                litLen = (h >> 4) & 0x3fff
+                csize = h >> 18
+            } else {
+                head = 5
+                litLen = (h >> 4) & 0x3ffff
+                csize = (h >> 22) | (ld8(s + 4) << 10)
+            }
+            if litLen > BLOCK_MAX || head + csize > n {
+                return E_CORRUPT
+            }
+            var at = s + head
+            var left = csize
+            if kind == 2 {
+                let took = tree.read(at, left)
+                if took < 0 {
+                    return E_CORRUPT
+                }
+                hasTree = true
+                at += took
+                left -= took
+            } else if !hasTree {
+                return E_CORRUPT
+            }
+            lp = raw.bytesAt(lit)
+            let tb = raw.bytesAt(tree.table)
+            let log = tree.bits
+            if streams == 1 {
+                if !huf.decodeStream(tb, log, at, left, lp, litLen) {
+                    return E_CORRUPT
+                }
+            } else {
+                if left < 10 {
+                    return E_CORRUPT
+                }
+                let n1 = ld16(at)
+                let n2 = ld16(at + 2)
+                let n3 = ld16(at + 4)
+                let n4 = left - 6 - n1 - n2 - n3
+                if n4 < 1 {
+                    return E_CORRUPT
+                }
+                let part = (litLen + 3) >> 2
+                let lastPart = litLen - 3 * part
+                if lastPart < 0 {
+                    return E_CORRUPT
+                }
+                if !huf.decodeFour(tb, log, at + 6, n1, n2, n3, n4, lp, part, lastPart) {
+                    return E_CORRUPT
+                }
+            }
+            litWild = lp + BLOCK_MAX + SLACK
+            ip = head + csize
+        }
+        // ---- the header of the sequences ----
+        if ip >= n {
+            return E_CORRUPT
+        }
+        var count = ld8(s + ip)
+        ip += 1
+        var op = op0
+        if count == 0 {
+            if ip != n {
+                return E_CORRUPT
+            }
+            if litLen > oend - op {
+                return E_ROOM
+            }
+            raw.copy(op, lp, litLen)
+            return op + litLen
+        }
+        if count >= 128 {
+            if count == 255 {
+                if ip + 2 > n {
+                    return E_CORRUPT
+                }
+                count = ld16(s + ip) + 0x7f00
+                ip += 2
+            } else {
+                if ip + 1 > n {
+                    return E_CORRUPT
+                }
+                count = ((count - 128) << 8) + ld8(s + ip)
+                ip += 1
+            }
+        }
+        if ip >= n {
+            return E_CORRUPT
+        }
+        let modes = ld8(s + ip)
+        ip += 1
+        if (modes & 3) != 0 {
+            return E_CORRUPT
+        }
+        var took = setTable(0, modes >> 6, s + ip, n - ip)
+        if took < 0 {
+            return E_CORRUPT
+        }
+        ip += took
+        took = setTable(1, (modes >> 4) & 3, s + ip, n - ip)
+        if took < 0 {
+            return E_CORRUPT
+        }
+        ip += took
+        took = setTable(2, (modes >> 2) & 3, s + ip, n - ip)
+        if took < 0 {
+            return E_CORRUPT
+        }
+        ip += took
+        let llTab = raw.wordsAt(if llUse == 1 { llDef } else { llDyn })
+        let ofTab = raw.wordsAt(if ofUse == 1 { ofDef } else { ofDyn })
+        let mlTab = raw.wordsAt(if mlUse == 1 { mlDef } else { mlDyn })
+        // ---- the sequences, read from the last byte backwards ----
+        let bs = s + ip
+        let bn = n - ip
+        if bn < 1 {
+            return E_CORRUPT
+        }
+        let lastByte = ld8(bs + bn - 1)
+        if lastByte == 0 {
+            return E_CORRUPT
+        }
+        var p = bs + bn - 8
+        var used = 8 - raw.highBit(lastByte)
+        var c = 0
+        if bn >= 8 {
+            c = ld64(p)
+        } else {
+            for i in 0..<bn {
+                c = c | (ld8(bs + i) << (8 * (8 - bn + i)))
+            }
+        }
+        var llState = bitsAt(c, used, llLog)
+        used += llLog
+        var ofState = bitsAt(c, used, ofLog)
+        used += ofLog
+        var mlState = bitsAt(c, used, mlLog)
+        used += mlLog
+        var r1 = rep1
+        var r2 = rep2
+        var r3 = rep3
+        let litEnd = lp + litLen
+        var left = count
+        while left > 0 {
+            left -= 1
+            // at least 57 bits ready, while the stream has them
+            if p.wrappingSub(used >> 3) >= bs {
+                p = p.wrappingSub(used >> 3)
+                used = used & 7
+                c = ld64(p)
+            } else if p > bs {
+                used -= 8 * (p - bs)
+                p = bs
+                c = ld64(p)
+            }
+            let ofE = ld64(ofTab.wrappingAdd(ofState << 3))
+            let mlE = ld64(mlTab.wrappingAdd(mlState << 3))
+            let llE = ld64(llTab.wrappingAdd(llState << 3))
+            let ofMore = (ofE >> 32) & 255
+            let mlMore = (mlE >> 32) & 255
+            let llMore = (llE >> 32) & 255
+            var ofv = (ofE & 0xffffffff).wrappingAdd(bitsAt(c, used, ofMore))
+            used = used.wrappingAdd(ofMore)
+            if ofMore.wrappingAdd(mlMore).wrappingAdd(llMore) > 30 {
+                // long codes: read the distance's bits, then start again from a full word
+                if p.wrappingSub(used >> 3) >= bs {
+                    p = p.wrappingSub(used >> 3)
+                    used = used & 7
+                    c = ld64(p)
+                } else if p > bs {
+                    used -= 8 * (p - bs)
+                    p = bs
+                    c = ld64(p)
+                }
+            }
+            let ml = (mlE & 0xffffffff).wrappingAdd(bitsAt(c, used, mlMore))
+            used = used.wrappingAdd(mlMore)
+            let ll = (llE & 0xffffffff).wrappingAdd(bitsAt(c, used, llMore))
+            used = used.wrappingAdd(llMore)
+            if left > 0 {
+                if used > 38 {
+                    if p.wrappingSub(used >> 3) >= bs {
+                        p = p.wrappingSub(used >> 3)
+                        used = used & 7
+                        c = ld64(p)
+                    } else if p > bs {
+                        used -= 8 * (p - bs)
+                        p = bs
+                        c = ld64(p)
+                    }
+                }
+                var nb = (llE >> 40) & 255
+                llState = (llE.shrU(48)).wrappingAdd(bitsAt(c, used, nb))
+                used = used.wrappingAdd(nb)
+                nb = (mlE >> 40) & 255
+                mlState = (mlE.shrU(48)).wrappingAdd(bitsAt(c, used, nb))
+                used = used.wrappingAdd(nb)
+                nb = (ofE >> 40) & 255
+                ofState = (ofE.shrU(48)).wrappingAdd(bitsAt(c, used, nb))
+                used = used.wrappingAdd(nb)
+            }
+            // which distance: a new one, or one of the last three
+            var offset = 0
+            if ofv > 3 {
+                offset = ofv - 3
+                r3 = r2
+                r2 = r1
+                r1 = offset
+            } else {
+                if ll == 0 {
+                    ofv += 1
+                }
+                if ofv == 1 {
+                    offset = r1
+                } else {
+                    if ofv == 2 {
+                        offset = r2
+                    } else {
+                        offset = if ofv == 3 { r3 } else { r1 - 1 }
+                        if offset == 0 {
+                            return E_CORRUPT
+                        }
+                        r3 = r2
+                    }
+                    r2 = r1
+                    r1 = offset
+                }
+            }
+            // the literals, then the match
+            if ll > litEnd - lp {
+                return E_CORRUPT
+            }
+            if ll + ml > oend - op {
+                return E_ROOM
+            }
+            if lp + ll + 16 <= litWild {
+                var k = 0
+                loop {
+                    st64(op.wrappingAdd(k), ld64(lp.wrappingAdd(k)))
+                    st64(op.wrappingAdd(k).wrappingAdd(8), ld64(lp.wrappingAdd(k).wrappingAdd(8)))
+                    k = k.wrappingAdd(16)
+                    if k >= ll {
+                        break
+                    }
+                }
+            } else {
+                raw.copy(op, lp, ll)
+            }
+            lp = lp.wrappingAdd(ll)
+            op = op.wrappingAdd(ll)
+            if offset > op - base {
+                return E_CORRUPT
+            }
+            let m = op.wrappingSub(offset)
+            if offset >= 16 {
+                var k = 0
+                loop {
+                    st64(op.wrappingAdd(k), ld64(m.wrappingAdd(k)))
+                    st64(op.wrappingAdd(k).wrappingAdd(8), ld64(m.wrappingAdd(k).wrappingAdd(8)))
+                    k = k.wrappingAdd(16)
+                    if k >= ml {
+                        break
+                    }
+                }
+            } else if offset >= 8 {
+                var k = 0
+                while k < ml {
+                    st64(op.wrappingAdd(k), ld64(m.wrappingAdd(k)))
+                    k = k.wrappingAdd(8)
+                }
+            } else {
+                // the bytes repeat with a period below 8: eight of them one by one, the rest
+                // by words from a whole number of periods back
+                let first = if ml < 8 { ml } else { 8 }
+                var k = 0
+                while k < first {
+                    st8(op + k, ld8(m + k))
+                    k += 1
+                }
+                let back = SPREAD[offset]
+                while k < ml {
+                    st64(op + k, ld64(op + k - back))
+                    k += 8
+                }
+            }
+            op = op.wrappingAdd(ml)
+        }
+        // every bit of the stream was used, and no more
+        if (p - bs) * 8 + 64 - used != 0 {
+            return E_CORRUPT
+        }
+        // what is left of the literals
+        let rest = litEnd - lp
+        if rest > oend - op {
+            return E_ROOM
+        }
+        raw.copy(op, lp, rest)
+        rep1 = r1
+        rep2 = r2
+        rep3 = r3
+        op + rest
+    }
+}

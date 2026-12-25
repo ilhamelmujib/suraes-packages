@@ -1,0 +1,822 @@
+//! Compressing: finding the matches of a block, and writing its literals and sequences.
+//! The match finders are libzstd's `fast` (one hash table, levels 1 and 2) and `dfast`
+//! (a table of long and a table of short matches, level 3 and up); the block is written as
+//! `zstd_compress_sequences.c` does: the cheaper of the default and a described table for
+//! each kind of code, and one stream of bits read from its end.
+
+import raw
+import raw.{ld8, ld16, ld32, ld64, st8, st16, st32, st64, highBit}
+import fse
+import huf
+import decode
+import xxh
+import frame
+
+/// The most bytes of input a block takes.
+const BLOCK = 131072
+/// The most bytes of input a frame takes: more goes into the next frame.
+const FRAME_MAX = 1 << 30
+
+const PRIME4 = 2654435761
+const PRIME5 = 889523592379
+const PRIME6 = 227718039650203
+const PRIME7 = 58295818150454627
+const PRIME8 = -3523014627327384477
+
+/// The most bytes `n` bytes compress to.
+public fun bound(n: Int) -> Int = n + (n >> 8) + 64 + 22 * (n / FRAME_MAX)
+
+@inline
+fun hashOf(v: Int, shift: Int, prime: Int, drop: Int) -> Int = (v << shift).wrappingMul(prime).shrU(drop)
+
+/// How many bytes at `p0` and `q0` are the same, up to `limit` for the first.
+@inline
+unsafe fun matchLen(p0: Int, q0: Int, limit: Int) -> Int {
+    var p = p0
+    var q = q0
+    while p + 8 <= limit {
+        let x = ld64(p) ^ ld64(q)
+        if x != 0 {
+            return p - p0 + (x.trailingZeros() >> 3)
+        }
+        p += 8
+        q += 8
+    }
+    while p < limit && ld8(p) == ld8(q) {
+        p += 1
+        q += 1
+    }
+    p - p0
+}
+
+/// Keeps a sequence: `ll` literals from `from`, then a match of `ml` bytes at the
+/// distance that `offBase` stands for (1 to 3: one of the last distances; above: the
+/// distance plus 3). The literals go to `la`, by words: up to 7 bytes more are read.
+@inline
+unsafe fun putSeq(sq: Int, la: Int, from: Int, ll: Int, offBase: Int, ml: Int) {
+    var k = 0
+    while k < ll {
+        st64(la.wrappingAdd(k), ld64(from.wrappingAdd(k)))
+        k = k.wrappingAdd(8)
+    }
+    st64(sq, offBase)
+    st64(sq.wrappingAdd(8), ll | (ml << 32))
+}
+
+@inline
+unsafe fun startState(bitsA: Int, findA: Int, statesA: Int, sym: Int) -> Int {
+    let b = ld64(bitsA + (sym << 3))
+    let nb = (b + 32768) >> 16
+    let value = (nb << 16) - b
+    ld64(statesA + (((value >> nb) + ld64(findA + (sym << 3))) << 3))
+}
+
+/// Compresses frames, and keeps its tables and buffers for the next call.
+public class Encoder {
+    coder: huf.Coder = huf.Coder()
+    work: fse.Work = fse.Work()
+    llDef: fse.CTable = fse.CTable()
+    ofDef: fse.CTable = fse.CTable()
+    mlDef: fse.CTable = fse.CTable()
+    llDyn: fse.CTable = fse.CTable()
+    ofDyn: fse.CTable = fse.CTable()
+    mlDyn: fse.CTable = fse.CTable()
+    /// which table each kind writes with: false the default, true its own
+    llOwn: Bool = false
+    ofOwn: Bool = false
+    mlOwn: Bool = false
+    ready: Bool = false
+    /// two words a sequence: what stands for the distance, then the literals' length and
+    /// (from bit 32) the match's
+    seq: [Int] = []
+    llc: [UInt8] = []
+    ofc: [UInt8] = []
+    mlc: [UInt8] = []
+    lits: [UInt8] = []
+    blk: [UInt8] = []
+    nseq: Int = 0
+    nlit: Int = 0
+    tabL: [UInt8] = []
+    tabS: [UInt8] = []
+    hist: [Int] = List.filled(64, 0)
+    norm: [Int] = List.filled(64, 0)
+    head: [UInt8] = []
+    took: Int = 0
+    /// 256 times the base-2 logarithm of 0 to 512
+    log2: [Int] = []
+    llCode: [Int] = []
+    mlCode: [Int] = []
+    llBase: [Int] = decode.llBase()
+    llBits: [Int] = decode.llBits()
+    mlBase: [Int] = decode.mlBase()
+    mlBits: [Int] = decode.mlBits()
+    rep1: Int = 1
+    rep2: Int = 4
+    // what the level asks for, for the frame being written
+    double: Bool = false
+    hashLog: Int = 14
+    shortLog: Int = 13
+    mls: Int = 6
+    windowLog: Int = 19
+
+    fun prepare() {
+        if ready {
+            return
+        }
+        setNorm(decode.llDefault())
+        let a = work.encodeTable(35, 6, llDef)
+        setNorm(decode.ofDefault())
+        let b = work.encodeTable(28, 5, ofDef)
+        setNorm(decode.mlDefault())
+        let c = work.encodeTable(52, 6, mlDef)
+        assert(a && b && c, "zstd: the default tables")
+        // logarithms, with eight bits after the point
+        log2 = List.filled(513, 0)
+        for v in 1..<513 {
+            let hb = highBit(v)
+            var x = v << (30 - hb)
+            var r = hb
+            for _ in 0..<8 {
+                x = (x * x) >> 30
+                r = r << 1
+                if x >= (2 << 30) {
+                    r += 1
+                    x = x >> 1
+                }
+            }
+            log2[v] = r
+        }
+        llCode = List.filled(64, 0)
+        for v in 0..<64 {
+            var code = 0
+            while code < 35 && llBase[code + 1] <= v {
+                code += 1
+            }
+            llCode[v] = code
+        }
+        mlCode = List.filled(128, 0)
+        for v in 0..<128 {
+            var code = 0
+            while code < 52 && mlBase[code + 1] - 3 <= v {
+                code += 1
+            }
+            mlCode[v] = code
+        }
+        ready = true
+    }
+
+    fun setNorm(counts: [Int]) {
+        for i in 0..<counts.count {
+            work.norm[i] = counts[i]
+        }
+    }
+
+    /// Sets the match finder for `level` and an input of `n` bytes: libzstd's tables, cut
+    /// down to what an input of that size can use.
+    fun setLevel(level: Int, n: Int) {
+        let small = n <= 16384
+        let mid = n <= 262144
+        if level <= 1 {
+            double = false
+            windowLog = 19
+            hashLog = 14
+            mls = if small { 5 } else if mid { 6 } else { 7 }
+        } else if level == 2 {
+            double = false
+            windowLog = 20
+            hashLog = if small { 15 } else if mid { 14 } else { 16 }
+            mls = if small { 4 } else if mid { 5 } else { 6 }
+        } else if level == 3 {
+            double = true
+            windowLog = 21
+            hashLog = if small { 15 } else if mid { 16 } else { 17 }
+            shortLog = if small { 13 } else { 16 }
+            mls = if mid && !small { 4 } else { 5 }
+        } else {
+            double = true
+            windowLog = 21
+            hashLog = if small { 15 } else if mid { 17 } else { 18 }
+            shortLog = if small { 14 } else if mid { 16 } else { 18 }
+            mls = if mid && !small { 4 } else { 5 }
+        }
+        let most = (highBit(n.max(2) - 1) + 1).max(6)
+        hashLog = hashLog.min(most)
+        shortLog = shortLog.min(most)
+    }
+
+    /// A table of `4 << log` zero bytes in `t`.
+    fun clearTable(inout t: [UInt8], log: Int) {
+        let size = (4 << log) + 8
+        if t.count != size {
+            t = List.filled(size, UInt8(0))
+        } else {
+            unsafe { raw.fill(raw.bytesAt(t), 0, size) }
+        }
+    }
+
+    /// Compresses `src[from..<to]` at `level` to the end of `out`, with a checksum of the
+    /// content when `checksum`; returns how many bytes it added.
+    public fun run(src: [UInt8], from: Int, to: Int, inout out: [UInt8], level: Int, checksum: Bool) -> Int {
+        prepare()
+        let base = out.count
+        let total = to - from
+        let ob = raw.room(&out, bound(total) + 32)
+        let sb = unsafe { raw.bytesAt(src) }
+        assert(ob != 0 && (sb != 0 || total == 0), "zstd: lists of bytes")
+        var pos = from
+        var w = base
+        loop {
+            let n = (to - pos).min(FRAME_MAX)
+            w += unsafe { frameOut(sb + pos, n, ob + w, level, checksum) }
+            pos += n
+            if pos >= to {
+                break
+            }
+        }
+        unsafe { raw.setCount(out, w) }
+        w - base
+    }
+
+    /// Writes one frame for the `n` bytes at `sb` to `d`; how many bytes it wrote.
+    unsafe fun frameOut(sb: Int, n: Int, d: Int, level: Int, checksum: Bool) -> Int {
+        setLevel(level, n)
+        let single = n <= (1 << windowLog)
+        let maxDist = if single { n } else { 1 << windowLog }
+        // the header
+        raw.st32(d, frame.MAGIC)
+        var op = d + 5
+        let code = if n < 256 { 0 } else if n < 65536 + 256 { 1 } else if n < (1 << 32) { 2 } else { 3 }
+        st8(d + 4, (code << 6) | (if single { 32 } else { 0 }) | (if checksum { 4 } else { 0 }))
+        if !single {
+            st8(op, (windowLog - 10) << 3)
+            op += 1
+        }
+        if code == 0 {
+            if single {
+                st8(op, n)
+                op += 1
+            }
+        } else if code == 1 {
+            st16(op, n - 256)
+            op += 2
+        } else if code == 2 {
+            st32(op, n)
+            op += 4
+        } else {
+            st64(op, n)
+            op += 8
+        }
+        // the buffers of a block
+        let blockMax = n.min(BLOCK)
+        if seq.count < 2 * (blockMax / 4 + 8) {
+            seq = List.filled(2 * (blockMax / 4 + 8), 0)
+            llc = List.filled(blockMax / 4 + 8, UInt8(0))
+            ofc = List.filled(blockMax / 4 + 8, UInt8(0))
+            mlc = List.filled(blockMax / 4 + 8, UInt8(0))
+            lits = List.filled(blockMax + 32, UInt8(0))
+            blk = List.filled(blockMax * 4 + 1024, UInt8(0))
+        }
+        clearTable(&tabL, hashLog)
+        if double {
+            clearTable(&tabS, shortLog)
+        }
+        rep1 = 1
+        rep2 = 4
+        if n == 0 {
+            // an empty block, the last one
+            st8(op, 1)
+            st8(op + 1, 0)
+            st8(op + 2, 0)
+            op += 3
+        }
+        let bb = raw.bytesAt(blk)
+        var pos = 0
+        while pos < n {
+            let len = (n - pos).min(BLOCK)
+            let last = if pos + len == n { 1 } else { 0 }
+            let saved1 = rep1
+            let saved2 = rep2
+            if pos > 0 && len > 1 && matchLen(sb + pos + 1, sb + pos, sb + pos + len) == len - 1 {
+                // one byte, repeated: a block of its own kind (not the first block, which
+                // the readers of old versions do not take)
+                let h = last | 2 | (len << 3)
+                st16(op, h & 0xffff)
+                st8(op + 2, h >> 16)
+                st8(op + 3, ld8(sb + pos))
+                op += 4
+                pos += len
+                continue
+            }
+            nseq = 0
+            nlit = 0
+            if double {
+                findDouble(sb, pos, pos + len, maxDist)
+            } else {
+                findFast(sb, pos, pos + len, maxDist)
+            }
+            let csize = if len < 8 { len } else { writeBlock(bb) }
+            if csize < len - (len >> 6) - 2 {
+                let h = last | 4 | (csize << 3)
+                st16(op, h & 0xffff)
+                st8(op + 2, h >> 16)
+                raw.copy(op + 3, bb, csize)
+                op += 3 + csize
+            } else {
+                // nothing gained: the bytes as they are, and the distances as before
+                let h = last | (len << 3)
+                st16(op, h & 0xffff)
+                st8(op + 2, h >> 16)
+                raw.copy(op + 3, sb + pos, len)
+                op += 3 + len
+                rep1 = saved1
+                rep2 = saved2
+            }
+            pos += len
+        }
+        if checksum {
+            st32(op, xxh.xxh64At(sb, n) & 0xffffffff)
+            op += 4
+        }
+        op - d
+    }
+
+    /// Finds the matches of `[bStart, bEnd)` with one hash table, as libzstd's
+    /// `ZSTD_compressBlock_fast` does: two positions a turn, and before either the last
+    /// distance is tried two bytes ahead, since a match there costs the least to write.
+    unsafe fun findFast(sb: Int, bStart: Int, bEnd: Int, maxDist: Int) {
+        let tb = raw.bytesAt(tabL)
+        let shift = 64 - 8 * mls
+        let prime = if mls == 4 { PRIME4 } else if mls == 5 { PRIME5 } else if mls == 6 { PRIME6 } else { PRIME7 }
+        let drop = 64 - hashLog
+        let sq = raw.wordsAt(seq)
+        let la = raw.bytesAt(lits)
+        let end = sb + bEnd
+        var k = 0
+        var nl = 0
+        var r1 = rep1
+        var r2 = rep2
+        var ip0 = if bStart == 0 { 1 } else { bStart }
+        // a distance that reaches before the start of the frame waits until it can be used
+        var saved1 = 0
+        var saved2 = 0
+        if r2 > ip0 {
+            saved2 = r2
+            r2 = 0
+        }
+        if r1 > ip0 {
+            saved1 = r1
+            r1 = 0
+        }
+        var anchor = bStart
+        let ilimit = bEnd - 8
+        loop {
+            var step = 2
+            var nextStep = ip0 + 128
+            var ip1 = ip0 + 1
+            var ip2 = ip0 + step
+            var ip3 = ip2 + 1
+            if ip3 >= ilimit {
+                break
+            }
+            var hash0 = tb + (hashOf(ld64(sb + ip0), shift, prime, drop) << 2)
+            var hash1 = tb + (hashOf(ld64(sb + ip1), shift, prime, drop) << 2)
+            var matchIdx = ld32(hash0)
+            var found = 0
+            var cur = ip0
+            var m = 0
+            var ml = 0
+            loop {
+                let rval = ld32(sb.wrappingAdd(ip2).wrappingSub(r1))
+                cur = ip0
+                st32(hash0, ip0)
+                if ld32(sb.wrappingAdd(ip2)) == rval && r1 > 0 {
+                    ip0 = ip2
+                    m = ip0 - r1
+                    let back = if ld8(sb + ip0 - 1) == ld8(sb + m - 1) { 1 } else { 0 }
+                    ip0 -= back
+                    m -= back
+                    ml = 4 + back
+                    st32(hash1, ip1)
+                    found = 1
+                    break
+                }
+                if ip0.wrappingSub(matchIdx) <= maxDist && ld32(sb.wrappingAdd(matchIdx)) == ld32(sb.wrappingAdd(ip0)) {
+                    st32(hash1, ip1)
+                    found = 2
+                    break
+                }
+                matchIdx = ld32(hash1)
+                hash0 = hash1
+                hash1 = tb.wrappingAdd(hashOf(ld64(sb.wrappingAdd(ip2)), shift, prime, drop) << 2)
+                ip0 = ip1
+                ip1 = ip2
+                ip2 = ip3
+                cur = ip0
+                st32(hash0, ip0)
+                if ip0.wrappingSub(matchIdx) <= maxDist && ld32(sb.wrappingAdd(matchIdx)) == ld32(sb.wrappingAdd(ip0)) {
+                    if step <= 4 {
+                        st32(hash1, ip1)
+                    }
+                    found = 2
+                    break
+                }
+                matchIdx = ld32(hash1)
+                hash0 = hash1
+                hash1 = tb.wrappingAdd(hashOf(ld64(sb.wrappingAdd(ip2)), shift, prime, drop) << 2)
+                ip0 = ip1
+                ip1 = ip2
+                ip2 = ip0.wrappingAdd(step)
+                ip3 = ip1.wrappingAdd(step)
+                if ip2 >= nextStep {
+                    step += 1
+                    nextStep += 128
+                }
+                if ip3 >= ilimit {
+                    break
+                }
+            }
+            if found == 0 {
+                break
+            }
+            var offBase = 1
+            if found == 2 {
+                m = matchIdx
+                r2 = r1
+                r1 = ip0 - m
+                offBase = r1 + 3
+                ml = 4
+                while ip0 > anchor && m > 0 && ld8(sb + ip0 - 1) == ld8(sb + m - 1) {
+                    ip0 -= 1
+                    m -= 1
+                    ml += 1
+                }
+            }
+            ml += matchLen(sb + ip0 + ml, sb + m + ml, end)
+            let ll = ip0 - anchor
+            putSeq(sq + (k << 4), la + nl, sb + anchor, ll, offBase, ml)
+            k += 1
+            nl += ll
+            ip0 += ml
+            anchor = ip0
+            if ip0 <= ilimit {
+                st32(tb + (hashOf(ld64(sb + cur + 2), shift, prime, drop) << 2), cur + 2)
+                st32(tb + (hashOf(ld64(sb + ip0 - 2), shift, prime, drop) << 2), ip0 - 2)
+                // right after a match, the distance before the last one often matches
+                while ip0 <= ilimit && r2 > 0 && ld32(sb + ip0) == ld32(sb + ip0 - r2) {
+                    let rl = 4 + matchLen(sb + ip0 + 4, sb + ip0 + 4 - r2, end)
+                    let t = r2
+                    r2 = r1
+                    r1 = t
+                    st32(tb + (hashOf(ld64(sb + ip0), shift, prime, drop) << 2), ip0)
+                    putSeq(sq + (k << 4), la + nl, sb + ip0, 0, 1, rl)
+                    k += 1
+                    ip0 += rl
+                    anchor = ip0
+                }
+            }
+        }
+        raw.copy(la + nl, sb + anchor, bEnd - anchor)
+        nlit = nl + bEnd - anchor
+        nseq = k
+        // a distance that was never used is as it was
+        if saved1 != 0 && r1 != 0 {
+            saved2 = saved1
+        }
+        rep1 = if r1 != 0 { r1 } else { saved1 }
+        rep2 = if r2 != 0 { r2 } else { saved2 }
+    }
+
+    /// Finds the matches of `[bStart, bEnd)` with two hash tables: one of 8 bytes, for
+    /// long matches, and one of `mls` bytes.
+    unsafe fun findDouble(sb: Int, bStart: Int, bEnd: Int, maxDist: Int) {
+        let tl = raw.bytesAt(tabL)
+        let ts = raw.bytesAt(tabS)
+        let shift = 64 - 8 * mls
+        let prime = if mls == 4 { PRIME4 } else if mls == 5 { PRIME5 } else if mls == 6 { PRIME6 } else { PRIME7 }
+        let dropS = 64 - shortLog
+        let dropL = 64 - hashLog
+        let sq = raw.wordsAt(seq)
+        let la = raw.bytesAt(lits)
+        let end = sb + bEnd
+        var k = 0
+        var nl = 0
+        var r1 = rep1
+        var r2 = rep2
+        var ip = if bStart == 0 { 1 } else { bStart }
+        // a distance that reaches before the start of the frame waits until it can be used
+        var saved1 = 0
+        var saved2 = 0
+        if r2 > ip {
+            saved2 = r2
+            r2 = 0
+        }
+        if r1 > ip {
+            saved1 = r1
+            r1 = 0
+        }
+        var anchor = bStart
+        let ilimit = bEnd - 8
+        while ip < ilimit {
+            let v = ld64(sb.wrappingAdd(ip))
+            let hl = tl.wrappingAdd(hashOf(v, 0, PRIME8, dropL) << 2)
+            let hs = ts.wrappingAdd(hashOf(v, shift, prime, dropS) << 2)
+            let candL = ld32(hl)
+            let candS = ld32(hs)
+            st32(hl, ip)
+            st32(hs, ip)
+            var mStart = ip
+            var m = 0
+            var ml = 0
+            var offBase = 0
+            if ld32(sb.wrappingAdd(ip).wrappingAdd(1).wrappingSub(r1)) == ((v >> 8) & 0xffffffff) && r1 > 0 {
+                mStart = ip + 1
+                ml = 4 + matchLen(sb + ip + 5, sb + ip + 5 - r1, end)
+                offBase = 1
+            } else {
+                if ip - candL <= maxDist && ld64(sb.wrappingAdd(candL)) == v {
+                    m = candL
+                    ml = 8 + matchLen(sb + ip + 8, sb + candL + 8, end)
+                } else if ip - candS <= maxDist && ld32(sb.wrappingAdd(candS)) == (v & 0xffffffff) {
+                    // a short match: a long one may start at the next byte
+                    let v1 = ld64(sb + ip + 1)
+                    let hl1 = tl + (hashOf(v1, 0, PRIME8, dropL) << 2)
+                    let cand1 = ld32(hl1)
+                    st32(hl1, ip + 1)
+                    if ip + 1 - cand1 <= maxDist && ld64(sb + cand1) == v1 {
+                        mStart = ip + 1
+                        m = cand1
+                        ml = 8 + matchLen(sb + ip + 9, sb + cand1 + 8, end)
+                    } else {
+                        m = candS
+                        ml = 4 + matchLen(sb + ip + 4, sb + candS + 4, end)
+                    }
+                } else {
+                    ip = ip.wrappingAdd(((ip - anchor) >> 8) + 1)
+                    continue
+                }
+                while mStart > anchor && m > 0 && ld8(sb + mStart - 1) == ld8(sb + m - 1) {
+                    mStart -= 1
+                    m -= 1
+                    ml += 1
+                }
+                r2 = r1
+                r1 = mStart - m
+                offBase = r1 + 3
+            }
+            let ll = mStart - anchor
+            putSeq(sq + (k << 4), la + nl, sb + anchor, ll, offBase, ml)
+            k += 1
+            nl += ll
+            ip = mStart + ml
+            anchor = ip
+            if ip <= ilimit {
+                let at = mStart + 2
+                let w = ld64(sb + at)
+                st32(tl + (hashOf(w, 0, PRIME8, dropL) << 2), at)
+                st32(ts + (hashOf(w, shift, prime, dropS) << 2), at)
+                st32(tl + (hashOf(ld64(sb + ip - 2), 0, PRIME8, dropL) << 2), ip - 2)
+                st32(ts + (hashOf(ld64(sb + ip - 1), shift, prime, dropS) << 2), ip - 1)
+                while ip <= ilimit && r2 > 0 && ld32(sb + ip) == ld32(sb + ip - r2) {
+                    let rl = 4 + matchLen(sb + ip + 4, sb + ip + 4 - r2, end)
+                    let t = r2
+                    r2 = r1
+                    r1 = t
+                    let x = ld64(sb + ip)
+                    st32(tl + (hashOf(x, 0, PRIME8, dropL) << 2), ip)
+                    st32(ts + (hashOf(x, shift, prime, dropS) << 2), ip)
+                    putSeq(sq + (k << 4), la + nl, sb + ip, 0, 1, rl)
+                    k += 1
+                    ip += rl
+                    anchor = ip
+                }
+            }
+        }
+        raw.copy(la + nl, sb + anchor, bEnd - anchor)
+        nlit = nl + bEnd - anchor
+        nseq = k
+        if saved1 != 0 && r1 != 0 {
+            saved2 = saved1
+        }
+        rep1 = if r1 != 0 { r1 } else { saved1 }
+        rep2 = if r2 != 0 { r2 } else { saved2 }
+    }
+
+    /// Picks the table for one kind of code (0 literal lengths, 1 offsets, 2 match
+    /// lengths) from the codes at `cb`, writes its description to `d`, and returns the
+    /// mode for the block's header; `took` is the size of the description.
+    unsafe fun choose(kind: Int, cb: Int, d: Int) -> Int {
+        let maxSymbol = if kind == 0 { 35 } else if kind == 1 { 31 } else { 52 }
+        let maxLog = if kind == 1 { 8 } else { 9 }
+        let defLog = if kind == 1 { 5 } else { 6 }
+        let defNorm = if kind == 0 { decode.llDefault() } else if kind == 1 { decode.ofDefault() } else { decode.mlDefault() }
+        let own = if kind == 0 { llDyn } else if kind == 1 { ofDyn } else { mlDyn }
+        for i in 0..<(maxSymbol + 1) {
+            hist[i] = 0
+        }
+        let hb = raw.wordsAt(hist)
+        for i in 0..<nseq {
+            let a = hb + (ld8(cb + i) << 3)
+            st64(a, ld64(a) + 1)
+        }
+        var top = 0
+        var largest = 0
+        for i in 0..<(maxSymbol + 1) {
+            if hist[i] > 0 {
+                top = i
+                if hist[i] > largest {
+                    largest = hist[i]
+                }
+            }
+        }
+        let defaultFits = top < defNorm.count
+        took = 0
+        var useOwn = false
+        var mode = 0
+        if largest == nseq {
+            if !(defaultFits && nseq <= 2) {
+                // one code for every sequence
+                st8(d, top)
+                took = 1
+                own.single(top)
+                useOwn = true
+                mode = 1
+            }
+        } else {
+            let log = fse.tableLogFor(maxLog, nseq, top)
+            fse.normalize(hist, top, nseq, log, &norm)
+            head = []
+            fse.writeCounts(norm, top, log, &head)
+            var costOwn = head.count * 8 * 256
+            var costDefault = 0
+            for i in 0..<(top + 1) {
+                let c = hist[i]
+                if c > 0 {
+                    let p = if norm[i] < 0 { 1 } else { norm[i] }
+                    costOwn += c * (log * 256 - log2[p])
+                    if defaultFits {
+                        let q = if defNorm[i] < 0 { 1 } else { defNorm[i] }
+                        costDefault += c * (defLog * 256 - log2[q])
+                    }
+                }
+            }
+            if !defaultFits || costOwn < costDefault {
+                for i in 0..<(top + 1) {
+                    work.norm[i] = norm[i]
+                }
+                if work.encodeTable(top, log, own) {
+                    for i in 0..<head.count {
+                        st8(d + i, Int(head[i]))
+                    }
+                    took = head.count
+                    useOwn = true
+                    mode = 2
+                } else {
+                    assert(defaultFits, "zstd: a table that cannot be built")
+                }
+            }
+        }
+        if kind == 0 {
+            llOwn = useOwn
+        } else if kind == 1 {
+            ofOwn = useOwn
+        } else {
+            mlOwn = useOwn
+        }
+        mode
+    }
+
+    /// Writes the block of the sequences and literals that were found to `d`; its size.
+    unsafe fun writeBlock(d: Int) -> Int {
+        var op = d + coder.literals(raw.bytesAt(lits), nlit, d)
+        let n = nseq
+        if n < 128 {
+            st8(op, n)
+            op += 1
+        } else if n < 0x7f00 {
+            st8(op, (n >> 8) + 128)
+            st8(op + 1, n & 255)
+            op += 2
+        } else {
+            st8(op, 255)
+            st16(op + 1, n - 0x7f00)
+            op += 3
+        }
+        if n == 0 {
+            return op - d
+        }
+        // the codes of every sequence
+        let sq = raw.wordsAt(seq)
+        let la = raw.bytesAt(llc)
+        let oa = raw.bytesAt(ofc)
+        let ma = raw.bytesAt(mlc)
+        let lct = raw.wordsAt(llCode)
+        let mct = raw.wordsAt(mlCode)
+        for i in 0..<n {
+            let w = ld64(sq + (i << 4) + 8)
+            let ll = w & 0xffffffff
+            let mb = (w >> 32) - 3
+            st8(la + i, if ll < 64 { ld64(lct + (ll << 3)) } else { highBit(ll) + 19 })
+            st8(ma + i, if mb < 128 { ld64(mct + (mb << 3)) } else { highBit(mb) + 36 })
+            st8(oa + i, highBit(ld64(sq + (i << 4))))
+        }
+        let modesAt = op
+        op += 1
+        let llMode = choose(0, la, op)
+        op += took
+        let ofMode = choose(1, oa, op)
+        op += took
+        let mlMode = choose(2, ma, op)
+        op += took
+        st8(modesAt, (llMode << 6) | (ofMode << 4) | (mlMode << 2))
+        // the stream of bits, the last sequence first
+        let llT = if llOwn { llDyn } else { llDef }
+        let ofT = if ofOwn { ofDyn } else { ofDef }
+        let mlT = if mlOwn { mlDyn } else { mlDef }
+        let lls = raw.wordsAt(llT.states)
+        let llb = raw.wordsAt(llT.bits)
+        let llf = raw.wordsAt(llT.find)
+        let ofs = raw.wordsAt(ofT.states)
+        let ofb = raw.wordsAt(ofT.bits)
+        let off = raw.wordsAt(ofT.find)
+        let mls_ = raw.wordsAt(mlT.states)
+        let mlb = raw.wordsAt(mlT.bits)
+        let mlf = raw.wordsAt(mlT.find)
+        let lbase = raw.wordsAt(llBase)
+        let lbits = raw.wordsAt(llBits)
+        let mbase = raw.wordsAt(mlBase)
+        let mbits = raw.wordsAt(mlBits)
+        var i = n - 1
+        var lc = ld8(la + i)
+        var oc = ld8(oa + i)
+        var mc = ld8(ma + i)
+        var mlState = startState(mlb, mlf, mls_, mc)
+        var ofState = startState(ofb, off, ofs, oc)
+        var llState = startState(llb, llf, lls, lc)
+        var w = ld64(sq + (i << 4) + 8)
+        var acc = (w & 0xffffffff) - ld64(lbase + (lc << 3))
+        var cnt = ld64(lbits + (lc << 3))
+        acc = acc | (((w >> 32) - ld64(mbase + (mc << 3))) << cnt)
+        cnt += ld64(mbits + (mc << 3))
+        st64(op, acc)
+        op += cnt >> 3
+        acc = acc >> (cnt & 56)
+        cnt = cnt & 7
+        acc = acc | ((ld64(sq + (i << 4)) - (1 << oc)) << cnt)
+        cnt += oc
+        st64(op, acc)
+        op += cnt >> 3
+        acc = acc >> (cnt & 56)
+        cnt = cnt & 7
+        while i > 0 {
+            i -= 1
+            lc = ld8(la + i)
+            oc = ld8(oa + i)
+            mc = ld8(ma + i)
+            // the states give out their low bits and move on
+            var nb = (ofState + ld64(ofb + (oc << 3))) >> 16
+            acc = acc | ((ofState & ((1 << nb) - 1)) << cnt)
+            cnt += nb
+            ofState = ld64(ofs + (((ofState >> nb) + ld64(off + (oc << 3))) << 3))
+            nb = (mlState + ld64(mlb + (mc << 3))) >> 16
+            acc = acc | ((mlState & ((1 << nb) - 1)) << cnt)
+            cnt += nb
+            mlState = ld64(mls_ + (((mlState >> nb) + ld64(mlf + (mc << 3))) << 3))
+            nb = (llState + ld64(llb + (lc << 3))) >> 16
+            acc = acc | ((llState & ((1 << nb) - 1)) << cnt)
+            cnt += nb
+            llState = ld64(lls + (((llState >> nb) + ld64(llf + (lc << 3))) << 3))
+            st64(op, acc)
+            op += cnt >> 3
+            acc = acc >> (cnt & 56)
+            cnt = cnt & 7
+            // then what the lengths and the distance have beyond their codes
+            w = ld64(sq + (i << 4) + 8)
+            acc = acc | (((w & 0xffffffff) - ld64(lbase + (lc << 3))) << cnt)
+            cnt += ld64(lbits + (lc << 3))
+            acc = acc | (((w >> 32) - ld64(mbase + (mc << 3))) << cnt)
+            cnt += ld64(mbits + (mc << 3))
+            st64(op, acc)
+            op += cnt >> 3
+            acc = acc >> (cnt & 56)
+            cnt = cnt & 7
+            acc = acc | ((ld64(sq + (i << 4)) - (1 << oc)) << cnt)
+            cnt += oc
+            st64(op, acc)
+            op += cnt >> 3
+            acc = acc >> (cnt & 56)
+            cnt = cnt & 7
+        }
+        acc = acc | ((mlState & ((1 << mlT.log) - 1)) << cnt)
+        cnt += mlT.log
+        acc = acc | ((ofState & ((1 << ofT.log) - 1)) << cnt)
+        cnt += ofT.log
+        acc = acc | ((llState & ((1 << llT.log) - 1)) << cnt)
+        cnt += llT.log
+        // the mark of the end
+        acc = acc | (1 << cnt)
+        cnt += 1
+        st64(op, acc)
+        op += (cnt + 7) >> 3
+        op - d
+    }
+}

@@ -1,0 +1,254 @@
+//! The frames of Zstandard (RFC 8878 §3.1.1): the header, the blocks one after the other,
+//! and the checksum; and the frames that only carry other data, which are skipped.
+
+import raw
+import raw.{ld8, ld16, ld32, ld64}
+import decode
+import decode.{Decoder, BLOCK_MAX, SLACK}
+import xxh
+
+/// The first four bytes of a frame, as a little-endian number.
+public const MAGIC = 0xFD2FB528
+/// The first four bytes of a frame that is skipped: this, with any last four bits.
+public const SKIP_MAGIC = 0x184D2A50
+
+/// The codes [Reader.run] returns below zero.
+public const F_CORRUPT = -1
+public const F_TOO_LARGE = -2
+public const F_TRUNCATED = -3
+public const F_DICTIONARY = -4
+public const F_CHECKSUM = -5
+public const F_NOT_ZSTD = -6
+
+/// What the header of a frame says.
+public struct Header {
+    /// the bytes of the header, with the magic number
+    public size: Int = 0
+    /// how many bytes the frame decodes to, or -1 when it does not say
+    public contentSize: Int = -1
+    /// how far back a match may reach, in bytes
+    public windowSize: Int = 0
+    /// the dictionary it needs, or 0
+    public dictionary: Int = 0
+    /// whether a checksum of the content follows the last block
+    public checksum: Bool = false
+}
+
+/// Reads the header of the frame of at most `n` bytes at `s` into `h`: 0, or a code below zero.
+public unsafe fun readHeader(s: Int, n: Int, inout h: Header) -> Int {
+    if n < 4 {
+        return F_TRUNCATED
+    }
+    if ld32(s) != MAGIC {
+        return F_NOT_ZSTD
+    }
+    if n < 5 {
+        return F_TRUNCATED
+    }
+    let d = ld8(s + 4)
+    if (d & 8) != 0 {
+        return F_CORRUPT
+    }
+    let single = (d & 32) != 0
+    let dictBytes = [0, 1, 2, 4][d & 3]
+    let sizeCode = d >> 6
+    let sizeBytes = if sizeCode == 0 { if single { 1 } else { 0 } } else { 1 << sizeCode }
+    let total = 5 + (if single { 0 } else { 1 }) + dictBytes + sizeBytes
+    if n < total {
+        return F_TRUNCATED
+    }
+    var at = s + 5
+    var window = 0
+    if !single {
+        let w = ld8(at)
+        at += 1
+        let log = 10 + (w >> 3)
+        if log > 41 {
+            return F_CORRUPT
+        }
+        window = (1 << log) + ((1 << log) >> 3) * (w & 7)
+    }
+    var dict = 0
+    for i in 0..<dictBytes {
+        dict = dict | (ld8(at + i) << (8 * i))
+    }
+    at += dictBytes
+    var content = -1
+    if sizeBytes == 1 {
+        content = ld8(at)
+    } else if sizeBytes == 2 {
+        content = ld16(at) + 256
+    } else if sizeBytes == 4 {
+        content = ld32(at)
+    } else if sizeBytes == 8 {
+        content = ld64(at)
+        if content < 0 {
+            return F_CORRUPT
+        }
+    }
+    if single {
+        window = content
+    }
+    h.size = total
+    h.contentSize = content
+    h.windowSize = window
+    h.dictionary = dict
+    h.checksum = (d & 4) != 0
+    0
+}
+
+/// Decodes frames into the end of a list of bytes.
+public class Reader {
+    dec: Decoder = Decoder()
+    /// the dictionary a refused frame asked for
+    public wanted: Int = 0
+
+    /// Decodes every frame in `src[from..<to]` to the end of `out`, which may grow by at
+    /// most `maxSize` bytes (-1: no limit). Returns how many bytes it added, or a code
+    /// below zero, and then `out` is as long as before.
+    public fun run(src: [UInt8], from: Int, to: Int, inout out: [UInt8], maxSize: Int) -> Int {
+        let outBase = out.count
+        let r = unsafe { frames(src, from, to, &out, maxSize) }
+        // the bytes were written into the room after the end: now they are counted
+        unsafe { raw.setCount(out, outBase + r.max(0)) }
+        r
+    }
+
+    unsafe fun frames(src: [UInt8], from: Int, to: Int, inout out: [UInt8], maxSize: Int) -> Int {
+        let sb = raw.bytesAt(src)
+        if sb == 0 {
+            return F_TRUNCATED
+        }
+        let srcEnd = sb + to
+        let outBase = out.count
+        // how many bytes of `out` are there to write into, from `outBase`
+        var ob = raw.room(&out, SLACK)
+        if ob == 0 {
+            return F_CORRUPT
+        }
+        var cap = raw.capacity(out) - outBase
+        var done = 0
+        var pos = from
+        var seen = 0
+        var h = Header()
+        while pos < to {
+            if to - pos >= 8 && (ld32(sb + pos) & 0xfffffff0) == SKIP_MAGIC {
+                let skip = ld32(sb + pos + 4)
+                if skip > to - pos - 8 {
+                    return F_TRUNCATED
+                }
+                pos += 8 + skip
+                continue
+            }
+            let hr = readHeader(sb + pos, to - pos, &h)
+            if hr < 0 {
+                // bytes after a whole frame that are no frame
+                return if hr == F_NOT_ZSTD && seen > 0 { F_CORRUPT } else { hr }
+            }
+            if h.dictionary != 0 {
+                wanted = h.dictionary
+                return F_DICTIONARY
+            }
+            pos += h.size
+            let known = h.contentSize >= 0
+            let frameStart = done
+            if known {
+                if maxSize >= 0 && h.contentSize > maxSize - done {
+                    return F_TOO_LARGE
+                }
+                // no block gives more than 131072 bytes for its 3 bytes of header
+                if h.contentSize > (to - pos) * 43691 {
+                    return F_TRUNCATED
+                }
+                if cap - done < h.contentSize + SLACK {
+                    raw.setCount(out, outBase + done)
+                    ob = raw.room(&out, h.contentSize + SLACK)
+                    cap = raw.capacity(out) - outBase
+                }
+            }
+            dec.startFrame()
+            loop {
+                if to - pos < 3 {
+                    return F_TRUNCATED
+                }
+                let bh = ld16(sb + pos) | (ld8(sb + pos + 2) << 16)
+                pos += 3
+                let last = (bh & 1) != 0
+                let kind = (bh >> 1) & 3
+                let size = bh >> 3
+                if kind == 3 || size > BLOCK_MAX {
+                    return F_CORRUPT
+                }
+                // where this block's output ends at the latest
+                var room = BLOCK_MAX
+                var roomIsLimit = false
+                if known {
+                    room = room.min(frameStart + h.contentSize - done)
+                } else {
+                    if maxSize >= 0 && maxSize - done < room {
+                        room = maxSize - done
+                        roomIsLimit = true
+                    }
+                    if cap - done < room + SLACK {
+                        raw.setCount(out, outBase + done)
+                        ob = raw.room(&out, room + SLACK)
+                        cap = raw.capacity(out) - outBase
+                    }
+                }
+                let op = ob + outBase + done
+                if kind == 0 {
+                    if size > to - pos {
+                        return F_TRUNCATED
+                    }
+                    if size > room {
+                        return if roomIsLimit { F_TOO_LARGE } else { F_CORRUPT }
+                    }
+                    raw.copy(op, sb + pos, size)
+                    pos += size
+                    done += size
+                } else if kind == 1 {
+                    if to - pos < 1 {
+                        return F_TRUNCATED
+                    }
+                    if size > room {
+                        return if roomIsLimit { F_TOO_LARGE } else { F_CORRUPT }
+                    }
+                    raw.fill(op, ld8(sb + pos), size)
+                    pos += 1
+                    done += size
+                } else {
+                    if size > to - pos {
+                        return F_TRUNCATED
+                    }
+                    let end = dec.block(sb + pos, size, ob + outBase + frameStart, op, op + room, srcEnd)
+                    if end < 0 {
+                        return if end == decode.E_ROOM && roomIsLimit { F_TOO_LARGE } else { F_CORRUPT }
+                    }
+                    pos += size
+                    done += end - op
+                }
+                if last {
+                    break
+                }
+            }
+            if known && done - frameStart != h.contentSize {
+                return F_CORRUPT
+            }
+            if h.checksum {
+                if to - pos < 4 {
+                    return F_TRUNCATED
+                }
+                let sum = xxh.xxh64At(ob + outBase + frameStart, done - frameStart) & 0xffffffff
+                if sum != ld32(sb + pos) {
+                    return F_CHECKSUM
+                }
+                pos += 4
+            }
+            seen += 1
+        }
+        if seen == 0 {
+            return F_TRUNCATED
+        }
+        done
+    }
+}
