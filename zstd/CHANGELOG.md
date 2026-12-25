@@ -4,7 +4,7 @@
 
 - **Levels 5 to 12**: libzstd's greedy (5), lazy (6, 7) and lazy2 (8 to 12) match finders,
   over chains of the earlier positions with the same hash, with its settings for each
-  level. Sizes within 1.5% of `zstd` at the same level. A level above 12 is taken as 12
+  level. Sizes at most about 2% above `zstd` at the same level. A level above 12 is taken as 12
   (it was 4).
 - **Dictionaries**: `zstd.dictionary(bytes)` reads a dictionary of `zstd --train` or takes
   any bytes as one; `Compressor`, `Decompressor`, `compress` and `decompress` take

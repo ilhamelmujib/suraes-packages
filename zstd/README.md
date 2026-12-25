@@ -65,7 +65,8 @@ over from the block before, and frames made with a dictionary.
 | 6, 7 | lazy: chains of 8 and 16, and a match waits one position for a better one |
 | 8 to 12 | lazy2: it waits two positions, over chains of 16 to 64 and a window of up to 4 MB |
 
-The results are within 1.5% of the size `zstd` gives at the same level (see the
+On the files measured the results are at most about 2% larger than what `zstd` gives at
+the same level, and 4% on small messages with a trained dictionary (see the
 benchmarks). A higher level is taken as 12 (libzstd's levels 13 to 22 use binary trees and
 an optimal parse, which are not here), a lower one as 1.
 
