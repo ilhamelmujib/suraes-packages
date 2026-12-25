@@ -7,9 +7,8 @@ resolve. The same code also runs in a macOS window.
 - **Screens:** sign in, the inbox (open, waiting, resolved, all), one conversation. A
   navigator moves between them; back is the arrow, the iOS edge swipe or the Android back
   button.
-- **Network without freezing:** every call to the server runs with `ui.background`. The
-  request happens on a task of its own; its answer is set into signals on the UI thread,
-  and the screen is drawn again.
+- **Network without freezing:** every call to the server runs with `ui.work`, on a task of its own. Its
+  answer comes back to the screen's store as an intent, on the UI thread.
 - **Forms:** a password field (`keyboard="password"`: dots, no suggestions, nothing to copy),
   e-mail and URL keyboards, return keys that submit, and a reply box that grows to five
   lines as you write (`maxLines=5`; return starts a new line there).
@@ -23,7 +22,7 @@ resolve. The same code also runs in a macOS window.
   text that English has.
 - **The API client** is [helpdesk-api](../helpdesk-api): the same types the server answers
   with, so a change to the API that the app does not follow is a compile error. The server's
-  `{"error": …}` comes back as a sentence for the person. `src/api.sur` holds the inbox's
+  `{"error": …}` comes back as a sentence for the person. `src/helpdesk.sur` holds the
   two-step work (answer, then read again).
 
 ## Run it
@@ -51,13 +50,23 @@ permissions = ["INTERNET"]
 ## Layout
 
 ```
-src/main.sur       the app: the first screen in a navigator
-src/screens.sur    sign in, inbox, conversation
-src/api.sur        answer or resolve, then read again (through helpdesk-api)
-assets/texts/      the words of the screens in English, Indonesian and Arabic
-tests/api_test.sur that work against a pretend server
-tests/languages_test.sur  the sign-in screen and the counts in each language
+src/
+  main.sur           the window
+  app.sur            what is made once, and the screens by their names
+  helpdesk.sur       the one source of conversations; it says which of them it changed
+  keeper.sur         what stays on the device
+  signin.sur         signing in: a form, so its state is a few signals
+  inbox/             contract · reducer · store · view
+  conversation/      contract · reducer · store · view
+  parts.sur          what the screens share
+assets/texts/        the words of the screens in English, Indonesian and Arabic
+tests/               the reducers with plain values, the helpdesk against a pretend server, the whole
+                     app without a window, and the languages
 ```
+
+It follows [ui's guide to state](../../ui/STATE.md): each screen is `Intent` → `reduce` → `State`, and a
+conversation that is answered or resolved is changed by `helpdesk.sur` alone, which the inbox follows
+(`store.follow`). An app of this size is one package; [voice-feed](../voice-feed) has a package for each layer.
 
 ## Limits
 
@@ -65,5 +74,5 @@ tests/languages_test.sur  the sign-in screen and the counts in each language
   in Indonesian or Arabic: only headless tests have.
 - Plain `http://` is for a server on your own computer. For a real deployment, use the
   helpdesk's HTTPS address.
-- No live updates: the inbox refreshes when you return to it or press **Refresh**. The
+- No live updates: the inbox loads again after an answer from this app, or when you press **Refresh**. The
   helpdesk's WebSocket feed would need a websocket client running in `ui.background`.

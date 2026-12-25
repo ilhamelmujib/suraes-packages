@@ -66,8 +66,9 @@ compiler refuses the rest.
 
 ```
 app/              the composition root: graph.sur makes everything once and hands it down
-feature/          the screens. Each has a state, intents, effects, and a pure reduce function
-data/             repositories: the API first, SQLite for when it does not answer
+feature/          the screens: a folder for each, with contract, reducer, store and view
+domain/           what the app is about: its types and rules, and what the screens may ask for (protocols)
+data/             the repositories that answer them: the API first, SQLite for when it does not
 core/contract/    what the app and the server say to each other, written once
 core/network/     the HTTP client and the errors a screen has to know
 core/platform/    one player for many clips, files fetched when first seen
@@ -76,16 +77,20 @@ server/           the API, the sign-in, the live comments
 e2e/              one person's way through all of it
 ```
 
-A screen works as [ui's guide to state](../../ui/STATE.md) says: whatever happens is an *intent*; `reduce(state, intent)` gives the next
-state and a list of *effects*; the effects run off the UI thread and send what comes of them back
-as intents. `reduce` touches nothing, so
-[its tests](feature/tests/reduce_test.sur) are plain values in and out.
+This is the structure that suraes recommends for an app, in full: [ui's guide to state](../../ui/STATE.md). Whatever
+happens is an *intent*; `reduce(state, intent)` gives the next state and a list of *effects*; the effects run off
+the UI thread and send what comes of them back as intents. `reduce` touches nothing, so
+[its tests](feature/tests/feed_test.sur) are plain values in and out.
+
+A post is on the feed and on its own page. When it changes, the repository writes that down, and both screens
+follow (`store.follow`): a new post, a comment, also one that comes over the live line. A like shows before the
+server has answered, on both, and [is taken back](feature/tests/likes_test.sur) when it says no.
 
 Three things worth copying:
 
 - **`nav.onClose`** ends what a screen started: its request, its live line, its recording.
-  Closing the `Store` (`ui.store`) also lets go of its effects; otherwise a screen that another one can call
-  (the feed hears of new posts) would never be freed.
+  Closing the `Store` (`ui.store`) also lets go of its effects and ends what it follows; otherwise a screen that
+  hears of changes would never be freed.
 - **The contract is a package.** A field that changes on the server does not compile in the app.
 - **The end-to-end test fails on a leak**, as every suraes test does. It found the one above.
 

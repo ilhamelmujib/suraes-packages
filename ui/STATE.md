@@ -73,7 +73,7 @@ value it is given and calls back with the next one; none keeps a signal of its o
 | **effect** | Something to be done, as a value of an enum | `.search("batik")` |
 | **`Store`** | What holds one screen's state and runs its effects | `ui.store(SearchState(), reduce, { e, to -> … })` |
 
-A module that talks to a server is named for what it reaches (`api.sur` in
+A module that talks to a server is named for what it reaches (`helpdesk.sur` in
 [helpdesk-mobile](../examples/helpdesk-mobile)), and its functions simply wait. The
 screen decides that they run in the background.
 
@@ -410,7 +410,10 @@ compiler refuses an import that goes the wrong way: `app → feature → domain 
 - `core` has what all of them use: the API's types, the HTTP client, the app's looks.
 
 A function for a use case is worth it when several screens share the logic or it joins repositories, not for
-each call. [voice-feed](../examples/voice-feed) has these layers but for `domain`: its protocols are still in `data`.
+each call.
+
+Two apps to read: [helpdesk-mobile](../examples/helpdesk-mobile) is a small one in one package, and
+[voice-feed](../examples/voice-feed) has a package for each layer.
 
 ## Before you call a screen done
 
