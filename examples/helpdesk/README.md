@@ -230,10 +230,10 @@ helpdesk/
 │   │   ├── files.sur            Files port + DiskFiles, MemoryFiles
 │   │   └── s3_files.sur         Files through pkg.s3
 │   └── modules/                 one folder per business area
-│       ├── accounts/            model · store · service · routes
-│       ├── conversations/       model · store · service · routes · jobs (reply email)
-│       ├── knowledge/           model · chunk · store · service · routes
-│       ├── attachments/         model · store · service · routes · jobs (thumbnail)
+│       ├── accounts/            model · repository · service · routes
+│       ├── conversations/       model · repository · service · routes · jobs (reply email)
+│       ├── knowledge/           model · chunk · repository · service · routes
+│       ├── attachments/         model · repository · service · routes · jobs (thumbnail)
 │       └── live/                routes (WebSocket)
 ├── tests/
 │   ├── support.sur              helpers the tests share: fresh schema, signUp, call
@@ -254,8 +254,8 @@ This is a **modular monolith**: one program and one database, divided by busines
 | File | Contents | May know about |
 |---|---|---|
 | `model.sur` | Types and pure rules (status, validation) | no I/O |
-| `store.sur` | This module's SQL; functions that take a `postgres.Client` | the database |
-| `service.sur` | Use cases: permissions, transactions, events | model, store, platform |
+| `repository.sur` | This module's SQL; functions that take a `postgres.Client` | the database |
+| `service.sur` | Use cases: permissions, transactions, events | model, repository, platform |
 | `routes.sur` | HTTP ↔ service | web, service |
 
 A module does not read another module's tables. `conversations` calls `Accounts`, not the `agents` queries directly. `knowledge` gets the customer's message through `Conversations.thread`, so the same permissions apply. If one module ever has to become a service of its own, the boundary is already there.

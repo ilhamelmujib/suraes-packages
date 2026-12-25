@@ -70,7 +70,9 @@ examples need **suraes 0.5** or newer (voice-feed needs 0.7).
 ## Project layout
 
 Every project follows the same few rules, so once you have read one you can find your way
-around all of them:
+around all of them. A server is built as
+[How to structure a server](https://github.com/ilhamelmujib/suraes/blob/main/docs/server-structure.md) says,
+an app with screens as [ui's guide to state](../ui/STATE.md) says. A small one is flat:
 
 ```
 my-app/
@@ -79,7 +81,7 @@ my-app/
 │   ├── main.sur         reads config, wires things together, picks a subcommand; no logic
 │   ├── app.sur          routes or commands: thin, they call the modules below
 │   ├── <feature>.sur    the domain: plain functions and types, no I/O where it can be avoided
-│   └── store.sur        I/O behind a small protocol, so tests can swap it
+│   └── repository.sur   all the SQL
 ├── migrations/          numbered SQL files, applied at start or with `migrate`
 ├── tests/               unit tests of the domain, plus end-to-end tests over the app,
 │                        and the helpers they share (`tests/support.sur`); src/ cannot see them
@@ -87,8 +89,9 @@ my-app/
 ```
 
 - **Start flat.** One module per feature in `src/`. Add folders only when a feature grows
-  past a few files; [helpdesk](helpdesk) shows where that ends up (`src/modules/<feature>/`
-  and `src/platform/`).
+  past a few files: [notes-service](notes-service) has `accounts/` and `notes/`, each with its
+  `routes`, `service`, `repository` and `model`, and [helpdesk](helpdesk) does the same at full size
+  (`src/modules/<feature>/` and `src/platform/`).
 - **Keep I/O at the edges.** Decisions are pure functions that are easy to test
   (`uptime`'s status transitions, `payments-webhook`'s order state machine); the database,
   the network and the clock are passed in.

@@ -90,7 +90,7 @@ payments-webhook/
 │   ├── config.sur      # settings from the environment only
 │   ├── signature.sur   # Standard Webhooks: sign, verify (pure functions)
 │   ├── payment.sur     # rules: which event moves an order where (pure functions)
-│   ├── store.sur       # all the SQL; receive = one transaction
+│   ├── repository.sur  # all the SQL; receive = one transaction
 │   ├── outbox.sur      # the outbox queue: claim, sent, failed, dead, revive
 │   ├── relay.sur       # outbox -> publisher, with retries and dead letters
 │   ├── publisher.sur   # Publisher protocol: NATS, print, in memory (tests)
@@ -118,7 +118,7 @@ database.
 | **Idempotent by `webhook-id`** | `webhook_events` + `on conflict do nothing` | The gateway resends when it does not get a 2xx. The second delivery changes nothing. The database `unique` constraint guards this, not a prior check, so two simultaneous deliveries are safe too (tested with 20 at once) |
 | **Status as a state machine** | `payment.decide` | A late event (a failure after the payment succeeded) is ignored and recorded. Money with no clear owner (wrong amount, payment after expiry, paid twice) goes to `review` for a person instead of being guessed at |
 | **Lock per order** | `select … for update` | Two different events for one order are applied one after the other, never overwriting each other |
-| **Transactional outbox** | `store.receive` | The order change and its announcement are written in one transaction. An order can't be paid without the warehouse hearing about it, or the reverse |
+| **Transactional outbox** | `repository.receive` | The order change and its announcement are written in one transaction. An order can't be paid without the warehouse hearing about it, or the reverse |
 | **Answer fast, publish later** | the handler never calls NATS | The gateway gets its 200 in milliseconds. If NATS is down, the payment is still accepted and the outbox waits (tried: stop NATS, the webhook still returns 200, the relay publishes once NATS is back) |
 | **HTTP statuses that tell the gateway what to do** | `app.receive` | 2xx: don't resend, also for duplicates and ignored events. 401/400: something is wrong, look at it. 5xx: try again later |
 | **Dedup at the broker** | `Nats-Msg-Id = outbox-<id>` | If the relay dies after publishing but before marking the row sent, it publishes again. JetStream recognizes the id and keeps one copy (within the *duplicate window*, 2 minutes by default) |

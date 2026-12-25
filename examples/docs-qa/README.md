@@ -15,7 +15,7 @@ Packages used: [`web`](../../web), [`openai`](../../openai), and [`postgres`](..
 - Hybrid search: pgvector nearest-neighbour (HNSW) plus keyword search (`tsvector`, GIN), merged with reciprocal rank fusion.
 - Refusing instead of guessing: a similarity threshold stops the model from being called at all.
 - Server-sent events with `web.events`: sources first, then the answer piece by piece.
-- Two ports with two implementations each (`Llm`: fake or OpenAI; `Store`: memory or Postgres), tested with one shared contract.
+- Two ports with two implementations each (`Llm`: fake or OpenAI; `PassageRepository`: memory or Postgres), tested with one shared contract.
 - An eval set that fails the build when retrieval gets worse.
 - Migrations with `pgvector` types, embedded in the store.
 
@@ -57,8 +57,8 @@ docs-qa/
 │   ├── rag.sur              # chunk → embed → hybrid search → refuse or write
 │   ├── llm.sur              # protocol Llm + FakeLlm
 │   ├── openai_llm.sur       # Llm through pkg.openai
-│   ├── store.sur            # protocol Store + MemoryStore
-│   ├── pg_store.sur         # Store on PostgreSQL + pgvector
+│   ├── repository.sur       # protocol PassageRepository + MemoryPassages
+│   ├── postgres_repository.sur # the same on PostgreSQL + pgvector
 │   └── chunk.sur, words.sur, vectors.sur
 ├── tests/
 └── smoke.sh                 # runs the built binary and checks it with curl
@@ -86,7 +86,7 @@ docs-qa/
 4. **Refuse when far.** If the nearest passage is less similar than `DOCSQA_MIN_SCORE`, the answer is "could not find it" and the model is not called at all.
 5. **Write.** The model receives the passages with the instruction to answer only from the documents and name its sources. The answer is streamed over SSE.
 
-`protocol` appears only in the two places that really have two implementations: the model (`Llm`: fake or OpenAI) and the store (`Store`: memory or Postgres). Everything else is plain functions.
+`protocol` appears only in the two places that really have two implementations: the model (`Llm`: fake or OpenAI) and the passages (`PassageRepository`: memory or Postgres). Everything else is plain functions.
 
 ### The fake model
 
@@ -100,14 +100,14 @@ docs-qa/
 
 ```sh
 suraes test                                                  # no network, no server
-PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes test    # + the Store contract on pgvector
+PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes test    # + the repository contract on pgvector
 sh smoke.sh                                                  # run it, then check with curl
 ```
 
 | File | What it tests |
 |---|---|
 | `tests/eval_test.sur` | The eval set: retrieval and refusal |
-| `tests/store_test.sur` | **One contract** for every `Store`: memory, and Postgres when `PG_URL` is set |
+| `tests/repository_test.sur` | **One contract** for every `PassageRepository`: memory, and Postgres when `PG_URL` is set |
 | `tests/openai_test.sur` | The OpenAI adapter against the mock server of `pkg.openai` (embeddings and stream) |
 | `tests/api_test.sur` | Routes through `app.handle`, without a socket |
 | `tests/parts_test.sur` | Words, vectors, document chunking |

@@ -8,9 +8,9 @@ Requires **suraes 0.4 or newer** (`suraes = ">=0.4"`). It is meant for learning 
 
 ## What it shows
 
-- Layering: `api → service → domain`, with protocols only at the I/O boundary
-- The repository pattern with one SQL home, and a single contract test run against every adapter (memory, SQLite, PostgreSQL)
-- Central error handling: the service returns `AppError`, and only the API layer maps it to a status
+- A folder for each feature, and inside it `routes → service → repository`, with the rules in `model`
+- A repository for each feature with all of its SQL, and a single contract test run against every adapter (memory, SQLite, PostgreSQL)
+- Central error handling: the service returns `AppError`, and one place maps it to a status
 - Cache-aside with Redis that degrades gracefully when Redis is down
 - Registration, login, PBKDF2 password hashing and JWT (HS256) auth
 - Idempotency keys for safe `POST` retries, stored in the database
@@ -26,13 +26,18 @@ notes-service/
 ├── migrations/{sqlite,postgres}/
 ├── smoke.sh                  # runs the service and checks one session with curl
 ├── src/
-│   ├── main.sur              # composition root: read config, pick adapters, assemble, serve
-│   ├── config.sur            # Config struct: YAML, then NOTES_* env
-│   ├── domain/               # types and rules; no I/O
-│   ├── repo/                 # storage protocols + sqlite, postgres and memory adapters
-│   ├── cache/                # Cache protocol + Redis / NoCache
-│   ├── service/              # use cases: rules, cache, repository; no HTTP
-│   └── api/                  # routes, middleware, error → HTTP status; no SQL
+│   ├── main.sur              # read config, pick the database and the cache, assemble, serve
+│   ├── app.sur               # puts the routes of the features together
+│   ├── storage.sur           # every repository on SQLite, PostgreSQL or memory
+│   ├── accounts/             # register, log in, who is calling
+│   ├── notes/                # the notes
+│   │   ├── model.sur         #   types and rules; nothing that waits
+│   │   ├── repository.sur    #   what the service needs from a database (a protocol)
+│   │   ├── sqlite_repository.sur, postgres_repository.sur, memory_repository.sur
+│   │   ├── service.sur       #   one method for each use case; no HTTP, no SQL
+│   │   └── routes.sur        #   HTTP: read the request, call the service, answer
+│   ├── idempotency/          # requests that may come twice
+│   └── platform/             # config, errors → HTTP status, Cache + Redis
 └── tests/
 ```
 
@@ -96,25 +101,25 @@ curl -X POST localhost:8080/api/notes -H "authorization: Bearer $TOKEN" \
 | Same key, first request still running | `409` |
 | First request failed (`4xx` from validation, `5xx`) | Not stored, so it can be retried with the same key |
 
-The rules follow Stripe: a key belongs to one user, is at most 255 characters, and is valid for 24 hours. "Same request" means the same method, path and body (SHA-256 hash). Keys are stored in the **database** (table `idempotency_keys`), not in process memory, so it stays correct when the service runs on several instances. A key is claimed with `insert … on conflict do nothing` before the request runs, so two requests arriving at the same time cannot both get through. The code is `idempotent` in `api/middleware.sur` and `KeyRepo` in `repo/`.
+The rules follow Stripe: a key belongs to one user, is at most 255 characters, and is valid for 24 hours. "Same request" means the same method, path and body (SHA-256 hash). Keys are stored in the **database** (table `idempotency_keys`), not in process memory, so it stays correct when the service runs on several instances. A key is claimed with `insert … on conflict do nothing` before the request runs, so two requests arriving at the same time cannot both get through. The code is in `idempotency/`.
 
 ## How it works
 
-Dependencies flow one way: `api → service → domain`. Services know only **protocols** (`any NoteRepo`, `any Cache`), never their adapters. Only `main.sur` knows which database and cache are in use.
+Dependencies flow one way: `routes → service → repository`, and all of them use `model`. Services know only **protocols** (`any NoteRepository`, `any Cache`). Only `main.sur` and `storage.sur` know which database and cache are in use. This is the layout that suraes recommends: [How to structure a server](https://github.com/ilhamelmujib/suraes/blob/main/docs/server-structure.md).
 
-**This is one choice, not a rule.** A smaller app does fine with a few flat files per feature (`notes.sur`, `store.sur`, `app.sur`). Split into folders when there is a reason: the features multiply, or there is more than one implementation to swap.
+**The repository is a protocol here because it has three implementations.** With one database it is a file of functions, as in [helpdesk](../helpdesk). A smaller service is flat (`app.sur`, `payment.sur`, `repository.sur`), as [payments-webhook](../payments-webhook) is.
 
 | Pattern | Where | Why |
 |---|---|---|
-| **Protocols only at the I/O boundary** | `repo/repo.sur`, `cache/cache.sur` | Only the parts that really swap implementations (SQLite/Postgres/memory, Redis/no cache) get a protocol. Ordinary services are plain classes |
-| **Repository** | `repo/` | All SQL in one place. `@derive(Record)` fills structs **by column name**, so the `owner_id` column is aliased `as "ownerId"` |
-| **Service layer** | `service/` | One method per use case. A handler reads the request, calls the service and writes the response |
-| **Central errors** | `domain/errors.sur`, `api/errors.sur` | Services return `AppError` (`notFound`, `invalid`, …). Only `api/errors.sur` knows the status. An `internal` error (SQL, network) becomes a `500` with no message, so database details do not leak |
+| **Protocols only at the I/O boundary** | `notes/repository.sur`, `platform/cache.sur` | Only the parts that really swap implementations (SQLite/Postgres/memory, Redis/no cache) get a protocol. Ordinary services are plain classes |
+| **Repository** | `*/…_repository.sur` | All SQL of a feature in one place. `@derive(Record)` fills structs **by column name**, so the `owner_id` column is aliased `as "ownerId"` |
+| **Service** | `*/service.sur` | One method per use case. A handler reads the request, calls the service and writes the response |
+| **Central errors** | `platform/errors.sur` | Services return `AppError` (`notFound`, `invalid`, …). `statusOf` alone knows the status. An `internal` error (SQL, network) becomes a `500` with no message, so database details do not leak |
 | **Composition root** | `main.sur` | Dependencies are assembled with plain constructors, no DI container |
-| **Cache-aside** | `service/notes.sur` | Read the cache first; on a miss, load from the database and fill the cache. Updates and deletes remove the key. A failing cache counts as a miss, so a dead Redis does not take requests down |
-| **Config from env** | `config.sur` | YAML for defaults, `NOTES_*` env for each machine and for secrets. The service refuses to start if the JWT secret is shorter than 32 characters |
-| **Idempotency key** | `api/middleware.sur`, `repo/` | Middleware, because what gets replayed is the HTTP response. Storage goes through a repository, because it must be shared across instances and tested like the rest of the SQL |
-| **Password and token** | `service/auth.sur` | `crypto.hashPassword` (PBKDF2) and HS256 JWT with `exp`. Login answers the same for an unknown email and a wrong password |
+| **Cache-aside** | `notes/service.sur` | Read the cache first; on a miss, load from the database and fill the cache. Updates and deletes remove the key. A failing cache counts as a miss, so a dead Redis does not take requests down |
+| **Config from env** | `platform/config.sur` | YAML for defaults, `NOTES_*` env for each machine and for secrets. The service refuses to start if the JWT secret is shorter than 32 characters |
+| **Idempotency key** | `idempotency/` | Middleware, because what gets replayed is the HTTP response. Storage goes through a repository, because it must be shared across instances and tested like the rest of the SQL |
+| **Password and token** | `accounts/service.sur` | `crypto.hashPassword` (PBKDF2) and HS256 JWT with `exp`. Login answers the same for an unknown email and a wrong password |
 
 ## Tests
 
@@ -128,7 +133,7 @@ sh smoke.sh                                       # run the service, one session
 |---|---|---|
 | `tests/service_test.sur` | Rules, note ownership, cache-aside, register/login/token | In-memory repository and a fake cache that counts hits |
 | `tests/api_test.sur` | Routes, auth, JSON, error statuses, `Idempotency-Key` | `app.handle(web.request(...))`, no socket |
-| `tests/repo_test.sur` | **One contract** run against every adapter | Memory, SQLite in a real file, PostgreSQL when `PG_URL` is set (in its own schema) |
+| `tests/repository_test.sur` | **One contract** run against every adapter | Memory, SQLite in a real file, PostgreSQL when `PG_URL` is set (in its own schema) |
 
 Business logic is tested with fast fakes, while the SQL is always tested against a real database. Every suraes test also checks for **memory leaks**: a test that leaves a value unreleased fails.
 
@@ -151,10 +156,10 @@ In CI, [`.ci/examples.sh`](../../.ci/examples.sh) runs all of this for every exa
 
 Adding a feature, for example tags on notes:
 
-1. **domain**: the `Tag` type and its rules in `domain/`.
+1. **`tags/model.sur`**: the `Tag` type and its rules, with tests of plain values.
 2. **migration**: `004_tags.up.sql` in both `migrations/` folders.
-3. **repo**: a new method on the `NoteRepo` protocol, then its implementation in all three adapters. Add the case to `contract` in `tests/repo_test.sur` so all three are tested.
-4. **service**: the use case in `service/notes.sur`, with tests in `tests/service_test.sur`.
-5. **api**: the route in `api/note_routes.sur`. For a new error, map its status in `api/errors.sur`.
+3. **`tags/repository.sur`** and its three implementations, added to `storage.sur`. Add the case to `contract` in `tests/repository_test.sur` so all three are tested.
+4. **`tags/service.sur`**: the use cases, with tests in `tests/service_test.sur`.
+5. **`tags/routes.sur`**, mounted in `app.sur`. For a new error, map its status in `platform/errors.sur`.
 
 In your own project, `suraes add web` (and the other packages) writes dependencies in git form. This example reads them straight from the package folders in this repository.

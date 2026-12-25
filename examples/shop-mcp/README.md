@@ -50,9 +50,9 @@ Demo orders: `INV-1001` (delivered 2 days ago, returnable), `INV-1002` (shipped)
 shop-mcp/
 ├── src/
 │   ├── main.sur      # command-line options; stdio or HTTP
-│   ├── server.sur    # build(store) -> mcp.Server: tools, resources, prompt
+│   ├── server.sur    # build(repository) -> mcp.Server: tools, resources, prompt
 │   ├── shop.sur      # types and rules (7-day returns, price format); no I/O
-│   ├── store.sur     # all the SQL
+│   ├── repository.sur # all the SQL
 │   ├── schema.sur    # migrations + demo data, compiled into the program
 │   └── policy.sur    # policy texts
 ├── tests/
@@ -67,12 +67,12 @@ The layout is **flat**: one file per role, no layer folders. That is the recomme
 
 | Decision | Where | Why |
 |---|---|---|
-| **A tool is one use case** | `server.sur` | A handler reads its arguments, calls the store and the rules, and answers. Business rules stay out of handlers |
+| **A tool is one use case** | `server.sur` | A handler reads its arguments, calls the repository and the rules, and answers. Business rules stay out of handlers |
 | **Errors the model can read** | `request_return` | A refusal is returned as `err(...)`, which the package turns into an `isError` result. The model sees the reason ("the return limit is 7 days") and can explain it to the customer. This follows the MCP spec: a tool error is not a protocol error |
 | **Read-only is declared** | `readOnly=true` | Clients can run read tools without a prompt and still ask before tools that change data |
 | **Structured output** | `toolAs` | The `OrderInfo` type becomes the output schema. Programs use the JSON, the model reads the text |
 | **Races are settled by the database** | `askReturn` | "One return per order" is enforced by a `unique` key, not only by a prior check, so two simultaneous calls cannot both succeed |
-| **No protocol** | `store.sur` | There is only one storage implementation, so a plain class is enough. Tests use real SQLite on a temporary file |
+| **No protocol** | `repository.sur` | There is only one storage implementation, so a plain class is enough. Tests use real SQLite on a temporary file |
 | **Stdout is for MCP only** | `main.sur` | In stdio mode anything printed to stdout corrupts the protocol, so logs appear only in HTTP mode |
 | **Migrations inside the program** | `schema.sur` | An MCP client starts the server from a folder of its own choosing, so the server cannot depend on files next to it |
 
