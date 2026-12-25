@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **What a view is given, written after it.** `Icon(.heart).transform(scale=1.2).opacity(0.8).positioned(align=.topLeft)`
+  says what `Positioned(Opacity(Transform(Icon(.heart), scale=1.2), 0.8), align=.topLeft)` says, in the order it
+  happens. Every function that takes a view and gives it back changed or wrapped has a method of the same name
+  on `Node` (`opacity`, `transform`, `appear`, `clip`, `blurred`, `frosted`, `safeArea`, `align`, `center`,
+  `positioned`, `container`, `sized`, `aspect`, `fit`, `pressable`, `tapArea`, `draggable`, `pinchable`,
+  `zoomable`, `swipeable`, `swipeActions`, `dragSource`, `dropTarget`, `hoverable`, `pointer`, `contextMenu`,
+  `tooltip`, `indicator`, `stickyHeader`, `unspoken`, `testId`); the functions stay. `flex`, `key`, `label`,
+  `width`, `height`, `bg`, `radius`, `border`, `shadow` and `disabled` set the property of that name, in place of
+  `n.flex = 1` on a line of its own. New: `padded(all, x=, y=)` leaves room round a view, and
+  `Pressable(…, shade=false)` does not darken under the finger. `src/chain.sur`; tried in tests on macOS only.
+- **The last words that were text are values.** A misspelt one no longer compiles. **These break apps**:
+  `Drag.phase` and `Pinch.phase` are a `Phase` (`d.phase == .end`, was `"end"`); `OnLifecycle` gives and
+  `lifecycleState()` returns a `Lifecycle` (`.background`); `Themed(.dark)` takes a `ThemeMode`;
+  `Appear(from=.up, to=.fade)` takes an `Entrance` (`from=nil` for at once, was `""`); `Pointer(n, .crosshair)`
+  takes a `Cursor`; `statusBarStyle(.light)` takes a `BarStyle`; `animated.to(v, curve=.spring)` and `anim.ease`
+  take a `Curve`; `Fold.posture` is a `Posture` (`.half`). In text (`"{d.phase}"`) each is still its name.
+  Colours, fonts and `Text(style=)` stay text.
 - **Dark mode: the background of a navigator.** `Navigator.bg` was a fixed white, so in dark mode a screen
   without a background of its own had the theme's light text on white, on every platform. It is the theme's
   `background` now: still white in light mode, dark in dark mode. An app that set `nav.bg` keeps its colour.

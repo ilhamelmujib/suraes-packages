@@ -75,6 +75,29 @@ A component sets up its state once (`signal`) and returns a render function. Aft
 edit or a scroll, the render function runs again; the tree is laid out, and only the parts
 that changed are painted.
 
+What a view is given after it is made is written after it, one step a line, in the order it
+happens:
+
+```suraes
+Icon(.heart, size=28)
+    .transform(scale=pop.get())
+    .opacity(0.8)
+    .positioned(align=.topLeft, x=40, y=120)
+
+Column([photo, caption])
+    .flex()
+    .clip(radius=12)
+    .pressable(onTap=some({ open(p) }), shade=false)
+    .appear(from=.up, to=.fade)
+```
+
+Each of these is the function of the same name with the view as its first argument
+(`n.opacity(0.8)` is `Opacity(n, 0.8)`), so both ways mean the same; the ones named for a
+property (`flex`, `key`, `label`, `width`, `height`, `bg`, `radius`, `border`, `shadow`,
+`disabled`) set it, and `padded(x=16, y=8)` leaves room round a view. The list is in
+[`src/chain.sur`](src/chain.sur). `suraes fmt --wrap` breaks a long chain, a long call and a
+long list into lines like these.
+
 This version of `ui` needs suraes 0.7 (it was checked with suraes main; ui 0.1.0 works with
 0.6). Build and run an app with the app packager in [`tools/app`](tools/app/README.md), which
 the compiler runs as `suraes app`:
@@ -151,7 +174,7 @@ How an app keeps its state, how a screen is written, and where each piece goes, 
 | Rich text, tables, Markdown | `RichText([span("Read the "), span("terms", link=url), span(" first", bold=true)])` wraps spans of several styles and opens links; `SelectableText(s)` is text to select and copy from (`copyText`, `pastedText` reach the clipboard); `Table(columns, rows, sortColumn:, onSort:)` sorts by a header, numbers as numbers; `MarkdownView(src)` shows Markdown (headings, lists, task boxes, code, quotes, tables, links) with the markdown package |
 | Share and haptics | `share(text, subject:)` and `ShareButton(text)` open the system share sheet; `haptic("light" \| "medium" \| "heavy" \| "selection" \| "success" \| "warning" \| "error")` is felt in the hand (iOS feedback generators, Android haptic constants, a Mac's Force Touch trackpad) |
 | Device, battery, network | `deviceInfo()` (platform, model, system version, the app's version and build), `battery()` (level, charging), `network()` (online, and over "wifi", "cellular", "ethernet"; views are built again when iOS or macOS tells of a change; Android asks each time and needs `ACCESS_NETWORK_STATE` in `[app] permissions`) |
-| Screen, status bar, review | `keepScreenOn(on)` (iOS idle timer, Android `FLAG_KEEP_SCREEN_ON`, a Mac power assertion), `statusBarStyle("light" \| "dark" \| "auto")` (iOS, Android), `requestReview()` (StoreKit on iOS and macOS; the Play Store page on Android) |
+| Screen, status bar, review | `keepScreenOn(on)` (iOS idle timer, Android `FLAG_KEEP_SCREEN_ON`, a Mac power assertion), `statusBarStyle(.light)`, `.dark` or `.auto` (iOS, Android), `requestReview()` (StoreKit on iOS and macOS; the Play Store page on Android) |
 | Files and passwords | `pickFile(types) { path -> }` and `saveFile(name, bytes) { at -> }` (iOS document picker, macOS open and save panels; not yet on Android); `Field(autofill: "username" \| "password" \| "newPassword" \| "oneTimeCode" \| …)` for the system's saved passwords and codes |
 | Languages | `locale()` (`tag`, `language`, `region`, `rtl`), `languages()`, `setLanguage(tag)`, `t(key, args)` and `tn(key, n, args)` from `assets/texts/<tag>.txt` with CLDR plurals, `useTexts(tag, content)`; a missing key stops `suraes app`; `formatNumber`, `formatMoney(amount, currency)`, `formatDate(day, style:)`, `formatTime`, `firstWeekday()`; calendars start on the region's first day; the views are mirrored for languages written from the right, and the caret in fields (one line or many) goes by the bidi order; `resetLanguages()` for tests |
 | Speech, sound, motion | `speak(text, language:)`, `stopSpeaking()`, `playSound(path)`, `stopSound()`, `startRecording()` and `stopRecording()` (needs `microphone`), `motion()` (the accelerometer in g; none on a Mac), `lockOrientation("portrait" \| "landscape" \| "any")` |
@@ -182,7 +205,7 @@ How an app keeps its state, how a screen is written, and where each piece goes, 
 | Work off the UI thread | `background(work) { result -> … }`: `work` runs on a task of its own (a network call, a file), `done` gets its result on the UI thread and the screen is drawn again |
 | Animation | `animated(v)`: a number that eases to a new value (`to(v, duration:, curve:)`, curves `easeOut`, `easeIn`, `easeInOut`, `linear`, `spring`), the screen drawn each frame only while it moves; `mixColor` for colours between two; switches and checkboxes slide, dialogs fade in and out, sheets slide up and down, screens slide |
 | Components | about 150 ready, styled parts through one module, named like types: `import pkg.ui.{Button, Alert}` then `Button("Save") { … }` (written by area in `src/parts`: `actions`, `display`, `feedback`, `forms`, `navigation`, `overlays`, `layout` and the blocks `marketing`, `accounts`, `commerce`, `apps`): buttons, inputs, alerts, tabs, menus, dialogs, pricing, sign-in, carts. One model of `tone`, `style` and `size`, six computed themes in light and dark (`chooseTheme("harbor")`, `themeFromAccent("brand", "#0e7c86")`), contrast checked in every theme, 44 point targets, right-to-left and text at twice the size tested. See [COMPONENTS.md](COMPONENTS.md) |
-| Theme | light and dark, following the system (also while the app runs) unless the app picks one: `ui.theme("dark")`; `ui.accentColor("#16a34a")` for its own accent. Colours may name roles that follow the theme, such as `"text"`, `"muted"`, `"surface"`, `"accent"` and `"danger"`, or give a pair for light and dark, `"#ffffff\|#1c1f26"`. Text follows the system's text size (Dynamic Type, Android's font size), up to twice normal; fields grow with it. `Themed("dark") { … }` gives one part of the screen a scheme of its own. `ui.isDark()`, `ui.textScale()` |
+| Theme | light and dark, following the system (also while the app runs) unless the app picks one: `ui.theme(.dark)`; `ui.accentColor("#16a34a")` for its own accent. Colours may name roles that follow the theme, such as `"text"`, `"muted"`, `"surface"`, `"accent"` and `"danger"`, or give a pair for light and dark, `"#ffffff\|#1c1f26"`. Text follows the system's text size (Dynamic Type, Android's font size), up to twice normal; fields grow with it. `Themed("dark") { … }` gives one part of the screen a scheme of its own. `ui.isDark()`, `ui.textScale()` |
 | Agents | `app mcp` (tools/app) runs the app with no window as an MCP server on stdio: a coding agent reads the screen (the accessibility tree), taps, types, scrolls, goes back, takes screenshots and hot-reloads the code it edited (`ui.runAgent`, module `agent`) |
 | Navigation | `navigatorFrom(root)`: `push`, `pop`, `replace`; named screens (`route`, `go("note", "7")`), which come back after a hot reload and after the system stopped the app (Android's saved instance state, iOS's scene restoration; not after the user closed it); links open them: `helpdesk://note/7` or `https://help.example.com/note/7` (set in `[app.links]`) opens `note` with `7`, and `nav.onLink { url -> }` sees each link first; `nav.onClose { }` in the function that makes a screen runs once it is gone for good, to end what it started; `nav.around { screens, width -> }` puts what stays still beside or over the screens (a side bar on a wide window). On Android a link while the app runs starts it again at the linked screen (NativeActivity has no `onNewIntent`). Not yet run on a phone; slide transition; iOS edge swipe; Android back |
 | Images | PNG (every type, interlaced), JPEG (baseline and progressive; a photo turned upright as its EXIF orientation says), GIF (animated: transparency, interlacing, every disposal), WebP (lossy, lossless, with alpha, animated; pixel for pixel what libwebp gives) and SVG (paths, shapes, groups, `use`, transforms, viewBox, fills, strokes with caps, joins and dashes, gradients, opacity, a `<style>` sheet of names, classes and ids; drawn at 3 pixels a point, laid out at its size in points; no text, embedded images, clip paths, masks, patterns or filters). Animated images play in the `image` view; `contain`, `cover`, `fill`; rounded corners; bundled assets via `asset(name)`; LRU cache. Pictures on the web, `imageUrl("https://…")`: fetched in the background (the image shows its placeholder until then, a failed fetch is tried again after 15 s) and kept in the app's cache folder, so they show at once the next time and offline. On Android the app needs `permissions = ["INTERNET"]`; https checks the server against Android's own roots. Not yet tried on a real iPhone |
