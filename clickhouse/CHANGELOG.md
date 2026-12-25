@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+Needs suraes 0.7.
+
+- **ZSTD.** `Options(compress=true, method="zstd")` compresses blocks both ways with
+  Zstandard (level 1, as ClickHouse's own `network_zstd_compression_level`) instead of LZ4:
+  smaller, and somewhat slower. It uses the [zstd](../zstd/) package, which this package
+  now depends on. A ZSTD frame from the server is read with any options, where 0.1.0 gave
+  an error. Checked on ClickHouse 26.12, whose own default method is ZSTD: a million rows
+  in and out.
+- An unknown `method` is an error of `dial`.
+
 ## 0.1.0
 
 The first release. Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`). Checked on ClickHouse 26.12;

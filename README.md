@@ -234,11 +234,11 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=3" width="48" align="left" alt="">
       <h3><a href="kafka/">kafka</a></h3>
-      Apache Kafka: a batching producer with acks, idempotence and gzip/snappy/lz4; consumers alone or in a group with commits; topic admin; TLS, SASL PLAIN and SCRAM.
+      Apache Kafka: a batching producer with acks, idempotence and gzip/snappy/lz4/zstd; consumers alone or in a group with commits; topic admin; TLS, SASL PLAIN and SCRAM.
       <br><br>
       <b>Faster than franz-go and librdkafka at producing small records</b>, with lower latency and 6 MB of memory against 43–158 MB; franz-go consumes 1.2–1.7× faster.
       <br><br>
-      <code>v0.2.0</code> · <a href="kafka/#benchmarks">benchmarks</a> · <a href="kafka/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="kafka/#benchmarks">benchmarks</a> · <a href="kafka/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -265,11 +265,11 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-clickhouse.svg?v=3" width="48" align="left" alt="">
       <h3><a href="clickhouse/">clickhouse</a></h3>
-      ClickHouse over the native TCP protocol: columnar blocks in and out, every common type from <code>Int256</code> to nested <code>Map</code> and <code>Tuple</code>, LZ4 with CityHash checksums, query parameters, a pool for tasks, TLS.
+      ClickHouse over the native TCP protocol: columnar blocks in and out, every common type from <code>Int256</code> to nested <code>Map</code> and <code>Tuple</code>, LZ4 and ZSTD with CityHash checksums, query parameters, a pool for tasks, TLS.
       <br><br>
       <b>Faster than ch-go at round trips and at two of four scans</b>, with 30–40% of its memory on every scan; ch-go inserts 3–27% faster, and klickhouse answers <code>SELECT 1</code> 6% faster.
       <br><br>
-      <code>v0.1.0</code> · <a href="clickhouse/#benchmarks">benchmarks</a> · <a href="clickhouse/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="clickhouse/#benchmarks">benchmarks</a> · <a href="clickhouse/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-anthropic.svg?v=3" width="48" align="left" alt="">

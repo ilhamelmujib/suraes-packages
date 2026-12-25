@@ -33,12 +33,13 @@ import std.net
 import std.task
 import std.task.{Mutex, Channel, Atomic}
 import std.time
+import pkg.zstd
 import conn.{Wire, ConnOpts, Reply, dial}
 import errors
 import errors.{retriableCode, movedCode}
 import proto
 import wire
-import wire.{put8, put16, put32, put64, putStr, putBytes, putRecord, putBatch, reader, partitionOf, decodeBatches}
+import wire.{put8, put16, put32, put64, putStr, putBytes, putRecord, putBatch, reader, partitionOf, decodeBatches, Unpacker, CODEC_ZSTD}
 
 /// What went wrong: an enum (`.connect`, `.io`, `.protocol`, `.broker(code, what)`, `.timeout`,
 /// `.closed`, `.unsupported`, `.auth`, `.config`); see [errors.KafkaError].
@@ -595,9 +596,12 @@ public struct ProducerConfig {
     /// number records once and in order, so that retries cannot duplicate or reorder them
     /// (used only with `acks=-1`)
     public idempotent: Bool = true
-    /// `"none"`, `"gzip"`, `"snappy"` or `"lz4"` (zstd is not supported)
+    /// `"none"`, `"gzip"`, `"snappy"`, `"lz4"` or `"zstd"`
     public compression: String = "none"
+    /// the level of gzip, 0 to 9
     public compressionLevel: Int = 6
+    /// the level of zstd, 1 (the quickest) to 4; 3 is what the Java client uses
+    public zstdLevel: Int = 3
     /// a batch of one partition is sent once it holds this many bytes of records
     public batchBytes: Int = 65536
     /// seconds to wait for more records before a batch that is not full goes out (0: send as
@@ -884,6 +888,10 @@ struct Flight {
     noReply: Bool
 }
 
+class PackBox {
+    z: zstd.Compressor? = nil
+}
+
 class WireBox {
     w: Wire? = nil
 }
@@ -912,6 +920,9 @@ public class Producer {
     let cfg: ProducerConfig
     let idempotent: Bool
     let codec: Int
+    /// the zstd compressors, each used by one request at a time
+    let packers: [Mutex[PackBox]] = [Mutex(PackBox()), Mutex(PackBox()), Mutex(PackBox()), Mutex(PackBox())]
+    packTurn: Atomic[Int] = Atomic(0)
     acc: Mutex[Acc] = Mutex(Acc())
     senders: Mutex[[Int: Sender]] = Mutex([:])
     pid: Mutex[PidBox] = Mutex(PidBox())
@@ -1318,6 +1329,22 @@ public class Producer {
         }
         var f = w.begin(proto.API_PRODUCE, proto.V_PRODUCE)
         f.reserveCapacity(f.count + total + 256)
+        // zstd: the batches are compressed first, with one of the producer's compressors,
+        // which a request holds while it uses it (senders build requests side by side)
+        var packed: [[UInt8]] = []
+        if self.codec == CODEC_ZSTD {
+            let level = self.cfg.zstdLevel
+            let slot = self.packers[self.packTurn.add(1) % self.packers.count]
+            packed = slot.with { inout box ->
+                let z = box.z ?? zstd.Compressor(level=level)
+                box.z = some(z)
+                var done: [[UInt8]] = []
+                for b in batches {
+                    done.append(z.compress(b.records))
+                }
+                done
+            }
+        }
         put16(&f, 65535)
         put16(&f, self.cfg.acks)
         put32(&f, Int(self.cfg.requestTimeout * 1000.0))
@@ -1346,10 +1373,11 @@ public class Producer {
                 put32(&f, b.partition)
                 let at = f.count
                 put32(&f, 0)
+                let zipped: [UInt8]? = if packed.isEmpty { nil } else { some(packed[j]) }
                 if self.idempotent {
-                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, pid, epoch, b.baseSeq, self.codec, self.cfg.compressionLevel, false)
+                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, pid, epoch, b.baseSeq, self.codec, self.cfg.compressionLevel, false, packed=zipped)
                 } else {
-                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, -1, -1, -1, self.codec, self.cfg.compressionLevel, false)
+                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, -1, -1, -1, self.codec, self.cfg.compressionLevel, false, packed=zipped)
                 }
                 let n = f.count - at - 4
                 f[at] = UInt8((n >> 24) & 255)
@@ -1751,6 +1779,8 @@ public class Consumer {
     let client: Client
     let cfg: ConsumerConfig
     cs: Mutex[CState] = Mutex(CState())
+    /// the zstd reader of [poll], made when the first zstd batch comes
+    unpacker: Mutex[Unpacker] = Mutex(Unpacker())
     fetched: Channel[Fetched] = Channel()
     /// closed by [close] so that a pause in a task ends at once
     stop: Channel[Bool] = Channel()
@@ -2220,7 +2250,8 @@ public class Consumer {
             if stale {
                 continue
             }
-            let d = decodeBatches(fp.body, fp.from, fp.to, fp.topic, fp.partition, cur, self.cfg.checkCrcs)
+            let check = self.cfg.checkCrcs
+            let d = self.unpacker.with { inout u -> decodeBatches(fp.body, fp.from, fp.to, fp.topic, fp.partition, cur, check, unpacker=some(u)) }
             if d.error != "" {
                 return err(KafkaError.protocol("{fp.topic}/{fp.partition}: {d.error}"))
             }
@@ -2890,14 +2921,16 @@ extension Client {
             codec = 2
         } else if config.compression == "lz4" {
             codec = 3
+        } else if config.compression == "zstd" {
+            codec = 4
         } else if config.compression != "none" {
-            return err(KafkaError.config("compression {config.compression} is not supported (none, gzip, snappy or lz4)"))
+            return err(KafkaError.config("compression {config.compression} is not supported (none, gzip, snappy, lz4 or zstd)"))
         }
         if config.acks != 0 && config.acks != 1 && config.acks != -1 {
             return err(KafkaError.config("acks must be 0, 1 or -1"))
         }
-        if config.batchBytes < 1 || config.maxInFlight < 1 || !gzipLevelOk(config.compressionLevel) {
-            return err(KafkaError.config("batchBytes, maxInFlight or compressionLevel is out of range"))
+        if config.batchBytes < 1 || config.maxInFlight < 1 || !gzipLevelOk(config.compressionLevel) || config.zstdLevel < 1 || config.zstdLevel > 4 {
+            return err(KafkaError.config("batchBytes, maxInFlight, compressionLevel or zstdLevel is out of range"))
         }
         if self.closed.load() {
             return err(KafkaError.closed("the client is closed"))

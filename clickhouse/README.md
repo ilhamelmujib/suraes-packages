@@ -1,17 +1,17 @@
 <h3 align="center">clickhouse — a ClickHouse client in pure suraes</h3>
 
 <p align="center">
-  The native TCP protocol: columnar blocks in and out, LZ4, query parameters, a pool for tasks, TLS.<br>
+  The native TCP protocol: columnar blocks in and out, LZ4 and ZSTD, query parameters, a pool for tasks, TLS.<br>
   On <code>std.net</code> and <code>std.tls</code>: no C library, no HTTP.
 </p>
 
 ## Install
 
 ```sh
-suraes add clickhouse               # or clickhouse@0.1.0
+suraes add clickhouse               # or clickhouse@0.2.0
 ```
 
-Needs suraes 0.6. Checked on ClickHouse 26.12.
+Needs suraes 0.7. Checked on ClickHouse 26.12.
 
 ## Quick start
 
@@ -48,13 +48,13 @@ More in [examples/](examples/): [query.sur](examples/query.sur) (types, paramete
 | Columns | one flat list per column, as ClickHouse sends them: numbers in one `[Int]` or `[Double]` (copied in one piece), strings in one byte buffer with their ends; `intAt`, `doubleAt`, `stringAt`, `bytesOf`, `arrayAt`, `isNull`; `value(i)` gives any type as a `Value`, `text(i)` as the server's `toString` would |
 | Types | `Int8`…`Int256`, `UInt8`…`UInt256`, `Float32/64`, `Bool`, `Decimal(P, S)` (up to 256 bits), `String`, `FixedString`, `UUID`, `IPv4`, `IPv6`, `Date`, `Date32`, `DateTime`, `DateTime64` with time zones, `Enum8/16`, `Nullable`, `LowCardinality`, `Array`, `Map`, `Tuple` (named or not, nested to any depth), `Nothing`, `SimpleAggregateFunction` |
 | Inserts | `insert` (a block), `insertStream` (blocks from a function, one `INSERT`); columns matched by name and converted to the table's types: `ofInts` into any integer, date or decimal column, `ofStrings` into strings, enums, UUIDs, IP addresses, decimals and wide integers |
-| Compression | LZ4 with ClickHouse's CityHash128 checksum on every frame (`Options(compress=true)`), in suraes |
+| Compression | LZ4 or ZSTD with ClickHouse's CityHash128 checksum on every frame (`Options(compress=true)`, and `method="zstd"` for ZSTD through the [zstd](../zstd/) package), in suraes; frames of either kind are read, whatever the server picks |
 | Pool | `connect` gives a `Client` that tasks share: a free connection per call, up to `size`; a broken or old one is replaced; `with` runs several calls on one connection |
 | Security | TLS through `std.tls` (the system's roots, a PEM file, or no check), password login |
 
 **Not done** (errors, named, or absent; never faked): the `JSON`, `Variant`, `Dynamic` and
 `Object` types and sparse columns (reading one is an error and closes the connection, as the
-rest of the answer is still on it; a pool opens another); ZSTD; global LowCardinality
+rest of the answer is still on it; a pool opens another); global LowCardinality
 dictionaries; external tables; the totals and extremes of `WITH TOTALS` (read and dropped);
 the HTTP interface.
 

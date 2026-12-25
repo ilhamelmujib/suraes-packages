@@ -43,6 +43,9 @@ fun main() -> Result[(), zstd.ZstdError] {
 | `zstd.contentSize(data) -> Int?` | how many bytes the first frame holds, when its header says so |
 | `zstd.isFrame(data)`, `zstd.bound(n)` | whether bytes start with a frame; the most bytes that `n` bytes compress to |
 
+The [kafka](../kafka/) package (0.3.0) and the [clickhouse](../clickhouse/) package (0.2.0)
+use it for their zstd batches and frames.
+
 **Reading** takes everything the format has, whoever wrote it: every level of `zstd`
 (1 to 22, `--ultra`, `--long`), frames with and without a content size or a checksum,
 several frames in a row, frames to skip, blocks of every kind, and tables that a block

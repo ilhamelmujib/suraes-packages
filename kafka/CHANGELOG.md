@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+Needs suraes 0.7.
+
+- **zstd.** `ProducerConfig(compression="zstd")` writes batches in Zstandard, at
+  `zstdLevel` (1 to 4, 3 by default as in the Java client), and a consumer reads them,
+  whoever wrote them. It uses the [zstd](../zstd/) package, which this package now depends
+  on. Checked against Kafka 3.9: the broker takes the batches, and batches that the Java
+  client wrote in zstd are read. A producer keeps four compressors and a consumer one
+  reader, so no batch builds its tables again.
+- `wire.putBatch` takes `packed=`, the records already compressed; `wire.decodeBatches`
+  takes `unpacker=`.
+
 ## 0.2.0
 
 Cleans up what the 0.1.0 package did to work around the 0.5 compiler. Needs suraes 0.6.
