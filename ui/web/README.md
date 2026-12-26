@@ -38,6 +38,7 @@ uses no time. The page needs no cross-origin isolation headers, no workers and n
 | Pixels | a canvas the size of the page times `devicePixelRatio` (a fractional ratio too), painted by ui's own rasteriser: the same pixels as on a Mac |
 | Input | pointer events (mouse, pen, touch with two fingers for a pinch), the wheel and a trackpad's pinch (Ctrl and wheel; Safari's gesture events), keys, hover and the pointer's shape |
 | Typing | a hidden `textarea` holds the focused field's text: browsers do the editing, input methods compose in it, phones show their keyboard for it, copy and paste go through it |
+| Typing code | in a `CodeEditor` the `textarea` holds only the lines near the caret, and keys that edit go to the app first; each message carries a number, so that a caret the page reports late does not undo one the app has moved since |
 | Fonts | `fonts/` of the page, fetched before the app starts and kept where the runtime looks for a Linux machine's (`files.json`) |
 | Assets | `assets/` of the project, fetched when the app first opens a file |
 | Address | `#/screen/argument` of the navigator's top screen, as a history entry for each screen pushed; back and forward move the navigator; a link opens its screen |

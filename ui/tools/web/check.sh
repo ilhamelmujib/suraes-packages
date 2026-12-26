@@ -60,6 +60,7 @@ site a11y web-a11y-check
 site gallery gallery
 site components components-gallery
 site ids web-ids-check
+site code web-code-check
 if [ "$only" != a11y ]; then
 site check web-check
 site api web-api-check ', "lazy": {"/assets/note.txt": "assets/note.txt"}'

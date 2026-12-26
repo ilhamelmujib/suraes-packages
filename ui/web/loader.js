@@ -337,7 +337,8 @@ for (const n of ['gesturestart', 'gesturechange', 'gestureend']) {
   });
 }
 const names = { Tab: 'tab', Enter: 'enter', ' ': 'space', Escape: 'escape', ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', PageUp: 'pageup', PageDown: 'pagedown', Home: 'home', End: 'end', Backspace: 'backspace', Delete: 'delete' };
-let field = 0; // 0 no field, 1 a field of one line, 2 a field of many lines, 3 selected text to copy
+let field = 0; // 0 no field, 1 a field of one line, 2 a field of many lines, 3 selected text to copy, 4 and 5 a code editor
+let fieldSeq = 0; // how many times the app told the field what to hold, as of the text in it
 let shortcuts = [];
 const combo = (e) => ['cmd', 'ctrl', 'alt', 'shift'].filter((m, i) => [e.metaKey, e.ctrlKey, e.altKey, e.shiftKey][i]).join('+');
 function keyEvent(e) {
@@ -346,17 +347,25 @@ function keyEvent(e) {
   const down = e.type === 'keydown';
   const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
   // Tab moves through the elements of the tree (accessibility section); the app hears of it by the focus that follows
-  if (name === 'tab' && plain && down && tabMove(e)) return;
+  if (name === 'tab' && plain && down && field < 4 && tabMove(e)) return;
   if (!down && (name === 'space' || name === 'enter') && inTree(document.activeElement)) { e.preventDefault(); return; }
   if (down && (name === 'space' || name === 'enter') && inTree(document.activeElement)) keyPressed = performance.now();
   push(4, down ? 1 : 0, e.repeat ? 1 : 0, 0, 0, 0, 0, `${name}\u001f${combo(e)}`);
   if (!down) return;
   const command = e.metaKey || e.ctrlKey || e.altKey;
-  const typing = field === 1 || field === 2;
+  const typing = field && field !== 3;
   const swallow = name === 'tab' || name === 'escape' || (name === 'enter' && field !== 2)
+    || (field > 3 && codeKey(e, name))
     || (!typing && !command && /^(space|left|right|up|down|pageup|pagedown|home|end|backspace)$/.test(name))
     || (command && shortcuts.includes((combo(e) + '+' + name)));
   if (swallow) e.preventDefault();
+}
+// the keys a code editor takes itself (`Ui.editKey`, `Ui.key`): the hidden field holds only the lines round
+// the caret. Copying and cutting are the field's own while it holds all that is selected (4, not 5)
+const main = /Mac|iPhone|iPad/.test(navigator.platform) ? 'metaKey' : 'ctrlKey';
+function codeKey(e, name) {
+  if (/^(left|right|up|down|home|end|pageup|pagedown|backspace|delete)$/.test(name)) return true;
+  return e[main] && (/^[azydl/[\]]$/.test(name) || (name === 'k' && e.shiftKey) || (field === 5 && /^[cx]$/.test(name)));
 }
 addEventListener('keydown', keyEvent, true);
 addEventListener('keyup', keyEvent, true);
@@ -366,7 +375,7 @@ let composing = false, markFrom = -1, markTo = -1, composed = '';
 function sync() {
   if (!ready) return;
   const dir = ta.selectionDirection === 'backward' ? 1 : 0;
-  push(5, ta.selectionStart, ta.selectionEnd, markFrom, markTo, dir, composing ? 1 : 0, ta.value);
+  push(5, ta.selectionStart, ta.selectionEnd, markFrom, markTo, dir + 2 * fieldSeq, composing ? 1 : 0, ta.value);
 }
 ta.addEventListener('compositionstart', () => { composing = true; markFrom = ta.selectionStart; markTo = markFrom; composed = ''; });
 ta.addEventListener('compositionupdate', (e) => { composed = e.data; });
@@ -432,7 +441,7 @@ function download(name, type, p, n) {
 }
 // the field: mode, text, selection from, to, backward, keyboard kind, enter key, autocomplete,
 // then the caret's rectangle (x, y, width, height) in CSS pixels
-function setField([mode, value, from, to, back, kindName, enter, auto, x, y, w, h]) {
+function setField([mode, value, from, to, back, kindName, enter, auto, x, y, w, h, seq]) {
   field = +mode;
   if (!field) { ta.inputMode = 'none'; if (!composing) ta.value = ''; labelField(); return; }
   ta.readOnly = field === 3;
@@ -444,6 +453,7 @@ function setField([mode, value, from, to, back, kindName, enter, auto, x, y, w, 
   labelField();
   // text the person typed that the app has not read yet is newer than what it says now
   if (composing || queue.some((e) => e[0] === 5)) return;
+  fieldSeq = +seq;
   if (ta.value !== value) ta.value = value;
   if (ta.selectionStart !== +from || ta.selectionEnd !== +to) ta.setSelectionRange(+from, +to, +back ? 'backward' : 'forward');
   if (document.activeElement !== ta) ta.focus({ preventScroll: true });
@@ -611,7 +621,7 @@ function syncFocus(path) {
   const el = [...els.values()].find((e) => e._path === path && e._focusable);
   if (!el || a === el) return;
   // a field being edited has the focus in the hidden field already
-  if (a === ta && (field === 1 || field === 2)) return;
+  if (a === ta && field && field !== 3) return;
   el.focus({ preventScroll: true });
 }
 tree.addEventListener('focusin', (e) => {
@@ -641,7 +651,7 @@ function tabMove(e) {
 
 // the hidden field is the field's own element to a screen reader while it is edited
 function labelField() {
-  const editing = field === 1 || field === 2;
+  const editing = field && field !== 3;
   const el = editing ? [...els.values()].find((e) => e._path === focusSeen) : null;
   for (const e of els.values()) if (e._hid && e !== el) { e.removeAttribute('aria-hidden'); e._hid = false; }
   if (!editing) { ta.setAttribute('aria-hidden', 'true'); ta.removeAttribute('aria-label'); ta.removeAttribute('aria-describedby'); ta.removeAttribute('aria-invalid'); ta.tabIndex = -1; return; }

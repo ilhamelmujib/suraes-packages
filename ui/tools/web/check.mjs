@@ -15,6 +15,7 @@ import { netServer } from './netserver.mjs';
 import { wsServer } from './wsserver.mjs';
 import { a11y } from './a11y.mjs';
 import { mediaScenes } from './media-check.mjs';
+import { codeScenes } from './code-check.mjs';
 
 const require = createRequire(path.join(process.env.PLAYWRIGHT_DIR || '.', 'x.js'));
 const playwright = require('playwright');
@@ -50,7 +51,7 @@ const site = path.join(root, 'check');
 const apiSite = path.join(root, 'api');
 const has = (name) => fs.existsSync(path.join(root, name, 'app.wasm'));
 const browsers = flag('--browsers', 'chromium,firefox,webkit').split(',');
-// `--only a11y`, `--only media`: just those scenes (they need no fixed port, so they can run beside another check)
+// `--only a11y`, `--only media`, `--only code`: just those scenes (they need no fixed port, so they can run beside another check)
 const only = flag('--only', '');
 const out = path.resolve(flag('--out', path.join(here, 'out')));
 fs.mkdirSync(out, { recursive: true });
@@ -372,6 +373,10 @@ async function main() {
     const browser = await type.launch(SILENT[name]);
     if (only === 'media') {
       try { await mediaScenes({ playwright, name, base, note }); } finally { await browser.close(); }
+      continue;
+    }
+    if (only === 'code') {
+      try { await codeScenes({ browser, name, open, url: `${base}/code/`, note }); } finally { await browser.close(); }
       continue;
     }
     if (only === 'a11y') {
@@ -767,6 +772,7 @@ async function main() {
         await a11y({ browser, name, note, wait, open, diff, read, shot, out, siteUrl: (s) => `${base}/${s}/` });
       }
       // media: sound, video, recording and the camera (media-check.mjs; its own browser, started with a fake microphone and camera)
+      if (has('code')) await codeScenes({ browser, name, open, url: `${base}/code/`, note });
       if (has('media')) await mediaScenes({ playwright, name, base, note });
       // 15. SQLite in a page (the sqlite package, SQLite linked into the program): a database file in the data folder
       if (has('sqlite')) {

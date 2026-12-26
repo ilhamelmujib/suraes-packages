@@ -41,6 +41,28 @@ frame as a host times one: `prepare()` (layout and the damaged region), then `pa
 
 Each line is `name median_ms p99_ms frames`. `SURAES_FRAMES` sets the frame count (600).
 
+## The code editor (`code/`)
+
+`code/src/main.sur` opens a `CodeEditor` of 50,000 lines (`LINES`, or the file in `FILE`) at 1440 × 900, scale 2, and
+times each key from the event to the painted pixels. No window. The middle of three runs, 26 December 2026, Apple M5, while other work ran
+on the machine:
+
+| Workload | Median | p99 |
+|---|---|---|
+| a letter | 0.30 ms | 1.29 ms |
+| a new line | 1.24 ms | 1.74 ms |
+| backspace | 2.04 ms | 2.30 ms |
+| a letter at 200 carets | 3.07 ms | 3.35 ms |
+| `/*` typed at the start, which recolours what follows | 3.53 ms | 3.64 ms |
+| undo, up to 300 changes in a step | 6.74 ms | 7.46 ms |
+| scrolling | 0.64 ms | 0.90 ms |
+
+Opening the text takes 4.3 ms and the first frame 3.4 ms.
+
+```sh
+cd code && suraes build && build/uicode     # LINES, FILE, CARETS, SURAES_FRAMES; PICTURE=out.png
+```
+
 ## Hot reload (`reload/`)
 
 `reload/run.sh` copies `ui/examples/todo.sur` into a scratch folder, starts `app mcp` on it,

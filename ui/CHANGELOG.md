@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`CodeEditor`: an editor for source code.** `let code = codeBuffer(text, language=CodeLanguage.suraes())` holds the
+  text and `CodeEditor(code)` shows it: colours, line numbers, several carets, undo in steps a person would
+  expect, lines indented, moved, deleted and commented out, marks under the text (`code.setMarks`) and the
+  matching bracket. The text is a rope and only the lines in view are laid out, so a key in a file of 50,000 lines takes
+  about 0.3 ms to draw (`bench/README.md`). `code.onEdit` tells every change, for a
+  language server. Languages: suraes, JSON, or a `CodeLanguage` of your own. Not there yet: word wrap,
+  a scroll bar, folding, brackets that close themselves. On the web, add a monospaced font with `useFont`; none is
+  shipped. Tried in tests, and by script in Chromium, Firefox and WebKit; the windows of macOS, Linux and
+  Windows, phones and screen readers have not been tried by hand.
 - **Room without empty boxes.** `Row(padX=12, padY=8)` and `Column(…)` leave their own room at the sides and
   above and below, where it is not `padding`. `pack` says where the children lie when they leave room:
   `.center`, `.end` or `.between`, in place of a `Spacer()` at each end. `Spacer(16)` is that many points between
