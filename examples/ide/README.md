@@ -11,6 +11,8 @@ suraes test
 ```
 
 It needs `suraes` on the machine: `$SURAES`, or the one in `~/.suraes/bin`, Homebrew or `/usr/local/bin`.
+Completion, uses and rename need a suraes of 2026-12-26 or later (its `suraes lsp` answers them); with an older one
+the rest works.
 
 ## What it does
 
