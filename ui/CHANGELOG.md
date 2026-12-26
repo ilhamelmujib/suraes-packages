@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A `CodeEditor` that types along.** A bracket or a quote brings the one that closes it: typing that one steps over it,
+  deleting the first takes both, and with text selected they go round it (`code.closesPairs`). The other places of the
+  word at the caret show (`code.showsTwins`), so do the steps of the indentation, and `code.setFound(code.find("word"))` shows
+  all that a search found.
+- **Scroll bars.** A `CodeEditor` has one that the mouse can drag, with marks where something is wrong, found or
+  changed; `WithScrollBar(list)` gives one to a list of a desktop app. Phones have none.
 - **The theme's roles in colours of your own.** `ui.roleColor(.background, "#fcfcf9|#101513")` gives a role its colour
   everywhere: in the widgets, in views that name it, and with the `code` roles (`.codeKeyword`, `.codeString`, …) in the
   text of a `CodeEditor`. A system that asks for more contrast still gets it. `ui.titleBarColor` makes a Mac window's title
