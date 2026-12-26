@@ -1,0 +1,313 @@
+//! The sockets of one server by topic.
+
+import std.log
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import pkg.websocket.{WebSocket, Message}
+import bus.{Bus}
+
+/// The parts of the table of topics, each with a lock of its own.
+const PARTS = 256
+
+/// What waits for a socket.
+enum Out {
+    message(Message)
+    /// everything before it is sent, then the socket is closed with this code
+    end(Int, String)
+}
+
+/// One socket in the hub.
+public class Member {
+    /// a number of its own in this server
+    public let id: Int
+    let socket: WebSocket
+    let out: Channel[Out]
+    let mine: Mutex[Set[String]] = Mutex(Set())
+    /// the task that receives is done
+    let over: Channel[Bool] = Channel(capacity=1)
+
+    /// The topics it is told.
+    public fun topics() -> [String] = self.mine.with { s -> s.toList() }
+
+    /// Sends `m` to this socket alone, behind what waits already; false when it did not keep
+    /// up and is closed.
+    public fun send(m: Message) -> Bool = self.push(Out.message(m))
+
+    /// The subprotocol agreed on, or "".
+    public fun subprotocol() -> String = self.socket.subprotocol
+
+    fun push(o: Out) -> Bool {
+        if self.out.trySend(o) {
+            return true
+        }
+        // too slow: what it misses now it reads when it is back
+        self.socket.abort()
+        false
+    }
+
+    /// Sends what waits, and a ping when nothing did for `quiet` seconds, until the end.
+    fun write(quiet: Double) {
+        loop {
+            let sent = when self.out.receive(timeout=quiet) {
+                some(.message(m)) -> self.socket.sendMessage(m)
+                some(.end(code, why)) -> {
+                    let _ = self.socket.sendClose(code=code, reason=why)
+                    // the peer answers, or not
+                    let _ = self.over.receive(timeout=2.0)
+                    self.socket.abort()
+                    return
+                }
+                nil -> {
+                    if self.out.isClosed() {
+                        return
+                    }
+                    self.socket.ping()
+                }
+            }
+            if sent.isErr() {
+                self.socket.abort()
+                return
+            }
+        }
+    }
+}
+
+/// How a hub treats its sockets.
+public struct Settings {
+    /// how many messages may wait for one socket; one more, and it is closed
+    public waiting: Int = 256
+    /// after how many quiet seconds a socket is asked whether it is still there
+    public ping: Double = 30.0
+    /// after how many without a word from it, it is given up
+    public gone: Double = 75.0
+    /// over how many seconds the sockets are closed after the bus was lost, so that they do
+    /// not all come back at once
+    public spread: Double = 5.0
+}
+
+/// How a hub is doing ([Hub.counts]).
+public struct Counts {
+    public sockets: Int = 0
+    public topics: Int = 0
+    /// messages put before sockets since the start
+    public told: Int = 0
+    /// sockets closed because they did not keep up
+    public slow: Int = 0
+    /// how often the bus was lost
+    public lost: Int = 0
+}
+
+/// The sockets of this server by topic. Every task may use it at once.
+public class Hub {
+    let how: Settings
+    let bus: (any Bus)?
+    let parts: [Mutex[[String: [Member]]]]
+    all: Mutex[[Int: Member]] = Mutex([:])
+    next: Atomic[Int] = Atomic(0)
+    told: Atomic[Int] = Atomic(0)
+    slow: Atomic[Int] = Atomic(0)
+    lost: Atomic[Int] = Atomic(0)
+    stopping: Atomic[Bool] = Atomic(false)
+    /// the listening task, and those that close sockets after a loss
+    tasks: Atomic[Int] = Atomic(0)
+
+    fun part(topic: String) -> Mutex[[String: [Member]]] = self.parts[topic.hash() % PARTS]
+
+    /// Tells `text` to every socket of `topic`, at every server. False when the bus did not take
+    /// it: then only the sockets of this server were told.
+    public fun tell(topic: String, text: String) -> Bool = self.say("m", topic, text)
+
+    /// Closes the sockets of `topic` at every server, after what waits for them: for an account
+    /// that signed out or was closed. `code`: 1000, or one of your own from 4000 to 4999. False
+    /// as in [tell].
+    public fun end(topic: String, code: Int = 1000, reason: String = "") -> Bool = self.say("e{code}", topic, reason)
+
+    /// What goes over the bus: a word, the topic, and the text, a line each.
+    fun say(word: String, topic: String, text: String) -> Bool {
+        assert(!topic.contains("\n"), "live: a topic is one line")
+        if let some(b) = self.bus {
+            when b.publish("{word}\n{topic}\n{text}") {
+                ok(_) -> return true
+                err(e) -> {
+                    log.warn().str("error", e.message()).msg("live: the other servers were not told")
+                    self.heard(word, topic, text)
+                    return false
+                }
+            }
+        }
+        self.heard(word, topic, text)
+        true
+    }
+
+    fun got(data: String) {
+        let some(i) = data.find("\n") else { return }
+        let rest = data[i + 1:]
+        let some(j) = rest.find("\n") else { return }
+        self.heard(data[:i], rest[:j], rest[j + 1:])
+    }
+
+    fun heard(word: String, topic: String, text: String) {
+        let there = self.part(topic).with { m -> m.get(topic) ?? [] }
+        if word == "m" {
+            let o = Out.message(Message.text(text))
+            for x in there {
+                if !x.push(o) {
+                    let _ = self.slow.add(1)
+                }
+            }
+            let _ = self.told.add(there.count)
+        } else if word.startsWith("e") {
+            for x in there {
+                let _ = x.push(Out.end(word[1:].parseInt().unwrapOr(1000), text))
+            }
+        }
+    }
+
+    /// Lets `x` hear `topic` from now on.
+    public fun join(x: Member, topic: String) {
+        if x.mine.with({ inout s -> s.insert(topic) }) {
+            self.part(topic).with { inout m -> m[topic] = (m.get(topic) ?? []) + [x] }
+        }
+    }
+
+    /// Ends what [join] began.
+    public fun leave(x: Member, topic: String) {
+        if x.mine.with({ inout s -> s.remove(topic) }) {
+            self.part(topic).with { inout m ->
+                let rest = (m.get(topic) ?? []).filter { y -> y.id != x.id }
+                if rest.isEmpty {
+                    let _ = m.remove(topic)
+                } else {
+                    m[topic] = rest
+                }
+            }
+        }
+    }
+
+    /// Whether a socket of this server hears `topic`.
+    public fun hasLocal(topic: String) -> Bool = self.part(topic).with { m -> m.containsKey(topic) }
+
+    /// Keeps `socket` in `topics` until it ends, passing what it sends to `heard` (one message
+    /// after the other). `opened` is called once it is in its topics: whatever it reads then,
+    /// and what is told after, leaves no gap. `mayStay` is asked at least every `ping` seconds.
+    public fun hold(socket: WebSocket, topics: [String], opened: (Member) -> () = nothing, heard: (Member, Message) -> () = ignore, mayStay: () -> Bool = always) {
+        let x = Member(id=self.next.add(1), socket=socket, out=Channel(capacity=self.how.waiting.max(1)))
+        self.all.with { inout m -> m[x.id] = x }
+        for t in topics {
+            self.join(x, t)
+        }
+        let writer = Atomic(true)
+        let quiet = self.how.ping
+        let _ = task.spawnDetached {
+            x.write(quiet)
+            writer.store(false)
+        }
+        defer {
+            for t in x.topics() {
+                self.leave(x, t)
+            }
+            self.all.with { inout m -> let _ = m.remove(x.id) }
+            x.over.send(true)
+            x.out.close()
+            socket.abort()
+            while writer.load() {
+                time.sleep(0.001)
+            }
+        }
+        // (asked after it is in the list, so that `stop` misses none)
+        if self.stopping.load() {
+            let _ = x.push(Out.end(1001, "the server stops"))
+        } else {
+            opened(x)
+        }
+        let since = time.now()
+        loop {
+            when socket.receive(timeout=self.how.ping) {
+                ok(some(m)) -> heard(x, m)
+                ok(nil) -> break
+                err(.timeout) -> if time.now() - socket.lastHeard().max(since) > self.how.gone {
+                    break
+                }
+                err(_) -> break
+            }
+            if !mayStay() {
+                let _ = x.push(Out.end(1000, ""))
+            }
+        }
+    }
+
+    /// Closes every socket, over `spread` seconds: their apps may have missed something.
+    fun closeAll(spread: Double) {
+        let xs = self.all.with { m -> m.values() }
+        let until = time.now() + spread
+        for (i, x) in xs.enumerate() {
+            let _ = x.push(Out.end(1001, "read again"))
+            let pause = until - spread + spread * Double(i + 1) / Double(xs.count) - time.now()
+            if pause > 0.001 && !self.stopping.load() {
+                time.sleep(pause.min(0.2))
+            }
+        }
+    }
+
+    fun start(b: any Bus) {
+        let _ = self.tasks.add(1)
+        let _ = task.spawnDetached {
+            b.listen({ d -> self.got(d) }, {
+                let _ = self.lost.add(1)
+                let _ = self.tasks.add(1)
+                let _ = task.spawnDetached {
+                    self.closeAll(self.how.spread)
+                    let _ = self.tasks.add(-1)
+                }
+            })
+            let _ = self.tasks.add(-1)
+        }
+    }
+
+    /// Closes the sockets of this server (code 1001) and stops hearing the bus; returns when
+    /// they are closed, after `grace` seconds at most. Call it before the web server's `stop`.
+    public fun stop(grace: Double = 5.0) {
+        self.stopping.store(true)
+        if let some(b) = self.bus {
+            b.stop()
+        }
+        for x in self.all.with({ m -> m.values() }) {
+            let _ = x.push(Out.end(1001, "the server stops"))
+        }
+        let until = time.now() + grace
+        while time.now() < until && (self.tasks.load() > 0 || self.all.with({ m -> !m.isEmpty })) {
+            time.sleep(0.005)
+        }
+        for x in self.all.with({ m -> m.values() }) {
+            x.socket.abort()
+        }
+    }
+
+    public fun counts() -> Counts {
+        var n = 0
+        for p in self.parts {
+            n += p.with { m -> m.count }
+        }
+        Counts(sockets=self.all.with({ m -> m.count }), topics=n, told=self.told.load(), slow=self.slow.load(), lost=self.lost.load())
+    }
+}
+
+fun nothing(x: Member) {}
+
+fun ignore(x: Member, m: Message) {}
+
+fun always() -> Bool = true
+
+/// A hub for this server; with a `bus`, for all servers that share it.
+public fun hub(bus: (any Bus)? = nil, how: Settings = Settings()) -> Hub {
+    var parts: [Mutex[[String: [Member]]]] = []
+    for _ in 0..<PARTS {
+        parts.append(Mutex([:]))
+    }
+    let h = Hub(how=how, bus=bus, parts=parts)
+    if let some(b) = bus {
+        h.start(b)
+    }
+    h
+}

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `WebSocket.sendClose(code, reason)`: sends the close frame and returns, for a task that sends
+  while another one receives.
+- Fixed: `receive(timeout: t)` gives up after `t` seconds in all. Every ping, pong and piece of a long
+  message started the wait again, so with a peer that pings often it never timed out.
 - **In a browser** (a `wasm32-wasi` program run by a page, such as a `ui` app on the web): `connect` opens
   the page's own `WebSocket`; `send`, `sendBytes`, `receive` (also `receive(timeout=0.0)` to look without
   waiting), `close`, `isOpen`, `closeCode`, `closeReason` and `subprotocol` work with the API they have.

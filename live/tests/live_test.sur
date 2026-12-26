@@ -1,0 +1,295 @@
+// The hub with a real web server and real WebSocket clients; two servers over a bus in
+// memory, and over Redis: REDIS_ADDR=127.0.0.1:6379 suraes test.
+import lib as live
+import lib.{Hub, Bus, Settings}
+import http
+import shared
+import std.crypto
+import std.env
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import pkg.redis
+import pkg.web
+import pkg.websocket
+import pkg.websocket.{WebSocket, Message}
+
+class Site {
+    let hub: Hub
+    let server: web.Server
+    let ended: Channel[Bool]
+
+    fun url(path: String) -> String = "ws://{server.address}{path}"
+
+    fun stop() {
+        hub.stop(grace=3.0)
+        server.stop(grace=1.0)
+        let _ = ended.receive(timeout=5.0)
+    }
+}
+
+/// `/live/<topic>` hears that topic. A message `join x` or `leave x` changes that, `me` is
+/// answered.
+fun site(hub: Hub, mayStay: Atomic[Bool] = Atomic(true)) -> Site {
+    var app = web.App()
+    app.get("/live/:topic") { req ->
+        ok(http.open(hub, req, topics=[req.param("topic")], protocols=["v2", "v1"],
+            opened={ x -> let _ = x.send(Message.text("ready {x.topics().count}")) },
+            heard={ x, m ->
+                if let .text(t) = m {
+                    if t.startsWith("join ") {
+                        hub.join(x, t[5:])
+                    } else if t.startsWith("leave ") {
+                        hub.leave(x, t[6:])
+                    }
+                    let _ = x.send(Message.text("done {t}"))
+                }
+            },
+            mayStay={ mayStay.load() }))
+    }
+    let server = app.bind("127.0.0.1:0").unwrap()
+    let ended: Channel[Bool] = Channel(capacity=1)
+    let _ = task.spawnDetached {
+        app.serve(server)
+        ended.send(true)
+    }
+    Site(hub=hub, server=server, ended=ended)
+}
+
+fun next(ws: WebSocket) -> String = when ws.receive(timeout=3.0) {
+    ok(some(.text(t))) -> t
+    ok(some(.binary(_))) -> "bytes"
+    ok(nil) -> "closed {ws.closeCode()} {ws.closeReason()}"
+    err(e) -> e.message()
+}
+
+fun open(s: Site, topic: String) -> WebSocket {
+    let ws = websocket.connect(s.url("/live/{topic}")).unwrap()
+    assertEq(next(ws), "ready 1")
+    ws
+}
+
+fun until(what: String, f: () -> Bool) {
+    let t0 = time.now()
+    while !f() {
+        assert(time.now() - t0 < 5.0, what)
+        time.sleep(0.005)
+    }
+}
+
+@test
+fun topicsAndWhoHearsThem() {
+    let s = site(live.hub())
+    let (a, b, c) = (open(s, "user:1"), open(s, "user:1"), open(s, "user:2"))
+    assert(s.hub.tell("user:1", "one\nwith two lines"))
+    assert(s.hub.tell("user:2", "two"))
+    assertEq([next(a), next(b), next(c)], ["one\nwith two lines", "one\nwith two lines", "two"])
+    // more topics, and fewer
+    a.send("join chat:7").unwrap()
+    assertEq(next(a), "done join chat:7")
+    let _ = s.hub.tell("chat:7", "hi")
+    assertEq(next(a), "hi")
+    a.send("leave user:1").unwrap()
+    assertEq(next(a), "done leave user:1")
+    let _ = s.hub.tell("user:1", "not for a")
+    let _ = s.hub.tell("chat:7", "for a")
+    assertEq([next(a), next(b)], ["for a", "not for a"])
+    let n = s.hub.counts()
+    assertEq((n.sockets, n.topics, n.told, n.slow), (3, 3, 6, 0))
+    // one that leaves is forgotten
+    b.close().unwrap()
+    c.abort()
+    until("forgotten") { s.hub.counts().sockets == 1 && s.hub.counts().topics == 1 }
+    assert(!s.hub.hasLocal("user:1") && s.hub.hasLocal("chat:7"))
+    a.close().unwrap()
+    s.stop()
+}
+
+@test
+fun orderAndManySockets() {
+    let s = site(live.hub())
+    var all: [WebSocket] = []
+    for _ in 0..<20 {
+        all.append(open(s, "all"))
+    }
+    for i in 0..<200 {
+        let _ = s.hub.tell("all", "{i}")
+    }
+    for ws in all {
+        for i in 0..<200 {
+            assertEq(next(ws), "{i}")
+        }
+    }
+    // the server says that it stops; none is left
+    s.stop()
+    for ws in all {
+        assertEq(next(ws), "closed 1001 the server stops")
+    }
+    assertEq(s.hub.counts().sockets, 0)
+}
+
+@test
+fun oneThatDoesNotKeepUp() {
+    let s = site(live.hub(how=Settings(waiting=16)))
+    let slow = open(s, "news")
+    let good = open(s, "news")
+    let big = "x".repeat(200_000)
+    let heard: Atomic[Int] = Atomic(0)
+    scope {
+        spawn {
+            while let ok(some(_)) = good.receive(timeout=5.0) {
+                let _ = heard.add(1)
+            }
+        }
+        // `slow` reads nothing: what waits for it is bounded, and nobody waits for it
+        for i in 0..<150 {
+            let t0 = time.now()
+            let _ = s.hub.tell("news", big)
+            assert(time.now() - t0 < 0.5)
+            until("the good one follows") { heard.load() > i || s.hub.counts().sockets == 0 }
+        }
+        assertEq(s.hub.counts().slow, 1)
+        until("the slow one is gone") { s.hub.counts().sockets == 1 }
+        good.abort()
+    }
+    assertEq(heard.load(), 150)
+    slow.abort()
+    s.stop()
+}
+
+@test
+fun endingATopic() {
+    let stay: Atomic[Bool] = Atomic(true)
+    let s = site(live.hub(how=Settings(ping=0.1, gone=0.5)), mayStay=stay)
+    let (a, b) = (open(s, "user:1"), open(s, "user:2"))
+    let _ = s.hub.tell("user:1", "last words")
+    let _ = s.hub.end("user:1", code=4001, reason="signed out")
+    assertEq([next(a), next(a)], ["last words", "closed 4001 signed out"])
+    // b answers the pings (its task reads), so it stays
+    assertEq(next2(b, 1.0), "websocket: timed out")
+    assertEq(s.hub.counts().sockets, 1)
+    // until it may no longer
+    stay.store(false)
+    assertEq(next(b), "closed 1000 ")
+    // one that does not answer is given up
+    stay.store(true)
+    let c = open(s, "user:3")
+    until("given up") { s.hub.counts().sockets == 0 }
+    c.abort()
+    s.stop()
+}
+
+fun next2(ws: WebSocket, seconds: Double) -> String = when ws.receive(timeout=seconds) {
+    ok(_) -> "something"
+    err(e) -> e.message()
+}
+
+@test
+fun whoMayOpen() {
+    let s = site(live.hub())
+    let host = s.server.address
+    let here = websocket.connect(s.url("/live/a"), headers=[("Origin", "http://{host}")], protocols=["v1"]).unwrap()
+    assertEq(here.subprotocol, "v1")
+    here.close().unwrap()
+    assert(websocket.connect(s.url("/live/a"), headers=[("Origin", "https://evil.example")]).isErr())
+    let r = web.request("GET", "/live/a", headers=["Origin": "https://shop.example:8443", "Host": "Shop.example:8443"])
+    assert(http.fromHere(r, []))
+    let q = web.request("GET", "/live/a", headers=["Origin": "https://shop.example", "Host": "api.shop.example"])
+    assert(!http.fromHere(q, []) && http.fromHere(q, ["https://shop.example"]))
+    assert(!http.fromHere(web.request("GET", "/", headers=["Origin": "null", "Host": "a"]), []))
+    // no WebSocket request at all
+    assertEq(http.open(s.hub, web.request("GET", "/live/a"), topics=["a"]).status, 400)
+    s.stop()
+}
+
+/// A bus between hubs of one program, whose line can be cut.
+class Wire {
+    got: Mutex[[Channel[String]]] = Mutex([])
+    cut: Atomic[Bool] = Atomic(false)
+}
+
+class Ear: Bus {
+    let wire: Wire
+    let line: Channel[String] = Channel(capacity=1000)
+
+    fun publish(data: String) -> Result[(), Error] {
+        if self.wire.cut.load() {
+            return err(Error.msg("the wire is cut"))
+        }
+        for c in self.wire.got.get() {
+            let _ = c.trySend(data)
+        }
+        ok(())
+    }
+
+    fun listen(got: (String) -> (), lost: () -> ()) {
+        while let some(d) = self.line.receive() {
+            if d == "lost" { lost() } else { got(d) }
+        }
+    }
+
+    fun stop() {
+        self.line.close()
+    }
+}
+
+fun ear(w: Wire) -> Ear {
+    let e = Ear(wire=w)
+    w.got.with { inout l -> l.append(e.line) }
+    e
+}
+
+@test
+fun twoServers() {
+    let w = Wire()
+    let (e1, e2) = (ear(w), ear(w))
+    let (s1, s2) = (site(live.hub(bus=some(e1), how=Settings(spread=0.4))), site(live.hub(bus=some(e2), how=Settings(spread=0.4))))
+    let (a, b) = (open(s1, "user:1"), open(s2, "user:1"))
+    assert(s1.hub.tell("user:1", "from one"))
+    assert(s2.hub.tell("user:1", "from two"))
+    assertEq([next(a), next(a), next(b), next(b)], ["from one", "from two", "from one", "from two"])
+    // the bus takes nothing: this server's own sockets are told
+    w.cut.store(true)
+    assert(!s1.hub.tell("user:1", "only here"))
+    assertEq(next(a), "only here")
+    w.cut.store(false)
+    // the second server was deaf for a while: its sockets are closed one after the other
+    let c = open(s2, "user:3")
+    let t0 = time.now()
+    e2.line.send("lost")
+    assertEq([next(b), next(c)], ["closed 1001 read again", "closed 1001 read again"])
+    assert(time.now() - t0 > 0.15, "spread over a while")
+    assertEq(s2.hub.counts().lost, 1)
+    let _ = s2.hub.tell("user:1", "still there")
+    assertEq(next(a), "still there")
+    let _ = s2.hub.end("user:1")
+    assertEq(next(a), "closed 1000 ")
+    s1.stop()
+    s2.stop()
+}
+
+@test
+fun twoServersOverRedis() {
+    let addr = env.var("REDIS_ADDR") ?? return
+    let word = env.var("REDIS_PASSWORD") ?? ""
+    let url = if word.isEmpty { "redis://{addr}" } else { "redis://:{word}@{addr}" }
+    let name = "test-{crypto.hex(crypto.randomBytes(6))}"
+    fun one() -> Site = site(live.hub(bus=some(shared.redisBus(url, name=name).unwrap()), how=Settings(spread=0.1)))
+    let (s1, s2) = (one(), one())
+    let (a, b) = (open(s1, "user:1"), open(s2, "user:1"))
+    let c = redis.connectUrl(url).unwrap()
+    until("both listen") { "{c.command(["PUBSUB", "NUMSUB", "live:{name}"]).unwrap()}".contains("2") }
+    assert(s1.hub.tell("user:1", "é, a line\nand another"))
+    assertEq([next(a), next(b)], ["é, a line\nand another", "é, a line\nand another"])
+    // the listening connections are cut: each server finds out, comes back, and closes its
+    // sockets, since something may have been missed
+    c.command(["CLIENT", "KILL", "TYPE", "pubsub"]).unwrap()
+    assertEq([next(a), next(b)], ["closed 1001 read again", "closed 1001 read again"])
+    let d = open(s2, "user:1")
+    assert(s1.hub.tell("user:1", "again"))
+    assertEq(next(d), "again")
+    d.close().unwrap()
+    c.close()
+    s1.stop()
+    s2.stop()
+}

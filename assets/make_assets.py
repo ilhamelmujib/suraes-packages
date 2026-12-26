@@ -157,7 +157,7 @@ ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb",
                  "openai", "hf", "jwt", "image", "yaml",
                  "oauth", "otel", "clickhouse", "anthropic", "jobs",
                  "pgvector", "cache", "templates", "markdown", "ui",
-                 "zstd", "push", "ratelimit"]
+                 "zstd", "push", "ratelimit", "live"]
 
 
 def package_glyph(pkg, x, y, size):
@@ -178,7 +178,7 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Thirty-three packages,", "written in suraes."], t, size=60)
+    words, y = headline(76, 234, ["Thirty-four packages,", "written in suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
