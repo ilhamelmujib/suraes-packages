@@ -55,7 +55,7 @@
       <b>At least 1.3× faster than the clients of C, Rust and Go</b>, in every
       workload on Linux.
       <br><br>
-      <code>v0.3.2</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
+      <code>v0.3.3</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt="">
@@ -91,7 +91,7 @@
       <b>Level with actix-web and axum in requests a second</b>, with half the idle memory of
       actix-web and a 0.47 MB binary.
       <br><br>
-      <code>v0.4.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
+      <code>v0.5.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>

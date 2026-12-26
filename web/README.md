@@ -81,10 +81,10 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 ## Install
 
 ```sh
-suraes add web               # or web@0.4.0
+suraes add web               # or web@0.5.0
 ```
 
-web 0.4 needs suraes 0.6. With suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
+web 0.5 needs suraes 0.6. With suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
 
 ## Quick start
 
@@ -331,4 +331,4 @@ balancer), HTTP/2, WebSocket (a `websocket` package is planned), compression.
 
 ## Requirements
 
-suraes 0.4 or later (web 0.1.0 works with suraes 0.3); macOS, Linux.
+suraes 0.6 or later on macOS and Linux; suraes 0.7 on Windows.

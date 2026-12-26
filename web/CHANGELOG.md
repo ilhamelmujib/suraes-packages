@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
+
+Needs suraes 0.6.
 
 - Runs on suraes 0.7 too.
 - **`req.route`**: the route that answered, as it was written (`/users/:id`), for a middleware

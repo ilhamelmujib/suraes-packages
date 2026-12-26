@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
 - Runs on suraes 0.7 too.
 - The fields and methods of `Message` that programs use are marked
