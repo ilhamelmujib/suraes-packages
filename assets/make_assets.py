@@ -150,14 +150,15 @@ def package_banner(pkg, product, lines, sub, dark):
     write(f"banner-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
-# the packages on the front banner, in rows of seven
+# the packages on the front banner, in rows of six
 ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb",
                  "nats", "mqtt", "amqp", "kafka", "grpc",
                  "web", "websocket", "s3", "smtp", "mcp",
                  "openai", "hf", "jwt", "image", "yaml",
                  "oauth", "otel", "clickhouse", "anthropic", "jobs",
                  "pgvector", "cache", "templates", "markdown", "ui",
-                 "zstd", "push", "ratelimit", "live", "embed"]
+                 "zstd", "push", "ratelimit", "live", "embed",
+                 "lease"]
 
 
 def package_glyph(pkg, x, y, size):
@@ -178,14 +179,14 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Thirty-five packages,", "written in suraes."], t, size=60)
+    words, y = headline(76, 234, ["Thirty-six packages,", "written in suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
-    s, gap, x0, y0 = 56, 10, 760, 70
+    s, gap, x0, y0 = 56, 10, 800, 47
     for i, pkg in enumerate(ROOT_PACKAGES):
-        x = x0 + (i % 7) * (s + gap)
-        yy = y0 + (i // 7) * (s + gap)
+        x = x0 + (i % 6) * (s + gap)
+        yy = y0 + (i // 6) * (s + gap)
         out.append(tile(x, yy, s, t))
         out.append(package_glyph(pkg, x + 7, yy + 7, s - 14))
     out.append('</svg>')
