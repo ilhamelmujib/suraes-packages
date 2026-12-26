@@ -395,7 +395,7 @@ function keep() { if (document.activeElement !== ta) ta.focus({ preventScroll: t
 let clip = '';
 
 // ---------- what the app asks for ----------
-const cursors = { default: 'default', pointer: 'pointer', text: 'text', grab: 'grab', crosshair: 'crosshair' };
+const cursors = { default: 'default', pointer: 'pointer', text: 'text', grab: 'grab', crosshair: 'crosshair', resizeAcross: 'ew-resize', resizeDown: 'ns-resize' };
 function call(op, p, n) {
   const s = text(p, n);
   const a = s.split('\u001f');

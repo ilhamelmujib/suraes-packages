@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **What a desktop app needs, first of all an editor.** On a Mac `appMenus([AppMenu("File", [menuCommand("Save",
+  keys="cmd+s") { … }])])` puts the app's own menus in the menu bar, `windowTitle(title, edited=)` changes the title
+  while the app runs, `onWindowClose { … }` may keep the window open, and `quit()` ends the app.
+  `pickFolder { path -> … }` asks for a folder (macOS and Linux; elsewhere it answers ""). `FieldRef.onKey` hears the arrows, Return
+  and Escape before a field does, for a list under it; `CodeBuffer` has `onKey`, `onHover`, `onFollow`
+  (a click with Command) and `pointInView`, for what floats over the text. The pointer can be `.resizeAcross` and
+  `.resizeDown`, and F1 to F12 are keys for a `KeyShortcut` on a Mac. `examples/ide`, an editor for suraes projects,
+  is made with them.
+- **Fixed: letters typed into the wrong field.** A `FieldRef` asked for the focus while nothing else changed was
+  heard only at the next change, and could then take the focus from the field that change had opened. It is
+  heard at once now, and of two fields asked for the last one has the focus.
+- **Fixed: Command-[ in a `CodeEditor` on a Mac** went back a screen; it steps the lines out.
 - **`CodeEditor`: an editor for source code.** `let code = codeBuffer(text, language=CodeLanguage.suraes())` holds the
   text and `CodeEditor(code)` shows it: colours, line numbers, several carets, undo in steps a person would
   expect, lines indented, moved, deleted and commented out, marks under the text (`code.setMarks`) and the

@@ -1,0 +1,249 @@
+//! `suraes lsp`, the language server, beside the IDE: it is told of every edit and says what is
+//! wrong, what may be written next, and where a name is from. One runs for the open project.
+//!
+//! Three tasks share the work, so that the screen never waits: one writes to the server, one reads
+//! what it says, and the UI thread hears of that between frames (`listen`).
+import data.framing.{Framing, framed}
+import domain.paths
+import pkg.ui
+import std.json
+import std.process
+import std.process.{Process}
+import std.task
+import std.task.{Channel}
+import std.time
+
+/// What is on its way to the server. A text is made into JSON by the task that writes.
+enum Outgoing {
+    message(json.Value)
+    text(path: String, version: Int, text: String)
+    last
+}
+
+enum Incoming {
+    message(json.Value)
+    /// The server has ended.
+    ended
+}
+
+/// How long after an edit something unasked for (what is wrong now) may still come.
+const HEARS_FOR = 20.0
+
+public fun jobj(fields: [(String, json.Value)]) -> json.Value {
+    var m: [String: json.Value] = [:]
+    for (k, v) in fields {
+        m[k] = v
+    }
+    json.Value.obj(m)
+}
+
+public fun jtext(s: String) -> json.Value = json.Value.str(s)
+public fun jnum(n: Int) -> json.Value = json.Value.num(Double(n))
+
+/// What is at `path` ("a.b.c") in `v`, or null.
+public fun at(v: json.Value, path: String) -> json.Value {
+    var here = v
+    for k in path.split(".") {
+        here = here.get(k) ?? json.Value.null
+    }
+    here
+}
+
+public fun textAt(v: json.Value, path: String) -> String = at(v, path).asStr() ?? ""
+public fun numberAt(v: json.Value, path: String) -> Int = at(v, path).asInt() ?? 0
+public fun listAt(v: json.Value, path: String) -> [json.Value] = at(v, path).asList() ?? []
+
+typealias Answer = (Result[json.Value, String]) -> ()
+
+public class LanguageServer {
+    process: Process
+    outbox: Channel[Outgoing]
+    inbox: Channel[Incoming]
+    /// Told of what the server says unasked: the method, and its parameters.
+    public onNotice: ((String, json.Value) -> ())? = nil
+    /// Told when the server ends without having been asked to.
+    public onEnd: (() -> ())? = nil
+    waiting: [Int: Answer] = [:]
+    lastId: Int = 0
+    versions: [String: Int] = [:]
+    toldAt: Double = 0.0
+    isListening: Bool = false
+    isOver: Bool = false
+
+    /// Asks `method`; `done` gets the answer, or why there is none, on the UI thread.
+    public fun ask(method: String, params: json.Value, take done: (Result[json.Value, String]) -> ()) {
+        if self.isOver {
+            done(err("the language server is not running"))
+            return
+        }
+        self.lastId += 1
+        self.waiting[self.lastId] = done
+        self.send(.message(jobj([("jsonrpc", jtext("2.0")), ("id", jnum(self.lastId)), ("method", jtext(method)), ("params", params)])))
+    }
+
+    public fun tell(method: String, params: json.Value) {
+        self.send(.message(jobj([("jsonrpc", jtext("2.0")), ("method", jtext(method)), ("params", params)])))
+    }
+
+    /// The text of `path` is `text` now: opened, the first time.
+    public fun textIs(path: String, text: String) {
+        let v = (self.versions.get(path) ?? 0) + 1
+        self.versions[path] = v
+        self.send(.text(path=path, version=v, text=text))
+    }
+
+    public fun closed(path: String) {
+        if self.versions.get(path) == nil {
+            return
+        }
+        self.versions.remove(path)
+        self.tell("textDocument/didClose", jobj([("textDocument", jobj([("uri", jtext(paths.toUri(path)))]))]))
+    }
+
+    public fun knows(path: String) -> Bool = self.versions.get(path) != nil
+
+    /// Ends the server.
+    public fun stop() {
+        if self.isOver {
+            return
+        }
+        self.isOver = true
+        self.waiting = [:]
+        self.onNotice = nil
+        self.onEnd = nil
+        self.outbox.send(.last)
+    }
+
+    fun send(m: Outgoing) {
+        if self.isOver {
+            return
+        }
+        self.toldAt = time.now()
+        self.outbox.send(m)
+        self.listen()
+    }
+
+    /// Waits off the UI thread for the next thing the server says, as long as something may come:
+    /// an idle IDE waits for nothing, and draws no frames.
+    fun listen() {
+        if self.isListening || self.isOver {
+            return
+        }
+        self.isListening = true
+        let ch = self.inbox
+        let me = self
+        ui.background({ ch.receive(timeout=5.0) }) { m ->
+            me.isListening = false
+            if let some(x) = m {
+                me.hear(x)
+            }
+            // (what else is there already, before the next frame)
+            var more = true
+            while more && !me.isOver {
+                if let some(x) = ch.receive(timeout=0.0) { me.hear(x) } else { more = false }
+            }
+            if !me.waiting.isEmpty || time.now() - me.toldAt < HEARS_FOR {
+                me.listen()
+            }
+        }
+    }
+
+    fun hear(m: Incoming) {
+        when m {
+            .ended -> {
+                if self.isOver {
+                    return
+                }
+                self.isOver = true
+                let left = self.waiting
+                self.waiting = [:]
+                for (_, done) in left {
+                    done(err("the language server has stopped"))
+                }
+                if let some(f) = self.onEnd {
+                    f()
+                }
+            }
+            .message(v) -> {
+                let method = textAt(v, "method")
+                if method != "" {
+                    if let some(f) = self.onNotice {
+                        f(method, at(v, "params"))
+                    }
+                    return
+                }
+                let id = numberAt(v, "id")
+                if let some(done) = self.waiting.get(id) {
+                    self.waiting.remove(id)
+                    let why = textAt(v, "error.message")
+                    done(if at(v, "error").isNull() { ok(at(v, "result")) } else { err(if why.isEmpty { "the language server could not answer" } else { why }) })
+                }
+            }
+        }
+    }
+}
+
+fun written(m: Outgoing) -> String = when m {
+    .message(v) -> v.toString()
+    .text(path, version, text) -> {
+        let uri = jtext(paths.toUri(path))
+        let params = if version == 1 { jobj([("textDocument", jobj([("uri", uri), ("languageId", jtext("suraes")), ("version", jnum(1)), ("text", jtext(text))]))]) } else { jobj([("textDocument", jobj([("uri", uri), ("version", jnum(version))])), ("contentChanges", json.Value.arr([jobj([("text", jtext(text))])]))]) }
+        jobj([("jsonrpc", jtext("2.0")), ("method", jtext(if version == 1 { "textDocument/didOpen" } else { "textDocument/didChange" })), ("params", params)]).toString()
+    }
+    .last -> ""
+}
+
+fun writeAll(p: Process, from: Channel[Outgoing]) {
+    while let some(m) = from.receive() {
+        if let .last = m {
+            let _ = p.input.writeText(framed("{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"shutdown\"}}"))
+            let _ = p.input.writeText(framed("{{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}}"))
+            p.input.close()
+            if p.wait(timeout=2.0).isErr() {
+                p.kill()
+                let _ = p.wait(timeout=2.0)
+            }
+            return
+        }
+        if p.input.writeText(framed(written(m))).isErr() {
+            return
+        }
+    }
+}
+
+fun readAll(p: Process, to: Channel[Incoming]) {
+    let framing = Framing()
+    loop {
+        let bytes = p.out.read().ok() ?? []
+        if bytes.isEmpty {
+            break
+        }
+        for m in framing.feed(bytes) {
+            if let .ok(v) = json.decode[json.Value](m) {
+                to.send(.message(v))
+            }
+        }
+    }
+    to.send(.ended)
+}
+
+/// Starts `compiler lsp` in the folder `root`.
+public fun start(compiler: String, root: String) -> Result[LanguageServer, String] {
+    let p = when process.start(compiler, ["lsp"], dir=root) {
+        .ok(p) -> p
+        .err(e) -> return err(e.message())
+    }
+    let outbox = Channel[Outgoing](1024)
+    let inbox = Channel[Incoming](1024)
+    let _ = task.spawnDetached { writeAll(p, outbox) }
+    let _ = task.spawnDetached { readAll(p, inbox) }
+    let _ = task.spawnDetached {
+        // (what it complains of is not read by anyone, but must not fill the pipe)
+        while !(p.errors.read().ok() ?? []).isEmpty {}
+    }
+    let s = LanguageServer(process=p, outbox=outbox, inbox=inbox)
+    let uri = jtext(paths.toUri(root))
+    s.ask("initialize", jobj([("processId", json.Value.null), ("rootUri", uri), ("capabilities", jobj([]))])) { _ -> () }
+    s.tell("initialized", jobj([]))
+    ok(s)
+}

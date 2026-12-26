@@ -1,0 +1,795 @@
+//! The workbench at work: its store, and what does its effects with the disk, the language server,
+//! the tools and the open documents.
+import data.answers
+import data.disk
+import data.memory.{Memory, Session}
+import data.server
+import data.server.{LanguageServer}
+import data.tool
+import data.tool.{Tool}
+import domain.matching
+import domain.paths
+import domain.places
+import domain.project.{Edit, Found, Problem, Spot, Suggestion}
+import pkg.ui
+import pkg.ui.{CodePlace, Store, Work}
+import std.fs
+import std.json
+import workbench.contract.{About, Effect, FindBar, Intent, Offers, Server, WorkbenchState}
+import workbench.documents.{Documents, Ears, documents, placeOf}
+import workbench.reducer
+import workbench.reducer.{narrowed}
+
+public typealias Desk = Store[WorkbenchState, Intent, Effect]
+
+/// How long after the last key the server hears of it: a burst of keys is one change.
+const SETTLES = 0.03
+/// How long the pointer rests on something before it is asked about.
+const RESTS = 0.45
+/// How long after the last change a file is saved by itself.
+const PAUSES = 1.0
+/// How long saving waits for the server to tidy the file up: a server that hangs loses no work.
+const TIDIES_FOR = 2.0
+
+/// What does the effects.
+public class Crew {
+    public let docs: Documents
+    let work: Work
+    let memory: Memory
+    let compiler: String
+    server: LanguageServer? = nil
+    tool: Tool? = nil
+    /// Counts the servers started: what an older one says is not heard.
+    turn: Int = 0
+
+    /// Nothing is left running, and what was open is remembered: the app may end.
+    public fun rest(s: WorkbenchState) {
+        self.keep(s)
+        if let some(v) = self.server {
+            v.stop()
+        }
+        if let some(t) = self.tool {
+            t.stop()
+        }
+        self.server = nil
+        self.tool = nil
+    }
+
+    /// The workbench is gone, and lets go of all it holds.
+    public fun end(to: Desk) {
+        self.rest(to.now())
+        self.docs.dropAll()
+        for f in [self.docs.editor, self.docs.findField, self.docs.promptField, self.docs.searchField] {
+            f.onKey = nil
+        }
+        to.close()
+    }
+
+    fun keep(s: WorkbenchState) {
+        if !s.root.isEmpty {
+            // (files still being read are open too: the app may end before they are)
+            self.memory.keep(s.root, s.recent, s.textSize, Session(tabs=s.tabs + s.opening.filter { p -> !s.tabs.contains(p) }, active=s.active))
+        }
+    }
+
+    fun title(s: WorkbenchState) {
+        let project = if s.root.isEmpty { "suraes IDE" } else { paths.nameOf(s.root) }
+        ui.windowTitle(if s.active.isEmpty { project } else { "{paths.nameOf(s.active)} — {project}" }, edited=self.docs.names().any { p -> self.docs.isStuck(p) })
+    }
+
+    fun ears(to: Desk) -> Ears = Ears(
+        edited={ p, isTyped -> to.send(.edited(p, isTyped=isTyped)) },
+        key={ k -> self.hears(to, k) },
+        pointed={ p -> to.send(.pointed(p)) },
+        followed={ p -> to.send(.followed(p)) },
+    )
+
+    /// A key in the editor: the list of what may be written takes it first.
+    fun hears(to: Desk, key: String) -> Bool {
+        let s = to.now()
+        if key == "ctrl+space" {
+            self.offer(to, s.active, asked=true)
+            return true
+        }
+        if key == "escape" && s.offers == nil && s.about != nil {
+            to.send(.pointed(nil))
+            return true
+        }
+        if key == "escape" && s.offers == nil && s.find != nil {
+            to.send(.findClosed)
+            return true
+        }
+        let o = s.offers else { return false }
+        if !self.isAt(o) {
+            // the caret went somewhere else
+            to.send(.offersClosed)
+            return false
+        }
+        when key {
+            "up" -> to.send(.offerMoved(-1))
+            "down" -> to.send(.offerMoved(1))
+            "enter" | "tab" -> to.send(.offerTaken(o.chosen))
+            "escape" -> to.send(.offersClosed)
+            _ -> return false
+        }
+        true
+    }
+
+    /// Whether the caret is still in the word the offers are for.
+    public fun isAt(o: Offers) -> Bool {
+        let code = self.docs.code(o.path) else { return false }
+        let c = code.caret()
+        c.line == o.line && c.column >= o.start && places.nameStart(code.line(c.line), c.column) == o.start
+    }
+
+    /// Whether what is offered is still for where the caret is.
+    public fun offersFit(s: WorkbenchState) -> Bool = if let some(o) = s.offers { self.isAt(o) } else { false }
+
+    // ------------------------------------------------------------------ the server
+
+    fun startServer(to: Desk, root: String) {
+        self.turn += 1
+        let mine = self.turn
+        if let some(old) = self.server {
+            old.stop()
+        }
+        self.server = nil
+        let v = when server.start(self.compiler, root) {
+            .ok(v) -> v
+            .err(why) -> {
+                to.send(.serverIs(.failed(why)))
+                return
+            }
+        }
+        v.onNotice = some({ method, params ->
+            if mine == self.turn && method == "textDocument/publishDiagnostics" {
+                self.checked(to, params)
+            }
+        })
+        v.onEnd = some({
+            if mine == self.turn {
+                self.server = nil
+                to.send(.serverIs(.failed("the language server has stopped")))
+            }
+        })
+        self.server = some(v)
+        to.send(.serverIs(.running))
+        for p in self.docs.names() {
+            self.tell(p)
+        }
+    }
+
+    fun checked(to: Desk, params: json.Value) {
+        let path = paths.fromUri(server.textAt(params, "uri"))
+        // (of a file that was closed meanwhile)
+        let code = self.docs.code(path) else { return }
+        var out: [Problem] = []
+        for d in server.listAt(params, "diagnostics") {
+            let (from, till) = answers.rangeIn(server.at(d, "range"))
+            let (a, b) = (placeOf(code, from), placeOf(code, till))
+            out.push(Problem(path=path, line=a.line, column=a.column, endLine=b.line, endColumn=if b.line == a.line { b.column.max(a.column + 1) } else { b.column }, message=server.textAt(d, "message"), isWarning=server.numberAt(d, "severity") > 1))
+        }
+        self.docs.mark(path, out)
+        to.send(.checked(path, out))
+    }
+
+    fun tell(path: String) {
+        if !paths.isSuraes(path) {
+            return
+        }
+        if let some(v) = self.server {
+            if let some(code) = self.docs.code(path) {
+                v.textIs(path, code.text())
+            }
+        }
+    }
+
+    /// The parameters of a question about a place.
+    fun about(path: String, line: Int, column: Int) -> [(String, json.Value)] {
+        let text = if let some(code) = self.docs.code(path) { code.line(line) } else { "" }
+        [("textDocument", server.jobj([("uri", server.jtext(paths.toUri(path)))])), ("position", server.jobj([("line", server.jnum(line)), ("character", server.jnum(places.toUnits(text, column)))]))]
+    }
+
+    /// Asks the server about a place in a file of suraes; the text it has is the newest.
+    fun ask(method: String, at: Spot, more: [(String, json.Value)] = [], take done: (Result[json.Value, String]) -> ()) {
+        let v = self.server else {
+            done(err("the language server is not running"))
+            return
+        }
+        if !paths.isSuraes(at.path) {
+            done(err("only files of suraes are understood"))
+            return
+        }
+        v.ask(method, server.jobj(self.about(at.path, at.line, at.column) + more), done)
+    }
+
+    /// What may be written at the caret: after a letter or a dot, or when `asked` for.
+    fun offer(to: Desk, path: String, asked: Bool = false) {
+        let code = self.docs.code(path) else { return }
+        let c = code.caret()
+        let line = code.line(c.line)
+        let start = places.nameStart(line, c.column)
+        let before = line[:start]
+        let isAfterDot = before.endsWith(".")
+        if !asked && ((start == c.column && !isAfterDot) || before.contains("//") || code.selections().count > 1) {
+            to.send(.offered(nil))
+            return
+        }
+        if let some(o) = to.now().offers {
+            if o.path == path && o.line == c.line && o.start == start {
+                self.narrow(to)
+                return
+            }
+        }
+        // a number, not a name
+        if start < c.column && Int(line[start:start + 1].chars()[0]) < 58 {
+            to.send(.offered(nil))
+            return
+        }
+        self.ask("textDocument/completion", Spot(path=path, line=c.line, column=c.column)) { r ->
+            let all = if let .ok(v) = r { answers.suggestionsIn(v) } else { [] }
+            let o = Offers(path=path, line=c.line, start=start, all=all)
+            // (the caret may have gone on in the word, or away from it, or another file be in front)
+            if to.now().active == path && !all.isEmpty && self.isAt(o) {
+                to.send(.offered(narrowed(o, self.typed(o))))
+            } else if to.now().offers != nil {
+                to.send(.offered(nil))
+            }
+        }
+    }
+
+    /// The letters typed so far of the word the offers are for.
+    fun typed(o: Offers) -> String {
+        let code = self.docs.code(o.path) else { return "" }
+        code.line(o.line)[o.start:code.caret().column.max(o.start)]
+    }
+
+    fun narrow(to: Desk) {
+        let o = to.now().offers else { return }
+        to.send(.offered(if self.isAt(o) { narrowed(o, self.typed(o)) } else { nil }))
+    }
+
+    fun put(o: Offers, x: Suggestion) {
+        let code = self.docs.code(o.path) else { return }
+        if !self.isAt(o) {
+            return
+        }
+        code.pick(CodePlace(line=o.line, column=o.start), some(code.caret()))
+        let line = code.line(o.line)
+        let after = line[code.caret().column:].chars()
+        let (text, back) = matching.called(x.insert, x.kind, x.detail, isUsed=(!after.isEmpty && after[0] == '(') || places.isImport(line))
+        code.type(text)
+        if back > 0 {
+            let c = code.caret()
+            code.pick(CodePlace(line=c.line, column=c.column - back))
+        }
+        if let some((at, text)) = x.before {
+            let p = placeOf(code, (o.line, at))
+            code.replace(p, p, text)
+        }
+    }
+
+    fun lookUp(to: Desk, at: Spot) {
+        let code = self.docs.code(at.path) else { return }
+        let wrong = code.marksAt(CodePlace(line=at.line, column=at.column)).map { m -> m.message }.join("\n\n")
+        let line = code.line(at.line)
+        let cs = line.chars()
+        let isName = at.column < cs.count && places.isNamePart(cs[at.column])
+        if !wrong.isEmpty {
+            to.send(.known(About(spot=at, text=wrong)))
+        }
+        if !isName || !paths.isSuraes(at.path) || self.server == nil {
+            return
+        }
+        self.ask("textDocument/hover", at) { r ->
+            let said = if let .ok(v) = r { server.textAt(v, "contents.value") } else { "" }
+            // the pointer may be elsewhere by now
+            if !said.isEmpty && self.pointedAt == some(at) {
+                to.send(.known(About(spot=at, text=if wrong.isEmpty { said } else { "{wrong}\n\n---\n\n{said}" })))
+            }
+        }
+    }
+
+    /// Where the pointer rests.
+    pointedAt: Spot? = nil
+
+    fun define(to: Desk, at: Spot) {
+        self.ask("textDocument/definition", at) { r ->
+            when r {
+                .err(why) -> to.send(.failed(why))
+                .ok(v) -> {
+                    if let some((path, line, units)) = answers.placesIn(v).first() {
+                        if !path.startsWith("/") || !fs.exists(path) {
+                            to.send(.failed("That is part of the compiler: it has no file to open"))
+                            return
+                        }
+                        let column = places.fromUnits(self.lineOf(path, line), units)
+                        to.send(.jumped(from=at, to=Spot(path=path, line=line, column=column)))
+                    } else {
+                        to.send(.failed("No definition found"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// A line of a file, open or not.
+    fun lineOf(path: String, line: Int) -> String {
+        if let some(code) = self.docs.code(path) {
+            return if line < code.lineCount() { code.line(line) } else { "" }
+        }
+        (disk.read(path).ok() ?? "").split("\n").get(line) ?? ""
+    }
+
+    fun uses(to: Desk, at: Spot) {
+        let name = self.nameAt(at)
+        self.ask("textDocument/references", at, more=[("context", server.jobj([("includeDeclaration", json.Value.bool(true))]))]) { r ->
+            when r {
+                .err(why) -> to.send(.failed(why))
+                .ok(v) -> {
+                    let l = answers.placesIn(v)
+                    if l.isEmpty {
+                        to.send(.failed("No uses found"))
+                        return
+                    }
+                    var texts: [String: [String]] = [:]
+                    var out: [Found] = []
+                    for (path, line, units) in l {
+                        let ls = texts.get(path) ?? (if let some(code) = self.docs.code(path) { code.text() } else { disk.read(path).ok() ?? "" }).split("\n")
+                        texts[path] = ls
+                        let text = ls.get(line) ?? ""
+                        out.push(Found(spot=Spot(path=path, line=line, column=places.fromUnits(text, units)), text=text.trim()))
+                    }
+                    to.send(.foundAll(title="Uses of {name}", found=out))
+                }
+            }
+        }
+    }
+
+    /// The name at a place, or just before it.
+    fun nameAt(at: Spot) -> String {
+        let code = self.docs.code(at.path) else { return "" }
+        let line = code.line(at.line)
+        let cs = line.chars()
+        var end = at.column
+        while end < cs.count && places.isNamePart(cs[end]) {
+            end += 1
+        }
+        line[places.nameStart(line, at.column):end]
+    }
+
+    fun askRename(to: Desk, at: Spot) {
+        let name = self.nameAt(at)
+        self.ask("textDocument/prepareRename", at) { r ->
+            when r {
+                .err(why) -> to.send(.failed(why))
+                .ok(v) -> to.send(if v.isNull() { .failed("There is no name here to change") } else { .renameAsked(at, name=name) })
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ files
+
+    fun edit(to: Desk, files: [(String, [Edit])]) {
+        let front = to.now().active
+        var others = 0
+        for (path, edits) in files {
+            if self.docs.code(path) == nil {
+                // it is opened, so that what was done to it can be seen, undone and saved
+                let r = disk.read(path)
+                if let .ok(text) = r {
+                    self.docs.add(path, text, self.ears(to))
+                }
+                to.send(.fileRead(Spot(path=path), r.map { _ -> "" }))
+                others += 1
+            }
+            self.docs.edit(path, edits)
+        }
+        if others > 0 && !front.isEmpty {
+            to.send(.tabPressed(front))
+        }
+        to.send(.failed(if files.count == 1 { "Changed in 1 file" } else { "Changed in {files.count} files" }))
+    }
+
+    /// Writes a file as it is now, but never over what another program wrote meanwhile: that is asked
+    /// about, once if it `isQuiet`. Whether it is saved.
+    fun write(to: Desk, path: String, isQuiet: Bool = false) -> Bool {
+        let code = self.docs.code(path) else { return false }
+        let text = code.text()
+        if let .ok(theirs) = disk.read(path) {
+            if theirs != self.docs.onDisk(path) && theirs != text {
+                let isNews = !self.docs.isStuck(path)
+                self.docs.stick(path)
+                if isNews || !isQuiet {
+                    to.send(.changedOutside(path, theirs))
+                }
+                return false
+            }
+        }
+        let r = disk.write(path, text)
+        if r.isOk() {
+            self.docs.saved(path, text)
+        } else {
+            self.docs.stick(path)
+        }
+        to.send(.saved(path, r))
+        self.title(to.now())
+        r.isOk()
+    }
+
+    /// Saves what is not saved, as it is.
+    public fun saveAll(to: Desk) {
+        for p in self.docs.unsaved() {
+            let _ = self.write(to, p, isQuiet=true)
+        }
+    }
+
+    /// Saves everything and leaves; asks first if something could not be saved.
+    public fun askToLeave(to: Desk, folder: String) {
+        self.saveAll(to)
+        // (a file that another program changed is asked about already)
+        if to.now().question == nil {
+            to.send(.leaveAsked(folder=folder, unsaved=self.docs.unsaved()))
+        }
+    }
+
+    /// Tidies the file up as `suraes fmt` does, then `next`; as it is, if it cannot be.
+    fun tidy(path: String, take next: () -> ()) {
+        let v = self.server else {
+            next()
+            return
+        }
+        let code = self.docs.code(path) else { return }
+        if !paths.isSuraes(path) {
+            next()
+            return
+        }
+        // (the server may not have heard of the last keys)
+        self.tell(path)
+        let was = code.revision()
+        var isDone = false
+        let limit = ui.after(TIDIES_FOR) {
+            if !isDone {
+                isDone = true
+                next()
+            }
+        }
+        v.ask("textDocument/formatting", server.jobj([("textDocument", server.jobj([("uri", server.jtext(paths.toUri(path)))]))])) { r ->
+            if isDone {
+                return
+            }
+            isDone = true
+            limit.cancel()
+            if let .ok(l) = r {
+                // (typed on meanwhile: that is not to be lost)
+                if code.revision() == was {
+                    if let some(e) = answers.editsIn(l).first() {
+                        self.docs.replaceLines(path, e.text)
+                    }
+                }
+            }
+            next()
+        }
+    }
+
+    fun save(to: Desk, files: [String], thenClose: Bool) {
+        let which = if files.isEmpty { self.docs.unsaved() } else { files }
+        for p in which {
+            self.tidy(p) {
+                if self.write(to, p) && thenClose {
+                    to.send(.tabClosePressed(p, isChanged=false))
+                }
+            }
+        }
+    }
+
+    fun lookOutside(to: Desk) {
+        for p in self.docs.names() {
+            self.work.run({ disk.read(p) }) { r ->
+                let .ok(text) = r else { return }
+                if text == self.docs.onDisk(p) || self.docs.code(p) == nil {
+                    return
+                }
+                if self.docs.isChanged(p) {
+                    self.docs.stick(p)
+                    to.send(.changedOutside(p, text))
+                } else {
+                    self.docs.take(p, text)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ finding
+
+    /// Where the search began: each letter typed looks from there again, not from the last match.
+    findsFrom: CodePlace? = nil
+
+    /// Goes to the next place that `words` are at (`step` 1 or -1), or to the first from where the search began (0).
+    fun find(to: Desk, path: String, words: String, step: Int) {
+        let code = self.docs.code(path) else { return }
+        let l = code.find(words, ignoreCase=words == words.lowercased())
+        if l.isEmpty {
+            to.send(.findCounted(count=0, nth=0))
+            return
+        }
+        let (a, b) = code.selections().last() ?? (code.caret(), code.caret())
+        let key = { p: CodePlace -> p.line * 1000000 + p.column }
+        var k = 0
+        if step < 0 {
+            k = l.count - 1
+            while k > 0 && key(l[k].0) >= key(a) {
+                k -= 1
+            }
+            if key(l[k].0) >= key(a) {
+                k = l.count - 1
+            }
+        } else {
+            let from = if step > 0 { key(b) } else { key(self.findsFrom ?? a) }
+            while k < l.count && key(l[k].0) < from {
+                k += 1
+            }
+            if k == l.count {
+                k = 0
+            }
+        }
+        code.pick(l[k].0, some(l[k].1))
+        if step != 0 {
+            self.findsFrom = some(l[k].0)
+        }
+        to.send(.findCounted(count=l.count, nth=k + 1))
+    }
+
+    fun replace(to: Desk, path: String, f: FindBar, all: Bool) {
+        let code = self.docs.code(path) else { return }
+        let l = code.find(f.words, ignoreCase=f.words == f.words.lowercased())
+        if l.isEmpty {
+            return
+        }
+        if all {
+            // a caret at each: undone in one step
+            code.pick(l[0].0, some(l[0].1))
+            for (a, b) in l[1:] {
+                code.addSelection(a, b)
+            }
+            if f.put.isEmpty { code.erase(-1) } else { code.type(f.put) }
+            code.pick(code.caret())
+            to.send(.findCounted(count=0, nth=0))
+            return
+        }
+        // the one that is picked; else the next is picked first, to be seen
+        let picked = code.selections().last() ?? (code.caret(), code.caret())
+        if l.any({ m -> m == picked }) {
+            if f.put.isEmpty { code.erase(-1) } else { code.type(f.put) }
+        }
+        self.findsFrom = nil
+        self.find(to, path, f.words, 0)
+    }
+
+    // ------------------------------------------------------------------ tools
+
+    fun runTool(to: Desk, what: String) {
+        for p in self.docs.unsaved() {
+            if !self.write(to, p) {
+                return
+            }
+        }
+        let s = to.now()
+        let folder = projectOf(s.active, s.root)
+        when tool.start(self.compiler, [what], folder) {
+            .err(why) -> to.send(.failed(why))
+            .ok(t) -> {
+                self.tool = some(t)
+                to.send(.toolStarted("suraes {what}", folder=folder))
+                self.hearTool(to, t)
+            }
+        }
+    }
+
+    fun hearTool(to: Desk, t: Tool) {
+        let ch = t.said
+        ui.background({ tool.next(ch) }) { said ->
+            when said {
+                nil -> self.hearTool(to, t)
+                some(.lines(l)) -> {
+                    to.send(.toolSaid(l))
+                    self.hearTool(to, t)
+                }
+                some(.ended(how)) -> {
+                    self.tool = nil
+                    to.send(.toolEnded(how))
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ every effect
+
+    fun run(e: Effect, to: Desk) {
+        let s = to.now()
+        when e {
+            .pickFolder -> ui.pickFolder { p -> if p != "" {
+                self.askToLeave(to, p)
+            } }
+            .askLeave(folder) -> self.askToLeave(to, folder)
+            .leave(folder) -> if folder.isEmpty {
+                self.rest(s)
+                ui.quit()
+            } else {
+                to.send(.opened(folder=folder))
+            }
+            .saveAndLeave(files, folder) -> {
+                for p in files {
+                    if !self.write(to, p) {
+                        return
+                    }
+                }
+                self.run(.leave(folder=folder), to)
+            }
+            .enter(folder) -> {
+                self.docs.dropAll()
+                let had = self.memory.session(folder)
+                self.startServer(to, folder)
+                to.send(.remembered(recent=s.recent, tabs=had.tabs.filter { t -> fs.exists(t) }, active=had.active, textSize=s.textSize))
+                self.title(to.now())
+            }
+            .remember -> {
+                self.keep(s)
+                self.title(s)
+            }
+            .list(folder) -> self.work.run({ disk.children(folder) }) { r -> to.send(.listed(folder=folder, entries=r)) }
+            .listFiles -> to.latest("files", self.work, { disk.files(s.root) }) { l -> .filesListed(l) }
+            .read(at) -> self.work.run({ disk.read(at.path) }) { r ->
+                if to.now().opening.contains(at.path) {
+                    if let .ok(text) = r {
+                        self.docs.add(at.path, text, self.ears(to))
+                    }
+                    to.send(.fileRead(at, r.map { _ -> "" }))
+                }
+            }
+            .show(at, keep) -> {
+                if !keep {
+                    self.docs.show(at)
+                }
+                self.docs.editor.focus()
+                self.title(s)
+            }
+            .focus -> self.docs.editor.focus()
+            .close(p) -> {
+                self.docs.drop(p)
+                if let some(v) = self.server {
+                    v.closed(p)
+                }
+                self.title(s)
+            }
+            .autosave(p) -> to.after("save:{p}", PAUSES, .pausedIn(p))
+            .keepSafe(files) -> for p in if files.isEmpty { self.docs.unsaved() } else { files } {
+                if self.docs.isChanged(p) {
+                    let _ = self.write(to, p, isQuiet=true)
+                }
+            }
+            .saveThenClose(p) -> if self.write(to, p, isQuiet=true) {
+                to.send(.tabClosePressed(p, isChanged=false))
+            } else if to.now().question == nil {
+                to.send(.closeAsked(p))
+            }
+            .writeOver(p, text) -> {
+                self.docs.giveUp(p, text)
+                let _ = self.write(to, p)
+            }
+            .save(files, thenClose) -> self.save(to, files, thenClose)
+            .lookOutside -> self.lookOutside(to)
+            .take(p, text) -> self.docs.take(p, text)
+            .create(p) -> self.work.run({ disk.create(p) }) { r -> to.send(.created(p, r)) }
+            .move(from, till) -> self.work.run({ disk.move(from, till) }) { r ->
+                if r.isOk() {
+                    for p in self.docs.names() {
+                        if paths.isIn(p, from) {
+                            if let some(v) = self.server {
+                                v.closed(p)
+                            }
+                        }
+                    }
+                    self.docs.move(from, till, self.ears(to))
+                }
+                to.send(.movedTo(from=from, to=till, result=r))
+            }
+            .trash(p) -> self.work.run({ disk.trash(p) }) { r -> to.send(.trashed(p, r)) }
+            .say(t) -> ui.toast(t, now=true)
+            .settle(p, isTyped) -> {
+                to.after("settle", SETTLES, .settled(p, isTyped=isTyped))
+                self.title(s)
+            }
+            .tellServer(p) -> self.tell(p)
+            .offer(p) -> self.offer(to, p)
+            .narrow -> self.narrow(to)
+            .put(o, x) -> self.put(o, x)
+            .rest(at) -> {
+                self.pointedAt = some(at)
+                to.after("rest", RESTS, .rested(at))
+            }
+            .stopResting -> {
+                self.pointedAt = nil
+                to.drop("rest")
+            }
+            .ask(at) -> self.lookUp(to, at)
+            .define(at) -> if let some(p) = at ?? self.docs.spot(s.active) {
+                self.define(to, p)
+            }
+            .uses -> if let some(p) = self.docs.spot(s.active) {
+                self.uses(to, p)
+            }
+            .askRename -> if let some(p) = self.docs.spot(s.active) {
+                self.askRename(to, p)
+            }
+            .rename(at, name) -> self.ask("textDocument/rename", at, more=[("newName", server.jtext(name))]) { r ->
+                when r {
+                    .ok(v) -> to.send(.editsAsked(answers.filesEdited(v)))
+                    .err(why) -> to.send(.failed(why))
+                }
+            }
+            .edit(files) -> self.edit(to, files)
+            .format -> self.tidy(s.active) { () }
+            .goToLine(line) -> if let some(p) = self.docs.spot(s.active) {
+                self.docs.show(p.with(line=line, column=0))
+            }
+            .nextProblem(step) -> self.nextProblem(to, s, step)
+            .openFind -> {
+                let some(code) = self.docs.code(s.active) else { return }
+                let picked = code.selected()
+                self.findsFrom = some((code.selections().last() ?? (code.caret(), code.caret())).0)
+                to.send(.findOpened(if picked.contains("\n") || code.selections().all({ (a, b) -> a == b }) { "" } else { picked }))
+                self.docs.findField.selectAll()
+            }
+            .find(words, step) -> self.find(to, s.active, words, step)
+            .replace(f, all) -> self.replace(to, s.active, f, all)
+            .search(words) -> to.latest("search", self.work, { disk.search(s.root, words) }) { l -> .foundAll(title="“{words}” in files", found=l) }
+            .selectPrompt -> self.docs.promptField.selectAll()
+            .focusSearch -> self.docs.searchField.selectAll()
+            .runTool(what) -> self.runTool(to, what)
+            .stopTool -> if let some(t) = self.tool {
+                t.stop()
+            }
+            .restartServer -> self.startServer(to, s.root)
+        }
+    }
+
+    fun nextProblem(to: Desk, s: WorkbenchState, step: Int) {
+        let l = (s.problems.get(s.active) ?? []).sortedBy { p -> (p.line, p.column) }
+        let here = self.docs.spot(s.active) else { return }
+        if l.isEmpty {
+            to.send(.failed("No problems in this file"))
+            return
+        }
+        let at = (here.line, here.column)
+        let next = if step > 0 { l.find({ p -> (p.line, p.column) > at }) ?? l[0] } else { l.reversed().find({ p -> (p.line, p.column) < at }) ?? l[l.count - 1] }
+        self.docs.show(Spot(path=s.active, line=next.line, column=next.column))
+    }
+}
+
+/// The folder of the project a file is of: the nearest one up with a `suraes.toml`, in `root`.
+public fun projectOf(path: String, root: String) -> String {
+    if !paths.isIn(path, root) {
+        return root
+    }
+    var folder = paths.folderOf(path)
+    while folder != root && paths.isIn(folder, root) {
+        if fs.exists("{folder}/suraes.toml") {
+            return folder
+        }
+        folder = paths.folderOf(folder)
+    }
+    root
+}
+
+/// The workbench: its store, and the crew that does what it asks. `folder` is what to open first, ""
+/// for the page that offers one.
+public fun crewed(work: Work, memory: Memory, compiler: String, folder: String = "") -> (Desk, Crew) {
+    let crew = Crew(docs=documents(), work=work, memory=memory, compiler=compiler)
+    let start = WorkbenchState(recent=memory.recent().filter { f -> fs.exists(f) }, textSize=memory.textSize())
+    let store = ui.store(start, reducer.reduce, { e: Effect, to -> crew.run(e, to) })
+    if !folder.isEmpty {
+        store.send(.opened(folder=folder))
+    }
+    (store, crew)
+}

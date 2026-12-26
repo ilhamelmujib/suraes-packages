@@ -117,7 +117,7 @@ plan below): done, W1 to W5.
 | suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `Field` (one line, many lines, password, keyboards) | text input | TextField / TextField / TextField, SecureField, TextEditor | done |
-| `CodeEditor` | source code: colours, line numbers, several carets, undo | (library) / (library) / (library) | done, without word wrap, a scroll bar and folding; not yet tried by hand in a window or on a phone |
+| `CodeEditor` | source code: colours, line numbers, several carets, undo | (library) / (library) / (library) | done, without word wrap, a scroll bar and folding; used by [examples/ide](../examples/ide), driven by script in its macOS window; not yet tried on a phone |
 | `PlainCheckbox` | tick box | Checkbox / Checkbox / Toggle(.checkbox) | done |
 | `Toggle` | switch | Switch / Switch / Toggle | done |
 | `PlainRadio` | one of several | Radio / RadioButton / Picker(.radioGroup) | done: `PlainRadio`, `PlainRadioGroup` |
