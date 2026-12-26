@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Runs on suraes 0.7 too.
+- `h2.Out.keepPlain(names)`: headers whose values change with every request are kept out of
+  the compression's table (used by the [push](../push/) package).
+
 ## 0.1.2
 
 - Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.

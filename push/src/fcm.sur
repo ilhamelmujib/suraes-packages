@@ -1,0 +1,189 @@
+//! Firebase Cloud Messaging (FCM), the HTTP v1 API: Android, and iPhones through Firebase.
+//! The server signs in with the key file of a service account.
+
+import std.http
+import std.json as js
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import pkg.jwt
+import pkg.jwt.{Alg, Key}
+import errors.{PushError}
+import link
+import link.{Link, Answer}
+import message
+import message.{Message}
+import many
+
+public const FIREBASE = "https://fcm.googleapis.com"
+const SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+const GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+/// A pass is not used in its last minutes.
+const SPARE = 300.0
+/// How long to wait when Google does not say: after "too many", and after a failure.
+const TOO_MANY = 60.0
+const AWAY = 10.0
+
+/// The parts of the key file that are needed.
+@derive(Json)
+struct Account {
+    @json("project_id") project: String
+    @json("client_email") email: String
+    @json("private_key") key: String
+    @json("token_uri") tokens: String
+}
+
+@derive(Json)
+struct Claims {
+    iss: String
+    @json("scope") use: String
+    aud: String
+    iat: Int
+    exp: Int
+}
+
+@derive(Json)
+struct Granted {
+    @json("access_token") token: String
+    @json("expires_in") seconds: Int
+}
+
+struct Pass {
+    token: String = ""
+    until: Double = 0.0
+}
+
+/// A client for one Firebase project. Every task may use it at once.
+public class Fcm {
+    let account: Account
+    let key: Key
+    let timeout: Double
+    let link: Link
+    pass: Mutex[Pass] = Mutex(Pass())
+
+    /// The pass this server shows, fetched by one task while the others wait for it.
+    fun token() -> Result[String, PushError] {
+        pass.with { inout p ->
+            let now = time.now()
+            if p.until > now {
+                return ok(p.token)
+            }
+            let at = Int(now)
+            let signed = jwt.sign(Claims(iss=account.email, use=SCOPE, aud=account.tokens, iat=at, exp=at + 3600), key, Alg.rs256).mapErr { e -> PushError.config(e.message()) }?
+            let r = http.post(account.tokens, "grant_type={url.percentEncode(GRANT)}&assertion={signed}", headers=["Content-Type": "application/x-www-form-urlencoded"], timeout=timeout)
+                .mapErr { e -> PushError.network("{account.tokens}: {e.message()}") }?
+            let text = r.text().ok() ?? ""
+            if r.status == 429 || r.status >= 500 {
+                return err(PushError.busy(AWAY, "no pass for this server: status {r.status}"))
+            }
+            if !r.isSuccess() {
+                return err(PushError.auth("no pass for this server ({r.status}): {text}"))
+            }
+            let g = js.decode[Granted](text).mapErr { e -> PushError.auth("no pass for this server: {e.message()}") }?
+            p = Pass(token=g.token, until=now + Double(g.seconds) - SPARE)
+            ok(g.token)
+        }
+    }
+
+    fun call(method: String, path: String, body: String) -> Result[Answer, PushError] {
+        var a = Answer()
+        for _ in 0..<2 {
+            let t = token()?
+            a = link.request(method, path, [("authorization", "Bearer {t}"), ("content-type", "application/json")], body.bytes(), timeout)?
+            if a.status != 401 {
+                break
+            }
+            // the pass was taken back: once more with a new one
+            pass.with { inout p ->
+                if p.token == t {
+                    p = Pass()
+                }
+            }
+        }
+        ok(a)
+    }
+
+    fun sendTo(to: (String, String), m: Message) -> Result[String, PushError] {
+        let body = message.firebaseBody(m, to, time.now())
+        let a = call("POST", "/v1/projects/{account.project}/messages:send", body)?
+        if a.status != 200 {
+            return err(failure(a))
+        }
+        let v = js.decode[js.Value](a.text()).ok() ?? js.Value.null
+        ok(if let some(n) = v.get("name") { n.asStr() ?? "" } else { "" })
+    }
+
+    /// Sends `m` to the device `token` and returns the name Firebase gave the message.
+    public fun send(token: String, m: Message) -> Result[String, PushError] = sendTo(("token", token), m)
+
+    /// Sends `m` to many devices, `parallel` at once; the results in the order of `tokens`.
+    public fun sendAll(tokens: [String], m: Message, parallel: Int = 200) -> [Result[String, PushError]] = many.each(tokens, parallel, { t -> self.send(t, m) })
+
+    /// Sends `m` to every device that follows `topic`.
+    public fun sendToTopic(topic: String, m: Message) -> Result[String, PushError] = sendTo(("topic", topic), m)
+
+    /// Sends `m` to the devices whose topics fit, as `'news' in topics && !('quiet' in topics)`.
+    public fun sendToCondition(condition: String, m: Message) -> Result[String, PushError] = sendTo(("condition", condition), m)
+
+    /// Lets the device `token` follow `topic`; one that does already is no error.
+    public fun follow(token: String, topic: String) -> Result[(), PushError] {
+        let a = call("POST", "{topicsOf(token)}?topicName={url.percentEncode(topic)}", "{{}}")?
+        if a.status == 200 || a.status == 409 { ok(()) } else { err(failure(a)) }
+    }
+
+    /// Ends what [follow] began.
+    public fun unfollow(token: String, topic: String) -> Result[(), PushError] {
+        let a = call("DELETE", "{topicsOf(token)}/{url.percentEncode(topic)}", "")?
+        if a.status == 200 { ok(()) } else { err(failure(a)) }
+    }
+
+    fun topicsOf(token: String) -> String = "/v1/projects/{account.project}/registrations/{url.percentEncode(token)}/topicSubscriptions"
+
+    /// Ends the connections; the client cannot send after it.
+    public fun close() {
+        link.close()
+    }
+}
+
+/// What an answer other than 200 means.
+fun failure(a: Answer) -> PushError {
+    let v = js.decode[js.Value](a.text()).ok() ?? js.Value.null
+    let e = v.get("error") ?? js.Value.null
+    var code = if let some(s) = e.get("status") { s.asStr() ?? "" } else { "" }
+    let said = if let some(s) = e.get("message") { s.asStr() ?? "" } else { "" }
+    if let some(ds) = e.get("details") {
+        for d in ds.asList() ?? [] {
+            if let some(c) = d.get("errorCode") {
+                code = c.asStr() ?? code
+            }
+        }
+    }
+    let why = if said.isEmpty { code } else { "{code}: {said}" }
+    let wait = a.header("retry-after").parseInt().ok()
+    if code == "UNREGISTERED" {
+        return PushError.unregistered(0.0)
+    }
+    if code == "SENDER_ID_MISMATCH" {
+        return PushError.badToken(why)
+    }
+    if a.status == 429 {
+        return PushError.busy(Double(wait ?? Int(TOO_MANY)), why)
+    }
+    if a.status >= 500 {
+        return PushError.busy(Double(wait ?? Int(AWAY)), if why.isEmpty { "status {a.status}" } else { why })
+    }
+    if a.status == 401 || a.status == 403 {
+        return PushError.auth(why)
+    }
+    PushError.rejected(a.status, why)
+}
+
+/// A client with the key file of a service account: `account` is its text (JSON), which
+/// Firebase's console makes under "Service accounts". Nothing is sent before the first message.
+/// `roots`: certificates to trust instead of the system's.
+public fun fcm(account: String, address: String = FIREBASE, connections: Int = 1, timeout: Double = 30.0, roots: [x509.Cert] = []) -> Result[Fcm, PushError] {
+    let a = js.decode[Account](account).mapErr { e -> PushError.config("the key file: {e.message()}") }?
+    let key = Key.fromPem(a.key).mapErr { e -> PushError.config("the key: {e.message()}") }?
+    ok(Fcm(account=a, key=key, timeout=timeout, link=link.link(address, connections, roots)?))
+}

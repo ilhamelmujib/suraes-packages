@@ -1,0 +1,146 @@
+//! Apple Push Notification service (APNs), spoken to directly: HTTP/2, and a token signed
+//! with the key from Apple's developer pages.
+
+import std.json as js
+import std.task.{Mutex}
+import std.time
+import std.uuid
+import std.x509
+import pkg.jwt
+import pkg.jwt.{Alg, Key}
+import errors.{PushError}
+import link
+import link.{Link, Answer}
+import message
+import message.{Message}
+import many
+
+/// The server for apps from the App Store and TestFlight.
+public const PRODUCTION = "https://api.push.apple.com"
+/// The server for apps that Xcode put on the device.
+public const SANDBOX = "https://api.sandbox.push.apple.com"
+/// Apple takes a token for an hour, and a new one at most every 20 minutes.
+const TOKEN_AGE = 3000.0
+const TOKEN_LEAST = 1260.0
+/// How long to wait after a 5xx, as Apple asks.
+const AWAY = 900.0
+
+struct Pass {
+    token: String = ""
+    made: Double = 0.0
+}
+
+@derive(Json)
+struct Claims {
+    iss: String
+    iat: Int
+}
+
+/// A client for one app. Every task may use it at once.
+public class Apns {
+    let key: Key
+    let keyId: String
+    let team: String
+    let topic: String
+    let timeout: Double
+    let link: Link
+    pass: Mutex[Pass] = Mutex(Pass())
+
+    /// The token this server shows; a new one when it is `old` seconds old.
+    fun token(old: Double) -> Result[String, PushError] {
+        let now = time.now()
+        pass.with { inout p ->
+            if p.token.isEmpty || now - p.made >= old {
+                let t = jwt.sign(Claims(iss=team, iat=Int(now)), key, Alg.es256, kid=keyId, typ="").mapErr { e -> PushError.config(e.message()) }?
+                p = Pass(token=t, made=now)
+            }
+            ok(p.token)
+        }
+    }
+
+    /// Sends `m` to the device `token` (hexadecimal, as the app got it) and returns the id
+    /// Apple knows it by.
+    public fun send(token: String, m: Message) -> Result[String, PushError] {
+        if token.isEmpty || token.count > 512 || !token.bytes().all { b -> (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) } {
+            return err(PushError.badToken("not a device token of Apple (hexadecimal digits)"))
+        }
+        let body = message.applePayload(m).bytes()
+        if body.count > message.MOST {
+            return err(PushError.tooLarge(body.count))
+        }
+        // the same id each time this message is tried
+        let id = uuid.v4().toString()
+        var rest = message.appleHeaders(m, time.now())
+        rest.append(("apns-topic", topic))
+        rest.append(("apns-id", id))
+        var a = Answer()
+        for old in [TOKEN_AGE, TOKEN_LEAST] {
+            var headers = [("authorization", "bearer {self.token(old)?}")]
+            headers.addAll(rest)
+            a = link.request("POST", "/3/device/{token}", headers, body, timeout)?
+            // (a clock that is behind: once more with a new token, if there may be one)
+            if a.status != 403 || reasonOf(a).0 != "ExpiredProviderToken" {
+                break
+            }
+        }
+        if a.status == 200 {
+            let given = a.header("apns-id")
+            return ok(if given.isEmpty { id } else { given })
+        }
+        err(failure(a, body.count))
+    }
+
+    /// Sends `m` to many devices, `parallel` at once; the results in the order of `tokens`.
+    public fun sendAll(tokens: [String], m: Message, parallel: Int = 200) -> [Result[String, PushError]] = many.each(tokens, parallel, { t -> self.send(t, m) })
+
+    /// Ends the connections; the client cannot send after it.
+    public fun close() {
+        link.close()
+    }
+}
+
+/// The reason Apple gives, and since when a token is not good (seconds, or 0).
+fun reasonOf(a: Answer) -> (String, Double) {
+    let v = js.decode[js.Value](a.text()).ok() ?? js.Value.null
+    let at = if let some(t) = v.get("timestamp") { t.asDouble() ?? 0.0 } else { 0.0 }
+    let why = if let some(r) = v.get("reason") { r.asStr() ?? "" } else { "" }
+    (why, at / 1000.0)
+}
+
+/// What an answer other than 200 means.
+fun failure(a: Answer, size: Int) -> PushError {
+    let (why, at) = reasonOf(a)
+    if a.status == 410 {
+        return PushError.unregistered(at)
+    }
+    if a.status == 413 {
+        return PushError.tooLarge(size)
+    }
+    if why == "BadDeviceToken" || why == "DeviceTokenNotForTopic" {
+        return PushError.badToken(why)
+    }
+    if a.status == 403 {
+        return PushError.auth(why)
+    }
+    if a.status == 429 {
+        // too many to one device, or too many tokens of this server's key
+        return PushError.busy(if why == "TooManyProviderTokenUpdates" { TOKEN_LEAST } else { 60.0 }, why)
+    }
+    if a.status >= 500 {
+        return PushError.busy(AWAY, if why.isEmpty { "status {a.status}" } else { why })
+    }
+    PushError.rejected(a.status, why)
+}
+
+/// A client for the app `topic` (its bundle id). `key` is the text of the `.p8` file, `keyId`
+/// its ten characters, `team` the ten of the developer account. `address`: [PRODUCTION], or
+/// [SANDBOX] for an app that Xcode put on the device. No connection is made before the first
+/// message. `roots`: certificates to trust instead of the system's.
+public fun apns(key: String, keyId: String, team: String, topic: String, address: String = PRODUCTION, connections: Int = 1, timeout: Double = 30.0, roots: [x509.Cert] = []) -> Result[Apns, PushError] {
+    let k = Key.fromPem(key).mapErr { e -> PushError.config("the key: {e.message()}") }?
+    k.check(Alg.es256, true).mapErr { e -> PushError.config("the key: {e.message()}") }?
+    if keyId.isEmpty || team.isEmpty || topic.isEmpty {
+        return err(PushError.config("keyId, team and topic are needed"))
+    }
+    ok(Apns(key=k, keyId=keyId, team=team, topic=topic, timeout=timeout, link=link.link(address, connections, roots)?))
+}

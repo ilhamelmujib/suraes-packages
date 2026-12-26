@@ -1,0 +1,566 @@
+// Both clients against servers of our own that speak HTTP/2 as Apple and Google do: the
+// headers and bodies they get, what each answer means, and connections that end.
+import lib as push
+import lib.{Message, PushError}
+import message
+import std.json as js
+import std.net
+import std.task
+import std.task.{Mutex, Atomic}
+import std.time
+import pkg.grpc.h2
+import pkg.grpc.hpack
+import pkg.jwt
+
+/// A request as the server got it.
+struct Got {
+    method: String = ""
+    path: String = ""
+    headers: [String: String] = [:]
+    body: String = ""
+    conn: Int = 0
+
+    fun json() -> js.Value = js.decode[js.Value](body).unwrap()
+}
+
+/// What the server does with a request: an answer (after a while), or something worse.
+enum Act {
+    answer(Int, String, [(String, String)])
+    slow(Double)
+    /// GOAWAY that leaves this request out, then the end
+    goaway
+    reset(Int)
+    /// the connection breaks without a word
+    cut
+    silence
+}
+
+class Server {
+    let listener: net.Listener
+    let most: Int
+    /// Apple takes one request until the first one was good, then so many
+    let later: Int
+    let act: (Got, Int) -> Act
+    got: Mutex[[Got]] = Mutex([])
+    conns: Atomic[Int] = Atomic(0)
+    open: Atomic[Int] = Atomic(0)
+    peak: Atomic[Int] = Atomic(0)
+    live: Mutex[[net.Conn]] = Mutex([])
+    done: Atomic[Bool] = Atomic(false)
+    tasks: Atomic[Int] = Atomic(1)
+
+    /// Runs `f` as a task that [stop] waits for.
+    fun start(take f: () -> ()) {
+        let _ = tasks.add(1)
+        let _ = task.spawnDetached {
+            f()
+            let _ = self.tasks.add(-1)
+        }
+    }
+
+    fun address() -> String = "http://{listener.address}"
+
+    fun run() {
+        loop {
+            let c = when listener.accept() {
+                ok(x) -> x
+                err(_) -> return
+            }
+            if done.load() {
+                c.close()
+                return
+            }
+            let id = conns.add(1) + 1
+            live.with { inout l -> l.append(c) }
+            start({ self.serve(c, id) })
+        }
+    }
+
+    fun stop() {
+        done.store(true)
+        if let ok(c) = net.connect(listener.address) {
+            c.close()
+        }
+        for c in live.get() {
+            c.shutdown()
+        }
+        while tasks.load() > 0 {
+            time.sleep(0.001)
+        }
+        listener.close()
+    }
+
+    fun answer(out: h2.Out, id: Int, status: Int, body: String, extra: [(String, String)]) {
+        var hs = [(":status", "{status}")]
+        hs.addAll(extra)
+        if body.isEmpty {
+            out.headers(id, hs, true)
+        } else {
+            out.headers(id, hs, false)
+            let _ = out.data(id, body.bytes(), true)
+        }
+    }
+
+    fun handle(out: h2.Out, conn: net.Conn, id: Int, g: Got, number: Int) {
+        when act(g, number) {
+            .answer(s, b, hs) -> {
+                if s == 200 && later != most {
+                    var b2: [UInt8] = []
+                    h2.putSettings(&b2, [(h2.S_MAX_CONCURRENT_STREAMS, later)])
+                    out.raw(b2)
+                }
+                answer(out, id, s, b, hs)
+            }
+            .slow(t) -> {
+                time.sleep(t)
+                answer(out, id, 200, "", [])
+            }
+            .goaway -> {
+                var b: [UInt8] = []
+                h2.putHeader(&b, 8 + 21, h2.GOAWAY, 0, 0)
+                h2.put32(&b, id - 2)
+                h2.put32(&b, 0)
+                b.addAll("\{\"reason\":\"Shutdown\"\}".bytes()[:21])
+                out.raw(b)
+            }
+            .reset(code) -> {
+                var b: [UInt8] = []
+                h2.putRst(&b, id, code)
+                out.raw(b)
+            }
+            .cut -> conn.shutdown()
+            .silence -> {}
+        }
+        let _ = open.add(-1)
+    }
+
+    fun serve(conn: net.Conn, connId: Int) {
+        let wire = h2.plain(conn)
+        let out = h2.Out(conn=wire)
+        var hello: [UInt8] = []
+        while hello.count < 24 {
+            if (conn.readInto(&hello, max=24 - hello.count).ok() ?? 0) == 0 {
+                return
+            }
+        }
+        assertEq(hello, h2.PREFACE)
+        var first: [UInt8] = []
+        h2.putSettings(&first, [(h2.S_MAX_CONCURRENT_STREAMS, most)])
+        out.raw(first)
+        let rd = h2.FrameReader(conn=wire)
+        let dec = hpack.Decoder()
+        var parts: [Int: Got] = [:]
+        loop {
+            if !rd.ready() {
+                if !rd.fill() {
+                    break
+                }
+                continue
+            }
+            let fr = rd.next() else { break }
+            if fr.kind == h2.HEADERS {
+                var g = Got(conn=connId)
+                for (n, v) in dec.decode(rd.buf[fr.from:fr.to]).unwrap() {
+                    if n == ":method" {
+                        g.method = v
+                    } else if n == ":path" {
+                        g.path = v
+                    } else {
+                        g.headers[n] = v
+                    }
+                }
+                parts[fr.stream] = g
+                out.openStream(fr.stream)
+                let now = open.add(1) + 1
+                if now > peak.load() {
+                    peak.store(now)
+                }
+            } else if fr.kind == h2.DATA {
+                if let some(had) = parts.remove(fr.stream) {
+                    var g = had
+                    g.body += net.text(rd.buf[fr.from:fr.to]) ?? ""
+                    if (fr.flags & h2.END_STREAM) == 0 {
+                        parts[fr.stream] = g
+                        continue
+                    }
+                    let number = got.with { inout l ->
+                        l.append(g)
+                        l.count
+                    }
+                    let whole = g
+                    let id = fr.stream
+                    start({ self.handle(out, conn, id, whole, number) })
+                }
+            }
+        }
+        out.close()
+        wire.close()
+    }
+}
+
+fun serving(most: Int = 100, later: Int = 100, take act: (Got, Int) -> Act) -> Server {
+    let s = Server(listener=net.listen("127.0.0.1:0").unwrap(), most=most, later=later, act=act)
+    let _ = task.spawnDetached {
+        s.run()
+        let _ = s.tasks.add(-1)
+    }
+    s
+}
+
+fun good(id: String = "") -> Act = Act.answer(200, "", if id.isEmpty { [] } else { [("apns-id", id)] })
+
+const PHONE = "00fc13adff785122b4ad28809a3420982341241421348097878e577c991de8f0"
+
+fun apple(s: Server, timeout: Double = 5.0, connections: Int = 1) -> push.Apns {
+    let key = jwt.generateEc().unwrap().toPem(includePrivate=true).unwrap()
+    push.apns(key=key, keyId="ABC1234567", team="DEF7654321", topic="com.example.app", address=s.address(), timeout=timeout, connections=connections).unwrap()
+}
+
+@test
+fun whatAppleGets() {
+    let s = serving { _, _ -> good("eabeae54-14a8-11e5-b60b-1697f925ec7b") }
+    let p = apple(s)
+    let long = "a group with a name of far more than sixty-four bytes, which Apple does not take"
+    let id = p.send(PHONE, Message(title="Budi", subtitle="Klaten", body="See you at \"nine\"?", data=["chat": "42", "aps": "no"], sound="default", badge=some(3), group=long, thread="t1", action="REPLY", image="https://example.com/a.jpg", ttl=some(3600.0), aps=["interruption-level": js.Value.str("time-sensitive")]))
+    assertEq(id.unwrap(), "eabeae54-14a8-11e5-b60b-1697f925ec7b")
+    let g = s.got.get()[0]
+    assertEq(g.method, "POST")
+    assertEq(g.path, "/3/device/{PHONE}")
+    assertEq(g.headers.get("apns-topic"), some("com.example.app"))
+    assertEq(g.headers.get("apns-push-type"), some("alert"))
+    assertEq(g.headers.get("apns-priority"), some("10"))
+    assertEq((g.headers.get("apns-id") ?? "").count, 36)
+    let until = (g.headers.get("apns-expiration") ?? "").parseInt().unwrap()
+    assert((Double(until) - time.now() - 3600.0).abs() < 5.0, "an hour from now")
+    assertEq((g.headers.get("apns-collapse-id") ?? "").count, 64)
+    // whole numbers, as Apple asks
+    assert(g.body.contains("\"badge\":3,") || g.body.contains("\"badge\":3\}"), g.body)
+    let v = g.json()
+    let aps = v.get("aps") ?? js.Value.null
+    let alert = aps.get("alert") ?? js.Value.null
+    assertEq(alert.get("title"), some(js.Value.str("Budi")))
+    assertEq(alert.get("subtitle"), some(js.Value.str("Klaten")))
+    assertEq(alert.get("body"), some(js.Value.str("See you at \"nine\"?")))
+    assertEq(aps.get("badge"), some(js.Value.num(3.0)))
+    assertEq(aps.get("thread-id"), some(js.Value.str("t1")))
+    assertEq(aps.get("category"), some(js.Value.str("REPLY")))
+    assertEq(aps.get("mutable-content"), some(js.Value.num(1.0)))
+    assertEq(aps.get("interruption-level"), some(js.Value.str("time-sensitive")))
+    assertEq(aps.get("content-available"), nil)
+    assertEq(v.get("chat"), some(js.Value.str("42")))
+    assertEq(v.get("image"), some(js.Value.str("https://example.com/a.jpg")))
+    // the token: signed with ES256, with the key's id and the team
+    let bearer = g.headers.get("authorization") ?? ""
+    assert(bearer.startsWith("bearer "))
+    let t = jwt.peek(bearer[7:]).unwrap()
+    assertEq(t.header.alg, "ES256")
+    assertEq(t.header.kid, "ABC1234567")
+
+    // a silent one: in the background, never urgent, no texts; the same token again
+    p.send(PHONE, Message(data=["sync": "1"], ttl=some(0.0))).unwrap()
+    let q = s.got.get()[1]
+    assertEq(q.headers.get("apns-push-type"), some("background"))
+    assertEq(q.headers.get("apns-priority"), some("5"))
+    assertEq(q.headers.get("apns-expiration"), some("0"))
+    assertEq(q.headers.get("authorization"), some(bearer))
+    assertEq(q.json().get("aps"), some(js.Value.obj(["content-available": js.Value.num(1.0)])))
+    assertEq(s.conns.load(), 1)
+
+    // not sent at all
+    when p.send("../../other", Message(title="x")) {
+        .err(.badToken(_)) -> {}
+        else -> assert(false, "a token that is no token")
+    }
+    when p.send(PHONE, Message(title="x", body="y".repeat(5000))) {
+        .err(.tooLarge(n)) -> assert(n > 5000)
+        else -> assert(false, "a message that is too large")
+    }
+    assertEq(s.got.get().count, 2)
+    p.close()
+    s.stop()
+}
+
+@test
+fun whatAppleAnswers() {
+    let answers = [(410, "Unregistered"), (410, "ExpiredToken"), (400, "BadDeviceToken"), (400, "DeviceTokenNotForTopic"), (403, "InvalidProviderToken"), (429, "TooManyRequests"), (503, "ServiceUnavailable"), (413, "PayloadTooLarge"), (400, "BadTopic")]
+    let s = serving { _, n ->
+        let (status, why) = answers[n - 1]
+        Act.answer(status, "\{\"reason\":\"{why}\"{if status == 410 { ",\"timestamp\":1700000000123" } else { "" }}\}", [])
+    }
+    let p = apple(s)
+    var errs: [PushError] = []
+    for _ in answers {
+        when p.send(PHONE, Message(title="x")) {
+            .ok(_) -> assert(false, "no error")
+            .err(e) -> errs.append(e)
+        }
+    }
+    when errs[0] {
+        .unregistered(at) -> assertEq(at, 1700000000.123)
+        else -> assert(false, "gone")
+    }
+    // only a device that is gone is a reason to delete the token
+    assertEq(errs.map { e -> e.isDead() }, [true, true, false, false, false, false, false, false, false])
+    assertEq(errs.map { e -> e.retryAfter() }, [nil, nil, nil, nil, nil, some(60.0), some(900.0), nil, nil])
+    let kinds = errs.map { e ->
+        when e {
+            .unregistered(_) -> "dead"
+            .badToken(r) -> r
+            .auth(r) -> "auth {r}"
+            .busy(_, r) -> "busy {r}"
+            .tooLarge(_) -> "large"
+            .rejected(s, r) -> "{s} {r}"
+            else -> "?"
+        }
+    }
+    assertEq(kinds, ["dead", "dead", "BadDeviceToken", "DeviceTokenNotForTopic", "auth InvalidProviderToken", "busy TooManyRequests", "busy ServiceUnavailable", "large", "400 BadTopic"])
+    p.close()
+    s.stop()
+}
+
+@test
+fun manyAtOnceAsTheServerAllows() {
+    // one until the first was good, then twenty
+    let s = serving(most=1, later=20) { g, _ ->
+        if g.path.endsWith("7") { Act.answer(410, "\{\"reason\":\"Unregistered\"\}", []) } else { good() }
+    }
+    let p = apple(s)
+    var tokens: [String] = []
+    for i in 0..<1000 {
+        tokens.append("ab{100000 + i}")
+    }
+    let rs = p.sendAll(tokens, Message(title="All"), parallel=100)
+    assertEq(rs.count, 1000)
+    for (i, r) in rs.enumerate() {
+        assertEq(r.isOk(), i % 10 != 7)
+    }
+    assertEq(s.got.get().count, 1000)
+    assertEq(s.conns.load(), 1)
+    assert(s.peak.load() <= 20, "at most 20 at once, there were {s.peak.load()}")
+    assert(s.peak.load() > 1, "more than one at once")
+    assertEq(p.sendAll([], Message(title="none")).count, 0)
+    p.close()
+    s.stop()
+}
+
+@test
+fun connectionsThatEnd() {
+    // the third request is left out by a GOAWAY, the fifth stream is refused: both go again
+    let s = serving { _, n ->
+        when n {
+            3 -> Act.goaway
+            6 -> Act.reset(h2.REFUSED_STREAM)
+            9 -> Act.cut
+            11 -> Act.reset(h2.INTERNAL_ERROR)
+            else -> good()
+        }
+    }
+    let p = apple(s)
+    for i in 0..<6 {
+        assert(p.send(PHONE, Message(title="{i}")).isOk(), "message {i}")
+    }
+    // the connection was made again once, after the GOAWAY
+    assertEq(s.conns.load(), 2)
+    // one that broke may have been sent: that is for the caller to decide
+    when p.send(PHONE, Message(title="cut")) {
+        .ok(_) -> {}
+        .err(_) -> {}
+    }
+    var bad = 0
+    for i in 0..<4 {
+        if let err(e) = p.send(PHONE, Message(title="after {i}")) {
+            bad += 1
+            assertEq(e.retryAfter(), some(10.0))
+        }
+    }
+    assert(bad <= 2, "{bad} failed")
+    assert(p.send(PHONE, Message(title="last")).isOk())
+    p.close()
+    assert(p.send(PHONE, Message(title="closed")).isErr())
+    s.stop()
+}
+
+@test
+fun noAnswerInTime() {
+    let s = serving { _, n -> if n == 1 { Act.silence } else { good() } }
+    let p = apple(s, timeout=0.3)
+    let t0 = time.now()
+    when p.send(PHONE, Message(title="x")) {
+        .err(.timeout) -> {}
+        else -> assert(false, "a timeout")
+    }
+    assert(time.now() - t0 < 1.5)
+    assert(p.send(PHONE, Message(title="y")).isOk())
+    p.close()
+    s.stop()
+    // nobody there
+    let q = push.apns(key=jwt.generateEc().unwrap().toPem(includePrivate=true).unwrap(), keyId="A", team="B", topic="c", address="http://127.0.0.1:1", timeout=1.0).unwrap()
+    when q.send(PHONE, Message(title="x")) {
+        .err(.network(_)) -> {}
+        else -> assert(false, "no connection")
+    }
+}
+
+/// Google's address for passes: gives `pass-1`, `pass-2`, …
+class Passes {
+    let listener: net.Listener
+    given: Atomic[Int] = Atomic(0)
+    done: Atomic[Bool] = Atomic(false)
+    ended: Atomic[Bool] = Atomic(false)
+    asked: Mutex[String] = Mutex("")
+
+    fun run() {
+        loop {
+            let c = when listener.accept() {
+                ok(x) -> x
+                err(_) -> return
+            }
+            if done.load() {
+                c.close()
+                return
+            }
+            var b: [UInt8] = []
+            while !(net.text(b) ?? "").contains("assertion=") || (net.text(b) ?? "").count < 400 {
+                if (c.readInto(&b).ok() ?? 0) == 0 {
+                    break
+                }
+            }
+            asked.with { inout a -> a = net.text(b) ?? "" }
+            let body = "\{\"access_token\":\"pass-{given.add(1) + 1}\",\"expires_in\":3599,\"token_type\":\"Bearer\"\}"
+            let _ = c.writeText("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.count}\r\nConnection: close\r\n\r\n{body}")
+            c.close()
+        }
+    }
+
+    fun stop() {
+        done.store(true)
+        if let ok(c) = net.connect(listener.address) {
+            c.close()
+        }
+        while !ended.load() {
+            time.sleep(0.001)
+        }
+        listener.close()
+    }
+}
+
+fun google(s: Server) -> (push.Fcm, Passes) {
+    let ps = Passes(listener=net.listen("127.0.0.1:0").unwrap())
+    let _ = task.spawnDetached {
+        ps.run()
+        ps.ended.store(true)
+    }
+    let key = jwt.generateRsa().unwrap().toPem(includePrivate=true).unwrap()
+    let account = js.encode(js.Value.obj(["type": js.Value.str("service_account"), "project_id": js.Value.str("demo"), "client_email": js.Value.str("push@demo.example"), "private_key": js.Value.str(key), "token_uri": js.Value.str("http://{ps.listener.address}/token")]))
+    (push.fcm(account, address=s.address(), timeout=5.0).unwrap(), ps)
+}
+
+@test
+fun whatFirebaseGets() {
+    let s = serving { g, n ->
+        if n == 3 {
+            // the pass was taken back
+            return Act.answer(401, "\{\"error\":\{\"code\":401,\"status\":\"UNAUTHENTICATED\",\"message\":\"no\"\}\}", [])
+        }
+        if g.path.contains("topicSubscriptions") {
+            return Act.answer(if n == 6 { 409 } else { 200 }, "\{\}", [])
+        }
+        Act.answer(200, "\{\"name\":\"projects/demo/messages/{n}\"\}", [])
+    }
+    let (p, ps) = google(s)
+    let id = p.send("a:token", Message(title="Budi", body="Hi", data=["chat": "42"], group="chat-42", channel="chats", sound="default", ttl=some(60.0), badge=some(2)))
+    assertEq(id.unwrap(), "projects/demo/messages/1")
+    let g = s.got.get()[0]
+    assertEq(g.method, "POST")
+    assertEq(g.path, "/v1/projects/demo/messages:send")
+    assertEq(g.headers.get("authorization"), some("Bearer pass-1"))
+    let m = g.json().get("message") ?? js.Value.null
+    assertEq(m.get("token"), some(js.Value.str("a:token")))
+    assertEq(m.get("data"), some(js.Value.obj(["chat": js.Value.str("42")])))
+    assertEq(m.get("notification"), some(js.Value.obj(["title": js.Value.str("Budi"), "body": js.Value.str("Hi")])))
+    let droid = m.get("android") ?? js.Value.null
+    assertEq(droid.get("priority"), some(js.Value.str("HIGH")))
+    assertEq(droid.get("ttl"), some(js.Value.str("60s")))
+    assertEq(droid.get("collapse_key"), some(js.Value.str("chat-42")))
+    let n = droid.get("notification") ?? js.Value.null
+    assertEq(n.get("tag"), some(js.Value.str("chat-42")))
+    assertEq(n.get("channel_id"), some(js.Value.str("chats")))
+    assertEq(n.get("notification_count"), some(js.Value.num(2.0)))
+    let apns = m.get("apns") ?? js.Value.null
+    let heads = apns.get("headers") ?? js.Value.null
+    assertEq(heads.get("apns-collapse-id"), some(js.Value.str("chat-42")))
+    // the pass was asked for with a signed text
+    let asked = ps.asked.get()
+    assert(asked.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=ey"), asked)
+
+    // a silent one to a topic; then a pass that was taken back, and a condition
+    p.sendToTopic("news", Message(data=["a": "b"])).unwrap()
+    let q = s.got.get()[1].json().get("message") ?? js.Value.null
+    assertEq(q.get("topic"), some(js.Value.str("news")))
+    assertEq(q.get("notification"), nil)
+    p.sendToCondition("'a' in topics", Message(title="x")).unwrap()
+    assertEq(s.got.get()[3].headers.get("authorization"), some("Bearer pass-2"))
+    assertEq(ps.given.load(), 2)
+
+    // following a topic: once, and once more
+    p.follow("a:token", "news today").unwrap()
+    p.follow("a:token", "news today").unwrap()
+    p.unfollow("a:token", "news today").unwrap()
+    let l = s.got.get()
+    assertEq(l[4].method + " " + l[4].path, "POST /v1/projects/demo/registrations/a%3Atoken/topicSubscriptions?topicName=news%20today")
+    assertEq(l[4].body, "\{\}")
+    assertEq(l[6].method + " " + l[6].path, "DELETE /v1/projects/demo/registrations/a%3Atoken/topicSubscriptions/news%20today")
+    p.close()
+    ps.stop()
+    s.stop()
+}
+
+@test
+fun whatFirebaseAnswers() {
+    fun body(code: Int, status: String, error: String) -> String = "\{\"error\":\{\"code\":{code},\"message\":\"said\",\"status\":\"{status}\",\"details\":[\{\"@type\":\"type.googleapis.com/google.firebase.fcm.v1.FcmError\",\"errorCode\":\"{error}\"\}]\}\}"
+    let answers = [
+        Act.answer(404, body(404, "NOT_FOUND", "UNREGISTERED"), []),
+        Act.answer(403, body(403, "PERMISSION_DENIED", "SENDER_ID_MISMATCH"), []),
+        Act.answer(429, body(429, "RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED"), []),
+        Act.answer(503, body(503, "UNAVAILABLE", "UNAVAILABLE"), [("retry-after", "17")]),
+        Act.answer(400, body(400, "INVALID_ARGUMENT", "INVALID_ARGUMENT"), []),
+        Act.answer(502, "<html>", []),
+    ]
+    let s = serving { _, n -> answers[n - 1] }
+    let (p, ps) = google(s)
+    var errs: [PushError] = []
+    for _ in answers {
+        if let err(e) = p.send("t", Message(title="x")) {
+            errs.append(e)
+        }
+    }
+    assertEq(errs.map { e -> e.isDead() }, [true, false, false, false, false, false])
+    assertEq(errs.map { e -> e.retryAfter() }, [nil, nil, some(60.0), some(17.0), nil, some(10.0)])
+    assertEq(errs[4].message(), "push: refused (400): INVALID_ARGUMENT: said")
+    p.close()
+    ps.stop()
+    s.stop()
+}
+
+@test
+fun settingsThatCannotWork() {
+    let rsa = jwt.generateRsa().unwrap().toPem(includePrivate=true).unwrap()
+    let ec = jwt.generateEc().unwrap()
+    let pem = ec.toPem(includePrivate=true).unwrap()
+    let bad = [
+        push.apns(key="no key", keyId="A", team="B", topic="c"),
+        push.apns(key=rsa, keyId="A", team="B", topic="c"),
+        push.apns(key=ec.toPem().unwrap(), keyId="A", team="B", topic="c"),
+        push.apns(key=pem, keyId="", team="B", topic="c"),
+        push.apns(key=pem, keyId="A", team="B", topic="c", address="api.push.apple.com"),
+        push.apns(key=pem, keyId="A", team="B", topic="c", connections=0),
+    ]
+    for (i, r) in bad.enumerate() {
+        when r {
+            .err(.config(_)) -> {}
+            else -> assert(false, "setting {i}")
+        }
+    }
+    assert(push.fcm("no json").isErr())
+    assert(push.fcm("\{\"project_id\":\"p\",\"client_email\":\"e\",\"private_key\":\"k\",\"token_uri\":\"t\"\}").isErr())
+}

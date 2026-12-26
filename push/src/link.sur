@@ -1,0 +1,435 @@
+//! Requests over HTTP/2, many at once on one connection, as both services want them: the
+//! frames and the header compression are those of the `grpc` package.
+
+import std.net
+import std.task
+import std.task.{Mutex, Atomic, Channel}
+import std.time
+import std.tls
+import std.x509
+import pkg.grpc.h2
+import pkg.grpc.h2.{Out, Wire, FrameReader}
+import pkg.grpc.hpack
+import errors.{PushError}
+
+/// How many requests may be open on a connection whose server sets no limit.
+const OPEN_MOST = 100
+/// How often a request that the server did not look at is sent again.
+const TRIES = 4
+/// The most bytes of an answer that are kept.
+const ANSWER_MOST = 65536
+
+public struct Answer {
+    public status: Int = 0
+    public headers: [(String, String)] = []
+    public body: [UInt8] = []
+
+    public fun header(name: String) -> String {
+        for (n, v) in headers {
+            if n == name {
+                return v
+            }
+        }
+        ""
+    }
+
+    public fun text() -> String = net.text(body) ?? ""
+}
+
+/// How a request ended without an answer.
+enum Lost {
+    /// the server did not look at it: it can be sent again
+    refused(String)
+    /// nobody knows what became of it
+    broken(String)
+    timeout
+}
+
+struct Slots {
+    /// how many requests may be open: one until the server has said
+    most: Int = 1
+    open: Int = 0
+    /// who waits for a place, each with a number
+    waiting: [(Int, Channel[Bool])] = []
+    next: Int = 0
+}
+
+/// One connection.
+class Conn {
+    let out: Out
+    let authority: String
+    let scheme: String
+    answers: Mutex[[Int: Channel[Result[Answer, Lost]]]] = Mutex([:])
+    slots: Mutex[Slots] = Mutex(Slots())
+    /// no new request goes over it
+    closed: Atomic[Bool] = Atomic(false)
+    /// how many frames came
+    frames: Atomic[Int] = Atomic(0)
+    /// the reading task has ended
+    ended: Atomic[Bool] = Atomic(false)
+
+    /// Waits for one of the places the server allows; false when none came free in time.
+    fun enter(until: Double) -> Bool {
+        loop {
+            if closed.load() {
+                return false
+            }
+            let wait: (Int, Channel[Bool])? = slots.with { inout s ->
+                if s.open < s.most {
+                    s.open += 1
+                    return nil
+                }
+                let c: Channel[Bool] = Channel(capacity=1)
+                s.next += 1
+                s.waiting.append((s.next, c))
+                some((s.next, c))
+            }
+            let (id, c) = wait else { return true }
+            let _ = c.receive(timeout=(until - time.now()).max(0.0))
+            if time.now() >= until {
+                slots.with { inout s -> s.waiting = s.waiting.filter { w -> w.0 != id } }
+                wakeSome()
+                return false
+            }
+        }
+        false
+    }
+
+    fun leave() {
+        slots.with { inout s -> s.open -= 1 }
+        wakeSome()
+    }
+
+    /// Tells the tasks that wait for a place to look again.
+    fun wakeSome() {
+        let ready = slots.with { inout s ->
+            let n = (s.most - s.open).max(0).min(s.waiting.count)
+            let first = s.waiting[:n]
+            s.waiting = s.waiting[n:]
+            first
+        }
+        for (_, c) in ready {
+            c.close()
+        }
+    }
+
+    fun request(method: String, path: String, headers: [(String, String)], body: [UInt8], timeout: Double) -> Result[Answer, Lost] {
+        let until = time.now() + timeout
+        if !enter(until) {
+            return err(if closed.load() { Lost.refused("the connection closed") } else { Lost.timeout })
+        }
+        defer {
+            leave()
+        }
+        let answer: Channel[Result[Answer, Lost]] = Channel(capacity=1)
+        var all = [(":method", method), (":scheme", scheme), (":authority", authority), (":path", path)]
+        all.addAll(headers)
+        let seen = frames.load()
+        let (id, sent) = out.requestData(all, { id -> self.answers.with { inout m -> m[id] = answer } }, body)
+        if id < 0 {
+            return err(Lost.refused("the connection closed"))
+        }
+        if sent {
+            if let some(r) = answer.receive(timeout=(until - time.now()).max(0.0)) {
+                return r
+            }
+        }
+        let there = answers.with { inout m -> if let some(_) = m.remove(id) { true } else { false } }
+        if !there {
+            // it came at the last moment
+            return answer.receive(timeout=1.0) ?? err(Lost.timeout)
+        }
+        var b: [UInt8] = []
+        h2.putRst(&b, id, h2.CANCEL)
+        out.raw(b)
+        out.closeStream(id)
+        if frames.load() == seen {
+            // nothing at all came meanwhile: the connection is dead without a word
+            close()
+        }
+        err(Lost.timeout)
+    }
+
+    fun close() {
+        closed.store(true)
+        out.conn.shutdown()
+    }
+
+    fun give(id: Int, r: Result[Answer, Lost]) {
+        out.closeStream(id)
+        if let some(c) = answers.with({ inout m -> m.remove(id) }) {
+            c.send(r)
+        }
+    }
+
+    /// Reads what the server sends, until the connection ends.
+    fun readLoop(rd: FrameReader) {
+        let dec = hpack.Decoder()
+        var parts: [Int: Answer] = [:]
+        var block: [UInt8] = []
+        var blockStream = 0
+        var blockEnd = false
+        var received = 0
+        var first = true
+        var why = "the connection closed"
+        // the last request the server looks at, once it said so
+        var last = Int.MAX
+        loop {
+            if !rd.ready() {
+                // the last request of a connection that takes no more
+                if closed.load() && answers.with({ m -> m.isEmpty }) {
+                    break
+                }
+                if !rd.fill() {
+                    break
+                }
+                continue
+            }
+            let fr = rd.next() else {
+                why = "a frame too large or malformed"
+                break
+            }
+            let _ = frames.add(1)
+            var ended = 0
+            if fr.kind == h2.SETTINGS && (fr.flags & h2.ACK) == 0 {
+                var pairs: [(Int, Int)] = []
+                var most = if first { OPEN_MOST } else { -1 }
+                var p = fr.from
+                while p + 6 <= fr.to {
+                    let id = (Int(rd.buf[p]) << 8) | Int(rd.buf[p + 1])
+                    let v = h2.get32(rd.buf, p + 2)
+                    pairs.append((id, v))
+                    if id == h2.S_MAX_CONCURRENT_STREAMS {
+                        most = v
+                    }
+                    p += 6
+                }
+                first = false
+                let _ = out.settings(pairs)
+                if most >= 0 {
+                    slots.with { inout s -> s.most = most }
+                    wakeSome()
+                }
+            } else if fr.kind == h2.PING && (fr.flags & h2.ACK) == 0 && fr.to - fr.from == 8 {
+                var b: [UInt8] = []
+                h2.putHeader(&b, 8, h2.PING, h2.ACK, 0)
+                b.addAll(rd.buf[fr.from:fr.to])
+                out.raw(b)
+            } else if fr.kind == h2.WINDOW_UPDATE && fr.to - fr.from == 4 {
+                let _ = out.windowUpdate(fr.stream, h2.get32(rd.buf, fr.from) & 0x7fffffff)
+            } else if fr.kind == h2.GOAWAY {
+                last = if fr.to - fr.from >= 8 { h2.get32(rd.buf, fr.from) & 0x7fffffff } else { 0 }
+                let said = if fr.to - fr.from > 8 { net.text(rd.buf[fr.from + 8:fr.to]) ?? "" } else { "" }
+                why = "the server ended the connection{if said.isEmpty { "" } else { ": {said}" }}"
+                closed.store(true)
+                // the requests above `last` were not looked at; the others get their answers
+                for id in answers.with({ m -> m.keys() }) {
+                    if id > last {
+                        give(id, err(Lost.refused(why)))
+                    }
+                }
+            } else if fr.kind == h2.RST_STREAM {
+                let code = if fr.to - fr.from == 4 { h2.get32(rd.buf, fr.from) } else { h2.CANCEL }
+                parts.remove(fr.stream)
+                give(fr.stream, err(if code == h2.REFUSED_STREAM { Lost.refused("the server refused the stream") } else { Lost.broken("the server reset the stream ({code})") }))
+            } else if fr.kind == h2.HEADERS || fr.kind == h2.CONTINUATION {
+                if fr.kind == h2.HEADERS {
+                    block = rd.buf[fr.from:fr.to]
+                    blockStream = fr.stream
+                    blockEnd = (fr.flags & h2.END_STREAM) != 0
+                } else if fr.stream == blockStream && block.count < 1048576 {
+                    block.addAll(rd.buf[fr.from:fr.to])
+                } else {
+                    why = "headers that do not belong together"
+                    break
+                }
+                if (fr.flags & h2.END_HEADERS) == 0 {
+                    continue
+                }
+                let hs = when dec.decode(block) {
+                    ok(x) -> x
+                    err(e) -> {
+                        why = e.message()
+                        break
+                    }
+                }
+                var status = 0
+                for (n, v) in hs {
+                    if n == ":status" {
+                        status = v.parseInt().unwrapOr(0)
+                    }
+                }
+                // (not the interim answers 1xx, nor trailers)
+                if status >= 200 {
+                    parts[blockStream] = Answer(status=status, headers=hs)
+                }
+                if blockEnd {
+                    ended = blockStream
+                }
+            } else if fr.kind == h2.DATA {
+                received += fr.to - fr.from
+                if received >= h2.OUR_CONN_WINDOW / 2 {
+                    var b: [UInt8] = []
+                    h2.putWindowUpdate(&b, 0, received)
+                    out.raw(b)
+                    received = 0
+                }
+                if let some(had) = parts.remove(fr.stream) {
+                    var a = had
+                    if a.body.count < ANSWER_MOST {
+                        a.body.addAll(rd.buf[fr.from:fr.to])
+                    }
+                    parts[fr.stream] = a
+                }
+                if (fr.flags & h2.END_STREAM) != 0 {
+                    ended = fr.stream
+                }
+            }
+            if ended != 0 {
+                let a = parts.remove(ended)
+                give(ended, if let some(x) = a { ok(x) } else { err(Lost.broken("an answer without a status")) })
+            }
+        }
+        closed.store(true)
+        out.close()
+        for id in answers.with({ m -> m.keys() }) {
+            give(id, err(if id > last { Lost.refused(why) } else { Lost.broken(why) }))
+        }
+        // whoever waits for a place finds the connection closed
+        slots.with { inout s ->
+            for (_, c) in s.waiting {
+                c.close()
+            }
+            s.waiting.clear()
+        }
+        out.conn.close()
+        ended.store(true)
+    }
+}
+
+fun open(host: String, secure: Bool, roots: [x509.Cert], timeout: Double) -> Result[Conn, PushError] {
+    let conn = net.connect(host, timeout=timeout).mapErr { e -> PushError.network("{host}: {e.message()}") }?
+    var wire = h2.plain(conn)
+    if secure {
+        let name = if let some(i) = host.find(":") { host[:i] } else { host }
+        conn.setTimeout(timeout)
+        let t = when tls.client(conn, tls.Config(serverName=name, roots=roots, alpn=["h2"])) {
+            ok(x) -> x
+            err(e) -> {
+                conn.close()
+                return err(PushError.network("{host}: {e.message()}"))
+            }
+        }
+        conn.setTimeout(0.0)
+        if t.alpn != "h2" {
+            t.close()
+            conn.close()
+            return err(PushError.network("{host} does not speak HTTP/2"))
+        }
+        wire = h2.secured(conn, t)
+    }
+    let out = Out(conn=wire)
+    out.keepPlain([":path", "apns-id", "apns-expiration", "apns-collapse-id"])
+    out.startWriter()
+    var hello = h2.PREFACE
+    h2.putSettings(&hello, [(h2.S_ENABLE_PUSH, 0), (h2.S_MAX_HEADER_LIST_SIZE, 65536)])
+    h2.putWindowUpdate(&hello, 0, h2.OUR_CONN_WINDOW - 65535)
+    out.raw(hello)
+    let c = Conn(out=out, authority=if secure && host.endsWith(":443") { host[:host.count - 4] } else { host }, scheme=if secure { "https" } else { "http" })
+    let _ = task.spawnDetached { c.readLoop(FrameReader(conn=wire)) }
+    ok(c)
+}
+
+class Seat {
+    conn: Conn? = nil
+}
+
+/// The connections to one service, each made when it is needed and again when it ended.
+public class Link {
+    let host: String
+    let secure: Bool
+    let roots: [x509.Cert]
+    let seats: [Mutex[Seat]]
+    turn: Atomic[Int] = Atomic(0)
+    shut: Atomic[Bool] = Atomic(false)
+
+    fun conn(until: Double) -> Result[Conn, PushError] {
+        let seat = seats[turn.add(1) % seats.count]
+        // (the others who want this one wait here while it is made)
+        seat.with { inout s ->
+            if let some(c) = s.conn {
+                if !c.closed.load() {
+                    return ok(c)
+                }
+            }
+            if shut.load() {
+                return err(PushError.network("the client is closed"))
+            }
+            let c = open(host, secure, roots, (until - time.now()).max(0.1))?
+            s.conn = some(c)
+            ok(c)
+        }
+    }
+
+    /// Sends a request and waits for its answer, again when the server did not look at it.
+    public fun request(method: String, path: String, headers: [(String, String)], body: [UInt8], timeout: Double) -> Result[Answer, PushError] {
+        let until = time.now() + timeout
+        var why = ""
+        for _ in 0..<TRIES {
+            let c = conn(until)?
+            when c.request(method, path, headers, body, (until - time.now()).max(0.0)) {
+                .ok(a) -> return ok(a)
+                .err(.refused(w)) -> why = w
+                .err(.broken(w)) -> return err(PushError.network(w))
+                .err(.timeout) -> return err(PushError.timeout)
+            }
+        }
+        err(PushError.network(why))
+    }
+
+    /// Ends the connections, and returns when their tasks have ended.
+    public fun close() {
+        shut.store(true)
+        for seat in seats {
+            let had = seat.with { inout s ->
+                let c = s.conn
+                s.conn = nil
+                c
+            }
+            if let some(c) = had {
+                c.close()
+                while !c.ended.load() {
+                    time.sleep(0.001)
+                }
+            }
+        }
+    }
+}
+
+/// A link to `address` (`https://host:port`; `http://` for a server of one's own in tests).
+public fun link(address: String, connections: Int, roots: [x509.Cert]) -> Result[Link, PushError] {
+    var host = address
+    var secure = true
+    if host.startsWith("https://") {
+        host = host[8:]
+    } else if host.startsWith("http://") {
+        host = host[7:]
+        secure = false
+    } else {
+        return err(PushError.config("an address starts with https://: {address}"))
+    }
+    if host.endsWith("/") {
+        host = host[:host.count - 1]
+    }
+    if !host.contains(":") {
+        host += if secure { ":443" } else { ":80" }
+    }
+    if connections < 1 {
+        return err(PushError.config("connections must be 1 or more"))
+    }
+    var seats: [Mutex[Seat]] = []
+    for _ in 0..<connections {
+        seats.append(Mutex(Seat()))
+    }
+    ok(Link(host=host, secure=secure, roots=roots, seats=seats))
+}
