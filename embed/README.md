@@ -43,6 +43,7 @@ that have `model.safetensors` and `tokenizer.json`. Each of these was compared w
 | Model | Languages | Numbers | Download | Kept (8 bits) |
 |---|---|---|---|---|
 | `intfloat/multilingual-e5-small` | about 100 | 384 | 471 MB | 134 MB |
+| `intfloat/multilingual-e5-base` | about 100 | 768 | 1.1 GB | 305 MB |
 | `sentence-transformers/all-MiniLM-L6-v2` | English | 384 | 91 MB | 25 MB |
 | `BAAI/bge-small-en-v1.5` | English | 384 | 133 MB | 37 MB |
 
@@ -85,10 +86,10 @@ model does not change under your stored vectors, and the download may be deleted
 |---|---|---|
 | `Precision.eight` (as a rule) | cosine at least 0.998, above 0.999 in the mean | a quarter of the size |
 | `Precision.half` | that of the weights in 16 bits | half of the size |
-| `Precision.full` | numbers differ by at most 2e-7 | |
+| `Precision.full` | cosine above 0.99999999 | |
 
-Measured against ONNX Runtime on 200 texts in many scripts (120 for the English models), on a Mac
-and on Linux (ARM). In 8 bits the same text can give slightly different numbers on another kind of
+Measured against ONNX Runtime on 200 texts in many scripts (120 for the English models and e5-base), on a Mac
+and, but for e5-base, on Linux (ARM). In 8 bits the same text can give slightly different numbers on another kind of
 processor, and on a Mac also beside other texts: most round what goes into a layer too, Apple's from
 the M4 on only the weights. Take `Precision.half` where that matters.
 

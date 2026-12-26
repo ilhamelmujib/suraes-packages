@@ -10,7 +10,7 @@ np.seterr(all="ignore")  # (macOS raises false alarms in matmul)
 rng = np.random.default_rng(5)
 D, H, L, F = 32, 4, 2, 64
 TEXTS = ["the cat sat on the mat", "The CAT, the mat!", "un chat dort", "kucing tidur di tikar", "", "  two   spaces ",
-         "caf\u00e9 na\u00efve", "\u4e2d\u6587 cat", "cat </s> mat", "[SEP] cat", "xyzzy \u2603", "the " * 40]
+         "caf\u00e9 na\u00efve", "\u4e2d\u6587 cat", "cat </s> mat", "[SEP] cat", "xyzzy \u2603", "the " * 40, "cat <pad> on the mat"]
 
 def wordpiece():
     words = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "the", "cat", "mat", "sat", "on", "cafe", "naive", "chat", "un", ",", "!", ".", "[", "]", "/", "<", ">", "\u4e2d", "\u6587"]
@@ -44,9 +44,15 @@ def norm(x, w, b, eps):
 
 erf = np.vectorize(math.erf)
 
+def places(ids, first):
+    # as transformers: RoBERTa's kind does not count a <pad> (whose id is first - 1)
+    if first == 0: return np.arange(len(ids))
+    real = np.array(ids) != first - 1
+    return np.where(real, np.cumsum(real) + first - 1, first - 1)
+
 def encode(t, ids, first, eps, cls):
     n = len(ids); g = lambda k: t[k].astype(np.float64)
-    x = g("embeddings.word_embeddings.weight")[ids] + g("embeddings.position_embeddings.weight")[first:first + n] + g("embeddings.token_type_embeddings.weight")[0]
+    x = g("embeddings.word_embeddings.weight")[ids] + g("embeddings.position_embeddings.weight")[places(ids, first)] + g("embeddings.token_type_embeddings.weight")[0]
     x = norm(x, g("embeddings.LayerNorm.weight"), g("embeddings.LayerNorm.bias"), eps)
     lin = lambda x, k: x @ g(k + ".weight").T + g(k + ".bias")
     for i in range(L):
