@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Room without empty boxes.** `Row(padX=12, padY=8)` and `Column(…)` leave their own room at the sides and
+  above and below, where it is not `padding`. `pack` says where the children lie when they leave room:
+  `.center`, `.end` or `.between`, in place of a `Spacer()` at each end. `Spacer(16)` is that many points between
+  two children; the `Gap` of the components is made of it, and no longer makes a row taller. Tried in tests on
+  macOS only.
+- **State is a `var`.** `var count = 0` in a screen and `count += 1` in a button do what `signal(0)`,
+  `count.get()` and `count.set(…)` did: closures share the variable, and the screen is drawn again after
+  every event. Hot reload keeps such variables now, each by its name (with suraes main after a5fdc6b3; an
+  older compiler starts them again), and `ui.kept(Cart())` keeps an object that several screens share. Signals stay, for a
+  value that is handed on by itself. `STATE.md`, the README and the `counter` and `todo` examples are written
+  this way.
 - **What a view is given, written after it.** `Icon(.heart).transform(scale=1.2).opacity(0.8).positioned(align=.topLeft)`
   says what `Positioned(Opacity(Transform(Icon(.heart), scale=1.2), 0.8), align=.topLeft)` says, in the order it
   happens. Every function that takes a view and gives it back changed or wrapped has a method of the same name

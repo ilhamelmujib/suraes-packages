@@ -45,21 +45,21 @@ notifications and Windows Hello answer "not available". See
 
 ```suraes
 import pkg.ui
-import pkg.ui.{Node, signal, Button, Column, Row, Text, Field, List}
+import pkg.ui.{Node, Button, Column, Row, Text, Field, ListView}
 
 fun app() -> () -> Node {
-    let count = signal(0)
-    let draft = signal("")
+    var count = 0
+    var draft = ""
     return {
-        Column([
-            Text("Count: {count.get()}", size=28, bold=true),
-            Row([
-                Button("−", style=.soft) { count.set(count.get() - 1) },
-                Button("+") { count.set(count.get() + 1) },
-            ], gap=8),
-            Field(draft.get(), placeholder="What needs doing?") { s -> draft.set(s) },
-            ListView(1000, itemHeight=48) { i -> Text("Row {i}") },
-        ], gap=12, padding=16)
+        Column(gap=12, padding=16) [
+            Text("Count: {count}", size=28, bold=true)
+            Row(gap=8) [
+                Button("−", style=.soft) { count -= 1 }
+                Button("+") { count += 1 }
+            ]
+            Field(draft, placeholder="What needs doing?") { s -> draft = s }
+            ListView(1000, itemHeight=48) { i -> Text("Row {i}") }
+        ]
     }
 }
 
@@ -71,7 +71,7 @@ public unsafe fun uiMain() { ui.run(app()) }
 fun main() { unsafe { uiMain() } }
 ```
 
-A component sets up its state once (`signal`) and returns a render function. After a tap, an
+A component sets up its state once (a `var` for each value) and returns a render function. After a tap, an
 edit or a scroll, the render function runs again; the tree is laid out, and only the parts
 that changed are painted.
 
@@ -124,18 +124,19 @@ reload took 1.8 s median for the todo example, 1.8 s for the helpdesk app and 5.
 60,000 lines on 23 December 2026 (Apple M5, measured through `app mcp`, which uses the same
 compile step; see [benchmarks](../docs/multiplatform/benchmarks.md)). The
 screens the app opened by name (`nav.route`, `nav.go`) are opened again by the new code, so it
-stays on the screen it was on, and the signals keep their values. A signal made where the
-app sets itself up, or where a named screen is built, is matched with the one the code before
-made at the same place (the same screen, the same position, the same type down to its
-fields). From the first one that changed, that screen's signals start again from what the
-new code sets up, as with React Native's Fast Refresh and Flutter's stateful hot reload.
+stays on the screen it was on, and the state keeps its values: the variables of a component,
+the signals, and the objects given to `ui.kept`. A variable declared where the app sets itself
+up, or where a named screen is built, is matched with the one of the same name and type that the
+code before had on that screen. A signal or a kept object has no name and is matched by its
+position among them; from the first one that changed, those start again from what the new code
+sets up, as with React Native's Fast Refresh and Flutter's stateful hot reload.
 
 How an app keeps its state, how a screen is written, and where each piece goes, is in
 [STATE.md](STATE.md): the standard for apps in suraes.
 
 ## Examples
 
-- [`examples/counter.sur`](examples/counter.sur): a signal and two buttons.
+- [`examples/counter.sur`](examples/counter.sur): a variable and two buttons.
 - [`examples/todo.sur`](examples/todo.sur): a text field and a `ListView` of todos.
 - [`examples/search.sur`](examples/search.sur): a screen with a `Store`: typing that pauses, loading, late answers.
 - [`examples/gallery.sur`](examples/gallery.sur): screens with `navigatorFrom` and pictures from the app's assets.

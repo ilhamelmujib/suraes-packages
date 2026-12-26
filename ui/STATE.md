@@ -12,7 +12,7 @@ the screen asks for it:
 
 | The screen | Write it with | Example |
 |---|---|---|
-| shows and changes a few values | **signals** | settings, a sign-in form |
+| shows and changes a few values | **variables** | settings, a sign-in form |
 | changes the same data in many ways, at once | **intents**: an enum and a pure `reduce` | a cart, an editor |
 | starts work whose answer comes later | a **`Store`**: intents, and effects | a feed, a search, a chat |
 
@@ -20,54 +20,55 @@ One app has all three. A screen is not better for having a `Store`.
 
 ## The rule
 
-**A screen shows its signals. Work a value out; never keep a copy of it.**
+**A screen shows its state. Work a value out; never keep a copy of it.**
 
-1. **A screen is a function.** It makes its signals once and returns a render function.
+1. **A screen is a function.** It declares its state once, a `var` for each value, and returns a render function.
    After every tap, edit, or answer from the network, `ui` runs the render function again.
-2. **Whatever can be worked out from signals is worked out in the render function,** or in
+2. **Whatever can be worked out from the state is worked out in the render function,** or in
    a plain function it calls. A total, a filtered list, a "can submit" flag, and a label
-   are not state. Do not put them in a second signal.
-3. **Work that waits goes through `ui.background`,** and its answer is `set` into a
-   signal. Signals are written in three places only: where the user did something, in
+   are not state. Do not put them in a second variable.
+3. **Work that waits goes through `ui.background`,** and its answer is put into a
+   variable. State is written in three places only: where the user did something, in
    a timer, and where such an answer arrives.
 4. **What more than one screen reads lives in one place,** an object which is made once
    and handed to each screen.
 
 The second point is the one that matters. A copy has to be kept in step with its source
-by hand, and the day one `set` is forgotten the screen shows two values that disagree.
+by hand, and the day one change is forgotten the screen shows two values that disagree.
 A value that is worked out cannot disagree with anything.
 
 ```suraes
 // Wrong: `due` is a copy. Every place that changes the items or the discount must
 // remember to set it too.
-let due = signal(0)
+var due = 0
 PlainButton("Add tea") {
-    items.update { it + [tea] }
-    due.set(total(items.get()) - discount.get())
+    items.push(tea)
+    due = total(items) - discount
 }
 
 // Right: `due` is worked out where it is shown.
 return {
-    let due = total(items.get()) - discount.get()
+    let due = total(items) - discount
     Text("To pay: {due} cents")
 }
 ```
 
 This costs less than it looks. The render function runs again in any case, and it should
 stay cheap: it builds a description of the screen, and `ui` paints only what changed. If working a value out is slow (sorting ten thousand rows), do it in
-`ui.background` and keep the *result* in a signal. That is rule 3, not an exception to
+`ui.background` and keep the *result* in a variable. That is rule 3, not an exception to
 rule 2.
 
 The components (`pkg.ui.Button`, `pkg.ui.Input`, …) follow the same rule: each is a function that shows the
-value it is given and calls back with the next one; none keeps a signal of its own.
+value it is given and calls back with the next one; none keeps a state of its own.
 
 ## The words
 
 | Word | What it is | In code |
 |---|---|---|
 | **screen** | A function that returns a render function. One per file once they grow | `fun cartScreen(cart: Cart) -> () -> Node` |
-| **signal** | One value that the screen shows and the user can change | `let busy = signal(false)` |
-| **shared object** | The signals that more than one screen reads, in one class, made once and named for what it holds | `class Cart { items: Signal[[Item]] … }` |
+| **state** | A value that the screen shows and the user can change | `var isBusy = false` |
+| **shared object** | The values that more than one screen reads, in one class, made once and named for what it holds | `class Cart { items: [Item] … }` |
+| **signal** | One value that is handed on by itself, to a function that shows it and changes it | `signal(false)`, `Signal[Bool]` |
 | **rules** | Plain functions and types: what a total is, what a tap does to the data | `fun total(items: [Item]) -> Int` |
 | **intent** | Something that happened, as a value of an enum | `.retryPressed`, `.searched(answer)` |
 | **effect** | Something to be done, as a value of an enum | `.search("batik")` |
@@ -80,17 +81,17 @@ screen decides that they run in the background.
 There are no view models, state holders or dependency container to learn: a function, a few
 values, and a class to pass around.
 
-## A screen with signals
+## A screen with variables
 
 ```suraes
 import pkg.ui
-import pkg.ui.{Node, Signal, signal, Column, Row, Text, PlainButton, Field}
+import pkg.ui.{Node, Column, Row, Text, PlainButton, Field}
 import rules.{Item, total, reduce}
 
 /// What more than one screen reads: made once in `uiMain`, handed to each screen.
 class Cart {
-    items: Signal[[Item]]
-    coupon: Signal[String]
+    public items: [Item] = []
+    public coupon: String = ""
 }
 
 /// Asks the server what a coupon is worth. It waits, so screens call it in the background.
@@ -99,40 +100,41 @@ fun couponValue(code: String) -> Result[Int, String] {
 }
 
 fun cartScreen(cart: Cart) -> () -> Node {
-    let discount = signal(0)
-    let busy = signal(false)
-    let problem = signal("")
+    var discount = 0
+    var isBusy = false
+    var problem = ""
     let apply = {
-        let code = cart.coupon.get()
-        busy.set(true)
+        let code = cart.coupon
+        isBusy = true
         ui.background({ couponValue(code) }) { answer ->
-            busy.set(false)
+            isBusy = false
             when answer {
-                ok(cents) -> discount.set(cents)
-                err(m) -> problem.set(m)
+                ok(cents) -> discount = cents
+                err(m) -> problem = m
             }
         }
     }
     return {
-        let items = cart.items.get()
-        let due = total(items) - discount.get()
-        Column([
-            Text("{items.count} items"),
-            Text("To pay: {due} cents", size=22, bold=true),
-            Field(cart.coupon.get(), placeholder="Coupon") { s -> cart.coupon.set(s) },
-            PlainButton(if busy.get() { "Checking…" } else { "Apply" }) { apply() },
-            Text(problem.get(), color="danger"),
-            Row([
-                PlainButton("Add tea") { cart.items.update { reduce(it, .add(Item(name="tea", cents=450))) } },
-                PlainButton("Empty") { cart.items.update { reduce(it, .clear) } },
-            ], gap=8),
-        ], gap=10, padding=16)
+        let due = total(cart.items) - discount
+        Column(gap=10, padding=16) [
+            Text("{cart.items.count} items")
+            Text("To pay: {due} cents", size=22, bold=true)
+            Field(cart.coupon, placeholder="Coupon") { s -> cart.coupon = s }
+            PlainButton(if isBusy { "Checking…" } else { "Apply" }) { apply() }
+            if problem != "" { Text(problem, color="danger") }
+            Row(gap=8) [
+                PlainButton("Add tea") {
+                    cart.items = reduce(cart.items, .add(Item(name="tea", cents=450)))
+                }
+                PlainButton("Empty") { cart.items = reduce(cart.items, .clear) }
+            ]
+        ]
     }
 }
 
 @export("suraes_ui_main")
 public unsafe fun uiMain() {
-    let cart = Cart(items=signal([Item(name="mug", cents=1200)]), coupon=signal(""))
+    let cart = ui.kept(Cart(items=[Item(name="mug", cents=1200)]))
     ui.run(cartScreen(cart))
 }
 
@@ -141,8 +143,24 @@ fun main() {
 }
 ```
 
-Three signals belong to the screen (`discount`, `busy`, `problem`), two belong to the
+Three values belong to the screen (`discount`, `isBusy`, `problem`), two belong to the
 cart, and `due`, the item count, and the button's label are worked out.
+
+What a screen draws is imported by name and written without `ui.` (`Column`, `Text`, `PlainButton`);
+what it does keeps the prefix, which says whose it is (`ui.background`, `ui.after`, `ui.haptic`).
+
+Things to know about a variable that is state:
+
+- **Declare it in the screen, not in the render function,** which runs again after every event and
+  would start it again.
+- **Work in the background gets a copy.** `let code = cart.coupon` before `ui.background`: the
+  compiler refuses a job that reads a variable the screen may change meanwhile.
+- **Hot reload keeps it** (`suraes app dev`) when the function ends with the render function and
+  uses the variable there. An object for several screens is kept when it is made with `ui.kept`,
+  which is for data only: a closure in it stays that of the code before.
+- **A signal is for a value that is handed on by itself:** a function that gets a `Signal[Bool]` can
+  show it and change it. A closure that changes the variable (`{ v -> isOpen = v }`) often says
+  it as well.
 
 ## When a screen grows: intents
 
@@ -193,7 +211,7 @@ The compiler checks that `reduce` covers every intent, so a new button cannot be
 forgotten there.
 
 Use this when a screen has earned it. A sign-in form with three fields is clearer with
-three signals.
+three variables.
 
 ## When work waits: a `Store`
 
@@ -361,9 +379,9 @@ This is for what more than one screen shows. A form has no need of it.
 7. **Logic that two intents share is a function** that both call, not a third intent sent from an
    effect.
 8. **What changes with every frame stays out:** a scroll position, a finger on a slider, what the
-   mouse is over. Those are signals beside the store; send an intent when it matters (the finger is
+   mouse is over. Those are variables beside the store; send an intent when it matters (the finger is
    up).
-9. **Text that is typed** can stay in a signal when nothing but the final text counts (a form). It
+9. **Text that is typed** can stay in a variable when nothing but the final text counts (a form). It
    goes through the store when each letter does something, as in a search.
 
 ## Where the files go
@@ -375,7 +393,7 @@ first:
 ```
 src/
   main.sur             the window, what is made once, the routes
-  settings.sur         a small screen: signals and the view
+  settings.sur         a small screen: its state and the view
   search/
     contract.sur       SearchState, SearchIntent, SearchEffect
     reducer.sur        what each intent makes of the state; it only computes
