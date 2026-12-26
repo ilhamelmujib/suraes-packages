@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The theme's roles in colours of your own.** `ui.roleColor(.background, "#fcfcf9|#101513")` gives a role its colour
+  everywhere: in the widgets, in views that name it, and with the `code` roles (`.codeKeyword`, `.codeString`, …) in the
+  text of a `CodeEditor`. A system that asks for more contrast still gets it. `ui.titleBarColor` makes a Mac window's title
+  bar one with what is under it.
 - **Bars beside the lines of a `CodeEditor`.** `code.setBars([CodeBar(line=3, count=2, tone=.success)])` puts a bar by lines 4
   and 5, between their numbers and the text; with a `count` of 0 it stands between two lines, where something was taken
   out, and `isFilled` colours the lines too. They move with the text. `examples/ide` shows with them what changed since
