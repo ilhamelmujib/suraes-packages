@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Runs on suraes 0.7 too.
 - **`req.route`**: the route that answered, as it was written (`/users/:id`), for a middleware
   that counts requests by route.
 - **Bodies are read on demand.** A body over 64 KB is read when the handler asks for it, after

@@ -1,0 +1,161 @@
+//! Rate limits: so many in so much time, for one thing or for each caller, in memory or in
+//! Redis for all servers together, and as middleware for the `web` package.
+//!
+//! ```suraes
+//! import pkg.ratelimit
+//!
+//! let logins = ratelimit.keyed(ratelimit.rule(5, per=60.0))
+//! let d = logins.take("ip:203.0.113.7")
+//! if !d.allowed {
+//!     print("again in {d.retryAfter} seconds")
+//! }
+//! ```
+//!
+//! `pkg.ratelimit.shared` counts in Redis, and `pkg.ratelimit.http` is the middleware; only a
+//! program that imports them has them in it.
+
+import std.task.{Mutex, Atomic}
+import std.time
+public import rule.{Rule, Decision, Limits, rule}
+import rule.{decide}
+
+/// The parts of a [Keyed], each with a lock of its own.
+const PARTS = 64
+/// A part with fewer keys is not swept.
+const SWEEP_LEAST = 64
+
+fun nowNanos() -> Int = Int(time.now() * 1.0e9)
+
+/// A limit for one thing, as the calls to a service that allows so many. Every task may use
+/// it at once.
+public class Limiter {
+    let of: Rule
+    back: Atomic[Int] = Atomic(0)
+
+    /// Counts `n`, if they are allowed now.
+    public fun take(n: Int = 1) -> Decision {
+        loop {
+            let had = self.back.load()
+            let (d, to) = decide(self.of, had, nowNanos(), n)
+            if !d.allowed || self.back.compareSwap(had, to) {
+                return d
+            }
+        }
+    }
+
+    /// Waits until `n` are allowed and counts them; false, at once, when that would take
+    /// longer than `timeout` seconds. Tasks that wait go in the order in which they came.
+    public fun wait(n: Int = 1, timeout: Double = 60.0) -> Bool {
+        if n > self.of.burst {
+            return false
+        }
+        loop {
+            let now = nowNanos()
+            let had = self.back.load()
+            // its turn is taken now, and may be later: those after it queue behind it
+            let to = had.max(now) + n * self.of.each()
+            let pause = Double(to - self.of.burst * self.of.each() - now) / 1.0e9
+            if pause > timeout {
+                return false
+            }
+            if self.back.compareSwap(had, to) {
+                if pause > 0.0 {
+                    time.sleep(pause)
+                }
+                return true
+            }
+        }
+    }
+}
+
+/// A limit for one thing.
+public fun limiter(of: Rule) -> Limiter = Limiter(of=of)
+
+class Part {
+    /// for each caller, when all it used is given back (one whose time has passed is as good
+    /// as gone)
+    back: [String: Int] = [:]
+    sweepAt: Int = SWEEP_LEAST
+}
+
+/// The same limit for each of many callers. Every task may use it at once.
+public class Keyed: Limits {
+    let of: Rule
+    let most: Int
+    let parts: [Mutex[Part]]
+
+    /// Counts `n` for `key`, if they are allowed now.
+    public fun take(key: String, n: Int = 1) -> Decision {
+        self.parts[key.hash() % PARTS].with { inout p ->
+            let now = nowNanos()
+            let (d, to) = decide(self.of, p.back.get(key) ?? 0, now, n)
+            if d.allowed && n > 0 {
+                p.back[key] = to
+                if p.back.count >= p.sweepAt {
+                    self.sweep(&p, now)
+                }
+            }
+            d
+        }
+    }
+
+    /// Forgets the callers whose time has passed; when there are still too many, also the half
+    /// that used least.
+    fun sweep(inout p: Part, now: Int) {
+        var left: [String: Int] = [:]
+        for (k, t) in p.back {
+            if t > now {
+                left[k] = t
+            }
+        }
+        if left.count > self.most {
+            var times = left.values()
+            times.sort()
+            let least = times[times.count / 2]
+            var kept: [String: Int] = [:]
+            for (k, t) in left {
+                if t > least {
+                    kept[k] = t
+                }
+            }
+            left = kept
+        }
+        p.back = left
+        p.sweepAt = (left.count * 2).max(SWEEP_LEAST).min(self.most + 1)
+    }
+
+    /// Gives `key` back all it used (a login that went well, say).
+    public fun reset(key: String) {
+        self.parts[key.hash() % PARTS].with { inout p ->
+            if p.back.containsKey(key) {
+                p.back[key] = 0
+            }
+        }
+    }
+
+    /// How many callers are held in memory.
+    public fun count() -> Int {
+        var n = 0
+        for p in self.parts {
+            n += p.with { x -> x.back.count }
+        }
+        n
+    }
+
+    public fun check(key: String, n: Int) -> Decision = self.take(key, n=n)
+
+    public fun rule() -> Rule = self.of
+}
+
+/// A limit for each of many callers, told apart by a text. A caller is forgotten once all it
+/// used is given back. `most`: about how many are held at the same time (each takes about 100
+/// bytes); when more come, those that used least are forgotten first, so that nobody can
+/// fill the memory with names.
+public fun keyed(of: Rule, most: Int = 1_000_000) -> Keyed {
+    assert(most > 0, "ratelimit.keyed: most must be above 0")
+    var parts: [Mutex[Part]] = []
+    for _ in 0..<PARTS {
+        parts.append(Mutex(Part()))
+    }
+    Keyed(of=of, most=(most / PARTS).max(2), parts=parts)
+}

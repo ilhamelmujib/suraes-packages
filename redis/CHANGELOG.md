@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Runs on suraes 0.7 too.
 - The fields and methods of `Message` that programs use are marked
   `public`. suraes now refuses the use of a private one from another package, so programs
   need this version with the next suraes. No change in behaviour.

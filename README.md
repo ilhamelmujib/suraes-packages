@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=13">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=13" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=14">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=14" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The thirty-two official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The thirty-three official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -360,6 +360,18 @@
       <br><br>
       <code>v0.1.0</code> · <a href="push/#readme">guide</a> · <a href="push/CHANGELOG.md">changes</a>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ratelimit.svg?v=3" width="48" align="left" alt="">
+      <h3><a href="ratelimit/">ratelimit</a></h3>
+      Rate limits for each caller or for the calls a program makes: in memory, in Redis for all servers together, and as middleware for <code>web</code> with 429, <code>Retry-After</code> and the IETF draft's <code>RateLimit</code> fields.
+      <br><br>
+      <b>No window whose edge lets twice as much through, bounded memory, and callers held back also while Redis is away</b>. Its speed has not been measured against others yet.
+      <br><br>
+      <code>v0.1.0</code> · <a href="ratelimit/#readme">guide</a> · <a href="ratelimit/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
   </tr>
 </table>
 

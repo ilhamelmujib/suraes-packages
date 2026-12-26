@@ -1,0 +1,107 @@
+//! The same limits for every server together, counted in Redis (4 or later): one key for each
+//! caller, which Redis forgets by itself, and one script for each question, so that two
+//! servers that ask at the same moment are counted one after the other. The time is that of
+//! Redis: the clocks of the servers need not agree.
+//!
+//! ```suraes
+//! import pkg.ratelimit
+//! import pkg.ratelimit.shared
+//! import pkg.redis
+//!
+//! let db = redis.pool("127.0.0.1:6379")?
+//! let logins = shared.shared(db, ratelimit.rule(5, per=60.0), name="login")
+//! let d = logins.check("ip:203.0.113.7")
+//! ```
+
+import std.log
+import std.task.{Atomic}
+import std.time
+import pkg.redis
+import pkg.redis.{Pool, RedisError}
+import rule.{Rule, Decision, Limits}
+import lib.{Keyed, keyed}
+
+/// KEYS: the caller. ARGV: microseconds for one, the burst, how many. The value is the time at
+/// which everything is given back, in microseconds (below 2^53: exact in Lua's numbers).
+/// Answers: whether allowed, how many are left, microseconds to wait, and until all is back.
+const GCRA = """
+    local t = redis.call('TIME')
+    local now = t[1] * 1000000 + t[2]
+    local one, burst, n = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+    local room = one * burst
+    local from = tonumber(redis.call('GET', KEYS[1]) or now)
+    if from < now then from = now end
+    if from > now + room then from = now + room end
+    local to = from + n * one
+    local wait = to - room - now
+    if n > burst or wait > 0.5 then
+      return \{0, math.floor((now + room - from) / one + 0.000001), math.ceil(wait), math.ceil(from - now)\}
+    end
+    if n > 0 then redis.call('SET', KEYS[1], string.format('%.3f', to), 'PX', math.ceil((to - now) / 1000) + 1) end
+    return \{1, math.floor((now + room - to) / one + 0.000001), 0, math.ceil(to - now)\}
+    """
+
+/// How long Redis is left alone after it failed.
+const PAUSE = 1.0
+
+/// A limit for each of many callers, counted in Redis. Every task may use it at once.
+public class Shared: Limits {
+    let db: Pool
+    let of: Rule
+    let prefix: String
+    let script: redis.Script
+    /// counts while Redis is away
+    let local: Keyed
+    /// Redis is not asked before this time (milliseconds)
+    quietUntil: Atomic[Int] = Atomic(0)
+
+    /// Counts `n` for `key` in Redis, if they are allowed now.
+    public fun take(key: String, n: Int = 1) -> Result[Decision, RedisError] {
+        let one = self.of.per * 1.0e6 / Double(self.of.count)
+        let r = self.db.with { c -> c.run(self.script, keys=[self.prefix + key], args=["{one}", "{self.of.burst}", "{n.max(0)}"]) }?
+        var v: [Int] = []
+        if let .array(items) = r {
+            for x in items {
+                if let .integer(i) = x {
+                    v.append(i)
+                }
+            }
+        }
+        if v.count != 4 {
+            return err(RedisError.unexpected("the script of the limit answered something else"))
+        }
+        let wait = if v[0] == 1 { 0.0 } else if n > self.of.burst { 1.0 / 0.0 } else { Double(v[2]) / 1.0e6 }
+        ok(Decision(allowed=v[0] == 1, limit=self.of.burst, remaining=v[1].max(0), retryAfter=wait, resetAfter=Double(v[3]) / 1.0e6))
+    }
+
+    /// [take], and while Redis is away the same limit counted by this server alone: callers
+    /// are still held back, and none is turned away because Redis is.
+    public fun check(key: String, n: Int = 1) -> Decision {
+        let now = Int(time.now() * 1000.0)
+        if self.quietUntil.load() <= now {
+            when self.take(key, n=n) {
+                ok(d) -> return d
+                err(e) -> {
+                    self.quietUntil.store(Int(time.now() * 1000.0) + Int(PAUSE * 1000.0))
+                    log.warn().str("error", e.message()).msg("ratelimit: Redis is away, this server counts alone")
+                }
+            }
+        }
+        self.local.take(key, n=n)
+    }
+
+    /// Gives `key` back all it used.
+    public fun reset(key: String) -> Result[(), RedisError] {
+        self.local.reset(key)
+        let _ = self.db.with { c -> c.del([self.prefix + key]) }?
+        ok(())
+    }
+
+    public fun rule() -> Rule = self.of
+}
+
+/// A limit for each of many callers, counted in Redis for all servers. `name` keeps the
+/// limits of one database apart: a caller's key is `ratelimit:<name>:<caller>`. Give the pool
+/// a short `timeout` and a `waitTimeout` (a second, say): a question to a Redis that hangs
+/// takes that long before this server counts alone.
+public fun shared(db: Pool, of: Rule, name: String, most: Int = 1_000_000) -> Shared = Shared(db=db, of=of, prefix="ratelimit:{name}:", script=redis.script(GCRA), local=keyed(of, most=most))
