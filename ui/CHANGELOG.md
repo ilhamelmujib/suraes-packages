@@ -6,6 +6,9 @@
   deleting the first takes both, and with text selected they go round it (`code.closesPairs`). The other places of the
   word at the caret show (`code.showsTwins`), so do the steps of the indentation, and `code.setFound(code.find("word"))` shows
   all that a search found.
+- **Folding and wrapping in a `CodeEditor`.** What is indented under a line folds away with the mark by its number, or
+  `code.fold(line)`, `unfold`, `foldAll` and `unfoldAll`; a search or a jump that goes there opens it. With `code.wraps` a
+  long line goes on below. `rowCount()` is how many rows there are then.
 - **Scroll bars.** A `CodeEditor` has one that the mouse can drag, with marks where something is wrong, found or
   changed; `WithScrollBar(list)` gives one to a list of a desktop app. Phones have none.
 - **The theme's roles in colours of your own.** `ui.roleColor(.background, "#fcfcf9|#101513")` gives a role its colour

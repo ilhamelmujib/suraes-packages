@@ -36,10 +36,12 @@ the rest works.
   first; a new file goes to the Trash), a message and Command-Return to commit. With nothing staged, Commit takes
   everything, and its button says so. The branch is at the bottom left: press it to go to another or make one. Pull and
   Push run `git` in the *Output* panel; it cannot ask for a password there, so the remote needs a key or a credential helper.
+- Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
+  always).
 - Is light or dark as the Mac is, or as you say (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it.
 
-Not there: Git's history, blame, stashes and staging part of a file, a terminal, a debugger, word wrap, folding, two files side by side.
+Not there: Git's history, blame, stashes and staging part of a file, a terminal, a debugger, two files side by side.
 
 ## How it is made
 
