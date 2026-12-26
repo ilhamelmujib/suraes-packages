@@ -1,0 +1,125 @@
+//! Leases in Redis (5 or later). What Redis was told and forgets, because it stops before it
+//! writes to its disk or a replica takes over, is free again too early: work that must never
+//! be done twice sends the token along ([Held.token]), or keeps its leases in PostgreSQL.
+//!
+//! ```suraes
+//! import pkg.lease
+//! import pkg.lease.inredis
+//! import pkg.redis
+//!
+//! let leases = lease.leases(inredis.store(redis.pool("127.0.0.1:6379", timeout=2.0, waitTimeout=2.0)?))
+//! ```
+
+import pkg.redis
+import pkg.redis.{Pool, RedisError}
+import store.{Answer, Store}
+
+/// KEYS: the seats (owner → when it ends), the line (owner → when it came), when the places in
+/// the line end, and the last token. ARGV: owner, seats, microseconds of the lease and of the
+/// place in the line. Answers 1 and the token, or 0 and microseconds until the first seat ends.
+/// The token is the time when that is higher, so it does not go back when Redis lost its data.
+const TAKE = """
+    local t = redis.call('TIME')
+    local now = t[1] * 1000000 + t[2]
+    local me, seats, ttl, wait = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+    redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+    for _, o in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now)) do
+      redis.call('ZREM', KEYS[2], o)
+      redis.call('ZREM', KEYS[3], o)
+    end
+    local before = redis.call('ZRANK', KEYS[2], me) or redis.call('ZCARD', KEYS[2])
+    if redis.call('ZSCORE', KEYS[1], me) or before < seats - redis.call('ZCARD', KEYS[1]) then
+      redis.call('ZREM', KEYS[2], me)
+      redis.call('ZREM', KEYS[3], me)
+      redis.call('ZADD', KEYS[1], string.format('%.0f', now + ttl), me)
+      local token = math.max(now, tonumber(redis.call('GET', KEYS[4]) or 0) + 1)
+      local keep = math.ceil(ttl / 1000)
+      if redis.call('PTTL', KEYS[1]) < keep then redis.call('PEXPIRE', KEYS[1], keep) end
+      redis.call('SET', KEYS[4], string.format('%.0f', token), 'PX', keep + 86400000)
+      return \{1, token\}
+    end
+    if wait > 0 then
+      local keep = math.ceil(wait / 1000)
+      redis.call('ZADD', KEYS[2], 'NX', string.format('%.0f', now), me)
+      redis.call('ZADD', KEYS[3], string.format('%.0f', now + wait), me)
+      if redis.call('PTTL', KEYS[2]) < keep then redis.call('PEXPIRE', KEYS[2], keep) end
+      if redis.call('PTTL', KEYS[3]) < keep then redis.call('PEXPIRE', KEYS[3], keep) end
+    end
+    local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+    return \{0, first and first - now or ttl\}
+    """
+
+const RENEW = """
+    local t = redis.call('TIME')
+    local now = t[1] * 1000000 + t[2]
+    local ends = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[1]) or 0)
+    if ends <= now then return 0 end
+    local ttl = tonumber(ARGV[2])
+    redis.call('ZADD', KEYS[1], string.format('%.0f', now + ttl), ARGV[1])
+    local keep = math.ceil(ttl / 1000)
+    if redis.call('PTTL', KEYS[1]) < keep then redis.call('PEXPIRE', KEYS[1], keep) end
+    return 1
+    """
+
+const COUNT = """
+    local t = redis.call('TIME')
+    return redis.call('ZCOUNT', KEYS[1], string.format('(%.0f', t[1] * 1000000 + t[2]), '+inf')
+    """
+
+/// Made by [store].
+public class InRedis: Store {
+    let db: Pool
+    let prefix: String
+    let takes: redis.Script = redis.script(TAKE)
+    let renews: redis.Script = redis.script(RENEW)
+    let counts: redis.Script = redis.script(COUNT)
+
+    /// (the braces keep the keys of a name on one server of a cluster)
+    fun key(name: String, part: String) -> String = "{self.prefix}:\{{name}\}:{part}"
+
+    fun take(name: String, owner: String, seats: Int, ttl: Double, line: Double) -> Result[Answer, Error] {
+        let keys = ["held", "line", "ends", "token"].map { p -> self.key(name, p) }
+        let r = self.db.with { c -> c.run(self.takes, keys=keys, args=[owner, "{seats}", micros(ttl), micros(line)]) }.mapErr(said)?
+        if let .array(items) = r {
+            if items.count == 2 {
+                if let (.integer(got), .integer(n)) = (items[0], items[1]) {
+                    return ok(if got == 1 { .held(token=n) } else { .taken(seconds=Double(n) / 1.0e6) })
+                }
+            }
+        }
+        odd()
+    }
+
+    fun renew(name: String, owner: String, ttl: Double) -> Result[Bool, Error] {
+        let r = self.db.with { c -> c.run(self.renews, keys=[self.key(name, "held")], args=[owner, micros(ttl)]) }.mapErr(said)?
+        if let .integer(n) = r {
+            return ok(n == 1)
+        }
+        odd()
+    }
+
+    fun free(name: String, owner: String) -> Result[(), Error] {
+        let commands = ["held", "line", "ends"].map { p -> ["ZREM", self.key(name, p), owner] }
+        let _ = self.db.with { c -> c.pipeline(commands) }.mapErr(said)?
+        ok(())
+    }
+
+    fun count(name: String) -> Result[Int, Error] {
+        let r = self.db.with { c -> c.run(self.counts, keys=[self.key(name, "held")]) }.mapErr(said)?
+        if let .integer(n) = r {
+            return ok(n)
+        }
+        odd()
+    }
+}
+
+fun said(e: RedisError) -> Error = Error.msg(e.message())
+
+fun micros(seconds: Double) -> String = "{Int(seconds * 1.0e6)}"
+
+fun odd[T]() -> Result[T, Error] = err(Error.msg("the script of the lease answered something else"))
+
+/// Leases in the Redis of `db`, under keys that begin with `prefix`. Give the pool a `timeout`
+/// and a `waitTimeout` well below a third of the leases' length: a Redis that hangs must not
+/// take the time in which a lease is renewed.
+public fun store(db: Pool, prefix: String = "lease") -> InRedis = InRedis(db=db, prefix=prefix)

@@ -1,0 +1,284 @@
+//! Taking a lease, keeping it, and knowing when it is lost.
+
+import std.crypto
+import std.log
+import std.task
+import std.task.{Atomic, Channel, Task}
+import std.time
+import clock
+import store.{Answer, Store}
+
+/// How much of a lease its holder counts on: the rest is for clocks that do not run alike.
+const TRUST = 0.9
+/// How long a place in the line lasts when who waits does not ask again.
+const LINE = 5.0
+/// The pauses between two questions of one that waits.
+const LEAST_PAUSE = 0.01
+const MOST_PAUSE = 0.25
+
+/// Why there is no lease.
+public enum LeaseError: Error {
+    /// Others had it for the whole time one was ready to wait.
+    busy(name: String)
+    /// It was held, and is not any more: the store was away too long, or this program stood still.
+    lost(name: String)
+    /// The store could not be asked.
+    store(why: String)
+
+    fun message() -> String = when self {
+        .busy(n) -> "lease: `{n}` is taken"
+        .lost(n) -> "lease: `{n}` was lost"
+        .store(w) -> "lease: {w}"
+    }
+}
+
+/// What a [Held] and the task that renews it share.
+class Core {
+    let store: any Store
+    let name: String
+    let owner: String
+    let ttl: Double
+    /// until when it is surely held, in microseconds of [clock]
+    let until: Atomic[Int]
+    let gone: Atomic[Bool] = Atomic(false)
+    /// something comes when it is given back
+    let back: Channel[Bool] = Channel(capacity=1)
+    /// closed when it is not held any more
+    let over: Channel[Bool] = Channel(capacity=1)
+
+    /// The seconds for which it is surely held.
+    fun left() -> Double = Double(self.until.load()) / 1.0e6 - clock.seconds()
+
+    fun isHeld() -> Bool = !self.gone.load() && self.left() > 0.0
+
+    fun end() {
+        if self.gone.compareSwap(false, true) {
+            self.over.close()
+        }
+    }
+
+    /// Renews it three times in its length, until it is given back or lost.
+    fun keep() {
+        var pause = self.ttl / 3.0
+        var away = false
+        loop {
+            if self.back.receive(timeout=pause.min(self.left().max(0.0))) != nil || self.gone.load() {
+                return
+            }
+            if !self.isHeld() {
+                self.end()
+                return
+            }
+            let asked = clock.seconds()
+            when self.store.renew(self.name, self.owner, self.ttl) {
+                ok(true) -> {
+                    self.until.store(sureUntil(asked, self.ttl))
+                    pause = self.ttl / 3.0
+                    away = false
+                }
+                ok(false) -> {
+                    self.end()
+                    return
+                }
+                err(e) -> {
+                    // (once for each time it is away)
+                    if !away {
+                        log.warn().str("lease", self.name).str("error", e.message()).msg("lease: not renewed, tried again until it ends")
+                    }
+                    away = true
+                    pause = (self.ttl / 20.0).max(0.01)
+                }
+            }
+        }
+    }
+}
+
+/// A lease that is held. A task renews it until [release], or until nothing holds this value.
+public class Held: Drop {
+    /// Higher than that of everybody who held this name before. Send it along with what you
+    /// write, and let the place you write to refuse a lower one than it has seen: then a server
+    /// that stood still, and does not know yet that it lost the lease, does no harm.
+    public let token: Int
+    let core: Core
+    let keeper: Task[()]
+
+    public fun name() -> String = self.core.name
+
+    /// Whether it is surely still held. False when it could not be renewed in time, a little
+    /// before others can have it.
+    public fun isHeld() -> Bool = self.core.isHeld()
+
+    /// An error when it is not held any more, to stop with `?` between two steps of the work.
+    public fun check() -> Result[(), LeaseError] = if self.isHeld() { ok(()) } else { err(.lost(name=self.core.name)) }
+
+    /// Waits until it is lost or given back, at most `timeout` seconds; whether it is.
+    public fun waitLost(timeout: Double) -> Bool {
+        let end = clock.seconds() + timeout
+        loop {
+            let rest = end - clock.seconds()
+            if !self.isHeld() || rest <= 0.0 {
+                return !self.isHeld()
+            }
+            // (its time may be up while the store still thinks about an answer)
+            let _ = self.core.over.receive(timeout=rest.min(self.core.left()).max(0.001))
+        }
+    }
+
+    /// Gives it back, so that the next has it at once. Again does nothing.
+    public fun release() {
+        if self.core.back.trySend(true) {
+            self.core.end()
+            // (when the store is away it ends by itself)
+            if let err(e) = giveBack(self.core.store, self.core.name, self.core.owner) {
+                log.warn().str("lease", self.core.name).str("error", e.message()).msg("lease: not given back, it ends by itself")
+            }
+            // (nothing of it runs any more after this)
+            let _ = self.keeper.joinResult()
+        }
+    }
+
+    fun drop() {
+        self.release()
+    }
+}
+
+/// Leases in one store. Every task may use it at once.
+public class Leases {
+    let store: any Store
+    let ttl: Double
+
+    /// The lease of `name`, if one is free now; `nil` when it is taken. `seats`: how many may
+    /// hold the name at the same time (everybody who uses the name gives the same number).
+    public fun tryHold(name: String, seats: Int = 1) -> Result[Held?, LeaseError] {
+        assert(seats > 0, "lease: seats must be above 0")
+        let owner = newOwner()
+        let asked = clock.seconds()
+        when self.store.take(name, owner, seats, self.ttl, 0.0) {
+            ok(.held(token)) -> ok(self.begin(name, owner, token, asked))
+            ok(.taken(_)) -> ok(nil)
+            err(e) -> {
+                // (the answer may be what was lost)
+                let _ = giveBack(self.store, name, owner)
+                err(.store(why=e.message()))
+            }
+        }
+    }
+
+    /// Waits for the lease of `name`, at most `wait` seconds. Those who wait get it in the order
+    /// in which they came, over all servers. While the store is away it is asked again.
+    public fun hold(name: String, seats: Int = 1, wait: Double = 30.0) -> Result[Held, LeaseError] {
+        assert(seats > 0, "lease: seats must be above 0")
+        let owner = newOwner()
+        let start = clock.seconds()
+        var pause = LEAST_PAUSE
+        var why: String? = nil
+        var got = false
+        // (also when the task is cancelled while it waits)
+        defer {
+            if !got {
+                let _ = giveBack(self.store, name, owner)
+            }
+        }
+        loop {
+            let asked = clock.seconds()
+            let left = start + wait - asked
+            var most = MOST_PAUSE
+            when self.store.take(name, owner, seats, self.ttl, LINE) {
+                ok(.held(token)) -> {
+                    got = true
+                    return ok(self.begin(name, owner, token, asked))
+                }
+                ok(.taken(seconds)) -> {
+                    why = nil
+                    most = most.min(seconds.max(LEAST_PAUSE))
+                }
+                err(e) -> why = e.message()
+            }
+            if left <= 0.0 {
+                return err(if let some(w) = why { .store(why=w) } else { .busy(name=name) })
+            }
+            time.sleep(pause.min(most).min(left.max(0.001)))
+            pause = (pause * 1.5).min(MOST_PAUSE)
+        }
+    }
+
+    /// Holds the lease of `name` while `body` runs. When it is lost meanwhile, `body` goes on
+    /// (ask `held.check()?` between its steps) and the answer is an error.
+    public fun run[T](name: String, seats: Int = 1, wait: Double = 30.0, body: (Held) -> T) -> Result[T, LeaseError] {
+        let held = self.hold(name, seats=seats, wait=wait)?
+        defer {
+            held.release()
+        }
+        let r = body(held)
+        held.check()?
+        ok(r)
+    }
+
+    /// Runs `body` on one server at a time: this call waits until this one leads, and runs it.
+    /// When the lease is lost, the task of `body` is cancelled (it stops at its next wait), and
+    /// this server waits for its turn again. Ends when `body` returns. To stop leading, cancel
+    /// the task that called this.
+    public fun lead(name: String, body: (Held) -> ()) {
+        loop {
+            // (an error is said in the log, and tried again)
+            let held = when self.hold(name, wait=60.0) {
+                ok(h) -> h
+                err(.busy(_)) -> continue
+                err(e) -> {
+                    log.warn().str("lease", name).str("error", e.message()).msg("lease: cannot lead yet")
+                    time.sleep(1.0)
+                    continue
+                }
+            }
+            defer {
+                held.release()
+            }
+            var lost = false
+            var failed: String? = nil
+            scope {
+                let t = spawn body(held)
+                while !t.isDone() {
+                    if held.waitLost(0.05) && !t.isDone() {
+                        lost = true
+                        t.cancel()
+                        break
+                    }
+                }
+                if let err(e) = t.joinResult() {
+                    failed = some(e.message())
+                }
+            }
+            if let some(why) = failed {
+                assert(lost, why)
+            } else {
+                return
+            }
+        }
+    }
+
+    /// How many hold `name` now.
+    public fun count(name: String) -> Result[Int, LeaseError] = self.store.count(name).mapErr { e -> .store(why=e.message()) }
+
+    fun begin(name: String, owner: String, token: Int, asked: Double) -> Held {
+        let core = Core(store=self.store, name=name, owner=owner, ttl=self.ttl, until=Atomic(sureUntil(asked, self.ttl)))
+        Held(token=token, core=core, keeper=task.spawnDetached { core.keep() })
+    }
+}
+
+/// Until when a lease of `ttl` seconds asked for at `asked` is surely held, in microseconds.
+fun sureUntil(asked: Double, ttl: Double) -> Int = Int((asked + ttl * TRUST) * 1.0e6)
+
+/// In a task of its own: a task that was cancelled cannot talk to the store any more.
+fun giveBack(store: any Store, name: String, owner: String) -> Result[(), Error] {
+    let t = task.spawnDetached { store.free(name, owner) }
+    t.joinResult()?
+}
+
+fun newOwner() -> String = crypto.hex(crypto.randomBytes(12))
+
+/// Leases kept in `store`. `ttl`: how many seconds after a server died its leases are free
+/// again; a shorter one asks the store more often (three times in its length).
+public fun leases(store: any Store, ttl: Double = 15.0) -> Leases {
+    assert(ttl >= 0.1, "lease: ttl must be at least 0.1 seconds")
+    Leases(store=store, ttl=ttl)
+}

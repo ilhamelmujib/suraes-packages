@@ -1,0 +1,108 @@
+//! Leases in PostgreSQL (11 or later), in two tables and a function that [store] makes when
+//! they are not there. A lease is as safe as the other rows of the database, and works behind a
+//! pooler such as PgBouncer (it is no session's lock).
+//!
+//! ```suraes
+//! import pkg.lease
+//! import pkg.lease.inpostgres
+//! import pkg.postgres
+//!
+//! let leases = lease.leases(inpostgres.store(postgres.poolUrl("postgres://app@localhost/app", timeout=2.0)?)?)
+//! ```
+
+import pkg.postgres
+import pkg.postgres.{Pool, PgError, Value}
+import store.{Answer, Store}
+
+/// `T` is the name of the tables. The advisory lock puts two who ask for the same name one
+/// after the other; it is the transaction's, so it ends with the call. The last lines remove
+/// what dead servers left under names nobody asks for any more.
+const SCHEMA = """
+    CREATE TABLE IF NOT EXISTS T_held (name text NOT NULL, owner text NOT NULL, ends timestamptz NOT NULL, PRIMARY KEY (name, owner));
+    CREATE TABLE IF NOT EXISTS T_line (name text NOT NULL, owner text NOT NULL, place bigint NOT NULL, ends timestamptz NOT NULL, PRIMARY KEY (name, owner));
+    CREATE SEQUENCE IF NOT EXISTS T_place;
+    CREATE SEQUENCE IF NOT EXISTS T_token;
+    CREATE OR REPLACE FUNCTION T_take(n text, me text, seats int, ttl float8, wait float8, OUT token bigint, OUT seconds float8) LANGUAGE plpgsql AS $body$
+    DECLARE
+      moment timestamptz;
+      mine bigint;
+      before int;
+      held int;
+      had boolean;
+    BEGIN
+      IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+        RAISE EXCEPTION 'a lease is taken in a READ COMMITTED transaction';
+      END IF;
+      PERFORM pg_advisory_xact_lock(hashtextextended('T:' || n, 0));
+      moment := clock_timestamp();
+      DELETE FROM T_held WHERE name = n AND ends <= moment;
+      DELETE FROM T_line WHERE name = n AND ends <= moment;
+      SELECT place INTO mine FROM T_line WHERE name = n AND owner = me;
+      SELECT count(*) INTO before FROM T_line WHERE name = n AND (mine IS NULL OR place < mine);
+      SELECT count(*), coalesce(bool_or(owner = me), false) INTO held, had FROM T_held WHERE name = n;
+      IF had OR before < seats - held THEN
+        DELETE FROM T_line WHERE name = n AND owner = me;
+        INSERT INTO T_held VALUES (n, me, moment + make_interval(secs => ttl))
+          ON CONFLICT (name, owner) DO UPDATE SET ends = excluded.ends;
+        token := nextval('T_token');
+        RETURN;
+      END IF;
+      IF wait > 0 THEN
+        IF mine IS NULL THEN
+          INSERT INTO T_line VALUES (n, me, nextval('T_place'), moment + make_interval(secs => wait));
+        ELSE
+          UPDATE T_line SET ends = moment + make_interval(secs => wait) WHERE name = n AND owner = me;
+        END IF;
+      END IF;
+      SELECT coalesce(extract(epoch FROM min(ends) - moment), ttl) INTO seconds FROM T_held WHERE name = n;
+    END $body$;
+    DELETE FROM T_held WHERE ctid = ANY (ARRAY(SELECT ctid FROM T_held WHERE ends < now() - interval '1 day' FOR UPDATE SKIP LOCKED));
+    DELETE FROM T_line WHERE ctid = ANY (ARRAY(SELECT ctid FROM T_line WHERE ends < now() - interval '1 day' FOR UPDATE SKIP LOCKED));
+    """
+
+/// Made by [store].
+public class InPostgres: Store {
+    let db: Pool
+    let table: String
+
+    fun take(name: String, owner: String, seats: Int, ttl: Double, line: Double) -> Result[Answer, Error] {
+        let sql = "SELECT token, seconds FROM {self.table}_take($1, $2, $3, $4, $5)"
+        self.db.with { c ->
+            let r = c.queryRow(sql, [.text(name), .text(owner), .int(seats), .double(ttl), .double(line)])?
+            if r.isNullAt(0)? { ok(.taken(seconds=r.doubleAt(1)?)) } else { ok(.held(token=r.intAt(0)?)) }
+        }.mapErr(said)
+    }
+
+    fun renew(name: String, owner: String, ttl: Double) -> Result[Bool, Error] {
+        let sql = "UPDATE {self.table}_held SET ends = clock_timestamp() + make_interval(secs => $3) WHERE name = $1 AND owner = $2 AND ends > clock_timestamp()"
+        let n = self.db.execute(sql, [.text(name), .text(owner), .double(ttl)]).mapErr(said)?
+        ok(n == 1)
+    }
+
+    fun free(name: String, owner: String) -> Result[(), Error] {
+        let sql = "WITH a AS (DELETE FROM {self.table}_line WHERE name = $1 AND owner = $2) DELETE FROM {self.table}_held WHERE name = $1 AND owner = $2"
+        let _ = self.db.execute(sql, [.text(name), .text(owner)]).mapErr(said)?
+        ok(())
+    }
+
+    fun count(name: String) -> Result[Int, Error] {
+        let sql = "SELECT count(*) FROM {self.table}_held WHERE name = $1 AND ends > clock_timestamp()"
+        self.db.with { c -> (c.queryRow(sql, [.text(name)])?).intAt(0) }.mapErr(said)
+    }
+}
+
+fun said(e: PgError) -> Error = Error.msg(e.message())
+
+/// Leases in the database of `db`, in tables whose names begin with `table` (letters, digits
+/// and `_`); they are made when they are not there. Give the pool a `timeout` well below a
+/// third of the leases' length.
+public fun store(db: Pool, table: String = "lease") -> Result[InPostgres, PgError] {
+    let plain = !table.isEmpty && table.bytes().all { b -> (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 }
+    assert(plain, "lease: the name of the tables has letters a-z, digits and _")
+    // (two servers that start together would both make them)
+    db.transaction { c ->
+        let _ = c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1))", [.text(table)])?
+        c.batch(SCHEMA.replace("T_", table + "_").replace("'T:'", "'{table}:'"))
+    }?
+    ok(InPostgres(db=db, table=table))
+}
