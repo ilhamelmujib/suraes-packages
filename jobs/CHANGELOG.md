@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Runs on suraes 0.7 too.
+
 ## 0.1.0
 
 First release. Needs suraes 0.6 and the `postgres` package.

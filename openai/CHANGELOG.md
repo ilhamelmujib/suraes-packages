@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
+- Runs on suraes 0.7 too.
 - Embeddings answers are read faster (numbers as text about 30%): fewer checks for each digit,
   and a 32-bit float of the base64 form becomes a number in line.
-- Embeddings in the base64 form are read through `std.base64` and, on arm64 with suraes after
-  0.6, a NEON kernel of the compiler for the floats: an answer of 2,048 embeddings in about
+- Embeddings in the base64 form are read through `std.base64` and, on arm64 with suraes
+  0.7, a NEON kernel of the compiler for the floats: an answer of 2,048 embeddings in about
   60% of the time, ahead of async-openai (Rust) on the same machine.
 
 ## 0.2.2

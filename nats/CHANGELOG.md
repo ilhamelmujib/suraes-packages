@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Runs on suraes 0.7 too.
+
 ## 0.3.0
 
 Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`). No change in the public API: nothing to migrate.

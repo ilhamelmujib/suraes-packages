@@ -31,7 +31,7 @@
       <b>Up to 1.9× faster than libpq</b>, and faster than the clients of C, Rust, Go,
       JavaScript and Python in every workload on Linux.
       <br><br>
-      <code>v0.5.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
+      <code>v0.6.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mysql.svg?v=3" width="48" align="left" alt="">
@@ -42,7 +42,7 @@
       <b>Up to 4.6× faster than libmysqlclient and the clients of Rust, Go, JavaScript
       and Python</b> where the client is the cost; level where the server is.
       <br><br>
-      <code>v0.5.0</code> · <a href="mysql/#benchmarks">benchmarks</a> · <a href="mysql/CHANGELOG.md">changes</a>
+      <code>v0.5.1</code> · <a href="mysql/#benchmarks">benchmarks</a> · <a href="mysql/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -80,7 +80,7 @@
       <b>More calls a second than the official SDKs of Rust, Go, TypeScript and Python</b>
       in every workload measured on macOS.
       <br><br>
-      <code>v0.3.1</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
+      <code>v0.3.2</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-web.svg?v=3" width="48" align="left" alt="">
@@ -116,7 +116,7 @@
       3× less CPU per operation; behind them on start-up with a password login and on decoding
       into nested structs.
       <br><br>
-      <code>v0.4.0</code> · <a href="mongodb/#benchmarks">benchmarks</a> · <a href="mongodb/CHANGELOG.md">changes</a>
+      <code>v0.5.0</code> · <a href="mongodb/#benchmarks">benchmarks</a> · <a href="mongodb/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -138,7 +138,7 @@
       <br><br>
       <b>Faster than nats.go, async-nats and nats-py</b> at publishing and at request/reply; slower to connect.
       <br><br>
-      <code>v0.3.0</code> · <a href="nats/#benchmarks">benchmarks</a> · <a href="nats/CHANGELOG.md">changes</a>
+      <code>v0.3.1</code> · <a href="nats/#benchmarks">benchmarks</a> · <a href="nats/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -149,7 +149,7 @@
       <br><br>
       <b>QoS 0, 1 and 2</b>, sessions that resume, and a client that reconnects by itself.
       <br><br>
-      <code>v0.2.2</code> · <a href="mqtt/CHANGELOG.md">changes</a>
+      <code>v0.2.3</code> · <a href="mqtt/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=3" width="48" align="left" alt="">
@@ -158,7 +158,7 @@
       <br><br>
       <b>The highest rate in every throughput row</b> against amqp091-go, amqprs, lapin, pika and amqplib; amqprs and amqplib use less CPU when consuming.
       <br><br>
-      <code>v0.1.2</code> · <a href="amqp/#benchmarks">benchmarks</a> · <a href="amqp/CHANGELOG.md">changes</a>
+      <code>v0.1.3</code> · <a href="amqp/#benchmarks">benchmarks</a> · <a href="amqp/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -178,7 +178,7 @@
       <br><br>
       <b>1.7× the 4 KB GETs a second</b> of the fastest other SDK (Go, Rust); the Rust SDK downloads a large file to disk faster.
       <br><br>
-      <code>v0.2.2</code> · <a href="s3/#benchmarks">benchmarks</a> · <a href="s3/CHANGELOG.md">changes</a>
+      <code>v0.2.3</code> · <a href="s3/#benchmarks">benchmarks</a> · <a href="s3/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -189,7 +189,7 @@
       <br><br>
       <b>About twice the messages a second</b> of lettre, net/smtp, go-mail, nodemailer and smtplib; behind lettre at encoding an attachment.
       <br><br>
-      <code>v0.2.2</code> · <a href="smtp/#benchmarks">benchmarks</a> · <a href="smtp/CHANGELOG.md">changes</a>
+      <code>v0.2.3</code> · <a href="smtp/#benchmarks">benchmarks</a> · <a href="smtp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jwt.svg?v=3" width="48" align="left" alt="">
@@ -209,7 +209,7 @@
       <br><br>
       <b>The same JPEG pixels as libjpeg-turbo</b>, bit for bit, and resizes within 1 of Pillow’s.
       <br><br>
-      <code>v0.1.3</code> · <a href="image/CHANGELOG.md">changes</a>
+      <code>v0.1.4</code> · <a href="image/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=3" width="48" align="left" alt="">
@@ -218,7 +218,7 @@
       <br><br>
       <b>Chat, streaming, tool calls, structured output and embeddings</b> for OpenAI’s API and the servers that speak it.
       <br><br>
-      <code>v0.2.2</code> · <a href="openai/CHANGELOG.md">changes</a>
+      <code>v0.2.3</code> · <a href="openai/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -229,7 +229,7 @@
       <br><br>
       <b>A 61-file snapshot in 14 ms</b> from a local Hub (Python 193 ms, Rust 31–39 ms); on huggingface.co level with Python or about 14% behind.
       <br><br>
-      <code>v0.2.2</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
+      <code>v0.2.3</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=3" width="48" align="left" alt="">
@@ -258,7 +258,7 @@
       <br><br>
       <b>Faster than the Go SDK</b> at an unsampled span (3×), counters, histograms and OTLP export, and level with the Rust SDK at an unsampled span; the Rust SDK is faster at everything else.
       <br><br>
-      <code>v0.1.0</code> · <a href="otel/#benchmarks">benchmarks</a> · <a href="otel/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="otel/#benchmarks">benchmarks</a> · <a href="otel/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -278,7 +278,7 @@
       <br><br>
       <b>Faster than every official SDK at single requests and the first token</b>, with 6 MB of memory; the Rust SDK parses streams and batch results 2.5–2.7× faster.
       <br><br>
-      <code>v0.1.0</code> · <a href="anthropic/#benchmarks">benchmarks</a> · <a href="anthropic/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="anthropic/#benchmarks">benchmarks</a> · <a href="anthropic/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -289,7 +289,7 @@
       <br><br>
       <b>Faster than River and apalis-postgres on every workload</b>: 1.2–3× River's throughput and a third of its start latency; apalis uses half the memory and less CPU on bulk inserts.
       <br><br>
-      <code>v0.1.0</code> · <a href="jobs/#benchmarks">benchmarks</a> · <a href="jobs/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="jobs/#benchmarks">benchmarks</a> · <a href="jobs/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pgvector.svg?v=3" width="48" align="left" alt="">
@@ -298,7 +298,7 @@
       <br><br>
       <b>Ahead of pgvector-go and pgvector-rust on COPY, reads and nearest-neighbor search</b>, with the lowest search latency and memory on one connection; their vector codecs are 2.6–5× faster.
       <br><br>
-      <code>v0.1.0</code> · <a href="pgvector/#benchmarks">benchmarks</a> · <a href="pgvector/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="pgvector/#benchmarks">benchmarks</a> · <a href="pgvector/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -309,7 +309,7 @@
       <br><br>
       <b>Hit ratio level with quick_cache's, above otter's and moka's</b>; ahead of quick_cache from 8 tasks and of otter in one task and on writes, behind quick_cache in one task and otter's lock-free reads from 8.
       <br><br>
-      <code>v0.1.0</code> · <a href="cache/#benchmarks">benchmarks</a> · <a href="cache/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="cache/#benchmarks">benchmarks</a> · <a href="cache/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-templates.svg?v=3" width="48" align="left" alt="">
@@ -318,7 +318,7 @@
       <br><br>
       <b>5.5× as fast as templ and up to 27× as fast as html/template</b>, with a tenth of their memory; sailfish and askama are 2–7× faster.
       <br><br>
-      <code>v0.1.0</code> · <a href="templates/#benchmarks">benchmarks</a> · <a href="templates/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="templates/#benchmarks">benchmarks</a> · <a href="templates/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>

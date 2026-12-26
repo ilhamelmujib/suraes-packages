@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- **Structs and lists inside a `@derive(Record)` struct** (with the suraes after 0.6, whose
+Needs suraes 0.7.
+
+- **Structs and lists inside a `@derive(Record)` struct** (suraes 0.7's
   derive has them): `findAllRecords` and `allRecords` read a document in a document into a
   struct field and an array into a list field, with no JSON on the way. Reading 10,000
   documents with a nested document and a list into structs takes about a fifth of the time of
@@ -13,7 +15,7 @@
   the bytes, after checking that every element ends inside them.
 - The fields and methods of `Bson`, `MongoError`, `ReadPreference` and `InsertManyResult` that programs use are marked
   `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
+  need this version with suraes 0.7. No change in behaviour.
 
 ## 0.4.0
 

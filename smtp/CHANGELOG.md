@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
+- Runs on suraes 0.7 too.
 - The fields and methods of `SmtpError` that programs use are marked
   `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
+  need this version with suraes 0.7. No change in behaviour.
 - A text part is searched for a line that starts with a dot with one look at each byte.
 
 ## 0.2.2

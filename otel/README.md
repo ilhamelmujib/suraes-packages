@@ -8,7 +8,7 @@
 ## Install
 
 ```sh
-suraes add otel               # or otel@0.1.0
+suraes add otel               # or otel@0.1.1
 ```
 
 otel 0.1 needs suraes 0.6.

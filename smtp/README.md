@@ -9,7 +9,7 @@
 ## Install
 
 ```sh
-suraes add smtp               # or smtp@0.2.2
+suraes add smtp               # or smtp@0.2.3
 ```
 
 smtp 0.2 needs suraes 0.4. With suraes 0.3, use smtp 0.1.0:

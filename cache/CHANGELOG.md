@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
+- Runs on suraes 0.7 too.
 Faster, and smaller: the same policy and API, a new layout of each shard. Best of 5 runs on
 one machine (Apple M5), before and after; quick_cache for reference ([bench/](bench/)):
 

@@ -9,7 +9,7 @@
 ## Install
 
 ```sh
-suraes add amqp               # or amqp@0.1.2
+suraes add amqp               # or amqp@0.1.3
 ```
 
 It needs suraes 0.4 or later.

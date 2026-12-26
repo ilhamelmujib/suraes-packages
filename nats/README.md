@@ -8,7 +8,7 @@
 ## Install
 
 ```sh
-suraes add nats               # or nats@0.3.0
+suraes add nats               # or nats@0.3.1
 ```
 
 nats 0.3 needs suraes 0.6. With suraes 0.4 or 0.5, use nats 0.2.1 (the same API); with suraes 0.3, use nats 0.1.0 (no NKey or `.creds` logins):

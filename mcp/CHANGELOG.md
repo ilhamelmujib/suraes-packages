@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Runs on suraes 0.7 too.
+
 ## 0.3.1
 
 - **Fixed: calls sent right after `initialize` on stdio.** `serveStdio` gave `initialize`

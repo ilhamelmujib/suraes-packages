@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
+- Runs on suraes 0.7 too.
 - Compiles with suraes main 2c246307 and later, which refuse to pass a borrowed closure on to an optional
   parameter. No change in behaviour.
 - The fields and methods of `Rows`, `QueryEvent` and `Migration` that programs use are marked
   `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
+  need this version with suraes 0.7. No change in behaviour.
 
 ## 0.5.0
 

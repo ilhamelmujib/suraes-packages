@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
-- A `vector` is written and read through NEON kernels of the compiler on arm64 (suraes after
-  0.6; older compilers and other processors run the same code as before): 1,536 numbers in
+- Runs on suraes 0.7 too.
+- A `vector` is written and read through NEON kernels of the compiler on arm64 (suraes 0.7; older compilers and other processors run the same code as before): 1,536 numbers in
   about 1 µs each way, from about 3 µs.
 
 ## 0.1.0

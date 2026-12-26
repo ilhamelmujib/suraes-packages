@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+- Runs on suraes 0.7 too.
 - **A run writes through a cursor**: after the one check of the room, a run keeps the
   address of the next byte in a local and stores the length once at the end
   (`cursor`, `wordAt`, `putAt`, `finish`; `Render` gains `renderAt`, with a default), and

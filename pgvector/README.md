@@ -1,7 +1,7 @@
 # pgvector
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/pgvector-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/pgvector-v0.1.1-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-PostgreSQL%20%2B%20pgvector-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -51,7 +51,7 @@ every search row, and in memory for one connection.
 ## Install
 
 ```sh
-suraes add pgvector                # or pgvector@0.1.0
+suraes add pgvector                # or pgvector@0.1.1
 ```
 
 pgvector 0.1 needs suraes 0.6 and PostgreSQL with the pgvector extension (0.7 or newer for

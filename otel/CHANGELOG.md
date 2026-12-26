@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
+- Runs on suraes 0.7 too.
 - `shutdown` returns when the background task has ended, not a moment before, so a program (or a
   test that counts its memory) finds nothing of it still running.
 
