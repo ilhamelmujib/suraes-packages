@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **An app shown inside another program.** `suraes app preview` runs an app with no window: its picture goes to
+  stdout, touches and keys come from stdin, and the app's code is built and loaded again at each save, keeping its
+  state (a line of stderr tells of each build; what does not build leaves the app as it was). `ui.Viewport(image) { e -> … }`
+  is the other side: a picture that something else draws, which hears presses, the pointer, the wheel and, once
+  clicked, the keyboard. `Image.ofPixels` and `image.withRows` make its pictures, `displayScale()` says how many
+  pixels a point has (Macs). `examples/ide` shows the app beside its code this way. The command runs on a Mac only, for now.
 - **What a desktop app needs, first of all an editor.** On a Mac `appMenus([AppMenu("File", [menuCommand("Save",
   keys="cmd+s") { … }])])` puts the app's own menus in the menu bar, `windowTitle(title, edited=)` changes the title
   while the app runs, `onWindowClose { … }` may keep the window open, and `quit()` ends the app.

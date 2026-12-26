@@ -20,6 +20,12 @@ the rest works.
   file, run the project or quit. You are asked only when a file cannot be saved, or when another program
   changed it too: nothing of either is written over without your word. Command-S also tidies the file up
   (`suraes fmt`).
+- **Shows the app beside its code** (Option-Command-P, for a project that uses [ui](../../ui)): it runs, on a phone's
+  screen, a tablet's or all the room there is, light or dark, and can be clicked and typed into. What you type is
+  saved after a third of a second then, and the app goes on with the new code from where it was. Code that does not build is
+  told under the picture, and the app stays; an app that crashes takes nothing with it, and its last words are
+  shown. What it prints is under *Preview* in the lower panel. Macs only. The first time, what runs the app is built, which takes
+  about 10 seconds.
 - **Knows the language**, through `suraes lsp`: errors while you type, completion, what a name is (rest the pointer on
   it), its definition (F12 or Command-click), its uses (Shift-F12), and a new name everywhere (F2).
 - **Runs the project**: Command-R runs, Command-U tests, Shift-Command-B builds. A place named in the output is a link.
@@ -27,14 +33,14 @@ the rest works.
   (Shift-Command-F).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it.
 
-Not there: Git, a terminal, a debugger, a live preview, word wrap, folding, two files side by side.
+Not there: Git, a terminal, a debugger, word wrap, folding, two files side by side.
 
 ## How it is made
 
 | Folder | What is in it |
 |---|---|
 | `src/domain/` | What only computes: matching names, places in a text, paths |
-| `src/data/` | The disk, the language server and the tools as child processes, what is remembered |
+| `src/data/` | The disk, the language server, the preview and the tools as child processes, what is remembered |
 | `src/workbench/` | The one screen: `contract` (state, intents, effects), `reducer` (pure), `store` (does the effects), `view` and `components/` |
 
 The texts are not in the state: an editor's buffer is changed in place, and `workbench/documents.sur` keeps those.

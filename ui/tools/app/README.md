@@ -32,6 +32,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app dev                                     hot reload in a desktop window
     app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
+    app preview [--size 390x844]                the app with no window, for another program to show (macOS)
 
 Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos,linux,web}`.
 
@@ -62,6 +63,11 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   with `app mcp-lib` and loads it; the compiler's errors come back when it does not build).
   Everything the app or a build prints goes to stderr. Register it with your agent, for
   example `claude mcp add my-app -- /path/to/app mcp --project /path/to/project`.
+* **Another program shows the app** (`preview`): the host has no window, as for an agent, but it sends each
+  picture to stdout (`frame WIDTH HEIGHT TOP ROWS` and the rows that changed, as RGBA) and takes touches, keys and the size of the
+  screen from stdin, a line each; `ui/src/preview.sur` has the list. The code is built again at each save. Lines of
+  stderr that begin with `preview: ` tell how that goes: `starting` (the host is built, about 10 seconds; it is
+  kept in `build/app/preview` until the compiler or the `ui` package changes), `building`, `ready MS` and `broken "WHY"`. It ends when stdin does.
 * **Hot reload** (`dev`): builds a dev host once, the ui package with the whole runtime
   (bundle id `<id>.dev`, so it sits beside the app), and the app's own code on its own
   (`suraes build --lib`) into a library the host loads. It then watches `src/`: each save
