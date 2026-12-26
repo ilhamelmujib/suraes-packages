@@ -9,6 +9,8 @@
 - **Folding and wrapping in a `CodeEditor`.** What is indented under a line folds away with the mark by its number, or
   `code.fold(line)`, `unfold`, `foldAll` and `unfoldAll`; a search or a jump that goes there opens it. With `code.wraps` a
   long line goes on below. `rowCount()` is how many rows there are then.
+- **Markdown in a `CodeEditor`.** `CodeLanguage.markdown()` colours headings, lists, links and code, and what is in a
+  block of suraes as suraes.
 - **Scroll bars.** A `CodeEditor` has one that the mouse can drag, with marks where something is wrong, found or
   changed; `WithScrollBar(list)` gives one to a list of a desktop app. Phones have none.
 - **A `Drawing` that hears the mouse and the keyboard.** With `onEvent` it hears what a `Viewport` does, and `ref` gives it

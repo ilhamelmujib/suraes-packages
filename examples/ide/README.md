@@ -31,7 +31,8 @@ the rest works.
 - **Runs the project**: Command-R runs, Command-U tests, Shift-Command-B builds. A place named in the output is a link.
 - **Finds**: a file (Command-P), a command (Shift-Command-P), a function or a type of the file (Shift-Command-O) or of the
   project (Command-T), words in the file (Command-F) or in all of them (Shift-Command-F).
-- **Git**: a bar beside each line that is other than in the last commit (Option-F8 goes to the next), a letter by each
+- **Git**: a bar beside each line that is other than in the last commit (Option-F8 goes to the next, Option-Command-Z takes
+  one back), who wrote a line, when and why (Option-Command-B), a letter by each
   file that differs, and *Changes* at the left (Control-Shift-G): what changed in a file, staging, discarding (asked about
   first; a new file goes to the Trash), a message and Command-Return to commit. With nothing staged, Commit takes
   everything, and its button says so. The branch is at the bottom left: press it to go to another or make one. Pull and
@@ -45,7 +46,7 @@ the rest works.
 - Is light or dark as the Mac is, or as you say (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it.
 
-Not there: Git's history, blame, stashes and staging part of a file, a debugger.
+Not there: Git's history, stashes and staging part of a file, a debugger.
 
 ## How it is made
 
