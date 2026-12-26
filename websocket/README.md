@@ -16,7 +16,8 @@ server side of a connection, on its own or behind the [web](../web) package.
 suraes add websocket            # or websocket@0.4.0
 ```
 
-websocket 0.2 needs suraes 0.4. With suraes 0.3, use websocket 0.1.0:
+websocket 0.4 needs suraes 0.6. With suraes 0.4 or 0.5, use `websocket@0.2.2`; with suraes 0.3,
+websocket 0.1.0:
 `suraes add websocket --git https://github.com/ilhamelmujib/suraes-packages.git --tag websocket-v0.1.0 --dir websocket`.
 
 ## Client
