@@ -31,16 +31,21 @@ the rest works.
 - **Runs the project**: Command-R runs, Command-U tests, Shift-Command-B builds. A place named in the output is a link.
 - **Finds**: a file (Command-P), a command (Shift-Command-P), words in the file (Command-F) or in all of them
   (Shift-Command-F).
+- **Git**: a bar beside each line that is other than in the last commit (Option-F8 goes to the next), a letter by each
+  file that differs, and *Changes* at the left (Control-Shift-G): what changed in a file, staging, discarding (asked about
+  first; a new file goes to the Trash), a message and Command-Return to commit. With nothing staged, Commit takes
+  everything, and its button says so. The branch is at the bottom left: press it to go to another or make one. Pull and
+  Push run `git` in the *Output* panel; it cannot ask for a password there, so the remote needs a key or a credential helper.
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it.
 
-Not there: Git, a terminal, a debugger, word wrap, folding, two files side by side.
+Not there: Git's history, blame, stashes and staging part of a file, a terminal, a debugger, word wrap, folding, two files side by side.
 
 ## How it is made
 
 | Folder | What is in it |
 |---|---|
-| `src/domain/` | What only computes: matching names, places in a text, paths |
-| `src/data/` | The disk, the language server, the preview and the tools as child processes, what is remembered |
+| `src/domain/` | What only computes: matching names, places in a text, paths, what changed between two texts, what Git says |
+| `src/data/` | The disk, the language server, the preview, Git and the tools as child processes, what is remembered |
 | `src/workbench/` | The one screen: `contract` (state, intents, effects), `reducer` (pure), `store` (does the effects), `view` and `components/` |
 
 The texts are not in the state: an editor's buffer is changed in place, and `workbench/documents.sur` keeps those.

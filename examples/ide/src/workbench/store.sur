@@ -2,6 +2,7 @@
 //! the tools and the open documents.
 import data.answers
 import data.disk
+import data.git
 import data.memory.{Memory, Session}
 import data.preview
 import data.preview.{Glass, Preview}
@@ -9,10 +10,14 @@ import data.server
 import data.server.{LanguageServer}
 import data.tool
 import data.tool.{Tool}
+import domain.difference
+import domain.difference.{Hunk}
 import domain.matching
 import domain.paths
 import domain.places
 import domain.project.{Edit, Found, Problem, Spot, Suggestion}
+import domain.repo
+import domain.repo.{Change}
 import pkg.ui
 import pkg.ui.{CodePlace, Store, Work}
 import std.fs
@@ -35,6 +40,14 @@ const PAUSES_SHOWN = 0.3
 /// How long saving waits for the server to tidy the file up: a server that hangs loses no work.
 const TIDIES_FOR = 2.0
 
+/// A file as the last commit has it.
+class Base {
+    /// That commit.
+    head: String
+    /// Nil if the file is not in it.
+    lines: [String]?
+}
+
 /// What does the effects.
 public class Crew {
     public let docs: Documents
@@ -50,6 +63,14 @@ public class Crew {
     shows: Int = 0
     /// Counts the servers started: what an older one says is not heard.
     turn: Int = 0
+    /// What is done with Git, one after the other: two at once would be in each other's way.
+    waiting: [() -> ()] = []
+    isGitBusy: Bool = false
+    isLooking: Bool = false
+    looksAgain: Bool = false
+    bases: [String: Base] = [:]
+    /// Counts the comparisons of each file: only the newest is heard.
+    lineTurns: [String: Int] = [:]
 
     /// Nothing is left running, and what was open is remembered: the app may end.
     public fun rest(s: WorkbenchState) {
@@ -68,8 +89,9 @@ public class Crew {
     /// The workbench is gone, and lets go of all it holds.
     public fun end(to: Desk) {
         self.rest(to.now())
+        self.waiting = []
         self.docs.dropAll()
-        for f in [self.docs.editor, self.docs.findField, self.docs.promptField, self.docs.searchField] {
+        for f in [self.docs.editor, self.docs.findField, self.docs.promptField, self.docs.searchField, self.docs.messageField, self.docs.comparedField] {
             f.onKey = nil
         }
         to.close()
@@ -585,12 +607,15 @@ public class Crew {
             }
         }
         let s = to.now()
-        let folder = projectOf(s.active, s.root)
-        when tool.start(self.compiler, [what], folder) {
+        self.launch(to, "suraes {what}", self.compiler, [what], projectOf(s.active, s.root))
+    }
+
+    fun launch(to: Desk, title: String, cmd: String, args: [String], folder: String, env: [String: String] = [:]) {
+        when tool.start(cmd, args, folder, env=env) {
             .err(why) -> to.send(.failed(why))
             .ok(t) -> {
                 self.tool = some(t)
-                to.send(.toolStarted("suraes {what}", folder=folder))
+                to.send(.toolStarted(title, folder=folder))
                 self.hearTool(to, t)
             }
         }
@@ -683,6 +708,134 @@ public class Crew {
         }
     }
 
+    // ------------------------------------------------------------------ Git
+
+    /// Does `job` when what was asked of Git before is done, then `next` with what came of it.
+    fun git[T](take job: () -> T, take next: (T) -> ()) {
+        self.waiting.push({
+            self.work.run(job) { r ->
+                self.isGitBusy = false
+                next(r)
+                self.nextGit()
+            }
+        })
+        self.nextGit()
+    }
+
+    fun nextGit() {
+        if self.isGitBusy || self.waiting.isEmpty {
+            return
+        }
+        let f = self.waiting[0]
+        self.waiting = self.waiting[1:]
+        self.isGitBusy = true
+        f()
+    }
+
+    /// Asks how things are; when it is asked for while Git answers, once more after that.
+    fun lookAtGit(to: Desk) {
+        let root = to.now().root
+        if root.isEmpty {
+            return
+        }
+        if self.isLooking {
+            self.looksAgain = true
+            return
+        }
+        self.isLooking = true
+        self.git({ git.look(root) }) { r ->
+            self.isLooking = false
+            if to.now().root == root {
+                to.send(.lookedAtGit(r))
+            } else {
+                self.looksAgain = true
+            }
+            if self.looksAgain {
+                self.looksAgain = false
+                self.lookAtGit(to)
+            }
+        }
+    }
+
+    /// Finds the lines of an open file that are other than in the last commit.
+    fun compareLines(to: Desk, path: String) {
+        let some(code) = self.docs.code(path) else { return }
+        let r = to.now().repo
+        let turn = (self.lineTurns.get(path) ?? 0) + 1
+        self.lineTurns[path] = turn
+        let some(repo) = r else {
+            if self.docs.setBars(path, []) {
+                to.send(.barsPut)
+            }
+            return
+        }
+        let (top, head, was) = (repo.top, repo.head, code.revision())
+        if !paths.isIn(path, top) {
+            return
+        }
+        let text = code.text()
+        let known = if let some(b) = self.bases.get(path) { if b.head == head { some(b.lines) } else { nil } } else { nil }
+        self.work.run({
+            let base = known ?? if let some(t) = git.committed(top, paths.within(path, top)) { some(difference.linesOf(t)) } else { nil }
+            // (a file that no commit has is new as a whole: a bar by every line says nothing)
+            let l: [Hunk] = if let some(b) = base { difference.hunks(b, difference.linesOf(text)) } else { [] }
+            (base, l)
+        }) { (base, l) ->
+            if self.lineTurns.get(path) != some(turn) {
+                return
+            }
+            self.bases[path] = Base(head=head, lines=base)
+            if let some(now) = self.docs.code(path) {
+                if now.revision() == was && self.docs.setBars(path, l) {
+                    to.send(.barsPut)
+                }
+            }
+        }
+    }
+
+    fun nextChange(to: Desk, path: String, step: Int) {
+        let some(code) = self.docs.code(path) else { return }
+        let l = code.bars().map { b -> b.line.min(code.lineCount() - 1) }
+        if l.isEmpty {
+            to.send(.failed("Nothing has changed in this file since the last commit"))
+            return
+        }
+        let here = code.caret().line
+        self.docs.show(Spot(path=path, line=if step > 0 { l.find({ x -> x > here }) ?? l[0] } else { l.reversed().find({ x -> x < here }) ?? l[l.count - 1] }))
+    }
+
+    fun compare(to: Desk, c: Change) {
+        let some(r) = to.now().repo else { return }
+        self.git({ git.sides(r, c) }) { answer ->
+            // (another one may be asked for by now)
+            if to.now().compared == some(c) {
+                to.send(.compared(c, when answer {
+                    .ok((old, new)) -> self.docs.compare(c.path, old, new)
+                    .err(why) -> err(why)
+                }))
+            }
+        }
+    }
+
+    /// Changes the repository, with every file saved before: Git sees only what is on the disk.
+    fun change(to: Desk, take job: (repo.Repo) -> Result[String, String], take intent: (Result[String, String]) -> Intent) {
+        self.saveAll(to)
+        let some(r) = to.now().repo else { return }
+        self.git({ job(r) }) { answer -> to.send(intent(answer)) }
+    }
+
+    fun push(to: Desk) {
+        let some(r) = to.now().repo else { return }
+        self.git({ git.pushing(r) }) { answer ->
+            when answer {
+                .ok(args) -> if !to.now().isRunning {
+                    self.launch(to, "git push", "git", args, r.top, env=git.QUIET)
+                }
+                .err(why) -> to.send(.failed(why))
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ every effect
 
     fun run(e: Effect, to: Desk) {
@@ -708,6 +861,7 @@ public class Crew {
             }
             .enter(folder) -> {
                 self.docs.dropAll()
+                self.bases = [:]
                 self.stopPreview()
                 let had = self.memory.session(folder)
                 self.startServer(to, folder)
@@ -738,6 +892,7 @@ public class Crew {
             .focus -> self.docs.editor.focus()
             .close(p) -> {
                 self.docs.drop(p)
+                self.bases.remove(p)
                 if let some(v) = self.server {
                     v.closed(p)
                 }
@@ -832,6 +987,34 @@ public class Crew {
                 t.stop()
             }
             .restartServer -> self.startServer(to, s.root)
+            .lookAtGit -> self.lookAtGit(to)
+            .beginRepo -> self.git({ git.begin(s.root) }) { r -> to.send(.gitDone(r)) }
+            .compare(c) -> self.compare(to, c)
+            .stage(c) -> self.change(to, { r -> git.stage(r, c) }, { r -> .gitDone(r) })
+            .unstage(c) -> self.change(to, { r -> git.unstage(r, c) }, { r -> .gitDone(r) })
+            .discard(c) -> self.change(to, { r -> git.discard(r, c) }, { r -> .gitDone(r) })
+            .commit(message, isAll) -> self.change(to, { r -> git.commit(r, message, isAll) }, { r -> .committed(r) })
+            .listBranches -> if let some(r) = s.repo {
+                self.git({ git.branches(r) }) { l -> to.send(.branchesListed(l)) }
+            }
+            .switchTo(name, isNew) -> {
+                self.saveAll(to)
+                // (one that another program changed too is asked about first)
+                if self.docs.unsaved().isEmpty {
+                    self.change(to, { r -> git.switchTo(r, name, isNew) }, { r -> .switched(name, r) })
+                } else {
+                    to.send(.failed("Save {paths.nameOf(self.docs.unsaved()[0])} first"))
+                }
+            }
+            .pull -> if let some(r) = s.repo {
+                self.saveAll(to)
+                self.launch(to, "git pull", "git", ["pull"], r.top, env=git.QUIET)
+            }
+            .push -> self.push(to)
+            .compareLines(p) -> self.compareLines(to, p)
+            .nextChange(step) -> self.nextChange(to, s.active, step)
+            .focusMessage -> self.docs.messageField.focus()
+            .focusCompared -> self.docs.comparedField.focus()
             .startPreview -> self.startPreview(to)
             .stopPreview -> self.stopPreview()
             .dressPreview -> self.dress(s)

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Bars beside the lines of a `CodeEditor`.** `code.setBars([CodeBar(line=3, count=2, tone=.success)])` puts a bar by lines 4
+  and 5, between their numbers and the text; with a `count` of 0 it stands between two lines, where something was taken
+  out, and `isFilled` colours the lines too. They move with the text. `examples/ide` shows with them what changed since
+  the last commit.
+- **Fixed: a tooltip that says what its button is called was read twice** by a screen reader ("Pull, Pull").
 - **An app shown inside another program.** `suraes app preview` runs an app with no window: its picture goes to
   stdout, touches and keys come from stdin, and the app's code is built and loaded again at each save, keeping its
   state (a line of stderr tells of each build; what does not build leaves the app as it was). `ui.Viewport(image) { e -> … }`
