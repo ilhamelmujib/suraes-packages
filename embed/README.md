@@ -83,11 +83,14 @@ model does not change under your stored vectors, and the download may be deleted
 
 | `precision=` | Closeness to the original | |
 |---|---|---|
-| `Precision.eight` (as a rule) | cosine at least 0.9995 | a quarter of the size |
+| `Precision.eight` (as a rule) | cosine at least 0.998, above 0.999 in the mean | a quarter of the size |
 | `Precision.half` | that of the weights in 16 bits | half of the size |
 | `Precision.full` | numbers differ by at most 2e-7 | |
 
-Measured against ONNX Runtime on 200 texts in many scripts (120 for the English models).
+Measured against ONNX Runtime on 200 texts in many scripts (120 for the English models), on a Mac
+and on Linux (ARM). In 8 bits the same text can give slightly different numbers on another kind of
+processor, and on a Mac also beside other texts: most round what goes into a layer too, Apple's from
+the M4 on only the weights. Take `Precision.half` where that matters.
 
 ## Speed
 

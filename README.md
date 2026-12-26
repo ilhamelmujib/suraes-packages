@@ -387,7 +387,7 @@
       <h3><a href="embed/">embed</a></h3>
       Vectors for sentences, made in your own program: search by meaning, topics and duplicates, across about 100 languages. Runs multilingual E5, MiniLM and BGE from the Hugging Face Hub on the processor, without Python or ONNX Runtime.
       <br><br>
-      <b>The same tokens as Hugging Face's tokenizers, and vectors as from ONNX Runtime</b> (cosine at least 0.9995 with weights in 8 bits, a quarter of the size). As fast as ONNX Runtime in a first look; not yet measured with care.
+      <b>The same tokens as Hugging Face's tokenizers, and vectors as from ONNX Runtime</b> (cosine at least 0.998 with weights in 8 bits, a quarter of the size). As fast as ONNX Runtime in a first look; not yet measured with care.
       <br><br>
       <code>v0.1.0</code> · <a href="embed/#readme">guide</a> · <a href="embed/CHANGELOG.md">changes</a>
     </td>
