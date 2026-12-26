@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
 - Works with suraes 0.7 too (`suraes = ">=0.4, <0.8"`). No change in the code.
 
