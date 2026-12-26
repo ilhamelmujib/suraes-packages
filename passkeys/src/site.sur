@@ -1,0 +1,440 @@
+//! Making a passkey and signing in with one (WebAuthn Level 3, §7.1 and §7.2).
+
+import std.base64
+import std.crypto
+import std.json
+import std.net
+import std.x509
+import authdata
+import authdata.{AuthData}
+import cbor
+import cbor.{Cbor}
+import keys
+import keys.{Algorithm, Key}
+
+/// Why a passkey was not made, or not accepted. Tell the person only that it did not work.
+public enum PasskeyError: Error {
+    /// The answer is not one a browser gives, or it is broken. The text says what.
+    malformed(why: String)
+    /// It answers another challenge: an old page, a second try with the same one, or someone
+    /// who sends what he recorded.
+    challenge
+    /// It was made on another page. The text is its origin.
+    origin(String)
+    /// It was made inside a frame of another site. The text is that site's origin, when known.
+    framed(String)
+    /// The authenticator made it for another site.
+    site
+    /// Nobody touched the authenticator.
+    notPresent
+    /// The site asks for a fingerprint, a face or a PIN, and there was none.
+    notVerified
+    /// The key is of a kind the site did not offer.
+    algorithm
+    /// It proves where the authenticator comes from in a way that is not known here.
+    attestation(String)
+    /// The signature is wrong.
+    signature
+    /// It is another passkey than the one it is checked against, or of another person.
+    another
+    /// The authenticator counted backwards: there may be a copy of it.
+    copied
+
+    fun message() -> String = when self {
+        .malformed(w) -> "passkey: {w}"
+        .challenge -> "passkey: the answer is not to this challenge"
+        .origin(o) -> "passkey: made on `{o}`"
+        .framed(o) -> "passkey: made in a frame of `{o}`"
+        .site -> "passkey: made for another site"
+        .notPresent -> "passkey: nobody was there"
+        .notVerified -> "passkey: the person was not verified"
+        .algorithm -> "passkey: a kind of key that was not offered"
+        .attestation(f) -> "passkey: attestation `{f}` is not supported"
+        .signature -> "passkey: wrong signature"
+        .another -> "passkey: another passkey or person"
+        .copied -> "passkey: its counter went back, there may be a copy"
+    }
+}
+
+/// Whether the authenticator checks who it is (a fingerprint, a face, a PIN).
+public enum Verification {
+    /// It must; an answer without it is an error.
+    required
+    /// It does where it can; [SignedIn.verified] says whether it did.
+    preferred
+    /// It need not: the passkey comes after a password.
+    discouraged
+}
+
+/// The person a passkey is made for.
+public struct User {
+    /// What your program knows the person by, 1 to 64 bytes. The authenticator keeps it and
+    /// gives it back at the sign-in, so it must not say who it is: no e-mail address.
+    public id: String
+    /// What the person tells accounts apart by, such as an e-mail address.
+    public name: String
+    /// What the person is called; without it, `name`.
+    public shown: String = ""
+}
+
+/// What to keep of a passkey: a row of a table, or JSON.
+@derive(Json, Eq)
+public struct Passkey {
+    /// Its id, in base64url: the key of the table.
+    public id: String
+    /// [User.id] of the person it belongs to.
+    public user: String
+    /// The public key (COSE), in base64url. It is no secret.
+    public key: String
+    /// How often it was used, as the authenticator counts; most say 0 always.
+    public count: Int = 0
+    /// How the browser reaches it: `internal`, `hybrid`, `usb`, `nfc`, `ble`.
+    public transports: [String] = []
+    /// Whether it may be copied to the person's other devices (iCloud, Google, a password
+    /// manager). Never changes.
+    public synced: Bool = false
+    /// Whether it is saved there now. When not, losing the device loses the passkey.
+    public backedUp: Bool = false
+    /// The model of the authenticator, as a UUID; all zeros when it does not say.
+    public model: String = ""
+}
+
+/// How an authenticator vouched for a new passkey.
+public enum Attestation {
+    /// It did not, as is usual.
+    none
+    /// The passkey signed itself.
+    itself
+    /// The maker's certificates, in DER, the authenticator's first. The signature was checked,
+    /// **the certificates were not**: `std.x509` can check them against the makers you trust.
+    certificates([[UInt8]])
+}
+
+/// A new passkey.
+public struct Registered {
+    /// To be kept, if none with its id is there yet.
+    public passkey: Passkey
+    /// Whether the person was verified (a fingerprint, a face, a PIN).
+    public verified: Bool
+    public attestation: Attestation
+}
+
+/// A sign-in that is good.
+public struct SignedIn {
+    /// The passkey with what changed (`count`, `backedUp`): to be kept instead of the old one.
+    public passkey: Passkey
+    /// Whether the person was verified: then it stands for two factors.
+    public verified: Bool
+}
+
+/// What a page needs to begin.
+public struct Start {
+    /// JSON for the browser: give it to the page as it is.
+    public options: String
+    /// To be kept on the server until the answer comes, for this browser only, and then thrown
+    /// away, whether it was right or not. It is not to be read back from the page.
+    public challenge: String
+}
+
+/// A site that people sign in to. Made by [site].
+public struct Site {
+    let id: String
+    let name: String
+    let origins: [String]
+    let verification: Verification
+    let algorithms: [Algorithm]
+    let framedBy: [String]
+    let timeout: Double
+}
+
+/// A site.
+///
+/// - `id`: its domain, `example.org`, without scheme or port. Passkeys belong to it and work on
+///   its subdomains; it cannot be changed later without losing them.
+/// - `name`: what the browser may show.
+/// - `origins`: the pages that may ask, as `https://example.org` or `http://localhost:8080`;
+///   an Android app is `android:apk-key-hash:…`.
+/// - `algorithms`: the kinds of keys to offer, the best first.
+/// - `framedBy`: origins of other sites that may show the page in a frame; none by default.
+/// - `timeout`: how many seconds the browser gives the person.
+public fun site(id: String, name: String, origins: [String], verification: Verification = .preferred,
+    algorithms: [Algorithm] = [.ed25519, .es256, .rs256], framedBy: [String] = [], timeout: Double = 300.0) -> Site {
+    assert(!id.isEmpty && !id.contains("/") && !id.contains(":"), "passkeys: the id of a site is a domain, such as example.org")
+    assert(!origins.isEmpty, "passkeys: a site needs an origin, such as https://example.org")
+    for o in origins {
+        assert(o.contains(":") && !o.endsWith("/"), "passkeys: `{o}` is no origin (https://example.org, without a path)")
+    }
+    assert(!algorithms.isEmpty, "passkeys: a site offers at least one kind of key")
+    Site(id=id, name=name, origins=origins, verification=verification, algorithms=algorithms, framedBy=framedBy, timeout=timeout)
+}
+
+extension Site {
+    /// Begins to make a passkey for `user`, who is signed in already or just signed up.
+    /// `has`: the passkeys of that person, so that no authenticator makes a second one.
+    public fun startRegister(user: User, has: [Passkey] = []) -> Start {
+        let n = user.id.bytes().count
+        assert(n > 0 && n <= 64, "passkeys: the id of a user has 1 to 64 bytes")
+        let challenge = newChallenge()
+        let options: [String: json.Value] = [
+            "rp": json.Value.obj(["id": .str(self.id), "name": .str(self.name)]),
+            "user": json.Value.obj([
+                "id": .str(b64(user.id.bytes())),
+                "name": .str(user.name),
+                "displayName": .str(if user.shown.isEmpty { user.name } else { user.shown }),
+            ]),
+            "challenge": json.Value.str(challenge),
+            "pubKeyCredParams": json.Value.arr(self.algorithms.map { a -> json.Value.obj(["type": .str("public-key"), "alg": .num(Double(a.number()))]) }),
+            "timeout": json.Value.num(Double(Int(self.timeout * 1000.0))),
+            "excludeCredentials": listed(has),
+            "authenticatorSelection": json.Value.obj([
+                "residentKey": .str("required"),
+                "requireResidentKey": .bool(true),
+                "userVerification": .str(self.wanted()),
+            ]),
+            "attestation": json.Value.str("none"),
+        ]
+        Start(options=json.encode(json.Value.obj(options)), challenge=challenge)
+    }
+
+    /// Checks the browser's answer to [startRegister]. `challenge`: what was kept from there;
+    /// `user`: the id of the same person. Before it is kept, see that no passkey has its id.
+    public fun finishRegister(answer: String, challenge: String, user: String) -> Result[Registered, PasskeyError] {
+        let a = answerOf(answer)?
+        self.checkPage(a.field("clientDataJSON")?, "webauthn.create", challenge)?
+        let whole = a.field("attestationObject")?
+        let (att, end) = cbor.read(whole) ?? return broken("the attestation is not CBOR")
+        let raw = att.get("authData")?.asBytes() ?? return broken("no authenticator data")
+        if end != whole.count {
+            return broken("more after the attestation")
+        }
+        let data = authdata.parse(raw) ?? return broken("the authenticator data")
+        self.checkData(data)?
+        let made = data.newKey ?? return broken("no key")
+        if b64(made.id) != a.id {
+            return broken("two different ids")
+        }
+        let key = keys.keyOf(made.key) ?? return err(.algorithm)
+        if !self.algorithms.contains(key.algorithm()) {
+            return err(.algorithm)
+        }
+        let signed = raw + crypto.sha256(a.field("clientDataJSON")?)
+        let attestation = vouched(att, key, signed)?
+        let passkey = Passkey(id=a.id, user=user, key=b64(made.cose), count=data.count, transports=a.transports(),
+            synced=data.backupEligible(), backedUp=data.backedUp(), model=uuid(made.model))
+        ok(Registered(passkey=passkey, verified=data.verified(), attestation=attestation))
+    }
+
+    /// Begins a sign-in. Without `allow` the browser shows the passkeys it has for the site, and
+    /// nobody types a name; with it, only these are asked for (a second step after a password,
+    /// or before something that matters).
+    public fun startSignIn(allow: [Passkey] = []) -> Start {
+        let challenge = newChallenge()
+        let options: [String: json.Value] = [
+            "rpId": json.Value.str(self.id),
+            "challenge": json.Value.str(challenge),
+            "timeout": json.Value.num(Double(Int(self.timeout * 1000.0))),
+            "userVerification": json.Value.str(self.wanted()),
+            "allowCredentials": listed(allow),
+        ]
+        Start(options=json.encode(json.Value.obj(options)), challenge=challenge)
+    }
+
+    /// Checks the browser's answer to [startSignIn] against `passkey`, the one you kept under
+    /// [idOf] the answer. Who signed in is then `passkey.user`. (After `allow`, look the id up
+    /// among those only.)
+    public fun finishSignIn(answer: String, challenge: String, passkey: Passkey) -> Result[SignedIn, PasskeyError] {
+        let a = answerOf(answer)?
+        if a.id != passkey.id {
+            return err(.another)
+        }
+        // (the authenticator says whose it is when no name was given)
+        if let some(user) = a.optional("userHandle")? {
+            if user != passkey.user.bytes() {
+                return err(.another)
+            }
+        }
+        let page = a.field("clientDataJSON")?
+        self.checkPage(page, "webauthn.get", challenge)?
+        let raw = a.field("authenticatorData")?
+        let data = authdata.parse(raw) ?? return broken("the authenticator data")
+        self.checkData(data)?
+        if data.backupEligible() != passkey.synced {
+            return broken("a passkey that can be copied, or cannot, stays so")
+        }
+        let cose = base64.decode(passkey.key, url=true) ?? return broken("the key that was kept")
+        let (map, _) = cbor.read(cose) ?? return broken("the key that was kept")
+        let key = keys.keyOf(map) ?? return broken("the key that was kept")
+        if !key.signed(raw + crypto.sha256(page), a.field("signature")?) {
+            return err(.signature)
+        }
+        // (after the signature: only the authenticator itself can say that it counted back)
+        if (data.count != 0 || passkey.count != 0) && data.count <= passkey.count {
+            return err(.copied)
+        }
+        var now = passkey
+        now.count = data.count
+        now.backedUp = data.backedUp()
+        ok(SignedIn(passkey=now, verified=data.verified()))
+    }
+
+    fun wanted() -> String = when self.verification {
+        .required -> "required"
+        .preferred -> "preferred"
+        .discouraged -> "discouraged"
+    }
+
+    /// What the browser says about the page (the client data).
+    fun checkPage(raw: [UInt8], kind: String, challenge: String) -> Result[(), PasskeyError] {
+        // (a byte order mark is not part of the text)
+        let from = if raw.count > 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3 } else { 0 }
+        let c = json.decode[json.Value](net.text(raw[from:]) ?? "").ok() ?? return broken("the client data is not JSON")
+        if c.get("type")?.asStr() != some(kind) {
+            return broken("not a `{kind}`")
+        }
+        let got = c.get("challenge")?.asStr() ?? ""
+        // (an empty one is a session that was lost)
+        if challenge.isEmpty || !crypto.equal(got.bytes(), challenge.bytes()) {
+            return err(.challenge)
+        }
+        let origin = c.get("origin")?.asStr() ?? ""
+        if !self.origins.contains(origin) {
+            return err(.origin(origin))
+        }
+        let top = c.get("topOrigin")?.asStr()
+        if let some(t) = top {
+            if !self.framedBy.contains(t) {
+                return err(.framed(t))
+            }
+        } else if c.get("crossOrigin")?.asBool() == some(true) && self.framedBy.isEmpty {
+            return err(.framed(""))
+        }
+        ok(())
+    }
+
+    fun checkData(d: AuthData) -> Result[(), PasskeyError] {
+        if d.site != crypto.sha256(self.id.bytes()) {
+            return err(.site)
+        }
+        if !d.present() {
+            return err(.notPresent)
+        }
+        if self.verification == .required && !d.verified() {
+            return err(.notVerified)
+        }
+        if d.backedUp() && !d.backupEligible() {
+            return broken("saved elsewhere, though it cannot be")
+        }
+        ok(())
+    }
+}
+
+/// The id of the passkey that an answer of the browser is from, to look it up; `nil` when it is
+/// no such answer. Nothing is checked yet.
+public fun idOf(answer: String) -> String? = if let ok(a) = answerOf(answer) { some(a.id) } else { nil }
+
+/// What the browser sent (`RegistrationResponseJSON`, `AuthenticationResponseJSON`).
+struct Answer {
+    id: String
+    response: json.Value
+}
+
+// (an answer has a few kilobytes; a chain of certificates makes it longer)
+const MOST = 100_000
+
+fun answerOf(text: String) -> Result[Answer, PasskeyError] {
+    if text.bytes().count > MOST {
+        return broken("too long")
+    }
+    let v = json.decode[json.Value](text).ok() ?? return broken("the answer is not JSON")
+    let id = v.get("rawId")?.asStr() ?? ""
+    // (one id has one spelling, so that it can be the key of a table)
+    let raw = base64.decode(id, url=true) ?? return broken("the id")
+    if raw.isEmpty || raw.count > 1023 || b64(raw) != id || v.get("id")?.asStr() != some(id) || v.get("type")?.asStr() != some("public-key") {
+        return broken("the id")
+    }
+    ok(Answer(id=id, response=v.get("response") ?? return broken("no response")))
+}
+
+extension Answer {
+    fun optional(name: String) -> Result[[UInt8]?, PasskeyError] {
+        let v = self.response.get(name) ?? return ok(nil)
+        if v.isNull() {
+            return ok(nil)
+        }
+        let bytes = base64.decode(v.asStr() ?? return broken("`{name}`"), url=true) ?? return broken("`{name}`")
+        ok(some(bytes))
+    }
+
+    fun field(name: String) -> Result[[UInt8], PasskeyError] = ok(self.optional(name)? ?? return broken("no `{name}`"))
+
+    fun transports() -> [String] {
+        var all: [String] = []
+        for t in self.response.get("transports")?.asList() ?? [] {
+            if let some(s) = t.asStr() {
+                // (they are only hints, and go back to the browser: a few short words)
+                if all.count < 8 && s.bytes().count <= 32 {
+                    all.append(s)
+                }
+            }
+        }
+        all
+    }
+}
+
+fun broken[T](why: String) -> Result[T, PasskeyError] = err(.malformed(why=why))
+
+/// What the attestation says, checked (§8.2, §8.7).
+fun vouched(att: Cbor, key: Key, signed: [UInt8]) -> Result[Attestation, PasskeyError] {
+    let statement = att.get("attStmt") ?? return broken("no attestation statement")
+    let format = att.get("fmt")?.asText() ?? ""
+    if format == "none" {
+        if let .map(all) = statement {
+            if all.isEmpty {
+                return ok(Attestation.none)
+            }
+        }
+        return broken("a statement where there is none")
+    }
+    if format != "packed" {
+        return err(.attestation(format))
+    }
+    let alg = statement.get("alg")?.asInt() ?? return broken("the attestation")
+    let sig = statement.get("sig")?.asBytes() ?? return broken("the attestation")
+    let chain = statement.get("x5c")
+    if chain == nil {
+        if alg != key.algorithm().number() {
+            return broken("the attestation")
+        }
+        return if key.signed(signed, sig) { ok(Attestation.itself) } else { err(.signature) }
+    }
+    var der: [[UInt8]] = []
+    if let some(.list(all)) = chain {
+        for c in all {
+            der.append(c.asBytes() ?? return broken("the attestation"))
+        }
+    }
+    let first = x509.parseCert(der.first() ?? return broken("the attestation")) ?? return broken("a certificate")
+    let maker = if first.isCa { nil } else { certKey(first, alg) }
+    let k = maker ?? return broken("a certificate")
+    if k.signed(signed, sig) { ok(Attestation.certificates(der)) } else { err(.signature) }
+}
+
+fun certKey(c: x509.Cert, alg: Int) -> Key? = when keys.algorithmOf(alg) {
+    some(.es256) -> if c.keyType == "p256" { some(Key.es256(x509.ecPoint(c))) } else { nil }
+    some(.es384) -> if c.keyType == "p384" { some(Key.es384(x509.ecPoint(c))) } else { nil }
+    some(.rs256) -> if c.keyType == "rsa" { some(Key.rs256(x509.rsaKey(c))) } else { nil }
+    _ -> nil
+}
+
+fun listed(all: [Passkey]) -> json.Value = .arr(all.map { p ->
+    json.Value.obj(["type": .str("public-key"), "id": .str(p.id), "transports": .arr(p.transports.map { t -> json.Value.str(t) })])
+})
+
+fun newChallenge() -> String = b64(crypto.randomBytes(32))
+
+fun b64(b: [UInt8]) -> String = base64.encode(b, url=true, pad=false)
+
+fun uuid(b: [UInt8]) -> String {
+    let h = crypto.hex(b)
+    "{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+}
