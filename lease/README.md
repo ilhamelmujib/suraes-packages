@@ -101,6 +101,9 @@ While the store is away nothing is lost at once: renewing is tried again until t
   that adds up; [jobs](../jobs/) is made for those.
 - A server that stops in good order should give back what it holds: cancel the task that
   leads. One that is simply ended is followed after `ttl`.
+- On x86-64, suraes 0.7 does not free yet what a cancelled task held in memory. The lease
+  itself is given back there too, but a server that leads and loses it often should be
+  started again now and then.
 - Everyone who uses a name must give the same `seats`.
 - Set a `timeout` on the pool well below a third of `ttl`, or a store that hangs takes the time
   in which a lease is renewed.
