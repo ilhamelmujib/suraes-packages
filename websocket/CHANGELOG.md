@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
+
+0.3.0 was never tagged: this release brings what is written there too. Needs suraes 0.6 (`suraes = ">=0.6, <0.8"`).
 
 - `WebSocket.sendClose(code, reason)`: sends the close frame and returns, for a task that sends
   while another one receives.

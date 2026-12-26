@@ -13,7 +13,7 @@ server side of a connection, on its own or behind the [web](../web) package.
 ## Install
 
 ```sh
-suraes add websocket            # or websocket@0.3.0
+suraes add websocket            # or websocket@0.4.0
 ```
 
 websocket 0.2 needs suraes 0.4. With suraes 0.3, use websocket 0.1.0:
@@ -131,6 +131,7 @@ server chooses none of them: pass the ones you speak in `protocols=`.
 | `ws.send(text)`, `ws.sendBytes(data)`, `ws.sendMessage(m)` | send a message |
 | `ws.ping(data)` | send a ping |
 | `ws.close(code, reason, wait)` | the close handshake |
+| `ws.sendClose(code, reason)` | only its first half, for a task that sends while another one receives |
 | `ws.isOpen()`, `ws.closeCode()`, `ws.closeReason()`, `ws.subprotocol` | |
 | `ws.lastHeard()`, `ws.abort()` | when the last frame came (`time.now()` seconds); drop the connection without a close frame |
 | `live(url, headers, protocols, timeout, minDelay, maxDelay, heartbeat, maxQueued, tlsRoots, capacity)` | a connection that stays open (`Live`) |

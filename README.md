@@ -104,7 +104,7 @@
       <br><br>
       Benchmarks and the Autobahn test suite are still to come.
       <br><br>
-      <code>v0.3.0</code> · <a href="websocket/CHANGELOG.md">changes</a>
+      <code>v0.4.0</code> · <a href="websocket/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=3" width="48" align="left" alt="">
