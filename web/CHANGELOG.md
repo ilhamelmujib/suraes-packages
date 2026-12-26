@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`req.route`**: the route that answered, as it was written (`/users/:id`), for a middleware
+  that counts requests by route.
 - **Bodies are read on demand.** A body over 64 KB is read when the handler asks for it, after
   the middleware: a request that is refused is answered before its file is sent.
   - `req.maxBody`: the limit of this request, for a route that takes more (or less) than `app.maxBody`.

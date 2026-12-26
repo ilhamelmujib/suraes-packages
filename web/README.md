@@ -167,6 +167,7 @@ makes all of them, and the 404 and 405 of the router, as you like.
 | `req.form()` | the fields of an `application/x-www-form-urlencoded` body |
 | `req.multipart()` | the parts of a `multipart/form-data` body: fields and files (`name`, `filename`, `contentType`, `data`) |
 | `req.set(k, v)`, `req.get(k)` | values that middleware passes on to handlers |
+| `req.route` | in a middleware, after `next.run(req)`: the route that answered (`/users/:id`) |
 
 ### Responses
 
