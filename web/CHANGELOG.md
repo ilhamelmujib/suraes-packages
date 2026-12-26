@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0
+
+- **`web.compressed()`**: a middleware that compresses responses for clients that read it, with gzip
+  and, through `also=`, with other encodings such as those of `pkg.zstd`.
+
 ## 0.5.0
 
 Needs suraes 0.6.

@@ -81,7 +81,7 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 ## Install
 
 ```sh
-suraes add web               # or web@0.5.0
+suraes add web               # or web@0.6.0
 ```
 
 web 0.5 needs suraes 0.6. With suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
@@ -199,6 +199,28 @@ app.use { req, next ->
     next.run(req)
 }
 ```
+
+### Compression
+
+```suraes
+app.use(web.compressed())
+```
+
+Text, JSON, scripts, styles and SVG of 1 KB or more go out with gzip to clients that read it;
+images, event streams, `Range` answers and what has a `Content-Encoding` already stay as they
+are. `Vary`, `ETag` and `Content-Length` are kept right. A JSON answer of 9.2 KB becomes 2.0 KB
+in about 60 µs (Apple silicon, one core, `level=2`, the default); 6 makes it 1.7 KB in 210 µs.
+
+With [zstd](../zstd/), browsers that read it (Chrome, Firefox) get 1.8 KB in about 70 µs, and the
+others gzip:
+
+```suraes
+app.use(web.compressed(also=[("zstd", { b -> zstd.compress(b) })]))
+```
+
+Each response is compressed when it is sent, files too, and nothing is kept: behind a proxy or
+CDN that compresses, leave this out. Leave it out too for pages that show a secret next to text
+from somebody else, whose length can tell the secret (BREACH).
 
 ### More than one app
 
@@ -318,7 +340,8 @@ Requests that arrive together on a connection (pipelining) are answered together
   `Transfer-Encoding`, or with two `Content-Length` headers, is refused (no request
   smuggling); response headers with CR, LF or NUL are not sent (no response splitting).
 - Routing with `:params` and `*rest`, `405` with `Allow`, automatic `OPTIONS`, mounted apps.
-- Middleware; `logger`, `accessLog` (`std.log` events), `requestId` and `cors` built in.
+- Middleware; `logger`, `accessLog` (`std.log` events), `requestId`, `cors` and
+  `compressed` (gzip, or your own encodings) built in.
 - Bodies: text, JSON into any `Json` type, forms, multipart uploads; read on demand, in
   pieces or to a file, with a limit for each route.
 - Cookies (read, and set with every attribute), redirects, files with entity tags and
@@ -326,8 +349,9 @@ Requests that arrive together on a connection (pipelining) are answered together
 - Tests without a socket: `app.handle(web.request("GET", "/notes?page=2"))` returns the
   response, through the middleware and the router.
 
-Not in 0.1.0: TLS (put the app behind a proxy such as Caddy or nginx, or a load
-balancer), HTTP/2, WebSocket (a `websocket` package is planned), compression.
+Not in yet: TLS (put the app behind a proxy such as Caddy or nginx, or a load
+balancer), HTTP/2. WebSocket is in
+[websocket](../websocket/).
 
 ## Requirements
 
