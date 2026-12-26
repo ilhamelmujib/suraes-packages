@@ -11,6 +11,8 @@
   long line goes on below. `rowCount()` is how many rows there are then.
 - **Scroll bars.** A `CodeEditor` has one that the mouse can drag, with marks where something is wrong, found or
   changed; `WithScrollBar(list)` gives one to a list of a desktop app. Phones have none.
+- **A `Drawing` that hears the mouse and the keyboard.** With `onEvent` it hears what a `Viewport` does, and `ref` gives it
+  the keyboard: enough for a terminal, a board game or an editor of your own. The terminal of `examples/ide` is one.
 - **The theme's roles in colours of your own.** `ui.roleColor(.background, "#fcfcf9|#101513")` gives a role its colour
   everywhere: in the widgets, in views that name it, and with the `code` roles (`.codeKeyword`, `.codeString`, …) in the
   text of a `CodeEditor`. A system that asks for more contrast still gets it. `ui.titleBarColor` makes a Mac window's title

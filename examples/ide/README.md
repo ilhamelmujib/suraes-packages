@@ -36,19 +36,21 @@ the rest works.
   first; a new file goes to the Trash), a message and Command-Return to commit. With nothing staged, Commit takes
   everything, and its button says so. The branch is at the bottom left: press it to go to another or make one. Pull and
   Push run `git` in the *Output* panel; it cannot ask for a password there, so the remote needs a key or a credential helper.
+- **Has a terminal** (Control-backtick) under the editor: your own shell, in the project's folder. A place named in it
+  (`src/app.sur:12:4`) is a link, Command-K clears it, and `vim`, `less` and `top` have the whole of it.
 - Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
   always).
 - Is light or dark as the Mac is, or as you say (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it.
 
-Not there: Git's history, blame, stashes and staging part of a file, a terminal, a debugger, two files side by side.
+Not there: Git's history, blame, stashes and staging part of a file, a debugger, two files side by side.
 
 ## How it is made
 
 | Folder | What is in it |
 |---|---|
-| `src/domain/` | What only computes: matching names, places in a text, paths, what changed between two texts, what Git says |
-| `src/data/` | The disk, the language server, the preview, Git and the tools as child processes, what is remembered |
+| `src/domain/` | What only computes: matching names, places in a text, paths, what changed between two texts, what Git says, a terminal's screen |
+| `src/data/` | The disk, the language server, the preview, Git, the shell and the tools as child processes, what is remembered |
 | `src/workbench/` | The one screen: `contract` (state, intents, effects), `reducer` (pure), `store` (does the effects), `view` and `components/` |
 
 The texts are not in the state: an editor's buffer is changed in place, and `workbench/documents.sur` keeps those.
