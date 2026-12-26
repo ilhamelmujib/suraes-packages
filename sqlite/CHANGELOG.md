@@ -1,20 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- **In a browser.** A program built for `wasm32-wasi` (a `ui` app on the web) has SQLite: the package ships
-  the SQLite 3.55.0 amalgamation compiled to a WebAssembly object (`wasm/sqlite3.o`, built by
-  `wasm/build.sh`; about 730 KB added to a program) and lists it in `suraes.toml` (`[link]`), and the
-  compiler links it in. The API is the same. A database file in the data folder lasts (the ui
-  loader keeps it in IndexedDB); journal mode `DELETE`; one tab to a file (a second tab's `open`
-  returns an error); no functions written in suraes, no WAL. Needs a suraes that links WebAssembly
-  objects (`--link`, `[link]`); with an older one the program builds and `open` says SQLite is not
-  there. `Pool` works on single-threaded SQLite when the program is WebAssembly.
-
-- The fields and methods of `Rows`, `PoolStats` and `Migration` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
-
 ## 0.5.0
 
 Needs suraes 0.7 (`suraes = ">=0.7, <0.8"`).
@@ -41,6 +26,17 @@ Needs suraes 0.7 (`suraes = ">=0.7, <0.8"`).
   (3.51.0); no change was needed.
 - Not checked: an Android phone, Android before 14 (and so `useJavaVM`, which only Android 11
   and older need), an iPhone.
+- **In a browser.** A program built for `wasm32-wasi` (a `ui` app on the web) has SQLite: the package ships
+  the SQLite 3.55.0 amalgamation compiled to a WebAssembly object (`wasm/sqlite3.o`, built by
+  `wasm/build.sh`; about 730 KB added to a program) and lists it in `suraes.toml` (`[link]`), and the
+  compiler links it in. The API is the same. A database file in the data folder lasts (the ui
+  loader keeps it in IndexedDB); journal mode `DELETE`; one tab to a file (a second tab's `open`
+  returns an error); no functions written in suraes, no WAL. Needs a suraes that links WebAssembly
+  objects (`--link`, `[link]`); with an older one the program builds and `open` says SQLite is not
+  there. `Pool` works on single-threaded SQLite when the program is WebAssembly.
+- The fields and methods of `Rows`, `PoolStats` and `Migration` that programs use are marked
+  `public`. suraes now refuses the use of a private one from another package, so programs
+  need this version with suraes 0.7. No change in behaviour.
 
 ## 0.4.0
 

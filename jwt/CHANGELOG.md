@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - The fields and methods of `Alg`, `Key`, `KeySet` and `JwtError` that programs use are marked
   `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
+  need this version with suraes 0.7. No change in behaviour.
 - Needs suraes 0.7 (`std.crypto.ec.Verifier`); 0.1.3 is the version for suraes 0.4 to 0.6.
 - ES256 verification 2.4 times faster (about 15 µs, ahead of Rust's jsonwebtoken and Go's
   golang-jwt): an EC key keeps a prepared verifier (`std.crypto.ec.verifier`), made when the
@@ -22,7 +22,7 @@
   found 8 bytes at a time; the JSON scanner reads the bytes in place, keeps the keys of
   all objects in one list and compares names as packed words; and the keys are tried
   without copying them into a list of candidates. HS256 verify: about 1.7 µs, as fast as
-  Go's golang-jwt (with suraes' faster `json.decode` and `hmacWith`, after 0.6.1).
+  Go's golang-jwt (with the faster `json.decode` and `hmacWith` of suraes 0.7).
 
 ## 0.1.3
 

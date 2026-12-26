@@ -169,7 +169,7 @@
       <br><br>
       <b>Servers level with tonic and ahead of grpc-go</b>; the unary client faster than both, server streams slower than tonic.
       <br><br>
-      <code>v0.1.2</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=3" width="48" align="left" alt="">
@@ -198,7 +198,7 @@
       <br><br>
       <b>HS256 signing and RS256 verification at Go’s level</b>, behind Rust; RSA and ECDSA signing slower than the other libraries.
       <br><br>
-      <code>v0.1.3</code> · <a href="jwt/#benchmarks">benchmarks</a> · <a href="jwt/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="jwt/#benchmarks">benchmarks</a> · <a href="jwt/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>

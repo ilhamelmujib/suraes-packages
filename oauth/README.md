@@ -24,7 +24,7 @@ layer you get when you give it an `issuer`.
 suraes add oauth                # or oauth@0.2.0
 ```
 
-It needs suraes 0.6 and brings the `jwt` package with it (ID tokens are checked by
+It needs suraes 0.7 and brings the `jwt` package with it (ID tokens are checked by
 `jwt`'s verifier).
 
 ## Quick start: sign in with a provider

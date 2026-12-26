@@ -1,11 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- The fields and methods of `OAuthError` and `AuthMethod` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
-
 ## 0.2.0
 
 - **Signing in from an app on a phone (RFC 8252).** `redirectUri` may be an address of the app's
@@ -22,6 +16,9 @@
 - Works with suraes 0.7.
 - ES256 ID tokens are checked about 15 times faster (ahead of go-oidc), through the `jwt`
   package's prepared EC keys. No change in this package's code.
+- The fields and methods of `OAuthError` and `AuthMethod` that programs use are marked
+  `public`. suraes now refuses the use of a private one from another package, so programs
+  need this version with suraes 0.7. No change in behaviour.
 
 ## 0.1.0
 

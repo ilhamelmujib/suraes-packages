@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Runs on suraes 0.7 too.
 - `h2.Out.keepPlain(names)`: headers whose values change with every request are kept out of

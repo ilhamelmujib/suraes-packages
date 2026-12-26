@@ -9,7 +9,7 @@
 ## Install
 
 ```sh
-suraes add grpc               # or grpc@0.1.2
+suraes add grpc               # or grpc@0.2.0
 ```
 
 It needs suraes 0.4.
