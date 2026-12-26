@@ -1,0 +1,160 @@
+//! The encoder itself: BERT and its relatives.
+
+import std.ai.*
+import std.ai.io
+import std.ai.nn
+import std.json
+import convert.{Config, FORMAT}
+import tokenizer.{Tokenizer}
+
+struct Layer {
+    q: Float[?, ?]
+    k: Float[?, ?]
+    v: Float[?, ?]
+    qb: Float[?]
+    kb: Float[?]
+    vb: Float[?]
+    out: Float[?, ?]
+    outb: Float[?]
+    /// the norm after the attention, and the one after the rest
+    n1: Float[?]
+    n1b: Float[?]
+    up: Float[?, ?]
+    upb: Float[?]
+    down: Float[?, ?]
+    downb: Float[?]
+    n2: Float[?]
+    n2b: Float[?]
+}
+
+/// The weights and what goes with them.
+public struct Encoder {
+    public config: Config
+    public tokenizer: Tokenizer
+    words: Float[?, ?]
+    places: Float[?, ?]
+    kind: Float[?, ?]
+    n: Float[?]
+    nb: Float[?]
+    layers: [Layer]
+
+    /// Maps the file that `convert.write` wrote.
+    public static fun open(path: String) -> Result[Encoder, Error] {
+        let g = io.gguf(path)?
+        if g.int("embed.format") != some(FORMAT) {
+            return err(Error.msg("embed: {path} is not a model file of this version"))
+        }
+        let c = json.decode[Config](g.string("embed.config") ?? "")?
+        let t = Tokenizer.restore(g.string("embed.tokenizer") ?? "", g.ints("embed.trie") ?? [], g.ints("embed.inside") ?? [], g.doubles("embed.scores") ?? [])?
+        fun m(name: String) -> Result[Float[?, ?], Error] = g.tensor[Float[?, ?]](name + ".weight")
+        fun w(name: String) -> Result[Float[?], Error] = g.tensor[Float[?]](name + ".weight")
+        fun b(name: String) -> Result[Float[?], Error] = g.tensor[Float[?]](name + ".bias")
+        var layers: [Layer] = []
+        for i in 0..<c.layers {
+            let a = "encoder.layer.{i}.attention"
+            let e = "encoder.layer.{i}"
+            layers.append(Layer(q=m("{a}.self.query")?, k=m("{a}.self.key")?, v=m("{a}.self.value")?, qb=b("{a}.self.query")?, kb=b("{a}.self.key")?, vb=b("{a}.self.value")?, out=m("{a}.output.dense")?, outb=b("{a}.output.dense")?, n1=w("{a}.output.LayerNorm")?, n1b=b("{a}.output.LayerNorm")?, up=m("{e}.intermediate.dense")?, upb=b("{e}.intermediate.dense")?, down=m("{e}.output.dense")?, downb=b("{e}.output.dense")?, n2=w("{e}.output.LayerNorm")?, n2b=b("{e}.output.LayerNorm")?))
+        }
+        ok(Encoder(config=c, tokenizer=t, words=m("embeddings.word_embeddings")?, places=m("embeddings.position_embeddings")?, kind=m("embeddings.token_type_embeddings")?, n=w("embeddings.LayerNorm")?, nb=b("embeddings.LayerNorm")?, layers=layers))
+    }
+
+    /// One vector for each list of tokens. The rows of all of them stand one after the other in
+    /// one matrix, so nothing is filled up to the length of the longest.
+    public fun run(texts: [[Int]]) -> [[Double]] {
+        let c = self.config
+        var ids: [Int] = []
+        var places: [Int] = []
+        var ends: [Int] = []
+        for t in texts {
+            for (i, id) in t.enumerate() {
+                ids.append(id)
+                places.append(c.first + i)
+            }
+            ends.append(ids.count)
+        }
+        var x = nn.layerNorm(self.words[ids] + self.places[places] + self.kind[0:1], self.n, self.nb, eps=c.eps)
+        let gelu = Gelu.of(self.layers[0].upb.shape[0])
+        for l in self.layers {
+            let qkv = nn.linears(x, [l.q, l.k, l.v])
+            let (q, k, v) = (qkv[0] + l.qb, qkv[1] + l.kb, qkv[2] + l.vb)
+            var seen: [Float[?, ?]] = []
+            var at = 0
+            for e in ends {
+                seen.append(attend(q[at:e], k[at:e], v[at:e], c.heads))
+                at = e
+            }
+            let a = if seen.count == 1 { seen[0] } else { concat(seen) }
+            x = nn.layerNorm(x + (nn.linear(a, l.out) + l.outb), l.n1, l.n1b, eps=c.eps)
+            let h = gelu.call(nn.linear(x, l.up) + l.upb)
+            x = nn.layerNorm(x + (nn.linear(h, l.down) + l.downb), l.n2, l.n2b, eps=c.eps)
+        }
+        var out: [[Double]] = []
+        var at = 0
+        for e in ends {
+            let v: Float[?] = if c.cls { x[at] } else { x[at:e].mean(axis=0) }
+            var ds: [Double] = v.toList()
+            if c.normalize {
+                var s = 0.0
+                for d in ds {
+                    s += d * d
+                }
+                let by = if s > 0.0 { 1.0 / s.sqrt() } else { 0.0 }
+                for i in 0..<ds.count {
+                    ds[i] = ds[i] * by
+                }
+            }
+            out.append(ds)
+            at = e
+        }
+        out
+    }
+}
+
+/// Attention of every row to every row. The kernel lets a row see those before it, so all the
+/// questions are asked from behind the last row, as heads of a single one: question `t` of head
+/// `h` is head `h * T + t`, and reads the keys of head `h`.
+fun attend(q: Float[?, ?], k: Float[?, ?], v: Float[?, ?], heads: Int) -> Float[?, ?] {
+    let t = q.shape[0]
+    let d = q.shape[1] / heads
+    // (pieces put together again are several times as fast as turning the matrix over)
+    var qs: [Float[?, ?]] = []
+    for h in 0..<heads {
+        qs.append(q[:, h * d:(h + 1) * d])
+    }
+    let o = nn.attention(concat(qs).reshape(1, heads * t, d), k.reshape(t, heads, d), v.reshape(t, heads, d), start=t - 1).reshape(heads * t, d)
+    var os: [Float[?, ?]] = []
+    for h in 0..<heads {
+        os.append(o[h * t:(h + 1) * t])
+    }
+    concat(os, axis=1)
+}
+
+/// GELU, `x` times the share of the normal distribution below it, at most 5e-7 from the exact
+/// value: for `a = |x|` it is `max(x, 0) - a / (2 (1 + b1 a + ... + b6 a^6)^16)` (Abramowitz and
+/// Stegun 7.1.28). Only sums, products and one quotient of tensors, which run at full speed.
+struct Gelu {
+    half: Float[?]
+    one: Float[?]
+    /// b1 to b6, each a row as wide as `x`: a plain number would be many times as slow
+    b: [Float[?]]
+
+    static fun of(width: Int) -> Gelu {
+        fun row(x: Double) -> Float[?] = full(width, value=x)
+        Gelu(half=row(0.5), one=row(1.0), b=[0.04986734696679053, 0.02114100615, 0.0032776263241471684, 3.8003575e-05, 4.889063564344402e-05, 5.382975e-06].map { x -> row(x) })
+    }
+
+    fun call(x: Float[?, ?]) -> Float[?, ?] {
+        let r = x.relu()
+        let a = r + r - x
+        var t = a * self.b[5]
+        for i in 0..<5 {
+            t += self.b[4 - i]
+            t *= a
+        }
+        t += self.one
+        for _ in 0..<4 {
+            t = t * t
+        }
+        r - a * self.half / t
+    }
+}

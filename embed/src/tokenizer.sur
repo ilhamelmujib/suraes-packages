@@ -1,0 +1,277 @@
+//! The tokenizer of a model, read from its `tokenizer.json`.
+
+import std.base64
+import std.json
+import std.json.{Value}
+import charsmap.{Charsmap}
+import trie.{Trie}
+import unigram.{Unigram, width}
+import wordpiece.{WordPiece, space}
+
+public enum Model {
+    unigram(Unigram)
+    wordPiece(WordPiece)
+}
+
+/// A value as it is kept in the file of a model.
+public enum Stored {
+    text(String)
+    ints([Int])
+    doubles([Double])
+}
+
+/// Turns text into the numbers a model reads, as Hugging Face's `tokenizers` does for the same
+/// file. Two kinds are read: SentencePiece's unigram model (XLM-RoBERTa, multilingual E5, BGE-M3)
+/// and WordPiece (BERT, MiniLM, BGE).
+public struct Tokenizer {
+    model: Model
+    /// the rules it was made from, without the vocabulary
+    rules: String = ""
+    map: Charsmap? = nil
+    /// runs of spaces become one
+    oneSpace: Bool = false
+    /// the text is split at white space of every kind first
+    splits: Bool = false
+    /// tokens written in the text itself, as `</s>`, and their numbers
+    special: [(String, Int)] = []
+    before: [Int] = []
+    after: [Int] = []
+
+    /// Reads the text of a `tokenizer.json`.
+    public static fun parse(text: String) -> Result[Tokenizer, Error] {
+        let v = json.decode[Value](text)?
+        let some(m) = v.get("model") else { return err(Error.msg("embed: no `model` in tokenizer.json")) }
+        var unknown = 0
+        let longest = m.get("max_input_chars_per_word")?.asInt() ?? 100
+        let model = when field(m, "type") ?? "" {
+            "Unigram" -> {
+                var words: [(String, Double)] = []
+                for w in m.get("vocab")?.asList() ?? [] {
+                    let (some(s), some(p)) = (w.at(0)?.asStr(), w.at(1)?.asDouble()) else { return err(Error.msg("embed: the vocabulary of tokenizer.json is not understood")) }
+                    words.append((s, p))
+                }
+                let some(u) = m.get("unk_id")?.asInt() else { return err(Error.msg("embed: a unigram model without an unknown token")) }
+                unknown = u
+                Model.unigram(Unigram.of(words, u))
+            }
+            "WordPiece" -> {
+                var words: [String: Int] = [:]
+                for (w, i) in m.get("vocab")?.asMap() ?? [:] {
+                    words[w] = i.asInt() ?? 0
+                }
+                let some(u) = words.get(field(m, "unk_token") ?? "[UNK]") else { return err(Error.msg("embed: a vocabulary without its unknown token")) }
+                unknown = u
+                Model.wordPiece(WordPiece.of(words, u, mark=field(m, "continuing_subword_prefix") ?? "##", longest=longest))
+            }
+            other -> return err(Error.msg("embed: a tokenizer of the kind `{other}` is not read (Unigram and WordPiece are)"))
+        }
+        // the rules without the vocabulary, for [stored]
+        var kept: [String: Value] = [:]
+        for k in ["added_tokens", "normalizer", "pre_tokenizer", "post_processor"] {
+            kept[k] = v.get(k) ?? Value.null
+        }
+        kept["model"] = Value.obj(["unk_id": Value.num(Double(unknown)), "max_input_chars_per_word": Value.num(Double(longest))])
+        Tokenizer.rest(Value.obj(kept), model)
+    }
+
+    /// Everything but the model itself.
+    static fun rest(v: Value, model: Model) -> Result[Tokenizer, Error] {
+        var ids: [String: Int] = [:]
+        var special: [(String, Int)] = []
+        for t in v.get("added_tokens")?.asList() ?? [] {
+            if let (some(c), some(i)) = (field(t, "content"), t.get("id")?.asInt()) {
+                special.append((c, i))
+                ids[c] = i
+            }
+        }
+        var t = Tokenizer(model=model, special=special, rules=v.toString())
+        for n in parts(v.get("normalizer"), "normalizers") {
+            when field(n, "type") ?? "" {
+                "Precompiled" -> {
+                    let data = base64.decode(field(n, "precompiled_charsmap") ?? "") ?? []
+                    let some(map) = Charsmap.of(data) else { return err(Error.msg("embed: a broken `precompiled_charsmap`")) }
+                    t.map = some(map)
+                }
+                "Replace" -> {
+                    if n.get("pattern")?.get("Regex")?.asStr() != some(" \{2,\}") || field(n, "content") != some(" ") {
+                        return err(Error.msg("embed: a `Replace` that is not known: {n}"))
+                    }
+                    t.oneSpace = true
+                }
+                "BertNormalizer" -> {
+                    let .wordPiece(w0) = t.model else { return err(Error.msg("embed: a BertNormalizer without WordPiece")) }
+                    var w = w0
+                    w.clean = n.get("clean_text")?.asBool() ?? true
+                    w.chinese = n.get("handle_chinese_chars")?.asBool() ?? true
+                    w.lower = n.get("lowercase")?.asBool() ?? true
+                    w.accents = n.get("strip_accents")?.asBool() ?? w.lower
+                    t.model = Model.wordPiece(w)
+                }
+                other -> return err(Error.msg("embed: the normalizer `{other}` is not known"))
+            }
+        }
+        for p in parts(v.get("pre_tokenizer"), "pretokenizers") {
+            when field(p, "type") ?? "" {
+                "Metaspace" | "BertPreTokenizer" -> {}
+                "WhitespaceSplit" -> t.splits = true
+                other -> return err(Error.msg("embed: the pre-tokenizer `{other}` is not known"))
+            }
+        }
+        // the tokens around every text
+        let post = v.get("post_processor")
+        var inside = false
+        for p in post?.get("single")?.asList() ?? [] {
+            if p.get("Sequence") != nil {
+                inside = true
+            } else if let some(id) = p.get("SpecialToken") {
+                let some(i) = ids.get(field(id, "id") ?? "") else { return err(Error.msg("embed: an unknown token around the text")) }
+                if inside { t.after.append(i) } else { t.before.append(i) }
+            }
+        }
+        if !inside {
+            // BertProcessing and RobertaProcessing: {"cls": ["[CLS]", 101], "sep": ["[SEP]", 102]}
+            let (some(c), some(s)) = (post?.get("cls")?.at(1)?.asInt(), post?.get("sep")?.at(1)?.asInt()) else { return err(Error.msg("embed: the `post_processor` of tokenizer.json is not known")) }
+            t.before = [c]
+            t.after = [s]
+        }
+        ok(t)
+    }
+
+    /// What [restore] makes the tokenizer from again, without building its tries anew.
+    public fun stored() -> [(String, Stored)] {
+        let rest = ("embed.tokenizer", Stored.text(self.rules))
+        when self.model {
+            .unigram(u) -> [rest, ("embed.trie", Stored.ints(u.trie.cells)), ("embed.scores", Stored.doubles(u.scores))]
+            .wordPiece(w) -> [rest, ("embed.trie", Stored.ints(w.starts.cells)), ("embed.inside", Stored.ints(w.goesOn.cells))]
+        }
+    }
+
+    /// The tokenizer whose parts were [stored].
+    public static fun restore(rules: String, trie: [Int], inside: [Int], scores: [Double]) -> Result[Tokenizer, Error] {
+        let v = json.decode[Value](rules)?
+        let some(m) = v.get("model") else { return err(Error.msg("embed: a broken model file")) }
+        let unknown = m.get("unk_id")?.asInt() ?? 0
+        let model = if scores.isEmpty {
+            Model.wordPiece(WordPiece(starts=Trie(cells=trie), goesOn=Trie(cells=inside), unknown=unknown, longest=m.get("max_input_chars_per_word")?.asInt() ?? 100))
+        } else {
+            Model.unigram(Unigram.made(Trie(cells=trie), scores, unknown))
+        }
+        Tokenizer.rest(v, model)
+    }
+
+    /// The numbers of `text` with the tokens the model wants around it, at most `most` in all:
+    /// what is too long loses its end.
+    public fun encode(text: String, most: Int = 512) -> [Int] {
+        var out = self.before
+        var rest = text
+        // tokens written in the text
+        while let some((at, word, id)) = self.nextSpecial(rest) {
+            self.plain(rest[:at], &out)
+            out.append(id)
+            rest = rest[at + word.count:]
+        }
+        self.plain(rest, &out)
+        let room = (most - self.after.count).max(self.before.count)
+        if out.count > room {
+            out.truncate(room)
+        }
+        out + self.after
+    }
+
+    fun nextSpecial(s: String) -> (Int, String, Int)? {
+        if !s.contains("<") && !s.contains("[") {
+            return nil
+        }
+        var at = s.count
+        var best = ("", -1)
+        for (w, id) in self.special {
+            if let some(i) = s.find(w) {
+                if i < at {
+                    at = i
+                    best = (w, id)
+                }
+            }
+        }
+        if best.1 < 0 { nil } else { some((at, best.0, best.1)) }
+    }
+
+    fun plain(s: String, inout out: [Int]) {
+        if s.isEmpty {
+            return
+        }
+        when self.model {
+            .wordPiece(w) -> w.encode(s, &out)
+            .unigram(u) -> {
+                var b = if let some(m) = self.map { m.normalize(s) } else { s.bytes() }
+                if self.splits {
+                    var from = 0
+                    var i = 0
+                    while i < b.count {
+                        let w = width(b[i])
+                        if space(code(b, i, w)) {
+                            self.pieces(u, b[from:i], &out)
+                            from = i + w
+                        }
+                        i += w
+                    }
+                    self.pieces(u, b[from:], &out)
+                } else {
+                    self.pieces(u, b, &out)
+                }
+            }
+        }
+    }
+
+    /// Spaces become `▁`, one stands in front, and each piece from one `▁` to the next is cut on
+    /// its own.
+    fun pieces(u: Unigram, b: [UInt8], inout out: [Int]) {
+        var t: [UInt8] = []
+        t.reserveCapacity(b.count + b.count / 2 + 3)
+        if b.isEmpty {
+            return
+        }
+        if b[0] != 32 && !mark(b, 0) {
+            t.addAll([0xe2, 0x96, 0x81])
+        }
+        var from = 0
+        for i in 0..<b.count {
+            let space = b[i] == 32
+            if space && self.oneSpace && i > 0 && b[i - 1] == 32 {
+                continue
+            }
+            if space || mark(b, i) {
+                if t.count > from {
+                    u.encode(t, from, t.count, &out)
+                    from = t.count
+                }
+            }
+            if space { t.addAll([0xe2, 0x96, 0x81]) } else { t.append(b[i]) }
+        }
+        u.encode(t, from, t.count, &out)
+    }
+}
+
+/// The character of `w` bytes at `i`.
+fun code(b: [UInt8], i: Int, w: Int) -> Int = if w == 1 {
+    Int(b[i])
+} else if w == 2 {
+    (Int(b[i]) & 31) << 6 | (Int(b[i + 1]) & 63)
+} else if w == 3 {
+    (Int(b[i]) & 15) << 12 | (Int(b[i + 1]) & 63) << 6 | (Int(b[i + 2]) & 63)
+} else {
+    (Int(b[i]) & 7) << 18 | (Int(b[i + 1]) & 63) << 12 | (Int(b[i + 2]) & 63) << 6 | (Int(b[i + 3]) & 63)
+}
+
+/// Whether `▁` stands at `i`.
+fun mark(b: [UInt8], i: Int) -> Bool = i + 2 < b.count && b[i] == 0xe2 && b[i + 1] == 0x96 && b[i + 2] == 0x81
+
+fun field(v: Value, key: String) -> String? = v.get(key)?.asStr()
+
+/// The steps of a `Sequence`, or the one step there is.
+fun parts(v: Value?, key: String) -> [Value] {
+    let some(x) = v else { return [] }
+    if x.isNull() {
+        return []
+    }
+    if field(x, "type") == some("Sequence") { x.get(key)?.asList() ?? [] } else { [x] }
+}

@@ -1,0 +1,328 @@
+//! A model as the Hub has it (config.json, tokenizer.json, model.safetensors) made into one
+//! file that is ready to use: the weights in the wanted precision, and the vocabulary already
+//! as a trie. It is mapped, not read, so a program that starts again has its model at once.
+
+import std.crypto
+import std.file
+import std.file.{File}
+import std.fs
+import std.json
+import std.json.{Value}
+import pkg.hf
+import pkg.hf.safetensors.{TensorInfo}
+import tokenizer.{Tokenizer, Model}
+
+/// How the weights are kept.
+public enum Precision {
+    /// 8 bits each: a quarter of the size, and the fastest
+    eight
+    /// 16 bits
+    half
+    /// 32 bits, as most models come
+    full
+}
+
+/// What a model needs beside its weights.
+@derive(Json)
+public struct Config {
+    public layers: Int
+    public heads: Int
+    public size: Int
+    public eps: Double
+    /// the position of the first token (XLM-RoBERTa counts from 2)
+    public first: Int = 0
+    /// the most tokens of one text
+    public most: Int = 512
+    /// the vector is that of the first token, instead of the mean of all
+    public cls: Bool = false
+    public normalize: Bool = true
+}
+
+/// Raised when what [write] writes changes.
+public const FORMAT = 1
+
+fun fail(what: String) -> Error = Error.msg("embed: {what}")
+
+fun readJson(path: String) -> Result[Value, Error] = json.decode[Value](fs.readText(path)?)
+
+/// Reads the settings of the model in the folder `dir`.
+public fun configOf(dir: String) -> Result[Config, Error] {
+    let v = readJson("{dir}/config.json")?
+    let kind = v.get("model_type")?.asStr() ?? ""
+    if kind != "bert" && kind != "xlm-roberta" && kind != "roberta" {
+        return err(fail("models of the type `{kind}` are not read (bert, roberta and xlm-roberta are)"))
+    }
+    let act = v.get("hidden_act")?.asStr() ?? "gelu"
+    if act != "gelu" {
+        return err(fail("the activation `{act}` is not known (gelu is)"))
+    }
+    let place = v.get("position_embedding_type")?.asStr() ?? "absolute"
+    if place != "absolute" {
+        return err(fail("positions of the kind `{place}` are not known (absolute are)"))
+    }
+    let (some(layers), some(heads), some(size)) = (v.get("num_hidden_layers")?.asInt(), v.get("num_attention_heads")?.asInt(), v.get("hidden_size")?.asInt()) else { return err(fail("config.json lacks the size of the model")) }
+    var c = Config(layers=layers, heads=heads, size=size, eps=v.get("layer_norm_eps")?.asDouble() ?? 1e-12)
+    c.most = v.get("max_position_embeddings")?.asInt() ?? 512
+    if kind != "bert" {
+        c.first = (v.get("pad_token_id")?.asInt() ?? 1) + 1
+        c.most -= c.first
+    }
+    // what sentence-transformers keeps beside the model
+    if fs.exists("{dir}/sentence_bert_config.json") {
+        if let some(n) = (readJson("{dir}/sentence_bert_config.json")?).get("max_seq_length")?.asInt() {
+            c.most = c.most.min(n)
+        }
+    }
+    if fs.exists("{dir}/1_Pooling/config.json") {
+        let p = readJson("{dir}/1_Pooling/config.json")?
+        c.cls = p.get("pooling_mode_cls_token")?.asBool() ?? false
+        if !c.cls && !(p.get("pooling_mode_mean_tokens")?.asBool() ?? true) {
+            return err(fail("this way of making one vector of many is not known (the first token and the mean are)"))
+        }
+    }
+    if fs.exists("{dir}/modules.json") {
+        c.normalize = false
+        for m in (readJson("{dir}/modules.json")?).asList() ?? [] {
+            let t = m.get("type")?.asStr() ?? ""
+            if t.endsWith("Normalize") {
+                c.normalize = true
+            } else if !t.endsWith("Transformer") && !t.endsWith("Pooling") {
+                return err(fail("the model has a step that is not known: {t}"))
+            }
+        }
+    }
+    ok(c)
+}
+
+/// One tensor on its way into the file.
+struct Part {
+    /// its name there
+    name: String
+    /// where it is
+    from: TensorInfo
+    /// GGUF's number of its kind: 0 is 32 bits, 1 is 16, 8 is 8 bits in blocks of 32
+    kind: Int
+    bytes: Int
+}
+
+/// Writes the model in `dir` as the file `out`.
+public fun write(dir: String, out: String, precision: Precision) -> Result[(), Error] {
+    let config = configOf(dir)?
+    let text = fs.readText("{dir}/tokenizer.json")?
+    let tok = Tokenizer.parse(text)?
+    let source = "{dir}/model.safetensors"
+    let h = hf.safetensorsHeader(source).mapErr { e -> fail(e.message()) }?
+    var parts: [Part] = []
+    for t in h.tensors {
+        var name = t.name
+        for p in ["bert.", "roberta.", "model."] {
+            if name.startsWith(p) {
+                name = name[p.count:]
+            }
+        }
+        if !(name.startsWith("embeddings.") || name.startsWith("encoder.")) || name.endsWith("position_ids") {
+            continue
+        }
+        if t.dtype != "F32" && t.dtype != "F16" {
+            return err(fail("weights of the kind {t.dtype} are not read (F32 and F16 are)"))
+        }
+        // (norms, biases and positions are small, and are used as numbers)
+        let big = t.shape.count == 2 && !name.contains("position") && !name.contains("token_type")
+        let last = t.shape.last() ?? 1
+        let kind = when precision {
+            .eight -> if big && last % 32 == 0 { 8 } else { 0 }
+            .half -> if big { 1 } else { 0 }
+            .full -> 0
+        }
+        let n = t.elements()
+        parts.append(Part(name=name, from=t, kind=kind, bytes=if kind == 8 { n / 32 * 34 } else if kind == 1 { 2 * n } else { 4 * n }))
+    }
+    var b: [UInt8] = []
+    put(&b, 0x46554747, 4)
+    put(&b, 3, 4)
+    put(&b, parts.count, 8)
+    let keys = tok.stored()
+    put(&b, 3 + keys.count, 8)
+    putKey(&b, "general.architecture", 8)
+    putText(&b, "suraes-embed")
+    putKey(&b, "embed.format", 11)
+    put(&b, FORMAT, 8)
+    putKey(&b, "embed.config", 8)
+    putText(&b, json.encode(config))
+    for (k, v) in keys {
+        when v {
+            .text(s) -> {
+                putKey(&b, k, 8)
+                putText(&b, s)
+            }
+            .ints(xs) -> {
+                putKey(&b, k, 9)
+                put(&b, 11, 4)
+                put(&b, xs.count, 8)
+                for x in xs {
+                    put(&b, x, 8)
+                }
+            }
+            .doubles(xs) -> {
+                putKey(&b, k, 9)
+                put(&b, 12, 4)
+                put(&b, xs.count, 8)
+                for x in xs {
+                    put(&b, x.toBits(), 8)
+                }
+            }
+        }
+    }
+    var at = 0
+    for p in parts {
+        putText(&b, p.name)
+        put(&b, p.from.shape.count, 4)
+        for i in 0..<p.from.shape.count {
+            put(&b, p.from.shape[p.from.shape.count - 1 - i], 8)
+        }
+        put(&b, p.kind, 4)
+        put(&b, at, 8)
+        at += (p.bytes + 31) / 32 * 32
+    }
+    while b.count % 32 != 0 {
+        b.append(0)
+    }
+    // written beside, and put in place when it is whole
+    let beside = "{out}.{crypto.hex(crypto.randomBytes(8))}"
+    let written = copy(source, beside, b, parts, h.dataStart)
+    if written.isErr() {
+        let _ = fs.remove(beside)
+        return written
+    }
+    fs.rename(beside, out)
+}
+
+fun copy(source: String, out: String, head: [UInt8], parts: [Part], data: Int) -> Result[(), Error] {
+    let f = File.open(source, readOnly=true)?
+    let o = File.open(out, create=true)?
+    o.writeAt(0, head)?
+    var at = head.count
+    // (a multiple of 32 elements, whatever their size)
+    let step = 1 << 20
+    for p in parts {
+        let size = if p.from.dtype == "F16" { 2 } else { 4 }
+        let n = p.from.elements()
+        var i = 0
+        var place = at
+        while i < n {
+            let m = step.min(n - i)
+            let raw = f.readAt(data + p.from.start + i * size, m * size)?
+            if raw.count != m * size {
+                return err(fail("{source} ends too early"))
+            }
+            let made = if p.kind == 0 && size == 4 || p.kind == 1 && size == 2 { raw } else { turn(raw, size, p.kind) }
+            o.writeAt(place, made)?
+            place += made.count
+            i += m
+        }
+        at += (p.bytes + 31) / 32 * 32
+    }
+    // the last tensor too fills its place
+    o.truncate(at)
+}
+
+/// Numbers of `size` bytes in another kind.
+fun turn(raw: [UInt8], size: Int, kind: Int) -> [UInt8] {
+    let n = raw.count / size
+    var xs: [Double] = List.filled(n, 0.0)
+    for i in 0..<n {
+        xs[i] = if size == 4 {
+            single(Int(raw[4 * i]) | Int(raw[4 * i + 1]) << 8 | Int(raw[4 * i + 2]) << 16 | Int(raw[4 * i + 3]) << 24)
+        } else {
+            halfValue(Int(raw[2 * i]) | Int(raw[2 * i + 1]) << 8)
+        }
+    }
+    var out: [UInt8] = []
+    if kind == 8 {
+        out.reserveCapacity(n / 32 * 34)
+        for b in 0..<n / 32 {
+            var most = 0.0
+            for i in 32 * b..<32 * b + 32 {
+                most = most.max(xs[i].abs())
+            }
+            let scale = halfBits(most / 127.0)
+            put(&out, scale, 2)
+            // (by the scale as it is kept)
+            let s = halfValue(scale)
+            let by = if s > 0.0 { 1.0 / s } else { 0.0 }
+            for i in 32 * b..<32 * b + 32 {
+                out.append(UInt8(Int((xs[i] * by).round()).clamp(-127, 127) & 255))
+            }
+        }
+    } else {
+        out.reserveCapacity(n * (if kind == 1 { 2 } else { 4 }))
+        for x in xs {
+            if kind == 1 { put(&out, halfBits(x), 2) } else { put(&out, singleBits(x), 4) }
+        }
+    }
+    out
+}
+
+/// The number whose 32 bits are `b`.
+fun single(b: Int) -> Double {
+    let e = (b >> 23) & 255
+    let m = b & 0x7fffff
+    if e == 0 {
+        let x = Double(m) * 1.401298464324817e-45
+        return if b >> 31 != 0 { -x } else { x }
+    }
+    Double.fromBits((b >> 31) << 63 | (if e == 255 { 2047 } else { e + 896 }) << 52 | m << 29)
+}
+
+/// The 32 bits of a number that has a place there (those of 16-bit numbers do).
+fun singleBits(x: Double) -> Int {
+    let b = x.toBits()
+    let sign = (b >> 63) & 1
+    let e = (b >> 52) & 2047
+    if e == 0 {
+        return sign << 31
+    }
+    sign << 31 | (if e == 2047 { 255 } else { e - 896 }) << 23 | (b >> 29) & 0x7fffff
+}
+
+/// The number whose 16 bits are `h`.
+public fun halfValue(h: Int) -> Double {
+    let e = (h >> 10) & 31
+    let m = Double(h & 1023)
+    let x = if e == 0 { m * 5.960464477539063e-8 } else if e == 31 { 1.0 / 0.0 } else { (1024.0 + m) * Double.fromBits((e - 25 + 1023) << 52) }
+    if h >> 15 & 1 != 0 { -x } else { x }
+}
+
+/// The 16 bits nearest to `x`.
+public fun halfBits(x: Double) -> Int {
+    let sign = ((x.toBits() >> 63) & 1) << 15
+    let a = x.abs()
+    if a < 6.103515625e-5 {
+        return sign | Int((a / 5.960464477539063e-8).round())
+    }
+    if a >= 65520.0 {
+        return sign | 31 << 10
+    }
+    let e = ((a.toBits() >> 52) & 2047) - 1023
+    let m = Int((a / Double.fromBits((e - 10 + 1023) << 52)).round())
+    // (a mantissa that is rounded up to 2048 carries into the exponent)
+    sign | ((e + 15) << 10) + m - 1024
+}
+
+/// Appends the little-endian integer `v` of `n` bytes.
+fun put(inout out: [UInt8], v: Int, n: Int) {
+    for i in 0..<n {
+        out.append(UInt8((v >> (8 * i)) & 255))
+    }
+}
+
+fun putText(inout out: [UInt8], s: String) {
+    put(&out, s.byteCount(), 8)
+    out.addAll(s.bytes())
+}
+
+/// A key and the number of its value's kind.
+fun putKey(inout out: [UInt8], key: String, kind: Int) {
+    putText(&out, key)
+    put(&out, kind, 4)
+}
