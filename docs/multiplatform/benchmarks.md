@@ -24,6 +24,16 @@ The todo example under `app mcp`, the headless agent host. *Quiet.*
 | Of which compiling todo | about 1.6 s |
 | Memory of the host after 50 reloads | 11.0 MB, from 9.0 |
 
+**27 December 2026.** Since suraes `c04f4c72` a build at a save makes only the machine code of the functions
+that changed. The same script with the compiler before and after it, one after the other. *Not quiet* (load
+average 7 to 10), so compare the two rows with each other and not with the table above:
+
+| | Result |
+|---|---|
+| A reload of todo, five in a row, before | 4,967 to 5,286 ms; median 5.0 s |
+| The same, after | 1,970 to 2,080 ms; **median 2.0 s** |
+| From a key typed in `examples/ide` to the changed app in its preview, before and after | 5.8 s and 2.4 s |
+
 The compiler uses every core and does less work twice. The rest came from macOS, which scans each
 new library for 0.5 to 0.8 s when it is first opened: the dev host now maps it itself
 (`ui/src/devload.sur`). And the agent host stops waiting when nothing on the screen moves. In the iOS
