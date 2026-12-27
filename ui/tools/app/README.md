@@ -26,7 +26,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
                              (--dmg adds <Name>.dmg; --keychain-profile notarizes and staples)
     app linux [--release] [--arch aarch64,x86_64]   build/app/linux/<Name>-<arch>/ and .tar.gz: the program, assets/, <Name>.desktop, the icon
     app web [run] [--port N]                    the browser build in build/app/web; run serves it on http://localhost:8080
-    app web dev [--port N]                      the same, and the page loads again at each save, at the screen it was on
+    app web dev [--port N]                      the same, and the page loads again at each save, with what the app held
     app run | app build                         the normal desktop `suraes run` / `suraes build`
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app ios dev --device [--serial UDID]        an iPhone: each save builds, installs and starts the app again

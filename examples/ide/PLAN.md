@@ -15,7 +15,7 @@ it for the preview and for Run.
 | iOS simulator | `app ios run` | `app ios dev` | only simulators named `suraes-*` |
 | iPhone | `app ios run --device` | not possible: iOS runs only signed code; `app ios dev --device` starts it again at a save | keep the state |
 | Android, emulator or phone | `app android run` | `app android dev` | |
-| Web | `app web run` | `app web dev`: the page loads again | keep the state |
+| Web | `app web run` | `app web dev`: the page loads again, state kept | |
 | Linux | `app linux` builds; `app run` on Linux | **none** | a host that loads the code |
 | Windows | `app windows` builds; `app run` on Windows | **none** | the same |
 
@@ -40,8 +40,10 @@ it runs and starts it with nothing kept.
 **3. The web.** The first step was written on 27 December 2026: `app web dev` builds the module at a save, and the page loads
 itself again at the screen it was on (its address says which). Tried in Chromium without a window. The module is made whole, as
 wasm has no library to load beside it, but the compiler keeps the code of what did not change: for an app of one line, a build
-after an edit went from 5.0 to 1.7 seconds. Most of what is left is reading and checking the program. *Left:* the
-state, carried over as text by the names of variables and the order of signals: written, it waits for a build of Suraes.
+after an edit went from 5.0 to 1.7 seconds. Most of what is left is reading and checking the program. What the app
+holds is carried over as the native hosts do it, by the names of variables and the order of signals: as text, so only plain values
+(numbers, texts, lists, maps, structs, enums). An object of a class or a function starts anew. The screens and the tab that were open
+are opened again. *Needs* a `suraes` with `unsafe.kept_text`.
 
 **4. Several at once.** Written on 27 December 2026. A button at the end of a device's row adds it to those that Run uses, and
 while the app runs, adding or taking away a device starts or ends it there. Each save goes to all of them. The *App* panel
@@ -51,7 +53,7 @@ build. *Left:* a run on real devices: so far a script stood in for them in the t
 **5. An iPhone.** Written on 27 December 2026, and not yet run on one. iPhones paired with the Mac are in the list of devices,
 with what is missing when one cannot be used. At a save `app ios dev --device` builds, signs, installs and starts the app again
 from its beginning. This is not hot reload, and the list says so. It needs an Apple signing identity and a profile on the machine.
-*Left:* the first run on a real one, and the state.
+*Left:* the first run on a real one, and the state, which could be carried as text like that of the web.
 
 **6. Linux and Windows.** The dev host for both, on their own machines, and the IDE itself checked there by hand. *Needs* a
 Linux and a Windows machine.

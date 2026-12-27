@@ -396,6 +396,12 @@ let clip = '';
 
 // ---------- what the app asks for ----------
 const cursors = { default: 'default', pointer: 'pointer', text: 'text', grab: 'grab', crosshair: 'crosshair', resizeAcross: 'ew-resize', resizeDown: 'ns-resize' };
+// `suraes app web dev`: the script it adds to the page calls this before it loads the page again with new
+// code. The app says what it holds (op 38) and the next program asks for it (op 37). What was
+// kept is taken once: a page that the user loads again starts anew.
+const KEPT = 'suraes:kept:' + location.pathname;
+let keptNow = null;
+window.suraesKeep = () => new Promise((ok) => { keptNow = ok; push(12); setTimeout(ok, 1500); });
 function call(op, p, n) {
   const s = text(p, n);
   const a = s.split('\u001f');
@@ -890,6 +896,13 @@ function services(op, s, a, p, n) {
     case 34: return String(session(a[0], a[1]));
     case 35: return new URLSearchParams(location.search).get('link') || ''; // the link the page was opened with
     case 36: return String(loadMedia());
+    case 37: {
+      if (!window.suraesDev) return undefined;
+      const was = sessionStorage.getItem(KEPT) || '';
+      sessionStorage.removeItem(KEPT);
+      return enc.encode(was).length > half ? '' : was;
+    }
+    case 38: try { sessionStorage.setItem(KEPT, s); } catch (e) { console.warn('suraes: too much to keep: ' + e); } keptNow?.(); return '';
     default: return undefined;
   }
 }
