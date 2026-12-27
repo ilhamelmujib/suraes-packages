@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+Needs suraes 0.7. Regenerate your views (`suraes run tools/views.sur`) to get it; views made
+by older versions keep working.
+
+- **A page is written straight into the string it becomes.** `name(…)` of a template without
+  `include` or `call` takes a string with room, fills it in place and sets its length: no
+  list, no copy and no check of the bytes at the end. The room it takes is what the last
+  render asked for, so a page is not made larger again each time. On one machine: teams
+  111 ns to 58 ns, bigtable 30 µs to 23 µs, escape 3.4 µs to 3.0 µs. `nameTo(&out, …)` writes
+  to a list as before.
+- **The end of a text is escaped as one word** instead of a byte at a time, and the digits of
+  a number below 10000 are written with the same steps for one digit as for four.
+- A `Render` type of your own that writes bytes that are not UTF-8 now leaves out that value;
+  before, the whole page was empty.
+
 ## 0.2.0
 
 - Runs on suraes 0.7 too.
