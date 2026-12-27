@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=17">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=17" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=18">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=18" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The thirty-six official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The thirty-seven official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -91,7 +91,7 @@
       <b>Level with actix-web and axum in requests a second</b>, with half the idle memory of
       actix-web and a 0.47 MB binary.
       <br><br>
-      <code>v0.5.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
+      <code>v0.6.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -400,6 +400,18 @@
       <br><br>
       <code>v0.1.0</code> · <a href="lease/#readme">guide</a> · <a href="lease/CHANGELOG.md">changes</a>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-passkeys.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="passkeys/">passkeys</a></h3>
+      Signing in with a fingerprint, a face or a PIN instead of a password (WebAuthn): the server's part, and the few lines the page needs. No other package and no service.
+      <br><br>
+      <b>Checked with the test vectors of the standard</b>, and in Chromium from signing up to a key that was copied. It has not been tried with a real phone or security key yet.
+      <br><br>
+      <code>v0.1.0</code> · <a href="passkeys/#readme">guide</a> · <a href="passkeys/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
   </tr>
 </table>
 
