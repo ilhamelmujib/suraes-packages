@@ -41,7 +41,7 @@
 - **The page keeps what the app holds** when `app web dev` loads it again: signals, the variables of components, `ui.kept`
   objects, the open screens and the tab. The new program starts from nothing, so it is carried over as text: plain values
   (numbers, texts, lists, maps, structs, enums) come back; functions and objects of a class inside a value start anew, and so does
-  everything when you load the page yourself. It needs a suraes with `unsafe.kept_text`.
+  everything when you load the page yourself. It needs a Suraes with `unsafe.kept_text`.
 - **Fixed:** the state of a named screen was not kept across a hot reload in an app made with `Navigator.make`.
 - **`app ios run --device` and `app ios dev --device`** install and start the app on an iPhone, the latter at each save.
   `app devices` lists the iPhones paired with this Mac. Not tried on a real one yet.
