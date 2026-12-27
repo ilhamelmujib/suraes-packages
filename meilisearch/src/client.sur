@@ -1,0 +1,526 @@
+//! The server, and its indexes.
+
+import std.crypto
+import std.date
+import std.base64
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.time
+import std.url
+import std.uuid
+import std.x509
+import answers
+import answers.{Found, Hit, Key, RawDocs, RawExtra, RawHits, Task, keyOf, markedOf, taskOf}
+import errors
+import errors.{MeiliError}
+import filter.{Filter}
+
+/// The server puts these around words that were found: nobody types them, so the text can be escaped for HTML afterwards.
+const OPEN = "\u{e000}"
+const CLOSE = "\u{e001}"
+
+/// Documents are sent in pieces of about so many bytes; a server takes 100 MB unless told otherwise.
+const PIECE = 20_000_000
+
+/// Connects to a server. Share one client by all tasks of a program: it keeps its connections. Nothing is sent yet.
+///
+/// @param address `http://127.0.0.1:7700`
+/// @param key the master key, or one of `Client.makeKey`
+/// @param patience how many seconds, at most, a call waits until what it wrote can be found
+/// @param retries how often a request goes out again when the server is busy or cannot be reached
+public fun connect(address: String, key: String = "", timeout: Double = 30.0, patience: Double = 300.0, retries: Int = 3, roots: [x509.Cert] = []) fails MeiliError -> Client {
+    var a = address
+    while a.endsWith("/") {
+        a = a[:a.count - 1]
+    }
+    if !a.startsWith("http://") && !a.startsWith("https://") {
+        return err(.invalid("an address begins with http:// or https://, not \"{address}\""))
+    }
+    if key.bytes().any { it <= 32 || it >= 127 } {
+        return err(.invalid("this is no key"))
+    }
+    Client(address: a, headers: if key.isEmpty { [:] } else { ["Authorization": "Bearer {key}"] }, patience: patience, retries: retries,
+        http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots))
+}
+
+public class Client {
+    let address: String
+    let headers: [String: String]
+    let patience: Double
+    let retries: Int
+    let http: http.Client
+
+    /// An index: the documents of one kind. It is made with the first document or with `Index.setup`.
+    public fun index(name: String) fails MeiliError -> Index {
+        if name.isEmpty || name.bytes().count > 512 || !name.bytes().all { it >= 48 && it <= 57 || it >= 65 && it <= 90 || it >= 97 && it <= 122 || it == 45 || it == 95 } {
+            return err(.invalid("the name of an index has letters from a to z, digits, - and _, not \"{name}\""))
+        }
+        Index(client: self, name: name)
+    }
+
+    /// Any request of the API, for what has no function here: the body of the answer.
+    ///
+    /// @param path with its query: `/indexes/books/settings`
+    /// @param body as JSON
+    /// @param repeats whether it may go out again when nobody knows if the first one arrived
+    public fun request(method: String, path: String, body: String = "", repeats: Bool = false) fails MeiliError -> String =
+        self.send(method, path, if body.isEmpty { http.Body() } else { http.jsonBody(body) }, repeats)
+
+    fun send(method: String, path: String, body: http.Body, repeats: Bool) fails MeiliError -> String {
+        var chance = Rng()
+        var tried = 0
+        loop {
+            var problem = MeiliError.answer("")
+            var again = repeats
+            when self.http.send(method, self.address + path, body: body, headers: self.headers) {
+                ok(r) -> {
+                    let text = r.text().mapErr { e -> MeiliError.answer("the answer is no text: {e.message()}") }?
+                    if r.status < 300 {
+                        return text
+                    }
+                    problem = errors.refused(r.status, text)
+                    // (429 and 503: too many searches or a full queue, so nothing was done)
+                    again = r.status == 429 || r.status == 503 || repeats && r.status >= 502
+                }
+                err(e) -> problem = .connect(e.message())
+            }
+            if !again || tried >= self.retries {
+                return err(problem)
+            }
+            time.sleep(0.1 * Double(1 << tried.min(6)) * (0.5 + chance.next()))
+            tried += 1
+        }
+    }
+
+    internal fun json(method: String, path: String, body: String = "", repeats: Bool = false) fails MeiliError -> js.Value = parsed(self.request(method, path, body: body, repeats: repeats)?)
+
+    // ---------- work ----------
+
+    /// How a task is doing. Tasks come from calls with `wait: false`.
+    public fun task(id: Int) fails MeiliError -> Task = taskOf(self.json("GET", "/tasks/{id}", repeats: true)?)
+
+    /// Waits until a task is done; an error when it failed.
+    public fun wait(id: Int) fails MeiliError -> Task {
+        let end = time.now() + self.patience
+        var pause = 0.005
+        loop {
+            let t = self.task(id)?
+            if t.isDone() {
+                if t.status == "succeeded" {
+                    return t
+                }
+                let e = t.json.get("error")
+                return err(.failed(code: e?.get("code")?.asStr() ?? t.status, reason: e?.get("message")?.asStr() ?? "the task was canceled"))
+            }
+            if time.now() + pause > end {
+                return err(.late(id))
+            }
+            time.sleep(pause)
+            pause = (pause * 1.5).min(0.5)
+        }
+    }
+
+    /// Sends something that the server does later, and waits for it when asked to: the number of the task.
+    internal fun work(method: String, path: String, body: String, wait: Bool, repeats: Bool = true) fails MeiliError -> Int {
+        let t = taskOf(self.json(method, path, body: body, repeats: repeats)?)
+        if t.id < 0 {
+            return err(.answer("the server gave no task"))
+        }
+        if wait {
+            self.wait(t.id)?
+        }
+        t.id
+    }
+
+    // ---------- indexes ----------
+
+    /// The names of all indexes.
+    public fun indexes() fails MeiliError -> [String] {
+        var out: [String] = []
+        loop {
+            let v = self.json("GET", "/indexes?limit=1000&offset={out.count}", repeats: true)?
+            let l = v.get("results")?.asList() ?? []
+            out.addAll(l.map { it.get("uid")?.asStr() ?? "" })
+            if l.isEmpty || out.count >= (v.get("total")?.asInt() ?? 0) {
+                return out
+            }
+        }
+    }
+
+    /// Exchanges two indexes in one step, with their documents and settings: `a` is what `b` was. Both have to be there.
+    public fun swap(a: String, b: String) fails MeiliError {
+        // (twice would be not at all)
+        self.work("POST", "/swap-indexes", "[\{\"indexes\":[{js.encode(a)},{js.encode(b)}]\}]", true, repeats: false)?
+    }
+
+    /// `1.60.2`
+    public fun version() fails MeiliError -> String = (self.json("GET", "/version", repeats: true)?).get("pkgVersion")?.asStr().orErr(.answer("this is not Meilisearch"))
+
+    // ---------- keys ----------
+
+    /// Makes a key that may do only some things. A browser gets one that only searches, never the master key.
+    ///
+    /// @param actions `search`, `documents.add`, `documents.*`, …
+    /// @param indexes the names, or `books*` for all that begin so
+    /// @param days when it ends; without it, never
+    public fun makeKey(name: String, actions: [String] = ["search"], indexes: [String] = ["*"], days: Int? = nil) fails MeiliError -> Key {
+        let until = if let d = days { "\"{date.utc(time.now() + Double(d) * 86400.0).iso()}\"" } else { "null" }
+        keyOf(self.json("POST", "/keys", "\{\"name\":{js.encode(name)},\"actions\":{js.encode(actions)},\"indexes\":{js.encode(indexes)},\"expiresAt\":{until}\}")?)
+    }
+
+    public fun keys() fails MeiliError -> [Key] = ((self.json("GET", "/keys?limit=1000", repeats: true)?).get("results")?.asList() ?? []).map { keyOf(it) }
+
+    /// Ends a key, and all tickets made with it.
+    public fun dropKey(key: Key) fails MeiliError {
+        self.request("DELETE", "/keys/{key.uid}", repeats: true)?
+    }
+}
+
+/// A key for one person, which finds only what the filter lets through: whatever they ask, they see no one else's documents. It is made here, without asking
+/// the server.
+///
+/// ```
+/// let t = meilisearch.ticket(key, ["orders": f.is("customer", .int(17))], seconds: 3600)?
+/// ```
+///
+/// @param key one that may search these indexes; the master key makes none
+/// @param sees for each index the filter that is always added
+public fun ticket(key: Key, sees: [String: Filter], seconds: Int = 3600) fails MeiliError -> String {
+    if sees.isEmpty || key.key.isEmpty || key.uid.isEmpty {
+        return err(.invalid("a ticket needs a key, and an index that it is for"))
+    }
+    var rules: [String] = []
+    for (name, f) in sees {
+        rules.append("{js.encode(name)}:{if f.text.isEmpty { "null" } else { "\{\"filter\":{js.encode(f.text)}\}" }}")
+    }
+    let part = { s: String -> base64.encode(s.bytes(), url: true, pad: false) }
+    let text = "{part("\{\"alg\":\"HS256\",\"typ\":\"JWT\"\}")}.{part("\{\"apiKeyUid\":{js.encode(key.uid)},\"exp\":{Int(time.now()) + seconds},\"searchRules\":\{{rules.join(",")}\}\}")}"
+    "{text}.{base64.encode(crypto.hmacSha256(key.key.bytes(), text.bytes()), url: true, pad: false)}"
+}
+
+/// The documents of one kind.
+///
+/// What writes waits until it can be found, and gives an error when the server could not do it. With `wait: false` it comes back at once, with the number of the
+/// task: for speed, and then `Client.wait` for the last one, as they are done one after the other.
+public class Index {
+    let client: Client
+    public let name: String
+
+    fun path(rest: String) -> String = "/indexes/{self.name}{rest}"
+
+    // ---------- settings ----------
+
+    /// Makes the index if it is not there, and says how it is searched: right at the start of every program. What is as it was is not done again.
+    ///
+    /// @param key the field with the id of a document; without it, one that ends with `id`
+    /// @param words the fields to search in, the most important first; without them, all
+    /// @param filters the fields for filters and `counts`
+    /// @param sorts the fields for `sort`
+    /// @param same words that mean the same: `["tv": ["television"]]`. For both directions, name both
+    /// @param skip words that are not searched for, as `the`
+    /// @param once the field of which only one document of each value is found
+    /// @param more other settings, by the names of Meilisearch's documentation, as JSON: `["rankingRules": "[…]"]`. Fields inside one that are not named stay as they
+    ///   are. An embedder with a secret key is sent every time, as the server does not show the key
+    /// @return whether something was changed
+    public fun setup(key: String = "", words: [String] = [], filters: [String] = [], sorts: [String] = [], same: [String: [String]] = [:], skip: [String] = [], once: String = "", more: [String: String] = [:]) fails MeiliError -> Bool {
+        var changed = false
+        when self.client.json("GET", self.path(""), repeats: true) {
+            ok(v) -> {
+                let is = v.get("primaryKey")?.asStr() ?? ""
+                if !key.isEmpty && is != key {
+                    // possible as long as there are no documents
+                    self.client.work("PATCH", self.path(""), "\{\"primaryKey\":{js.encode(key)}\}", true)?
+                    changed = true
+                }
+            }
+            err(e) -> {
+                if !e.isMissing() {
+                    return err(e)
+                }
+                let k = if key.isEmpty { "null" } else { js.encode(key) }
+                when self.client.work("POST", "/indexes", "\{\"uid\":{js.encode(self.name)},\"primaryKey\":{k}\}", true) {
+                    ok(_) -> {}
+                    // another program was faster
+                    err(e) -> if e.code() != "index_already_exists" { return err(e) }
+                }
+                changed = true
+            }
+        }
+        var want = ["searchableAttributes": js.encode(if words.isEmpty { ["*"] } else { words }), "filterableAttributes": js.encode(filters), "sortableAttributes": js.encode(sorts),
+            "synonyms": js.encode(same), "stopWords": js.encode(skip), "distinctAttribute": if once.isEmpty { "null" } else { js.encode(once) }]
+        for (k, v) in more {
+            want[k] = v
+        }
+        let there = self.client.json("GET", self.path("/settings"), repeats: true)?
+        var l: [String] = []
+        for (k, v) in want {
+            let w = js.decode[js.Value](v).mapErr { e -> MeiliError.invalid("the setting {k} is no JSON: {e.message()}") }?
+            if !isSame(w, there.get(k) ?? js.Value.null, k != "searchableAttributes" && k != "rankingRules", more.containsKey(k)) {
+                l.append("{js.encode(k)}:{v}")
+            }
+        }
+        if !l.isEmpty {
+            self.client.work("PATCH", self.path("/settings"), "\{{l.join(",")}\}", true)?
+            changed = true
+        }
+        changed
+    }
+
+    /// Deletes the index with its documents. That it was not there is no error.
+    public fun drop() fails MeiliError {
+        when self.client.work("DELETE", self.path(""), "", true) {
+            err(e) -> if !e.isMissing() { return err(e) }
+            ok(_) -> {}
+        }
+    }
+
+    /// Fills the index anew, while the old documents are found until the last moment: `body` gets a new index with the same settings, which then takes the place of
+    /// this one in one step. When `body` fails, everything stays as it was.
+    ///
+    /// ```
+    /// books.rebuild { fresh -> fresh.putAll(allBooks()) }?
+    /// ```
+    public fun rebuild(body: (Index) fails MeiliError) fails MeiliError {
+        let v = self.client.json("GET", self.path(""), repeats: true)?
+        let settings = self.client.request("GET", self.path("/settings"), repeats: true)?
+        let fresh = self.client.index("{self.name[:self.name.count.min(470)]}-{uuid.v4().toString()}")?
+        let k = js.encode(v.get("primaryKey") ?? js.Value.null)
+        self.client.work("POST", "/indexes", "\{\"uid\":{js.encode(fresh.name)},\"primaryKey\":{k}\}", true, repeats: false)?
+        let r = fresh.fill(settings, body)
+        if r.isOk() {
+            self.client.swap(self.name, fresh.name)?
+        }
+        // now the old documents, or those of a try that failed
+        fresh.drop()?
+        r
+    }
+
+    fun fill(settings: String, body: (Index) fails MeiliError) fails MeiliError {
+        self.client.work("PATCH", self.path("/settings"), settings, true)?
+        body(self)?
+        // also what `body` wrote without waiting: the work is done in order, so this comes last
+        let last = (self.client.json("GET", "/tasks?limit=1&indexUids={self.name}", repeats: true)?).get("results")?.asList()?.first()
+        if let t = last {
+            self.client.wait(taskOf(t).id)?
+        }
+        let failed = (self.client.json("GET", "/tasks?limit=1&statuses=failed&indexUids={self.name}", repeats: true)?).get("results")?.asList()?.first()
+        if let t = failed {
+            self.client.wait(taskOf(t).id)?
+        }
+    }
+
+    // ---------- writing ----------
+
+    /// Writes a document, over the one with the same id.
+    public fun put[T: Json](doc: T, wait: Bool = true) fails MeiliError -> Int = self.sendAll([doc], "POST", wait)
+
+    /// Writes many documents, over those with the same ids: the number of the last task.
+    public fun putAll[T: Json](docs: [T], wait: Bool = true) fails MeiliError -> Int = self.sendAll(docs, "POST", wait)
+
+    /// Changes fields of documents: each has its id and only what changes. One with a new id is added.
+    public fun change[T: Json](docs: [T], wait: Bool = true) fails MeiliError -> Int = self.sendAll(docs, "PUT", wait)
+
+    fun sendAll[T: Json](docs: [T], method: String, wait: Bool) fails MeiliError -> Int {
+        if docs.isEmpty {
+            return err(.invalid("there are no documents to write"))
+        }
+        var tasks: [Int] = []
+        var lines: [String] = []
+        var size = 0
+        for i in 0..<docs.count {
+            let line = js.encode(docs[i])
+            lines.append(line)
+            size += line.byteCount()
+            if size >= PIECE || i == docs.count - 1 {
+                let body = http.textBody(lines.join("\n"), contentType: "application/x-ndjson")
+                // (the same documents a second time change nothing)
+                let t = taskOf(parsed(self.client.send(method, self.path("/documents"), body, true)?)?)
+                if t.id < 0 {
+                    return err(.answer("the server gave no task"))
+                }
+                tasks.append(t.id)
+                lines = []
+                size = 0
+            }
+        }
+        if wait {
+            for t in tasks {
+                self.client.wait(t)?
+            }
+        }
+        tasks[tasks.count - 1]
+    }
+
+    /// Deletes documents by their ids. Those that are not there are no error.
+    public fun delete(ids: [String], wait: Bool = true) fails MeiliError -> Int = self.client.work("POST", self.path("/documents/delete-batch"), js.encode(ids), wait)
+
+    /// Deletes all that match; an empty filter is an error, not everything.
+    public fun deleteWhere(filter: Filter, wait: Bool = true) fails MeiliError -> Int {
+        if filter.text.isEmpty {
+            return err(.invalid("this filter matches everything; to delete all documents, use `clear`"))
+        }
+        self.client.work("POST", self.path("/documents/delete"), "\{\"filter\":{js.encode(filter.text)}\}", wait)
+    }
+
+    /// Deletes all documents; the settings stay.
+    public fun clear(wait: Bool = true) fails MeiliError -> Int = self.client.work("DELETE", self.path("/documents"), "", wait)
+
+    // ---------- reading ----------
+
+    /// The document with this id, or `nil`.
+    public fun get[T: Json](id: String) fails MeiliError -> T? =
+        when self.client.request("GET", self.path("/documents/{url.percentEncode(id)}"), repeats: true) {
+        ok(text) -> some(js.decode[T](text).mapErr { e -> .answer("the document {id} is not of the struct asked for: {e.message()}") }?)
+        err(e) -> if e.code() == "document_not_found" { nil } else { return err(e) }
+    }
+
+    /// Goes through all documents, or those that match, until `body` returns false. Each is seen once, unless others write at the same time.
+    ///
+    /// @param page how many are held at a time
+    public fun each[T: Json](filter: Filter = Filter(), page: Int = 1000, body: (T) -> Bool) fails MeiliError {
+        var from = 0
+        loop {
+            let some = if filter.text.isEmpty { "" } else { ",\"filter\":{js.encode(filter.text)}" }
+            let text = self.client.request("POST", self.path("/documents/fetch"), "\{\"offset\":{from},\"limit\":{page.max(1)}{some}\}", repeats: true)?
+            let r = js.decode[RawDocs[T]](text).mapErr { e -> MeiliError.answer("a document is not of the struct asked for: {e.message()}") }?
+            for d in r.results {
+                if !body(d) {
+                    return
+                }
+            }
+            from += r.results.count
+            if r.results.isEmpty || from >= r.total {
+                return
+            }
+        }
+    }
+
+    /// How many documents there are.
+    public fun count() fails MeiliError -> Int = (self.client.json("GET", self.path("/stats"), repeats: true)?).get("numberOfDocuments")?.asInt() ?? 0
+
+    // ---------- searching ----------
+
+    /// Searches for what somebody types: the beginning of a word is enough, and small mistakes do not matter.
+    ///
+    /// @param text the words; "" finds everything. `"in quotes"` is taken exactly, and `-word` must not be there
+    /// @param sort fields, `-year` for the largest first; `Index.setup` needs them in `sorts`
+    /// @param page from 1: then `total` is exact, as for a list of pages. Without it, `from` says how many to leave out
+    /// @param counts the fields of which the values are counted
+    /// @param highlight the fields that come back with the found words marked, in `Hit.marked`
+    /// @param crop cuts the marked fields to about so many words around what was found
+    /// @param strict every word has to be there; otherwise the last ones are left out when too little is found
+    /// @param least only hits with this score or more, from 0 to 1
+    /// @param meaning the name of an embedder in the settings, to search by meaning too; `blend` 1 is only that, 0 only words
+    /// @param vector the numbers of the text, when the embedder does not make them itself
+    /// @param more anything else, by the names of Meilisearch's documentation, as JSON
+    public fun search[T: Json](text: String, filter: Filter = Filter(), sort: [String] = [], limit: Int = 20, from: Int = 0, page: Int = 0, counts: [String] = [], highlight: [String] = [], crop: Int = 0, strict: Bool = false,
+        least: Double = 0.0, meaning: String = "", blend: Double = 0.5, vector: [Float] = [], more: [String: String] = [:]) fails MeiliError -> Found[T] {
+        var l = ["\"q\":{js.encode(text)}", "\"showRankingScore\":true"]
+        if page > 0 {
+            l.append("\"page\":{page},\"hitsPerPage\":{limit}")
+        } else {
+            l.append("\"offset\":{from},\"limit\":{limit}")
+        }
+        if !filter.text.isEmpty {
+            l.append("\"filter\":{js.encode(filter.text)}")
+        }
+        if !sort.isEmpty {
+            l.append("\"sort\":{js.encode(sort.map { if it.startsWith("-") { "{it[1:]}:desc" } else { "{it}:asc" } })}")
+        }
+        if !counts.isEmpty {
+            l.append("\"facets\":{js.encode(counts)}")
+        }
+        if !highlight.isEmpty {
+            l.append("\"attributesToHighlight\":{js.encode(highlight)},\"highlightPreTag\":\"{OPEN}\",\"highlightPostTag\":\"{CLOSE}\"")
+            if crop > 0 {
+                l.append("\"attributesToCrop\":{js.encode(highlight)},\"cropLength\":{crop}")
+            }
+        }
+        if strict {
+            l.append("\"matchingStrategy\":\"all\"")
+        }
+        if least > 0.0 {
+            l.append("\"rankingScoreThreshold\":{least}")
+        }
+        if !meaning.isEmpty {
+            l.append("\"hybrid\":\{\"embedder\":{js.encode(meaning)},\"semanticRatio\":{blend}\}")
+        }
+        if !vector.isEmpty {
+            l.append("\"vector\":{js.encode(vector)}")
+        }
+        for (k, v) in more {
+            l.append("{js.encode(k)}:{v}")
+        }
+        found(self.client.request("POST", self.path("/search"), "\{{l.join(",")}\}", repeats: true)?, highlight)
+    }
+
+    /// Documents like this one, by an embedder of the settings.
+    public fun similar[T: Json](id: String, meaning: String, filter: Filter = Filter(), limit: Int = 20) fails MeiliError -> Found[T] {
+        let some = if filter.text.isEmpty { "" } else { ",\"filter\":{js.encode(filter.text)}" }
+        found(self.client.request("POST", self.path("/similar"), "\{\"id\":{js.encode(id)},\"embedder\":{js.encode(meaning)},\"limit\":{limit},\"showRankingScore\":true{some}\}", repeats: true)?, [])
+    }
+
+    /// The values of a field that begin with what somebody types, and how many documents have each: for a long list of choices.
+    ///
+    /// @param text only among what this search finds
+    public fun values(field: String, begins: String = "", text: String = "", filter: Filter = Filter()) fails MeiliError -> [(String, Int)] {
+        let some = if filter.text.isEmpty { "" } else { ",\"filter\":{js.encode(filter.text)}" }
+        let v = self.client.json("POST", self.path("/facet-search"), "\{\"facetName\":{js.encode(field)},\"facetQuery\":{js.encode(begins)},\"q\":{js.encode(text)}{some}\}", repeats: true)?
+        (v.get("facetHits")?.asList() ?? []).map { h -> (h.get("value")?.asStr() ?? "", h.get("count")?.asInt() ?? 0) }
+    }
+}
+
+fun found[T: Json](text: String, highlight: [String]) fails MeiliError -> Found[T] {
+    // once as the struct asked for, and once for what the server adds to each
+    let docs = js.decode[RawHits[T]](text).mapErr { e -> MeiliError.answer("a document is not of the struct asked for: {e.message()}") }?
+    let extra = js.decode[RawHits[RawExtra]](text).mapErr { e -> MeiliError.answer("the hits have no score: {e.message()}") }?
+    let v = parsed(text)?
+    var hits: [Hit[T]] = []
+    for i in 0..<docs.hits.count {
+        let e = extra.hits[i]
+        hits.append(Hit(doc: docs.hits[i], score: e._rankingScore, marked: markedOf(e._formatted, highlight, OPEN, CLOSE)))
+    }
+    var counts: [String: [String: Int]] = [:]
+    for (field, m) in v.get("facetDistribution")?.asMap() ?? [:] {
+        var one: [String: Int] = [:]
+        for (value, n) in m.asMap() ?? [:] {
+            one[value] = n.asInt() ?? 0
+        }
+        counts[field] = one
+    }
+    var ranges: [String: (Double, Double)] = [:]
+    for (field, m) in v.get("facetStats")?.asMap() ?? [:] {
+        ranges[field] = (m.get("min")?.asDouble() ?? 0.0, m.get("max")?.asDouble() ?? 0.0)
+    }
+    Found(hits: hits, total: v.get("totalHits")?.asInt() ?? v.get("estimatedTotalHits")?.asInt() ?? hits.count, counts: counts, ranges: ranges, took: v.get("processingTimeMs")?.asInt() ?? 0)
+}
+
+fun parsed(text: String) fails MeiliError -> js.Value = js.decode[js.Value](text).mapErr { e -> .answer("the answer is no JSON: {e.message()}") }
+
+/// Whether the setting `b` is as `a` wants it. The server gives some lists back in another order, and with `part` it may know more fields than `a` names: those stay
+/// as they are.
+fun isSame(a: js.Value, b: js.Value, anyOrder: Bool, part: Bool = false) -> Bool {
+    if let (x, y) = pair(a.asList(), b.asList()) {
+        if x.count != y.count {
+            return false
+        }
+        if anyOrder {
+            return x.map { js.encode(it) }.sorted() == y.map { js.encode(it) }.sorted()
+        }
+        return (0..<x.count).all { isSame(x[it], y[it], false, part) }
+    }
+    if let (x, y) = pair(a.asMap(), b.asMap()) {
+        return (part || x.count == y.count) && x.all { (k, v) -> y.containsKey(k) && isSame(v, y.get(k) ?? js.Value.null, anyOrder, part) }
+    }
+    js.encode(a) == js.encode(b)
+}
+
+fun pair[T](a: T?, b: T?) -> (T, T)? {
+    if let x = a {
+        if let y = b {
+            return (x, y)
+        }
+    }
+    nil
+}
