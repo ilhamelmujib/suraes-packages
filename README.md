@@ -378,7 +378,7 @@
       <br><br>
       <b>No gap an app does not learn of</b>: a socket that does not keep up, and all of them after Redis was away, are closed so that the app reads again. Its speed has not been measured against others yet.
       <br><br>
-      <code>v0.1.0</code> · <a href="live/#readme">guide</a> · <a href="live/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="live/#readme">guide</a> · <a href="live/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>

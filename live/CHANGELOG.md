@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- The bus over Redis listens with `redis.listener` (redis 0.4.0) in place of a loop of its own: it is back a tenth
+  of a second after a lost connection, not after a second. `redisBus` returns an error
+  when it cannot subscribe.
+
 ## 0.1.0
 
 The first version.
