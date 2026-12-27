@@ -81,8 +81,8 @@ the rest works.
   of it, F5 goes on, and F6 pauses. While it stands still, the values stand beside the lines that name them, and a variable or field under the pointer shows its own. A line can stop only if something holds (Shift-F9), or only write something without stopping
   (Option-F9: `count is {count}`). A panic stops the program where it happened. It debugs the file in front if that has a `main`, else the project. The
   stops are kept with the project. It needs a suraes with `suraes dap`. An app is
-  debugged on the device chosen for it (the button beside *Run* that says where it runs, or Shift-Command-R): this computer, an iOS simulator, an Android emulator or an Android phone;
-  of several, on the first of these. An iPhone and the browser are not there yet.
+  debugged on the device chosen for it (the button beside *Run* that says where it runs, or Shift-Command-R): this computer, an iOS simulator, an iPhone, an Android emulator or an Android phone;
+  of several, on the first of these. An iPhone has to be on a cable. The browser is not there yet.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
