@@ -7,7 +7,7 @@ start-up in milliseconds and peak memory in MB, lower is better. The driver (`be
 
 ## Protocol 2026-07-28 (modern)
 
-| calls a second | suraes | rust | go | typescript | python |
+| calls a second | Suraes | rust | go | typescript | python |
 |---|---:|---:|---:|---:|---:|
 | stdio sequential | **44,806** | 31,060 | 26,646 | 34,103 | 2,378 |
 | stdio pipelined | **132,818** | 37,289 | 59,655 | 73,319 | 3,432 |
@@ -20,7 +20,7 @@ start-up in milliseconds and peak memory in MB, lower is better. The driver (`be
 
 ## Protocol 2025-11-25 (legacy, with `initialize`)
 
-| calls a second | suraes | rust | go | typescript | python |
+| calls a second | Suraes | rust | go | typescript | python |
 |---|---:|---:|---:|---:|---:|
 | stdio sequential | **52,183** | 32,421 | 33,445 | 41,807 | 2,485 |
 | stdio pipelined | **174,483** | 37,629 | 86,464 | 112,208 | 3,647 |

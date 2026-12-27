@@ -1,4 +1,4 @@
-<h1 align="center">suraes + Hugging Face Hub</h1>
+<h1 align="center">Suraes + Hugging Face Hub</h1>
 
 <p align="center">
   <a href="CHANGELOG.md"><img alt="version 0.2.3" src="https://img.shields.io/badge/hf-v0.2.3-c9a45c?style=flat-square"></a>
@@ -12,14 +12,14 @@
 
 <p align="center">
   Resumable, checked, parallel for big files, one request for a file that is not cached.<br>
-  HTTP/1.1 over <code>std.tls</code>, in suraes: no libcurl, no OpenSSL, no Python.
+  HTTP/1.1 over <code>std.tls</code>, in Suraes: no libcurl, no OpenSSL, no Python.
 </p>
 
 ```sh
 suraes add hf                  # or hf@0.2.2
 ```
 
-hf 0.2 needs suraes 0.4. With suraes 0.3, use hf 0.1.0:
+hf 0.2 needs Suraes 0.4. With Suraes 0.3, use hf 0.1.0:
 `suraes add hf --git https://github.com/ilhamelmujib/suraes-packages.git --tag hf-v0.2.3 --dir hf`.
 
 ## Quick start
@@ -58,7 +58,7 @@ Two tables, because two different things limit a download.
 **A Hub on the loopback** (`bench/server/server.py`, which sends with `sendfile`, so the network and the server are
 never the slow side and the cost of each client shows). Lower is better.
 
-| | suraes | suraes<br><sub>verify off</sub> | Python<br><sub>huggingface_hub</sub> | Rust<br><sub>hf-hub sync</sub> | Rust<br><sub>hf-hub tokio</sub> |
+| | Suraes | Suraes<br><sub>verify off</sub> | Python<br><sub>huggingface_hub</sub> | Rust<br><sub>hf-hub sync</sub> | Rust<br><sub>hf-hub tokio</sub> |
 |---|---:|---:|---:|---:|---:|
 | program start, nothing else (ms) | **3** | **3** | 16 | 5 | 4 |
 | one cached file looked up, in a new process (ms) | **3** | **3** | 119 | 5 | 4 |
@@ -69,14 +69,14 @@ never the slow side and the cost of each client shows). Lower is better.
 | ↳ CPU time (s) | 1.25 | **0.09** | 0.25 | 0.17 | 0.08 |
 | ↳ peak memory (MB) | 8 | 7 | 352 | 8 | 28 |
 
-¹ The Rust crate answers from the cache and sends no request; suraes and Python send one `HEAD`.
+¹ The Rust crate answers from the cache and sends no request; Suraes and Python send one `HEAD`.
 
 **huggingface.co**, from this machine, whose link to the CDN gave 3–4 MB/s however many connections were
 used (4 connections of `curl` shared the same 3.5 MB/s), so the downloads are limited by the link and the
 clients are close. Repetitions were few (one 91 MB file costs 25 s and 91 MB of the Hub's bandwidth: n=2
 for the file; the rest 5), so differences of 10–15% are inside the variation between runs.
 
-| | suraes | Python<br><sub>default (Xet)</sub> | Python<br><sub>no Xet</sub> | Rust<br><sub>sync</sub> | Rust<br><sub>tokio</sub> |
+| | Suraes | Python<br><sub>default (Xet)</sub> | Python<br><sub>no Xet</sub> | Rust<br><sub>sync</sub> | Rust<br><sub>tokio</sub> |
 |---|---:|---:|---:|---:|---:|
 | a lookup that asks the Hub (ms) | 313 | 319 | – | – | – |
 | 11 small files of a repository (s) | **1.44** | 1.86 | – | 7.74 | 1.46 |
@@ -87,17 +87,17 @@ for the file; the rest 5), so differences of 10–15% are inside the variation b
 
 What this says, without rounding in our favour:
 
-- **Where the client is the cost** (the loopback table) suraes is the fastest or tied in everything that is not
+- **Where the client is the cost** (the loopback table) Suraes is the fastest or tied in everything that is not
   hashing: it starts in 3 ms, a lookup in a cache is 2 µs (it remembers the commit of a branch for the life
   of a `Hub`; the first read of the `refs` file is 25 µs), 61 small files take 14 ms, and a 300 MB file is on
   disk in 0.07 s, 1.7× faster than Rust's tokio client, at 7 MB of memory against Python's 352.
 - **The SHA-256 check costs.** With `verify=true` (the default) the file is hashed while it arrives, at about
-  250 MB/s in suraes code, which no other client does (they check the size only): on the loopback that is
+  250 MB/s in Suraes code, which no other client does (they check the size only): on the loopback that is
   the 1.18 s, and a link faster than 250 MB/s would be held to that. Over a link of 100 MB/s or less it overlaps
   the download and adds CPU time (about 0.4 s per 100 MB), not waiting. `verify=false` is the like-for-like row.
 - **On the real network we are tied or a little behind, and use more CPU.** Python's default client is the
   fastest here (about 14% in both pairs of runs): the Xet protocol it uses moves compressed chunks, which
-  helps on a slow link, and plain HTTPS cannot do that. The CPU of suraes is higher than Rust's and Python's:
+  helps on a slow link, and plain HTTPS cannot do that. The CPU of Suraes is higher than Rust's and Python's:
   TLS in `std.tls` costs about 10 ms of CPU for each MB it receives (measured on 8 MB) and 20 ms for each
   handshake, and a big file uses 8 connections.
 
@@ -186,7 +186,7 @@ fun downloadsFromTheMock() -> Result[(), Error] {
 - Cache locks between processes (`filelock` in Python): two processes that download the same blob at
   the same time write the same `.incomplete` file; start one after the other.
 - Progress reports: the library does not print.
-- With suraes 0.3 `std.file` has no read-only mode, so a file is opened for reading and writing: `safetensorsHeader`, the
+- With Suraes 0.3 `std.file` has no read-only mode, so a file is opened for reading and writing: `safetensorsHeader`, the
   size checks and the SHA-256 task need the files to be writable by the user (the ones the package makes are).
 - Windows: snapshots hold copies of the blobs, not links (the code for it is not tested).
 

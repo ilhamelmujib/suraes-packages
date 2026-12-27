@@ -4,7 +4,7 @@ Part of the [multiplatform PRD](PRD.md). Everything under "Measured" was run on 
 2026, unless it says 23 December. No figure here comes from a phone, a simulator or an emulator.
 
 **Reference machine:** Apple M5, 10 cores, 16 GB, macOS 26.6.2, Xcode 27.3, Android NDK 28.2,
-build-tools 36.0.0. Compiler: suraes 0.7.0-dev at `c0e2a914`. Package: `71c1e7c` (one commit
+build-tools 36.0.0. Compiler: Suraes 0.7.0-dev at `c0e2a914`. Package: `71c1e7c` (one commit
 before fonts and drag and drop). Load average 1.5 to 3 for the rows marked *quiet*.
 
 ## Measured
@@ -13,7 +13,7 @@ before fonts and drag and drop). Load average 1.5 to 3 for the rows marked *quie
 
 The todo example under `app mcp`, the headless agent host. *Quiet.*
 
-**23 December 2026** (suraes `3cfddf21`):
+**23 December 2026** (Suraes `3cfddf21`):
 
 | | Result |
 |---|---|
@@ -24,7 +24,7 @@ The todo example under `app mcp`, the headless agent host. *Quiet.*
 | Of which compiling todo | about 1.6 s |
 | Memory of the host after 50 reloads | 11.0 MB, from 9.0 |
 
-**27 December 2026.** Since suraes `c04f4c72` a build at a save makes only the machine code of the functions
+**27 December 2026.** Since Suraes `c04f4c72` a build at a save makes only the machine code of the functions
 that changed. The same script with the compiler before and after it, one after the other. *Not quiet* (load
 average 7 to 10), so compare the two rows with each other and not with the table above:
 
@@ -121,10 +121,10 @@ to use SIMD.
 
 ## Measured earlier, by others or on a simulator
 
-`ui/README.md` compares suraes with SwiftUI, Compose, Compose Multiplatform, React Native and
+`ui/README.md` compares Suraes with SwiftUI, Compose, Compose Multiplatform, React Native and
 Flutter **on an iOS simulator and an Android emulator**, with an earlier and smaller build. The
 order of the results is useful; the numbers must not be repeated as claims about phones. The one
-place suraes was behind is Android scrolling: about 40 ms for the slowest 1% of frames, against 31
+place Suraes was behind is Android scrolling: about 40 ms for the slowest 1% of frames, against 31
 (Compose) and 35 (Flutter). Handing the CPU-drawn frame to the window took 9 to 10 ms of it.
 
 **What the others publish about themselves:**
@@ -215,4 +215,4 @@ The gate is run by hand, not in CI.
 
 **Not measured, and needed:** anything on a phone; a store's own download size; a release APK;
 memory with a window open; the windowed and Android reload; Compose, Flutter and React
-Native beside suraes on the same phones.
+Native beside Suraes on the same phones.

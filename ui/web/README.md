@@ -10,7 +10,7 @@ from a copy on a disk behind one.
 
 ## What is in the page
 
-`loader.js` is not suraes, and the same for every app: it starts the module,
+`loader.js` is not Suraes, and the same for every app: it starts the module,
 gives it a file system in memory (filled from `files.json`) and a few functions to draw and hear
 (`env.web_*`), and passes the browser's events on. It has no logic of its own and no framework, no
 build step, and nothing is fetched from another site. `index.html` has the canvas, a hidden text field and an
@@ -119,7 +119,7 @@ on every platform, so the screen keeps painting and answering while the work wai
 several pieces of work wait at the same time. Tasks take turns: one gives way when it waits (the network,
 a sleep, a channel, a socket). Work that only computes for a long time holds the page still, as it would
 hold one thread; let it wait now and then (a short `time.sleep`), or do it in steps. The work must not touch signals, as on
-any platform. It needs a compiler with tasks in WebAssembly (suraes main from 9d9f2588); a program built
+any platform. It needs a compiler with tasks in WebAssembly (Suraes main from 9d9f2588); a program built
 with an older one runs its tasks one after the other, inside the frame that asked.
 
 **WebSocket** (the `websocket` package) works through the page's own `WebSocket`; see its README ("In a

@@ -5,7 +5,7 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-<h3 align="center">Images for suraes: PNG, JPEG, GIF, BMP and PPM, and tensors for models.</h3>
+<h3 align="center">Images for Suraes: PNG, JPEG, GIF, BMP and PPM, and tensors for models.</h3>
 
 <p align="center">
   Reads and writes the formats of the web, resizes with a filter that is right when the<br>
@@ -24,13 +24,13 @@
 
 ## Benchmarks
 
-Decoding, encoding and resizing in suraes and in image-rs (Rust), Go's `image`, Pillow
+Decoding, encoding and resizing in Suraes and in image-rs (Rust), Go's `image`, Pillow
 (Python), stb_image (C) and sharp (Node, on libvips), on one machine (Apple M5, macOS,
 median of 3 runs, each in a process of its own). Milliseconds, lower is better.
 [bench/](bench/) has the programs; [bench/RESULTS.md](bench/RESULTS.md) every row, with
 zune, memory and start-up.
 
-| Workload | suraes | image-rs | Go | Pillow | stb_image | sharp |
+| Workload | Suraes | image-rs | Go | Pillow | stb_image | sharp |
 |---|---:|---:|---:|---:|---:|---:|
 | PNG decode, photograph 1920×1080 | **13.3** | 14.6 | 55.3 | 24.4 | 26.8 | 23.2 |
 | PNG decode, screenshot 1920×1080 | **1.54** | 2.33 | 7.70 | 5.20 | 3.10 | 3.43 |
@@ -41,10 +41,10 @@ zune, memory and start-up.
 | thumbnail of a 3840×2160 photograph | **2.21** | 39.3 | 51.1 | 23.8 | 53.7 | 3.96 |
 | image to a 3×224×224 tensor | **0.01** | 0.07 | 0.26 | 0.35 | 0.02 | 0.40 |
 
-suraes is the fastest on every workload of [bench/](bench/) (15 of them; the table shows 8),
+Suraes is the fastest on every workload of [bench/](bench/) (15 of them; the table shows 8),
 and what it decodes is exact (libjpeg-turbo's pixels bit for bit, libpng's for all of
 PngSuite). Two things to know: **it is behind on memory** (a process starts at 6 MB, a
-decoded image is kept whole; image-rs uses a third to two thirds of what suraes does), and
+decoded image is kept whole; image-rs uses a third to two thirds of what Suraes does), and
 the speed comes from machine code for arm64 (NEON) in the compiler's kernels and from
 threads: on other processors the package runs its portable code, with the same results and
 much more slowly (it was tested, not timed). The thumbnail of sharp (libvips) is the
@@ -56,7 +56,7 @@ closest competitor, 1.8 times slower.
 suraes add image               # or image@0.1.4
 ```
 
-The package needs suraes 0.4 for `std.compress`.
+The package needs Suraes 0.4 for `std.compress`.
 
 ## Quick start
 
@@ -172,9 +172,9 @@ tests/fuzz_test.sur` mutates each file 2000 times.
   lists' memory directly, with `unsafe`, as `std.crypto` and `std.compress` do, after
   checking the sizes once for each row or block. On arm64 the hottest ones are kernels of
   the compiler (`@kernel`, the same mechanism as `std.crypto`'s: NEON machine code in the
-  place of the body of the function, compiled from `tools/kernels/*.c` of the suraes
+  place of the body of the function, compiled from `tools/kernels/*.c` of the Suraes
   repository); the package calls no C library, and it does not build for `wasm32-wasi`.
-- The package needs the suraes that has these kernels and `std.compress.deflate(…, last=)`
+- The package needs the Suraes that has these kernels and `std.compress.deflate(…, last=)`
   (the pieces of a zlib stream): the version that follows 0.4.0.
 - `std.compress` writes DEFLATE at the same sizes as zlib (a PNG of a photograph comes out
   smaller than zlib's, since `filtered=true` drops matches of 5 bytes or fewer, as zlib's
@@ -182,7 +182,7 @@ tests/fuzz_test.sur` mutates each file 2000 times.
 
 ## What the numbers say
 
-[bench/RESULTS.md](bench/RESULTS.md) has every row with the sizes, memory and where suraes
+[bench/RESULTS.md](bench/RESULTS.md) has every row with the sizes, memory and where Suraes
 is behind (memory). How it is fast:
 
 - the decoders of JPEG and PNG do the work in steps of different threads: the entropy decoding
@@ -201,6 +201,6 @@ is behind (memory). How it is fast:
   Pillow's at level 6 for the photographs and 1 % bigger for the screenshot);
 - resizing is NEON code in 16-bit fixed point (the bytes of the scalar code) over threads.
 
-The code in C that the NEON kernels were made from is in the suraes repository
+The code in C that the NEON kernels were made from is in the Suraes repository
 (`tools/kernels/`); each kernel has a portable body in the package, which is what runs where
 there is no kernel, and which gives the same bytes.

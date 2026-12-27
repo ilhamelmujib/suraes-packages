@@ -2,7 +2,7 @@
 
 ## 0.1.1
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - Streams are read about twice as fast (text deltas, the input of a streamed tool call) and
   batch results about 20% faster: an event's data is read in place without making its name
   and id into strings, and a line of batch results is read where it lies when it is whole.
@@ -10,7 +10,7 @@
 
 ## 0.1.0
 
-First release. Needs suraes 0.6.
+First release. Needs Suraes 0.6.
 
 - **Client**: `anthropic.connect(apiKey, …)`, `anthropic.fromEnv()` (`ANTHROPIC_API_KEY`,
   `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`) and `client.newClient(Config(…))`: an API key

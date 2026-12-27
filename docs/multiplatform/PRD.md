@@ -1,4 +1,4 @@
-# suraes multiplatform: product requirements for a release
+# Suraes multiplatform: product requirements for a release
 
 | | |
 |---|---|
@@ -47,7 +47,7 @@ piece of that work without having seen the project before, an AI agent included.
 
 ## 1. The goal
 
-> A developer writes one suraes project and publishes it on the App Store and on Google Play,
+> A developer writes one Suraes project and publishes it on the App Store and on Google Play,
 > without writing Swift, Kotlin or Java, and can tell when the app crashes at a user's.
 
 Today a developer can write that app and see it run on a simulator, an emulator and a Mac. The
@@ -56,10 +56,10 @@ lists what stops a release.
 
 **Users, in order.**
 
-1. A suraes developer who has a backend in suraes and needs the phone app for it.
+1. A Suraes developer who has a backend in Suraes and needs the phone app for it.
 2. An AI agent building that app: it needs a loop of edit, reload, look and tap that it can
    trust, and errors it can read.
-3. A developer comparing suraes with Flutter, Compose Multiplatform and React Native.
+3. A developer comparing Suraes with Flutter, Compose Multiplatform and React Native.
 
 **How we know it worked.** The 1.0 gate in section 6: a real app live in both stores for 28
 days under Play's crash and ANR thresholds, and a newcomer publishing a test build from the
@@ -76,10 +76,10 @@ documentation alone.
 
 ## 2. Rules that do not bend
 
-1. **suraes only.** No Swift, Kotlin or Java source, and no platform widgets. The system is
+1. **Suraes only.** No Swift, Kotlin or Java source, and no platform widgets. The system is
    reached through C, the Objective-C runtime and JNI. Invisible bridge views are allowed where
    the system needs one (a hidden text view for the keyboard, proxies for TalkBack).
-2. **suraes draws every pixel.** A feature that would need a platform view is out of scope.
+2. **Suraes draws every pixel.** A feature that would need a platform view is out of scope.
 3. **A number is measured or it is not written.** Say on what, when and how. Label a
    competitor's own figure as published by them.
 4. **"Done" names where it was tried.** Use the four levels of section 3. Compiling for a phone
@@ -105,7 +105,7 @@ Four levels of evidence are used in all these documents:
 |---|---|---|---|
 | iOS | simulated; one device run | Simulator: the base app, themes, safe areas, secure storage, hot reload. Device: see the note below | everything since W6; every phone service (camera, notifications, biometrics, ...) on hardware; an upload |
 | Android | simulated | Emulators with API 34 and 36: the base app, edge to edge, keyboard, themes, hot reload | any real phone; everything since W6; phone services |
-| macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image, ad hoc signed; a minimized window counts as in the background | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had suraes |
+| macOS | simulated | the base app and W1 to W5 by hand; `app macos` writes a universal `.app` and a disk image, ad hoc signed; a minimized window counts as in the background | W6 and W7 by hand; Developer ID signing, notarization, and opening it on a Mac that never had Suraes |
 | Linux | simulated | a Wayland window on headless sway in a container (`ui/tools/linux/check.sh`, 25 checks): input, typing, clipboard, scale, dark mode | any real desktop (GNOME, KDE) or machine; an input method, AT-SPI, X11, packages; sound, camera, video |
 | Windows | simulated | a Win32 window under Wine in a container (`ui/tools/windows/check.sh`, 25 checks): input, typing, clipboard, DPI, dark mode | Windows itself; an input method, UI Automation, touch, installers; sound, camera, video |
 | Web | simulated | a canvas page in Playwright's Chromium, Firefox and WebKit (`ui/tools/web/check.sh`), frames equal to the native ones, a tree for screen readers with roles, states and shared focus checked against each engine's own accessibility tree, axe-core and keyboard-only runs (`tools/web/a11y.mjs`); needs JSPI | a phone browser, a real screen reader (VoiceOver, NVDA, TalkBack: a script is in `ui/web/README.md`); network from apps, storage that lasts, symbol and emoji fonts; sound, camera and video on a phone's browser and with real devices (the checks use fake ones, muted) |
@@ -155,11 +155,11 @@ These are already right, so do not redo them:
 - edge to edge;
 - no API on Apple's "required reason" list among the C functions the iOS build imports. The packager now warns when one appears.
 
-## 5. Where suraes stands against the others
+## 5. Where Suraes stands against the others
 
 Details and sources are in [evidence.md](evidence.md).
 
-| | suraes today | Flutter 3.50 | Compose Multiplatform 1.13 | React Native 0.89, Expo 58 |
+| | Suraes today | Flutter 3.50 | Compose Multiplatform 1.13 | React Native 0.89, Expo 58 |
 |---|---|---|---|---|
 | Path to both stores | written, never used | yes | yes | yes, and hosted builds (EAS) |
 | Second language for a platform API | never | none needed for much of it: ffigen and jnigen; otherwise Swift, Kotlin | Swift for what Kotlin cannot reach | Swift, Kotlin |
@@ -197,7 +197,7 @@ line in the same commit as its proof, and write the date and the commit after it
 ### Beta: a developer can ship to testers
 
 - [ ] One command each makes an `.ipa` that TestFlight accepts and an `.aab` that Play's internal testing accepts (WP-06, WP-07).
-- [ ] A forced crash on each platform arrives as a report with suraes function names (WP-08).
+- [ ] A forced crash on each platform arrives as a report with Suraes function names (WP-08).
 - [ ] CI builds and tests macOS, iOS and Android on each push, and fails when a size or speed gate is broken (WP-10, WP-11).
 - [ ] The accessibility script passes with VoiceOver and TalkBack on real phones (WP-12).
 - [ ] The app keeps its state and layout through rotation, split screen and being resized (WP-13).
@@ -208,7 +208,7 @@ line in the same commit as its proof, and write the date and the commit after it
 - [ ] One real app built with it is live in both stores, for 28 days, under Play's thresholds: user-perceived crash rate below 1.09%, ANR rate below 0.47%.
 - [ ] The performance targets of [benchmarks.md](benchmarks.md#targets) hold on the two reference phones.
 - [ ] The public API is frozen under the policy of WP-16, and a deprecated name still works for one minor version.
-- [ ] A person who has never used suraes publishes a test build by following the documentation alone.
+- [ ] A person who has never used Suraes publishes a test build by following the documentation alone.
 - [ ] W7 is complete, and the parts of W8 and W9 marked for 1.0 in [work-packages.md](work-packages.md).
 - [ ] macOS: a signed, notarized `.dmg` opens on a Mac that never saw the project (WP-15), if decision 1 keeps macOS in 1.0.
 
@@ -224,7 +224,7 @@ WP-10 CI ─► WP-11 gates ┘   WP-08 crashes ──────────�
 W7, W8, W9 (features): in parallel, never ahead of an open alpha item
 ```
 
-**Why features come second.** suraes already has more widgets than a first app needs. Nobody
+**Why features come second.** Suraes already has more widgets than a first app needs. Nobody
 can publish with it. Each feature added before WP-04 is one more thing never touched by a finger.
 
 **What can go on without the owner.** WP-09 (with the compiler session), WP-08's design and its
@@ -255,15 +255,15 @@ it blocks.
 | 1 | Which platforms are in 1.0? | iOS and Android. macOS as a preview. Linux, Windows and web after 1.0 | WP-15, WP-19, WP-20 | all six: iOS, Android, macOS, Linux, Windows and the web (the owner, 24 December 2026). The recommendation was not taken, so WP-15, WP-19 and WP-20 are 1.0 work and their gates apply to 1.0 |
 | 2 | When does the device session happen, and on which phones? | Now, before more touch work. One iPhone that is at least three years old and one mid-range Android phone with 120 Hz, not flagships | WP-04, and every gate | open: device runs wait until the owner says so |
 | 3 | Which store accounts are used? | An organization account on Play if there is a legal entity: a personal account made after 13 November 2023 needs 12 testers for 14 days first | WP-06, WP-07 | open |
-| 4 | May the packager generate a small dex for APIs that only call back into Java (push, live location)? | Yes, generated by suraes and off by default | WP-18 | allowed for accessibility only, so far |
-| 5 | Where do crash reports go? | To an address the app's developer sets; no suraes service, nothing sent by default | WP-08 | built as recommended: `ui.onCrash` gives the report to the app |
+| 4 | May the packager generate a small dex for APIs that only call back into Java (push, live location)? | Yes, generated by Suraes and off by default | WP-18 | allowed for accessibility only, so far |
+| 5 | Where do crash reports go? | To an address the app's developer sets; no Suraes service, nothing sent by default | WP-08 | built as recommended: `ui.onCrash` gives the report to the app |
 | 6 | Who does the reload speed and the library size? | The compiler sessions: WP-03 is done, WP-09 is next | WP-03, WP-09 | open |
 | 7 | Which app is the one that goes live? | A small one with no server to run, so that a review does not depend on a backend. `helpdesk-mobile` second | 1.0 | open |
 
 ## 10. How to work here
 
 **Repositories.** `suraes-packages` (this one) holds `ui` and the other packages; `suraes` holds
-the compiler. `ui` needs suraes 0.7 or later, which is not released yet: build the compiler from
+the compiler. `ui` needs Suraes 0.7 or later, which is not released yet: build the compiler from
 its `main`, and set `SURAES` to the result.
 
 ```sh

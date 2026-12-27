@@ -1,4 +1,4 @@
-// The loader of a suraes ui app in a browser. The same file for every app; all the logic is in
+// The loader of a Suraes ui app in a browser. The same file for every app; all the logic is in
 // the app's wasm (ui/src/web.sur). This file starts the module, gives it the part of WASI that
 // the runtime uses (a file system in memory, filled from files.json), and a few `env.web_*`
 // functions: put pixels on the canvas, wait for events (WebAssembly.Suspending, so the app's

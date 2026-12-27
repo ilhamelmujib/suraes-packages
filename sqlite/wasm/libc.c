@@ -1,4 +1,4 @@
-/* The few C library functions SQLite calls that the suraes runtime for wasm32-wasi does not provide
+/* The few C library functions SQLite calls that the Suraes runtime for wasm32-wasi does not provide
    (malloc, free, realloc, memcpy, memmove, memset, memcmp and strlen it does). */
 #include <stddef.h>
 

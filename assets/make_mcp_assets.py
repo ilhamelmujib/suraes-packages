@@ -31,7 +31,7 @@ def banner(dark):
     t = m.theme(dark)
     W, H = 1280, 480
     out = m.backdrop(W, H, t, 1010, 110, 560)
-    out.append(m.eyebrow(80, 112, f"suraes packages · mcp v{VERSION}", t))
+    out.append(m.eyebrow(80, 112, f"Suraes packages · mcp v{VERSION}", t))
     words, y = m.headline(76, 196, ["MCP, the Model", "Context Protocol."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{m.FONT}" font-size="21" fill="{t["muted"]}">'
@@ -48,7 +48,7 @@ def banner(dark):
     out.append(f'<path d="M{x1 + s + 10} {cy}H{x2 - 10}" stroke="{t["accent"]}" stroke-opacity="0.6" stroke-width="1.5" stroke-dasharray="1 6" stroke-linecap="round"/>')
     out.append(f'<circle cx="{cx}" cy="{cy}" r="10" fill="{t["accent"]}" fill-opacity="0.16"/>')
     out.append(f'<circle cx="{cx}" cy="{cy}" r="3.6" fill="{t["accent2"]}"/>')
-    out.append(m.caption(x1 + s / 2, ty + s + 40, "suraes", t))
+    out.append(m.caption(x1 + s / 2, ty + s + 40, "Suraes", t))
     out.append(m.caption(x2 + s / 2, ty + s + 40, "MCP", t))
     out.append('</svg>')
     m.write(f"banner-mcp-{'dark' if dark else 'light'}.svg", "\n".join(out))
@@ -62,7 +62,7 @@ def icon():
 
 
 def chart(rows, dark):
-    """rows: (workload, suraes calls/s, [(sdk, calls/s), …]): suraes against the fastest other SDK."""
+    """rows: (workload, Suraes calls/s, [(sdk, calls/s), …]): Suraes against the fastest other SDK."""
     t = m.theme(dark)
     W = 1280
     top, row_h = 206, 68
@@ -72,7 +72,7 @@ def chart(rows, dark):
     out.append(f'<text x="62" y="132" font-family="{m.FONT}" font-size="46" font-weight="500" letter-spacing="-1.2" fill="{t["ink"]}">'
                f'<tspan fill="url(#brass)">More calls a second</tspan> than every official SDK</text>')
     out.append(f'<rect x="64" y="160" width="24" height="7" rx="3.5" fill="url(#brass)"/>')
-    out.append(f'<text x="98" y="168" font-family="{m.FONT}" font-size="16" fill="{t["soft"]}">suraes</text>')
+    out.append(f'<text x="98" y="168" font-family="{m.FONT}" font-size="16" fill="{t["soft"]}">Suraes</text>')
     out.append(f'<rect x="172" y="160" width="24" height="7" rx="3.5" fill="{t["other"]}"/>')
     out.append(f'<text x="206" y="168" font-family="{m.FONT}" font-size="16" fill="{t["soft"]}">the fastest official SDK (Rust, Go, TypeScript, Python)</text>')
     out.append(f'<text x="{W - 64}" y="168" text-anchor="end" font-family="{m.FONT}" font-size="16" fill="{t["muted"]}">tool calls a second · higher is better</text>')
@@ -91,7 +91,7 @@ def chart(rows, dark):
         out.append(f'<text x="{bar_x + best * scale + 12:.1f}" y="{b2 + 8}" font-family="{m.FONT}" font-size="15" fill="{t["muted"]}">{best:,.0f} · {m.esc(best_name)}</text>')
         out.append(f'<text x="{W - 64}" y="{y + 40}" text-anchor="end" font-family="{m.FONT}" font-size="30" font-weight="500" '
                    f'letter-spacing="-0.5" fill="{t["accent"]}">{ours / best:.2f}×</text>')
-    out.append(f'<text x="64" y="{H - 30}" font-family="{m.FONT}" font-size="15" fill="{t["muted"]}">Each row: suraes against the fastest of rmcp (Rust), go-sdk (Go), the TypeScript SDK and the Python SDK, the same driver for all.</text>')
+    out.append(f'<text x="64" y="{H - 30}" font-family="{m.FONT}" font-size="15" fill="{t["muted"]}">Each row: Suraes against the fastest of rmcp (Rust), go-sdk (Go), the TypeScript SDK and the Python SDK, the same driver for all.</text>')
     out.append('</svg>')
     m.write(f"bench-mcp-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
@@ -111,7 +111,7 @@ if __name__ == "__main__":
             if r["scenario"] == sc:
                 by.setdefault(r["server"], []).append(r["per_second"])
         med = {k: statistics.median(v) for k, v in by.items()}
-        table.append((sc, med["suraes"], [(names[k], v) for k, v in med.items() if k != "suraes"]))
+        table.append((sc, med["Suraes"], [(names[k], v) for k, v in med.items() if k != "Suraes"]))
     for dark in (False, True):
         banner(dark)
         chart(table, dark)

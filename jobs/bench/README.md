@@ -25,7 +25,7 @@ The clients:
   insert and `InsertManyFast` to fill the table for `work`.
 - **apalis-postgres** (Rust): `batch_size(100)`, `with_pubsub()` (LISTEN/NOTIFY), a
   concurrency of 100 on tokio.
-- **suraes jobs**: the defaults (poll every second, LISTEN on), 100 workers.
+- **Suraes jobs**: the defaults (poll every second, LISTEN on), 100 workers.
 
 ## Running
 

@@ -2,21 +2,21 @@
 
 ## 0.2.3
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 
 ## 0.2.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.2.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- The SigV4 URI encoding (`sigv4.encode`) and the base64 of `Content-MD5`/checksums (`sigv4.base64`) now come from `std.url` and `std.base64` (suraes 0.4) instead of the package's own copies. Same output (upper-case hex, unreserved `A-Za-z0-9-._~`, `/` kept for object keys).
+- The SigV4 URI encoding (`sigv4.encode`) and the base64 of `Content-MD5`/checksums (`sigv4.base64`) now come from `std.url` and `std.base64` (Suraes 0.4) instead of the package's own copies. Same output (upper-case hex, unreserved `A-Za-z0-9-._~`, `/` kept for object keys).
 
 ## 0.1.0
 
@@ -48,5 +48,5 @@ First release.
   the bucket's region is followed when the server names it.
 - No C library, no libcurl, no OpenSSL.
 
-Known limit: a file given to `putFile` is opened for writing as well (suraes 0.3's
+Known limit: a file given to `putFile` is opened for writing as well (Suraes 0.3's
 `std.file` has no read-only mode), so it must be writable.

@@ -2,26 +2,26 @@
 
 ## 0.2.3
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - Embeddings answers are read faster (numbers as text about 30%): fewer checks for each digit,
   and a 32-bit float of the base64 form becomes a number in line.
-- Embeddings in the base64 form are read through `std.base64` and, on arm64 with suraes
+- Embeddings in the base64 form are read through `std.base64` and, on arm64 with Suraes
   0.7, a NEON kernel of the compiler for the floats: an answer of 2,048 embeddings in about
   60% of the time, ahead of async-openai (Rust) on the same machine.
 
 ## 0.2.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.2.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- `b64.sur` encoders and decoders now run on `std.base64` (strict decoder first, with the old lenient forms kept as a fallback); the embedding float helpers stay. Needs suraes 0.4. No behaviour difference for valid input.
+- `b64.sur` encoders and decoders now run on `std.base64` (strict decoder first, with the old lenient forms kept as a fallback); the embedding float helpers stay. Needs Suraes 0.4. No behaviour difference for valid input.
 
 ## 0.1.0
 
@@ -50,7 +50,7 @@ First release.
   accumulator that puts the text and the tool calls (their arguments arrive in
   fragments) together, `stream_options.include_usage`, cancelling from the reading task
   or from another one.
-- **Tool loop**: `ToolSet` (suraes functions with a name, a description and a JSON Schema,
+- **Tool loop**: `ToolSet` (Suraes functions with a name, a description and a JSON Schema,
   made from a struct with `addTyped`) and `chatWithTools`, which asks, runs the calls,
   sends the results and asks again, up to `maxSteps`.
 - **Embeddings** (floats or base64, batches, `dimensions`), **models** (list, retrieve),

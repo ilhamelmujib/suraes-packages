@@ -8,8 +8,8 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-**JSON Web Tokens for suraes: sign and verify with HS256/384/512, RS256/384/512, PS256/384/512,
-ES256 and ES384; keys from PEM, DER and JWK; JWKS sets and a JWKS client.** Pure suraes on
+**JSON Web Tokens for Suraes: sign and verify with HS256/384/512, RS256/384/512, PS256/384/512,
+ES256 and ES384; keys from PEM, DER and JWK; JWKS sets and a JWKS client.** Pure Suraes on
 `std.crypto`: no OpenSSL, no C library. A verifier names the algorithms it accepts, a key is
 bound to one family of algorithms, and every check of the claims (`exp`, `nbf`, `iat`, `iss`,
 `aud`, `sub`, `typ`, `crit`, size limits) is on by default or one field away.
@@ -20,7 +20,7 @@ bound to one family of algorithms, and every check of the claims (`exp`, `nbf`, 
 suraes add jwt                  # or jwt@0.2.0
 ```
 
-jwt 0.2 needs suraes 0.7. With suraes 0.4 to 0.6, use jwt 0.1.3: `suraes add jwt@0.1.3`.
+jwt 0.2 needs Suraes 0.7. With Suraes 0.4 to 0.6, use jwt 0.1.3: `suraes add jwt@0.1.3`.
 
 ## Quick start
 
@@ -62,7 +62,7 @@ jsonwebtoken 9 on Node (OpenSSL) and PyJWT 2 with `cryptography` (OpenSSL).
 
 <!-- bench:start -->
 
-| Workload | suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
+| Workload | Suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
 |---|---:|---:|---:|---:|---:|---:|
 | HS256 sign | 1,452,728 | **1,804,403** | 912,850 | 56,349 | 103,472 | 129,637 |
 | HS256 verify | 624,961 | **916,649** | 605,903 | 64,776 | 80,052 | 62,649 |
@@ -79,7 +79,7 @@ Start: process start to the first token signed and checked (ms, lower is better)
 
 <!-- bench:end -->
 
-**Where suraes wins and where it does not, and why.** ES256 signing and verification are
+**Where Suraes wins and where it does not, and why.** ES256 signing and verification are
 ahead of every other library here: `std.crypto.ec` runs P-256 on a machine-code kernel, and
 an EC key read by this package keeps a prepared verifier (`ec.verifier`, with tables of
 multiples of the key) so that a verification does a quarter of the doublings. HS256 signing
@@ -256,9 +256,9 @@ PyJWT, golang-jwt and jose that must be accepted, the negative cases (`none`, al
 confusion, tampering with every character of a token, malformed base64url and JSON,
 oversized tokens, repeated keys, expiry, audience, issuer, `crit`), mutation fuzzing of
 tokens, PEM, JWK and JWKS (checked for crashes, hangs and leaks), and the JWKS client against
-a mock server in a task. [bench/interop/](bench/interop/) makes suraes, PyJWT, golang-jwt, jose
+a mock server in a task. [bench/interop/](bench/interop/) makes Suraes, PyJWT, golang-jwt, jose
 and jsonwebtoken sign every algorithm and every library verify every token: 275 of 275 cells pass.
 
 ## License
 
-Apache 2.0, like suraes.
+Apache 2.0, like Suraes.

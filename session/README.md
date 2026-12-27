@@ -14,7 +14,7 @@ sends refused. In memory, Redis or PostgreSQL.
 suraes add session         # or session@0.1.0
 ```
 
-Needs suraes 0.7. Whether the password is right is the work of [auth](../auth), [passkeys](../passkeys) or [oauth](../oauth); this package begins after that.
+Needs Suraes 0.7. Whether the password is right is the work of [auth](../auth), [passkeys](../passkeys) or [oauth](../oauth); this package begins after that.
 
 ## In a web app
 

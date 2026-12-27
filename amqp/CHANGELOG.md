@@ -2,7 +2,7 @@
 
 ## 0.2.0
 
-Needs suraes 0.6.
+Needs Suraes 0.6.
 
 - **`amqp.link`**: a connection that is made again when it is lost, on one of several addresses.
   `publish` waits for the broker's confirm and sends again across the gap, `consume` goes on with
@@ -11,19 +11,19 @@ Needs suraes 0.6.
 
 ## 0.1.3
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 
 ## 0.1.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.1.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.1.0
 
-The first release: an AMQP 0-9-1 client for RabbitMQ in pure suraes, on `std.net` and
+The first release: an AMQP 0-9-1 client for RabbitMQ in pure Suraes, on `std.net` and
 `std.tls`, with no C library.
 
 - **Connecting**:

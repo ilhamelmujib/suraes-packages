@@ -2,7 +2,7 @@
 
 Best of the runs; PostgreSQL 18 in Docker and the client on one machine (loopback). The server's work is not in the CPU column: only the client's process.
 
-| Workload | suraes jobs | River (Go) | apalis-postgres (Rust) |
+| Workload | Suraes jobs | River (Go) | apalis-postgres (Rust) |
 |---|---:|---:|---:|
 | insert one job at a time (jobs/s) | **3,863** | 1,283 | 1,116 |
 | insert one job at a time from 16 tasks (jobs/s) | **15,736** | 7,325 | 3,530 |
@@ -13,7 +13,7 @@ Best of the runs; PostgreSQL 18 in Docker and the client on one machine (loopbac
 
 ## Latency (µs, lower is better)
 
-| | suraes jobs | River (Go) | apalis-postgres (Rust) |
+| | Suraes jobs | River (Go) | apalis-postgres (Rust) |
 |---|---:|---:|---:|
 | insert, one at a time, p50 | **250** | 716 | 867 |
 | insert, one at a time, p99 | **396** | 1,301 | 1,538 |
@@ -26,7 +26,7 @@ Best of the runs; PostgreSQL 18 in Docker and the client on one machine (loopbac
 
 CPU is user+sys of the client's process divided by the jobs; memory is its peak resident size.
 
-| Workload | suraes jobs | River (Go) | apalis-postgres (Rust) |
+| Workload | Suraes jobs | River (Go) | apalis-postgres (Rust) |
 |---|---:|---:|---:|
 | insert1 | **16.0** | 114.0 | 102.0 |
 | insert16 | **25.6** | 126.2 | 106.9 |

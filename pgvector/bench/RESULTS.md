@@ -2,7 +2,7 @@
 
 Best of the runs; PostgreSQL 18 with pgvector 1.0 in Docker and the client on one machine (loopback). The server's work is not in the CPU column: only the client's process.
 
-| Workload | suraes pgvector | pgvector-go (pgx) | pgvector-rust (tokio-postgres) |
+| Workload | Suraes pgvector | pgvector-go (pgx) | pgvector-rust (tokio-postgres) |
 |---|---:|---:|---:|
 | insert a 1536-d vector, one at a time (rows/s) | 4,399 | **4,403** | 4,098 |
 | insert a 1536-d vector from 16 tasks (rows/s) | 18,487 | 18,119 | **19,903** |
@@ -15,7 +15,7 @@ Best of the runs; PostgreSQL 18 with pgvector 1.0 in Docker and the client on on
 
 ## Latency (µs, lower is better)
 
-| | suraes pgvector | pgvector-go (pgx) | pgvector-rust (tokio-postgres) |
+| | Suraes pgvector | pgvector-go (pgx) | pgvector-rust (tokio-postgres) |
 |---|---:|---:|---:|
 | insert, one at a time, p50 | 217 | **215** | 230 |
 | insert, one at a time, p99 | 357 | **333** | 430 |
@@ -30,7 +30,7 @@ Best of the runs; PostgreSQL 18 with pgvector 1.0 in Docker and the client on on
 
 CPU is user+sys of the client's process divided by the rows, queries or vectors; memory is its peak resident size.
 
-| Workload | suraes pgvector | pgvector-go (pgx) | pgvector-rust (tokio-postgres) |
+| Workload | Suraes pgvector | pgvector-go (pgx) | pgvector-rust (tokio-postgres) |
 |---|---:|---:|---:|
 | insert1 | 206.0 | 38.0 | **28.0** |
 | insert16 | 27.5 | 55.0 | **20.0** |

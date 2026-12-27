@@ -21,7 +21,7 @@ Every client uses one connection per role, with the library's defaults, except t
 subscriptions are allowed to buffer all the messages of the run (a subscriber that falls
 behind would otherwise lose messages, and the run would never end): `SetPendingLimits(-1,
 -1)` in nats.go, `subscription_capacity(1_000_000)` in async-nats, `pending_msgs_limit=0`
-in nats-py, `pendingMsgs`/`pendingBytes` in suraes.
+in nats-py, `pendingMsgs`/`pendingBytes` in Suraes.
 
 ## Running
 

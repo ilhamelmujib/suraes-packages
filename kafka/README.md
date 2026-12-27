@@ -1,4 +1,4 @@
-<h3 align="center">kafka — a Kafka client in pure suraes</h3>
+<h3 align="center">kafka — a Kafka client in pure Suraes</h3>
 
 <p align="center">
   Produce with batching, compression and idempotence; consume alone or in a group; create and list topics.<br>
@@ -11,7 +11,7 @@
 suraes add kafka               # or kafka@0.3.1
 ```
 
-Needs suraes 0.7 and a broker of Kafka 2.1 or later (checked on 3.9).
+Needs Suraes 0.7 and a broker of Kafka 2.1 or later (checked on 3.9).
 
 ## Quick start
 
@@ -80,12 +80,12 @@ is the shortcut for text values.
 
 ## Benchmarks
 
-Eight workloads, the same in suraes, **franz-go** 1.22 and **librdkafka** (confluent-kafka-go
+Eight workloads, the same in Suraes, **franz-go** 1.22 and **librdkafka** (confluent-kafka-go
 2.16, so cgo), against one Kafka 3.9 broker in docker on the same machine (macOS, Apple silicon,
 10 cores). Median of 5 runs, each in a process of its own; [bench/](bench/) has the programs and
 settings.
 
-| workload | suraes | franz-go | librdkafka |
+| workload | Suraes | franz-go | librdkafka |
 |---|---:|---:|---:|
 | produce 2M × 16 B, acks=1 (records/s) | **7.07 M** | 6.79 M | 3.48 M |
 | produce 2M × 16 B, acks=all, idempotent | **6.93 M** | 6.79 M | 3.45 M |
@@ -98,11 +98,11 @@ settings.
 
 ¹ confluent-kafka-go calls into C once per message; the number is the binding's, not librdkafka's.
 
-suraes is ahead on small produce (by 4 to 2 %, within the run-to-run spread of franz-go's
+Suraes is ahead on small produce (by 4 to 2 %, within the run-to-run spread of franz-go's
 best rounds), on latency, and on memory (6 MB against 43 to 158 MB for produce). It ties on
 1 KiB produce, where the broker and CRC-32C are the limit; **franz-go is faster at reading** (1.2 to
-1.7 times), at CPU per record at 1 KiB (suraes uses about 1.7 times as much), and at
-start-up. The checksum is in suraes code (about 1.3 GB/s; the others use the processor's
+1.7 times), at CPU per record at 1 KiB (Suraes uses about 1.7 times as much), and at
+start-up. The checksum is in Suraes code (about 1.3 GB/s; the others use the processor's
 instruction). Details in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Tests

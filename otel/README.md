@@ -1,4 +1,4 @@
-<h3 align="center">otel — OpenTelemetry in pure suraes</h3>
+<h3 align="center">otel — OpenTelemetry in pure Suraes</h3>
 
 <p align="center">
   Traces and metrics, W3C trace context, samplers, a batch processor that never blocks the program;<br>
@@ -11,7 +11,7 @@
 suraes add otel               # or otel@0.1.1
 ```
 
-otel 0.1 needs suraes 0.6.
+otel 0.1 needs Suraes 0.6.
 
 ## Quick start
 
@@ -48,20 +48,20 @@ and `/metrics`), [metrics.sur](examples/metrics.sur) (metrics for Prometheus), a
 
 ## Benchmarks
 
-Eight workloads, the same in suraes, the **OpenTelemetry Go SDK** 1.48.0 and the **OpenTelemetry
+Eight workloads, the same in Suraes, the **OpenTelemetry Go SDK** 1.48.0 and the **OpenTelemetry
 Rust SDK** 0.33.1 (macOS, Apple silicon, 10 cores; median of 5 runs, each workload in a process of its
 own, default settings of each SDK). [bench/](bench/) has the programs and how to run them;
 `run.py` holds a lock so that timed runs do not overlap. The machine was shared with other
 work, which moves single runs by a factor of two: all three SDKs ran in the same quiet minutes,
 workload by workload, and the runs of one SDK are within 10% of each other.
 
-**Where suraes is behind**: the Rust SDK is faster at everything that makes a recorded span or touches a counter
+**Where Suraes is behind**: the Rust SDK is faster at everything that makes a recorded span or touches a counter
 (by 5× at a span that is sampled, 2× at a counter with attributes, 2× at a histogram, 5× at a counter
 with none), and the Go SDK is 3× faster when 8 threads add to one series.
 
 #### Cost of one operation (nanoseconds, lower is better)
 
-| Workload | suraes | otel-go | otel-rust |
+| Workload | Suraes | otel-go | otel-rust |
 |---|---:|---:|---:|
 | span, sampling off (start, 3 attributes, end) | **39.6** | 125.3 | 40.8 |
 | span, sampling on (default batch queue) | 587.3 | 576.3 | **104.5** |
@@ -73,7 +73,7 @@ with none), and the Go SDK is 3× faster when 8 threads add to one series.
 
 #### Exporting 200,000 spans (five attributes and an event each) as OTLP over HTTP, 512 per request
 
-| | suraes | otel-go | otel-rust |
+| | Suraes | otel-go | otel-rust |
 |---|---:|---:|---:|
 | spans per second, creating, encoding and sending (higher is better) | 916,607 | 574,460 | **1,164,911** |
 | bytes sent per span | **240.3** | 247.9 | 247.9 |
@@ -82,7 +82,7 @@ with none), and the Go SDK is 3× faster when 8 threads add to one series.
 
 #### Peak memory, MB (lower is better)
 
-| | suraes | otel-go | otel-rust |
+| | Suraes | otel-go | otel-rust |
 |---|---:|---:|---:|
 | span, sampling off | **2.1** | 23.5 | 2.8 |
 | span, sampling on | 9.3 | 23.4 | **3.6** |
@@ -92,9 +92,9 @@ with none), and the Go SDK is 3× faster when 8 threads add to one series.
 Notes on reading them. A span that is not sampled costs the same as in Rust and a third of Go:
 three atomic adds for the ids, the sampler, and methods that return at once: no span record is made.
 `span, on, 8 threads` drops most of its spans in every SDK that has the default queue of 2,048
-(suraes 914,000 of 1,000,000, Go 569,000, Rust 326): a producer that makes spans faster than
+(Suraes 914,000 of 1,000,000, Go 569,000, Rust 326): a producer that makes spans faster than
 one exporter task takes them loses the rest, which is what that queue is for; the numbers are
-the cost of making them. The bytes per span differ because suraes writes no span flags and no
+the cost of making them. The bytes per span differ because Suraes writes no span flags and no
 dropped counts that are zero.
 
 ## What it does
@@ -138,7 +138,7 @@ every `delay` seconds, from a task of its own. A span that ends when the queue i
 never waited for. `flush(timeout)` and `shutdown(timeout)` wake the task at once; `shutdown` hands the last batch
 an export deadline of `timeout`, so a collector that is down delays the end of the program by that much and no
 more. A processor, or a `Telemetry`, whose last reference goes away shuts down by itself: forgetting
-`shutdown` loses nothing, and does not leave tasks behind (suraes reports those as leaks).
+`shutdown` loses nothing, and does not leave tasks behind (Suraes reports those as leaks).
 
 ### Propagation
 

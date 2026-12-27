@@ -1,6 +1,6 @@
 # amqp benchmarks
 
-Compares the suraes `amqp` client with the usual AMQP 0-9-1 clients of other languages,
+Compares the Suraes `amqp` client with the usual AMQP 0-9-1 clients of other languages,
 all against one RabbitMQ broker on loopback:
 
 | client | library | notes |
@@ -40,7 +40,7 @@ consume-auto, 20,000 × 16 B for rpc; startup is the median of at least 5 runs.
 ## Running
 
 ```sh
-./build.sh                   # go, rust (release), python venv, npm, suraes if available
+./build.sh                   # go, rust (release), python venv, npm, Suraes if available
 python3 run.py               # all clients x workloads, 3 rounds, median
 python3 run.py --clients go,suraes --workloads publish,rpc --rounds 1 --scale 0.01
 python3 report.py            # re-render results.json as markdown (run.py does it too)

@@ -129,12 +129,12 @@ The same Markdown with [goldmark](https://github.com/yuin/goldmark) v1.8.8 (Go),
 [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) 0.13.6 and
 [comrak](https://github.com/kivikakk/comrak) 1.4.0 (Rust), GitHub's extensions on, on one
 machine (Apple M5, macOS, best of 5 runs, each in a process of its own, one thread). A
-render takes the text and returns the HTML as a string. suraes and comrak made the same
+render takes the text and returns the HTML as a string. Suraes and comrak made the same
 bytes; the other two differ a little (how they align table cells, whether `"` is escaped).
 [bench/](bench/) has the programs and how to run them;
 [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-| Time per render (lower is better) | suraes | goldmark (Go) | pulldown-cmark (Rust) | comrak (Rust) |
+| Time per render (lower is better) | Suraes | goldmark (Go) | pulldown-cmark (Rust) | comrak (Rust) |
 |---|---:|---:|---:|---:|
 | docs: twelve READMEs, 130 KB | 575 µs | 1,548 µs | **247 µs** | 752 µs |
 | inline: emphasis, links, code, 146 KB | 1,066 µs | 2,755 µs | **567 µs** | 1,332 µs |
@@ -144,7 +144,7 @@ bytes; the other two differ a little (how they align table cells, whether `"` is
 | binary size (MB) | **0.6** | 3.9 | 1.2 | 1.2 |
 
 Where it is behind: pulldown-cmark, which is 1.9 to 2.3 times as fast on every workload.
-suraes is ahead of comrak (by 1.3 times on the docs and inline text, 1.5 times on small
+Suraes is ahead of comrak (by 1.3 times on the docs and inline text, 1.5 times on small
 documents) and goldmark (2.7 times on the docs, 2.6 on inline text, 2.5 on small documents),
 with less memory than either and the smallest binary. Like pulldown-cmark, the package keeps
 the nodes in one list of small structs (the block-only data apart, in a second list), copies

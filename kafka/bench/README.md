@@ -18,7 +18,7 @@ a process of its own, `/usr/bin/time -l` gives memory and CPU time.
 Settings that are the same everywhere: batch size 128 KiB, linger 5 ms (0 for latency), at most
 64 MiB buffered, no compression, 5 requests in flight per broker (franz-go allows only 1 with
 idempotence, so it keeps its own limit for `*-all`), fetch up to 50 MiB and 1 MiB a partition.
-Not the same: suraes checks the CRC of each batch it reads (as the Java client does);
+Not the same: Suraes checks the CRC of each batch it reads (as the Java client does);
 franz-go does too, and librdkafka does not by default (`check.crcs`).
 
 **librdkafka** is used through confluent-kafka-go. Its consumer hands each message to Go through

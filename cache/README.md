@@ -58,7 +58,7 @@ W-TinyLFU with lock-free reads), [quick_cache](https://github.com/arthurprs/quic
 own; 8 tasks are 8 threads in Go and Rust). [bench/](bench/) has the programs and how to run
 them; [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-| Workload | suraes | otter (Go) | quick_cache (Rust) | moka (Rust) |
+| Workload | Suraes | otter (Go) | quick_cache (Rust) | moka (Rust) |
 |---|---:|---:|---:|---:|
 | read, 1 task (M ops/s) | 81.4 | 57.2 | **184.5** | 17.9 |
 | read, 8 tasks (M ops/s) | 84.8 | **213.4** | 65.5 | 6.2 |
@@ -76,7 +76,7 @@ a method of the shard; the lock, its call and the checks of every array access a
 the time, and they cost more than quick_cache's read lock and inlined table. otter reads 2.5
 times as fast from 8 tasks (213 M a second against 85) and is 14% ahead with a quarter of
 writes. Its reads take no lock, so tasks that read the same hot keys never wait for each
-other, while here they wait for that key's shard. suraes is ahead of otter in one task, on
+other, while here they wait for that key's shard. Suraes is ahead of otter in one task, on
 every write and replay row, and in memory. It is ahead of quick_cache from 8 tasks, in
 memory, and in CPU per operation, and of moka on every row. Its hit ratio is level with
 quick_cache's (0.03 points either way) and above otter's and moka's.

@@ -2,7 +2,7 @@
 
 ## 0.3.2
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 
 ## 0.3.1
 
@@ -14,20 +14,20 @@
 
 ## 0.3.0
 
-Needs suraes 0.5.
+Needs Suraes 0.5.
 
 - `Mcp-Session-Id` is now a UUID (`std.uuid.v4()`, `8-4-4-4-12`) instead of 32 hex digits,
   as the specification suggests. Clients treat it as opaque, so nothing else changes.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- `b64.sur` now runs on `std.base64` (its encoders and the decoder's core); the lenient decoder is kept as a thin wrapper, so both alphabets and missing padding are still accepted. Needs suraes 0.4. One difference: base64 whose last character carries nonzero spare bits is now rejected (it used to be taken).
+- `b64.sur` now runs on `std.base64` (its encoders and the decoder's core); the lenient decoder is kept as a thin wrapper, so both alphabets and missing padding are still accepted. Needs Suraes 0.4. One difference: base64 whose last character carries nonzero spare bits is now rejected (it used to be taken).
 
 ## 0.1.0
 
-The first release: a Model Context Protocol server and client, in pure suraes.
+The first release: a Model Context Protocol server and client, in pure Suraes.
 
 - **Both eras, on both sides.** The modern revision of 2026-07-28 (no handshake: every
   request carries its protocol version, client info and capabilities in `_meta`;

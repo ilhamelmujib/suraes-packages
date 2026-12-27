@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests the package on Linux, in Docker (containers named sursq-*):
 #
-#   1. suraes is built inside a container from the suraes repository (mounted read-only
+#   1. Suraes is built inside a container from the Suraes repository (mounted read-only
 #      and copied), once (it is kept in the volume sursq-suraes);
 #   2. `suraes test` runs in a container that has libsqlite3-0 but not libsqlite3-dev:
 #      there is no sqlite3.h, and the package does not need one;

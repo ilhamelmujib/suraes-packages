@@ -15,7 +15,7 @@ def med(c, w, i):
     return statistics.median(r[i] for r in v) if v else None
 
 clients = ["suraes", "rust-image", "rust-zune", "go", "pillow", "c-stb", "sharp"]
-names = {"suraes": "suraes", "rust-image": "Rust<br><sub>image-rs</sub>", "rust-zune": "Rust<br><sub>zune</sub>", "go": "Go<br><sub>image</sub>",
+names = {"suraes": "Suraes", "rust-image": "Rust<br><sub>image-rs</sub>", "rust-zune": "Rust<br><sub>zune</sub>", "go": "Go<br><sub>image</sub>",
          "pillow": "Python<br><sub>Pillow</sub>", "c-stb": "C<br><sub>stb_image</sub>", "sharp": "Node<br><sub>sharp</sub>"}
 pure = ["rust-image", "rust-zune", "go", "pillow"]   # the libraries the goal names
 workloads = []
@@ -45,7 +45,7 @@ def table(metric, title, ws, scale=1.0):
     print()
 
 table(0, "## Time (milliseconds, lower is better)", workloads)
-print("## suraes against each library (above 1: suraes is faster)\n")
+print("## Suraes against each library (above 1: Suraes is faster)\n")
 print("| workload | " + " | ".join(names[c] for c in clients if c != "suraes") + " |")
 print("|---|" + "---:|" * (len(clients) - 1))
 for w in workloads:

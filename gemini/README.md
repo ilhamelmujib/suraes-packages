@@ -13,7 +13,7 @@ and embeddings. It speaks the [Interactions API](https://ai.google.dev/gemini-ap
 suraes add gemini            # or gemini@0.1.0
 ```
 
-Needs suraes 0.7, and a key from [Google AI Studio](https://aistudio.google.com/apikey) in `GEMINI_API_KEY`.
+Needs Suraes 0.7, and a key from [Google AI Studio](https://aistudio.google.com/apikey) in `GEMINI_API_KEY`.
 
 ```suraes
 import pkg.gemini

@@ -13,7 +13,7 @@ import json, os, re, shutil, signal, statistics, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = os.environ.get("BENCH_PYTHON", sys.executable)
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes", "build", "openaibench")],
+    "Suraes": [os.path.join(HERE, "suraes", "build", "openaibench")],
     "openai-go": [os.path.join(HERE, "go", "gobench")],
     "async-openai (Rust)": [os.path.join(HERE, "rust", "target", "release", "openaibench")],
     "openai-python (sync)": [PY, os.path.join(HERE, "python", "main.py"), "sync"],

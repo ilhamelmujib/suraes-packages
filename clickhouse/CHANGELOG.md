@@ -6,7 +6,7 @@
 
 ## 0.2.0
 
-Needs suraes 0.7.
+Needs Suraes 0.7.
 
 - **ZSTD.** `Options(compress=true, method="zstd")` compresses blocks both ways with
   Zstandard (level 1, as ClickHouse's own `network_zstd_compression_level`) instead of LZ4:
@@ -18,7 +18,7 @@ Needs suraes 0.7.
 
 ## 0.1.0
 
-The first release. Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`). Checked on ClickHouse 26.12;
+The first release. Needs Suraes 0.6 (`suraes = ">=0.6, <0.7"`). Checked on ClickHouse 26.12;
 an older server is spoken to at its own protocol revision, but none was tested.
 
 - **Native protocol.** The TCP protocol of `clickhouse-client` at revision 54460 (port 9000,
@@ -40,7 +40,7 @@ an older server is spoken to at its own protocol revision, but none was tested.
   `INSERT`. The values are converted to the table's types: numbers into any integer, date or
   decimal column, text into strings, enums, UUIDs, IP addresses, decimals and wide integers.
 - **Compression.** LZ4 on the wire (`Options(compress=true)`), with ClickHouse's CityHash128
-  checksum on every frame, both written in suraes.
+  checksum on every frame, both written in Suraes.
 - **Pool.** `connect` makes a `Client` that tasks share: a connection per call, up to `size`,
   replaced when it breaks or grows old; `with` runs several calls on one connection.
 - **TLS.** Through `std.tls`, with the system's roots, a PEM file, or none checked.

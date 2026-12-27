@@ -1,6 +1,6 @@
 <h1 align="center">web</h1>
 
-<h3 align="center">A web framework in pure suraes.</h3>
+<h3 align="center">A web framework in pure Suraes.</h3>
 
 <p align="center">
   Routes with parameters, middleware, JSON into your structs, forms and uploads, cookies,
@@ -22,12 +22,12 @@
 worker threads, all answering the same four routes with the same bytes (checked before
 anything is timed). `wrk -t4` on the same machine, keep-alive, loopback; every server gets a
 10 s warm-up, then 3 rounds of 10 s taken in turns. macOS 26 on an Apple M5 (4 performance
-and 6 efficiency cores); suraes `main` after 0.3.0 (its scheduler fix is in the next release).
+and 6 efficiency cores); Suraes `main` after 0.3.0 (its scheduler fix is in the next release).
 
 <!-- bench:start -->
 Requests per second (median of 3 rounds of 10 s; higher is better):
 
-| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| Workload | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | plaintext: `GET /plaintext` | 184k | **185k** | 183k | 181k |
 | json: a struct as JSON | **173k** | 172k | 170k | 165k |
@@ -38,7 +38,7 @@ Requests per second (median of 3 rounds of 10 s; higher is better):
 
 Latency, 99th percentile (ms; lower is better):
 
-| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| Workload | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | plaintext: `GET /plaintext` | 0.84 | 0.80 | **0.77** | 0.93 |
 | json: a struct as JSON | 0.95 | 0.88 | **0.84** | 1.05 |
@@ -49,7 +49,7 @@ Latency, 99th percentile (ms; lower is better):
 
 Server CPU per request (µs, user and system time of all its threads; lower is better):
 
-| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| Workload | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | plaintext: `GET /plaintext` | 25.7 | **22.0** | 24.9 | 27.3 |
 | json: a struct as JSON | 27.8 | **22.6** | 26.0 | 29.1 |
@@ -58,7 +58,7 @@ Server CPU per request (µs, user and system time of all its threads; lower is b
 | pipelined: 16 requests per write | 2.6 | **2.6** | 5.2 | 3.9 |
 | conn512: 512 connections | 28.4 | **24.0** | 27.2 | 29.3 |
 
-| | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | binary (MB) | 0.47 | 3.34 | 0.96 | 10.76 |
 | start to first answer (ms) | 12.8 | 11.7 | 11.8 | 13.1 |
@@ -68,11 +68,11 @@ Server CPU per request (µs, user and system time of all its threads; lower is b
 What these say, plainly:
 
 - **Requests per second** are a tie: all four are within 1–2% of each other on every workload
-  but pipelining, closer than the spread between rounds. With 16 requests per write, suraes and
+  but pipelining, closer than the spread between rounds. With 16 requests per write, Suraes and
   actix-web serve about 2.3–2.4M a second, against 1.3M for axum and 1.1M for Fiber.
-- **Latency**: suraes has the lowest average on four of six workloads. At the 99th percentile
+- **Latency**: Suraes has the lowest average on four of six workloads. At the 99th percentile
   actix-web and axum are ahead by 0.05–0.3 ms, and pipelined by more (14 ms against 3–11 ms).
-- **CPU**: suraes uses 10–25% more CPU per request than actix-web, and about as much as axum and
+- **CPU**: Suraes uses 10–25% more CPU per request than actix-web, and about as much as axum and
   Fiber. Most of the difference is time in the kernel.
 - **Size**: the smallest binary (0.45 MB). Memory sits between the Rust servers and Fiber.
 
@@ -84,7 +84,7 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 suraes add web               # or web@0.6.1
 ```
 
-web 0.5 needs suraes 0.6. With suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
+web 0.5 needs Suraes 0.6. With Suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
 
 ## Quick start
 
@@ -293,7 +293,7 @@ scope {
 `stop` cuts off what is being answered. A server that is replaced by a new version stops
 gracefully instead: `stop(grace=20.0)` refuses new connections, closes those that wait for
 a request, and gives the requests being answered up to 20 seconds. With `std.signal`
-(suraes 0.7), at Ctrl-C and when a service manager says so:
+(Suraes 0.7), at Ctrl-C and when a service manager says so:
 
 ```suraes
 let server = app.bind("0.0.0.0:8080")?
@@ -355,4 +355,4 @@ balancer), HTTP/2. WebSocket is in
 
 ## Requirements
 
-suraes 0.6 or later on macOS and Linux; suraes 0.7 on Windows.
+Suraes 0.6 or later on macOS and Linux; Suraes 0.7 on Windows.

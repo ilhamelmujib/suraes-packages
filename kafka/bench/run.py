@@ -15,7 +15,7 @@ ROUNDS = int(os.environ.get("ROUNDS", "3"))
 OUT = os.environ.get("OUT", os.path.join(HERE, "results.json"))
 
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes/build/kafkabench")],
+    "Suraes": [os.path.join(HERE, "suraes/build/kafkabench")],
     "franz-go": [os.path.join(HERE, "go/bin/kafkabench")],
     "librdkafka": [os.path.join(HERE, "librdkafka/bin/kafkabenchrd")],
 }

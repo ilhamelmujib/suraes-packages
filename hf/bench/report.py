@@ -7,7 +7,7 @@ import json
 import statistics
 import sys
 
-ORDER = ["suraes", "suraes (no verify)", "python", "python (xet, high-perf)", "python (no xet)", "rust sync", "rust tokio"]
+ORDER = ["Suraes", "Suraes (no verify)", "python", "python (xet, high-perf)", "python (no xet)", "rust sync", "rust tokio"]
 
 
 def med(runs, key):

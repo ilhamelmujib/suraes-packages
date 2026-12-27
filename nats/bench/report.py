@@ -4,7 +4,7 @@ import json, os, statistics, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 res = json.load(open(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results.json")))
-order = ["suraes", "nats.go", "async-nats", "nats-py"]
+order = ["Suraes", "nats.go", "async-nats", "nats-py"]
 clients = [c for c in order if any(c in v for v in res.values())]
 
 

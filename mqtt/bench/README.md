@@ -21,7 +21,7 @@ the rates are per second all the same.
 
 Every client has an in-flight window of 1,000 messages: `SetInflight(1000)` in rumqttc,
 `max_inflight_messages_set(1000)` in paho-mqtt, the library's default (1,000, the receive
-maximum of the broker) in suraes; paho.mqtt.golang and mqtt.js have no such setting, so mqtt.js
+maximum of the broker) in Suraes; paho.mqtt.golang and mqtt.js have no such setting, so mqtt.js
 keeps 1,000 outstanding by waiting for the acknowledgements in the program, and paho.mqtt.golang
 publishes with no window at all (as its documentation shows). eclipse/paho.golang's `Publish` waits for the
 acknowledgement itself, so its program publishes from 100 goroutines. Subscriptions are allowed to
@@ -30,7 +30,7 @@ buffer all the messages of the run in every client.
 ## The broker
 
 A throughput benchmark of a client needs a broker that is not the slow part. Measured with the
-same suraes publisher (2,000,000 messages of 16 bytes, QoS 0), on this machine:
+same Suraes publisher (2,000,000 messages of 16 bytes, QoS 0), on this machine:
 
 | Broker | pub-q0-small |
 |---|---:|

@@ -7,9 +7,9 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-**HTML templates compiled to suraes functions.** Write pages as HTML files with
+**HTML templates compiled to Suraes functions.** Write pages as HTML files with
 `{{ expression }}` and `{% if %}`, `{% for %}`, `{% include %}` and `{% call %}` tags, where
-the expressions are suraes. One step turns every template into a function of a module of
+the expressions are Suraes. One step turns every template into a function of a module of
 your program, so the compiler checks the templates along with your code (a field that does
 not exist is a compile error, not a blank in the page), and a render only writes bytes: no
 parsing, no lookups by name. Text is escaped for HTML unless you say it is safe. The design
@@ -87,7 +87,7 @@ page as a string, and every engine made the same bytes (apart from how each one 
 quotes). [bench/](bench/) has the programs and how to run them;
 [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-| Time per render (lower is better) | suraes | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
+| Time per render (lower is better) | Suraes | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
 |---|---:|---:|---:|---:|---:|
 | bigtable: 100 × 100 numbers, 130 KB | 94.8 µs | 520.7 µs | 2,583 µs | 31.8 µs | **13.9 µs** |
 | teams: a small page, 239 B | 174 ns | 981 ns | 3,421 ns | 83 ns | **43 ns** |
@@ -102,7 +102,7 @@ at a time, numbers written two digits at a time, a buffer that starts at the siz
 last render), so the difference is in the machine code. Every addition in the inner loops
 is checked for overflow, the small helpers are calls instead of inlined code, and copying a
 few bytes of markup goes through a general copy loop. Those are compiler matters, and they
-are being worked on there. suraes is ahead of both Go engines on every page: 5.5 times as
+are being worked on there. Suraes is ahead of both Go engines on every page: 5.5 times as
 fast as templ on the table and the small page and a third faster at escaping, and 6 to 27
 times as fast as html/template, with a tenth of their memory.
 
@@ -112,12 +112,12 @@ times as fast as html/template, with a tenth of their memory.
 
 | | |
 |---|---|
-| `{{ expr }}` | the value of a suraes expression, escaped: strings and characters escaped, numbers and booleans as they are, an `Html` unescaped, any `Render` |
+| `{{ expr }}` | the value of a Suraes expression, escaped: strings and characters escaped, numbers and booleans as they are, an `Html` unescaped, any `Render` |
 | `{{ expr \| safe }}` | a string written without escaping |
 | `{% params a: T, b: U = x %}` | the parameters of the template's function, with defaults; first in the file, once |
 | `{% import module.{Name} %}` | an import for the generated module (the types of the parameters) |
 | `{% if c %}`, `{% elif c %}`, `{% else %}`, `{% endif %}` | a condition |
-| `{% for x in list %}`, `{% else %}`, `{% endfor %}` | a loop; the `else` part is written when the list is empty. Any suraes `for` works: `for (i, x) in xs.enumerate()` |
+| `{% for x in list %}`, `{% else %}`, `{% endfor %}` | a loop; the `else` part is written when the list is empty. Any Suraes `for` works: `for (i, x) in xs.enumerate()` |
 | `{% let x = expr %}` | a value to use below |
 | `{% include other(args) %}` | another template, written here |
 | `{% call layout(args) %}…{% endcall %}` | another template that gets the part in between as `content` |

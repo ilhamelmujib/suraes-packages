@@ -13,7 +13,7 @@
 suraes add telegram          # or telegram@0.1.0
 ```
 
-Needs suraes 0.7, and a token: write `/newbot` to [@BotFather](https://t.me/BotFather).
+Needs Suraes 0.7, and a token: write `/newbot` to [@BotFather](https://t.me/BotFather).
 
 ## A bot
 

@@ -14,7 +14,7 @@ ROUNDS = int(os.environ.get("ROUNDS", "3"))
 OUT = os.environ.get("OUT", os.path.join(HERE, "results.json"))
 
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes/build/otelbench")],
+    "Suraes": [os.path.join(HERE, "suraes/build/otelbench")],
     "otel-go": [os.path.join(HERE, "go/bin/otelbench")],
     "otel-rust": [os.path.join(HERE, "rust/target/release/otelbench")],
 }

@@ -2,12 +2,12 @@
 
 Measured on a MacBook Air (Apple silicon, 10 cores), macOS, with a loopback connection to the
 sink of [sink/](sink/) (Go 1.27, no TLS, no login; it offers `PIPELINING`, `8BITMIME`, `SIZE`
-and `ENHANCEDSTATUSCODES`, not `CHUNKING`). The clients: suraes 0.4-dev with this package 0.1.0,
+and `ENHANCEDSTATUSCODES`, not `CHUNKING`). The clients: Suraes 0.4-dev with this package 0.1.0,
 Go 1.27 with `go-mail` v0.8.2 and the standard library's `net/smtp`, Rust 1.98 with `lettre`
 0.11 (release build, LTO; the blocking transport and the tokio one), Node 24 with `nodemailer` 7
 and Python 3.15 with `smtplib` and the `email` package. Every program was run 3 times for each
 workload (a process of its own each time; best of 3 rounds inside); the tables have the median.
-The programs were not run in the same hour (the suraes rows are from a later run than the
+The programs were not run in the same hour (the Suraes rows are from a later run than the
 others, with the same sink and the same machine); every run held the machine's benchmark lock,
 so no other benchmark ran at the same time. Read a difference of less than 5% as a tie.
 
@@ -16,7 +16,7 @@ The workloads are described in [README.md](README.md). `net/smtp` has no message
 
 #### Messages per second (higher is better; median of the runs, each the best of 3 rounds)
 
-| workload | suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
+| workload | Suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | seq_small_5000 | **31618** | 8165 | 14908 | 12488 | 7917 | 6728 | 2000 |
 | seq_rich_2000 | **14276** | 4645 | — | 7077 | 5972 | 1893 | 718 |
@@ -26,7 +26,7 @@ The workloads are described in [README.md](README.md). `net/smtp` has no message
 
 #### Times (milliseconds, lower is better)
 
-| workload | suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
+| workload | Suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | large_10mb (ms) | **14.6** | 51.3 | — | 19.9 | 20.3 | 37.8 | 199.3 |
 | startup, first message sent, in the program (ms) | 0.47 | 0.56 | 0.41 | 0.49 | **0.36** | 6.88 | 3.42 |
@@ -34,7 +34,7 @@ The workloads are described in [README.md](README.md). `net/smtp` has no message
 
 #### CPU per message (microseconds of user + system time, startup subtracted; lower is better)
 
-| workload | suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
+| workload | Suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | seq_small_5000 | 32.6 | 58.5 | **29.2** | 31.3 | 77.9 | 141.6 | 324.6 |
 | seq_rich_2000 | 69.8 | 161.2 | — | **66.5** | 103.2 | 385.7 | 1121.7 |
@@ -45,16 +45,16 @@ The workloads are described in [README.md](README.md). `net/smtp` has no message
 
 #### Peak memory (MB, lower is better)
 
-| workload | suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
+| workload | Suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | seq_small_5000 | **2** | 18 | 17 | 2 | 3 | 208 | 25 |
 | pool_small_c16_20000 | 8 | 20 | 19 | **3** | 3 | 212 | 28 |
 | large_10mb | **25** | 163 | — | 60 | 61 | 196 | 161 |
 | build_rich_20k | **2** | 19 | — | 2 | — | 211 | 26 |
 
-#### suraes against the best of the others
+#### Suraes against the best of the others
 
-| workload | suraes | best other | ratio |
+| workload | Suraes | best other | ratio |
 |---|---:|---|---:|
 | seq_small_5000 | 31618 msg/s | net/smtp 14908 msg/s | 2.12× faster |
 | seq_rich_2000 | 14276 msg/s | lettre (sync) 7077 msg/s | 2.02× faster |
@@ -64,7 +64,7 @@ The workloads are described in [README.md](README.md). `net/smtp` has no message
 | large_10mb | 14.62 ms | lettre (sync) 19.89 ms | 1.36× faster |
 | startup | 0.47 ms | lettre (tokio) 0.36 ms | 0.77× SLOWER |
 
-## Where suraes loses, and why
+## Where Suraes loses, and why
 
 - **build_rich** (a message with 2 bodies, 3 recipients, non-ASCII text and a 10 KB attachment turned into
   bytes): 19.9 µs against lettre's 13.2 µs. A profile of the loop puts 60% of the time in the base64
@@ -72,7 +72,7 @@ The workloads are described in [README.md](README.md). `net/smtp` has no message
   (about 0.9 ns per byte); the rest is the headers, the quoted-printable bodies and the
   parsing of five addresses. `std.net` and the lists have no call that writes several bytes at once,
   and the only way to do it faster is to write through raw pointers into the lists' memory (`std.unsafe`), which a package should not do. The same loop is what makes `seq_rich` close to
-  the best in CPU (69.8 µs against 66.5 µs for lettre), though suraes sends 2 times more messages
+  the best in CPU (69.8 µs against 66.5 µs for lettre), though Suraes sends 2 times more messages
   a second there.
 - **startup**: 0.47 ms from the start of `main` to the first message accepted, against 0.36 ms for lettre
   on tokio and 0.41 ms for net/smtp. 0.25 ms of it is `net.connect` itself (the same call in a

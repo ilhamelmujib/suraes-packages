@@ -17,7 +17,7 @@ ROUNDS = int(os.environ.get("ROUNDS", "3"))
 OUT = os.environ.get("OUT", os.path.join(HERE, "results.json"))
 
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes/build/chbench")],
+    "Suraes": [os.path.join(HERE, "suraes/build/chbench")],
     "ch-go": [os.path.join(HERE, "go/bin/chbench")],
     "rust": [os.path.join(HERE, "rust/target/release/chbench")],
 }

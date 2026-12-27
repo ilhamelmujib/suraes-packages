@@ -11,7 +11,7 @@ An [MCP](https://modelcontextprotocol.io) server for an online shop: an AI model
 - A business rule kept in the database where calls can race
 - A SQLite database created, migrated and seeded by the program itself
 
-Needs **suraes 0.4 or newer** and no other server. For learning and demos, **not** for real shop data: there is no authentication.
+Needs **Suraes 0.4 or newer** and no other server. For learning and demos, **not** for real shop data: there is no authentication.
 
 ## Quick start
 

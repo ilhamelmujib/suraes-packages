@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUST = os.path.join(HERE, "rust", "target", "release", "tplbench")
 GO = os.path.join(HERE, "go", "gobench")
 CLIENTS = {
-    "suraes templates": [os.path.join(HERE, "suraes", "build", "tplbench")],
+    "Suraes templates": [os.path.join(HERE, "suraes", "build", "tplbench")],
     "templ (Go)": [GO, "templ"],
     "html/template (Go)": [GO, "html/template"],
     "askama (Rust)": [RUST, "askama"],
@@ -114,7 +114,7 @@ def report(res):
         if cs:
             lines.append(f"| {w} | " + " | ".join(cs) + " |")
     lines += ["", "## Bytes of a render", "",
-              "The escapes differ: suraes and templ write `&#34;` `&#39;` `&amp;` `&lt;` `&gt;`, askama numeric "
+              "The escapes differ: Suraes and templ write `&#34;` `&#39;` `&amp;` `&lt;` `&gt;`, askama numeric "
               "ones for all five (`&#38;` `&#60;` …), sailfish `&quot;` and `&#039;`; so the escape page differs "
               "in size.", "", head]
     for w in WORKLOADS:

@@ -2,31 +2,31 @@
 
 ## 0.2.3
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - The fields and methods of `SmtpError` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with suraes 0.7. No change in behaviour.
+  `public`. Suraes now refuses the use of a private one from another package, so programs
+  need this version with Suraes 0.7. No change in behaviour.
 - A text part is searched for a line that starts with a dot with one look at each byte.
 
 ## 0.2.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code. The examples are in English.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code. The examples are in English.
 
 ## 0.2.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
 - Base64 (`encode.base64`, `base64Into`, `unbase64`) is `std.base64`'s now, and the URL's `%xx`
   decoding is `std.url`'s, not copies. `unbase64` still reads sloppy mail (missing or extra
-  `=`, stray bits) by falling back to the old lenient loop. Needs suraes 0.4. No behaviour change.
+  `=`, stray bits) by falling back to the old lenient loop. Needs Suraes 0.4. No behaviour change.
 
 ## 0.1.0
 
-The first release: an SMTP client in pure suraes, on `std.net` and `std.tls`, with no C
+The first release: an SMTP client in pure Suraes, on `std.net` and `std.tls`, with no C
 library.
 
 - **Connecting**: `connect` and `connectUrl` (`smtp://`, `smtps://`); plain, implicit TLS

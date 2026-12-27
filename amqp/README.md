@@ -1,4 +1,4 @@
-<h3 align="center">amqp — a RabbitMQ (AMQP 0-9-1) client in pure suraes</h3>
+<h3 align="center">amqp — a RabbitMQ (AMQP 0-9-1) client in pure Suraes</h3>
 
 <p align="center">
   Channels, exchanges, queues and bindings; publishing with publisher confirms and returned
@@ -12,7 +12,7 @@
 suraes add amqp               # or amqp@0.2.0
 ```
 
-It needs suraes 0.6 or later. RabbitMQ 4.4 takes only queues that are `durable` or `exclusive`.
+It needs Suraes 0.6 or later. RabbitMQ 4.4 takes only queues that are `durable` or `exclusive`.
 
 ## Quick start
 
@@ -49,7 +49,7 @@ and request/reply with direct reply-to ([rpc.sur](examples/rpc.sur)).
 One connection against RabbitMQ 4.4.2 on loopback (Apple M5), median of 3 rounds; CPU is user+sys
 per message of the whole process. Full tables, all clients and the method: [bench/RESULTS.md](bench/RESULTS.md).
 
-| workload | suraes | amqp091-go | amqprs | lapin | pika | amqplib |
+| workload | Suraes | amqp091-go | amqprs | lapin | pika | amqplib |
 |---|---:|---:|---:|---:|---:|---:|
 | publish 1M × 16 B, msg/s | **254,938** | 186,785 | 143,890 | 37,855 | 46,846 | 203,016 |
 | publish 200k × 1 KB, msg/s | **168,415** | 134,925 | 114,424 | 35,817 | 37,361 | 120,683 |
@@ -61,7 +61,7 @@ per message of the whole process. Full tables, all clients and the method: [benc
 | publish 16 B CPU, µs/msg | **0.56** | 6.18 | 7.81 | 28.11 | 20.89 | 1.81 |
 | peak RSS, publish 16 B, MB | **4.8** | 17.6 | 8.1 | 8.1 | 30.2 | 136.3 |
 
-suraes has the highest rate in every throughput row and the lowest CPU and memory when publishing,
+Suraes has the highest rate in every throughput row and the lowest CPU and memory when publishing,
 but it does not win everywhere: when consuming, amqprs (Rust) and amqplib use less CPU per message,
 and startup (2.1 ms) and rpc latency are ties with Go and amqprs within noise.
 <!-- bench:end -->

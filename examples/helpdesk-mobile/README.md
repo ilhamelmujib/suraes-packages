@@ -1,7 +1,7 @@
 # helpdesk-mobile
 
 The agent's inbox of [helpdesk](../helpdesk) as a phone app for iOS and Android, written in
-suraes with the [ui](../../ui) package: sign in, see the conversations, read one, answer,
+Suraes with the [ui](../../ui) package: sign in, see the conversations, read one, answer,
 resolve. The same code also runs in a macOS window.
 
 - **Screens:** sign in, the inbox (open, waiting, resolved, all), one conversation. A

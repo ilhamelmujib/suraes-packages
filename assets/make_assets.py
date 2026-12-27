@@ -1,10 +1,10 @@
 """Makes the README artwork in this folder: banners, package icons, and benchmark charts,
 each in a light and a dark version (`<picture>` in the READMEs picks one). The look
-follows the suraes website: ink, a brass glow, a fading dot grid, large type.
+follows the Suraes website: ink, a brass glow, a fading dot grid, large type.
 
     python3 assets/make_assets.py
 
-The suraes mark is suraes's own (docs/design/logo.md in the suraes repository). The
+The Suraes mark is Suraes's own (docs/design/logo.md in the Suraes repository). The
 logos of products (BRANDS) are from Simple Icons (CC0), that of gRPC from the artwork of the
 CNCF; the names and logos are trademarks of their owners, used here only to say what each
 package talks to.
@@ -161,7 +161,7 @@ def package_banner(pkg, product, lines, sub, dark):
     t = theme(dark)
     W, H = 1280, 480
     out = backdrop(W, H, t, 1010, 110, 560)
-    out.append(eyebrow(80, 112, f"suraes packages · {pkg} v{VERSIONS[pkg]}", t))
+    out.append(eyebrow(80, 112, f"Suraes packages · {pkg} v{VERSIONS[pkg]}", t))
     words, y = headline(76, 196, lines, t)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">{esc(sub)}</text>')
@@ -178,7 +178,7 @@ def package_banner(pkg, product, lines, sub, dark):
     out.append(f'<path d="M{x1 + s + 10} {cy}H{x2 - 10}" stroke="{t["accent"]}" stroke-opacity="0.6" stroke-width="1.5" stroke-dasharray="1 6" stroke-linecap="round"/>')
     out.append(f'<circle cx="{cx}" cy="{cy}" r="10" fill="{t["accent"]}" fill-opacity="0.16"/>')
     out.append(f'<circle cx="{cx}" cy="{cy}" r="3.6" fill="{t["accent2"]}"/>')
-    out.append(caption(x1 + s / 2, ty + s + 40, "suraes", t))
+    out.append(caption(x1 + s / 2, ty + s + 40, "Suraes", t))
     out.append(caption(x2 + s / 2, ty + s + 40, product, t))
     out.append('</svg>')
     write(f"banner-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
@@ -212,10 +212,10 @@ def root_banner(dark):
     W, H = 1280, 480
     out = backdrop(W, H, t, 990, 130, 560)
     out.append(mark(80, 78, 58, t))
-    out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
+    out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">Suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Fifty packages,", "written in suraes."], t, size=60)
+    words, y = headline(76, 234, ["Fifty packages,", "written in Suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
@@ -249,9 +249,9 @@ def examples_banner(dark):
     W, H = 1280, 480
     out = backdrop(W, H, t, 990, 130, 560)
     out.append(mark(80, 78, 58, t))
-    out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
+    out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">Suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{MONO}" font-size="19" fill="{t["accent"]}">examples</text>')
-    words, y = headline(76, 234, ["Real projects,", "built with suraes."], t, size=60)
+    words, y = headline(76, 234, ["Real projects,", "built with Suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'From a first web app to a multi-tenant AI helpdesk.</text>')
@@ -283,7 +283,7 @@ def icon(pkg):
     write(f"icon-{pkg}.svg", "\n".join(out))
 
 
-# the language of each client, named as in suraes's own benchmarks
+# the language of each client, named as in Suraes's own benchmarks
 LANG = {"hiredis": "C", "libpq": "C", "redis-rs": "Rust", "tokio-postgres": "Rust", "deadpool": "Rust",
         "go-redis": "Go", "pgx": "Go", "pgxpool": "Go", "ioredis": "JavaScript", "node-postgres": "JavaScript",
         "redis-py": "Python", "psycopg": "Python", "libmysqlclient": "C", "MariaDB Connector/C": "C",
@@ -292,7 +292,7 @@ LANG = {"hiredis": "C", "libpq": "C", "redis-rs": "Rust", "tokio-postgres": "Rus
 
 
 def chart(pkg, eyebrow_text, title, note, rows, dark):
-    """rows: (workload, suraes ms, [(client, ms), …]): suraes against the fastest other."""
+    """rows: (workload, Suraes ms, [(client, ms), …]): Suraes against the fastest other."""
     t = theme(dark)
     W = 1280
     top, row_h = 206, 68
@@ -302,7 +302,7 @@ def chart(pkg, eyebrow_text, title, note, rows, dark):
     out.append(f'<text x="62" y="132" font-family="{FONT}" font-size="46" font-weight="500" letter-spacing="-1.2" fill="{t["ink"]}">'
                f'{esc(title[0])}<tspan fill="url(#brass)">{esc(title[1])}</tspan>{esc(title[2])}</text>')
     out.append(f'<rect x="64" y="160" width="24" height="7" rx="3.5" fill="url(#brass)"/>')
-    out.append(f'<text x="98" y="168" font-family="{FONT}" font-size="16" fill="{t["soft"]}">suraes</text>')
+    out.append(f'<text x="98" y="168" font-family="{FONT}" font-size="16" fill="{t["soft"]}">Suraes</text>')
     out.append(f'<rect x="172" y="160" width="24" height="7" rx="3.5" fill="{t["other"]}"/>')
     out.append(f'<text x="206" y="168" font-family="{FONT}" font-size="16" fill="{t["soft"]}">the fastest client of C, Rust, Go, JavaScript, Python</text>')
     out.append(f'<text x="{W - 64}" y="168" text-anchor="end" font-family="{FONT}" font-size="16" fill="{t["muted"]}">milliseconds · lower is better</text>')
@@ -369,15 +369,15 @@ if __name__ == "__main__":
     for dark in (False, True):
         root_banner(dark)
         examples_banner(dark)
-        package_banner("postgres", "PostgreSQL", ["PostgreSQL,", "in pure suraes."],
+        package_banner("postgres", "PostgreSQL", ["PostgreSQL,", "in pure Suraes."],
                        "No libpq, no OpenSSL. TLS 1.3, pools, migrations, COPY.", dark)
-        package_banner("redis", "Redis", ["Redis,", "in pure suraes."],
+        package_banner("redis", "Redis", ["Redis,", "in pure Suraes."],
                        "No hiredis, no OpenSSL. TLS, pools, pub/sub, Lua scripts.", dark)
-        package_banner("mysql", "MySQL", ["MySQL,", "in pure suraes."],
+        package_banner("mysql", "MySQL", ["MySQL,", "in pure Suraes."],
                        "No libmysqlclient, no OpenSSL. TLS, pools, migrations, LOAD DATA.", dark)
         chart("mysql", "benchmark · linux · mysql 8.0 · median of 3", ("Up to ", "4.6× faster", " than any other client"),
-              "Each row: suraes against the fastest of MariaDB Connector/C, the mysql crate, go-sql-driver, mysql2 and mysqlclient.", MYSQL_LINUX, dark)
+              "Each row: Suraes against the fastest of MariaDB Connector/C, the mysql crate, go-sql-driver, mysql2 and mysqlclient.", MYSQL_LINUX, dark)
         chart("redis", "benchmark · linux · redis 7 · best of 5", ("", "1.3–1.8× faster", " in every workload"),
-              "Each row: suraes against the fastest of hiredis, redis-rs, go-redis, ioredis and redis-py.", REDIS_LINUX, dark)
+              "Each row: Suraes against the fastest of hiredis, redis-rs, go-redis, ioredis and redis-py.", REDIS_LINUX, dark)
         chart("postgres", "benchmark · linux · postgresql 17 · median of 3", ("The ", "fastest", " in every workload"),
-              "Each row: suraes against the fastest of libpq, tokio-postgres, pgx, node-postgres and psycopg.", PG_LINUX, dark)
+              "Each row: Suraes against the fastest of libpq, tokio-postgres, pgx, node-postgres and psycopg.", PG_LINUX, dark)

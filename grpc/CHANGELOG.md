@@ -2,22 +2,22 @@
 
 ## 0.2.0
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - `h2.Out.keepPlain(names)`: headers whose values change with every request are kept out of
   the compression's table (used by the [push](../push/) package).
 
 ## 0.1.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.1.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.1.0
 
-The first release: gRPC in pure suraes, on `std.net` and `std.tls`, with no C library.
-It needs suraes 0.4.
+The first release: gRPC in pure Suraes, on `std.net` and `std.tls`, with no C library.
+It needs Suraes 0.4.
 
 Before the release the client was measured again (see [bench/RESULTS.md](bench/RESULTS.md)).
 
@@ -32,7 +32,7 @@ Before the release the client was measured again (see [bench/RESULTS.md](bench/R
   about 6 MB, and arrive at 1.6 to 2 times the rate of grpc-go's client (measured on a shared machine).
 - **Unary calls use less memory and fewer locks.** Objects that the reading task made and
   the task of the call freed (the answer's headers, a queue entry for each message) stay on
-  the reader worker's free lists with suraes 0.4's allocator, so a client that made many
+  the reader worker's free lists with Suraes 0.4's allocator, so a client that made many
   calls grew without end (91 MB after 300,000 calls; now 18 to 25 MB, flat from 300,000 to 3,000,000 calls apart from the latency list). A unary call now keeps its answer in
   a call object that the reader fills and the next call reuses, the reader checks the
   status itself, and the call is woken through a channel of numbers: nothing is allocated
@@ -50,7 +50,7 @@ What it has:
 
 - **Code from `.proto` files**: `grpc.generate` reads proto3 and proto2 files and the files
   they import (the well-known types `empty`, `timestamp`, `duration`, `wrappers` and `any`
-  come built in) and writes suraes: a struct for each message (a class when it holds
+  come built in) and writes Suraes: a struct for each message (a class when it holds
   itself), an enum for each enum (with `unrecognized(Int)` for numbers it does not know),
   `oneof`, `map<K, V>`, `optional` (presence), packed and unpacked repeated fields, nested
   messages and enums. For each service: a client struct with one method per call, a struct

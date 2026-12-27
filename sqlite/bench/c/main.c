@@ -39,13 +39,13 @@ typedef struct { const char *path; long sum; } Task;
 static void *reader(void *arg) {
     Task *t = arg;
     sqlite3 *db;
-    // opened for writing but made to only read, as the pool of the suraes package does: a
+    // opened for writing but made to only read, as the pool of the Suraes package does: a
     // read-only connection cannot create the WAL's shared memory file, which the system's
     // libsqlite3 on macOS needs when no connection is open
     sqlite3_open_v2(t->path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, 0);
     sqlite3_busy_timeout(db, 5000);
     sqlite3_exec(db, "pragma query_only = on", 0, 0, 0);
-    // SQLITE_BENCH_MMAP=<bytes>: map the file, as the pool of the suraes package does by default
+    // SQLITE_BENCH_MMAP=<bytes>: map the file, as the pool of the Suraes package does by default
     const char *mm = getenv("SQLITE_BENCH_MMAP");
     if (mm) {
         char sql[64];

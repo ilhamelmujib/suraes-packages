@@ -10,7 +10,7 @@
 
 **A client for OpenAI-compatible APIs**: OpenAI, and the servers that speak its protocol
 (vLLM, llama.cpp, Ollama, LM Studio, Groq, OpenRouter, Together, Azure OpenAI, and
-`suraes serve`). Pure suraes over `std.net` and `std.tls`: no libcurl, no OpenSSL, no SDK.
+`suraes serve`). Pure Suraes over `std.net` and `std.tls`: no libcurl, no OpenSSL, no SDK.
 Chat completions with streaming, tool calls and structured output, a tool-calling loop,
 embeddings, models, moderations, legacy completions and the Responses API basics, retries that
 follow `Retry-After`, and a pool of keep-alive connections that tasks share. It pairs with the
@@ -18,13 +18,13 @@ follow `Retry-After`, and a pool of keep-alive connections that tasks share. It 
 
 ## Benchmarks
 
-The same workloads in suraes and in the official SDKs for Go, Python and Node and in
+The same workloads in Suraes and in the official SDKs for Go, Python and Node and in
 async-openai (Rust), against one mock OpenAI server on the same machine (Apple M5, macOS,
 loopback, best of the runs, each client in a process of its own). The mock answers from
 memory, so what is measured is the client. [bench/](bench/) has the programs and how to run
 them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with CPU time per request.
 
-| Workload | suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-node |
+| Workload | Suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-node |
 |---|---:|---:|---:|---:|---:|
 | chat request, 1 at a time (requests/s) | 30,092 | 18,458 | **31,246** | 2,410 | 8,146 |
 | chat request, 64 at a time (requests/s) | 132,166 | 48,839 | **149,762** | 2,271 | 14,000 |
@@ -36,7 +36,7 @@ them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with CPU time per re
 | peak memory, 64 chats at a time (MB) | **7** | 34 | 13 | 76 | 325 |
 
 Where it is behind: async-openai answers chat requests 4% to 13% faster and decodes
-embeddings faster (and openai-node decodes the float embeddings faster too). suraes is ahead
+embeddings faster (and openai-node decodes the float embeddings faster too). Suraes is ahead
 on streams, on the time to the first token, on the p99 of single requests and on memory.
 
 ## Install
@@ -45,7 +45,7 @@ on streams, on the time to the first token, on the p99 of single requests and on
 suraes add openai                  # or openai@0.2.3
 ```
 
-openai 0.2 needs suraes 0.4. With suraes 0.3, use openai 0.1.0:
+openai 0.2 needs Suraes 0.4. With Suraes 0.3, use openai 0.1.0:
 `suraes add openai --git https://github.com/ilhamelmujib/suraes-packages.git --tag openai-v0.1.0 --dir openai`.
 
 ## Quick start
@@ -242,7 +242,7 @@ withMock("", { m ->
 Audio, images, files, fine-tuning, batches, the Assistants API and its threads, the realtime API,
 streaming of the Responses API, and anything that is a multipart upload. Redirects are not followed.
 `logprobs` come back as `json.Value`. HTTP/2 is not used (an HTTP/1.1 connection per request in flight).
-`Float` vectors: suraes 0.3's `Float` is stored as a double, so a vector from base64 holds the exact 32-bit values.
+`Float` vectors: Suraes 0.3's `Float` is stored as a double, so a vector from base64 holds the exact 32-bit values.
 
 ## Tests
 

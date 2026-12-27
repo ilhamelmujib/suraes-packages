@@ -1,4 +1,4 @@
-<h3 align="center">grpc — gRPC in pure suraes</h3>
+<h3 align="center">grpc — gRPC in pure Suraes</h3>
 
 <p align="center">
   A server and a client: unary and streaming calls, code from <code>.proto</code> files,
@@ -12,7 +12,7 @@
 suraes add grpc               # or grpc@0.2.0
 ```
 
-It needs suraes 0.4.
+It needs Suraes 0.4.
 
 ## Quick start
 
@@ -63,8 +63,8 @@ import helloworld.{HelloRequest, GreeterClient}
 
 fun main() -> Result[(), Error] {
     let c = GreeterClient(conn=grpc.connect("http://127.0.0.1:50051")?)   // or https://
-    let r = c.sayHello(HelloRequest(name="suraes"), CallOptions(timeout=2.0))?
-    print(r.message)                                                      // Hello suraes
+    let r = c.sayHello(HelloRequest(name="Suraes"), CallOptions(timeout=2.0))?
+    print(r.message)                                                      // Hello Suraes
     let rx = c.sayHellos(HelloRequest(name="stream"))?
     while let some(m) = rx.next()? {
         print(m.message)
@@ -84,14 +84,14 @@ Median of three runs of every workload in [bench/](bench/), Apple M5, macOS, loo
 
 | Server | calls/s | p50 | p99 | memory |
 |---|---:|---:|---:|---:|
-| suraes, one CPU | 75,320 | 6.4 ms | 22.7 ms | 7.1 MB |
+| Suraes, one CPU | 75,320 | 6.4 ms | 22.7 ms | 7.1 MB |
 | tonic, one CPU | 75,874 | 7.6 ms | 21.3 ms | 19.9 MB |
 | grpc-go, one CPU | 63,950 | 12.4 ms | 36.2 ms | 31.9 MB |
-| suraes, every core | 75,732 | 5.7 ms | 21.8 ms | 9.4 MB |
+| Suraes, every core | 75,732 | 5.7 ms | 21.8 ms | 9.4 MB |
 | tonic, every core | 69,924 | 6.4 ms | 28.6 ms | 16.7 MB |
 | grpc-go, every core | 70,313 | 6.7 ms | 25.1 ms | 39.7 MB |
 
-Client, 300,000 unary calls from 100 tasks over one connection to a grpc-go server: suraes 134,891 calls/s (18 MB), grpc-go 126,976 (35 MB), tonic 42,417. Receiving 2,000,000 streamed replies: suraes 2,176,446 msgs/s in 6 MB, grpc-go 1,318,697 in 24 MB (tonic's client is turned away by grpc-go there). Server streaming is not ahead of tonic in these runs.
+Client, 300,000 unary calls from 100 tasks over one connection to a grpc-go server: Suraes 134,891 calls/s (18 MB), grpc-go 126,976 (35 MB), tonic 42,417. Receiving 2,000,000 streamed replies: Suraes 2,176,446 msgs/s in 6 MB, grpc-go 1,318,697 in 24 MB (tonic's client is turned away by grpc-go there). Server streaming is not ahead of tonic in these runs.
 <!-- bench:end -->
 
 ## What it does
@@ -142,7 +142,7 @@ zero), extensions and groups; the JSON mapping of messages.
 
 ## Interop
 
-[interop/run.sh](interop/run.sh) runs a suraes client against a grpc-go server (HTTP/2
-without TLS, then with TLS) and a grpc-go client against the suraes server, each through
+[interop/run.sh](interop/run.sh) runs a Suraes client against a grpc-go server (HTTP/2
+without TLS, then with TLS) and a grpc-go client against the Suraes server, each through
 every kind of call: metadata, a 200 KB message, gzip, error statuses, an unknown method,
 a deadline, 20,000 streamed messages, all four kinds, and 1,600 calls from 8 tasks at once.

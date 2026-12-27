@@ -12,7 +12,7 @@ import json, os, re, shutil, signal, statistics, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes", "build", "s3bench")],
+    "Suraes": [os.path.join(HERE, "suraes", "build", "s3bench")],
     "aws-sdk-go-v2": [os.path.join(HERE, "gobench"), "aws"],
     "minio-go": [os.path.join(HERE, "gobench"), "minio"],
     "aws-sdk-s3 (Rust)": [os.path.join(HERE, "rust", "target", "release", "s3bench")],
@@ -62,7 +62,7 @@ def main():
     try:
         with open(env["BENCH_FILE"], "wb") as f:
             f.write(os.urandom(BIG))
-        subprocess.run(CLIENTS["suraes"] + ["prep"], env=env, check=True)
+        subprocess.run(CLIENTS["Suraes"] + ["prep"], env=env, check=True)
         out = {}
         for name, cmd in CLIENTS.items():
             if pick_clients and name not in pick_clients:

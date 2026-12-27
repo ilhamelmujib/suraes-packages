@@ -86,7 +86,7 @@ distribution. Those are the difference between a toolkit that draws and one that
 
 **Corrections needed there (WP-05):**
 
-- "What every one of them gives ... and suraes does not have yet" lists animations, gestures,
+- "What every one of them gives ... and Suraes does not have yet" lists animations, gestures,
   themes and more that its own tables mark as done.
 - "2.8 MB APK and 1.3 MB macOS binary": now 6.2 MB and 4.1 MB.
 - Compose "adds about 23 MB": JetBrains says about 9 MB. Neither was measured by us.

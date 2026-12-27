@@ -13,7 +13,7 @@ import json, os, re, signal, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUST = os.path.join(HERE, "rust", "target", "release", "mdbench")
 CLIENTS = {
-    "suraes markdown": [os.path.join(HERE, "suraes", "build", "mdbench")],
+    "Suraes markdown": [os.path.join(HERE, "suraes", "build", "mdbench")],
     "goldmark (Go)": [os.path.join(HERE, "go", "gobench")],
     "pulldown-cmark (Rust)": [RUST, "pulldown-cmark"],
     "comrak (Rust)": [RUST, "comrak"],
@@ -113,7 +113,7 @@ def report(res):
         if cs:
             lines.append(f"| {w} | " + " | ".join(cs) + " |")
     lines += ["", "## Bytes of HTML", "",
-              "suraes and comrak write the same bytes. goldmark aligns table cells with `style=\"text-align:…\"` "
+              "Suraes and comrak write the same bytes. goldmark aligns table cells with `style=\"text-align:…\"` "
               "instead of `align`; pulldown-cmark leaves `\"` unescaped in text, writes tables without line breaks "
               "and has no extension for links without brackets.", "", head]
     for w in WORKLOADS:

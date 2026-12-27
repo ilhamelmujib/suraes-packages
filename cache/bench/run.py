@@ -14,7 +14,7 @@ import json, os, re, signal, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 CLIENTS = {
-    "suraes cache": [os.path.join(HERE, "suraes", "build", "cachebench")],
+    "Suraes cache": [os.path.join(HERE, "suraes", "build", "cachebench")],
     "otter v2 (Go)": [os.path.join(HERE, "go", "gobench")],
     "quick_cache (Rust)": [os.path.join(HERE, "rust", "target", "release", "cachebench"), "quick"],
     "moka (Rust)": [os.path.join(HERE, "rust", "target", "release", "cachebench"), "moka"],

@@ -7,10 +7,10 @@
 | file | what |
 |---|---|
 | `src/sqlite3.c` | the SQLite 3.55.0 amalgamation (public domain; downloaded by `build.sh`, not kept here) |
-| `vfs.c` | SQLite's file system for a program with one thread and files that last: `open`, `read`, `write`, `lseek`, `ftruncate`, `fsync`, `unlink` and `access` of the suraes runtime, and locks kept in the process |
-| `libc.c` | the few string functions SQLite calls that the suraes runtime does not have (`strcmp`, `strchr`, `memchr`...) |
+| `vfs.c` | SQLite's file system for a program with one thread and files that last: `open`, `read`, `write`, `lseek`, `ftruncate`, `fsync`, `unlink` and `access` of the Suraes runtime, and locks kept in the process |
+| `libc.c` | the few string functions SQLite calls that the Suraes runtime does not have (`strcmp`, `strchr`, `memchr`...) |
 
-`malloc`, `free`, `memcpy`, `memset`, `memcmp`, `strlen`, the file calls and the clock are the suraes
+`malloc`, `free`, `memcpy`, `memset`, `memcmp`, `strlen`, the file calls and the clock are the Suraes
 runtime's (runtime/wasi.sur); the compiler resolves them when it links the object (compiler/wasm.sur,
 "linked objects").
 

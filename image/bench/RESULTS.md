@@ -1,12 +1,12 @@
 # Results
 
-suraes 0.4.0-dev, image-rs 0.25.10 and zune-png 0.4.10 / zune-jpeg 0.4.21 (Rust), Go 1.27
+Suraes 0.4.0-dev, image-rs 0.25.10 and zune-png 0.4.10 / zune-jpeg 0.4.21 (Rust), Go 1.27
 `image`, Pillow 13.0.0 (Python), stb_image (C, `-O3`) and sharp 0.34.5 (Node, libvips), on one
 machine (Apple M5, macOS). Each client and workload is a process of its own, run 3 times; the
 tables show the median. zune has decoders only. [README.md](README.md) says what each
 workload does and what each library is asked to do.
 
-Where suraes stands: it is the fastest on every time in the table (PNG and JPEG decoding and
+Where Suraes stands: it is the fastest on every time in the table (PNG and JPEG decoding and
 encoding, the Lanczos thumbnail, the tensor), from 9 % (JPEG 4:4:4 decoding) and 10 % (PNG
 photographs) ahead of the next one to 5 times and more (JPEG encoding, PNG encoding,
 resizing, the tensor against everything but stb_image). What it reads and writes is checked:
@@ -14,7 +14,7 @@ the JPEGs decode to libjpeg-turbo's pixels bit for bit, all of PngSuite to libpn
 it writes are the bytes of `cjpeg -dct int`, and a PNG it writes gives the same pixels back
 (Pillow checked it).
 
-Where it is **behind: memory**. A suraes process starts at about 6 MB and a decoded image
+Where it is **behind: memory**. A Suraes process starts at about 6 MB and a decoded image
 is kept whole (the JPEG decoder also keeps the planes of the components, and the PNG encoder
 a copy of the filtered rows). image-rs and zune use between a third and two thirds of its
 memory on most rows; Go, Pillow and stb_image are about even with it; sharp uses much more.
@@ -27,7 +27,7 @@ kernels and, in this run, without a measurement: slower, with the same results.
 
 ## Time (milliseconds, lower is better)
 
-| workload | suraes | Rust<br><sub>image-rs</sub> | Rust<br><sub>zune</sub> | Go<br><sub>image</sub> | Python<br><sub>Pillow</sub> | C<br><sub>stb_image</sub> | Node<br><sub>sharp</sub> |
+| workload | Suraes | Rust<br><sub>image-rs</sub> | Rust<br><sub>zune</sub> | Go<br><sub>image</sub> | Python<br><sub>Pillow</sub> | C<br><sub>stb_image</sub> | Node<br><sub>sharp</sub> |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | png_decode_photo1080 | **13.3** | 14.6 | 19.3 | 55.3 | 24.4 | 26.8 | 23.2 |
 | png_decode_photo4k | **48.8** | 59.4 | 73.5 | 212 | 97.2 | 101 | 88.8 |
@@ -45,7 +45,7 @@ kernels and, in this run, without a measurement: slower, with the same results.
 | resize_4k_thumb | **2.21** | 39.3 | – | 51.1 | 23.8 | 53.7 | 3.96 |
 | totensor_224 | **0.01** | 0.07 | – | 0.26 | 0.35 | 0.02 | 0.40 |
 
-## suraes against each library (above 1: suraes is faster)
+## Suraes against each library (above 1: Suraes is faster)
 
 | workload | Rust<br><sub>image-rs</sub> | Rust<br><sub>zune</sub> | Go<br><sub>image</sub> | Python<br><sub>Pillow</sub> | C<br><sub>stb_image</sub> | Node<br><sub>sharp</sub> |
 |---|---:|---:|---:|---:|---:|---:|
@@ -67,7 +67,7 @@ kernels and, in this run, without a measurement: slower, with the same results.
 
 ## Peak memory (MB of resident set, lower is better)
 
-| workload | suraes | Rust<br><sub>image-rs</sub> | Rust<br><sub>zune</sub> | Go<br><sub>image</sub> | Python<br><sub>Pillow</sub> | C<br><sub>stb_image</sub> | Node<br><sub>sharp</sub> |
+| workload | Suraes | Rust<br><sub>image-rs</sub> | Rust<br><sub>zune</sub> | Go<br><sub>image</sub> | Python<br><sub>Pillow</sub> | C<br><sub>stb_image</sub> | Node<br><sub>sharp</sub> |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | png_decode_photo1080 | 29.0 | **11.0** | 23.0 | 33.0 | 42.0 | 22.0 | 119 |
 | png_decode_photo4k | 81.0 | **39.0** | 131 | 147 | 76.0 | 130 | 188 |
@@ -87,7 +87,7 @@ kernels and, in this run, without a measurement: slower, with the same results.
 
 ## Start of the process to the first decoded image (milliseconds of wall time)
 
-| | suraes | Rust<br><sub>image-rs</sub> | Rust<br><sub>zune</sub> | Go<br><sub>image</sub> | Python<br><sub>Pillow</sub> | C<br><sub>stb_image</sub> | Node<br><sub>sharp</sub> |
+| | Suraes | Rust<br><sub>image-rs</sub> | Rust<br><sub>zune</sub> | Go<br><sub>image</sub> | Python<br><sub>Pillow</sub> | C<br><sub>stb_image</sub> | Node<br><sub>sharp</sub> |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 768 × 512 PNG | **0.00** | **0.00** | **0.00** | 10.0 | 50.0 | 10.0 | 30.0 |
 

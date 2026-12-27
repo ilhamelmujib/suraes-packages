@@ -27,5 +27,5 @@ pip install redis hiredis && python3 python/main.py   # redis-py with hiredis
 ```
 
 Each client uses one connection and protocol 2 (RESP2), and turns replies into the
-values a program would use (text, a map, a list), as the suraes client does. The
+values a program would use (text, a map, a list), as the Suraes client does. The
 results are in the package's README.

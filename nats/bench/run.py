@@ -17,7 +17,7 @@ OUT = os.environ.get("OUT", os.path.join(HERE, "results.json"))
 VENV_PY = os.environ.get("VENV_PY", os.path.join(HERE, "python", "venv", "bin", "python"))
 
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes/build/natsbench")],
+    "Suraes": [os.path.join(HERE, "suraes/build/natsbench")],
     "nats.go": [os.path.join(HERE, "go/bin/natsbench")],
     "async-nats": [os.path.join(HERE, "rust/target/release/natsbench")],
     "nats-py": [VENV_PY, os.path.join(HERE, "python/main.py")],

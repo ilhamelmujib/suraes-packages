@@ -18,7 +18,7 @@ cp node_tool.js "$W/node/node_tool.js"
 # Go
 mkdir -p "$W/go" && cp go_tool.go "$W/go/main.go"
 (cd "$W/go" && { [ -f go.mod ] || { go mod init interop >/dev/null 2>&1 && go get github.com/golang-jwt/jwt/v5 >/dev/null 2>&1; }; } && go build -o gotool . && ./gotool sign "$KEYS" "$W/tokens/go-golang-jwt.json")
-# suraes
+# Suraes
 cat > "$W/suraes/suraes.toml" <<EOT
 [package]
 name = "jwtinterop"

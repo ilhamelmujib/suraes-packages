@@ -2,7 +2,7 @@
 
 ## 0.4.0
 
-0.3.0 was never tagged: this release brings what is written there too. Needs suraes 0.6 (`suraes = ">=0.6, <0.8"`).
+0.3.0 was never tagged: this release brings what is written there too. Needs Suraes 0.6 (`suraes = ">=0.6, <0.8"`).
 
 - `WebSocket.sendClose(code, reason)`: sends the close frame and returns, for a task that sends
   while another one receives.
@@ -16,14 +16,14 @@
   wait for the server's close frame (`wait` is ignored): the answer comes through `receive`.
   `maxMessage` is not enforced. `receive` with a time limit waits on the socket and gives way to the
   program's other tasks meanwhile, and `live()` keeps its connection in a task of its own, as elsewhere
-  (a compiler with tasks in WebAssembly, suraes main from 9d9f2588); in a page it sends no heartbeat
+  (a compiler with tasks in WebAssembly, Suraes main from 9d9f2588); in a page it sends no heartbeat
   pings and does not take silence for a lost connection. See the README.
 - `WebSocket.conn` is optional inside the package (a socket of the page has none); the native code is as
   it was.
 
 ## 0.3.0
 
-Works with suraes 0.4 to 0.7 (`suraes = ">=0.4, <0.8"`).
+Works with Suraes 0.4 to 0.7 (`suraes = ">=0.4, <0.8"`).
 
 - `websocket.live(url, …)`: a connection that stays open, for apps. It connects again after a
   failure or a lost connection, waiting longer after each failure (from `minDelay`, doubling up
@@ -35,25 +35,25 @@ Works with suraes 0.4 to 0.7 (`suraes = ">=0.4, <0.8"`).
 - `ws.lastHeard()` (when the last frame came) and `ws.abort()` (drop the connection at once).
 - Checked: the package tests (reconnect with queue, backoff and `retryNow`, a server that stops
   answering), `wss://` against two public echo servers on macOS and on the iOS simulator
-  (with the roots suraes bundles there), and `Live` over `wss://` on both.
+  (with the roots Suraes bundles there), and `Live` over `wss://` on both.
 - Not checked: Android (emulator or phone), an iPhone, and a network that changes under a
   running connection (Wi-Fi to cellular).
-- With suraes before 0.7, a server close that arrives together with the last message may be
-  noticed only at the next heartbeat (a runtime fix in suraes 0.7).
+- With Suraes before 0.7, a server close that arrives together with the last message may be
+  noticed only at the next heartbeat (a runtime fix in Suraes 0.7).
 
 ## 0.2.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.2.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- `b64.encode` and `isKey` now run on `std.base64` (the hand-written codec is gone). Needs suraes 0.4. No behaviour difference.
+- `b64.encode` and `isKey` now run on `std.base64` (the hand-written codec is gone). Needs Suraes 0.4. No behaviour difference.
 
 ## 0.1.0
 

@@ -11,7 +11,7 @@ minute of the network is shared by all of them. The workloads are:
   cold      one 91 MB safetensors file, cache empty (megabytes per second)
   snapshot  11 small files of a repository (json and txt of a Stable Diffusion pipeline)
   warm      200 lookups of a cached file, each asking the Hub whether it is still the
-            latest (huggingface_hub and suraes do; the Rust crate answers from the cache)
+            latest (huggingface_hub and Suraes do; the Rust crate answers from the cache)
   offline   2000 lookups of a cached file, local only
   lookup1   one lookup of a cached file, local only, in a new process (what a command line pays)
   startup   the program that does nothing
@@ -37,8 +37,8 @@ SNAP = ("hf-internal-testing/tiny-stable-diffusion-pipe", ["*.json", "*.txt"])
 SMALL = ("gpt2", "config.json")
 
 CLIENTS = {
-    "suraes": ([os.path.join(HERE, "suraes", "build", "hfbench")], {}),
-    "suraes (no verify)": ([os.path.join(HERE, "suraes", "build", "hfbench")], {"HFBENCH_VERIFY": "0"}),
+    "Suraes": ([os.path.join(HERE, "suraes", "build", "hfbench")], {}),
+    "Suraes (no verify)": ([os.path.join(HERE, "suraes", "build", "hfbench")], {"HFBENCH_VERIFY": "0"}),
     "python": ([PY, os.path.join(HERE, "python", "main.py")], {}),
     "python (xet, high-perf)": ([PY, os.path.join(HERE, "python", "main.py")], {"HF_XET_HIGH_PERFORMANCE": "1"}),
     "python (no xet)": ([PY, os.path.join(HERE, "python", "main.py")], {"HF_HUB_DISABLE_XET": "1"}),

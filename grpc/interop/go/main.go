@@ -1,5 +1,5 @@
 // The other side of the interop tests: grpc-go serving tests/protos/echo.proto as
-// the suraes tests expect it (`server ADDR`), or calling a suraes server and checking
+// the Suraes tests expect it (`server ADDR`), or calling a Suraes server and checking
 // every kind of call (`client ADDR`).
 package main
 

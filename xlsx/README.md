@@ -14,7 +14,7 @@ when something does not fit. No Excel, no C library, no other package.
 suraes add xlsx         # or xlsx@0.1.0
 ```
 
-Needs suraes 0.7.
+Needs Suraes 0.7.
 
 ## Writing
 

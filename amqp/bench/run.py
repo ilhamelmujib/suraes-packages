@@ -41,7 +41,7 @@ CLIENTS = {
     "pika": [PY, os.path.join(HERE, "python", "bench.py")],
     "node": ["node", os.path.join(HERE, "node", "bench.js")],
 }
-LABEL = {"suraes": "suraes", "go": "amqp091-go", "amqprs": "amqprs", "lapin": "lapin",
+LABEL = {"suraes": "Suraes", "go": "amqp091-go", "amqprs": "amqprs", "lapin": "lapin",
          "pika": "pika", "node": "amqplib"}
 
 # (workload, count, size)

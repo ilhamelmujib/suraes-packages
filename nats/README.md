@@ -1,4 +1,4 @@
-<h3 align="center">nats — a NATS client in pure suraes</h3>
+<h3 align="center">nats — a NATS client in pure Suraes</h3>
 
 <p align="center">
   Publish and subscribe, request and reply, headers, reconnecting, JetStream and key-value.<br>
@@ -11,7 +11,7 @@
 suraes add nats               # or nats@0.3.1
 ```
 
-nats 0.3 needs suraes 0.6. With suraes 0.4 or 0.5, use nats 0.2.1 (the same API); with suraes 0.3, use nats 0.1.0 (no NKey or `.creds` logins):
+nats 0.3 needs Suraes 0.6. With Suraes 0.4 or 0.5, use nats 0.2.1 (the same API); with Suraes 0.3, use nats 0.1.0 (no NKey or `.creds` logins):
 `suraes add nats --git https://github.com/ilhamelmujib/suraes-packages.git --tag nats-v0.1.0 --dir nats`.
 
 ## Quick start
@@ -44,19 +44,19 @@ More in [examples/](examples/): [pubsub.sur](examples/pubsub.sur), [service.sur]
 
 ## Benchmarks
 
-Six workloads, the same in suraes and in the three clients most used: **nats.go**, **async-nats**
+Six workloads, the same in Suraes and in the three clients most used: **nats.go**, **async-nats**
 (Rust) and **nats-py**, against one `nats-server` 2.15 on the same machine (macOS, Apple silicon,
 10 cores). Median of 5 runs, each workload in a process of its own. [bench/](bench/) has the
 programs and how to run them; [bench/RESULTS.md](bench/RESULTS.md) the details and what is still behind.
 
-Lower is better except for throughput. **Where suraes is behind**: connecting and the first round trip
+Lower is better except for throughput. **Where Suraes is behind**: connecting and the first round trip
 (1.2 ms against 0.5 ms for nats.go) and so the whole short-lived process, and the memory of a subscriber
 of 1 KB messages (18 MB against 12 MB for async-nats). `pub-small` against nats.go is a tie (the difference
 is inside the run-to-run spread; see [RESULTS.md](bench/RESULTS.md)).
 
 #### Throughput (messages per second, higher is better; median of the rounds)
 
-| Workload | suraes | nats.go | async-nats | nats-py |
+| Workload | Suraes | nats.go | async-nats | nats-py |
 |---|---:|---:|---:|---:|
 | pub-small | **16,347,346** | 16,009,862 | 7,211,235 | 1,157,645 |
 | pub-1k | **5,833,492** | 4,873,674 | 3,725,671 | 995,966 |
@@ -67,14 +67,14 @@ is inside the run-to-run spread; see [RESULTS.md](bench/RESULTS.md)).
 
 | Client | p50 | p99 | mean | requests/s |
 |---|---:|---:|---:|---:|
-| suraes | 57.0 | 78.2 | 57.8 | 17,305 |
+| Suraes | 57.0 | 78.2 | 57.8 | 17,305 |
 | nats.go | 68.6 | 145.0 | 73.3 | 13,639 |
 | async-nats | 65.2 | 103.1 | 67.0 | 14,924 |
 | nats-py | 124.8 | 173.3 | 127.3 | 7,850 |
 
 #### CPU per message (microseconds of user + system time per message, lower is better)
 
-| Workload | suraes | nats.go | async-nats | nats-py |
+| Workload | Suraes | nats.go | async-nats | nats-py |
 |---|---:|---:|---:|---:|
 | pub-small | 0.05 | 0.07 | 0.25 | 0.92 |
 | pub-1k | 0.18 | 0.40 | 0.44 | 1.17 |
@@ -84,7 +84,7 @@ is inside the run-to-run spread; see [RESULTS.md](bench/RESULTS.md)).
 
 #### Peak memory (MB, lower is better) and startup
 
-| | suraes | nats.go | async-nats | nats-py |
+| | Suraes | nats.go | async-nats | nats-py |
 |---|---:|---:|---:|---:|
 | memory, pub-small | 4.2 | 12.2 | 7.9 | 56.0 |
 | memory, pubsub-1k | 18.3 | 19.7 | 11.9 | 36.9 |

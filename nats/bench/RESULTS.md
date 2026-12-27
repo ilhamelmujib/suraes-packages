@@ -10,7 +10,7 @@ inside it.
 
 ### Throughput (messages per second, higher is better; median of the rounds)
 
-| Workload | suraes | nats.go | async-nats | nats-py |
+| Workload | Suraes | nats.go | async-nats | nats-py |
 |---|---:|---:|---:|---:|
 | pub-small | **16,347,346** | 16,009,862 | 7,211,235 | 1,157,645 |
 | pub-1k | **5,833,492** | 4,873,674 | 3,725,671 | 995,966 |
@@ -21,14 +21,14 @@ inside it.
 
 | Client | p50 | p99 | mean | requests/s |
 |---|---:|---:|---:|---:|
-| suraes | 57.0 | 78.2 | 57.8 | 17,305 |
+| Suraes | 57.0 | 78.2 | 57.8 | 17,305 |
 | nats.go | 68.6 | 145.0 | 73.3 | 13,639 |
 | async-nats | 65.2 | 103.1 | 67.0 | 14,924 |
 | nats-py | 124.8 | 173.3 | 127.3 | 7,850 |
 
 ### CPU per message (microseconds of user + system time per message, lower is better)
 
-| Workload | suraes | nats.go | async-nats | nats-py |
+| Workload | Suraes | nats.go | async-nats | nats-py |
 |---|---:|---:|---:|---:|
 | pub-small | 0.05 | 0.07 | 0.25 | 0.92 |
 | pub-1k | 0.18 | 0.40 | 0.44 | 1.17 |
@@ -38,7 +38,7 @@ inside it.
 
 ### Peak memory (MB, lower is better) and startup
 
-| | suraes | nats.go | async-nats | nats-py |
+| | Suraes | nats.go | async-nats | nats-py |
 |---|---:|---:|---:|---:|
 | memory, pub-small | 4.2 | 12.2 | 7.9 | 56.0 |
 | memory, pubsub-1k | 18.3 | 19.7 | 11.9 | 36.9 |
@@ -60,7 +60,7 @@ inside it.
   makes before it sleeps for the reply (about 20 microseconds of CPU per request; the p50 is 10 microseconds
   lower for it).
 - The tail of request latency is the least stable number: an earlier run of this machine, under
-  more load, gave p99 150 microseconds for suraes and 104 for nats.go.
+  more load, gave p99 150 microseconds for Suraes and 104 for nats.go.
 
 ## What made it fast
 

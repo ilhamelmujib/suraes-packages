@@ -2,7 +2,7 @@
 
 ## 0.5.0
 
-Needs suraes 0.7 (`suraes = ">=0.7, <0.8"`).
+Needs Suraes 0.7 (`suraes = ">=0.7, <0.8"`).
 
 - **Android.** Android keeps its libsqlite private (an app's `dlopen` of it fails), so the
   package now runs SQL there through the platform's `android.database.sqlite` classes over
@@ -31,23 +31,23 @@ Needs suraes 0.7 (`suraes = ">=0.7, <0.8"`).
   `wasm/build.sh`; about 730 KB added to a program) and lists it in `suraes.toml` (`[link]`), and the
   compiler links it in. The API is the same. A database file in the data folder lasts (the ui
   loader keeps it in IndexedDB); journal mode `DELETE`; one tab to a file (a second tab's `open`
-  returns an error); no functions written in suraes, no WAL. Needs a suraes that links WebAssembly
+  returns an error); no functions written in Suraes, no WAL. Needs a Suraes that links WebAssembly
   objects (`--link`, `[link]`); with an older one the program builds and `open` says SQLite is not
   there. `Pool` works on single-threaded SQLite when the program is WebAssembly.
 - The fields and methods of `Rows`, `PoolStats` and `Migration` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with suraes 0.7. No change in behaviour.
+  `public`. Suraes now refuses the use of a private one from another package, so programs
+  need this version with Suraes 0.7. No change in behaviour.
 
 ## 0.4.0
 
-Needs suraes 0.6 (`RecordReader.hasField`).
+Needs Suraes 0.6 (`RecordReader.hasField`).
 
 - `queryAs` and `records()` leave a field with a default at its default when the result has
   no column of its name (`Row.hasField`), so a query need not name every column.
 
 ## 0.3.0
 
-Needs suraes 0.5.
+Needs Suraes 0.5.
 
 - `QueryEvent.log()` writes a statement of the query log with `std.log`: at `debug` with
   `sql`, `params`, `ms` and `rows`, or at `warn` with `error` when it failed
@@ -97,7 +97,7 @@ The first release.
 - Migrations as files or in the program (`db.migrate`, `migrateList`, `rollbackMigrations`,
   `migrationStatus`), with a checksum of each applied one and the write lock taken per
   migration.
-- Functions written in suraes, called from SQL (`db.createFunction`), online backup
+- Functions written in Suraes, called from SQL (`db.createFunction`), online backup
   (`db.backupTo`, `db.restoreFrom`, `db.vacuumInto`), blobs read and written in pieces
   (`db.openBlob`), a query log (`db.onQuery`).
 - `sqlite.pool(path, readers=4)`: one connection that writes and several that read (WAL),

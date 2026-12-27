@@ -4,7 +4,7 @@ import json, os, statistics, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 res = json.load(open(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results.json")))
-order = ["suraes", "ch-go", "rust"]
+order = ["Suraes", "ch-go", "rust"]
 clients = [c for c in order if any(c in v for v in res.values())]
 labels = {
     "ping": "ping round trips (20,000)",

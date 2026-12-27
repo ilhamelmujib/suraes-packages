@@ -2,13 +2,13 @@
 
 ## 0.1.1
 
-- Runs on suraes 0.7 too.
-- A `vector` is written and read through NEON kernels of the compiler on arm64 (suraes 0.7; older compilers and other processors run the same code as before): 1,536 numbers in
+- Runs on Suraes 0.7 too.
+- A `vector` is written and read through NEON kernels of the compiler on arm64 (Suraes 0.7; older compilers and other processors run the same code as before): 1,536 numbers in
   about 1 µs each way, from about 3 µs.
 
 ## 0.1.0
 
-First release. Needs suraes 0.6, the `postgres` package and the pgvector extension.
+First release. Needs Suraes 0.6, the `postgres` package and the pgvector extension.
 
 - **Types**: `Vector`, `HalfVector`, `SparseVector` and `Bit`, each with its binary and text
   forms. Numbers are kept as `Double`s; the server keeps them as 32-bit floats (16-bit for

@@ -5,7 +5,7 @@
 
 log.txt    10 MB of log lines
 rows.json  10 MB of JSON objects, one a line
-code.txt   the suraes source of this repository, up to 10 MB
+code.txt   the Suraes source of this repository, up to 10 MB
 nums.bin   8 MB of 64-bit numbers that grow, with noise in their low bits
 msgs.json  20,000 JSON objects of about 300 bytes, one a line: each is a message of its own
 *.zst      the first four, compressed with `zstd -3` (what every decoder reads)

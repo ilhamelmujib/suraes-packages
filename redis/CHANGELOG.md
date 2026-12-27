@@ -2,7 +2,7 @@
 
 ## 0.4.0
 
-Needs suraes 0.6.
+Needs Suraes 0.6.
 
 - **`redis.listener(url, channels=, patterns=)`**: a subscription that is made again when the connection is
   lost, and says so (`missed`), as messages published meanwhile are gone.
@@ -15,33 +15,33 @@ Needs suraes 0.6.
 
 ## 0.3.3
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - The fields and methods of `Message` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
+  `public`. Suraes now refuses the use of a private one from another package, so programs
+  need this version with the next Suraes. No change in behaviour.
 
 ## 0.3.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.3.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.3.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- The URL's `%xx` decoding is `std.url`'s now, not a copy. Needs suraes 0.4. No behaviour change.
+- The URL's `%xx` decoding is `std.url`'s now, not a copy. Needs Suraes 0.4. No behaviour change.
 
 ## 0.2.1
 
-- **TLS 1.2 servers**: with suraes 0.3.0, whose `std.tls` speaks TLS 1.2 as well as 1.3,
+- **TLS 1.2 servers**: with Suraes 0.3.0, whose `std.tls` speaks TLS 1.2 as well as 1.3,
   `secure=true` and `rediss://` reach a Redis built with OpenSSL that offers only TLS
   1.2 (`tls-protocols "TLSv1.2"`). Tested against Redis 8.12 limited to TLS 1.2.
 - The example of `watch` in the API documentation is corrected.
 - The README: a banner, the benchmarks first, and the same languages as every other
-  benchmark of suraes (C, Rust, Go, JavaScript, Python).
+  benchmark of Suraes (C, Rust, Go, JavaScript, Python).
 
 ## 0.2.0
 
@@ -76,11 +76,11 @@ Needs suraes 0.4.
   sDiff sPop sRandMember sMove`, `dbSize flushDb info selectDb serverTime`; `Commands`
   (for `pipelined` and `transaction`) writes commands without making lists of words.
 - `RedisError.pool`. `connect` closes the connection when the login fails.
-- Needs a suraes with `std.tls`, `net.textOr`, `String.byteCount` and
+- Needs a Suraes with `std.tls`, `net.textOr`, `String.byteCount` and
   `Map.reserveCapacity` (0.3).
 
 ## 0.1.0
 
 - First version: `connect` (AUTH, ACL user, SELECT, timeout); strings, keys, counters,
   hashes, lists, and sets; any command with `command`; pipelines; `RedisError`.
-- Needs suraes 0.3 (`Conn.setTimeout` in `std.net`).
+- Needs Suraes 0.3 (`Conn.setTimeout` in `std.net`).

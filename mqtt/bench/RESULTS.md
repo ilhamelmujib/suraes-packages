@@ -1,6 +1,6 @@
 # Results
 
-suraes 0.4.0-dev, rumqttc 0.24, paho.mqtt.golang 1.5.2, mqtt.js 5.18.0 and paho-mqtt 2.2.0,
+Suraes 0.4.0-dev, rumqttc 0.24, paho.mqtt.golang 1.5.2, mqtt.js 5.18.0 and paho-mqtt 2.2.0,
 MQTT 3.1.1, against rumqttd 0.20 with [rumqttd.toml](rumqttd.toml), on one machine (Apple M5,
 macOS, loopback). Each client and workload is a process of its own, run 3 times; the tables
 show the median. [README.md](README.md) says what each workload does.
@@ -10,7 +10,7 @@ within 150 s, killed), so those cells are empty.
 
 ## Throughput (messages per second, higher is better; median of the rounds)
 
-| Workload | suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
+| Workload | Suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
 |---|---:|---:|---:|---:|---:|
 | pub-q0-small | **2,438,320** | 799,748 | 108,015 | 1,054,015 | 149,399 |
 | pub-q0-1k | **1,710,009** | 709,270 | 103,682 | 974,207 | 152,467 |
@@ -27,12 +27,12 @@ within 150 s, killed), so those cells are empty.
 
 | Client | QoS | p50 | p99 | mean |
 |---|---|---:|---:|---:|
-| suraes | 0 | 35.0 | **45.1** | 35.1 |
+| Suraes | 0 | 35.0 | **45.1** | 35.1 |
 | rumqttc | 0 | 37.3 | 54.7 | 37.4 |
 | paho.mqtt.golang | 0 | 41.8 | 57.6 | 42.6 |
 | mqtt.js | 0 | **31.5** | 46.7 | **32.1** |
 | paho-mqtt | 0 | 52.8 | 75.6 | 53.9 |
-| suraes | 1 | **38.1** | **52.2** | **38.1** |
+| Suraes | 1 | **38.1** | **52.2** | **38.1** |
 | rumqttc | 1 | 39.5 | 56.0 | 39.8 |
 | paho.mqtt.golang | 1 | 57.5 | 93.5 | 59.2 |
 | mqtt.js | 1 | 40.2 | 61.0 | 41.0 |
@@ -40,7 +40,7 @@ within 150 s, killed), so those cells are empty.
 
 ## CPU per message (microseconds of user + system time per message, lower is better)
 
-| Workload | suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
+| Workload | Suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
 |---|---:|---:|---:|---:|---:|
 | pub-q0-small | **0.07** | 2.16 | 18.27 | 1.04 | 8.20 |
 | pub-q0-1k | **0.34** | 2.40 | 19.28 | 1.24 | 8.60 |
@@ -57,7 +57,7 @@ within 150 s, killed), so those cells are empty.
 
 ## Peak memory (MB, lower is better)
 
-| Workload | suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
+| Workload | Suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
 |---|---:|---:|---:|---:|---:|
 | pub-q0-small | **4.7** | 8.4 | 672.8 | 245.1 | 402.7 |
 | pub-q1-1k | 19.3 | **18.2** | 86.3 | 279.1 | 67.5 |
@@ -67,7 +67,7 @@ within 150 s, killed), so those cells are empty.
 
 ## Startup and many connections (lower is better)
 
-| | suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
+| | Suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
 |---|---:|---:|---:|---:|---:|
 | connect + first QoS 1 publish acknowledged (ms) | 0.84 | **0.28** | 0.45 | 20.44 | 1.86 |
 | whole process, start to exit (ms) | 6 | **6** | 6 | 60 | 55 |

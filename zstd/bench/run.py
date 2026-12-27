@@ -13,7 +13,7 @@ import json, os, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 CLIENTS = {
-    "suraes zstd": [os.path.join(HERE, "suraes", "build", "zstdbench"), DATA],
+    "Suraes zstd": [os.path.join(HERE, "suraes", "build", "zstdbench"), DATA],
     "libzstd 1.6.0 (C, through Rust's zstd crate)": [os.path.join(HERE, "rust", "target", "release", "zstdbench"), "zstd", DATA],
     "klauspost/compress 1.21.0 (Go)": [os.path.join(HERE, "go", "gobench"), DATA],
     "ruzstd 0.8.3 (Rust)": [os.path.join(HERE, "rust", "target", "release", "zstdbench"), "ruzstd", DATA],

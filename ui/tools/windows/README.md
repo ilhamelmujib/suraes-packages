@@ -12,7 +12,7 @@ Windows embedder were read for it), kept lean:
 
 | Part | What it does |
 |---|---|
-| System calls | `LoadLibraryA` and `GetProcAddress` (what `dlopen` and `dlsym` are on the other systems) and `mem.call`; no import library, no other language. The window procedure is a suraes function whose address (`mem.fn_addr`) is the `lpfnWndProc` |
+| System calls | `LoadLibraryA` and `GetProcAddress` (what `dlopen` and `dlsym` are on the other systems) and `mem.call`; no import library, no other language. The window procedure is a Suraes function whose address (`mem.fn_addr`) is the `lpfnWndProc` |
 | Window | one window class, `WS_OVERLAPPEDWINDOW`; the content size is given in points and turned into pixels with `AdjustWindowRectExForDpi` |
 | DPI | per-monitor aware version 2 (`SetProcessDpiAwarenessContext(-4)`, the older `SetProcessDPIAware` where it is missing); `dpi / 96` pixels to the point; `WM_DPICHANGED` moves the window to the rectangle Windows suggests and the next frame is painted at the new scale. The manifest `app windows` writes says the same, so no flash of a scaled window |
 | Painting | a top-down 32-bit DIB section the canvas paints into; only the damage rectangles of the frame are copied with `BitBlt` (`WM_PAINT` copies what Windows invalidated, from the same buffer); `WM_ERASEBKGND` is answered, so nothing flickers |

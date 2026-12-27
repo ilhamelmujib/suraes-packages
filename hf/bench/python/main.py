@@ -1,4 +1,4 @@
-"""The benchmark program of huggingface_hub (same modes as the suraes one).
+"""The benchmark program of huggingface_hub (same modes as the Suraes one).
 
   main.py noop
   main.py file REPO FILE

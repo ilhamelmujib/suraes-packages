@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the gRPC benchmarks: suraes against grpc-go and tonic (Rust).
+"""Runs the gRPC benchmarks: Suraes against grpc-go and tonic (Rust).
 
 Servers: helloworld.Greeter under the load of ghz, as grpc_bench measures it (50
 connections, 1,000 calls at once, a 100-byte name), on one CPU and on every core.
@@ -35,16 +35,16 @@ RUST = os.path.join(HERE, "rust", "target", "release", "tonic-bench")
 
 # name → (command, extra environment)
 SERVERS_1CPU = {
-    "suraes": ([SURAES, "server", ADDR], {"SURAES_WORKERS": "1"}),
+    "Suraes": ([SURAES, "server", ADDR], {"SURAES_WORKERS": "1"}),
     "tonic": ([RUST, "server", ADDR], {}),
     "grpc-go": ([GO, "server", ADDR], {"GOMAXPROCS": "1"}),
 }
 SERVERS_ALL = {
-    "suraes": ([SURAES, "server", ADDR], {}),
+    "Suraes": ([SURAES, "server", ADDR], {}),
     "tonic": ([RUST, "server", ADDR, "mt"], {}),
     "grpc-go": ([GO, "server", ADDR], {}),
 }
-CLIENTS = {"suraes": SURAES, "tonic": RUST, "grpc-go": GO}
+CLIENTS = {"Suraes": SURAES, "tonic": RUST, "grpc-go": GO}
 
 
 def wait_port(addr, timeout=10.0):

@@ -6,13 +6,13 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-**A client for Amazon DynamoDB:** your structs are the items, and conditions, updates and transactions are written in suraes, not in JSON. No AWS SDK, no other package.
+**A client for Amazon DynamoDB:** your structs are the items, and conditions, updates and transactions are written in Suraes, not in JSON. No AWS SDK, no other package.
 
 ```sh
 suraes add dynamodb          # or dynamodb@0.1.0
 ```
 
-Needs suraes 0.7.
+Needs Suraes 0.7.
 
 ## Items
 

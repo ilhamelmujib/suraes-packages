@@ -10,7 +10,7 @@ import json
 import sys
 
 NAMES = {
-    "suraes": "suraes<br><sub>pkg.web</sub>",
+    "Suraes": "Suraes<br><sub>pkg.web</sub>",
     "actix": "Rust<br><sub>actix-web</sub>",
     "axum": "Rust<br><sub>axum</sub>",
     "go-fiber": "Go<br><sub>Fiber</sub>",

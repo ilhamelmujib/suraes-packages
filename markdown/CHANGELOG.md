@@ -23,7 +23,7 @@ New, each off until its option is set, so pages come out as before:
 
 Also:
 
-- Checked with suraes 0.6.0 and 0.7-dev (the whole suite and the examples pass): `suraes = ">=0.6, <0.8"`.
+- Checked with Suraes 0.6.0 and 0.7-dev (the whole suite and the examples pass): `suraes = ">=0.6, <0.8"`.
 - `markdown.parse(s)` gives the document's tree (`Doc`), for showing Markdown some other way
   than as HTML (the ui package's `markdownView` does).
 
@@ -46,7 +46,7 @@ and goldmark on all three benchmarks; pulldown-cmark is still about twice as fas
 
 ## 0.1.0
 
-First release. Needs suraes 0.6.
+First release. Needs Suraes 0.6.
 
 - **CommonMark 0.31.2, all of it**: every one of the spec's 652 examples renders to the
   reference HTML. Block quotes, lists (tight and loose), headings, code blocks (indented and

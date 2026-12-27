@@ -1,6 +1,6 @@
 # hello
 
-The smallest web program that is still structured properly: one app, two routes, three tests. Start here if you are new to suraes and the [`web`](../../web) package.
+The smallest web program that is still structured properly: one app, two routes, three tests. Start here if you are new to Suraes and the [`web`](../../web) package.
 
 ## What it shows
 
@@ -9,13 +9,13 @@ The smallest web program that is still structured properly: one app, two routes,
 - A thin `main.sur` that reads the address from the environment and listens
 - A smoke script that builds the binary, runs it and checks it with `curl`
 
-Requires **suraes 0.3 or newer** (`suraes = ">=0.3"`). The only dependency is `web`; no database or other server is needed.
+Requires **Suraes 0.3 or newer** (`suraes = ">=0.3"`). The only dependency is `web`; no database or other server is needed.
 
 ## Project structure
 
 ```
 hello/
-├── suraes.toml          # project name, minimum suraes version, dependencies
+├── suraes.toml          # project name, minimum Suraes version, dependencies
 ├── src/
 │   ├── main.sur         # reads the address, then listens
 │   └── app.sur          # build() -> web.App: all the routes

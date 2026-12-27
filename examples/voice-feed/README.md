@@ -1,7 +1,7 @@
 # voice-feed
 
 A social feed of voice notes for iOS, Android and the Mac, with the server it talks to. Both are
-suraes, from the database to the pixels.
+Suraes, from the database to the pixels.
 
 - Sign in through the system's browser: the demo's people, or Google (or any OpenID provider)
   when the server has a client id. The app never sees a password or the provider's secret.
@@ -32,14 +32,14 @@ sh smoke.sh                     # starts a server of its own and walks through t
 (cd e2e && suraes test)         # the whole app against the real server, without a window
 ```
 
-Needs **suraes 0.7** or newer. Until 0.7 is released, build the compiler from its main branch and
+Needs **Suraes 0.7** or newer. Until 0.7 is released, build the compiler from its main branch and
 set `SURAES_ALLOW_NEWER=1`: `web` is not marked as checked with 0.7 yet.
 
 ## In a browser
 
 ```sh
 cd server && VOICE_WEB=http://localhost:8080/ suraes run   # the page that may sign in and call the server
-cd ../app && app web run                                   # http://localhost:8080 (needs a suraes from
+cd ../app && app web run                                   # http://localhost:8080 (needs a Suraes from
                                                            # main-1d8651f0c48c on, for SQLite)
 ```
 
@@ -77,7 +77,7 @@ server/           the API, the sign-in, the live comments
 e2e/              one person's way through all of it
 ```
 
-This is the structure that suraes recommends for an app, in full: [ui's guide to state](../../ui/STATE.md). Whatever
+This is the structure that Suraes recommends for an app, in full: [ui's guide to state](../../ui/STATE.md). Whatever
 happens is an *intent*; `reduce(state, intent)` gives the next state and a list of *effects*; the effects run off
 the UI thread and send what comes of them back as intents. `reduce` touches nothing, so
 [its tests](feature/tests/feed_test.sur) are plain values in and out.

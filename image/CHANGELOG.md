@@ -2,15 +2,15 @@
 
 ## 0.1.4
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 
 ## 0.1.3
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.1.2
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.1.1
 
@@ -43,8 +43,8 @@ image-rs, zune, Go, Pillow, stb_image and sharp; the results, unchanged by it, s
 - The JPEG decoder keeps the fast Huffman table at 11 bits and does the whole symbol in
   it, as libjpeg-turbo does, with 64-bit refills.
 - Behind on memory: the JPEG decoder and the PNG encoder keep buffers for each thread, and
-  a suraes process starts at about 6 MB.
-- Needs the suraes that follows 0.4.0 (`@kernel` entries, `std.compress.deflate(…, last=)`,
+  a Suraes process starts at about 6 MB.
+- Needs the Suraes that follows 0.4.0 (`@kernel` entries, `std.compress.deflate(…, last=)`,
   big byte lists from fresh pages, `Float[a, b, c]` data at an address).
 
 ## 0.1.0
@@ -79,7 +79,7 @@ The first release.
   ones refused), 42 JPEGs made by libjpeg-turbo in every layout (the same pixels as
   `djpeg`), Pillow's BMP, PNM, GIF, APNG and orientation files, Pillow's resizes, and the
   JPEG encoder against `cjpeg`.
-- Needs suraes 0.4: `std.compress` (DEFLATE, zlib, CRC-32). Not read: WebP (its size can be),
+- Needs Suraes 0.4: `std.compress` (DEFLATE, zlib, CRC-32). Not read: WebP (its size can be),
   arithmetic-coded, lossless or 12-bit JPEG, run-length BMP, TIFF, the frames of an
   animation after the first. Not for the `wasm32-wasi` target (the inner loops read the
   lists' memory directly).

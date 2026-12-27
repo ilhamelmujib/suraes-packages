@@ -13,7 +13,7 @@
 suraes add stripe            # or stripe@0.1.0
 ```
 
-Needs suraes 0.7.
+Needs Suraes 0.7.
 
 ## Selling something
 

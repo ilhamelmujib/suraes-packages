@@ -24,7 +24,7 @@ Whoever changes a status updates this table and the block in the same commit.
 | [WP-07](#wp-07-google-play) | Google Play | beta | M | 01, 04 | **decision 3**, a Play account | started: the `.aab` is built and checked, its APKs ran on an emulator (23 December 2026); never sent |
 | [WP-08](#wp-08-crash-reports) | Crash reports | beta | L | 04 | phones | written, simulator and emulator (23 December 2026) |
 | [WP-09](#wp-09-smaller-libraries) | Smaller libraries | 1.0 | L | | the compiler session | not started |
-| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | a published build of suraes main | started: `mobile.yml` runs in CI with a published build of suraes main (23 December 2026); Android passed there, the macOS jobs waited for a machine |
+| [WP-10](#wp-10-ci-for-phones) | CI for phones | beta | M | 01 | a published build of Suraes main | started: `mobile.yml` runs in CI with a published build of Suraes main (23 December 2026); Android passed there, the macOS jobs waited for a machine |
 | [WP-11](#wp-11-speed-and-size-gates-120-hz) | Speed and size gates, 120 Hz | beta | M | 04, 10 | | started |
 | [WP-12](#wp-12-accessibility) | Accessibility | beta | L | 04 | two phones | not started |
 | [WP-13](#wp-13-life-cycle-and-resizing) | Life cycle and resizing | beta | M | 04 | | started (22 December 2026) |
@@ -135,7 +135,7 @@ promise an agent and a person feel most, and the README claims a tenth of it.
 - [x] An app reloaded 50 times shows what a fresh build shows, and its memory does not keep growing. (9.0 to 11.0 MB.)
 - [x] The three documents that promise "under a second" give the measured time.
 
-**State (23 December 2026).** None of steps 2 to 4 was needed. The compiler (suraes `3cfddf21`) parses,
+**State (23 December 2026).** None of steps 2 to 4 was needed. The compiler (Suraes `3cfddf21`) parses,
 optimizes and generates code on every core, and builds the same code as before; a build of todo went
 from 4.2 s to 1.6 s. On macOS and in the iOS simulator the dev host maps the new library itself, since `dlopen`
 waits for the system to scan it. Not tried: Android with the new compiler, the desktop window. An app of
@@ -200,7 +200,7 @@ note pass, fail or not tried, with the phone, the system version and the commit.
 - `ui/README.md`: the APK size and where it was measured; hot reload; real devices.
 - `ui/tools/app/README.md` and `ui/CHANGELOG.md`: "well under a second".
 - `ui/ROADMAP.md`: the corrections listed at the end of [evidence.md](evidence.md#gaps-the-roadmap-does-not-list), and a link here.
-- `ui/bench/suraes/suraes.toml` asks for suraes below 0.7 while `ui` needs 0.7: raise it.
+- `ui/bench/suraes/suraes.toml` asks for Suraes below 0.7 while `ui` needs 0.7: raise it.
 - One way to state a test level, that of the PRD's section 3.
 
 **Done when.**
@@ -313,7 +313,7 @@ bundle were installed on an Android 16 emulator and the todo example started. Th
 
 ## WP-10: CI for phones
 
-**Why.** The workflow runs on Ubuntu with the last *released* suraes, and `ui` needs a newer one. A
+**Why.** The workflow runs on Ubuntu with the last *released* Suraes, and `ui` needs a newer one. A
 commit that breaks iOS or Android is found by hand.
 
 **Scope.** macOS: format, the 40 test files, the packager's tests, an iOS simulator build. Linux:
@@ -334,15 +334,15 @@ the same tests, an Android build. Artifacts: the APK and the `.app`.
 
 **23 December.** GitHub Actions runs again. `mobile.yml` has three jobs side by side (tests and the
 iOS build on macOS, Android and the app bundle on Linux), no secret, pinned actions. The compiler
-comes from `.ci/compiler.txt`, which names a commit of suraes, an address and a SHA-256
+comes from `.ci/compiler.txt`, which names a commit of Suraes, an address and a SHA-256
 (`.ci/install-suraes.sh`). The builds are
-pre-releases of the public suraes repository, tagged `main-<commit>`; the owner agreed to publish them
+pre-releases of the public Suraes repository, tagged `main-<commit>`; the owner agreed to publish them
 on 23 December. To move to a newer one: build the four archives from a pushed commit, publish them,
 and write the commit and the checksums in that file. Without the file `mobile.yml` is skipped with a
 warning, and `ci.yml` uses the latest release and skips what needs a newer one.
 
 The first run with it found what no Mac had shown: a panic in the runtime when a folder is read as a
-file on ext4 (fixed in suraes `b84517a1`), three examples whose tests needed a `build/` folder that a
+file on ext4 (fixed in Suraes `b84517a1`), three examples whose tests needed a `build/` folder that a
 fresh checkout does not have, and a `ui` test that read a pixel outside its canvas on x86-64.
 
 On a Mac all of it takes 2 min 2 s, Android and the bundle included. A copy with an error in
@@ -512,7 +512,7 @@ from `./assets`, the current folder; inside a bundle they must come from `Conten
 password for notarization stays in a Keychain profile made by the user, never in our configuration.
 
 **Done when.**
-- [ ] `spctl --assess` accepts the app, and it opens by double click on a Mac that never had suraes.
+- [ ] `spctl --assess` accepts the app, and it opens by double click on a Mac that never had Suraes.
   (Needs a Developer ID Application certificate: without one the build signs ad hoc and says so.)
 - [ ] W6 and W7 were used by hand on a Mac: selection, sheets, drag and drop, fonts, and the fixes noted.
 - [x] It opens with its assets from any folder. (22 December 2026: the universal `.app` launched with `/`
@@ -527,7 +527,7 @@ program is in a bundle. `--dmg` writes a `UDZO` disk image (and falls back to `h
 `stapler staple` on the app and the image. Verified here: universal binary, `plutil -lint`,
 `hdiutil verify`, the assets probe above; `spctl --assess` rejected the ad hoc signature as
 expected. Not verified (no Apple account here): Developer ID signing with the hardened runtime,
-notarization, stapling, opening on a Mac that never had suraes, double click in Finder.
+notarization, stapling, opening on a Mac that never had Suraes, double click in Finder.
 
 ---
 
@@ -551,14 +551,14 @@ each rename.
 **Done when.**
 - [ ] The owner has read and accepted the list.
 - [ ] Removing a public parameter turns CI red.
-- [ ] A person who never used suraes builds a three-screen app with the documentation only; where they stopped is fixed.
+- [ ] A person who never used Suraes builds a three-screen app with the documentation only; where they stopped is fixed.
 
 ---
 
 ## WP-17: Reaching the system from an app
 
 **Why.** No toolkit covers every system function. Flutter and React Native have plugins. Ours is
-that any suraes code can call the system, and nobody can do it from the documentation.
+that any Suraes code can call the system, and nobody can do it from the documentation.
 
 **Scope.** Make the useful parts of `objc.sur` and `jni.sur` public, safe where possible, and write
 the guide: a C function, an Objective-C class and a delegate, a Java method, a callback on the UI
@@ -576,7 +576,7 @@ thread, a permission. Then one package made with it, outside `ui`.
 **Why.** Push through FCM, a delayed notification, live location, activity results and the lasting
 form of back all call into a Java class of the app's. We have none, by rule.
 
-**Needs decision 4.** If yes: a dex written by the packager in suraes, with one class that passes each
+**Needs decision 4.** If yes: a dex written by the packager in Suraes, with one class that passes each
 call to a registered native function. No Java source, no `javac`, no `d8`; off by default, so other
 apps keep `hasCode="false"`. If no: close this package and say in the README that these are not
 possible on Android.

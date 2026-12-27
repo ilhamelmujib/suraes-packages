@@ -15,7 +15,7 @@ your network.
 suraes add webhooks         # or webhooks@0.1.0
 ```
 
-Needs suraes 0.7. No other package and no service.
+Needs Suraes 0.7. No other package and no service.
 
 ## Receiving
 

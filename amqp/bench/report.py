@@ -6,7 +6,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LABEL = {"suraes": "suraes", "go": "amqp091-go", "amqprs": "amqprs", "lapin": "lapin",
+LABEL = {"suraes": "Suraes", "go": "amqp091-go", "amqprs": "amqprs", "lapin": "lapin",
          "pika": "pika", "node": "amqplib"}
 
 

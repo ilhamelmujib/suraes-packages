@@ -12,13 +12,13 @@ and `RESULTS.md`.
 |---|---|
 | log.txt | 10 MB of log lines |
 | rows.json | 10 MB of JSON objects, one a line |
-| code.txt | the suraes source of this repository, about 9 MB |
+| code.txt | the Suraes source of this repository, about 9 MB |
 | nums.bin | 8 MB of 64-bit numbers that grow, with noise in their low bits |
 | msgs.json | 20,000 JSON objects of about 190 bytes: each is compressed to a frame of its own, with a new output buffer each, and read back |
 
 The implementations:
 
-- **suraes zstd**: `Compressor(level: 1 | 3)`, `Decompressor()`.
+- **Suraes zstd**: `Compressor(level: 1 | 3)`, `Decompressor()`.
 - **libzstd 1.6.0** (C) through Rust's `zstd` crate 0.13.6: `bulk::Compressor::new(1 | 3)`,
   `bulk::Decompressor`.
 - **klauspost/compress 1.21.0** (Go): `SpeedFastest` for level 1 and `SpeedDefault` for

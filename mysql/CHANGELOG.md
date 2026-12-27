@@ -2,23 +2,23 @@
 
 ## 0.5.1
 
-- Runs on suraes 0.7 too.
-- Compiles with suraes main 2c246307 and later, which refuse to pass a borrowed closure on to an optional
+- Runs on Suraes 0.7 too.
+- Compiles with Suraes main 2c246307 and later, which refuse to pass a borrowed closure on to an optional
   parameter. No change in behaviour.
 - The fields and methods of `Rows`, `QueryEvent` and `Migration` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with suraes 0.7. No change in behaviour.
+  `public`. Suraes now refuses the use of a private one from another package, so programs
+  need this version with Suraes 0.7. No change in behaviour.
 
 ## 0.5.0
 
-Needs suraes 0.6 (`RecordReader.hasField`).
+Needs Suraes 0.6 (`RecordReader.hasField`).
 
 - `queryAs` and `records()` leave a field with a default at its default when the result has
   no column of its name (`Row.hasField`), so a query need not name every column.
 
 ## 0.4.0
 
-Needs suraes 0.5.
+Needs Suraes 0.5.
 
 - `QueryEvent.log()` writes a statement of the query log with `std.log`: at `debug` with
   `sql`, `params`, `ms` and `rows`, or at `warn` with `error` when it failed
@@ -26,9 +26,9 @@ Needs suraes 0.5.
 
 ## 0.3.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- The URL's `%xx` decoding is `std.url`'s now, not a copy (`setup.unescape` stays). Needs suraes 0.4.
+- The URL's `%xx` decoding is `std.url`'s now, not a copy (`setup.unescape` stays). Needs Suraes 0.4.
   No behaviour change.
 
 ## 0.2.0

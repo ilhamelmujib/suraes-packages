@@ -168,9 +168,9 @@ of version 0.1.0 (levels 1 and 3): the machine was busy with other work, so the 
 numbers, and the speed of levels 5 to 12, are still to come.
 [bench/](bench/) has the programs and how to run them, and
 [bench/RESULTS.md](bench/RESULTS.md) every table. The inputs are 10 MB of log lines, 10 MB
-of JSON rows, 9 MB of suraes source and 8 MB of numbers.
+of JSON rows, 9 MB of Suraes source and 8 MB of numbers.
 
-| | suraes | libzstd (C) | klauspost (Go) | ruzstd (Rust) |
+| | Suraes | libzstd (C) | klauspost (Go) | ruzstd (Rust) |
 |---|---:|---:|---:|---:|
 | compress the log, level 1 (MB/s) | 288 | **465** | 339 | 113 |
 | … how many times smaller | **4.93×** | **4.93×** | 4.63× | 3.44× |
@@ -199,11 +199,11 @@ The sizes of the higher levels, in bytes, against the `zstd` program at the same
 
 | | level 5 | 7 | 9 | 12 |
 |---|---:|---:|---:|---:|
-| the log, suraes | 2,060,515 | 1,827,749 | 1,757,002 | **1,692,793** |
+| the log, Suraes | 2,060,515 | 1,827,749 | 1,757,002 | **1,692,793** |
 | the log, `zstd` | **2,030,203** | **1,819,954** | **1,753,493** | 1,694,375 |
-| the rows, suraes | 2,239,072 | 2,081,505 | 2,063,307 | **1,958,205** |
+| the rows, Suraes | 2,239,072 | 2,081,505 | 2,063,307 | **1,958,205** |
 | the rows, `zstd` | **2,219,025** | **2,078,289** | **2,061,295** | 1,959,160 |
-| the source, suraes | 2,216,819 | 2,075,642 | 2,012,380 | 1,955,956 |
+| the source, Suraes | 2,216,819 | 2,075,642 | 2,012,380 | 1,955,956 |
 | the source, `zstd` | **2,193,776** | **2,059,290** | **1,995,541** | **1,953,711** |
 
 ## Checked against

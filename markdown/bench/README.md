@@ -14,7 +14,7 @@ HTML passed through.
 
 The libraries:
 
-- **suraes markdown**: [suraes/](suraes/), this package, `markdown.toHtml(s)`.
+- **Suraes markdown**: [suraes/](suraes/), this package, `markdown.toHtml(s)`.
 - **goldmark** v1.8.8 (Go): [go/](go/), with `extension.GFM` and `html.WithUnsafe()`.
 - **pulldown-cmark** 0.13.6 (Rust): [rust/](rust/), tables, strikethrough and task lists on;
   it has no links without brackets.
@@ -32,7 +32,7 @@ set, it also writes the last render to that file, so the pages can be compared.
 (cd go && go build -o gobench .)
 (cd rust && cargo build --release)
 python3 run.py            # 5 runs each; writes results.json and RESULTS.md
-python3 run.py --runs 1 "suraes markdown" docs
+python3 run.py --runs 1 "Suraes markdown" docs
 ```
 
 `BENCH_LOCK=/some/dir python3 run.py` waits until it can create that directory and removes

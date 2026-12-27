@@ -3,7 +3,7 @@
 `ui.run(app)` opens a window on a Wayland desktop. The code is `src/linux.sur` (the window and
 the input), `src/wl.sur` (Wayland: `libwayland-client` through dlopen, no generated code),
 `src/xkb.sur` (keyboard layouts and compose through `libxkbcommon`) and `src/linuxsys.sur`
-(fontconfig and the desktop's own tools). Nothing but suraes and C interfaces reached with
+(fontconfig and the desktop's own tools). Nothing but Suraes and C interfaces reached with
 dlopen/dlsym: a program built for Linux links only to the C library and runs, with a message, where
 there is no Wayland.
 
@@ -65,7 +65,7 @@ the program with status 0; typing, other layouts, compose; the clipboard in both
 `gsettings`; a tour of the gallery; every other API call; client-side decorations. Screenshots are
 left in `tools/linux/out/`.
 
-`driver.sur` is the pointer and keyboard of the check: a program in suraes that makes a virtual
+`driver.sur` is the pointer and keyboard of the check: a program in Suraes that makes a virtual
 pointer and keyboard (`zwlr_virtual_pointer_v1`, `zwp_virtual_keyboard_v1`) and keeps them while it
 runs a script (`move`, `click`, `type`, `key ctrl+a`, `layout de`, `scroll`, `wait`, `shot`). (`wlrctl`
 and `wtype` make a device for one command and drop it, and a client that binds its pointer when the

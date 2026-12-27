@@ -13,7 +13,7 @@ import json, os, re, shutil, signal, statistics, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = os.environ.get("BENCH_PYTHON", sys.executable)
 CLIENTS = {
-    "suraes jobs": [os.path.join(HERE, "suraes", "build", "jobsbench")],
+    "Suraes jobs": [os.path.join(HERE, "suraes", "build", "jobsbench")],
     "River (Go)": [os.path.join(HERE, "go", "gobench")],
     "apalis-postgres (Rust)": [os.path.join(HERE, "rust", "target", "release", "jobsbench")],
 }

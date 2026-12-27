@@ -2,10 +2,10 @@
 
 ## 0.6.0
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - The fields and methods of `Rows`, `QueryEvent` and `Migration` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with suraes 0.7. No change in behaviour.
+  `public`. Suraes now refuses the use of a private one from another package, so programs
+  need this version with Suraes 0.7. No change in behaviour.
 - `Pool.connect()` opens a connection of its own with the pool's settings, outside the pool,
   for a task that keeps one for a long time (a `LISTEN` loop).
 - Types of extensions (pgvector's `vector`, …), for packages that decode them:
@@ -17,14 +17,14 @@
 
 ## 0.5.0
 
-Needs suraes 0.6 (`RecordReader.hasField`).
+Needs Suraes 0.6 (`RecordReader.hasField`).
 
 - `queryAs` and `records()` leave a field with a default at its default when the result has
   no column of its name (`Row.hasField`), so a query need not name every column.
 
 ## 0.4.0
 
-Needs suraes 0.5.
+Needs Suraes 0.5.
 
 - `QueryEvent.log()` writes a statement of the query log with `std.log`: at `debug` with
   `sql`, `params`, `ms` and `rows`, or at `warn` with `error` when it failed
@@ -32,29 +32,29 @@ Needs suraes 0.5.
 
 ## 0.3.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
 - The SCRAM login's base64 and the URL's `%xx` decoding are `std.base64` and `std.url`'s now, not
-  copies; `scram.base64`/`scram.unbase64` stay. Needs suraes 0.4. `unbase64` now refuses base64 whose last
+  copies; `scram.base64`/`scram.unbase64` stay. Needs Suraes 0.4. `unbase64` now refuses base64 whose last
   character has spare bits set, which no server sends.
-- TLS: connections are encrypted with suraes's own `std.tls` (TLS 1.3), with
+- TLS: connections are encrypted with Suraes's own `std.tls` (TLS 1.3), with
   libpq's `sslmode` (`disable`, `allow`, `prefer` — the default now —, `require`,
   `verify-ca`, `verify-full`) and `sslrootcert` (a PEM file or `system`), as
-  parameters of `connect` and `pool` and in a URL. `db.encrypted()`. Needs suraes 0.3.
+  parameters of `connect` and `pool` and in a URL. `db.encrypted()`. Needs Suraes 0.3.
 - SCRAM-SHA-256-PLUS: over TLS the login signs the server's certificate
   (`tls-server-end-point`), so a server in the middle cannot pass it on;
   `channel_binding=require` refuses any login without it.
 - MD5 login.
 - Unix sockets, as libpq names them: a directory (`/var/run/postgresql`, or
   `/tmp:5433`) or the socket file as `addr`; `%2F…` as a URL's host, or `?host=/dir`
-  (and `?port=`). TLS is not used over them, as with libpq. Needs suraes 0.3's
+  (and `?port=`). TLS is not used over them, as with libpq. Needs Suraes 0.3's
   `std.net`.
 
 ## 0.2.0
 
 - `db.queryAs(sql, params)` reads rows into a `@derive(Record)` struct while they
   arrive, each field from the column of its name; `rows.records()` for a result
-  already received. Needs suraes's `std.record` (0.3).
+  already received. Needs Suraes's `std.record` (0.3).
 - `db.pipelined { p -> p.add(sql, params) }` sends each statement as it is added, in
   one round trip and one transaction; when the closure fails after some were sent,
   they are rolled back.
@@ -94,4 +94,4 @@ Needs suraes 0.4.
   server notices (`onNotice`), and cancelling a running statement (`cancelToken`).
 - `PgError` with the server's SQLSTATE code.
 - Not yet: TLS, a connection pool, MD5 login.
-- Needs suraes 0.3 (`Conn.readInto`, `trySend`, `tryReadInto`, and `wait` in `std.net`).
+- Needs Suraes 0.3 (`Conn.readInto`, `trySend`, `tryReadInto`, and `wait` in `std.net`).

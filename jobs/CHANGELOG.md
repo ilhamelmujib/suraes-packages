@@ -2,11 +2,11 @@
 
 ## 0.1.1
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 
 ## 0.1.0
 
-First release. Needs suraes 0.6 and the `postgres` package.
+First release. Needs Suraes 0.6 and the `postgres` package.
 
 - **Jobs in PostgreSQL**: one table (`suraes_jobs`), made by `q.migrate()` or by your own
   migration from `schema.schemaSql()`. A job has a kind, JSON arguments, a queue, a priority,

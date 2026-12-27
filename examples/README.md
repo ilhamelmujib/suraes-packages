@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-dark.svg?v=2">
-  <img alt="suraes examples: real projects, built with suraes" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-light.svg?v=2" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-dark.svg?v=3">
+  <img alt="Suraes examples: real projects, built with Suraes" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-light.svg?v=3" width="100%">
 </picture>
 </p>
 
@@ -44,7 +44,7 @@ a few ideas to the one before.
 | 4 | [**helpdesk-api**](helpdesk-api) | The helpdesk's API written once: its types and a typed client, used by the server and the app | One set of types on both ends of HTTP; a client with a swappable transport | (std.http, std.json) |
 | 4 | [**helpdesk-mobile**](helpdesk-mobile) | The helpdesk's agent inbox as an iOS and Android app | Screens and a navigator, network calls off the UI thread, a password field, one codebase for iOS, Android and macOS | ui |
 | 4 | [**voice-feed**](voice-feed) | A feed of voice notes as an iOS, Android and Mac app, with its server | An app in layers, each a package; a store with a pure reducer per screen; sign-in through the browser, recording, camera, gallery, video, live comments, a feed that is there offline; one test through app and server | ui, web, websocket, oauth, sqlite |
-| 4 | [**ide**](ide) | An editor for suraes projects, as a Mac app | A language server as a child process, completion, rename, files that save themselves, running and testing a project, menus, all with a pure reducer | ui |
+| 4 | [**ide**](ide) | An editor for Suraes projects, as a Mac app | A language server as a child process, completion, rename, files that save themselves, running and testing a project, menus, all with a pure reducer | ui |
 
 What **helpdesk** puts together:
 
@@ -66,7 +66,7 @@ suraes test
 Every project works the same way: `suraes run`, `suraes test`, and a `smoke.sh` that runs
 it as a user would. Projects that need a database start without one where they can
 (SQLite, a fake LLM), and their README says how to point them at the real thing. The
-examples need **suraes 0.5** or newer (voice-feed and ide need 0.7).
+examples need **Suraes 0.5** or newer (voice-feed and ide need 0.7).
 
 ## Project layout
 
@@ -77,7 +77,7 @@ an app with screens as [ui's guide to state](../ui/STATE.md) says. A small one i
 
 ```
 my-app/
-├── suraes.toml          name, suraes version, dependencies
+├── suraes.toml          name, Suraes version, dependencies
 ├── src/
 │   ├── main.sur         reads config, wires things together, picks a subcommand; no logic
 │   ├── app.sur          routes or commands: thin, they call the modules below
@@ -126,7 +126,7 @@ recipe the way a new project would after `suraes add <package>`.
 | WebSocket server (echo) | [websocket/examples/echo_server.sur](../websocket/examples/echo_server.sur) | — |
 | WebSocket client | [websocket/examples/echo_client.sur](../websocket/examples/echo_client.sur) | the server above |
 | gRPC server and client: unary, streams, metadata, deadlines | [grpc/examples/greeter.sur](../grpc/examples/greeter.sur) | — |
-| suraes code from a `.proto` file | [grpc/examples/generate.sur](../grpc/examples/generate.sur) | — |
+| Suraes code from a `.proto` file | [grpc/examples/generate.sur](../grpc/examples/generate.sur) | — |
 
 ### Auth and config
 
@@ -144,7 +144,7 @@ recipe the way a new project would after `suraes add <package>`.
 |---|---|---|
 | A to-do list in a file: migrations, `add`/`list`/`done` commands | [sqlite/examples/todo.sur](../sqlite/examples/todo.sur) | — |
 | 200,000 rows in one transaction | [sqlite/examples/bulk.sur](../sqlite/examples/bulk.sur) | — |
-| suraes functions called from SQL | [sqlite/examples/functions.sur](../sqlite/examples/functions.sur) | — |
+| Suraes functions called from SQL | [sqlite/examples/functions.sur](../sqlite/examples/functions.sur) | — |
 | A pool: one writer, many readers (WAL) | [sqlite/examples/workers.sur](../sqlite/examples/workers.sur) | — |
 | To-dos with migrations and transactions | [postgres/examples/todos.sur](../postgres/examples/todos.sur) | PostgreSQL |
 | COPY 100,000 rows, pipelines, a slow-query log | [postgres/examples/bulk.sur](../postgres/examples/bulk.sur) | PostgreSQL |

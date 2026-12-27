@@ -86,7 +86,7 @@ function. So every function of `pkg.ui` that returns a `Node` is written with a 
 `Input(...)`, `Modal(...)`. That is how views are written in the declarative toolkits people
 come from (SwiftUI, Compose, Flutter, React, QML), and it tells a view from a call that does
 something (`signal`, `run`, `theme`, `haptic`, `after`, `byWidth`, `chooseTheme`) at a glance.
-This is a rule of `ui`, not of the language: suraes's own guide still writes functions in small
+This is a rule of `ui`, not of the language: Suraes's own guide still writes functions in small
 letters.
 
 Where a styled part and a plain building block share a word, the part has the short name
@@ -121,7 +121,7 @@ one base radius from which the others derive (shadcn) split by kind of thing (da
 a perceptual colour space (Tailwind, Open Props); WCAG contrast as a rule, 44 points as the
 touch floor; behaviour kept apart from style, parts controlled by their caller (Radix, Headless).
 
-What was **changed** for suraes:
+What was **changed** for Suraes:
 
 - The words are the components' own and read as sentences (`tone="danger", style="soft"`), not class
   strings and not another framework's names; the scales are words (cosy, roomy) rather than

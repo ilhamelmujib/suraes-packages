@@ -1,6 +1,6 @@
 # Benchmarks
 
-The same workloads in suraes and in two other native-protocol clients: **ch-go** 0.76.0
+The same workloads in Suraes and in two other native-protocol clients: **ch-go** 0.76.0
 (`github.com/ClickHouse/ch-go`, the columnar Go client that clickhouse-go v2 is built on) and
 **klickhouse** 0.17.0 (Rust, async on tokio). All three talk to the same ClickHouse server
 (`CH_ADDR`, default `127.0.0.1:19000`; `CH_PASSWORD`). Each program takes the workload as its
@@ -21,7 +21,7 @@ workload in a process of its own and checks that the clients agree on `check`.
 
 The blocks to insert are made before the clock starts. The scans read what each client offers
 for the job: ch-go's typed columns (`proto.ColUInt64` and so on, reused from block to block),
-klickhouse's blocks of `Value`s, and suraes's `Block` of `Column`s.
+klickhouse's blocks of `Value`s, and Suraes's `Block` of `Column`s.
 
 klickhouse 0.17.0 compresses every block (it does not build without its `compression`
 feature), so it runs only the `-lz4` scans and inserts, and `select1` and `par-select1`, whose

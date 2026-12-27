@@ -15,7 +15,7 @@ next, and one that lost its lease knows it.
 suraes add lease            # or lease@0.1.0
 ```
 
-Needs suraes 0.7, and for several servers Redis 5 or PostgreSQL 11 or later (checked with
+Needs Suraes 0.7, and for several servers Redis 5 or PostgreSQL 11 or later (checked with
 Redis 8 and PostgreSQL 17).
 
 ## Quick start

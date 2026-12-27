@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the ui examples for Linux and runs them on a headless Wayland compositor (sway, pixman
-# renderer, no GPU) in a Docker container, from any machine with Docker and the suraes compiler;
+# renderer, no GPU) in a Docker container, from any machine with Docker and the Suraes compiler;
 # drives them with a virtual pointer and keyboard (driver.sur) and checks what the screen shows
 # (grim screenshots, pixel colours, process state, the clipboard seen from another client).
 #

@@ -128,7 +128,7 @@ static void rows_all(void) {
     }
 }
 
-/* each value found by its column's name in the result's metadata, as the suraes
+/* each value found by its column's name in the result's metadata, as the Suraes
    client's r.int("id") does */
 static int column(MYSQL_FIELD *f, int n, const char *name) {
     for (int i = 0; i < n; i++)

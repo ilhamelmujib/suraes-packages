@@ -13,7 +13,7 @@ import json, os, re, shutil, signal, statistics, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = os.environ.get("BENCH_PYTHON", sys.executable)
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes", "build", "anthropicbench")],
+    "Suraes": [os.path.join(HERE, "suraes", "build", "anthropicbench")],
     "anthropic-sdk-go": [os.path.join(HERE, "go", "gobench")],
     "anthropic (Rust)": [os.path.join(HERE, "rust", "target", "release", "anthropicbench")],
     "anthropic-python (sync)": [PY, os.path.join(HERE, "python", "main.py"), "sync"],

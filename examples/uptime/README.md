@@ -2,7 +2,7 @@
 
 A command-line monitor for websites and services. It tells you when something goes down and when it comes back: a shop, an API, a database port. One binary, no extra server. History is kept in SQLite, and alerts are printed or sent by email. Uses the [`yaml`](../../yaml), [`sqlite`](../../sqlite) and [`smtp`](../../smtp) packages.
 
-Requires **suraes 0.4 or newer**.
+Requires **Suraes 0.4 or newer**.
 
 ## What it shows
 

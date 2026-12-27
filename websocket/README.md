@@ -1,6 +1,6 @@
 # websocket
 
-WebSocket (RFC 6455) for suraes, written in suraes: a client (`ws://` and `wss://`) and the
+WebSocket (RFC 6455) for Suraes, written in Suraes: a client (`ws://` and `wss://`) and the
 server side of a connection, on its own or behind the [web](../web) package.
 
 - Pings answered, fragmented messages joined, text checked to be UTF-8, the close handshake.
@@ -16,7 +16,7 @@ server side of a connection, on its own or behind the [web](../web) package.
 suraes add websocket            # or websocket@0.4.0
 ```
 
-websocket 0.4 needs suraes 0.6. With suraes 0.4 or 0.5, use `websocket@0.2.2`; with suraes 0.3,
+websocket 0.4 needs Suraes 0.6. With Suraes 0.4 or 0.5, use `websocket@0.2.2`; with Suraes 0.3,
 websocket 0.1.0:
 `suraes add websocket --git https://github.com/ilhamelmujib/suraes-packages.git --tag websocket-v0.1.0 --dir websocket`.
 
@@ -161,7 +161,7 @@ and what a browser cannot do fails with a message that says so, never silently d
 | `live(...)` | works: it keeps the connection in a task of its own and connects again when it is lost. It sends no heartbeat pings (a page cannot) and does not take silence for a lost connection: the browser tells when it is lost |
 
 A task that calls `receive` waits on the socket and gives way meanwhile, so the screen and the other tasks go
-on (it needs a compiler with tasks in WebAssembly, suraes main from 9d9f2588). A `ui` app can also read
+on (it needs a compiler with tasks in WebAssembly, Suraes main from 9d9f2588). A `ui` app can also read
 from a timer, between frames (`ui.every(0.05) { … ws.receive(timeout=0.0) … }`), and connects with
 `ui.Background { websocket.connect(url) }`. An HTTP request can be made while a socket is open.
 
@@ -169,7 +169,7 @@ from a timer, between frames (`ui.every(0.05) { … ws.receive(timeout=0.0) … 
 
 - No extensions yet (permessage-deflate is planned); a server that picks one is refused.
 - A fragmented text message is checked for UTF-8 once it is whole, not frame by frame.
-- `Live` notices a connection the server closed as soon as the close arrives with suraes
+- `Live` notices a connection the server closed as soon as the close arrives with Suraes
   0.7 and later; with older compilers a close that comes together with the last message may
   be noticed only at the next heartbeat.
 - `close()` waits for the peer's close frame itself: call it from the task that receives, or

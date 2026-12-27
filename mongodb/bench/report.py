@@ -18,7 +18,7 @@ clients = ["suraes", "go", "rust"]
 ops = {"insert_one_c1_2000": 2000, "insert_one_c32_6400": 6400, "insert_many_10k": 10000,
        "find_one_by_id_c1_3000": 3000, "find_10k_struct": 10000, "find_10k_flat": 10000, "find_10k_doc": 10000,
        "bson_encode_100k": 100000, "bson_decode_100k": 100000, "bson_decode_struct_100k": 100000}
-print("| workload | suraes | Go | Rust | suraes vs best |")
+print("| workload | Suraes | Go | Rust | Suraes vs best |")
 print("|---|---:|---:|---:|---|")
 for w in ["startup", "startup_noauth"] + list(ops):
     t = [med(c, w, 0) for c in clients]
@@ -28,7 +28,7 @@ for w in ["startup", "startup_noauth"] + list(ops):
     print("| %s | %s | %s | %s | %.2f× %s |" % (w, *cells, ratio, "faster" if ratio >= 1 else "SLOWER"))
 print()
 print("CPU per operation (microseconds of user+system time, setup subtracted) and peak memory (MB):")
-print("| workload | suraes µs/op | Go µs/op | Rust µs/op |")
+print("| workload | Suraes µs/op | Go µs/op | Rust µs/op |")
 print("|---|---:|---:|---:|")
 for w in ops:
     seed = w in ("find_one_by_id_c1_3000", "find_10k_struct", "find_10k_flat", "find_10k_doc")
@@ -41,7 +41,7 @@ for w in ops:
         cells.append("%.1f" % (max(cpu, 0) * 1000.0 / (ops[w] * 5)))
     print("| %s | %s |" % (w, " | ".join(cells)))
 print()
-print("| | suraes | Go | Rust |")
+print("| | Suraes | Go | Rust |")
 print("|---|---:|---:|---:|")
 print("| peak memory, seeded 10k docs (MB) | %s |" % " | ".join("%.0f" % (med(c, "seed", 2) / 1024) for c in clients))
 print("| peak memory, find 10k decoded (MB) | %s |" % " | ".join("%.0f" % (med(c, "find_10k_struct", 2) / 1024) for c in clients))

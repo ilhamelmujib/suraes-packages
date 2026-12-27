@@ -3,7 +3,7 @@
 Measured on a MacBook Air (Apple silicon, 10 cores), macOS, with MongoDB 7.0 in a Docker
 Desktop container on the same machine (a replica set of one member, SCRAM login, the port
 published to the host), Go 1.27 with `mongo-go-driver` v2.2.0, Rust 1.98 with the `mongodb`
-crate 3.11 (release build, LTO) and suraes 0.3 with this package 0.1.0. Every program
+crate 3.11 (release build, LTO) and Suraes 0.3 with this package 0.1.0. Every program
 was run 3 times for each workload (a process of its own each time; best of 5 runs inside);
 the tables have the median. The server is shared by all, over the same Docker network
 path, so the workloads that wait for it (the inserts and the single reads) differ by a few
@@ -12,7 +12,7 @@ more than 10%.
 
 ## Time (milliseconds, lower is better)
 
-| workload | suraes | Go | Rust | suraes vs best |
+| workload | Suraes | Go | Rust | Suraes vs best |
 |---|---:|---:|---:|---|
 | startup | 19.4 | **4.5** | 5.4 | 0.23× SLOWER |
 | startup_noauth | 3.0 | **1.6** | 2.5 | 0.52× SLOWER |
@@ -27,22 +27,22 @@ more than 10%.
 | bson_decode_100k | **57.0** | 209.8 | 93.8 | 1.65× faster |
 | bson_decode_struct_100k | 228.0 | 185.1 | **43.4** | 0.19× SLOWER |
 
-## Where suraes loses
+## Where Suraes loses
 
 - **startup**: 15 ms of the 19 are the 15,000 rounds of PBKDF2 that SCRAM-SHA-256 asks for,
-  which `std.crypto` does in suraes in 15 ms and Go and Rust do in 2–3 ms. A connection with no
+  which `std.crypto` does in Suraes in 15 ms and Go and Rust do in 2–3 ms. A connection with no
   login takes about the same time in all three (`startup_noauth`). The salted password is
   kept, so the pool's other connections do not pay it again.
 - **find_10k_struct** and **bson_decode_struct_100k**: a struct with a nested document
   and a list is read through `@derive(Json)`: the document is written as JSON text
   (0.8 µs) and `json.decode` reads it (2 µs). Serde in Rust reads the bytes straight into the
   struct (0.4 µs). A flat struct with `@derive(Record)` is read without JSON
-  (`find_10k_flat`), and then suraes is the fastest.
+  (`find_10k_flat`), and then Suraes is the fastest.
 
 ## CPU and memory
 
 CPU per operation (microseconds of user+system time, setup subtracted) and peak memory (MB):
-| workload | suraes µs/op | Go µs/op | Rust µs/op |
+| workload | Suraes µs/op | Go µs/op | Rust µs/op |
 |---|---:|---:|---:|
 | insert_one_c1_2000 | 39.0 | 136.0 | 125.0 |
 | insert_one_c32_6400 | 46.6 | 65.3 | 62.2 |
@@ -55,7 +55,7 @@ CPU per operation (microseconds of user+system time, setup subtracted) and peak 
 | bson_decode_100k | 0.6 | 2.6 | 0.9 |
 | bson_decode_struct_100k | 2.3 | 2.4 | 0.4 |
 
-| | suraes | Go | Rust |
+| | Suraes | Go | Rust |
 |---|---:|---:|---:|
 | peak memory, seeded 10k docs (MB) | 17 | 38 | 46 |
 | peak memory, find 10k decoded (MB) | 41 | 41 | 52 |

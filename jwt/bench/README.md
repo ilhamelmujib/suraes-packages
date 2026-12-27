@@ -14,7 +14,7 @@ several runs, and writes `results.json` and `RESULTS.md`.
 | `jwks` | parse a JWKS of 3 RSA and 3 EC keys and build a key ready to verify with, for each |
 
 The claims are `sub`, `iss`, `aud`, `exp`, `iat`, `role`, `admin`; the token is about 250 bytes.
-Verification reads them into a struct (suraes `@derive(Json)`, Rust serde, Go struct) or an
+Verification reads them into a struct (Suraes `@derive(Json)`, Rust serde, Go struct) or an
 object (Node, Python). Every verifier names its algorithm (`algorithms=`, `WithValidMethods`, …)
 and the audience. A warm-up of up to 100 operations is not counted.
 

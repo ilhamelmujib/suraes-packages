@@ -23,7 +23,7 @@ PostgreSQL 18 with pgvector 1.0 in Docker on the same machine (Apple M5, macOS, 
 best of 3 runs, each client in a process of its own). [bench/](bench/) has the programs and
 how to run them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with latencies.
 
-| Workload | suraes | Go | Rust |
+| Workload | Suraes | Go | Rust |
 |---|---:|---:|---:|
 | insert a 1536-d vector, one at a time (rows/s) | 4,399 | **4,403** | 4,098 |
 | insert a 1536-d vector from 16 tasks (rows/s) | 18,487 | 18,119 | **19,903** |
@@ -38,14 +38,14 @@ how to run them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with late
 
 Where it is behind: the vector codecs. Encoding a 1536-dimension vector takes 2.9 µs here
 against 0.8 µs in Go and 1.1 µs in Rust, and decoding 2.9 µs against 0.6 µs in Rust (Go's
-is level): a loop of suraes is slower per number than theirs, even with the float
+is level): a loop of Suraes is slower per number than theirs, even with the float
 conversion done with integers. On the wire this is a few µs in a round trip of hundreds,
 so it hardly shows, but 16 tasks inserting at once are 7% behind Rust (19,903 rows/s) with a
 higher p99 (3.8 ms against 2.8), and Go is level on single inserts (0.1%). In client CPU,
 Rust is lower on 16-task inserts and searches, and Go and Rust spend far less on single
 inserts (28–38 µs against 206) and on the read (10–13 µs a row against 35): the `postgres`
 package looks for a reply for up to 200 µs before it sleeps, which buys latency with CPU.
-Rust needs 8 MB with 16 tasks against 27–30 MB here. suraes is ahead on COPY, the read and
+Rust needs 8 MB with 16 tasks against 27–30 MB here. Suraes is ahead on COPY, the read and
 every search row, and in memory for one connection.
 
 ## Install
@@ -54,7 +54,7 @@ every search row, and in memory for one connection.
 suraes add pgvector                # or pgvector@0.1.1
 ```
 
-pgvector 0.1 needs suraes 0.6 and PostgreSQL with the pgvector extension (0.7 or newer for
+pgvector 0.1 needs Suraes 0.6 and PostgreSQL with the pgvector extension (0.7 or newer for
 `halfvec`, `sparsevec` and bit indexes; 0.8 for iterative scans).
 
 ## Quick start

@@ -2,7 +2,7 @@
 """Runs the benchmark: every server, both eras, stdio and HTTP, several runs each; writes
 results/raw.jsonl and RESULTS.md (medians). See README.md.
 
-    python3 bench/run.py [--runs 5] [--only suraes,go] [--lock DIR]
+    python3 bench/run.py [--runs 5] [--only Suraes,go] [--lock DIR]
 
 `--lock DIR` takes the directory as a lock (mkdir) for the whole run, for a machine that
 other benchmarks share.
@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(ROOT)
 PY = os.path.join(PKG, "tests/interop/py/venv/bin/python")
 SERVERS = {
-    "suraes": ("build/bench/suraes-server", 1.0),
+    "Suraes": ("build/bench/suraes-server", 1.0),
     "rust": ("build/bench/rust-server", 1.0),
     "go": ("build/bench/go-server", 1.0),
     "typescript": ("node bench/ts/server.mjs", 0.5),

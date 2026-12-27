@@ -41,7 +41,7 @@ it runs and starts it with nothing kept.
 itself again at the screen it was on (its address says which). Tried in Chromium without a window. The module is made whole, as
 wasm has no library to load beside it, but the compiler keeps the code of what did not change: for an app of one line, a build
 after an edit went from 5.0 to 1.7 seconds. Most of what is left is reading and checking the program. *Left:* the
-state, carried over as text by the names of variables and the order of signals: written, it waits for a build of suraes.
+state, carried over as text by the names of variables and the order of signals: written, it waits for a build of Suraes.
 
 **4. Several at once.** Written on 27 December 2026. A button at the end of a device's row adds it to those that Run uses, and
 while the app runs, adding or taking away a device starts or ends it there. Each save goes to all of them. The *App* panel

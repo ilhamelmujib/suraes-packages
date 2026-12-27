@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Needs suraes 0.7. Regenerate your views (`suraes run tools/views.sur`) to get it; views made
+Needs Suraes 0.7. Regenerate your views (`suraes run tools/views.sur`) to get it; views made
 by older versions keep working.
 
 - **A page is written straight into the string it becomes.** `name(…)` of a template without
@@ -18,7 +18,7 @@ by older versions keep working.
 
 ## 0.2.0
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - **A run writes through a cursor**: after the one check of the room, a run keeps the
   address of the next byte in a local and stores the length once at the end
   (`cursor`, `wordAt`, `putAt`, `finish`; `Render` gains `renderAt`, with a default), and
@@ -41,7 +41,7 @@ by older versions keep working.
   enough for the compiler to inline; the rare case of a buffer without room goes through
   a separate function. The bigtable benchmark renders about 12% faster.
 - **Inlined fast paths**: `putWord` and the digits of a number below 10000 are marked
-  `@inline` (suraes 0.7 inlines them at every call; 0.6 ignores the mark), and a number's
+  `@inline` (Suraes 0.7 inlines them at every call; 0.6 ignores the mark), and a number's
   digits are written without a loop. bigtable: about 70 µs a render down to 53 µs.
 - **Escaping reads the text once**: room for the worst case (five bytes a byte) is made
   first, instead of counting the escapes in a pass of their own; a text over 64 KiB is
@@ -50,12 +50,12 @@ by older versions keep working.
 
 ## 0.1.0
 
-First release. Needs suraes 0.6.
+First release. Needs Suraes 0.6.
 
-- **Templates compiled to suraes**: `templates.generate()` turns every template of a folder
+- **Templates compiled to Suraes**: `templates.generate()` turns every template of a folder
   (`.html`, `.htm`, `.svg`, `.xml`, subfolders too) into two functions of one module:
   `page(…) -> String` and `pageTo(&out, …)`, which writes into a buffer. The expressions are
-  suraes, so the compiler checks a template with the rest of the program (a wrong field or
+  Suraes, so the compiler checks a template with the rest of the program (a wrong field or
   type is a compile error), and a render does no parsing. Each line of the generated code
   names the template line it came from. The module is written only when it changed.
 - **Tags**: `{{ expr }}`, `{{ expr | safe }}`, `{% params … %}`, `{% import … %}`,

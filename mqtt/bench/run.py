@@ -20,7 +20,7 @@ OUT = os.environ.get("OUT", os.path.join(HERE, "results.json"))
 VENV_PY = os.environ.get("VENV_PY", os.path.join(HERE, "python", "venv", "bin", "python"))
 
 CLIENTS = {
-    "suraes": [os.path.join(HERE, "suraes/build/mqttbench")],
+    "Suraes": [os.path.join(HERE, "suraes/build/mqttbench")],
     "rumqttc": [os.path.join(HERE, "rust/target/release/mqttbench")],
     "paho.golang" if VERSION == "5" else "paho.mqtt.golang": [os.path.join(HERE, "go/bin/mqttbench")],
     "mqtt.js": ["node", os.path.join(HERE, "node/main.js")],

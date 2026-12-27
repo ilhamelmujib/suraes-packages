@@ -13,16 +13,16 @@
 - The fake provider answers connections side by side (a real browser opens some that it leaves
   silent), can show a page with a link instead of redirecting (`Behavior.page`), and takes any
   address of an app's own for its public client.
-- Works with suraes 0.7.
+- Works with Suraes 0.7.
 - ES256 ID tokens are checked about 15 times faster (ahead of go-oidc), through the `jwt`
   package's prepared EC keys. No change in this package's code.
 - The fields and methods of `OAuthError` and `AuthMethod` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with suraes 0.7. No change in behaviour.
+  `public`. Suraes now refuses the use of a private one from another package, so programs
+  need this version with Suraes 0.7. No change in behaviour.
 
 ## 0.1.0
 
-First release: OAuth 2.0 and OpenID Connect for the client side, in pure suraes on `std` and
+First release: OAuth 2.0 and OpenID Connect for the client side, in pure Suraes on `std` and
 the `jwt` package.
 
 - Authorization code flow with PKCE (`S256`, RFC 7636), `state` and `nonce` from the system's

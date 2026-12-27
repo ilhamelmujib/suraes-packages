@@ -1,8 +1,8 @@
-# app: build and run a suraes UI app
+# app: build and run a Suraes UI app
 
-One command that turns a suraes UI project (a project that depends on the `ui` package and
+One command that turns a Suraes UI project (a project that depends on the `ui` package and
 has a `fun main()` that calls `ui.run`) into an iOS `.app`, an Android APK, a macOS `.app` or a desktop run. It is written
-in suraes and calls the platform's command-line tools (`xcrun`, `codesign`, `aapt2`,
+in Suraes and calls the platform's command-line tools (`xcrun`, `codesign`, `aapt2`,
 `zipalign`, `apksigner`, `adb`). It is meant to become a `suraes app` subcommand.
 
 ## Build the tool once
@@ -106,7 +106,7 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   the disk image; the password is in the Keychain profile, made by the author with `xcrun
   notarytool store-credentials`, never in `suraes.toml` or on the command line. **Not tested**
   with a Developer ID: the build here had none (ad hoc, `spctl` rejected as expected), and
-  notarization, stapling and opening on a Mac that never had suraes need an Apple account.
+  notarization, stapling and opening on a Mac that never had Suraes need an Apple account.
   Measured 22 December 2026: universal binary (`x86_64 arm64`), `plutil -lint` OK, the app
   launched with `/` as its folder read its assets from `Contents/Resources` (the probe file
   named the bundle path), and `hdiutil verify` accepted the 4.1 MB `UDZO` disk image.

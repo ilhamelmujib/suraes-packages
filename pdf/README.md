@@ -16,7 +16,7 @@ pages as it takes. No browser, no C library, no template language.
 suraes add pdf         # or pdf@0.1.0
 ```
 
-Needs suraes 0.7.
+Needs Suraes 0.7.
 
 ## Quick start
 

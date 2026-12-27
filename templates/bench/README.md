@@ -13,7 +13,7 @@ at the end.
 
 The engines:
 
-- **suraes templates**: [suraes/](suraes/), this package; the templates in
+- **Suraes templates**: [suraes/](suraes/), this package; the templates in
   `suraes/templates/` are turned into `suraes/src/views.sur` by `suraes run tools/views.sur`.
 - **templ** v0.3.1118 (Go): [go/](go/), `views.templ`, compiled to Go by `templ generate`.
 - **html/template** (Go 1.27): [go/](go/), the standard library; the templates are parsed once,
@@ -31,7 +31,7 @@ the last render (a check that the engines made the same page).
 (cd go && go run github.com/a-h/templ/cmd/templ@v0.3.1118 generate && go build -o gobench .)
 (cd rust && cargo build --release)
 python3 run.py            # 5 runs each; writes results.json and RESULTS.md
-python3 run.py --runs 1 "suraes templates" teams
+python3 run.py --runs 1 "Suraes templates" teams
 ```
 
 `BENCH_LOCK=/some/dir python3 run.py` waits until it can create that directory and removes

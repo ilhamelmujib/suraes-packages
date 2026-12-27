@@ -4,7 +4,7 @@
 
 `ui.Icon(name, size, color, label)` draws one of 336 icons of our own, in any colour. Every icon
 is built from lines, arcs, circles, soft rectangles and béziers on a 24 by 24 grid, in one visual
-language, and drawn by suraes (`src/icons.sur`, `iconprogram.sur`, `iconstroke.sur`; the drawings
+language, and drawn by Suraes (`src/icons.sur`, `iconprogram.sur`, `iconstroke.sur`; the drawings
 are text in `src/icondata.sur`). No font and no file is read.
 
 - **Styles.** Set `node.style` on the node `Icon` returns to `"soft"` (the line over a light tint

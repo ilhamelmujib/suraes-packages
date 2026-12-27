@@ -1,7 +1,7 @@
 # State in a ui app
 
 How an app made with [`ui`](README.md) keeps what it knows, and where each piece goes. This is
-the standard for apps in suraes: every new project, example and template follows it.
+the standard for apps in Suraes: every new project, example and template follows it.
 
 In a few words: **each screen is MVI** (`Intent` → `reduce` → `State`, and work as an `Effect`), **the layers
 follow Clean Architecture** (`app → feature → domain ← data → core`), and **data that screens share has one
@@ -403,7 +403,7 @@ tests/
 
 Imports go one way: `contract` ← `reducer` ← `store` ← `components` ← `view`. (Modules cannot import each
 other.) A part that has a state of its own is a screen of its own, with its own folder. What two screens
-use belongs to neither. This is the layout of a suraes project
+use belongs to neither. This is the layout of a Suraes project
 ([project-layout.md](https://github.com/ilhamelmujib/suraes/blob/main/docs/project-layout.md)) for screens. The
 examples on this page are in one piece only so that they can be read in one go.
 

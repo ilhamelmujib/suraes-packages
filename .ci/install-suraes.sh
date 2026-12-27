@@ -1,13 +1,13 @@
 #!/bin/sh
-# Puts a suraes compiler in a new folder and prints the folder of its program:
+# Puts a Suraes compiler in a new folder and prints the folder of its program:
 #
 #     sh .ci/install-suraes.sh <folder>
 #
-# The packages are written against suraes `main`, so CI uses a build of it, named by commit in
+# The packages are written against Suraes `main`, so CI uses a build of it, named by commit in
 # `.ci/compiler.txt` and checked against the SHA-256 written there (a change of compiler is a
 # commit that can be read):
 #
-#     commit <commit of suraes>
+#     commit <commit of Suraes>
 #     url https://…/suraes-…-%TARGET%.tar.gz
 #     sha256 x86_64-linux <hash>
 #     sha256 aarch64-macos <hash>
@@ -24,7 +24,7 @@ case "$(uname -s)-$(uname -m)" in
     Linux-aarch64 | Linux-arm64) target=aarch64-linux ;;
     Linux-x86_64) target=x86_64-linux ;;
     MINGW*-x86_64 | MSYS*-x86_64) target=x86_64-windows ;;
-    *) echo "no suraes for $(uname -s) $(uname -m)" >&2; exit 1 ;;
+    *) echo "no Suraes for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 # (the archive for Windows is a .zip)
 ext=tar.gz
@@ -35,14 +35,14 @@ if [ -f .ci/compiler.txt ]; then
     url=$(sed -n 's/^url //p' .ci/compiler.txt | sed "s/%TARGET%/$target/; s/\.tar\.gz$/.$ext/")
     sum=$(sed -n "s/^sha256 $target //p" .ci/compiler.txt)
     [ -n "$url" ] && [ -n "$sum" ] || { echo ".ci/compiler.txt has no build for $target" >&2; exit 1; }
-    echo "suraes main $(sed -n 's/^commit //p' .ci/compiler.txt)" >&2
+    echo "Suraes main $(sed -n 's/^commit //p' .ci/compiler.txt)" >&2
 else
     base=https://github.com/$repo/releases/latest/download
     curl -fsSL --retry 3 "$base/SHA256SUMS" -o "$dir/SHA256SUMS"
     line=$(grep -- "-$target.$ext$" "$dir/SHA256SUMS")
     sum=${line%% *}
     url=$base/${line##* }
-    echo "suraes, the latest release" >&2
+    echo "Suraes, the latest release" >&2
 fi
 curl -fsSL --retry 3 "$url" -o "$dir/suraes.$ext"
 if command -v sha256sum >/dev/null; then

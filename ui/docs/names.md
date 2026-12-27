@@ -239,7 +239,7 @@ Then build the app: the compiler finds the rest.
 - A type and the function that makes one differ only in case in a few places (`Camera`/`camera()`,
   `Signal`/`signal`, `Locale`/`locale()`...): they are older than the rule, and a new one should not join them.
 - No name of `pkg.ui` is the same as a name of the language. The scrolling list is `ListView`
-  and the labelled slider `RangeField`, because `List` and `Range` are types of suraes: a function
+  and the labelled slider `RangeField`, because `List` and `Range` are types of Suraes: a function
   of that name would hide the type in every file that imports it. A new name is checked against
   the built-in types (`List`, `Map`, `Set`, `Range`, `Option`, `Result`, `Error`, `Task`, `Mutex`,
   `Channel`, `Tensor`) before it is given.

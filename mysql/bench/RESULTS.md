@@ -6,15 +6,15 @@ statements (binary protocol), and `LOAD DATA LOCAL INFILE` for the bulk load. Me
 lower is better. Every client has TLS off (`ssl-mode=disabled`), so that the comparison
 is the protocol and the client, not the cipher.
 
-Clients: suraes `pkg.mysql` 0.2.0; C: MariaDB Connector/C 3.3 (Linux) and libmysqlclient 26.7
+Clients: Suraes `pkg.mysql` 0.2.0; C: MariaDB Connector/C 3.3 (Linux) and libmysqlclient 26.7
 (macOS, the one of the server's Homebrew package); Rust: `mysql` crate 26 (sync); Go: go-sql-driver
 1.11; JavaScript: mysql2 3.14.1 on Node 22/24; Python: mysqlclient (C extension).
 
 Workloads (`bench/*/`): point = 20,000 `select ? + 1`; rows = 10 × 100,000 rows read as
-they arrive, the text column without a new string where the library can (suraes
+they arrive, the text column without a new string where the library can (Suraes
 `copyBytesAt` into one reused buffer, C the buffer it binds, Go `sql.RawBytes`, Rust the
 row's value by reference; JavaScript and Python have no such way and make a string); rows-all = the same into structs; rows-named = the same, fields read by
-column name (the text column, as in rows, without a new string where the library can); insert = 10,000 inserts in one transaction; batch = the same 10,000 inserts as 10 × 1,000: suraes pipelines each
+column name (the text column, as in rows, without a new string where the library can); insert = 10,000 inserts in one transaction; batch = the same 10,000 inserts as 10 × 1,000: Suraes pipelines each
 thousand (statements sent while they are added, replies read while they go); the other
 clients have no pipelining for MySQL and take one round trip each (the Rust crate's
 `exec_batch` and Go's prepared statement included); load = 200,000 rows
@@ -29,7 +29,7 @@ batch 75.1, load 128 (Go 128, JavaScript 128), pool-point 258, pool-rows 46.1: t
 except rows-named, a tie with C. The client being the same, the rows differ by 14% between the two
 runs, more than any difference between clients.
 
-| workload | suraes | C | Rust | Go | JavaScript | Python |
+| workload | Suraes | C | Rust | Go | JavaScript | Python |
 |---|---|---|---|---|---|---|
 | point | **344** | 626 | 738 | 662 | 812 | 756 |
 | rows | **102** | 110 | 106 | 123 | 218 | 411 |
@@ -39,7 +39,7 @@ runs, more than any difference between clients.
 | batch | **75.0** | 343 | 403 | 364 | 416 | 428 |
 | load | **129** | 132 | 133 | 136 | **129** | 181 |
 
-| pool workload | suraes | Rust | Go | JavaScript | Python |
+| pool workload | Suraes | Rust | Go | JavaScript | Python |
 |---|---|---|---|---|---|
 | pool-point | **250** | 947 | 292 | 404 | 1664 |
 | pool-rows | **45.5** | 129 | 52.0 | 85.0 | 233 |
@@ -49,7 +49,7 @@ runs, more than any difference between clients.
 Measured under the lock, on a quiet machine (`pmset -g batt`: AC Power). Third macOS run
 of the day; see the note below on the second.
 
-| workload | suraes | C | Rust | Go | JavaScript | Python |
+| workload | Suraes | C | Rust | Go | JavaScript | Python |
 |---|---|---|---|---|---|---|
 | point | **234** | 344 | 344 | 376 | 518 | 379 |
 | rows | **123** | 126 | 124 | 125 | 180 | 313 |
@@ -59,7 +59,7 @@ of the day; see the note below on the second.
 | batch | **62.1** | 215 | 218 | 228 | 272 | 254 |
 | load | 186 | 187 | 186 | **186** | 188 | 242 |
 
-| pool workload | suraes | Rust | Go | JavaScript | Python |
+| pool workload | Suraes | Rust | Go | JavaScript | Python |
 |---|---|---|---|---|---|
 | pool-point | **266** | 591 | 339 | 361 | 942 |
 | pool-rows | 56.7 | 124 | **55.6** | 82.8 | 124 |
@@ -79,13 +79,13 @@ not used above; 3 rounds, no Python: no `mysqlclient` here): point 236 (C 337, R
 rows-all 126 (Go 128), rows-named 122 (C 121), insert 156, batch 65.8, load 209 (C 190, Rust 193, Go 193 and
 Node 193), pool-point 210, pool-rows 41.3 (Go 44.4). `load` came out 8% behind in that run and again at 201
 in a run of 5 rounds, but with the programs taking turns, each running every workload first, 4 runs of the
-suraes program and of the C one gave 187, 198, 202 and 215 ms against 187, 194, 199 and 207: the same
-within the noise of the machine; alone (`ONLY=load`), suraes 182–183 against C's 185–203.
+Suraes program and of the C one gave 187, 198, 202 and 215 ms against 187, 194, 199 and 207: the same
+within the noise of the machine; alone (`ONLY=load`), Suraes 182–183 against C's 185–203.
 
 ## What does not win, and why
 
 - **rows, rows-all, rows-named, load** are level, within 1–3%, with the fastest client on
-  each platform. The published Linux table above has suraes first in all of them (load: a tie with
+  each platform. The published Linux table above has Suraes first in all of them (load: a tie with
   JavaScript at 129); the earlier runs of the same code had the Rust crate 1 ms ahead in rows and 3 ms
   in rows-named and Go tying load, and on macOS C is 1 ms ahead in rows-named and Go 1 ms in rows-all.
   These workloads move 100,000-row results or a file: the server takes about 100 ms of the time,

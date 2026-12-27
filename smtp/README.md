@@ -1,4 +1,4 @@
-<h3 align="center">smtp — an SMTP client in pure suraes</h3>
+<h3 align="center">smtp — an SMTP client in pure Suraes</h3>
 
 <p align="center">
   Messages with HTML, attachments and inline images, STARTTLS and implicit TLS, PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 logins,<br>
@@ -12,7 +12,7 @@
 suraes add smtp               # or smtp@0.2.3
 ```
 
-smtp 0.2 needs suraes 0.4. With suraes 0.3, use smtp 0.1.0:
+smtp 0.2 needs Suraes 0.4. With Suraes 0.3, use smtp 0.1.0:
 `suraes add smtp --git https://github.com/ilhamelmujib/suraes-packages.git --tag smtp-v0.1.0 --dir smtp`.
 
 ## Quick start
@@ -28,8 +28,8 @@ fun main() -> Result[(), Error] {
     m.setFrom("Alice Smith <alice@example.com>")
     m.addTo("Bob <bob@example.org>")
     m.subject = "Welcome"
-    m.text = "Hello Bob,\nwelcome to suraes."
-    m.html = "<p>Hello <b>Bob</b>,<br>welcome to suraes.</p>"
+    m.text = "Hello Bob,\nwelcome to Suraes."
+    m.html = "<p>Hello <b>Bob</b>,<br>welcome to Suraes.</p>"
     m.attach("notes.txt", "the notes".bytes())
 
     let receipt = mail.send(m)?
@@ -45,24 +45,24 @@ More in [examples/](examples/): [send.sur](examples/send.sur), [attachments.sur]
 
 ## Benchmarks
 
-The same workloads in suraes and in the clients most used elsewhere: **go-mail** and **net/smtp** (Go),
+The same workloads in Suraes and in the clients most used elsewhere: **go-mail** and **net/smtp** (Go),
 **lettre** (Rust, blocking and tokio), **nodemailer** (Node) and **smtplib** (Python), all sending to one
 sink server (a small SMTP server in Go that reads each message as fast as the socket gives it and drops
 it, so that the server is never the slowest part). macOS, Apple silicon, 10 cores, a loopback connection.
 Median of 3 runs of a process each, every run the best of 3 rounds. [bench/](bench/) has the programs and
 how to run them; [bench/RESULTS.md](bench/RESULTS.md) the details.
 
-**Where suraes is behind**: turning a message with an attachment into bytes, where lettre is 1.5 times as fast
+**Where Suraes is behind**: turning a message with an attachment into bytes, where lettre is 1.5 times as fast
 (most of the time is a base64 loop that appends byte by byte); the first message of a process (0.47 ms against
 0.36 ms for lettre on tokio, a tie with lettre's blocking transport); the CPU time of a message sent over one
-connection, 3–10% above net/smtp and lettre, because suraes spins on the socket for a few microseconds before it
+connection, 3–10% above net/smtp and lettre, because Suraes spins on the socket for a few microseconds before it
 sleeps (that is also why its throughput there is twice theirs); and the memory of a pool (8 MB against 3 MB
 for lettre). The small message built at 298,000 a second against lettre's 289,000 is a tie: the difference is
 inside the run-to-run spread.
 
 #### Messages per second (higher is better)
 
-| Workload | suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
+| Workload | Suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | one connection, small message | **31,618** | 8,165 | 14,908 | 12,488 | 7,917 | 6,728 | 2,000 |
 | one connection, message with 2 bodies and an attachment | **14,276** | 4,645 | — | 7,077 | 5,972 | 1,893 | 718 |
@@ -72,7 +72,7 @@ inside the run-to-run spread.
 
 #### One message of 10 MB, and the first message (milliseconds, lower is better)
 
-| | suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
+| | Suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | attachment of 10 MB, built and sent | **14.6** | 51.3 | — | 19.9 | 20.3 | 37.8 | 199.3 |
 | connect, first message, in the program | 0.47 | 0.56 | 0.41 | 0.49 | **0.36** | 6.88 | 3.42 |
@@ -80,7 +80,7 @@ inside the run-to-run spread.
 
 #### CPU per message (microseconds of user + system time, lower is better) and peak memory (MB)
 
-| | suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
+| | Suraes | go-mail | net/smtp | lettre (sync) | lettre (tokio) | nodemailer | smtplib |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | CPU, one connection, small | 32.6 | 58.5 | **29.2** | 31.3 | 77.9 | 141.6 | 324.6 |
 | CPU, pool, small | **54.1** | 197.6 | 108.1 | 94.5 | 91.5 | 102.9 | 509.3 |

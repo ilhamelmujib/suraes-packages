@@ -2,7 +2,7 @@
 
 Best of the runs; the server, the client and the files are on one machine.
 
-| Workload | suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
+| Workload | Suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
 |---|---:|---:|---:|---:|
 | start: process start to first PUT+GET (ms, lower is better) | **1.3** | 1.5 | 1.5 | 1.7 |
 | PUT 4 KB, 1 task (ops/s) | **1,692** | 1,612 | 1,613 | 1,475 |
@@ -17,7 +17,7 @@ Best of the runs; the server, the client and the files are on one machine.
 
 CPU is user+sys of the whole process minus its own `startup` run; memory is the peak resident size.
 
-| Workload | suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
+| Workload | Suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
 |---|---:|---:|---:|---:|
 | PUT 4 KB, 1 task | **0.020** | 0.080 | 0.080 | 0.045 |
 | GET 4 KB, 1 task | **0.020** | 0.080 | 0.075 | 0.050 |

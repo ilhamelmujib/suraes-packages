@@ -18,7 +18,7 @@ NODE = os.environ.get("NODE", "node")
 THREADS = 4
 
 SERVERS = {
-    "suraes":   {"cmd": [os.path.join(HERE, "suraes/build/webbench")], "bin": os.path.join(HERE, "suraes/build/webbench")},
+    "Suraes":   {"cmd": [os.path.join(HERE, "suraes/build/webbench")], "bin": os.path.join(HERE, "suraes/build/webbench")},
     "actix":    {"cmd": [os.path.join(HERE, "rust/target/release/actix")], "bin": os.path.join(HERE, "rust/target/release/actix")},
     "axum":     {"cmd": [os.path.join(HERE, "rust/target/release/axum")], "bin": os.path.join(HERE, "rust/target/release/axum")},
     "go-nethttp": {"cmd": [os.path.join(HERE, "go/bin/nethttp")], "bin": os.path.join(HERE, "go/bin/nethttp")},

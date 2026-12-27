@@ -7,7 +7,7 @@
 
 ## 0.3.0
 
-Needs suraes 0.7.
+Needs Suraes 0.7.
 
 - **zstd.** `ProducerConfig(compression="zstd")` writes batches in Zstandard, at
   `zstdLevel` (1 to 4, 3 by default as in the Java client), and a consumer reads them,
@@ -20,7 +20,7 @@ Needs suraes 0.7.
 
 ## 0.2.0
 
-Cleans up what the 0.1.0 package did to work around the 0.5 compiler. Needs suraes 0.6.
+Cleans up what the 0.1.0 package did to work around the 0.5 compiler. Needs Suraes 0.6.
 
 ### Breaking
 
@@ -45,7 +45,7 @@ Cleans up what the 0.1.0 package did to work around the 0.5 compiler. Needs sura
 - **`kafka.header(key, bytes)` is gone**: build the struct, `kafka.Header(key="trace", value=id)`
   (the alias constructs and matches now). `kafka.headerText(key, "text")` stays, it saves the
   `.bytes()`.
-- Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`).
+- Needs Suraes 0.6 (`suraes = ">=0.6, <0.7"`).
 
 ### Changed
 
@@ -67,8 +67,8 @@ Cleans up what the 0.1.0 package did to work around the 0.5 compiler. Needs sura
 
 ## 0.1.0
 
-The first release: a Kafka client in pure suraes, on `std.net` and `std.tls`, with no C
-library. Needs suraes 0.5.
+The first release: a Kafka client in pure Suraes, on `std.net` and `std.tls`, with no C
+library. Needs Suraes 0.5.
 
 - **Protocol**: written from scratch at fixed API versions (Kafka 2.1 and later, checked on
   3.9): ApiVersions, Metadata, Produce, Fetch, ListOffsets, FindCoordinator, JoinGroup,

@@ -1,4 +1,4 @@
-<h3 align="center">mqtt — an MQTT client in pure suraes</h3>
+<h3 align="center">mqtt — an MQTT client in pure Suraes</h3>
 
 <p align="center">
   MQTT 3.1.1 and 5.0 over TCP, TLS and WebSocket: QoS 0, 1 and 2, retained messages, last will,
@@ -12,7 +12,7 @@
 suraes add mqtt               # or mqtt@0.2.3
 ```
 
-mqtt 0.2 needs suraes 0.4. With suraes 0.3, use mqtt 0.1.0:
+mqtt 0.2 needs Suraes 0.4. With Suraes 0.3, use mqtt 0.1.0:
 `suraes add mqtt --git https://github.com/ilhamelmujib/suraes-packages.git --tag mqtt-v0.1.0 --dir mqtt`.
 
 ## Quick start
@@ -43,7 +43,7 @@ More in [examples/](examples/): [pubsub.sur](examples/pubsub.sur), [qos.sur](exa
 ## Benchmarks
 
 <!-- bench:start -->
-The same workloads in suraes and in rumqttc (Rust), paho.mqtt.golang (Go), mqtt.js (Node)
+The same workloads in Suraes and in rumqttc (Rust), paho.mqtt.golang (Go), mqtt.js (Node)
 and paho-mqtt (Python), MQTT 3.1.1 against one rumqttd broker on the same machine (Apple M5,
 macOS, loopback, median of 3 runs, each client in a process of its own). [bench/](bench/)
 has the programs and how to run them; [bench/RESULTS.md](bench/RESULTS.md) every table, with
@@ -51,7 +51,7 @@ CPU time per message and memory.
 
 Messages per second, higher is better:
 
-| Workload | suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
+| Workload | Suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
 |---|---:|---:|---:|---:|---:|
 | publish QoS 0, 16 bytes | **2,438,320** | 799,748 | 108,015 | 1,054,015 | 149,399 |
 | publish QoS 0, 1 KB | **1,710,009** | 709,270 | 103,682 | 974,207 | 152,467 |
@@ -61,7 +61,7 @@ Messages per second, higher is better:
 | publish and receive QoS 1, 16 bytes | 797,133 | **838,513** | did not finish | 223,102 | 15,382 |
 | publish and receive QoS 1, 1 KB | 679,509 | **691,887** | did not finish | 188,238 | 15,731 |
 
-| Other measures (lower is better) | suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
+| Other measures (lower is better) | Suraes | rumqttc | paho.mqtt.golang | mqtt.js | paho-mqtt |
 |---|---:|---:|---:|---:|---:|
 | round trip QoS 1, p99 (µs) | **52.2** | 56.0 | 93.5 | 61.0 | 106.9 |
 | CPU per message, publish QoS 1 (µs) | **0.28** | 2.90 | 33.10 | 4.50 | 49.40 |
@@ -72,7 +72,7 @@ Messages per second, higher is better:
 Where it is behind: rumqttc is 2% to 5% ahead when one client both publishes and receives
 at QoS 1, connects and gets its first acknowledgement in a third of the time, and spends a
 third of the CPU on 1,000 connections; mqtt.js has the lowest median round trip at QoS 0
-(31.5 µs against 35.0). Publishing alone, suraes is 1.8 to 3.2 times the fastest other
+(31.5 µs against 35.0). Publishing alone, Suraes is 1.8 to 3.2 times the fastest other
 client, at under a third of its CPU per message.
 <!-- bench:end -->
 

@@ -6,7 +6,7 @@ The service finds the passages of the documents that are relevant to a question,
 
 Packages used: [`web`](../../web), [`openai`](../../openai), and [`postgres`](../../postgres) with pgvector.
 
-- Needs **suraes 0.4 or newer**.
+- Needs **Suraes 0.4 or newer**.
 - **Runs offline without an API key.** The default mode uses a fake model and an in-memory store.
 - For learning and demos, **not** for production data: there is no authentication, and anyone can add documents.
 

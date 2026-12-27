@@ -16,7 +16,7 @@ import json, os, re, shutil, signal, statistics, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = os.environ.get("BENCH_PYTHON", sys.executable)
 CLIENTS = {
-    "suraes pgvector": [os.path.join(HERE, "suraes", "build", "pgvbench")],
+    "Suraes pgvector": [os.path.join(HERE, "suraes", "build", "pgvbench")],
     "pgvector-go (pgx)": [os.path.join(HERE, "go", "gobench")],
     "pgvector-rust (tokio-postgres)": [os.path.join(HERE, "rust", "target", "release", "pgvbench")],
 }
@@ -65,7 +65,7 @@ def main():
     try:
         env = dict(os.environ, PG_URL=os.environ.get("PG_URL", "postgres://postgres:vec@127.0.0.1:15500/vec"))
         if "--no-setup" not in sys.argv:
-            subprocess.run(CLIENTS["suraes pgvector"] + ["setup"], env=env, check=True, capture_output=True)
+            subprocess.run(CLIENTS["Suraes pgvector"] + ["setup"], env=env, check=True, capture_output=True)
         out = {}
         checks = {}
         for name, cmd in CLIENTS.items():

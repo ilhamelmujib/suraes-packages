@@ -25,7 +25,7 @@ The clients, each with its defaults and only a size limit:
 - **quick_cache** (Rust, 0.6.24): `sync::Cache::new(n)`. A CLOCK-Pro variant over shards,
   each behind a read-write lock. This package copies its policy.
 - **moka** (Rust, 0.12.16, `sync`): `Cache::new(n)`. Caffeine's design.
-- **suraes cache**: `cache.create[Int, Int](capacity=n)`: 64 shards, stats off.
+- **Suraes cache**: `cache.create[Int, Int](capacity=n)`: 64 shards, stats off.
 
 ## Running
 

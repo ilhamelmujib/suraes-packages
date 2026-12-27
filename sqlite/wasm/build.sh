@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds sqlite3.o: SQLite's amalgamation and vfs.c and libc.c as ONE relocatable WebAssembly object
-# (wasm32, no libc linked in: malloc, memcpy, open, read... come from the suraes runtime when a program
+# (wasm32, no libc linked in: malloc, memcpy, open, read... come from the Suraes runtime when a program
 # is built with `suraes build --target wasm32-wasi --link sqlite3.o`, see the README, "In a browser").
 #
 #   sh build.sh [WASI_SDK_DIR]      -> sqlite3.o next to this script

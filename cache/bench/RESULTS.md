@@ -4,7 +4,7 @@ Best of the runs, each client in a process of its own, `Int` keys and values. 8 
 
 ## Throughput (million operations a second)
 
-| | suraes cache | otter v2 (Go) | quick_cache (Rust) | moka (Rust) |
+| | Suraes cache | otter v2 (Go) | quick_cache (Rust) | moka (Rust) |
 |---|---:|---:|---:|---:|
 | read, 1 task (M ops/s) | 81.4 | 57.2 | **184.5** | 17.9 |
 | read, 8 tasks (M ops/s) | 84.8 | **213.4** | 65.5 | 6.2 |
@@ -18,7 +18,7 @@ Best of the runs, each client in a process of its own, `Int` keys and values. 8 
 
 The replay of 4,000,000 Zipf (s = 0.99) keys over 1,000,000; on a miss the key is set.
 
-| | suraes cache | otter v2 (Go) | quick_cache (Rust) | moka (Rust) |
+| | Suraes cache | otter v2 (Go) | quick_cache (Rust) | moka (Rust) |
 |---|---:|---:|---:|---:|
 | 10,000 entries | 64.89 | 62.86 | **64.90** | 63.97 |
 | 100,000 entries | 79.01 | 78.07 | **79.04** | 78.85 |
@@ -27,7 +27,7 @@ The replay of 4,000,000 Zipf (s = 0.99) keys over 1,000,000; on a miss the key i
 
 CPU is user+sys of the whole process (loading the keys included) over the operations; memory is its peak resident size.
 
-| | suraes cache | otter v2 (Go) | quick_cache (Rust) | moka (Rust) |
+| | Suraes cache | otter v2 (Go) | quick_cache (Rust) | moka (Rust) |
 |---|---:|---:|---:|---:|
 | read1 | 13.0 | 25.5 | **5.5** | 56.5 |
 | read8 | 41.9 | **41.2** | 120.6 | 1,274.1 |

@@ -2,25 +2,25 @@
 
 ## 0.2.3
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 
 ## 0.2.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.2.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- Base64 (`mqtt/b64`, the WebSocket handshake keys) and the `%xx` decoding of user and password in broker addresses now use `std.base64` and `std.url` (suraes 0.4) instead of the package's own copies. Same results for valid input (`b64.decode` is now stricter only on malformed text: a length of 4k+1 or non-zero spare bits give nil).
+- Base64 (`mqtt/b64`, the WebSocket handshake keys) and the `%xx` decoding of user and password in broker addresses now use `std.base64` and `std.url` (Suraes 0.4) instead of the package's own copies. Same results for valid input (`b64.decode` is now stricter only on malformed text: a length of 4k+1 or non-zero spare bits give nil).
 
 ## 0.1.0
 
-The first release: an MQTT client in pure suraes, on `std.net` and `std.tls`, with no C
+The first release: an MQTT client in pure Suraes, on `std.net` and `std.tls`, with no C
 library.
 
 - **Protocols**: MQTT 3.1.1 and 5.0, over TCP, TLS (`mqtts://`, system or custom roots,

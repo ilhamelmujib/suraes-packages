@@ -14,9 +14,9 @@
 
 ## 0.5.0
 
-Needs suraes 0.6.
+Needs Suraes 0.6.
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - **`req.route`**: the route that answered, as it was written (`/users/:id`), for a middleware
   that counts requests by route.
 - **Bodies are read on demand.** A body over 64 KB is read when the handler asks for it, after
@@ -38,7 +38,7 @@ Needs suraes 0.6.
 
 ## 0.4.0
 
-Needs suraes 0.6 (`Conn.peerAddress()`).
+Needs Suraes 0.6 (`Conn.peerAddress()`).
 
 - `req.ip()`: the client's IP address. It is the connection's, unless the request comes
   from one of `app.trustedProxies` (addresses, ranges such as `10.0.0.0/8`, `loopback`,
@@ -49,7 +49,7 @@ Needs suraes 0.6 (`Conn.peerAddress()`).
 
 ## 0.3.0
 
-Needs suraes 0.5.
+Needs Suraes 0.5.
 
 - `web.accessLog()`: a middleware that logs each request with `std.log` (`method`, `path`,
   `status`, `ms`, and `requestId`; `warn` for a status of 500 or more).
@@ -58,9 +58,9 @@ Needs suraes 0.5.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- `codec.percentEncode` and `codec.percentDecode` now call `std.url` (`lenient=true`, so a `%` without two hex digits is still kept as is); about 1.6x faster on typical path and query values. Needs suraes 0.4. One difference: an escape at the very end of the text (`a%41`) is now decoded; before, it was left as `%41`.
+- `codec.percentEncode` and `codec.percentDecode` now call `std.url` (`lenient=true`, so a `%` without two hex digits is still kept as is); about 1.6x faster on typical path and query values. Needs Suraes 0.4. One difference: an escape at the very end of the text (`a%41`) is now decoded; before, it was left as `%41`.
 
 ## 0.1.0
 

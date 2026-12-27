@@ -3,8 +3,8 @@
 ## Unreleased
 
 - The fields and methods of `Value` that programs use are marked
-  `public`. suraes now refuses the use of a private one from another package, so programs
-  need this version with the next suraes. No change in behaviour.
+  `public`. Suraes now refuses the use of a private one from another package, so programs
+  need this version with the next Suraes. No change in behaviour.
 
 ## 0.1.0
 

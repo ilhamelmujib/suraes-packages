@@ -1,13 +1,13 @@
 # components: ready-made components in `ui`
 
 **Ready-to-use, styled components for `ui`.** Buttons, inputs, alerts, tabs, menus, dialogs,
-price tables, sign-in screens, carts: written in suraes, themed in light and dark, drawn by `ui`
+price tables, sign-in screens, carts: written in Suraes, themed in light and dark, drawn by `ui`
 on iOS, Android and macOS from one codebase.
 
 Web developers get this from a CSS framework. Flutter, Kotlin Multiplatform with Compose and
 React Native come with a handful of Material-styled widgets, or a clone of one web kit, and
 nothing in between: no stat tile, alert, description list or settings row, no sign-in or pricing
-block, no theme you can define from one colour. `ui` gives suraes the parts (layout, text,
+block, no theme you can define from one colour. `ui` gives Suraes the parts (layout, text,
 fields, lists, charts); the components give them a design.
 
 ```suraes

@@ -2,21 +2,21 @@
 
 ## 0.2.3
 
-- Works with suraes 0.7 too (`suraes = ">=0.4, <0.8"`). No change in the code.
+- Works with Suraes 0.7 too (`suraes = ">=0.4, <0.8"`). No change in the code.
 
 ## 0.2.2
 
-- Works with suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
+- Works with Suraes 0.6 too (`suraes = ">=0.4, <0.7"`). No change in the code.
 
 ## 0.2.1
 
-- Works with suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
+- Works with Suraes 0.5 too (`suraes = ">=0.4, <0.6"`). No change in the code.
 
 ## 0.2.0
 
-Needs suraes 0.4.
+Needs Suraes 0.4.
 
-- `quote` now calls `std.url.percentEncode`. Needs suraes 0.4. No behaviour difference.
+- `quote` now calls `std.url.percentEncode`. Needs Suraes 0.4. No behaviour difference.
 
 ## 0.1.0
 

@@ -1,6 +1,6 @@
 /* The file system of SQLite in a WebAssembly program: one VFS, written for a single process
    with a single thread that has files that last (the page's storage, see ui/web/README.md).
-   It uses only the calls the suraes runtime for wasm32-wasi provides: open, close, read, write,
+   It uses only the calls the Suraes runtime for wasm32-wasi provides: open, close, read, write,
    lseek, ftruncate, fsync, unlink, access, clock_gettime, nanosleep, getentropy.
 
    Locks are kept in the process only (the table `inodes`: who holds what on each file, so that

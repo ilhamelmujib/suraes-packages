@@ -1,12 +1,12 @@
 # Benchmarks
 
-The same workloads in suraes (this package), and in the clients most used elsewhere:
+The same workloads in Suraes (this package), and in the clients most used elsewhere:
 **go-mail** (`wneessen/go-mail`) and **net/smtp** (Go), **lettre** (Rust, the blocking
 transport and the tokio one), **nodemailer** (Node) and **smtplib** with the `email`
 package (Python), all sending to the same sink: [sink/](sink/) is a small SMTP server in
 Go that reads each message as fast as the socket gives it and throws it away, so that the
 server is never the slowest part. It offers `PIPELINING`, `8BITMIME`, `SIZE` and
-`ENHANCEDSTATUSCODES` (not `CHUNKING`: only suraes would use it; `-chunking` turns it on),
+`ENHANCEDSTATUSCODES` (not `CHUNKING`: only Suraes would use it; `-chunking` turns it on),
 no TLS and no login.
 
 Each program prints one line per workload: its name and the best of `ROUNDS` (3) runs, in
@@ -28,7 +28,7 @@ The clients are used as they are meant to be: each has the message API it comes 
 (`net/smtp` has none: its messages are written by hand, so it is left out of the rows
 that build messages and of `seq_rich` and `large`); the pool is the one the library has
 (lettre's `PoolConfig`, nodemailer's `pool: true`), or a channel of connections (go-mail,
-net/smtp, smtplib have none); every client says `EHLO localhost`. suraes uses an
+net/smtp, smtplib have none); every client says `EHLO localhost`. Suraes uses an
 `Encoder` for the build rows, which is what a `Client` does with the messages it sends
 (random bytes for the ids are taken from the system once for many messages).
 

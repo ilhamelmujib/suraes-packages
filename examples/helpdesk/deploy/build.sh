@@ -1,11 +1,11 @@
 #!/bin/sh
-# Makes the Linux object files the image links (deploy/Dockerfile): suraes compiles for
+# Makes the Linux object files the image links (deploy/Dockerfile): Suraes compiles for
 # Linux on any machine, and the image's first stage links them with its C compiler.
 #
 #     sh deploy/build.sh            # for the CPU of the Docker host
 #     sh deploy/build.sh x86_64     # or aarch64
 #
-# When suraes ships for Linux, the image can compile in a stage of its own instead.
+# When Suraes ships for Linux, the image can compile in a stage of its own instead.
 set -eu
 cd "$(dirname "$0")/.."
 SURAES=${SURAES:-suraes}

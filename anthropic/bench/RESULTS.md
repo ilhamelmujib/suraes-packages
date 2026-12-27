@@ -2,9 +2,9 @@
 
 Best of the runs; the mock server, the client and its process are on one machine (Apple M5, macOS, loopback).
 
-Versions: suraes 0.6.0; anthropic-sdk-go v2.25.0 (go1.27.5); anthropic 0.3.0 (Rust, cargo 1.98.1, tokio); anthropic 2.23.0 (Python 3.15.3, httpx2); @anthropic-ai/sdk 1.23.0 (Node 24.22.1).
+Versions: Suraes 0.6.0; anthropic-sdk-go v2.25.0 (go1.27.5); anthropic 0.3.0 (Rust, cargo 1.98.1, tokio); anthropic 2.23.0 (Python 3.15.3, httpx2); @anthropic-ai/sdk 1.23.0 (Node 24.22.1).
 
-| Workload | suraes | anthropic-sdk-go | anthropic (Rust) | anthropic-python (sync) | anthropic-python (async) | anthropic-sdk-typescript |
+| Workload | Suraes | anthropic-sdk-go | anthropic (Rust) | anthropic-python (sync) | anthropic-python (async) | anthropic-sdk-typescript |
 |---|---:|---:|---:|---:|---:|---:|
 | start: process start to exit after one message (ms, lower is better) | **3.1** | 5.4 | 6.0 | 582 | 586 | 83.5 |
 | message request, 1 at a time (requests/s) | **32,751** | 18,429 | 27,358 | 2,937 | 2,418 | 7,231 |
@@ -16,7 +16,7 @@ Versions: suraes 0.6.0; anthropic-sdk-go v2.25.0 (go1.27.5); anthropic 0.3.0 (Ru
 
 ## Latency of a message request, 1 at a time and 64 at a time (µs)
 
-| | suraes | anthropic-sdk-go | anthropic (Rust) | anthropic-python (sync) | anthropic-python (async) | anthropic-sdk-typescript |
+| | Suraes | anthropic-sdk-go | anthropic (Rust) | anthropic-python (sync) | anthropic-python (async) | anthropic-sdk-typescript |
 |---|---:|---:|---:|---:|---:|---:|
 | p50, 1 at a time | **30.0** | 51.0 | 36.0 | 338 | 406 | 101 |
 | p99, 1 at a time | **42.0** | 144 | 58.0 | 373 | 459 | 641 |
@@ -27,7 +27,7 @@ Versions: suraes 0.6.0; anthropic-sdk-go v2.25.0 (go1.27.5); anthropic 0.3.0 (Ru
 
 CPU is user+sys of the whole process minus its own `startup` run, per request or event; memory is the peak resident size.
 
-| Workload | suraes | anthropic-sdk-go | anthropic (Rust) | anthropic-python (sync) | anthropic-python (async) | anthropic-sdk-typescript |
+| Workload | Suraes | anthropic-sdk-go | anthropic (Rust) | anthropic-python (sync) | anthropic-python (async) | anthropic-sdk-typescript |
 |---|---:|---:|---:|---:|---:|---:|
 | message request, 1 at a time | **0.0100** | 0.0550 | 0.0150 | 0.2950 | 0.3600 | 0.2000 |
 | message request, 64 at a time | **0.0288** | 0.1237 | 0.0488 | 0.4263 | 0.3663 | 0.1313 |

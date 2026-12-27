@@ -1,6 +1,6 @@
 # Benchmarks
 
-The same workloads in suraes (this package), Python (`huggingface_hub`), and Rust (the `hf-hub`
+The same workloads in Suraes (this package), Python (`huggingface_hub`), and Rust (the `hf-hub`
 crate). Every run is a new process with its own `HF_HOME` in a scratch folder (the real cache is
 never touched) and no token. `run.py` times it from outside with `/usr/bin/time -l`: wall time,
 CPU time (user + system) and the peak resident set; clients run in turns, so a slow minute of the
@@ -18,8 +18,8 @@ The clients:
 
 | Client | What runs |
 |---|---|
-| suraes | `suraes/`, this package (`verify=true`, 8 connections for a file of 32 MB or more) |
-| suraes (no verify) | the same with `HFBENCH_VERIFY=0`: no SHA-256, as the others do |
+| Suraes | `suraes/`, this package (`verify=true`, 8 connections for a file of 32 MB or more) |
+| Suraes (no verify) | the same with `HFBENCH_VERIFY=0`: no SHA-256, as the others do |
 | python | `huggingface_hub` 2.8 with its default downloader (`hf_xet` for Xet files) |
 | python (no xet) | `HF_HUB_DISABLE_XET=1`: one connection over plain HTTPS |
 | python (xet, high-perf) | `HF_XET_HIGH_PERFORMANCE=1`: `hf_xet` using all the machine's bandwidth and cores (`hf_transfer`, which it replaces, is ignored by `huggingface_hub` 2.x) |

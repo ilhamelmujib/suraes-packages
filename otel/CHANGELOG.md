@@ -2,13 +2,13 @@
 
 ## 0.1.1
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 - `shutdown` returns when the background task has ended, not a moment before, so a program (or a
   test that counts its memory) finds nothing of it still running.
 
 ## 0.1.0
 
-The first release. Needs suraes 0.6 (`suraes = ">=0.6, <0.7"`).
+The first release. Needs Suraes 0.6 (`suraes = ">=0.6, <0.7"`).
 
 - **Tracing.** `TracerProvider`, `Tracer`, `Span`: attributes, events, links, status, span kinds,
   updating the name, explicit start and end times; parent and child spans by context; limits of

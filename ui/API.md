@@ -26,7 +26,7 @@ it is used.
 Still open: the owner has not read and accepted this list; each public function is meant to have
 one runnable example (on 22 December 2026 `suraes doc src --check` reports 515 documentation
 problems, mostly missing documentation on the constants of `ucd.sur` and `webptables.sur`); and
-nobody who has never used suraes has built a three-screen app from the documentation alone.
+nobody who has never used Suraes has built a three-screen app from the documentation alone.
 
 
 ## Public functions

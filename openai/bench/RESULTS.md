@@ -2,7 +2,7 @@
 
 Best of the runs; the mock server, the client and its process are on one machine (loopback).
 
-| Workload | suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-python (async) | openai-node |
+| Workload | Suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-python (async) | openai-node |
 |---|---:|---:|---:|---:|---:|---:|
 | start: process start to first answer (ms, lower is better) | **0.0** | **0.0** | **0.0** | 260 | 270 | 60.0 |
 | chat request, 1 at a time (requests/s) | 30,092 | 18,458 | **31,246** | 2,410 | 2,048 | 8,146 |
@@ -14,7 +14,7 @@ Best of the runs; the mock server, the client and its process are on one machine
 
 ## Latency of a chat request, 1 at a time and 64 at a time (µs)
 
-| | suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-python (async) | openai-node |
+| | Suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-python (async) | openai-node |
 |---|---:|---:|---:|---:|---:|---:|
 | p50, 1 at a time | 32.0 | 52.0 | **31.0** | 408 | 475 | 94.0 |
 | p99, 1 at a time | **43.0** | 139 | 46.0 | 464 | 527 | 562 |
@@ -25,7 +25,7 @@ Best of the runs; the mock server, the client and its process are on one machine
 
 CPU is user+sys of the whole process minus its own `startup` run, per request (per answer for embeddings); memory is the peak resident size.
 
-| Workload | suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-python (async) | openai-node |
+| Workload | Suraes | openai-go | async-openai (Rust) | openai-python (sync) | openai-python (async) | openai-node |
 |---|---:|---:|---:|---:|---:|---:|
 | chat request, 1 at a time | **0.0150** | 0.0550 | **0.0150** | 0.3650 | 0.4300 | 0.1800 |
 | chat request, 64 at a time | 0.0363 | 0.1137 | **0.0350** | 0.5088 | 0.4550 | 0.1188 |

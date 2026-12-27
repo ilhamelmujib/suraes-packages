@@ -12,18 +12,18 @@
 adaptive thinking, prompt caching, citations and server-side fallbacks. It also has a
 tool-calling loop, token counting, models and message batches. Retries follow
 `x-should-retry` and `retry-after`, and tasks share a pool of keep-alive connections. It is
-pure suraes over `std.net` and `std.tls`: no libcurl, no OpenSSL, no SDK. It pairs with the
+pure Suraes over `std.net` and `std.tls`: no libcurl, no OpenSSL, no SDK. It pairs with the
 [`mcp`](../mcp/) package, whose tools can become tools of a model.
 
 ## Benchmarks
 
-The same workloads in suraes and in Anthropic's official SDKs for Go, Rust, Python and
+The same workloads in Suraes and in Anthropic's official SDKs for Go, Rust, Python and
 TypeScript (Node), against one mock Claude API server on the same machine (Apple M5, macOS,
 loopback, best of the runs, each client in a process of its own). The mock answers from
 memory, so what is measured is the client. [bench/](bench/) has the programs and how to run
 them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with CPU time per request.
 
-| Workload | suraes | Go | Rust | Python (sync) | TypeScript |
+| Workload | Suraes | Go | Rust | Python (sync) | TypeScript |
 |---|---:|---:|---:|---:|---:|
 | message request, 1 at a time (requests/s) | **32,751** | 18,429 | 27,358 | 2,937 | 7,231 |
 | message request, 64 at a time (requests/s) | 122,050 | 42,989 | **122,504** | 2,788 | 12,490 |
@@ -39,7 +39,7 @@ Where it is behind: the Rust SDK parses streams 2.7× faster, joins streamed too
 faster and reads batch results 2.7× faster, with less CPU per event. The TypeScript SDK is
 also 16% faster on the text stream and 8% faster on batch results. With 64 requests at a
 time the Rust SDK is level (0.4% more requests/s) and has a lower p99 (1.46 ms against 1.70).
-suraes is ahead on single requests, their p99, the time to the first token, start-up and
+Suraes is ahead on single requests, their p99, the time to the first token, start-up and
 memory, and ahead of the Go and Python SDKs everywhere.
 
 ## Install
@@ -48,7 +48,7 @@ memory, and ahead of the Go and Python SDKs everywhere.
 suraes add anthropic               # or anthropic@0.1.1
 ```
 
-anthropic 0.1 needs suraes 0.6.
+anthropic 0.1 needs Suraes 0.6.
 
 To get credentials, sign in with `ant auth login` (the `ant` CLI), or create an API key in the
 Claude Console and set `ANTHROPIC_API_KEY`. This version does not read the profiles that

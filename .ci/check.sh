@@ -7,7 +7,7 @@
 # (`suraes test`; tests that need a server read its address from the environment, as
 # REDIS_ADDR and PG_URL), the README starts with its `suraes add` line, and every example builds
 # from a new project that adds the package (as a user would).
-# A package whose `suraes = ">=…"` is newer than this suraes is skipped with a note, not failed.
+# A package whose `suraes = ">=…"` is newer than this Suraes is skipped with a note, not failed.
 #
 # SHARD=2/3 checks the second of three parts of the packages; EXCEPT="ui web" leaves some out.
 # LIMIT is the seconds a package's tests may take (default 900, where there is `timeout`).
@@ -56,19 +56,19 @@ for pkg in "$@"; do
         [ -f "$dir/$f" ] || { echo "$pkg: $f is missing"; failed=1; }
     done
     grep -q "^name = \"$pkg\"" "$dir/suraes.toml" || { echo "$pkg: [package] name is not \"$pkg\""; failed=1; }
-    # the suraes versions it was checked with: `>=0.4, <0.5`; only `>=0.3` may leave out
-    # the bound, since suraes 0.3 cannot read one
+    # the Suraes versions it was checked with: `>=0.4, <0.5`; only `>=0.3` may leave out
+    # the bound, since Suraes 0.3 cannot read one
     if ! grep -q '^suraes = ">=[0-9.]*, <[0-9.]*"$' "$dir/suraes.toml" &&
         ! grep -q '^suraes = ">=0\.3"$' "$dir/suraes.toml"; then
-        echo "$pkg: suraes.toml must say which suraes versions it was checked with (suraes = \">=0.4, <0.5\")"
+        echo "$pkg: suraes.toml must say which Suraes versions it was checked with (suraes = \">=0.4, <0.5\")"
         failed=1
     fi
     if grep -q '^suraes = ">=0\.3[.0-9]*, ' "$dir/suraes.toml"; then
-        echo "$pkg: suraes 0.3 cannot read \`<\` in suraes = \"…\": write \">=0.3\", or \">=0.4, <0.5\""
+        echo "$pkg: Suraes 0.3 cannot read \`<\` in suraes = \"…\": write \">=0.3\", or \">=0.4, <0.5\""
         failed=1
     fi
     grep -q "suraes add $pkg " "$dir/README.md" || { echo "$pkg: README.md has no \`suraes add $pkg …\` line"; failed=1; }
-    newer=$(cd "$dir" && "$SURAES" check src/lib.sur 2>&1 | grep -m1 "needs suraes") || true
+    newer=$(cd "$dir" && "$SURAES" check src/lib.sur 2>&1 | grep -m1 "needs [Ss]uraes") || true
     if [ -n "$newer" ]; then
         echo "skip  $pkg: ${newer#error: }"
         continue

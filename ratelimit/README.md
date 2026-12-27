@@ -15,7 +15,7 @@ In memory, or in [Redis](../redis/) for all servers together, and as middleware 
 suraes add ratelimit            # or ratelimit@0.1.0
 ```
 
-Needs suraes 0.7. The Redis part was checked with Redis 7 and 8, the middleware needs `web`.
+Needs Suraes 0.7. The Redis part was checked with Redis 7 and 8, the middleware needs `web`.
 
 ## Quick start
 

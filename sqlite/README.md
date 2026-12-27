@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-dark.svg?v=3">
-  <img alt="suraes + SQLite" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-dark.svg?v=4">
+  <img alt="Suraes + SQLite" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -13,11 +13,11 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-<h3 align="center">SQLite for suraes, with nothing to install at build time.</h3>
+<h3 align="center">SQLite for Suraes, with nothing to install at build time.</h3>
 
 <p align="center">
   Rows into your structs, prepared statements kept for you, transactions with savepoints, migrations,<br>
-  functions written in suraes, backups, and a pool for tasks. It loads the system's <code>libsqlite3</code><br>
+  functions written in Suraes, backups, and a pool for tasks. It loads the system's <code>libsqlite3</code><br>
   with <code>dlopen</code>: no header, no development package, no linking.
 </p>
 
@@ -36,8 +36,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-dark.svg?v=5">
-  <img alt="pkg.sqlite against the fastest other client in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-light.svg?v=5" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-dark.svg?v=6">
+  <img alt="pkg.sqlite against the fastest other client in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-light.svg?v=6" width="100%">
 </picture>
 </p>
 
@@ -50,7 +50,7 @@ points this package at it), so the differences are the bindings'; better-sqlite3
 modernc (3.54.1) carry their own. Median of 7 runs that took turns; milliseconds, lower is
 better; the checksums of every workload agree between clients.
 
-| Workload | suraes | C<br><sub>raw API</sub> | Rust<br><sub>rusqlite</sub> | Go<br><sub>mattn</sub> | JavaScript<br><sub>better-sqlite3</sub> | Python<br><sub>sqlite3</sub> | Go<br><sub>modernc</sub> |
+| Workload | Suraes | C<br><sub>raw API</sub> | Rust<br><sub>rusqlite</sub> | Go<br><sub>mattn</sub> | JavaScript<br><sub>better-sqlite3</sub> | Python<br><sub>sqlite3</sub> | Go<br><sub>modernc</sub> |
 |---|---|---|---|---|---|---|---|
 | point: 100,000 lookups by key, prepared | 45.7 | **40.3** | 48.2 | 110 | 69.1 | — | 130 |
 | point-sql: the same, SQL on each call | **48.6** | — | 48.8 | — | — | 109 | — |
@@ -63,9 +63,9 @@ better; the checksums of every workload agree between clients.
 | open: 2,000 opens, one read each | 68.5 | 67.4 | 69.9 | 94.5 | 75.0 | 76.6 | 93.3 |
 | concurrent: 8 readers × 25,000 lookups | **250** | 551 | 555 | 664 | 355 | 9900 | 652 |
 
-**prepared** is a statement prepared once and driven by hand (suraes: `db.prepare(sql)`, a
+**prepared** is a statement prepared once and driven by hand (Suraes: `db.prepare(sql)`, a
 `Statement`); **SQL on each call** passes the SQL every time and lets the connection's cache find
-the statement (suraes `queryRow` and `execute`, rusqlite `prepare_cached`, Python `execute`, which
+the statement (Suraes `queryRow` and `execute`, rusqlite `prepare_cached`, Python `execute`, which
 has no other way). The other rows are `executeMany`, `queryEach`, `queryAs` and a `Pool`; the
 batch row compares with Python's `executemany`, the only other bulk helper here.
 
@@ -73,11 +73,11 @@ What this shows:
 
 - **First, or level, against every client but the raw C API**, in every workload but `open`, where
   rusqlite's bundled SQLite 3.50.2 (63.6 ms) opens files faster than 3.55 does for every client (C: 67.4;
-  on that same build suraes and rusqlite tie, 69.0 and 69.0). Rows into structs are 1.8× as fast as
+  on that same build Suraes and rusqlite tie, 69.0 and 69.0). Rows into structs are 1.8× as fast as
   rusqlite, scans 1.8×, inserts by SQL 1.1×, prepared inserts and lookups 1.05–1.07×; `point-sql` and
   `aggregate` are ties (SQLite alone in `aggregate`: 153–160 ms in every client but modernc's 337).
 - **The raw C API is faster in the loops that call it per value:** a prepared lookup takes 1.13× as long
-  in suraes, an insert 1.05×, a scan 1.09×, structs 1.2×, `open` 1.02×. Each call into C goes through a
+  in Suraes, an insert 1.05×, a scan 1.09×, structs 1.2×, `open` 1.02×. Each call into C goes through a
   guard that the language puts around it, an accessor hands its `Result` back in memory, the row is
   reference-counted for the closure, and a `String` is an allocation where C reads bytes in place
   (`structs`); more than half of a scan is `sqlite3VdbeExec`, which is the same code in both. The values of
@@ -88,7 +88,7 @@ What this shows:
   time (260 ms against 255), and this package with `mmapSize=0` takes the same time as C without it (596 and 598).
   better-sqlite3's 355 ms is its SQLite build (a 16 MB page cache); on that build the same pool reads in
   211 ms against its 369 (see [bench/RESULTS.md](bench/RESULTS.md)).
-- **Go, JavaScript and Python** take 1.5–9× as long as suraes on lookups, inserts, scans and structs
+- **Go, JavaScript and Python** take 1.5–9× as long as Suraes on lookups, inserts, scans and structs
   (cgo and the interpreters cost more per call than SQLite does per row); opening a database takes
   1.1–1.4× as long, and the pool of Go 2.7×.
 - **Two runs of one program differ by 5 to 10% on this shared machine**, more than some of the gaps above
@@ -99,10 +99,10 @@ What this shows:
 <details>
 <summary><b>With the system's SQLite (macOS 3.51.0)</b></summary>
 
-The same suraes program and the C one against `/usr/lib/libsqlite3.dylib`, which is what
+The same Suraes program and the C one against `/usr/lib/libsqlite3.dylib`, which is what
 `sqlite.open()` loads without a setting. Median of 7 runs:
 
-| Workload | suraes | C |
+| Workload | Suraes | C |
 |---|---|---|
 | point, prepared | 47.2 | **45.6** |
 | point-sql | **51.7** | — |
@@ -120,7 +120,7 @@ hook on each step, which is the same for every client and hides some of the diff
 
 </details>
 
-To run them: `sh bench/run-macos.sh` (needs suraes, a C compiler, cargo, go, node, python3 and
+To run them: `sh bench/run-macos.sh` (needs Suraes, a C compiler, cargo, go, node, python3 and
 Homebrew's `sqlite`); the method and the other tables are in [bench/RESULTS.md](bench/RESULTS.md).
 
 
@@ -130,10 +130,10 @@ Homebrew's `sqlite`); the method and the other tables are in [bench/RESULTS.md](
 suraes add sqlite            # or sqlite@0.5.0
 ```
 
-With suraes 0.3, which cannot add by name yet:
+With Suraes 0.3, which cannot add by name yet:
 `suraes add sqlite --git https://github.com/ilhamelmujib/suraes-packages.git --tag sqlite-v0.2.0 --dir sqlite`.
 
-sqlite 0.5 needs suraes 0.7; with suraes 0.6 use sqlite 0.4.0.
+sqlite 0.5 needs Suraes 0.7; with Suraes 0.6 use sqlite 0.4.0.
 
 The package needs a `libsqlite3` **at run time**, not to build: macOS and iOS have one
 (`/usr/lib/libsqlite3.dylib`); on Linux install it (`apt install libsqlite3-0`,
@@ -167,7 +167,7 @@ fun main() -> Result[(), Error] {
 
 `sqlite.open()` with no argument is a private database in memory. The `examples/` folder
 has a to-do list (`todo.sur`), a bulk load (`bulk.sur`), tasks sharing a pool
-(`workers.sur`), and a function written in suraes (`functions.sur`).
+(`workers.sur`), and a function written in Suraes (`functions.sur`).
 
 ## What it does
 
@@ -190,7 +190,7 @@ has a to-do list (`todo.sur`), a bulk load (`bulk.sur`), tasks sharing a pool
   `err` rolls back; `executeMany` runs one statement for many rows in one transaction.
 - **Migrations:** files (`001_create_users.up.sql` / `.down.sql`) or lists in the program,
   checksummed, each under the write lock, `-- no transaction` for `VACUUM` and friends.
-- **Functions** written in suraes, called from SQL; **backups**, **blobs** read and written
+- **Functions** written in Suraes, called from SQL; **backups**, **blobs** read and written
   in pieces, **WAL** and **checkpoints**, a **query log**.
 - **A pool:** one connection that writes, several that read, shared by tasks.
 - **Errors** as an enum with SQLite's extended codes: `busy`, `locked`, `constraint`
@@ -303,11 +303,11 @@ transaction on the writer. A connection comes back as it was taken: a transactio
 is rolled back and reported.
 
 The waiting for a **lock of the database** (`busyTimeout`) holds its thread: SQLite waits
-in C, where suraes cannot switch tasks. With WAL a reader never waits for the writer, and
+in C, where Suraes cannot switch tasks. With WAL a reader never waits for the writer, and
 the pool lets only one task write, so it comes up only when another *process* holds the
 lock.
 
-### Functions written in suraes
+### Functions written in Suraes
 
 ```suraes
 db.createFunction("shout", 1, deterministic: true) { args ->
@@ -401,7 +401,7 @@ code is written.
 - **The Java virtual machine.** From Android 12 the package finds it itself. Before, give it
   once before the first `open`: `sqlite.useJavaVM(vm)` with the app's `JavaVM*` (the `ui`
   package's activity has it, word 1 of `ANativeActivity`).
-- **Not there:** functions written in suraes (`createFunction`), the backup API, and
+- **Not there:** functions written in Suraes (`createFunction`), the backup API, and
   incremental blob reading (`openBlob`) return an error that says so; `VACUUM INTO` works.
   Whether a transaction is open (`inTransaction`) is followed from the statements that
   succeed, which is right unless SQLite rolls one back by itself (a full disk, an
@@ -452,7 +452,7 @@ What a page gives a database file:
 - **Size.** A file is kept whole in memory, and the page's storage is the browser's quota (often a
   fraction of the free disk; Safari empties a site not visited for seven days). A few MB are
   comfortable: in the check a 4 MB transaction commits and the frames go on after it.
-- **Not available** (an error from the call): functions written in suraes (`createFunction`: a function
+- **Not available** (an error from the call): functions written in Suraes (`createFunction`: a function
   of the program and a function of the C code have different types in WebAssembly), `PRAGMA`
   `journal_mode = WAL`, loading another library (`library=`), and `useJavaVM`. The backup API, blobs and
   the rest of the API work.
@@ -472,7 +472,7 @@ What a page gives a database file:
   (`update_hook`, `progress_handler`, …), extension loading, or `sqlite3_serialize`.
 - **A busy wait holds a thread** (see the pool above); `interrupt` stops a statement from another task.
 - **No encryption** (SQLCipher is another library: `library=` can load it).
-- A callback into suraes (a function) must not panic; return `err` instead.
+- A callback into Suraes (a function) must not panic; return `err` instead.
 - Text is exchanged as UTF-8; a database in UTF-16 works (SQLite converts).
 
 ## Why it is the speed it is

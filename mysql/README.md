@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-dark.svg?v=3">
-  <img alt="suraes + MySQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-dark.svg?v=4">
+  <img alt="Suraes + MySQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-<h3 align="center">Faster than libmysqlclient. Written in suraes.</h3>
+<h3 align="center">Faster than libmysqlclient. Written in Suraes.</h3>
 
 <p align="center">
   On Linux, 1.8× faster than the fastest client of C, Rust, Go, JavaScript and Python on point queries,
@@ -34,8 +34,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-dark.svg?v=3">
-  <img alt="pkg.mysql against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-dark.svg?v=4">
+  <img alt="pkg.mysql against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -46,11 +46,11 @@ Node.js) and Python (mysqlclient, a C extension). Linux (arm64, in Docker on an 
 MySQL 8.0 in a container beside the clients, with its data in memory and its log not
 flushed, so that the server's disk does not hide the clients' differences; TLS off in
 every client. In rows and rows-named the text column is read without a new string where the library can
-(suraes `copyBytesAt` into one buffer, C its bound buffer, Go `sql.RawBytes`, Rust the row's
+(Suraes `copyBytesAt` into one buffer, C its bound buffer, Go `sql.RawBytes`, Rust the row's
 value by reference); JavaScript and Python have no such way. Median of 3 rounds of best of 5;
 milliseconds, lower is better.
 
-| Workload | suraes | C<br><sub>MariaDB Connector/C</sub> | Rust<br><sub>mysql</sub> | Go<br><sub>go-sql-driver</sub> | JavaScript<br><sub>mysql2</sub> | Python<br><sub>mysqlclient</sub> |
+| Workload | Suraes | C<br><sub>MariaDB Connector/C</sub> | Rust<br><sub>mysql</sub> | Go<br><sub>go-sql-driver</sub> | JavaScript<br><sub>mysql2</sub> | Python<br><sub>mysqlclient</sub> |
 |---|---|---|---|---|---|---|
 | point: 20,000 one-row queries | **344** | 626 | 738 | 662 | 812 | 756 |
 | rows: 10 × 100,000 rows as they arrive | **102** | 110 | 106 | 123 | 218 | 411 |
@@ -63,7 +63,7 @@ milliseconds, lower is better.
 Where the client is the cost (point, insert, batch, the pool below) this package is the
 fastest by 1.15–4.6×. In rows and load every client waits for the server (about 100 ms
 for ten 100,000-row results): the fastest ones are within a few percent of each other, about
-the noise from run to run. In this run suraes is first in every row (load is a tie with
+the noise from run to run. In this run Suraes is first in every row (load is a tie with
 JavaScript at 129 ms); a second run of 5 rounds, on a busier machine (load average 3 to 5.6), had it
 level with C in rows-named (116 and 116), first in rows and rows-all, and tied in load (128 with Go and
 JavaScript). The other clients have no pipelining for MySQL, so batch is one round
@@ -76,7 +76,7 @@ A local MySQL 26.7 over TCP on an Apple M5 (on AC power), with the same settings
 clients (libmysqlclient for C). Best of 5 runs, then the median of 3 rounds that took
 turns; milliseconds, lower is better.
 
-| Workload | suraes | C<br><sub>libmysqlclient</sub> | Rust<br><sub>mysql</sub> | Go<br><sub>go-sql-driver</sub> | JavaScript<br><sub>mysql2</sub> | Python<br><sub>mysqlclient</sub> |
+| Workload | Suraes | C<br><sub>libmysqlclient</sub> | Rust<br><sub>mysql</sub> | Go<br><sub>go-sql-driver</sub> | JavaScript<br><sub>mysql2</sub> | Python<br><sub>mysqlclient</sub> |
 |---|---|---|---|---|---|---|
 | point: 20,000 one-row queries | **234** | 344 | 344 | 376 | 518 | 379 |
 | rows: 10 × 100,000 rows as they arrive | **123** | 126 | 124 | 125 | 180 | 313 |
@@ -102,7 +102,7 @@ runtime), Go (database/sql's pool), JavaScript (mysql2's pool) and Python (mysql
 threads and a queue of connections, as it has no pool).
 Median of 3 rounds of best of 5.
 
-| Workload | suraes | Rust<br><sub>mysql_async</sub> | Go<br><sub>go-sql-driver</sub> | JavaScript<br><sub>mysql2</sub> | Python<br><sub>mysqlclient</sub> |
+| Workload | Suraes | Rust<br><sub>mysql_async</sub> | Go<br><sub>go-sql-driver</sub> | JavaScript<br><sub>mysql2</sub> | Python<br><sub>mysqlclient</sub> |
 |---|---|---|---|---|---|
 | pool-point (Linux) | **251** | 931 | 302 | 408 | 1668 |
 | pool-rows (Linux) | **46.2** | 130 | 52.9 | 79.7 | 192 |
@@ -111,7 +111,7 @@ Median of 3 rounds of best of 5.
 
 On macOS the pool-rows result is a tie with Go (56.7 and 55.6); the pool-point lead is 1.3×.
 
-A suraes task is a lightweight task that suraes itself switches, on one thread per core,
+A Suraes task is a lightweight task that Suraes itself switches, on one thread per core,
 as Go and tokio do; a caller that waits for a connection or a reply costs no system
 thread. The pool takes no lock: a connection that comes back goes straight to the caller
 that has waited longest.
@@ -142,7 +142,7 @@ against a server of your own; see [bench/README.md](bench/README.md).
 suraes add mysql               # or mysql@0.5.1
 ```
 
-mysql 0.5 needs suraes 0.6. With suraes 0.5, use mysql 0.4.0: `suraes add mysql@0.4.0`.
+mysql 0.5 needs Suraes 0.6. With Suraes 0.5, use mysql 0.4.0: `suraes add mysql@0.4.0`.
 
 ## Quick start
 
@@ -168,15 +168,15 @@ fun main() -> Result[(), Error] {
 }
 ```
 
-A MySQL client in suraes. It speaks the wire protocol (the text protocol and the binary
+A MySQL client in Suraes. It speaks the wire protocol (the text protocol and the binary
 protocol of prepared statements) over `std.net`, encrypted with `std.tls` (TLS 1.2 and
-1.3, written in suraes), and needs no C library (no libmysqlclient, no OpenSSL). It is
+1.3, written in Suraes), and needs no C library (no libmysqlclient, no OpenSSL). It is
 tested against MySQL 8.0, 8.4 and a 26.7 (innovation) server; MariaDB speaks the same protocol but
 is not in the tests.
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>No libmysqlclient, no OpenSSL</b><br>The wire protocol, the logins and TLS written in suraes. One static binary.</td>
+    <td width="33%" valign="top"><b>No libmysqlclient, no OpenSSL</b><br>The wire protocol, the logins and TLS written in Suraes. One static binary.</td>
     <td width="33%" valign="top"><b>Rows into your structs</b><br><code>queryAs</code> fills <code>@derive(Record)</code> structs while rows arrive.</td>
     <td width="33%" valign="top"><b>Pools for tasks</b><br><code>mysql.pool</code> hands a returned connection straight to the next caller.</td>
   </tr>
@@ -322,4 +322,4 @@ The live tests use temporary tables only, and a database of their own for migrat
 
 Apache 2.0.
 
-<sub>MySQL is a trademark of Oracle and/or its affiliates. This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The suraes logo belongs to the suraes project.</sub>
+<sub>MySQL is a trademark of Oracle and/or its affiliates. This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The Suraes logo belongs to the Suraes project.</sub>

@@ -6,7 +6,7 @@
 #
 # For each: the files are formatted, it compiles, its tests pass, and its `smoke.sh` (if
 # any) runs it as a user would. An example whose `suraes = ">=…"` is newer than this
-# suraes is skipped with a note, not failed: examples may need the next release.
+# Suraes is skipped with a note, not failed: examples may need the next release.
 #
 # With PG_URL (and psql on PATH) and REDIS_ADDR, `smoke.sh services` also runs against
 # PostgreSQL, in a schema of its own (`ex_<example>`, made anew; `public` comes after it in
@@ -49,12 +49,12 @@ check_example() {
 
 failed=0
 
-# Checks, formats and tests the package at $1 ($2 names it). 2: it needs a newer suraes.
+# Checks, formats and tests the package at $1 ($2 names it). 2: it needs a newer Suraes.
 check_package() {
     out=$(cd "$1" && check_example 2>&1) || {
         case $out in
-            *"needs suraes"*)
-                echo "skip  $2: $(printf '%s' "$out" | grep -m1 'needs suraes')"
+            *"needs Suraes"*|*"needs suraes"*)
+                echo "skip  $2: $(printf '%s' "$out" | grep -m1 'needs [Ss]uraes')"
                 return 2 ;;
         esac
         printf '%s\n' "$out"
@@ -77,7 +77,7 @@ for ex in "$@"; do
     for p in $(packages "$dir"); do
         [ "$p" = "$dir" ] || echo "-- ${p#"$ROOT/"}"
         check_package "$p" "${p#"$ROOT/examples/"}" || { broken=$?; [ $broken = 2 ] || failed=1; }
-        # (it needs a newer suraes: so does the rest)
+        # (it needs a newer Suraes: so does the rest)
         [ $broken = 2 ] && break
     done
     [ $broken = 2 ] && continue

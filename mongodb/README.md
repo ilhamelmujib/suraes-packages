@@ -1,7 +1,7 @@
 # mongodb
 
-A MongoDB driver for [suraes](https://github.com/ilhamelmujib/suraes), written in
-suraes: BSON, the OP_MSG wire protocol, SCRAM-SHA-256 and SCRAM-SHA-1 logins, TLS, a pool
+A MongoDB driver for [Suraes](https://github.com/ilhamelmujib/suraes), written in
+Suraes: BSON, the OP_MSG wire protocol, SCRAM-SHA-256 and SCRAM-SHA-1 logins, TLS, a pool
 of connections, cursors, bulk writes, aggregation, indexes, sessions and transactions,
 retryable writes. No C library, no OpenSSL.
 
@@ -26,7 +26,7 @@ fun main() -> Result[(), Error] {
 
 ## Benchmarks
 
-The same workloads in suraes, in Go (the official `mongo-go-driver` v2) and in Rust (the
+The same workloads in Suraes, in Go (the official `mongo-go-driver` v2) and in Rust (the
 official `mongodb` crate 3.x, tokio), against one MongoDB 7 in a Docker container on the
 same machine (a MacBook Air, Apple silicon, macOS; a replica set of one member, with a
 login, over the port Docker publishes), each client with the pool it has by default.
@@ -34,7 +34,7 @@ Best of 5 runs inside a program, then the median of 3 programs, in milliseconds;
 better. [bench/](bench/) has the programs, how to run them, and `RESULTS.md` with the
 details.
 
-| workload | suraes | Go | Rust | suraes vs the best other |
+| workload | Suraes | Go | Rust | Suraes vs the best other |
 |---|---:|---:|---:|---|
 | startup | 19.4 | **4.5** | 5.4 | 0.23× SLOWER |
 | startup_noauth | 3.0 | **1.6** | 2.5 | 0.52× SLOWER |
@@ -49,7 +49,7 @@ details.
 | bson_decode_100k | **57.0** | 209.8 | 93.8 | 1.65× faster |
 | bson_decode_struct_100k | 228.0 | 185.1 | **43.4** | 0.19× SLOWER |
 
-Peak memory of the process that loaded 10,000 documents and read them back: **17 MB** (suraes), 38 MB (Go), 46 MB (Rust). CPU per operation (µs of user + system time) for the single operations: `insertOne` 39 (suraes), 136 (Go), 125 (Rust); `findOne` 19, 50, 71. suraes loses the startup, which is mostly the 15,000 SHA-256 rounds of the SCRAM login, and the reading of documents with nested parts into a `@derive(Json)` struct (a flat `@derive(Record)` struct is read fastest in suraes); see [bench/RESULTS.md](bench/RESULTS.md).
+Peak memory of the process that loaded 10,000 documents and read them back: **17 MB** (Suraes), 38 MB (Go), 46 MB (Rust). CPU per operation (µs of user + system time) for the single operations: `insertOne` 39 (Suraes), 136 (Go), 125 (Rust); `findOne` 19, 50, 71. Suraes loses the startup, which is mostly the 15,000 SHA-256 rounds of the SCRAM login, and the reading of documents with nested parts into a `@derive(Json)` struct (a flat `@derive(Record)` struct is read fastest in Suraes); see [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Install
 
@@ -57,7 +57,7 @@ Peak memory of the process that loaded 10,000 documents and read them back: **17
 suraes add mongodb        # adds it to suraes.toml
 ```
 
-Needs suraes 0.7 (with suraes 0.6, use mongodb 0.4.0: `suraes add mongodb@0.4.0`). Then `import pkg.mongodb`. The types of BSON are in
+Needs Suraes 0.7 (with Suraes 0.6, use mongodb 0.4.0: `suraes add mongodb@0.4.0`). Then `import pkg.mongodb`. The types of BSON are in
 `pkg.mongodb.bson` (`import pkg.mongodb.bson.{Bson, ObjectId}`), the parts of a connection
 string in `pkg.mongodb.uri`.
 
@@ -130,7 +130,7 @@ A struct can be `@derive(Record)` instead, and read with `findAllRecords[T]()`, 
 the way: the fastest way to read. Its fields may be text, integers, numbers, booleans, other
 `@derive(Record)` structs (a document in the document), lists of any of these (an array), or
 optionals of them; an ObjectId field is read as its hex text. Structs and lists inside need the
-suraes after 0.6; flat structs work with 0.6. `mongodb.RecordDecoder[T]()` reads such a struct
+Suraes after 0.6; flat structs work with 0.6. `mongodb.RecordDecoder[T]()` reads such a struct
 from BSON bytes you have (`decoder.read(bytes)`), and `mongodb.decodeRecord[T](bytes)` one
 document.
 
@@ -238,7 +238,7 @@ Reads (`find`, `aggregate`, `count`, `distinct`) are retried once too. `retryWri
 
 ## Not supported
 
-- `mongodb+srv://` needs a DNS SRV lookup, which suraes does not have: list the hosts. The
+- `mongodb+srv://` needs a DNS SRV lookup, which Suraes does not have: list the hosts. The
   URI is refused with that message.
 - Client certificates for TLS (mutual TLS, `MONGODB-X509`), `GSSAPI`, `PLAIN`, `MONGODB-AWS`
   and `MONGODB-OIDC` logins, wire compression, change streams, GridFS, client-side

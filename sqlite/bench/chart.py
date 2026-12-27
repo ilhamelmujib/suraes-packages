@@ -25,7 +25,7 @@ ma.brand_path = lambda name: (open(os.path.join(HERE, "sqlite-icon.path")).read(
 ma.LANG.update({"rusqlite": "Rust", "rusqlite (bundled)": "Rust", "mattn": "Go", "modernc": "Go",
                 "better-sqlite3": "JavaScript", "sqlite3": "Python"})
 
-# (workload, suraes ms, [(client, ms), …]): macOS, Apple M5, every client on SQLite 3.55.0 where it
+# (workload, Suraes ms, [(client, ms), …]): macOS, Apple M5, every client on SQLite 3.55.0 where it
 # can use a system library (RESULTS.md)
 ROWS = [
     ('point, prepared', 45.7, [('rusqlite', 48.2), ('rusqlite (bundled)', 46.9), ('mattn', 110.5), ('better-sqlite3', 69.1), ('modernc', 130.2)]),
@@ -54,7 +54,7 @@ if __name__ == "__main__":
         ma.package_banner("sqlite", "SQLite", ["SQLite,", "loaded at run time."],
                           "No header, no dev package, no linking. Records, pools, migrations.", dark)
         ma.chart("sqlite", "benchmark · macos · apple m5 · median of 7", ("First or level, ", "rusqlite", " included"),
-                 "Each row: suraes against the fastest of rusqlite, mattn, modernc, better-sqlite3 and Python's sqlite3.",
+                 "Each row: Suraes against the fastest of rusqlite, mattn, modernc, better-sqlite3 and Python's sqlite3.",
                  ROWS, dark)
     redraw("bench-sqlite", LEGEND, "the fastest other client (never the raw C API)")
     ma.icon("sqlite")

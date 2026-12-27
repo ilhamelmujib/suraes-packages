@@ -1,11 +1,11 @@
 # From no account to a test build in both stores
 
-For someone with a suraes app that runs on a simulator or an emulator. The app is described in the
+For someone with a Suraes app that runs on a simulator or an emulator. The app is described in the
 `[app]` table of its `suraes.toml`; every setting is in the
 [packager's README](../../ui/tools/app/README.md). `app` below is that packager.
 
 > **What this guide rests on.** The commands were run on 23 December 2026 as far as they go without a
-> store account. No build made by suraes has been accepted by App Store Connect or by Google Play yet
+> store account. No build made by Suraes has been accepted by App Store Connect or by Google Play yet
 > (WP-06, WP-07). The steps in the two consoles come from Apple's and Google's own pages, read on the
 > same day and linked where they are used. Store rules change: read the linked page before you rely
 > on a number.
@@ -69,7 +69,7 @@ types = ["NSPrivacyCollectedDataTypeEmailAddress"]
 linked = ["NSPrivacyCollectedDataTypeEmailAddress"]
 ```
 
-- `uses-encryption` answers Apple's question about encryption that is **not exempt**. suraes brings
+- `uses-encryption` answers Apple's question about encryption that is **not exempt**. Suraes brings
   its own TLS instead of the system's, so do not copy the `false` above: read
   [Apple's page](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations)
   and decide for your app. This guide cannot answer it for you.

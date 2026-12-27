@@ -8,7 +8,7 @@ money must never be lost or counted twice. This example shows how to handle each
 uses the [`web`](../../web), [`postgres`](../../postgres) and [`nats`](../../nats)
 packages.
 
-- Needs **suraes 0.4 or newer**, PostgreSQL, and (optionally) NATS with JetStream.
+- Needs **Suraes 0.4 or newer**, PostgreSQL, and (optionally) NATS with JetStream.
 - The gateway is fictional. Its signature format follows
   [Standard Webhooks](https://www.standardwebhooks.com), an open specification used by many
   providers. For a real gateway, adapt `signature.sur` and `payment.decode` to its

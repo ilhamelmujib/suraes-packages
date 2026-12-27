@@ -11,7 +11,7 @@ for line in open(sys.argv[1] if len(sys.argv) > 1 else "results.txt"):
     rows[(p[0], p[1])].append([float(x) for x in p[2:]])
 
 clients = ["suraes", "gomail", "netsmtp", "lettre-sync", "lettre-tokio", "nodemailer", "smtplib"]
-names = {"suraes": "suraes", "gomail": "go-mail", "netsmtp": "net/smtp", "lettre-sync": "lettre (sync)",
+names = {"suraes": "Suraes", "gomail": "go-mail", "netsmtp": "net/smtp", "lettre-sync": "lettre (sync)",
          "lettre-tokio": "lettre (tokio)", "nodemailer": "nodemailer", "smtplib": "smtplib"}
 ROUNDS = 3  # the rounds inside each process (best of)
 
@@ -83,10 +83,10 @@ for w in ["seq_small_5000", "pool_small_c16_20000", "large_10mb", "build_rich_20
     mem.append((w, [med(c, w, 2) / 1024.0 if not isnan(med(c, w, 0)) else float("nan") for c in clients], "%.0f"))
 table("#### Peak memory (MB, lower is better)", "workload", mem, True)
 
-# suraes against the best other, per workload
-print("#### suraes against the best of the others")
+# Suraes against the best other, per workload
+print("#### Suraes against the best of the others")
 print()
-print("| workload | suraes | best other | ratio |")
+print("| workload | Suraes | best other | ratio |")
 print("|---|---:|---|---:|")
 for w in list(counts) + ["large_10mb", "startup"]:
     mine = med("suraes", w, 0)

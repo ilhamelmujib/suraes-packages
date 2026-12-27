@@ -1,20 +1,20 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=32">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=32" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=33">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=33" width="100%">
 </picture>
 </p>
 
 <p align="center">
-  <img alt="written in pure suraes" src="https://img.shields.io/badge/written%20in-pure%20suraes-c9a45c?style=flat-square">
+  <img alt="written in pure Suraes" src="https://img.shields.io/badge/written%20in-pure%20suraes-c9a45c?style=flat-square">
   <img alt="no C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS 1.3" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
   <a href="LICENSE"><img alt="license Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
 <p align="center">
-  The fifty official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
-  the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
+  The fifty official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
 
@@ -61,7 +61,7 @@
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt="">
       <h3><a href="sqlite/">sqlite</a></h3>
       SQLite: rows into your structs, prepared statements, transactions, migrations, a pool for
-      tasks, functions in suraes. Loads the system's <code>libsqlite3</code> at run time: no
+      tasks, functions in Suraes. Loads the system's <code>libsqlite3</code> at run time: no
       header, no linking. On Android, the platform's own SQLite through JNI.
       <br><br>
       <b>Level with rusqlite</b>, and 2–4.5× ahead of the Go, JavaScript and Python clients
@@ -314,7 +314,7 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-templates.svg?v=3" width="48" align="left" alt="">
       <h3><a href="templates/">templates</a></h3>
-      HTML templates compiled to suraes functions: expressions checked by the compiler, HTML escaping, layouts, includes, loops with an empty case, and whitespace control.
+      HTML templates compiled to Suraes functions: expressions checked by the compiler, HTML escaping, layouts, includes, loops with an empty case, and whitespace control.
       <br><br>
       <b>5.5× as fast as templ and up to 27× as fast as html/template</b>, with a tenth of their memory; sailfish and askama are 2–7× faster.
       <br><br>
@@ -334,7 +334,7 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ui.svg?v=3" width="48" align="left" alt="">
       <h3><a href="ui/">ui</a></h3>
-      Declarative UI for iOS, Android and macOS that suraes draws itself, like Flutter: no Swift, Kotlin or Java, no platform widgets. Lists, text fields with IME, navigation, PNG, JPEG, WebP, GIF and SVG, colour emoji, screen readers, and <code>suraes app</code> to build and run.
+      Declarative UI for iOS, Android and macOS that Suraes draws itself, like Flutter: no Swift, Kotlin or Java, no platform widgets. Lists, text fields with IME, navigation, PNG, JPEG, WebP, GIF and SVG, colour emoji, screen readers, and <code>suraes app</code> to build and run.
       <br><br>
       <b>Less memory than Compose, Flutter and React Native on Android, and a faster cold start than SwiftUI, CMP and React Native on iOS</b> (simulator and emulator runs); Android scrolling is still behind Compose and Flutter.
       <br><br>
@@ -557,10 +557,10 @@ suraes add websocket
 suraes add yaml
 ```
 
-`suraes add` picks the newest release that works with your suraes (`suraes add redis@0.3.0`
-picks one), and pins it in `suraes.toml`. Adding by name needs suraes 0.4; with suraes 0.3,
+`suraes add` picks the newest release that works with your Suraes (`suraes add redis@0.3.0`
+picks one), and pins it in `suraes.toml`. Adding by name needs Suraes 0.4; with Suraes 0.3,
 give the source of a release made for it: `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`
-(each package's CHANGELOG says which suraes it needs).
+(each package's CHANGELOG says which Suraes it needs).
 
 ```suraes
 import pkg.postgres
@@ -578,12 +578,12 @@ import pkg.yaml
 
 The standard library holds what nearly every program needs; anything named after a
 product (Redis, Postgres, S3) is a package here: a library a project adds when it needs
-it, written and checked by the suraes project to the same rules as the standard library.
+it, written and checked by the Suraes project to the same rules as the standard library.
 
 ## Rules every package follows
 
-- **Layout:** `suraes.toml` (with the suraes versions it was checked with:
-  `suraes = ">=0.4, <0.5"`; a package for suraes 0.3 writes `>=0.3`, since 0.3 reads no bound),
+- **Layout:** `suraes.toml` (with the Suraes versions it was checked with:
+  `suraes = ">=0.4, <0.5"`; a package for Suraes 0.3 writes `>=0.3`, since 0.3 reads no bound),
   `src/lib.sur`, `tests/`, `examples/`, `README.md` (starting with its `suraes add` line),
   `CHANGELOG.md`.
 - **Names:** after what the package talks to (`redis`); public names are lowerCamelCase,
@@ -594,14 +594,14 @@ it, written and checked by the suraes project to the same rules as the standard 
   default. Tests end with no leaks.
 - **No global state:** a client is a value you create.
 - **Docs:** every public item has a doc comment.
-- **Pure suraes first:** a protocol is written in suraes; a C library only when
+- **Pure Suraes first:** a protocol is written in Suraes; a C library only when
   rewriting it makes no sense, and then loaded from the system.
 - **Dependencies:** the standard library and other official packages only.
 - **Versions:** semver per package, tags `<name>-v<version>` (`redis-v0.2.0`); `0.x`
   until the API has had a real user. A patch release never breaks code; a change that
   does needs a new minor version and a `### Breaking` entry in the package's CHANGELOG,
-  with how to move. When a new suraes minor comes out, every package is tested with it
-  (suraes's own CI runs them with each `-dev` build) and released again with its bound
+  with how to move. When a new Suraes minor comes out, every package is tested with it
+  (Suraes's own CI runs them with each `-dev` build) and released again with its bound
   raised.
 
 `sh .ci/check.sh [package…]` runs the checks the CI runs: formatting, tests (live tests
@@ -620,5 +620,5 @@ Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka and Apache 
 OpenTelemetry of the Linux Foundation, ClickHouse of ClickHouse, Inc., Elasticsearch of
 Elasticsearch B.V., SQL Server of Microsoft Corporation, OpenSearch of the Linux Foundation, Amazon S3 and DynamoDB of Amazon.com, Inc. or its affiliates, Stripe of Stripe, Inc., Telegram of Telegram FZ-LLC, Slack of Slack Technologies, LLC, Gemini of Google LLC, OpenAI of OpenAI, Anthropic of
 Anthropic PBC, and Hugging Face of Hugging Face, Inc. All other names and logos belong to their owners. These packages are not made, endorsed or
-supported by them; the logos are shown only to say what each package talks to. The suraes logo belongs to the
-suraes project.</sub>
+supported by them; the logos are shown only to say what each package talks to. The Suraes logo belongs to the
+Suraes project.</sub>

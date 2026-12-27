@@ -9,7 +9,7 @@
 </p>
 
 **An S3 client for AWS S3, MinIO, Cloudflare R2, Backblaze B2, Ceph and every server that
-speaks the S3 protocol.** Pure suraes over `std.net` and `std.tls`: no libcurl, no
+speaks the S3 protocol.** Pure Suraes over `std.net` and `std.tls`: no libcurl, no
 OpenSSL, no AWS SDK. Objects, buckets, listings, multipart uploads with parallel parts,
 presigned URLs, conditional requests, retries and a pool of keep-alive connections.
 
@@ -19,7 +19,7 @@ presigned URLs, conditional requests, retries and a pool of keep-alive connectio
 suraes add s3                  # or s3@0.2.3
 ```
 
-s3 0.2 needs suraes 0.4. With suraes 0.3, use s3 0.1.0:
+s3 0.2 needs Suraes 0.4. With Suraes 0.3, use s3 0.1.0:
 `suraes add s3 --git https://github.com/ilhamelmujib/suraes-packages.git --tag s3-v0.1.0 --dir s3`.
 
 ## Quick start
@@ -44,14 +44,14 @@ fun main() -> Result[(), Error] {
 
 ## Benchmarks
 
-Eight workloads, the same in suraes and in the official or most used S3 clients of Go
+Eight workloads, the same in Suraes and in the official or most used S3 clients of Go
 (aws-sdk-go-v2 and minio-go) and Rust (aws-sdk-s3), against one MinIO on the same machine
 (Apple M5, macOS, loopback, best of 7 runs, each client in a process of its own, 16 MiB
 parts with 8 at a time). Higher is better, except the start. [bench/](bench/) has the
 programs, the settings and how to run them; [bench/RESULTS.md](bench/RESULTS.md) the raw
 tables.
 
-| Workload | suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
+| Workload | Suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
 |---|---:|---:|---:|---:|
 | start: process start to first PUT+GET (ms, lower is better) | **1.3** | 1.5 | 1.5 | 1.7 |
 | PUT 4 KB, 1 task (ops/s) | **1,692** | 1,612 | 1,613 | 1,475 |
@@ -64,7 +64,7 @@ tables.
 
 CPU time per operation (milliseconds of user+sys, lower is better) and memory:
 
-| Workload | suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
+| Workload | Suraes | aws-sdk-go-v2 | minio-go | aws-sdk-s3 (Rust) |
 |---|---:|---:|---:|---:|
 | PUT 4 KB, 1 task | **0.020** | 0.080 | 0.080 | 0.045 |
 | GET 4 KB, 1 task | **0.020** | 0.080 | 0.075 | 0.050 |
@@ -85,7 +85,7 @@ disk, so every client is within a few percent of the others and the differences 
 upload and the listing are level with the Rust SDK (ahead in some runs, a few percent
 behind in others) and ahead of the Go clients. The other clients were given the settings that help
 them most (a larger idle-connection pool, no extra checksums, the same parts and
-concurrency); the suraes client sends `UNSIGNED-PAYLOAD`, as every client does over TLS.
+concurrency); the Suraes client sends `UNSIGNED-PAYLOAD`, as every client does over TLS.
 
 Not measured: boto3 (not installed on the test machine), AWS S3 itself (the numbers come from
 a local MinIO, so they say how much each client costs, not how fast a network is), and TLS
@@ -204,7 +204,7 @@ missing key succeeds, as in S3.
 S3 Select, object lock and legal hold, bucket policy, lifecycle, versioning and other
 bucket configuration calls, server-side encryption with customer keys, event streams, and `aws-chunked` signed
 streaming uploads. Object keys with control characters that XML cannot hold are not
-read from listings (`encoding-type=url` is not used). A file for `putFile` must be writable (suraes 0.3's `std.file` cannot open one read-only). Credentials from EC2/ECS/IRSA
+read from listings (`encoding-type=url` is not used). A file for `putFile` must be writable (Suraes 0.3's `std.file` cannot open one read-only). Credentials from EC2/ECS/IRSA
 metadata services and `aws sso` are not read: use `fromEnv` with keys or a session token.
 
 ## Tests

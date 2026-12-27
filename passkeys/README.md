@@ -14,7 +14,7 @@ This is the server's part of passkeys (WebAuthn), with the few lines the page ne
 suraes add passkeys         # or passkeys@0.1.0
 ```
 
-Needs suraes 0.7. No other package, no C library and no service.
+Needs Suraes 0.7. No other package, no C library and no service.
 
 ## Quick start
 

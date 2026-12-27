@@ -16,7 +16,7 @@ what to do: delete the token, wait so many seconds, or look at the settings.
 suraes add push                 # or push@0.1.0
 ```
 
-Needs suraes 0.7.
+Needs Suraes 0.7.
 
 ## Quick start
 

@@ -2,9 +2,9 @@
 
 A small but complete REST API: personal notes with accounts, login, a cache and a `POST` that is safe to retry (idempotency keys).
 
-It uses six official packages together: [`web`](../../web), [`sqlite`](../../sqlite) or [`postgres`](../../postgres), [`redis`](../../redis), [`jwt`](../../jwt) and [`yaml`](../../yaml). The point is not the notes app but **how to structure a suraes project**: where the SQL lives, where the business rules live, how errors become HTTP statuses, and how everything is tested.
+It uses six official packages together: [`web`](../../web), [`sqlite`](../../sqlite) or [`postgres`](../../postgres), [`redis`](../../redis), [`jwt`](../../jwt) and [`yaml`](../../yaml). The point is not the notes app but **how to structure a Suraes project**: where the SQL lives, where the business rules live, how errors become HTTP statuses, and how everything is tested.
 
-Requires **suraes 0.4 or newer** (`suraes = ">=0.4"`). It is meant for learning and as a starting point, **not** as a ready-made product.
+Requires **Suraes 0.4 or newer** (`suraes = ">=0.4"`). It is meant for learning and as a starting point, **not** as a ready-made product.
 
 ## What it shows
 
@@ -105,7 +105,7 @@ The rules follow Stripe: a key belongs to one user, is at most 255 characters, a
 
 ## How it works
 
-Dependencies flow one way: `routes → service → repository`, and all of them use `model`. Services know only **protocols** (`any NoteRepository`, `any Cache`). Only `main.sur` and `storage.sur` know which database and cache are in use. This is the layout that suraes recommends: [How to structure a server](https://github.com/ilhamelmujib/suraes/blob/main/docs/server-structure.md).
+Dependencies flow one way: `routes → service → repository`, and all of them use `model`. Services know only **protocols** (`any NoteRepository`, `any Cache`). Only `main.sur` and `storage.sur` know which database and cache are in use. This is the layout that Suraes recommends: [How to structure a server](https://github.com/ilhamelmujib/suraes/blob/main/docs/server-structure.md).
 
 **The repository is a protocol here because it has three implementations.** With one database it is a file of functions, as in [helpdesk](../helpdesk). A smaller service is flat (`app.sur`, `payment.sur`, `repository.sur`), as [payments-webhook](../payments-webhook) is.
 

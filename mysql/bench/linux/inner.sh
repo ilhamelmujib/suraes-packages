@@ -5,7 +5,7 @@ set -eu
 cd /bench
 OUT=/out
 mkdir -p $OUT
-# the suraes program was compiled on the host (an object file and the runtime)
+# the Suraes program was compiled on the host (an object file and the runtime)
 gcc /lnx/prog.o /lnx/rt.o -o $OUT/suraes_main -lm -lpthread -ldl
 gcc /lnx/pool.o /lnx/rt.o -o $OUT/suraes_pool -lm -lpthread -ldl
 gcc -O2 -o $OUT/c_main c/main.c $(mariadb_config --cflags --libs 2>/dev/null || echo "-I/usr/include/mariadb -lmariadb")

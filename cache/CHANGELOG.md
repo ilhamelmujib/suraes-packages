@@ -2,7 +2,7 @@
 
 ## 0.1.1
 
-- Runs on suraes 0.7 too.
+- Runs on Suraes 0.7 too.
 Faster, and smaller: the same policy and API, a new layout of each shard. Best of 5 runs on
 one machine (Apple M5), before and after; quick_cache for reference ([bench/](bench/)):
 
@@ -40,7 +40,7 @@ access are most of the time left); ahead of it from 8 tasks and in memory.
 
 ## 0.1.0
 
-First release. Needs suraes 0.6.
+First release. Needs Suraes 0.6.
 
 - **A cache shared by tasks**: `cache.create[K, V](capacity=n)` makes a `Cache` that every
   task can use at once. The keys are split over shards (64, fewer for a small cache), each

@@ -11,7 +11,7 @@ prints the time of each; the data (a table of 1,000,000 rows) is made by SQLite 
 
 ## The clients
 
-- suraes: `pkg.sqlite` 0.1.0, suraes 0.4.0-dev; a `Statement` for point and insert (read with
+- Suraes: `pkg.sqlite` 0.1.0, Suraes 0.4.0-dev; a `Statement` for point and insert (read with
   `getInt`/`getDouble`/`getTextLength`), `queryRow`/`execute` for point-sql and insert-sql, `executeMany` for
   batch, `queryEach` for scan and aggregate, `queryAs` for structs, a `Pool` of 8 readers (which map the
   file, by default) for concurrent.
@@ -32,12 +32,12 @@ prints the time of each; the data (a table of 1,000,000 rows) is made by SQLite 
 
 | client | SQLite |
 |---|---|
-| suraes, c, rusqlite, go-mattn, python | 3.55.0 (Homebrew's `sqlite`; threading mode: serialized) |
+| Suraes, c, rusqlite, go-mattn, python | 3.55.0 (Homebrew's `sqlite`; threading mode: serialized) |
 | node (better-sqlite3) | 3.53.2, its own build |
 | rusqlite-bundled | 3.50.2, its own build |
 | go-modernc | 3.54.1, translated to Go |
 
-| workload | suraes | c | rusqlite | go-mattn | python | node | rusqlite-bundled | go-modernc (earlier run) |
+| workload | Suraes | c | rusqlite | go-mattn | python | node | rusqlite-bundled | go-modernc (earlier run) |
 |---|---|---|---|---|---|---|---|---|
 | point | 45.7 | **40.3** | 48.2 | 110.5 | — | 69.1 | 46.9 | 130.2 |
 | point-sql | **48.6** | — | 48.8 | — | 108.8 | — | 49.9 | — |
@@ -63,24 +63,24 @@ in this one: `database is locked`, with the machine loaded); the other seven col
 Notes:
 
 - `point-sql` and `insert-sql` are in the clients whose library keeps a cache of statements by SQL
-  (suraes, rusqlite, Python); Python has only those, so its `point` and `insert` are empty. The
+  (Suraes, rusqlite, Python); Python has only those, so its `point` and `insert` are empty. The
   `batch` row has a second client, Python's `executemany`; the others have no bulk helper.
-- The suraes program reads with `Row.getInt`, `getDouble` and `getTextLength` in `point`, `scan` and
+- The Suraes program reads with `Row.getInt`, `getDouble` and `getTextLength` in `point`, `scan` and
   `aggregate`, and `textLengthAt` in `point-sql` (the length of the text in bytes, as the C program reads
   `sqlite3_column_bytes`, with no `String` made); the type is checked in every one (a text where an
   integer is read gives an error), as the checked `intAt(0)?` does. See "What changed" below.
 - `aggregate` is SQLite working alone; whatever differs there is noise or the SQLite build.
 - `concurrent` (the pool maps the file): see the next section.
-- The tables below the first are from the same run: suraes and C against the other SQLite builds.
+- The tables below the first are from the same run: Suraes and C against the other SQLite builds.
 
 ## `concurrent`: the pool maps the file
 
 `sqlite.pool` gives each reader `PRAGMA mmap_size = 268435456` (`mmapSize=` changes it, 0 turns it off): a
 read takes the page from the mapping and not from a system call. The C program does not do this unless asked
-(`SQLITE_BENCH_MMAP=<bytes>`; the suraes program: `SQLITE_BENCH_MMAP=0` for none). Median of 7 runs, taken
+(`SQLITE_BENCH_MMAP=<bytes>`; the Suraes program: `SQLITE_BENCH_MMAP=0` for none). Median of 7 runs, taken
 in turns:
 
-| workload | suraes (pool, mapped, the default) | suraes (`mmapSize=0`) | c | c (mapped) |
+| workload | Suraes (pool, mapped, the default) | Suraes (`mmapSize=0`) | c | c (mapped) |
 |---|---|---|---|---|
 | concurrent | **255.3** | 595.9 | 598.3 | 259.9 |
 
@@ -114,7 +114,7 @@ SQLite build has a 16 MB page cache; see the section on its build). The mapping 
 
 ## The system's SQLite (macOS 3.51.0)
 
-suraes loading `/usr/lib/libsqlite3.dylib`, the default, against the C program linked to it (the same run):
+Suraes loading `/usr/lib/libsqlite3.dylib`, the default, against the C program linked to it (the same run):
 
 | workload | suraes-system | c-system |
 |---|---|---|
@@ -153,7 +153,7 @@ Without the mapping, the same C program, this package (`mmapSize=0`) and better-
 to read from 8 threads on this build (349, 356 and 343 ms in an earlier run, which differed by 3 to 4%), and
 the same C program 543 ms on Homebrew's build: the difference between those two was the build's (a 16 MB
 page cache and no memory statistics in better-sqlite3's), not the binding's. With the pool's default
-mapping suraes reads faster than both (210.8 ms against 368.8), and so does C with the same pragma
+mapping Suraes reads faster than both (210.8 ms against 368.8), and so does C with the same pragma
 (`concurrent` table above). (A larger page cache for the pool's readers was tried too: `PRAGMA cache_size =
 -16384` on each reader made `concurrent` slower on Homebrew's build, 617 ms against 580 ms, because the
 lookups touch each page once; `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0)` in the C program changed
@@ -162,7 +162,7 @@ nothing, 544 against 548 ms. The mapping, 598 → 256 ms, is what the lookups ne
 ## The same SQLite build as rusqlite-bundled's
 
 The same was done for the SQLite of the `libsqlite3-sys` crate that `rusqlite-bundled` compiles (3.50.2,
-the crate's flags, `-O3`), so that suraes, C and rusqlite-bundled run the same SQLite code. Median of 7
+the crate's flags, `-O3`), so that Suraes, C and rusqlite-bundled run the same SQLite code. Median of 7
 runs, load average 3 to 5:
 
 | workload | suraes-bundled-lib | c-bundled-lib | rusqlite-bundled |
@@ -178,8 +178,8 @@ runs, load average 3 to 5:
 | open | 69.0 | **66.2** | 69.0 |
 | concurrent | **252.6** | 1249.8 | 1135.0 |
 
-On the same code suraes is ahead of rusqlite in every workload but `open`, where they are level; the
-`open` of the main table (suraes 68.5, rusqlite-bundled 63.6) is the 3.50.2 build being faster at opening
+On the same code Suraes is ahead of rusqlite in every workload but `open`, where they are level; the
+`open` of the main table (Suraes 68.5, rusqlite-bundled 63.6) is the 3.50.2 build being faster at opening
 files than 3.55.0 (C on the two builds: 67.4 and 66.2, run to run 3% apart), and not the binding.
 
 ## Noise in the lookups
@@ -187,14 +187,14 @@ files than 3.55.0 (C on the two builds: 67.4 and 66.2, run to run 3% apart), and
 (Taken before the changes above; the lookups of the main table are in the same range.) One run of each, taken in turns 15 times (`python3` over the three programs, under the lock, load average
 2 to 4): median (best, standard deviation), milliseconds.
 
-| workload | suraes | rusqlite | rusqlite-bundled | c |
+| workload | Suraes | rusqlite | rusqlite-bundled | c |
 |---|---|---|---|---|
 | point | 44.8 (41.3, 2.9) | 45.1 (41.6, 2.9) | 44.5 (41.1, 2.8) | 40.1 (37.5, 4.7) |
 | point-sql | 45.9 (42.4, 4.3) | 46.6 (42.7, 3.2) | 45.5 (42.5, 2.1) | — |
 | insert | 19.3 (18.7, 0.8) | 20.5 (20.1, 0.7) | 20.0 (19.0, 0.7) | 18.2 (17.8, 0.9) |
 | insert-sql | 22.6 (21.9, 1.0) | 26.2 (24.4, 0.9) | 25.9 (23.8, 1.2) | — |
 
-The difference between suraes and rusqlite in `point` and `point-sql` (0.3 and 0.7 ms) is a quarter of
+The difference between Suraes and rusqlite in `point` and `point-sql` (0.3 and 0.7 ms) is a quarter of
 one standard deviation: the two are level, and the gap to the raw C API (about 4 ms, 35 ns a lookup:
 the library calls the C program makes, with a call for the type of each column as well) is what a binding cannot take away. A
 sampling profile of the lookup loop puts 85% of the time in SQLite (`sqlite3BtreeTableMoveto` alone 68%) and
@@ -202,7 +202,7 @@ the package's own code at 7%.
 
 ## Versions
 
-- suraes: sqlite 3.55.0 from $(brew --prefix)/opt/sqlite/lib/libsqlite3.dylib
+- Suraes: sqlite 3.55.0 from $(brew --prefix)/opt/sqlite/lib/libsqlite3.dylib
 - c: sqlite 3.55.0
 - rusqlite: sqlite 3.55.0
 - go-mattn: sqlite 3.55.0 via mattn/go-sqlite3 (cgo, libsqlite3)

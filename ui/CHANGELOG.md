@@ -15,7 +15,7 @@
   An app's own styles are named in an extension, `extension TextStyle { static let price = TextStyle(size=20, bold=true) }`,
   and used the same way: `Text("$9", .price)`; a style may also give the line height, italics and the most lines.
   `setTextStyle(.title, TextStyle(size=30))` changes a built-in one for the whole app; `textStyle(…)` is gone. To move: `style="x"` →
-  `.x`, and each `textStyle("x", …)` of your own → a `static let x`. Needs a suraes with `static let` in types.
+  `.x`, and each `textStyle("x", …)` of your own → a `static let x`. Needs a Suraes with `static let` in types.
 - **Breaking: a colour is a value of `Color`, not a text in quotes.** `Text("Late", color: .danger)` for
   `Text("Late", color: "danger")`, `Row(bg: .surface)`, `Image(…, bg: .black)`. The roles of the theme are its names, with
   `.white`, `.black`, `.clear` and `.none` (what `""` was). An app names its own in an extension,
@@ -31,7 +31,7 @@
 - **`Box` and `Circle`:** `Box(size=44, radius=12, bg="surface") [ Icon(.photo) ]` and `Circle(8, bg="danger")`, with what is
   in them in the middle, for what was a `Column` with a width, a height and half of it as its radius.
 - **`app web dev`** builds the app again at each save, and the page loads itself again at the screen it was on.
-  It asks the compiler to keep the code of what did not change: with a suraes that can, a build after an edit takes a third
+  It asks the compiler to keep the code of what did not change: with a Suraes that can, a build after an edit takes a third
   of the time.
 - **`app ios run --device` and `app ios dev --device`** install and start the app on an iPhone, the latter at each save.
   `app devices` lists the iPhones paired with this Mac. Not tried on a real one yet.
@@ -43,7 +43,7 @@
   device, and `app devices` gives each emulator that is off a port of its own.
 - **An app needs only `fun main()`.** `fun main() { ui.run(counter()) }` starts it on every platform. The exported
   `suraes_ui_main`, its `unsafe` and the second `main` that called it can go; an app that has them still works.
-  Phones need a suraes with `build --lib --entry`.
+  Phones need a Suraes with `build --lib --entry`.
 - **`Component`** is the type of a part of the screen with a state of its own: `fun counter() -> Component {` for what was
   `fun counter() -> () -> Node {`.
 - **A tap goes after the call.** `onTap` is the last parameter of `Pressable`, `.pressable` and `PlainChip` too, so
@@ -61,7 +61,7 @@
   `code.fold(line)`, `unfold`, `foldAll` and `unfoldAll`; a search or a jump that goes there opens it. With `code.wraps` a
   long line goes on below. `rowCount()` is how many rows there are then.
 - **Markdown in a `CodeEditor`.** `CodeLanguage.markdown()` colours headings, lists, links and code, and what is in a
-  block of suraes as suraes.
+  block of Suraes as Suraes.
 - **Scroll bars.** A `CodeEditor` has one that the mouse can drag, with marks where something is wrong, found or
   changed; `WithScrollBar(list)` gives one to a list of a desktop app. Phones have none.
 - **A `Drawing` that hears the mouse and the keyboard.** With `onEvent` it hears what a `Viewport` does, and `ref` gives it
@@ -87,7 +87,7 @@
   `pickFolder { path -> … }` asks for a folder (macOS and Linux; elsewhere it answers ""). `FieldRef.onKey` hears the arrows, Return
   and Escape before a field does, for a list under it; `CodeBuffer` has `onKey`, `onHover`, `onFollow`
   (a click with Command) and `pointInView`, for what floats over the text. The pointer can be `.resizeAcross` and
-  `.resizeDown`, and F1 to F12 are keys for a `KeyShortcut` on a Mac. `examples/ide`, an editor for suraes projects,
+  `.resizeDown`, and F1 to F12 are keys for a `KeyShortcut` on a Mac. `examples/ide`, an editor for Suraes projects,
   is made with them.
 - **Fixed: letters typed into the wrong field.** A `FieldRef` asked for the focus while nothing else changed was
   heard only at the next change, and could then take the focus from the field that change had opened. It is
@@ -98,7 +98,7 @@
   expect, lines indented, moved, deleted and commented out, marks under the text (`code.setMarks`) and the
   matching bracket. The text is a rope and only the lines in view are laid out, so a key in a file of 50,000 lines takes
   about 0.3 ms to draw (`bench/README.md`). `code.onEdit` tells every change, for a
-  language server. Languages: suraes, JSON, or a `CodeLanguage` of your own. Not there yet: word wrap,
+  language server. Languages: Suraes, JSON, or a `CodeLanguage` of your own. Not there yet: word wrap,
   a scroll bar, folding, brackets that close themselves. On the web, add a monospaced font with `useFont`; none is
   shipped. Tried in tests, and by script in Chromium, Firefox and WebKit; the windows of macOS, Linux and
   Windows, phones and screen readers have not been tried by hand.
@@ -109,7 +109,7 @@
   macOS only.
 - **State is a `var`.** `var count = 0` in a screen and `count += 1` in a button do what `signal(0)`,
   `count.get()` and `count.set(…)` did: closures share the variable, and the screen is drawn again after
-  every event. Hot reload keeps such variables now, each by its name (with suraes main after a5fdc6b3; an
+  every event. Hot reload keeps such variables now, each by its name (with Suraes main after a5fdc6b3; an
   older compiler starts them again), and `ui.kept(Cart())` keeps an object that several screens share. Signals stay, for a
   value that is handed on by itself. `STATE.md`, the README and the `counter` and `todo` examples are written
   this way.
@@ -233,7 +233,7 @@
 - The web: a file written to the data folder goes to the browser's database as soon as the program
   gives way, not 300 ms later. A page reloaded within those 300 ms lost the write in Chromium, Firefox
   and WebKit (the flush at `pagehide` did not get through); now a reload 50 ms after a 5 MB write keeps it.
-- **The web: tasks.** A program in a page has real tasks now (a compiler with tasks in WebAssembly, suraes
+- **The web: tasks.** A program in a page has real tasks now (a compiler with tasks in WebAssembly, Suraes
   main from 9d9f2588; the loader has had `task_start`, `task_wait`, `task_wake` since the entry below).
   `Background` runs its work in a task there too, as on every platform: several pieces of work wait for
   the network at the same time while the screen paints. The one-job queue of the browser's loop and the
@@ -287,7 +287,7 @@
     `navigatorFrom(root)` (the type `Navigator` stays);
   - `TOUCH`, `READING`, `FORM` and `BAND` are `TOUCH_SIZE`, `READING_WIDTH`, `FORM_WIDTH`, `BAND_WIDTH`;
   - no name is the same as one of the language: the list is `ListView` and the labelled slider
-    `RangeField`, since `List` and `Range` are types of suraes.
+    `RangeField`, since `List` and `Range` are types of Suraes.
 
   The building blocks moved from `src/lib.sur` to `src/foundation.sur`; `src/lib.sur` is a few lines
   of `public import` that pass on the names of the foundation, of the eleven modules of `src/parts`
@@ -501,7 +501,7 @@
 - **Carets and lengths by Unicode's rules (alterians S-01).** Fields move, delete and count
   (`maxLength`) with `std.unicode` instead of a table of `ui`'s own: a Hindi conjunct with its vowel
   sign is one character, and so are the marks of scripts the table did not know. `edit.isExtend` is gone.
-  Needs a suraes main with `std.unicode` (`3cfddf21` or later).
+  Needs a Suraes main with `std.unicode` (`3cfddf21` or later).
 - **An app of 200 screens (alterians S-04).** `bench/large/make.py` writes one of 60,213 lines. It
   builds in 4.9 s; the iOS program is 20.9 MB, the APK 23.5 MB ([bench/README.md](bench/README.md)).
 - The library of the todo example grew 6.3% since 22 December: audio, video, camera, gallery, browser login, push, crash reports and Unicode's tables.
@@ -520,7 +520,7 @@
   - Verified 23 December 2026 with bundletool 1.18.3: the bundle's manifest, assets and symbols; the
     password in no argument and no output; the APKs made from it on an Android 16 emulator.
   - Not verified: anything with a store account (a signed `.ipa`, both uploads, the guide itself),
-    a phone, and the phone builds on GitHub's machines, which wait for a published build of suraes main.
+    a phone, and the phone builds on GitHub's machines, which wait for a published build of Suraes main.
 
 - **Push notifications on iOS (alterians S-17).** The device token was there; the rest is new.
   - `push = true` in `[app.ios]`: the app tool gives a simulator build the entitlement, and refuses
@@ -560,7 +560,7 @@
 
 - **Crash reports (alterians S-18, multiplatform WP-08): `ui.onCrash`.**
   - A panic, a stack overflow or a fatal signal is written to a file in the app's folder as it
-    happens, by the suraes runtime (`suraes_crash_fd`, which needs the compiler of 23 December
+    happens, by the Suraes runtime (`suraes_crash_fd`, which needs the compiler of 23 December
     2026 or later), with the calls that led to it. The next start makes a report of it and gives
     it to `ui.onCrash`, until the app says with `ui.forgetCrash` that it was sent; the last
     twenty are kept. Nothing is sent by the package.
@@ -636,7 +636,7 @@
     on the UI thread. A closed file answers what is left with nil.
   - iOS and macOS use `AVAssetImageGenerator`, Android `MediaMetadataRetriever` with
     `libjnigraphics`.
-  - `Image.toJpeg(quality)` is a baseline encoder in suraes (4:2:0, the standard's tables, on
+  - `Image.toJpeg(quality)` is a baseline encoder in Suraes (4:2:0, the standard's tables, on
     white where the picture is transparent). At quality 95 it is as large and as close to the
     picture as libjpeg: 3,189 bytes and 1.30 off on average for a 160 x 96 picture, against
     libjpeg's 3,229 and 1.32. A 1080p still takes about 65 ms on an Apple silicon Mac.
@@ -1118,10 +1118,10 @@
   December 2026: universal binary, `plutil -lint` OK, an app launched with `/` as its folder
   read `assets/images/note.txt` from `Contents/Resources`, `hdiutil verify` OK. Not verified:
   Developer ID signing, notarization, stapling, and opening the app on a Mac that never had
-  suraes (no Apple account here); the disk image is made with `hdiutil makehybrid` + `convert`
+  Suraes (no Apple account here); the disk image is made with `hdiutil makehybrid` + `convert`
   because `hdiutil create` cannot mount its image in this sandbox.
 
-- **Docs corrected (WP-05):** `ui/README.md`, `ui/tools/app/README.md` and `ui/CHANGELOG.md` no longer claim reload is "well under a second" or that the APK is 2.2 MB; both give measured figures (todo example: 8.1 s median hot reload, 6.26 MB debug APK, 22 December 2026; `docs/multiplatform/benchmarks.md` explains how to repeat every measurement). `ui/ROADMAP.md` drops the Compose "23 MB" figure (JetBrains: about 9 MB, May 2025) and old Compose/React Native versions, lists what is actually missing instead, and says how far the widget waves have really been tried. `ui/bench` now asks for suraes 0.7 so `sh run.sh` works without `SURAES_ALLOW_NEWER` (verified). Not checked: anything on a phone.
+- **Docs corrected (WP-05):** `ui/README.md`, `ui/tools/app/README.md` and `ui/CHANGELOG.md` no longer claim reload is "well under a second" or that the APK is 2.2 MB; both give measured figures (todo example: 8.1 s median hot reload, 6.26 MB debug APK, 22 December 2026; `docs/multiplatform/benchmarks.md` explains how to repeat every measurement). `ui/ROADMAP.md` drops the Compose "23 MB" figure (JetBrains: about 9 MB, May 2025) and old Compose/React Native versions, lists what is actually missing instead, and says how far the widget waves have really been tried. `ui/bench` now asks for Suraes 0.7 so `sh run.sh` works without `SURAES_ALLOW_NEWER` (verified). Not checked: anything on a phone.
 
 - **Fixed: files in `assets/` never reached a phone.** The packager (`tools/app`) now copies the
   project's `assets/` into the iOS app, the APK and the AAB (hidden files left out; a symbolic
@@ -1514,7 +1514,7 @@
   Android), so it shows at once the next time the app runs, also offline; the oldest files go
   past 500 (`ImageCache.maxFiles`). A fetch that fails is tried again 15 seconds later.
   `ImageSource.url`; `ImageCache.dir`, `fetches`, `fetched`, `fetching()`.
-- **HTTPS on Android** needs no setup: `std.http` (suraes 0.7) checks servers against
+- **HTTPS on Android** needs no setup: `std.http` (Suraes 0.7) checks servers against
   Android's own root certificates.
 - **Rows**: a child with its own height, and any image or spinner, keeps its height and is
   centred in the row instead of being stretched to it.
@@ -1555,7 +1555,7 @@
   Both leave the same way: a closed one stays over the screen for 0.16 s, taking no taps.
   `Canvas.fade`/`unfade` paint at an opacity, images included. `Ui.motionOf(path)` tells
   how far a transition is. Tests use `anim.useTestClock()`, which `Ui.tick` moves on.
-- **Needs suraes 0.7** (`>=0.7, <0.8`), for keeping signals across reloads.
+- **Needs Suraes 0.7** (`>=0.7, <0.8`), for keeping signals across reloads.
 - **Edge to edge and the keyboard**: the field being typed in stays in view. When the soft
   keyboard comes up (or the screen gets shorter under a focused field), the scroll views
   around the field scroll just enough to show it. On Android 11 and later the app is drawn
@@ -1578,7 +1578,7 @@
   the same place, as long as its type (down to its fields, `mem.type_key`) is the same. From
   the first signal that changed, that screen's signals start again. Outside a dev host
   `signal` costs one lookup at the first call. The dev host's entry (`suraes_ui_dev_host`)
-  now answers with a number. This needs suraes 0.7 (generic `mem.transmute`).
+  now answers with a number. This needs Suraes 0.7 (generic `mem.transmute`).
 - **Widgets**: `checkbox(checked, label)` and `toggle(on, label)` (a switch), both drawn
   here, flipped by a tap anywhere on them, read by screen readers with their state
   (VoiceOver and macOS as checkboxes, TalkBack with the state after the label); `spinner()`,
@@ -1676,7 +1676,7 @@
   method, screen reader (AT-SPI) or X11 yet. New: `linux.sur`, `wl.sur`, `xkb.sur`,
   `linuxsys.sur`.
 - **Icons of our own.** `ui.icon` and every widget that takes an icon name draw 336 icons made by
-  suraes (a 24 grid, round caps, soft corners, three styles) instead of the Material Symbols font.
+  Suraes (a 24 grid, round caps, soft corners, three styles) instead of the Material Symbols font.
   The font (`fonts/MaterialSymbols-subset.ttf`, its licence, `iconfont.sur`, `tools/icons/`) is
   gone and the program is smaller. The old names (`arrow_back`, `delete`, `visibility`, …) still
   work as names of the same concepts; `iconNames()` lists the new names only. Icons that point
@@ -1699,9 +1699,9 @@
 
 ## 0.1.0
 
-First version. Needs suraes 0.6.
+First version. Needs Suraes 0.6.
 
-- **Self-drawn UI**: suraes lays out and paints every pixel; no Swift, Kotlin, Java,
+- **Self-drawn UI**: Suraes lays out and paints every pixel; no Swift, Kotlin, Java,
   Objective-C or platform widgets in an app. iOS through the Objective-C runtime (classes
   made at run time, scene lifecycle), Android as a NativeActivity APK with no Java code,
   macOS as an NSWindow; all reached through dlopen/dlsym.
@@ -1725,7 +1725,7 @@ First version. Needs suraes 0.6.
   changed rectangles and slides one scroll view on the GPU (`setGpu`), and a thread that
   hands frames to the window so the UI thread never waits for a buffer (`setThreaded`).
 - **Scrolling by copy**: a scroll moves the pixels already drawn and paints only the strip
-  that comes into view; on the iOS simulator a scroll frame costs 0.2 ms of suraes work.
+  that comes into view; on the iOS simulator a scroll frame costs 0.2 ms of Suraes work.
 - **Examples**: `counter`, `todo` and `gallery`.
 - **App packager** (`tools/app`): builds and signs the iOS `.app` and the Android APK, and
   installs and launches them on a simulator or emulator. Settings in `[app]` of

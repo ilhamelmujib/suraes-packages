@@ -3,7 +3,7 @@
 import json, statistics, sys
 
 data = json.load(open(sys.argv[1] if len(sys.argv) > 1 else "results.json"))
-order = ["suraes", "franz-go", "librdkafka"]
+order = ["Suraes", "franz-go", "librdkafka"]
 
 
 def med(runs, f):

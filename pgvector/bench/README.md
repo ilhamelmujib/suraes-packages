@@ -27,7 +27,7 @@ The clients, each in pgvector's binary form both ways:
   connection, `pgxpool` for the 16 tasks, `CopyFrom` for COPY.
 - **pgvector-rust** 0.4.2 with **tokio-postgres** 0.7.19 (Rust, tokio 1.54): prepared statements, a
   connection per task, `BinaryCopyInWriter` for COPY, `query_raw` to stream the read.
-- **suraes pgvector**: `pgvector.register` (`registerClient` on a connection), a pool of
+- **Suraes pgvector**: `pgvector.register` (`registerClient` on a connection), a pool of
   16 for the 16 tasks, `copyRows` with `pgvector.write`, `queryEach` to stream the read.
 
 ## Running

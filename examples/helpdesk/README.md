@@ -12,7 +12,7 @@ A multi-tenant helpdesk with AI reply drafts: a shared inbox for the support tea
 
 Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`openai`](../../openai), [`smtp`](../../smtp), [`s3`](../../s3), [`image`](../../image), and [`mcp`](../../mcp).
 
-- Needs **suraes 0.4 or newer** and **PostgreSQL with pgvector**. Redis is optional.
+- Needs **Suraes 0.4 or newer** and **PostgreSQL with pgvector**. Redis is optional.
 - **Runs without an API key.** The default mode uses a deterministic fake model.
 - It follows the four versions of the flagship plan:
   - v1: accounts, conversations, live updates;
@@ -116,7 +116,7 @@ docker compose -f deploy/compose.yaml up --build     # http://localhost:8080, em
 docker compose -f deploy/compose.yaml up --scale app=4   # more instances
 ```
 
-- **Image.** One image for all commands; only the `command` differs. `deploy/build.sh` asks suraes to compile for Linux (`--target aarch64-linux` or `x86_64-linux`, `--emit=obj`), then the first stage of the Dockerfile links the result with `cc` from the `gcc:14` image. The final image is `debian:trixie-slim`, the same Debian as `gcc:14`, so the glibc versions match. The process runs as a non-root user.
+- **Image.** One image for all commands; only the `command` differs. `deploy/build.sh` asks Suraes to compile for Linux (`--target aarch64-linux` or `x86_64-linux`, `--emit=obj`), then the first stage of the Dockerfile links the result with `cc` from the `gcc:14` image. The final image is `debian:trixie-slim`, the same Debian as `gcc:14`, so the glibc versions match. The process runs as a non-root user.
 - **Setup.** The `setup` service runs `seed` once (migrations + demo data). The app and worker start only after setup finishes.
 - **Caddy.** Caddy finds all `app` containers through DNS (`dynamic a`), spreads requests round-robin (WebSocket too), and skips instances whose `/api/health` fails. `flush_interval -1` makes sure AI drafts (SSE) are sent piece by piece. For a real domain, replace `:80` with the domain name and Caddy handles the HTTPS certificate.
 
@@ -348,7 +348,7 @@ To stay readable, v1 does not have:
 - **Prompt injection.** Article text and customer messages go into a real model's prompt. The draft is still read by an agent before it is sent, but do not give the model tools that can change data without supervision.
 - **Inbound email (replying by email) and SLAs.**
 - **Token revocation.** JWT tokens, including the 30-day assistant token, are valid until they expire. To revoke all of them, change `HELPDESK_JWT_SECRET`. A list of tokens that can be revoked one by one is the next step.
-- **An image without a compiler in it.** Until suraes is released for Linux, the object file is built on the host (`deploy/build.sh`).
+- **An image without a compiler in it.** Until Suraes is released for Linux, the object file is built on the host (`deploy/build.sh`).
 
 ## Tests
 

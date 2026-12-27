@@ -8,9 +8,9 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-**OAuth 2.0 and OpenID Connect for suraes, the client side: the authorization code flow with
+**OAuth 2.0 and OpenID Connect for Suraes, the client side: the authorization code flow with
 PKCE, client credentials, refresh tokens, the device flow, revocation and introspection;
-discovery, a key cache that follows key rotation, and ID token validation.** Pure suraes on
+discovery, a key cache that follows key rotation, and ID token validation.** Pure Suraes on
 `std` and the [`jwt`](../jwt/) package: no OpenSSL, no C library. State, nonce and PKCE are on
 by default, `alg: none` is not accepted anywhere, and every address must be `https`.
 
@@ -24,7 +24,7 @@ layer you get when you give it an `issuer`.
 suraes add oauth                # or oauth@0.2.0
 ```
 
-It needs suraes 0.7 and brings the `jwt` package with it (ID tokens are checked by
+It needs Suraes 0.7 and brings the `jwt` package with it (ID tokens are checked by
 `jwt`'s verifier).
 
 ## Quick start: sign in with a provider
@@ -206,7 +206,7 @@ three 2-second rounds; Apple M5, macOS 26; higher is better). [bench/](bench/) h
 
 <!-- bench:start -->
 
-| Token | suraes `oauth` | go-oidc 3.14 (Go) | `openidconnect` 4.1 (Rust) |
+| Token | Suraes `oauth` | go-oidc 3.14 (Go) | `openidconnect` 4.1 (Rust) |
 |---|---:|---:|---:|
 | RS256, 1 thread | **46,503** | 35,193 | 11,096 |
 | RS256, 4 threads | **119,107** | 74,899 | 24,478 |
@@ -215,7 +215,7 @@ three 2-second rounds; Apple M5, macOS 26; higher is better). [bench/](bench/) h
 
 <!-- bench:end -->
 
-suraes is ahead on both algorithms. The signature checks are `std.crypto`'s: for RS256,
+Suraes is ahead on both algorithms. The signature checks are `std.crypto`'s: for RS256,
 `rsa.verifier`'s Montgomery context, and for ES256 the P-256 kernel of `std.crypto.ec` with a
 prepared key (the `jwt` package keeps `ec.verifier`'s tables of multiples of each EC key of
 the set, so a check does a quarter of the doublings). The validation around the signature
@@ -267,4 +267,4 @@ real server checks and listens on 127.0.0.1 only.
 
 ## License
 
-Apache 2.0, like suraes.
+Apache 2.0, like Suraes.

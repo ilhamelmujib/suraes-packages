@@ -16,14 +16,14 @@ broker to run: the queue is a table in the database you already have, on the
 
 ## Benchmarks
 
-The same workloads in suraes, in [River](https://riverqueue.com) 0.51 (Go, pgx) and in
+The same workloads in Suraes, in [River](https://riverqueue.com) 0.51 (Go, pgx) and in
 [apalis-postgres](https://github.com/geofmureithi/apalis) 1.3 (Rust, sqlx, tokio), against one
 PostgreSQL 18 in Docker on the same machine (Apple M5, macOS, loopback, best of 3 runs, each
 client in a process of its own). Each client runs its library's recommended settings with
 100 workers. [bench/](bench/) has the programs and how to run them;
 [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-| Workload | suraes jobs | River (Go) | apalis-postgres (Rust) |
+| Workload | Suraes jobs | River (Go) | apalis-postgres (Rust) |
 |---|---:|---:|---:|
 | insert one job at a time (jobs/s) | **3,863** | 1,283 | 1,116 |
 | insert one job at a time from 16 tasks (jobs/s) | **15,736** | 7,325 | 3,530 |
@@ -38,7 +38,7 @@ client in a process of its own). Each client runs its library's recommended sett
 Where it is behind: apalis-postgres uses half the memory, 10–11 MB against 22–24 MB while
 working jobs, and 10 MB against 38 MB when 16 tasks insert at once (River: 25 MB). For bulk
 inserts apalis spends 0.5 µs of client CPU per job against 1.1 µs here, though it inserts
-half as many jobs per second. suraes is ahead on every throughput and latency row, and in
+half as many jobs per second. Suraes is ahead on every throughput and latency row, and in
 client CPU on every other workload.
 
 Why: one statement writes a finished batch and takes the next, where River and apalis
@@ -53,7 +53,7 @@ how often it notifies and polls in between, which is where its p99 comes from.
 suraes add jobs                    # or jobs@0.1.1
 ```
 
-jobs 0.1 needs suraes 0.6 and PostgreSQL 12 or newer.
+jobs 0.1 needs Suraes 0.6 and PostgreSQL 12 or newer.
 
 ## Quick start
 

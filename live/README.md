@@ -15,7 +15,7 @@ that hears it gets the message, also those at your other servers when they share
 suraes add live            # or live@0.1.1
 ```
 
-Needs suraes 0.7. The Redis part was checked with Redis 8.
+Needs Suraes 0.7. The Redis part was checked with Redis 8.
 
 ## Quick start
 
@@ -43,7 +43,7 @@ import pkg.live.shared
 let hub = live.hub(bus: some(shared.redisBus("redis://10.0.0.5:6379", name: "shop")?))
 ```
 
-A page needs nothing but the browser's `WebSocket`; an app written in suraes has
+A page needs nothing but the browser's `WebSocket`; an app written in Suraes has
 [`websocket.live`](../websocket/), which connects again by itself.
 [examples/server.sur](examples/server.sur) is a chat with its page.
 

@@ -1,20 +1,20 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=10">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=10" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=11">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=11" width="100%">
 </picture>
 </p>
 
 <p align="center">
-  <img alt="written in pure suraes" src="https://img.shields.io/badge/written%20in-pure%20suraes-c9a45c?style=flat-square">
+  <img alt="written in pure Suraes" src="https://img.shields.io/badge/written%20in-pure%20suraes-c9a45c?style=flat-square">
   <img alt="no C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS 1.3" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
   <a href="LICENSE"><img alt="license Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
 <p align="center">
-  The twenty-eight official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
-  the web and AI, written in suraes with no C library and no OpenSSL,<br>
+  The twenty-eight official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  the web and AI, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
 
@@ -61,7 +61,7 @@
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt="">
       <h3><a href="sqlite/">sqlite</a></h3>
       SQLite: rows into your structs, prepared statements, transactions, migrations, a pool for
-      tasks, functions in suraes. Loads the system's <code>libsqlite3</code> at run time: no
+      tasks, functions in Suraes. Loads the system's <code>libsqlite3</code> at run time: no
       header, no linking.
       <br><br>
       <b>Level with rusqlite</b>, and 2–4.5× ahead of the Go, JavaScript and Python clients
@@ -314,7 +314,7 @@
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-templates.svg?v=3" width="48" align="left" alt="">
       <h3><a href="templates/">templates</a></h3>
-      HTML templates compiled to suraes functions: expressions checked by the compiler, HTML escaping, layouts, includes, loops with an empty case, and whitespace control.
+      HTML templates compiled to Suraes functions: expressions checked by the compiler, HTML escaping, layouts, includes, loops with an empty case, and whitespace control.
       <br><br>
       <b>5.5× as fast as templ and up to 27× as fast as html/template</b>, with a tenth of their memory; sailfish and askama are 2–7× faster.
       <br><br>
@@ -339,10 +339,10 @@ suraes add websocket
 suraes add yaml
 ```
 
-`suraes add` picks the newest release that works with your suraes (`suraes add redis@0.3.0`
-picks one), and pins it in `suraes.toml`. Adding by name needs suraes 0.4; with suraes 0.3,
+`suraes add` picks the newest release that works with your Suraes (`suraes add redis@0.3.0`
+picks one), and pins it in `suraes.toml`. Adding by name needs Suraes 0.4; with Suraes 0.3,
 give the source of a release made for it: `suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`
-(each package's CHANGELOG says which suraes it needs).
+(each package's CHANGELOG says which Suraes it needs).
 
 ```suraes
 import pkg.postgres
@@ -360,12 +360,12 @@ import pkg.yaml
 
 The standard library holds what nearly every program needs; anything named after a
 product (Redis, Postgres, S3) is a package here: a library a project adds when it needs
-it, written and checked by the suraes project to the same rules as the standard library.
+it, written and checked by the Suraes project to the same rules as the standard library.
 
 ## Rules every package follows
 
-- **Layout:** `suraes.toml` (with the suraes versions it was checked with:
-  `suraes = ">=0.4, <0.5"`; a package for suraes 0.3 writes `>=0.3`, since 0.3 reads no bound),
+- **Layout:** `suraes.toml` (with the Suraes versions it was checked with:
+  `suraes = ">=0.4, <0.5"`; a package for Suraes 0.3 writes `>=0.3`, since 0.3 reads no bound),
   `src/lib.sur`, `tests/`, `examples/`, `README.md` (starting with its `suraes add` line),
   `CHANGELOG.md`.
 - **Names:** after what the package talks to (`redis`); public names are lowerCamelCase,
@@ -376,14 +376,14 @@ it, written and checked by the suraes project to the same rules as the standard 
   default. Tests end with no leaks.
 - **No global state:** a client is a value you create.
 - **Docs:** every public item has a doc comment.
-- **Pure suraes first:** a protocol is written in suraes; a C library only when
+- **Pure Suraes first:** a protocol is written in Suraes; a C library only when
   rewriting it makes no sense, and then loaded from the system.
 - **Dependencies:** the standard library and other official packages only.
 - **Versions:** semver per package, tags `<name>-v<version>` (`redis-v0.2.0`); `0.x`
   until the API has had a real user. A patch release never breaks code; a change that
   does needs a new minor version and a `### Breaking` entry in the package's CHANGELOG,
-  with how to move. When a new suraes minor comes out, every package is tested with it
-  (suraes's own CI runs them with each `-dev` build) and released again with its bound
+  with how to move. When a new Suraes minor comes out, every package is tested with it
+  (Suraes's own CI runs them with each `-dev` build) and released again with its bound
   raised.
 
 `sh .ci/check.sh [package…]` runs the checks the CI runs: formatting, tests (live tests
@@ -400,13 +400,13 @@ Apache 2.0 (`LICENSE`).
 <sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL a trademark
 of Oracle and/or its affiliates, Redis a trademark of Redis Ltd., SQLite a trademark of Hipp, Wyrick & Company, Inc., and
 MongoDB a trademark of MongoDB, Inc. These packages are not made, endorsed or supported by them; the
-logos are shown only to say what each package talks to. The suraes logo belongs to the
-suraes project.</sub>
+logos are shown only to say what each package talks to. The Suraes logo belongs to the
+Suraes project.</sub>
 
 
 <h1 align="center">web</h1>
 
-<h3 align="center">A web framework in pure suraes.</h3>
+<h3 align="center">A web framework in pure Suraes.</h3>
 
 <p align="center">
   Routes with parameters, middleware, JSON into your structs, forms and uploads, cookies,
@@ -428,12 +428,12 @@ suraes project.</sub>
 worker threads, all answering the same four routes with the same bytes (checked before
 anything is timed). `wrk -t4` on the same machine, keep-alive, loopback; every server gets a
 10 s warm-up, then 3 rounds of 10 s taken in turns. macOS 26 on an Apple M5 (4 performance
-and 6 efficiency cores); suraes `main` after 0.3.0 (its scheduler fix is in the next release).
+and 6 efficiency cores); Suraes `main` after 0.3.0 (its scheduler fix is in the next release).
 
 <!-- bench:start -->
 Requests per second (median of 3 rounds of 10 s; higher is better):
 
-| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| Workload | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | plaintext: `GET /plaintext` | 184k | **185k** | 183k | 181k |
 | json: a struct as JSON | **173k** | 172k | 170k | 165k |
@@ -444,7 +444,7 @@ Requests per second (median of 3 rounds of 10 s; higher is better):
 
 Latency, 99th percentile (ms; lower is better):
 
-| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| Workload | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | plaintext: `GET /plaintext` | 0.84 | 0.80 | **0.77** | 0.93 |
 | json: a struct as JSON | 0.95 | 0.88 | **0.84** | 1.05 |
@@ -455,7 +455,7 @@ Latency, 99th percentile (ms; lower is better):
 
 Server CPU per request (µs, user and system time of all its threads; lower is better):
 
-| Workload | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| Workload | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | plaintext: `GET /plaintext` | 25.7 | **22.0** | 24.9 | 27.3 |
 | json: a struct as JSON | 27.8 | **22.6** | 26.0 | 29.1 |
@@ -464,7 +464,7 @@ Server CPU per request (µs, user and system time of all its threads; lower is b
 | pipelined: 16 requests per write | 2.6 | **2.6** | 5.2 | 3.9 |
 | conn512: 512 connections | 28.4 | **24.0** | 27.2 | 29.3 |
 
-| | suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
+| | Suraes<br><sub>pkg.web</sub> | Rust<br><sub>actix-web</sub> | Rust<br><sub>axum</sub> | Go<br><sub>Fiber</sub> |
 |---|---|---|---|---|
 | binary (MB) | 0.47 | 3.34 | 0.96 | 10.76 |
 | start to first answer (ms) | 12.8 | 11.7 | 11.8 | 13.1 |
@@ -474,11 +474,11 @@ Server CPU per request (µs, user and system time of all its threads; lower is b
 What these say, plainly:
 
 - **Requests per second** are a tie: all four are within 1–2% of each other on every workload
-  but pipelining, closer than the spread between rounds. With 16 requests per write, suraes and
+  but pipelining, closer than the spread between rounds. With 16 requests per write, Suraes and
   actix-web serve about 2.3–2.4M a second, against 1.3M for axum and 1.1M for Fiber.
-- **Latency**: suraes has the lowest average on four of six workloads. At the 99th percentile
+- **Latency**: Suraes has the lowest average on four of six workloads. At the 99th percentile
   actix-web and axum are ahead by 0.05–0.3 ms, and pipelined by more (14 ms against 3–11 ms).
-- **CPU**: suraes uses 10–25% more CPU per request than actix-web, and about as much as axum and
+- **CPU**: Suraes uses 10–25% more CPU per request than actix-web, and about as much as axum and
   Fiber. Most of the difference is time in the kernel.
 - **Size**: the smallest binary (0.45 MB). Memory sits between the Rust servers and Fiber.
 
@@ -490,7 +490,7 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 suraes add web               # or web@0.4.0
 ```
 
-web 0.4 needs suraes 0.6. With suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
+web 0.4 needs Suraes 0.6. With Suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
 
 ## Quick start
 
@@ -691,10 +691,10 @@ balancer), HTTP/2, WebSocket (a `websocket` package is planned), compression.
 
 ## Requirements
 
-suraes 0.4 or later (web 0.1.0 works with suraes 0.3); macOS, Linux.
+Suraes 0.4 or later (web 0.1.0 works with Suraes 0.3); macOS, Linux.
 
 
-<h3 align="center">kafka — a Kafka client in pure suraes</h3>
+<h3 align="center">kafka — a Kafka client in pure Suraes</h3>
 
 <p align="center">
   Produce with batching, compression and idempotence; consume alone or in a group; create and list topics.<br>
@@ -707,7 +707,7 @@ suraes 0.4 or later (web 0.1.0 works with suraes 0.3); macOS, Linux.
 suraes add kafka               # or kafka@0.2.0
 ```
 
-Needs suraes 0.6 and a broker of Kafka 2.1 or later (checked on 3.9).
+Needs Suraes 0.6 and a broker of Kafka 2.1 or later (checked on 3.9).
 
 ## Quick start
 
@@ -777,12 +777,12 @@ is the shortcut for text values.
 
 ## Benchmarks
 
-Eight workloads, the same in suraes, **franz-go** 1.22 and **librdkafka** (confluent-kafka-go
+Eight workloads, the same in Suraes, **franz-go** 1.22 and **librdkafka** (confluent-kafka-go
 2.16, so cgo), against one Kafka 3.9 broker in docker on the same machine (macOS, Apple silicon,
 10 cores). Median of 5 runs, each in a process of its own; [bench/](bench/) has the programs and
 settings.
 
-| workload | suraes | franz-go | librdkafka |
+| workload | Suraes | franz-go | librdkafka |
 |---|---:|---:|---:|
 | produce 2M × 16 B, acks=1 (records/s) | **7.07 M** | 6.79 M | 3.48 M |
 | produce 2M × 16 B, acks=all, idempotent | **6.93 M** | 6.79 M | 3.45 M |
@@ -795,11 +795,11 @@ settings.
 
 ¹ confluent-kafka-go calls into C once per message; the number is the binding's, not librdkafka's.
 
-suraes is ahead on small produce (by 4 to 2 %, within the run-to-run spread of franz-go's
+Suraes is ahead on small produce (by 4 to 2 %, within the run-to-run spread of franz-go's
 best rounds), on latency, and on memory (6 MB against 43 to 158 MB for produce). It ties on
 1 KiB produce, where the broker and CRC-32C are the limit; **franz-go is faster at reading** (1.2 to
-1.7 times), at CPU per record at 1 KiB (suraes uses about 1.7 times as much), and at
-start-up. The checksum is in suraes code (about 1.3 GB/s; the others use the processor's
+1.7 times), at CPU per record at 1 KiB (Suraes uses about 1.7 times as much), and at
+start-up. The checksum is in Suraes code (about 1.3 GB/s; the others use the processor's
 instruction). Details in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Tests
@@ -810,7 +810,7 @@ are tested when `KAFKA_TLS_ADDR`, `KAFKA_SASL_ADDR`, `KAFKA_SASL_TLS_ADDR` or `K
 set; see the header of each file in [tests/](tests/).
 
 
-<h3 align="center">otel — OpenTelemetry in pure suraes</h3>
+<h3 align="center">otel — OpenTelemetry in pure Suraes</h3>
 
 <p align="center">
   Traces and metrics, W3C trace context, samplers, a batch processor that never blocks the program;<br>
@@ -823,7 +823,7 @@ set; see the header of each file in [tests/](tests/).
 suraes add otel               # or otel@0.1.0
 ```
 
-otel 0.1 needs suraes 0.6.
+otel 0.1 needs Suraes 0.6.
 
 ## Quick start
 
@@ -860,20 +860,20 @@ and `/metrics`), [metrics.sur](examples/metrics.sur) (metrics for Prometheus), a
 
 ## Benchmarks
 
-Eight workloads, the same in suraes, the **OpenTelemetry Go SDK** 1.48.0 and the **OpenTelemetry
+Eight workloads, the same in Suraes, the **OpenTelemetry Go SDK** 1.48.0 and the **OpenTelemetry
 Rust SDK** 0.33.1 (macOS, Apple silicon, 10 cores; median of 5 runs, each workload in a process of its
 own, default settings of each SDK). [bench/](bench/) has the programs and how to run them;
 `run.py` holds a lock so that timed runs do not overlap. The machine was shared with other
 work, which moves single runs by a factor of two: all three SDKs ran in the same quiet minutes,
 workload by workload, and the runs of one SDK are within 10% of each other.
 
-**Where suraes is behind**: the Rust SDK is faster at everything that makes a recorded span or touches a counter
+**Where Suraes is behind**: the Rust SDK is faster at everything that makes a recorded span or touches a counter
 (by 5× at a span that is sampled, 2× at a counter with attributes, 2× at a histogram, 5× at a counter
 with none), and the Go SDK is 3× faster when 8 threads add to one series.
 
 #### Cost of one operation (nanoseconds, lower is better)
 
-| Workload | suraes | otel-go | otel-rust |
+| Workload | Suraes | otel-go | otel-rust |
 |---|---:|---:|---:|
 | span, sampling off (start, 3 attributes, end) | **39.6** | 125.3 | 40.8 |
 | span, sampling on (default batch queue) | 587.3 | 576.3 | **104.5** |
@@ -885,7 +885,7 @@ with none), and the Go SDK is 3× faster when 8 threads add to one series.
 
 #### Exporting 200,000 spans (five attributes and an event each) as OTLP over HTTP, 512 per request
 
-| | suraes | otel-go | otel-rust |
+| | Suraes | otel-go | otel-rust |
 |---|---:|---:|---:|
 | spans per second, creating, encoding and sending (higher is better) | 916,607 | 574,460 | **1,164,911** |
 | bytes sent per span | **240.3** | 247.9 | 247.9 |
@@ -894,7 +894,7 @@ with none), and the Go SDK is 3× faster when 8 threads add to one series.
 
 #### Peak memory, MB (lower is better)
 
-| | suraes | otel-go | otel-rust |
+| | Suraes | otel-go | otel-rust |
 |---|---:|---:|---:|
 | span, sampling off | **2.1** | 23.5 | 2.8 |
 | span, sampling on | 9.3 | 23.4 | **3.6** |
@@ -904,9 +904,9 @@ with none), and the Go SDK is 3× faster when 8 threads add to one series.
 Notes on reading them. A span that is not sampled costs the same as in Rust and a third of Go:
 three atomic adds for the ids, the sampler, and methods that return at once: no span record is made.
 `span, on, 8 threads` drops most of its spans in every SDK that has the default queue of 2,048
-(suraes 914,000 of 1,000,000, Go 569,000, Rust 326): a producer that makes spans faster than
+(Suraes 914,000 of 1,000,000, Go 569,000, Rust 326): a producer that makes spans faster than
 one exporter task takes them loses the rest, which is what that queue is for; the numbers are
-the cost of making them. The bytes per span differ because suraes writes no span flags and no
+the cost of making them. The bytes per span differ because Suraes writes no span flags and no
 dropped counts that are zero.
 
 ## What it does
@@ -950,7 +950,7 @@ every `delay` seconds, from a task of its own. A span that ends when the queue i
 never waited for. `flush(timeout)` and `shutdown(timeout)` wake the task at once; `shutdown` hands the last batch
 an export deadline of `timeout`, so a collector that is down delays the end of the program by that much and no
 more. A processor, or a `Telemetry`, whose last reference goes away shuts down by itself: forgetting
-`shutdown` loses nothing, and does not leave tasks behind (suraes reports those as leaks).
+`shutdown` loses nothing, and does not leave tasks behind (Suraes reports those as leaks).
 
 ### Propagation
 
@@ -1074,9 +1074,9 @@ Apache 2.0.
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-**OAuth 2.0 and OpenID Connect for suraes, the client side: the authorization code flow with
+**OAuth 2.0 and OpenID Connect for Suraes, the client side: the authorization code flow with
 PKCE, client credentials, refresh tokens, the device flow, revocation and introspection;
-discovery, a key cache that follows key rotation, and ID token validation.** Pure suraes on
+discovery, a key cache that follows key rotation, and ID token validation.** Pure Suraes on
 `std` and the [`jwt`](../jwt/) package: no OpenSSL, no C library. State, nonce and PKCE are on
 by default, `alg: none` is not accepted anywhere, and every address must be `https`.
 
@@ -1090,7 +1090,7 @@ layer you get when you give it an `issuer`.
 suraes add oauth                # or oauth@0.1.0
 ```
 
-It needs suraes 0.6 and brings the `jwt` package with it (ID tokens are checked by
+It needs Suraes 0.6 and brings the `jwt` package with it (ID tokens are checked by
 `jwt`'s verifier).
 
 ## Quick start: sign in with a provider
@@ -1252,7 +1252,7 @@ three 2-second rounds; Apple M5, macOS 26; higher is better). [bench/](bench/) h
 
 <!-- bench:start -->
 
-| Token | suraes `oauth` | go-oidc 3.14 (Go) | `openidconnect` 4.1 (Rust) |
+| Token | Suraes `oauth` | go-oidc 3.14 (Go) | `openidconnect` 4.1 (Rust) |
 |---|---:|---:|---:|
 | RS256, 1 thread | **38,388** | 35,193 | 11,096 |
 | RS256, 4 threads | **85,247** | 74,899 | 24,478 |
@@ -1261,7 +1261,7 @@ three 2-second rounds; Apple M5, macOS 26; higher is better). [bench/](bench/) h
 
 <!-- bench:end -->
 
-Where suraes does not win: **ES256**, by a wide margin (8× behind go-oidc, 3× behind the Rust
+Where Suraes does not win: **ES256**, by a wide margin (8× behind go-oidc, 3× behind the Rust
 crate). ID tokens that matter most in practice are RS256 (what most providers sign with), where
 it is ahead; for ES256 the time is in `std.crypto.ec`'s signature verification (the `jwt`
 package measures the same: ES256 verification 3,988 a second in its own table), and the ECDSA
@@ -1315,10 +1315,10 @@ real server checks and listens on 127.0.0.1 only.
 
 ## License
 
-Apache 2.0, like suraes.
+Apache 2.0, like Suraes.
 
 
-<h3 align="center">clickhouse — a ClickHouse client in pure suraes</h3>
+<h3 align="center">clickhouse — a ClickHouse client in pure Suraes</h3>
 
 <p align="center">
   The native TCP protocol: columnar blocks in and out, LZ4, query parameters, a pool for tasks, TLS.<br>
@@ -1331,7 +1331,7 @@ Apache 2.0, like suraes.
 suraes add clickhouse               # or clickhouse@0.1.0
 ```
 
-Needs suraes 0.6. Checked on ClickHouse 26.12.
+Needs Suraes 0.6. Checked on ClickHouse 26.12.
 
 ## Quick start
 
@@ -1368,7 +1368,7 @@ More in [examples/](examples/): [query.sur](examples/query.sur) (types, paramete
 | Columns | one flat list per column, as ClickHouse sends them: numbers in one `[Int]` or `[Double]` (copied in one piece), strings in one byte buffer with their ends; `intAt`, `doubleAt`, `stringAt`, `bytesOf`, `arrayAt`, `isNull`; `value(i)` gives any type as a `Value`, `text(i)` as the server's `toString` would |
 | Types | `Int8`…`Int256`, `UInt8`…`UInt256`, `Float32/64`, `Bool`, `Decimal(P, S)` (up to 256 bits), `String`, `FixedString`, `UUID`, `IPv4`, `IPv6`, `Date`, `Date32`, `DateTime`, `DateTime64` with time zones, `Enum8/16`, `Nullable`, `LowCardinality`, `Array`, `Map`, `Tuple` (named or not, nested to any depth), `Nothing`, `SimpleAggregateFunction` |
 | Inserts | `insert` (a block), `insertStream` (blocks from a function, one `INSERT`); columns matched by name and converted to the table's types: `ofInts` into any integer, date or decimal column, `ofStrings` into strings, enums, UUIDs, IP addresses, decimals and wide integers |
-| Compression | LZ4 with ClickHouse's CityHash128 checksum on every frame (`Options(compress=true)`), in suraes |
+| Compression | LZ4 with ClickHouse's CityHash128 checksum on every frame (`Options(compress=true)`), in Suraes |
 | Pool | `connect` gives a `Client` that tasks share: a free connection per call, up to `size`; a broken or old one is replaced; `with` runs several calls on one connection |
 | Security | TLS through `std.tls` (the system's roots, a PEM file, or no check), password login |
 
@@ -1378,7 +1378,7 @@ rest of the answer is still on it; a pool opens another); ZSTD; global LowCardin
 dictionaries; external tables; the totals and extremes of `WITH TOTALS` (read and dropped);
 the HTTP interface.
 
-**Known issue in suraes 0.6.0.** A `stream` callback that binds columns of the block
+**Known issue in Suraes 0.6.0.** A `stream` callback that binds columns of the block
 (`let tags = b.columns[4]`) and then indexes into them can keep every block alive until the
 query ends. Do the work in a function of your own and call it from the callback, as
 [stream.sur](examples/stream.sur) does. The compiler bug is reported.
@@ -1404,13 +1404,13 @@ server exception leaves the connection usable.
 
 ## Benchmarks
 
-Ten workloads, the same in suraes, **ch-go** 0.76.0 (Go, the columnar client under clickhouse-go
+Ten workloads, the same in Suraes, **ch-go** 0.76.0 (Go, the columnar client under clickhouse-go
 v2) and **klickhouse** 0.17.0 (Rust, native protocol), against one ClickHouse 26.12 server in
 Docker on the same machine (macOS, Apple M5, 10 cores). Median of 5 runs, each in a process of its
 own; [bench/](bench/) has the programs, the settings and the raw results. klickhouse always
 compresses and has no ping, so it runs only some of them.
 
-| Workload (seconds, lower is better) | suraes | ch-go | klickhouse |
+| Workload (seconds, lower is better) | Suraes | ch-go | klickhouse |
 |---|---:|---:|---:|
 | ping round trips (20,000) | **3.699** | 4.123 |  |
 | `SELECT 1` round trips (10,000) | 5.247 | 5.673 | **4.954** |
@@ -1423,7 +1423,7 @@ compresses and has no ping, so it runs only some of them.
 | insert 1M mixed rows (10 blocks) | 0.199 | **0.193** |  |
 | insert 1M mixed rows, LZ4 | 0.145 | **0.115** | 0.232 |
 
-| Peak memory, MB (lower is better) | suraes | ch-go | klickhouse |
+| Peak memory, MB (lower is better) | Suraes | ch-go | klickhouse |
 |---|---:|---:|---:|
 | ping round trips (20,000) | **2.4** | 13.0 |  |
 | `SELECT 1` round trips (10,000) | **2.7** | 19.8 | 4.0 |
@@ -1436,7 +1436,7 @@ compresses and has no ping, so it runs only some of them.
 | insert 1M mixed rows (10 blocks) | **131.6** | 183.9 |  |
 | insert 1M mixed rows, LZ4 | **156.3** | 197.0 | 396.7 |
 
-| CPU seconds, user + system (lower is better) | suraes | ch-go | klickhouse |
+| CPU seconds, user + system (lower is better) | Suraes | ch-go | klickhouse |
 |---|---:|---:|---:|
 | ping round trips (20,000) | **0.14** | 0.47 |  |
 | `SELECT 1` round trips (10,000) | **0.43** | 1.37 | 0.85 |
@@ -1449,10 +1449,10 @@ compresses and has no ping, so it runs only some of them.
 | insert 1M mixed rows (10 blocks) | **0.13** | 0.19 |  |
 | insert 1M mixed rows, LZ4 | **0.22** | 0.24 | 0.34 |
 
-suraes is ahead on round trips (ping, and `SELECT 1` against ch-go), on uncompressed `UInt64`
+Suraes is ahead on round trips (ping, and `SELECT 1` against ch-go), on uncompressed `UInt64`
 scans and on mixed LZ4 scans; it uses the least memory on every scan (30 to 40% of ch-go's)
 and the least CPU on three of the four. **klickhouse is faster at `SELECT 1`** (by 6%). **ch-go is faster at
-inserting**: 3 to 5% faster uncompressed, 26 to 27% faster with LZ4, and suraes holds
+inserting**: 3 to 5% faster uncompressed, 26 to 27% faster with LZ4, and Suraes holds
 about twice ch-go's memory when inserting 10M `UInt64`. ch-go is also 8% faster at the LZ4
 `UInt64` scan. The machine was shared with other work during the runs; the spread between
 rounds is in [bench/results.json](bench/results.json). Workloads with 16 tasks on a pool were
@@ -1487,14 +1487,14 @@ broker to run: the queue is a table in the database you already have, on the
 
 ## Benchmarks
 
-The same workloads in suraes, in [River](https://riverqueue.com) 0.51 (Go, pgx) and in
+The same workloads in Suraes, in [River](https://riverqueue.com) 0.51 (Go, pgx) and in
 [apalis-postgres](https://github.com/geofmureithi/apalis) 1.3 (Rust, sqlx, tokio), against one
 PostgreSQL 18 in Docker on the same machine (Apple M5, macOS, loopback, best of 3 runs, each
 client in a process of its own). Each client runs its library's recommended settings with
 100 workers. [bench/](bench/) has the programs and how to run them;
 [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-| Workload | suraes jobs | River (Go) | apalis-postgres (Rust) |
+| Workload | Suraes jobs | River (Go) | apalis-postgres (Rust) |
 |---|---:|---:|---:|
 | insert one job at a time (jobs/s) | **3,863** | 1,283 | 1,116 |
 | insert one job at a time from 16 tasks (jobs/s) | **15,736** | 7,325 | 3,530 |
@@ -1509,7 +1509,7 @@ client in a process of its own). Each client runs its library's recommended sett
 Where it is behind: apalis-postgres uses half the memory, 10–11 MB against 22–24 MB while
 working jobs, and 10 MB against 38 MB when 16 tasks insert at once (River: 25 MB). For bulk
 inserts apalis spends 0.5 µs of client CPU per job against 1.1 µs here, though it inserts
-half as many jobs per second. suraes is ahead on every throughput and latency row, and in
+half as many jobs per second. Suraes is ahead on every throughput and latency row, and in
 client CPU on every other workload.
 
 Why: one statement writes a finished batch and takes the next, where River and apalis
@@ -1524,7 +1524,7 @@ how often it notifies and polls in between, which is where its p99 comes from.
 suraes add jobs                    # or jobs@0.1.0
 ```
 
-jobs 0.1 needs suraes 0.6 and PostgreSQL 12 or newer.
+jobs 0.1 needs Suraes 0.6 and PostgreSQL 12 or newer.
 
 ## Quick start
 
@@ -1728,7 +1728,7 @@ W-TinyLFU with lock-free reads), [quick_cache](https://github.com/arthurprs/quic
 own; 8 tasks are 8 threads in Go and Rust). [bench/](bench/) has the programs and how to run
 them; [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-| Workload | suraes | otter (Go) | quick_cache (Rust) | moka (Rust) |
+| Workload | Suraes | otter (Go) | quick_cache (Rust) | moka (Rust) |
 |---|---:|---:|---:|---:|
 | read, 1 task (M ops/s) | 64.2 | 54.0 | **174.0** | 15.0 |
 | read, 8 tasks (M ops/s) | 72.1 | **201.3** | 64.5 | 6.4 |
@@ -1745,7 +1745,7 @@ entries). Each operation here takes a shard's `Mutex` and calls a method of the 
 costs more than its read lock and inlined table. otter reads 2.8 times as fast from 8 tasks
 (201 M a second against 72) and is 11% ahead with writes. Its reads take no lock, so tasks
 that read the same hot keys never wait for each other, while here they wait for that key's
-shard. suraes is ahead of otter in one task, on every write and replay row, and in memory.
+shard. Suraes is ahead of otter in one task, on every write and replay row, and in memory.
 It is ahead of quick_cache from 8 tasks, and of moka on every row. Its hit ratio is level
 with quick_cache's (0.03 points either way) and above otter's and moka's.
 
@@ -1821,9 +1821,9 @@ cache is made with `stats=true`.
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-**HTML templates compiled to suraes functions.** Write pages as HTML files with
+**HTML templates compiled to Suraes functions.** Write pages as HTML files with
 `{{ expression }}` and `{% if %}`, `{% for %}`, `{% include %}` and `{% call %}` tags, where
-the expressions are suraes. One step turns every template into a function of a module of
+the expressions are Suraes. One step turns every template into a function of a module of
 your program, so the compiler checks the templates along with your code (a field that does
 not exist is a compile error, not a blank in the page), and a render only writes bytes: no
 parsing, no lookups by name. Text is escaped for HTML unless you say it is safe. The design
@@ -1901,7 +1901,7 @@ page as a string, and every engine made the same bytes (apart from how each one 
 quotes). [bench/](bench/) has the programs and how to run them;
 [bench/RESULTS.md](bench/RESULTS.md) has every table.
 
-| Time per render (lower is better) | suraes | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
+| Time per render (lower is better) | Suraes | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
 |---|---:|---:|---:|---:|---:|
 | bigtable: 100 × 100 numbers, 130 KB | 94.8 µs | 520.7 µs | 2,583 µs | 31.8 µs | **13.9 µs** |
 | teams: a small page, 239 B | 174 ns | 981 ns | 3,421 ns | 83 ns | **43 ns** |
@@ -1916,7 +1916,7 @@ at a time, numbers written two digits at a time, a buffer that starts at the siz
 last render), so the difference is in the machine code. Every addition in the inner loops
 is checked for overflow, the small helpers are calls instead of inlined code, and copying a
 few bytes of markup goes through a general copy loop. Those are compiler matters, and they
-are being worked on there. suraes is ahead of both Go engines on every page: 5.5 times as
+are being worked on there. Suraes is ahead of both Go engines on every page: 5.5 times as
 fast as templ on the table and the small page and a third faster at escaping, and 6 to 27
 times as fast as html/template, with a tenth of their memory.
 
@@ -1926,12 +1926,12 @@ times as fast as html/template, with a tenth of their memory.
 
 | | |
 |---|---|
-| `{{ expr }}` | the value of a suraes expression, escaped: strings and characters escaped, numbers and booleans as they are, an `Html` unescaped, any `Render` |
+| `{{ expr }}` | the value of a Suraes expression, escaped: strings and characters escaped, numbers and booleans as they are, an `Html` unescaped, any `Render` |
 | `{{ expr \| safe }}` | a string written without escaping |
 | `{% params a: T, b: U = x %}` | the parameters of the template's function, with defaults; first in the file, once |
 | `{% import module.{Name} %}` | an import for the generated module (the types of the parameters) |
 | `{% if c %}`, `{% elif c %}`, `{% else %}`, `{% endif %}` | a condition |
-| `{% for x in list %}`, `{% else %}`, `{% endfor %}` | a loop; the `else` part is written when the list is empty. Any suraes `for` works: `for (i, x) in xs.enumerate()` |
+| `{% for x in list %}`, `{% else %}`, `{% endfor %}` | a loop; the `else` part is written when the list is empty. Any Suraes `for` works: `for (i, x) in xs.enumerate()` |
 | `{% let x = expr %}` | a value to use below |
 | `{% include other(args) %}` | another template, written here |
 | `{% call layout(args) %}…{% endcall %}` | another template that gets the part in between as `content` |
@@ -2079,7 +2079,7 @@ PostgreSQL 18 with pgvector 1.0 in Docker on the same machine (Apple M5, macOS, 
 best of 3 runs, each client in a process of its own). [bench/](bench/) has the programs and
 how to run them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with latencies.
 
-| Workload | suraes | Go | Rust |
+| Workload | Suraes | Go | Rust |
 |---|---:|---:|---:|
 | insert a 1536-d vector, one at a time (rows/s) | 4,399 | **4,403** | 4,098 |
 | insert a 1536-d vector from 16 tasks (rows/s) | 18,487 | 18,119 | **19,903** |
@@ -2094,14 +2094,14 @@ how to run them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with late
 
 Where it is behind: the vector codecs. Encoding a 1536-dimension vector takes 2.9 µs here
 against 0.8 µs in Go and 1.1 µs in Rust, and decoding 2.9 µs against 0.6 µs in Rust (Go's
-is level): a loop of suraes is slower per number than theirs, even with the float
+is level): a loop of Suraes is slower per number than theirs, even with the float
 conversion done with integers. On the wire this is a few µs in a round trip of hundreds,
 so it hardly shows, but 16 tasks inserting at once are 7% behind Rust (19,903 rows/s) with a
 higher p99 (3.8 ms against 2.8), and Go is level on single inserts (0.1%). In client CPU,
 Rust is lower on 16-task inserts and searches, and Go and Rust spend far less on single
 inserts (28–38 µs against 206) and on the read (10–13 µs a row against 35): the `postgres`
 package looks for a reply for up to 200 µs before it sleeps, which buys latency with CPU.
-Rust needs 8 MB with 16 tasks against 27–30 MB here. suraes is ahead on COPY, the read and
+Rust needs 8 MB with 16 tasks against 27–30 MB here. Suraes is ahead on COPY, the read and
 every search row, and in memory for one connection.
 
 ## Install
@@ -2110,7 +2110,7 @@ every search row, and in memory for one connection.
 suraes add pgvector                # or pgvector@0.1.0
 ```
 
-pgvector 0.1 needs suraes 0.6 and PostgreSQL with the pgvector extension (0.7 or newer for
+pgvector 0.1 needs Suraes 0.6 and PostgreSQL with the pgvector extension (0.7 or newer for
 `halfvec`, `sparsevec` and bit indexes; 0.8 for iterative scans).
 
 ## Quick start
@@ -2225,18 +2225,18 @@ tables of their own).
 adaptive thinking, prompt caching, citations and server-side fallbacks. It also has a
 tool-calling loop, token counting, models and message batches. Retries follow
 `x-should-retry` and `retry-after`, and tasks share a pool of keep-alive connections. It is
-pure suraes over `std.net` and `std.tls`: no libcurl, no OpenSSL, no SDK. It pairs with the
+pure Suraes over `std.net` and `std.tls`: no libcurl, no OpenSSL, no SDK. It pairs with the
 [`mcp`](../mcp/) package, whose tools can become tools of a model.
 
 ## Benchmarks
 
-The same workloads in suraes and in Anthropic's official SDKs for Go, Rust, Python and
+The same workloads in Suraes and in Anthropic's official SDKs for Go, Rust, Python and
 TypeScript (Node), against one mock Claude API server on the same machine (Apple M5, macOS,
 loopback, best of the runs, each client in a process of its own). The mock answers from
 memory, so what is measured is the client. [bench/](bench/) has the programs and how to run
 them; [bench/RESULTS.md](bench/RESULTS.md) has every table, with CPU time per request.
 
-| Workload | suraes | Go | Rust | Python (sync) | TypeScript |
+| Workload | Suraes | Go | Rust | Python (sync) | TypeScript |
 |---|---:|---:|---:|---:|---:|
 | message request, 1 at a time (requests/s) | **32,751** | 18,429 | 27,358 | 2,937 | 7,231 |
 | message request, 64 at a time (requests/s) | 122,050 | 42,989 | **122,504** | 2,788 | 12,490 |
@@ -2252,7 +2252,7 @@ Where it is behind: the Rust SDK parses streams 2.7× faster, joins streamed too
 faster and reads batch results 2.7× faster, with less CPU per event. The TypeScript SDK is
 also 16% faster on the text stream and 8% faster on batch results. With 64 requests at a
 time the Rust SDK is level (0.4% more requests/s) and has a lower p99 (1.46 ms against 1.70).
-suraes is ahead on single requests, their p99, the time to the first token, start-up and
+Suraes is ahead on single requests, their p99, the time to the first token, start-up and
 memory, and ahead of the Go and Python SDKs everywhere.
 
 ## Install
@@ -2261,7 +2261,7 @@ memory, and ahead of the Go and Python SDKs everywhere.
 suraes add anthropic               # or anthropic@0.1.0
 ```
 
-anthropic 0.1 needs suraes 0.6.
+anthropic 0.1 needs Suraes 0.6.
 
 To get credentials, sign in with `ant auth login` (the `ant` CLI), or create an API key in the
 Claude Console and set `ANTHROPIC_API_KEY`. This version does not read the profiles that

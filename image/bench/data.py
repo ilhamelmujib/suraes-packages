@@ -31,7 +31,7 @@ def screenshot(w, h):
         f = ImageFont.load_default(size=max(10, int(15 * s)))
     except Exception:
         f = ImageFont.load_default()
-    words = "the quick brown fox jumps over a lazy dog while suraes decodes images without any C library".split()
+    words = "the quick brown fox jumps over a lazy dog while Suraes decodes images without any C library".split()
     for row in range(int(60 * s), h - 20, int(24 * s)):
         x = int(300 * s)
         line = ' '.join(random.choice(words) for _ in range(random.randint(6, 18)))

@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mcp-dark.svg?v=3">
-  <img alt="suraes + the Model Context Protocol" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mcp-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mcp-dark.svg?v=4">
+  <img alt="Suraes + the Model Context Protocol" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mcp-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -34,8 +34,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mcp-dark.svg?v=3">
-  <img alt="pkg.mcp against the fastest official SDK in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mcp-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mcp-dark.svg?v=4">
+  <img alt="pkg.mcp against the fastest official SDK in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mcp-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -46,7 +46,7 @@ tool calls a second, higher is better. Apple M5, macOS. [bench/](bench/) has the
 
 Protocol 2026-07-28:
 
-| | suraes | Rust<br><sub>rmcp</sub> | Go<br><sub>go-sdk</sub> | TypeScript | Python |
+| | Suraes | Rust<br><sub>rmcp</sub> | Go<br><sub>go-sdk</sub> | TypeScript | Python |
 |---|---:|---:|---:|---:|---:|
 | stdio, one call at a time | **44,806** | 31,060 | 26,646 | 34,103 | 2,378 |
 | stdio, 32 in flight | **132,818** | 37,289 | 59,655 | 73,319 | 3,432 |
@@ -57,7 +57,7 @@ Protocol 2026-07-28:
 | start to the first answer, ms | **2.0** | 2.2 | 4.1 | 69.6 | 226.9 |
 | peak memory, stdio, 32 in flight, MB | **3.3** | 5.4 | 21.5 | 229.9 | 73.8 |
 
-With the legacy revision (2025-11-25, `initialize` first) suraes is ahead in the same six rows
+With the legacy revision (2025-11-25, `initialize` first) Suraes is ahead in the same six rows
 (for example 174,483 calls a second on stdio with 32 in flight against 112,208 for TypeScript,
 the next best, and 100,369 on HTTP with 16 connections against 61,576 for Go) and in start-up time
 (1.9 ms against 2.2 ms for Rust); its peak memory there, 5.4 MB, is a tie with Rust's 5.4 MB (a
@@ -77,7 +77,7 @@ so they measure the protocol and the transport, not your tools; Linux was not me
 suraes add mcp
 ```
 
-mcp 0.2 needs suraes 0.4. With suraes 0.3, use mcp 0.1.0:
+mcp 0.2 needs Suraes 0.4. With Suraes 0.3, use mcp 0.1.0:
 `suraes add mcp --git https://github.com/ilhamelmujib/suraes-packages.git --tag mcp-v0.1.0 --dir mcp`.
 
 ```suraes
@@ -143,7 +143,7 @@ runs them): `Chat(model=model, tools=client.asTools()?)`.
 | **Asking the client** | `ctx.elicit(…)`, `ctx.sample(…)`, `ctx.roots(…)`: in the modern era they end the round with an `input_required` result whose `requestState` is sealed with HMAC-SHA-256, bound to the method and parameters of the request, and valid for `stateTtl` seconds; the client retries with the answers. In a legacy session they are real requests to the client, on the response stream of the request. The same handler code does both. |
 | **Change notifications** | `hub.toolsChanged()`, `hub.promptsChanged()`, `hub.resourcesChanged()`, `hub.resourceUpdated(uri)`, to clients on `subscriptions/listen` (modern) and to legacy sessions (stdio, and the GET stream of an HTTP session). |
 | **Client** | stdio (a program started on a socket pair, stopped by closing its input, then SIGTERM, then SIGKILL), HTTP and HTTPS (`std.tls`) with keep-alive; `listTools`, `callTool`, `listResources`, `readResource`, `listResourceTemplates`, `listPrompts`, `getPrompt`, with all the pages of a list and its `ttlMs` kept; concurrent calls from several tasks; a timeout on every call (a call that times out is cancelled on the server); `onProgress`; `Handlers` for sampling, elicitation, roots, log messages and notifications. |
-| **Written in** | suraes, on `std` only: no C library, no OpenSSL. |
+| **Written in** | Suraes, on `std` only: no C library, no OpenSSL. |
 
 ## Guides
 
@@ -210,7 +210,7 @@ from any task when the list changes.
 - **No resumable streams** (`Last-Event-ID`), as the modern revision has none.
 - **A request is cancelled where the handler looks**: `ctx.cancelled()`, `ctx.sleep(…)`, or
   a progress report. A handler that computes without looking is not interrupted.
-- **Tasks and memory**: a finished task keeps its stack until its `scope` ends (suraes
+- **Tasks and memory**: a finished task keeps its stack until its `scope` ends (Suraes
   0.4), so the server serves stdio requests and HTTP connections with pools of tasks that
   live as long as it does; a request that finds the pool busy (128 requests in flight on
   stdio, 256 connections on HTTP) gets a task of its own, and those are what grow memory under a

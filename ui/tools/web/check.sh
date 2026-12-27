@@ -90,7 +90,7 @@ fi
 if [ "${WEB_NET:-1}" != 0 ]; then
     site net web-net-check
     # a real package against the fake endpoint: the openai client reading a chat stream (the package is
-    # pinned to an older suraes, hence SURAES_ALLOW_NEWER)
+    # pinned to an older Suraes, hence SURAES_ALLOW_NEWER)
     # the websocket package against a server written by hand in the rig (wsserver.mjs)
     if [ -d "$ui/../websocket" ]; then
         mkdir -p "$sites/ws"

@@ -1,6 +1,6 @@
 # yaml
 
-YAML 1.2 for suraes, written in suraes: read and write documents as values or as your own
+YAML 1.2 for Suraes, written in Suraes: read and write documents as values or as your own
 `@derive(Json)` structs.
 
 - Block and flow collections, every scalar style (plain, quoted, literal `|`, folded `>` with

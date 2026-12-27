@@ -1,6 +1,6 @@
 # Benchmarks
 
-The same eight workloads in suraes and in the two reference SDKs: the **OpenTelemetry Go
+The same eight workloads in Suraes and in the two reference SDKs: the **OpenTelemetry Go
 SDK** (`go.opentelemetry.io/otel` 1.48.0) and the **OpenTelemetry Rust SDK**
 (`opentelemetry_sdk` 0.33.1). Each program takes the workload as its argument and prints one line,
 `RESULT workload=… n=… secs=…` (and `dropped=…` for the span workloads); `run.py` runs each
@@ -23,7 +23,7 @@ a program that finds another number exits with an error.
 
 The span workloads use what each SDK offers for the same job: `tracer.Start`, `SetAttributes`,
 `End` in Go; `tracer.start`, `set_attribute`, `end` in Rust; `tracer.start`, `setText` and
-`setInt`, `end` in suraes. In all three the default sampler for `AlwaysOff` still makes a span
+`setInt`, `end` in Suraes. In all three the default sampler for `AlwaysOff` still makes a span
 with ids that can be passed on, so the cost of a span that is not sampled is that of making the ids,
 asking the sampler, and calling the methods of a span that does nothing.
 

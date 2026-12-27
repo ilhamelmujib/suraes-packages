@@ -26,7 +26,7 @@ python3 run.py [--runs 5] [client] [workload]
 
 Each client has the settings that suit it best: connection reuse for as many as the
 tasks, a checksum only where the protocol needs one (`RequestChecksumCalculation` is
-`WhenRequired`), parts of 16 MiB with 8 at a time (`BENCH_CONC`). The suraes client sends
+`WhenRequired`), parts of 16 MiB with 8 at a time (`BENCH_CONC`). The Suraes client sends
 `UNSIGNED-PAYLOAD`; the Go and Rust SDKs hash the body of a `PUT` over plain HTTP
 because they must. Over TLS, all of them leave the body unsigned.
 The results are in the package's README and in [RESULTS.md](RESULTS.md).

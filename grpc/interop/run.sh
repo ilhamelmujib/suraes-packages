@@ -1,8 +1,8 @@
 #!/bin/sh
-# Interop with grpc-go, both ways and over TLS: the suraes client against a grpc-go
+# Interop with grpc-go, both ways and over TLS: the Suraes client against a grpc-go
 # server (h2c, then TLS with a self-signed certificate) and the grpc-go client against
-# the suraes server. Each side checks every kind of call (see suraes/src/main.sur and
-# go/main.go). Needs go, and suraes (or SURAES).
+# the Suraes server. Each side checks every kind of call (see suraes/src/main.sur and
+# go/main.go). Needs go, and Suraes (or SURAES).
 set -eu
 cd "$(dirname "$0")"
 SURAES=${SURAES:-suraes}

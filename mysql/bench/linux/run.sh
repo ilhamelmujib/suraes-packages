@@ -26,7 +26,7 @@ until docker exec $SERVER mysql -uroot -h127.0.0.1 -e 'select 1' >/dev/null 2>&1
 done
 docker exec $SERVER mysql -uroot -e "create database bench; create user 'bench'@'%'; grant all on *.* to 'bench'@'%'"
 docker exec -i $SERVER mysql -uroot bench < setup.sql
-# the suraes programs, for Linux, linked in the container
+# the Suraes programs, for Linux, linked in the container
 mkdir -p /tmp/lnx
 (cd suraes && suraes build --target aarch64-linux --emit=obj -o /tmp/lnx/prog.o)
 (cd suraes-pool && suraes build --target aarch64-linux --emit=obj -o /tmp/lnx/pool.o)

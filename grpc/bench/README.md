@@ -1,6 +1,6 @@
 # gRPC benchmarks
 
-suraes against [grpc-go](https://github.com/grpc/grpc-go) and [tonic](https://github.com/hyperium/tonic)
+Suraes against [grpc-go](https://github.com/grpc/grpc-go) and [tonic](https://github.com/hyperium/tonic)
 (Rust, the fastest one-CPU server in [grpc_bench](https://github.com/LesnyRumcajs/grpc_bench)),
 with the same service in each: `helloworld.Greeter` of [proto/helloworld.proto](proto/helloworld.proto),
 whose `SayHello` answers with the name it was given, and `SayHellos`, a server stream.

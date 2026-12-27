@@ -21,7 +21,7 @@
 
 ## 0.1.0
 
-The first version: Zstandard (RFC 8878) in suraes, with no C library.
+The first version: Zstandard (RFC 8878) in Suraes, with no C library.
 
 - **Reading** every frame of the format: all block kinds, Huffman literals in one or four
   streams, tables that are described, default, of one symbol, or taken over from the block

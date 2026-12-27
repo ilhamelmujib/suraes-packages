@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-dark.svg?v=3">
-  <img alt="suraes + Redis" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-dark.svg?v=4">
+  <img alt="Suraes + Redis" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -33,19 +33,19 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-dark.svg?v=3">
-  <img alt="pkg.redis against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-dark.svg?v=4">
+  <img alt="pkg.redis against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-redis-light.svg?v=4" width="100%">
 </picture>
 </p>
 
-Seven workloads, the same in suraes and in the fastest common client of C (hiredis),
+Seven workloads, the same in Suraes and in the fastest common client of C (hiredis),
 Rust (redis-rs), Go (go-redis), JavaScript (ioredis) and Python (redis-py), each with one
 connection and RESP2, each turning replies into the values a program uses (text, a
 list, a map). Best of 5 runs, milliseconds, lower is better. [bench/](bench/) has the programs and how to run them.
 
 Linux (Docker on an M-series Mac, 4 CPUs, Redis 7.0 in the same container):
 
-| Workload | suraes | C<br><sub>hiredis</sub> | Rust<br><sub>redis-rs</sub> | Go<br><sub>go-redis</sub> | JavaScript<br><sub>ioredis</sub> | Python<br><sub>redis-py</sub> |
+| Workload | Suraes | C<br><sub>hiredis</sub> | Rust<br><sub>redis-rs</sub> | Go<br><sub>go-redis</sub> | JavaScript<br><sub>ioredis</sub> | Python<br><sub>redis-py</sub> |
 |---|---:|---:|---:|---:|---:|---:|
 | set: 20,000 `SET` of a 16-byte value, one round trip each | **269** | 459 | 457 | 638 | 605 | 750 |
 | get: 20,000 `GET`, one round trip each | **271** | 454 | 458 | 630 | 602 | 723 |
@@ -60,7 +60,7 @@ Linux (Docker on an M-series Mac, 4 CPUs, Redis 7.0 in the same container):
 
 macOS (M-series, Redis 8.12 on the same machine):
 
-| Workload | suraes | C<br><sub>hiredis</sub> | Rust<br><sub>redis-rs</sub> | Go<br><sub>go-redis</sub> | JavaScript<br><sub>ioredis</sub> | Python<br><sub>redis-py</sub> |
+| Workload | Suraes | C<br><sub>hiredis</sub> | Rust<br><sub>redis-rs</sub> | Go<br><sub>go-redis</sub> | JavaScript<br><sub>ioredis</sub> | Python<br><sub>redis-py</sub> |
 |---|---:|---:|---:|---:|---:|---:|
 | set: 20,000 `SET` of a 16-byte value, one round trip each | **869** | 1068 | 1076 | 1114 | 1141 | 1455 |
 | get: 20,000 `GET`, one round trip each | **869** | 1077 | 1071 | 1112 | 1134 | 1416 |
@@ -95,7 +95,7 @@ auto-pipelining), redis-py 8.2 with hiredis 3.5.
 suraes add redis               # or redis@0.4.0
 ```
 
-redis 0.4 needs suraes 0.6. With suraes 0.4 or 0.5, use redis 0.3.3 (`suraes add redis@0.3.3`).
+redis 0.4 needs Suraes 0.6. With Suraes 0.4 or 0.5, use redis 0.3.3 (`suraes add redis@0.3.3`).
 
 ## Quick start
 
@@ -113,15 +113,15 @@ fun main() -> Result[(), Error] {
 }
 ```
 
-A Redis client in suraes. It speaks RESP2 over TCP, TLS (`std.tls`, TLS 1.3 and 1.2 written in
-suraes) or a unix socket, and needs no C library (no hiredis, no OpenSSL). It works with
+A Redis client in Suraes. It speaks RESP2 over TCP, TLS (`std.tls`, TLS 1.3 and 1.2 written in
+Suraes) or a unix socket, and needs no C library (no hiredis, no OpenSSL). It works with
 Redis 2.6 and later, Valkey, KeyDB, Dragonfly, and other servers that speak RESP2;
 `getDel`, `getEx`, `lMove`, `bLMove` and workers need Redis 6.2, streams Redis 5, and ACL users and `scan(ofType=)`
 Redis 6. It is tested against Redis 7.0 and 8.
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>No C, no OpenSSL</b><br>RESP2 over TCP, unix sockets, and TLS 1.3 or 1.2 written in suraes. One static binary.</td>
+    <td width="33%" valign="top"><b>No C, no OpenSSL</b><br>RESP2 over TCP, unix sockets, and TLS 1.3 or 1.2 written in Suraes. One static binary.</td>
     <td width="33%" valign="top"><b>Pools for tasks</b><br><code>redis.pool</code> shares connections between tasks, with no lock.</td>
     <td width="33%" valign="top"><b>Pipelines and transactions</b><br>10,000 commands in one round trip; MULTI/EXEC with <code>watch</code>.</td>
   </tr>
@@ -330,7 +330,7 @@ let takeToken = redis.script("""
 let token = db.run(takeToken, keys=["token:ana"])?
 ```
 
-`run` sends only the script's SHA-1 (worked out once, in suraes), and the whole script
+`run` sends only the script's SHA-1 (worked out once, in Suraes), and the whole script
 only when the server does not have it yet (after a restart). `eval`, `evalSha` and
 `scriptLoad` are there too.
 
@@ -374,7 +374,7 @@ Not yet:
   to one server, or to a proxy in front of a cluster.
 - RESP2 only (no RESP3, so no client-side caching or push replies on the same
   connection as commands).
-- No client certificates (`tls-auth-clients yes`). TLS 1.2 servers work with suraes
+- No client certificates (`tls-auth-clients yes`). TLS 1.2 servers work with Suraes
   0.3.0 or later (TLS 1.3 is used when the server has it).
 - Geo, HyperLogLog, bitmaps and JSON have no methods of their own: use
   `command(["GEOADD", …])`.
@@ -395,4 +395,4 @@ The live tests use keys that start with `suraesTest:` and remove their own.
 
 Apache 2.0.
 
-<sub>Redis is a trademark of its owner (Redis Ltd.). This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The suraes logo belongs to the suraes project.</sub>
+<sub>Redis is a trademark of its owner (Redis Ltd.). This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The Suraes logo belongs to the Suraes project.</sub>

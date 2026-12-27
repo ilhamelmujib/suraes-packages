@@ -4,7 +4,7 @@ Best of the runs, each engine in a process of its own, one thread. A render retu
 
 ## Time per render (ns, lower is better)
 
-| | suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
+| | Suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
 |---|---:|---:|---:|---:|---:|
 | bigtable: 100 × 100 numbers, 130 KB | 94,787 | 520,700 | 2,583,101 | 31,754 | **13,916** |
 | teams: a small page, 239 B | 174 | 981 | 3,421 | 83 | **43** |
@@ -12,7 +12,7 @@ Best of the runs, each engine in a process of its own, one thread. A render retu
 
 ## Renders a second (higher is better)
 
-| | suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
+| | Suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
 |---|---:|---:|---:|---:|---:|
 | bigtable | 10,550 | 1,920 | 387 | 31,492 | **71,860** |
 | teams | 5,750,403 | 1,019,430 | 292,300 | 12,050,661 | **23,283,429** |
@@ -20,9 +20,9 @@ Best of the runs, each engine in a process of its own, one thread. A render retu
 
 ## Bytes of a render
 
-The escapes differ: suraes and templ write `&#34;` `&#39;` `&amp;` `&lt;` `&gt;`, askama numeric ones for all five (`&#38;` `&#60;` …), sailfish `&quot;` and `&#039;`; so the escape page differs in size.
+The escapes differ: Suraes and templ write `&#34;` `&#39;` `&amp;` `&lt;` `&gt;`, askama numeric ones for all five (`&#38;` `&#60;` …), sailfish `&quot;` and `&#039;`; so the escape page differs in size.
 
-| | suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
+| | Suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
 |---|---:|---:|---:|---:|---:|
 | bigtable | 129805 | 129805 | 129805 | 129805 | 129805 |
 | teams | 239 | 239 | 239 | 239 | 239 |
@@ -32,7 +32,7 @@ The escapes differ: suraes and templ write `&#34;` `&#39;` `&amp;` `&lt;` `&gt;`
 
 CPU is user+sys of the whole process over the renders; memory is its peak resident size.
 
-| | suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
+| | Suraes templates | templ (Go) | html/template (Go) | askama (Rust) | sailfish (Rust) |
 |---|---:|---:|---:|---:|---:|
 | CPU per render, bigtable (ns) | 90,000 | 560,000 | 2,680,000 | 30,000 | **10,000** |
 | CPU per render, teams (ns) | 170 | 1,070 | 3,530 | 80 | **40** |

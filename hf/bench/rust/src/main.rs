@@ -1,4 +1,4 @@
-// The benchmark program of the hf-hub crate (same modes as the suraes one).
+// The benchmark program of the hf-hub crate (same modes as the Suraes one).
 //
 //   hfbench [sync|tokio] noop
 //   hfbench sync file REPO FILE

@@ -13,7 +13,7 @@ body comparison before anything is timed):
 
 | dir | server |
 |---|---|
-| `suraes/` | pkg.web (suraes, `suraes.toml` depends on `../..`) |
+| `suraes/` | pkg.web (Suraes, `suraes.toml` depends on `../..`) |
 | `rust/` | actix-web 4 (`actix`), axum 0.8 (`axum`) — release, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` |
 | `go/` | `net/http` (stdlib ServeMux), Fiber v2 |
 | `node/` | Fastify 5 on Node, one process (the default; no cluster) |
@@ -22,7 +22,7 @@ body comparison before anything is timed):
 Bun/Hono is picked up automatically when `bun` is on PATH and `node/hono-bun.js`
 exists (not part of the published results: bun was not installed).
 
-Worker counts are each framework's default (suraes: `SURAES_WORKERS` = cores;
+Worker counts are each framework's default (Suraes: `SURAES_WORKERS` = cores;
 actix: cores; tokio: cores; Go: `GOMAXPROCS` = cores), the load generator takes
 4 threads of the same machine.
 

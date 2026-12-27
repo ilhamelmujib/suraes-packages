@@ -38,10 +38,10 @@ for n in names:
     print("| %s | %.1f | %.1f | %.1f | %s |" % (n, s["idle_rss_kb"]/1024, s["peak_rss_kb"]/1024, s["startup_ms"],
           "%.2f" % (s["binary_bytes"]/1048576) if s["binary_bytes"] else "n/a (interpreter)"))
 print()
-print("### Rank of suraes per workload (1 = fastest req/s)\n")
+print("### Rank of Suraes per workload (1 = fastest req/s)\n")
 for w in wls:
     order = sorted(names, key=lambda n: -r["workloads"][w][n]["median"]["rps"])
-    print("- %s: suraes #%d of %d; best %s" % (w, order.index("suraes") + 1, len(order), order[0]))
+    print("- %s: Suraes #%d of %d; best %s" % (w, order.index("Suraes") + 1, len(order), order[0]))
 print()
 print("### Load average (1 min) before each round set\n")
 for w in wls:

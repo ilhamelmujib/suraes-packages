@@ -17,4 +17,4 @@ SURAES=suraes sh bench/run.sh        # builds and runs the three, prints "implem
 
 The libraries do not do the same amount of work (go-oidc leaves the nonce to the caller;
 openidconnect does not fetch keys), and the numbers are for one machine (Apple M5, macOS 26,
-suraes 0.7.0-dev, Go 1.27, Rust 1.98). Read the table in the README with that in mind.
+Suraes 0.7.0-dev, Go 1.27, Rust 1.98). Read the table in the README with that in mind.

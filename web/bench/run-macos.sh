@@ -3,7 +3,7 @@
 # Usage: ./run-macos.sh            build + run all
 #        SKIP_BUILD=1 ./run-macos.sh
 #        ONLY=suraes,actix WORKLOADS=plaintext,json ROUNDS=1 ./run-macos.sh
-# Needs: suraes (set SURAES_BUILD to the directory holding the `suraes` binary if not on PATH),
+# Needs: Suraes (set SURAES_BUILD to the directory holding the `suraes` binary if not on PATH),
 #        cargo, go, node + npm, python3, wrk.
 set -euo pipefail
 cd "$(dirname "$0")"

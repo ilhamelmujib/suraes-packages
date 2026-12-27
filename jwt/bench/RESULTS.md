@@ -4,7 +4,7 @@ Best of the runs; the libraries and the key files are on one machine (Apple M5, 
 
 ## Operations per second (higher is better)
 
-| Workload | suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
+| Workload | Suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
 |---|---:|---:|---:|---:|---:|---:|
 | HS256 sign | 1,452,728 | **1,804,403** | 912,850 | 56,349 | 103,472 | 129,637 |
 | HS256 verify | 624,961 | **916,649** | 605,903 | 64,776 | 80,052 | 62,649 |
@@ -21,7 +21,7 @@ Start: process start to the first token signed and checked (ms, lower is better)
 
 ## CPU time per operation (µs, user + sys of the process minus its own start-up run; lower is better)
 
-| Workload | suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
+| Workload | Suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
 |---|---:|---:|---:|---:|---:|---:|
 | HS256 sign | 1.00 | **0.50** | 1.10 | 18.8 | 10.1 | 7.80 |
 | HS256 verify | 3.20 | **1.00** | 1.70 | 16.7 | 12.8 | 15.9 |
@@ -36,7 +36,7 @@ Start: process start to the first token signed and checked (ms, lower is better)
 
 ## Peak memory (MB, lower is better)
 
-| | suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
+| | Suraes | jsonwebtoken (Rust) | golang-jwt v5 (Go) | jose (Node) | jsonwebtoken (Node) | PyJWT (Python) |
 |---|---:|---:|---:|---:|---:|---:|
 | smallest workload | 1.70 | 1.95 | 9.83 | 59.5 | 57.2 | 32.8 |
 | largest workload | 2.20 | 2.86 | 17.0 | 91.0 | 65.8 | 35.1 |

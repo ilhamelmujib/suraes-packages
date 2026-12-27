@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-dark.svg?v=3">
-  <img alt="suraes + PostgreSQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-dark.svg?v=4">
+  <img alt="Suraes + PostgreSQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
 
-<h3 align="center">Faster than libpq. Written in suraes.</h3>
+<h3 align="center">Faster than libpq. Written in Suraes.</h3>
 
 <p align="center">
   On Linux, faster than the fastest client of C, Rust, Go, JavaScript and Python in every workload:<br>
@@ -33,8 +33,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-dark.svg?v=3">
-  <img alt="pkg.postgres against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-dark.svg?v=4">
+  <img alt="pkg.postgres against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-light.svg?v=4" width="100%">
 </picture>
 </p>
 
@@ -46,7 +46,7 @@ container beside the clients, with `fsync=off` and checkpoints out of the way so
 the server's disk does not hide the clients' differences. Median of 3 rounds of best of
 5; milliseconds, lower is better.
 
-| Workload | suraes | C<br><sub>libpq</sub> | Rust<br><sub>tokio-postgres</sub> | Go<br><sub>pgx</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg 3</sub> |
+| Workload | Suraes | C<br><sub>libpq</sub> | Rust<br><sub>tokio-postgres</sub> | Go<br><sub>pgx</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg 3</sub> |
 |---|---|---|---|---|---|---|
 | point: 20,000 one-row queries | **334** | 654 | 671 | 820 | 686 | 643 |
 | rows: 10 × 100,000 rows as they arrive | **180** | 255 | 185 | 188 | 300 | 563 |
@@ -68,7 +68,7 @@ A local PostgreSQL 17.12 over TCP on an Apple M5 (on battery), with the same set
 and clients. Best of 5 runs, then the median of 3 rounds that took turns; milliseconds,
 lower is better.
 
-| Workload | suraes | C<br><sub>libpq</sub> | Rust<br><sub>tokio-postgres</sub> | Go<br><sub>pgx</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg 3</sub> |
+| Workload | Suraes | C<br><sub>libpq</sub> | Rust<br><sub>tokio-postgres</sub> | Go<br><sub>pgx</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg 3</sub> |
 |---|---|---|---|---|---|---|
 | point: 20,000 one-row queries | **196** | 311 | 562 | 374 | 464 | 444 |
 | rows: 10 × 100,000 rows as they arrive | **183** | 213 | 191 | 187 | 296 | 554 |
@@ -96,7 +96,7 @@ What this shows:
 
 
 Two reruns of the same code today, on battery power with a PostgreSQL 17.12 started for them
-(suraes, C, Rust, Go, JavaScript; no Python here), 3 and 5 rounds: the first had suraes ahead
+(Suraes, C, Rust, Go, JavaScript; no Python here), 3 and 5 rounds: the first had Suraes ahead
 except rows (220 against Rust's 215) and copy (41.5 against 39.9); the second had it ahead in every
 row (rows 217 against 231, copy 39.4 against 43.2) and level with C in pipeline (16.8 and 16.7).
 The order of the clients in the server-bound rows changes from run to run.
@@ -108,7 +108,7 @@ The order of the clients in the server-bound rows changes from run to run.
 Linux as above, with the server's `ssl=on` and `?sslmode=require` (TLS 1.3, AES-GCM;
 best of 3 runs):
 
-| Workload | suraes | C<br><sub>libpq</sub> | Go<br><sub>pgx</sub> | Python<br><sub>psycopg 3</sub> |
+| Workload | Suraes | C<br><sub>libpq</sub> | Go<br><sub>pgx</sub> | Python<br><sub>psycopg 3</sub> |
 |---|---|---|---|---|
 | point | **378** | 738 | 786 | 822 |
 | rows | **176** | 265 | 189 | 591 |
@@ -135,19 +135,19 @@ best of 3 runs), against libpq: point **263** / 457, rows **166** / 247, rows-na
 runtime), Go (pgxpool), JavaScript (node-postgres's `Pool`), and Python (psycopg_pool with
 threads). The same server and settings, on AC power; median of 3 rounds of best of 5.
 
-| Workload | suraes | Rust<br><sub>deadpool-postgres</sub> | Go<br><sub>pgxpool</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg_pool</sub> |
+| Workload | Suraes | Rust<br><sub>deadpool-postgres</sub> | Go<br><sub>pgxpool</sub> | JavaScript<br><sub>node-postgres</sub> | Python<br><sub>psycopg_pool</sub> |
 |---|---|---|---|---|---|
 | pool-point: 32,000 one-row queries | **177.5** | 198.2 | 232.2 | 295.5 | 1722 |
 | pool-rows: 3,200 × 100 rows into structs | **34.4** | 36.0 | 41.4 | 85.5 | 179 |
 
-- On macOS and Linux a suraes task is a lightweight task that suraes switches itself, on one
+- On macOS and Linux a Suraes task is a lightweight task that Suraes switches itself, on one
   thread per core, as Go and tokio do; a caller that waits for a connection or a reply
   costs no system thread. The pool takes no lock: a connection that comes back is
   handed straight to the caller that waited longest.
-- These numbers need suraes 0.3's runtime. With a thread per task
+- These numbers need Suraes 0.3's runtime. With a thread per task
   (`SURAES_TASKS=threads`, and on Windows) pool-point takes about 209 ms.
 - On Linux (arm64, in Docker on the same machine, the server in a container beside
-  it): suraes 238 / 40.8 ms, deadpool-postgres 268 / 45.3, pgxpool 325 / 56.2,
+  it): Suraes 238 / 40.8 ms, deadpool-postgres 268 / 45.3, pgxpool 325 / 56.2,
   node-postgres 441 / 110 (pool-point / pool-rows, median of 3 rounds).
 
 </details>
@@ -183,7 +183,7 @@ libpq (with `?sslmode=disable`).
 suraes add postgres            # or postgres@0.6.0
 ```
 
-postgres 0.6 needs suraes 0.6. With suraes 0.5, use postgres 0.4.0: `suraes add postgres@0.4.0`.
+postgres 0.6 needs Suraes 0.6. With Suraes 0.5, use postgres 0.4.0: `suraes add postgres@0.4.0`.
 
 ## Quick start
 
@@ -209,14 +209,14 @@ fun main() -> Result[(), Error] {
 }
 ```
 
-A PostgreSQL client in suraes. It speaks the wire protocol (version 3) over `std.net`,
-encrypted with `std.tls` (TLS 1.3, written in suraes), and needs no C library (no
+A PostgreSQL client in Suraes. It speaks the wire protocol (version 3) over `std.net`,
+encrypted with `std.tls` (TLS 1.3, written in Suraes), and needs no C library (no
 libpq, no OpenSSL). It is tested against PostgreSQL 17; the SCRAM login needs
 PostgreSQL 10 or later.
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>No libpq, no OpenSSL</b><br>The wire protocol, SCRAM and TLS 1.3 written in suraes. One static binary.</td>
+    <td width="33%" valign="top"><b>No libpq, no OpenSSL</b><br>The wire protocol, SCRAM and TLS 1.3 written in Suraes. One static binary.</td>
     <td width="33%" valign="top"><b>Rows into your structs</b><br><code>queryAs</code> fills <code>@derive(Record)</code> structs while rows arrive.</td>
     <td width="33%" valign="top"><b>Pools for tasks</b><br><code>postgres.pool</code> hands a returned connection straight to the next caller.</td>
   </tr>
@@ -361,4 +361,4 @@ The live tests use temporary tables only and leave the database's own tables alo
 
 Apache 2.0.
 
-<sub>PostgreSQL is a trademark of its owner (the PostgreSQL Community Association). This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The suraes logo belongs to the suraes project.</sub>
+<sub>PostgreSQL is a trademark of its owner (the PostgreSQL Community Association). This package is not made, endorsed or supported by them; the logo is shown only to say what the package talks to. The Suraes logo belongs to the Suraes project.</sub>

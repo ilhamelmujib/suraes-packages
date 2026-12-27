@@ -515,5 +515,5 @@ Priority tiers use: how many of the nine frameworks ship it (from the matrix), h
 
 - We adopt *ideas and structure* that are common property of the field: the tone/style/size axes, role + on-role colour pairs, a 10-11 step ramp, a base-plus-multipliers radius, grouped settings rows, auth form anatomy.
 - We do **not** copy: any palette values (generate ours in OKLCH from our own anchor hues), any class names or token names verbatim as a set, any block markup, any doc wording, any Material or Apple glyphs.
-- Naming: use our own short words (`tone`, `look`, `size`, `solid/soft/line/ghost`) instead of any single framework's vocabulary; this also keeps suraes from looking like a copy of one system.
+- Naming: use our own short words (`tone`, `look`, `size`, `solid/soft/line/ghost`) instead of any single framework's vocabulary; this also keeps Suraes from looking like a copy of one system.
 - Icons: draw from scratch on our own grid (24 px, 1.5-2 px stroke, round caps); do not trace Lucide, Feather, Material or SF symbols.

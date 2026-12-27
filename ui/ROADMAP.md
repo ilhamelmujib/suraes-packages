@@ -6,7 +6,7 @@ CI, devices), with release gates and work packages, is in
 
 Where the ui package goes next, and why. It is based on what Flutter, Compose Multiplatform
 (Kotlin Multiplatform), React Native, Jetpack Compose and SwiftUI offer today (December
-2026), and on where suraes can be ahead of them. The sources are at the end.
+2026), and on where Suraes can be ahead of them. The sources are at the end.
 
 ## Where the others are
 
@@ -35,11 +35,11 @@ are written but have not run on the phones). What is still missing:
 - Shipping: what stands between this package and the stores (packaging, crash reports, CI,
   devices, a stable API) is in [docs/multiplatform/PRD.md](../docs/multiplatform/PRD.md).
 
-## Where suraes can be ahead
+## Where Suraes can be ahead
 
 1. **No second language, ever.** Flutter needs Kotlin/Swift inside plugins; Compose
-   Multiplatform and React Native need them for platform APIs. suraes calls the OS
-   directly (C, Objective-C runtime, JNI) from suraes code, so a platform API is a suraes
+   Multiplatform and React Native need them for platform APIs. Suraes calls the OS
+   directly (C, Objective-C runtime, JNI) from Suraes code, so a platform API is a Suraes
    function with no bridge, no plugin package and no build step in another toolchain.
 2. **Small and fast to start.** No VM and no JavaScript engine: the todo example is a 6.26 MB
    debug APK (one ABI) and a 4.17 MB iOS program, measured 22 December 2026
@@ -49,7 +49,7 @@ are written but have not run on the phones). What is still missing:
    properly before it is claimed (see phase 3).
 3. **Hot reload on real Android devices and the iOS simulator**, with state kept (phase 1).
    Compose Hot Reload's documentation describes a desktop target; SwiftUI has none on devices.
-4. **One language from the database to the screen.** suraes already has the backend packages
+4. **One language from the database to the screen.** Suraes already has the backend packages
    (web, postgres, redis, jobs, auth), and Flutter only lists full-stack Dart as a 2026
    priority. One typed API shared by the server and the app is something none of the four
    others has today.
@@ -57,18 +57,18 @@ are written but have not run on the phones). What is still missing:
    and read as a screen reader sees it (`SURAES_UI_AXDUMP`). An MCP server on top of those would
    let an agent run the app, tap, type, take screenshots and hot reload.
 
-What suraes will not do: copy every Material and Cupertino widget twice. One design, with
+What Suraes will not do: copy every Material and Cupertino widget twice. One design, with
 the platform's habits where they matter (back gesture, keyboard, text selection).
 
 ## Widgets
 
-The catalog the others ship, widget by widget, with what suraes has. Names in the other
+The catalog the others ship, widget by widget, with what Suraes has. Names in the other
 columns are Flutter / Compose (Material 3) / SwiftUI. **Wave** says when it comes (see the
 plan below): done, W1 to W5.
 
 ### Layout
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `Column`, `Row`, `Spacer`, flex, gap, padding | one above the other, side by side | Column, Row / Column, Row / VStack, HStack | done |
 | `Scroll`, `ListView` (rows of any height) | scrolling, lazy rows | ListView / LazyColumn / ScrollView, List | done |
@@ -85,12 +85,12 @@ plan below): done, W1 to W5.
 
 ### Look
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `bg`, `radius` | background and round corners | Container, ClipRRect / background, clip / background, clipShape | done |
 | `border`, `shadow`, `gradient` | outlines, elevation, gradients | BoxDecoration / border, shadow / border, shadow, LinearGradient | done: `border`, `shadow` and two-colour linear `gradient` on columns and rows |
 | `Opacity`, `Transform` | see-through, moved, scaled, rotated | Opacity, Transform / alpha, graphicsLayer / opacity, scaleEffect | done: `Opacity`, and `Transform` (move, scale, rotate; taps follow it) |
-| `Icon` | an icon from our own set, drawn by suraes (336 icons, three styles; docs/icons.md) | Icon / Icon / Image(systemName:) | done |
+| `Icon` | an icon from our own set, drawn by Suraes (336 icons, three styles; docs/icons.md) | Icon / Icon / Image(systemName:) | done |
 | `PlainDivider` | a thin line | Divider / HorizontalDivider / Divider | done |
 | `Card` | a raised, rounded panel | Card / Card / GroupBox | done (bordered, or raised with `shadow`) |
 | `PlainAvatar` | a round picture or initials | CircleAvatar / (Image+clip) / (Image+clip) | done |
@@ -100,7 +100,7 @@ plan below): done, W1 to W5.
 
 ### Buttons and actions
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `PlainButton` | text button, filled with `bg` | TextButton, FilledButton / Button / Button | done |
 | button styles | filled, tonal, outlined, text; disabled; with an icon | FilledButton.tonal, OutlinedButton / FilledTonalButton, OutlinedButton / buttonStyle | done |
@@ -114,7 +114,7 @@ plan below): done, W1 to W5.
 
 ### Input
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `Field` (one line, many lines, password, keyboards) | text input | TextField / TextField / TextField, SecureField, TextEditor | done |
 | `CodeEditor` | source code: colours, line numbers, several carets, undo | (library) / (library) / (library) | done, without word wrap, a scroll bar and folding; used by [examples/ide](../examples/ide), driven by script in its macOS window; not yet tried on a phone |
@@ -151,7 +151,7 @@ plan below): done, W1 to W5.
 | `Kanban` | cards dragged between columns | (package) / (custom) / (custom) | done (`kanbanMoved` applies a move; the board scrolls from headers and backgrounds) |
 | `PlainCountdown` | time left, ticking | (custom) / (custom) / Text(timerInterval:) | done (`onDone` once at zero) |
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `Spinner` | indeterminate progress | CircularProgressIndicator / CircularProgressIndicator / ProgressView | done |
 | `Progress` (bar and ring) | determinate progress | LinearProgressIndicator / LinearProgressIndicator / ProgressView(value:) | done |
@@ -164,7 +164,7 @@ plan below): done, W1 to W5.
 
 ### Navigation
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `navigatorFrom`, `AppBar` | a stack of screens, slide, edge swipe, back | Navigator / NavHost / NavigationStack | done |
 | `tabScreens`, `TabBar` | bottom navigation, top tabs | NavigationBar, TabBar / NavigationBar, TabRow / TabView | done |
@@ -181,7 +181,7 @@ plan below): done, W1 to W5.
 
 ### Lists and content
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | pull to refresh | `onRefresh` on `Scroll` and `ListView` | RefreshIndicator / PullToRefreshBox / refreshable | done |
 | `ListItem` | a row with an icon, a title, a subtitle and an end part | ListTile / ListItem / Label, LabeledContent | done |
@@ -196,7 +196,7 @@ plan below): done, W1 to W5.
 
 ### Motion and gestures
 
-| suraes | What it is | Flutter / Compose / SwiftUI | Wave |
+| Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | animated values | a size, color or position that eases to its new value (`animated`, `mixColor`) | AnimatedContainer, TweenAnimationBuilder / animate*AsState / withAnimation | done |
 | enter and leave | fade and slide in and out | AnimatedSwitcher, AnimatedOpacity / AnimatedVisibility / transition | done: dialogs and sheets in and out; any view in and out (`Appear(from:, to:)`) |
@@ -216,7 +216,7 @@ do, and services of the phone.
 
 ### W6: the basics (done)
 
-| suraes | What it is | Flutter / Compose / React Native |
+| Suraes | What it is | Flutter / Compose / React Native |
 |---|---|---|
 | `Text(align:, maxLines:, lineHeight:)` | lines at the start, middle or end; cut with an ellipsis; spaced | textAlign, maxLines + overflow, height / textAlign, maxLines, lineHeight / textAlign, numberOfLines, lineHeight |
 | `Text(italic:, underline:, strike:)`, `span(italic:)` | leaning letters (made from the upright font), lines; `MarkdownView` shows emphasis | TextStyle / SpanStyle / fontStyle, textDecorationLine |
@@ -247,7 +247,7 @@ shortcuts and the keyboard through every control; headless only. Still to do:
 
 ### W8: services of the phone
 
-Each is a function that calls the system from suraes. What Android offers only to Java
+Each is a function that calls the system from Suraes. What Android offers only to Java
 subclasses stays out until there is a way without Java, as for the ones in phase 2.
 
 Done (headless, and read on a Mac): the app going to the background and back (WP-13), the
@@ -303,7 +303,7 @@ Kotlin by the others too).
 
 ### Out of scope
 
-Platform views are against how suraes draws. These stay out: a web view, a map view, a video
+Platform views are against how Suraes draws. These stay out: a web view, a map view, a video
 player, and an embedded Apple or Google widget. Maps, video and web content would come
 later as suraes-drawn widgets, if at all.
 
@@ -311,7 +311,7 @@ later as suraes-drawn widgets, if at all.
 
 Every widget, before it is ticked:
 
-- drawn by suraes, in light and dark mode, at the system's text size;
+- drawn by Suraes, in light and dark mode, at the system's text size;
 - read by VoiceOver, TalkBack and macOS with its role, state and actions;
 - works with touch, mouse and keyboard (focus, Tab, Enter, Escape) where that makes sense;
 - repaints only itself when it changes (the damage tests);
@@ -350,7 +350,7 @@ The things whose absence a user notices in the first minute, and the hot reload 
 
 ### Phase 2: the platform, without plugins, and forms
 
-Each platform API is a suraes function calling the OS, tested on both phones.
+Each platform API is a Suraes function calling the OS, tested on both phones.
 
 1. Open a URL, share sheet, clipboard on the phones, haptics. (Written: `openUrl`, `share`,
    `copyText`/`pastedText`, `haptic`; to be run on the phones.)
@@ -369,15 +369,15 @@ Each platform API is a suraes function calling the OS, tested on both phones.
    Keystore key, and the location is the newest fix the system has.)
 7. Widgets W2: every input a form needs, menus, and the ways to show state. (Done: W2 is complete.)
 
-### Phase 3: show that suraes is ahead
+### Phase 3: show that Suraes is ahead
 
-1. A benchmark repository: the same app in suraes, Flutter, Compose Multiplatform and React
+1. A benchmark repository: the same app in Suraes, Flutter, Compose Multiplatform and React
    Native, measured on the same phones: download size per device, cold start, memory, frame
    times while scrolling, hot reload time. Published with the method, the numbers as they are.
 2. An MCP server for the running app: run, tap, type, screenshot, read the accessibility tree,
    hot reload. (Done: `app mcp` runs the app with no window as an MCP server on stdio; tools
    screen, tap, type, scroll, back, screenshot, wait, resize, reload.)
-3. One typed API from a suraes server to a suraes app: helpdesk and helpdesk-mobile sharing
+3. One typed API from a Suraes server to a Suraes app: helpdesk and helpdesk-mobile sharing
    their types. (Done: examples/helpdesk-api holds the types and a typed client with a
    swappable transport; the server's tests run the app's client against the server.)
 4. Widgets W3: navigation for tablets and desktops, pages, carousels, shared elements.

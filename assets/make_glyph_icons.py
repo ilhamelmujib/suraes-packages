@@ -37,7 +37,7 @@ GLYPHS = {
     "templates": '<path d="M14 10H62L78 26V90H14Z" stroke-opacity="0.55"/>'
                  '<path d="M26 30H50M26 76H54"/><path d="M36 44Q30 44 30 50Q30 54 26 54Q30 54 30 58Q30 64 36 64"/>'
                  '<path d="M56 44Q62 44 62 50Q62 54 66 54Q62 54 62 58Q62 64 56 64"/>',
-    # a phone with a title, lines of text and a button: a UI suraes draws itself
+    # a phone with a title, lines of text and a button: a UI Suraes draws itself
     "ui": '<path d="M32 6H68Q78 6 78 16V84Q78 94 68 94H32Q22 94 22 84V16Q22 6 32 6Z" stroke-opacity="0.55"/>'
           '<path d="M34 24H58M34 40H66M34 52H60" /><path d="M34 70H66V80H34Z"/>',
 }

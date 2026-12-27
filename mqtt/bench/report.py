@@ -9,7 +9,7 @@ import json, os, statistics, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 res = json.load(open(args[0] if args else os.path.join(HERE, "results.json")))
-order = ["suraes", "rumqttc", "paho.mqtt.golang", "paho.golang", "mqtt.js", "paho-mqtt"]
+order = ["Suraes", "rumqttc", "paho.mqtt.golang", "paho.golang", "mqtt.js", "paho-mqtt"]
 clients = [c for c in order if any(c in v for v in res.values())]
 
 
