@@ -27,6 +27,8 @@
 - **`Color.opacity`:** `bg: tint.opacity(0.22)` for a see-through shade of a colour. It works for a role, which goes on
   following the theme (`Color.accent.opacity(0.22)`), and for a pair, in light and in dark; before, one wrote the last two
   digits of `#rrggbbaa` by hand, which only a plain `#rrggbb` can take.
+- **`CodeBuffer.setStops` and `setHere`** for a debugger: the filled numbers of the lines where a program stops, and the line where it
+  stands. `onNumber` is told when a number is pressed.
 - **A field of type `Load` starts as `.idle`** without `= .idle`.
 - **`Box` and `Circle`:** `Box(size=44, radius=12, bg="surface") [ Icon(.photo) ]` and `Circle(8, bg="danger")`, with what is
   in them in the middle, for what was a `Column` with a width, a height and half of it as its radius.

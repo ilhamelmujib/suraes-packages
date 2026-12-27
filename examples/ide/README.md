@@ -76,9 +76,14 @@ the rest works.
 - Is light or dark as the Mac is, or as you say (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it, each file at the line you were in.
 
-What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
+- **Debugs a program** (Shift-Command-D): press the number of a line, or F9, and the program stops there. *Debugger* in the lower
+  panel shows its variables, whose parts open, and the functions it is in; F10 steps over a line, F11 into a function, Shift-F11 out
+  of it, F5 goes on, and F6 pauses. A line can stop only if something holds (Shift-F9), or only write something without stopping
+  (Option-F9: `count is {count}`). A panic stops the program where it happened. It debugs the file in front if that has a `main`, else the project. The
+  stops are kept with the project. It needs a suraes with `suraes dap`; only the innermost function shows its variables, and apps
+  are debugged on this computer only.
 
-Not there: a debugger.
+What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
 ## How it is made
 

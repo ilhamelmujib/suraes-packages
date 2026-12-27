@@ -1,0 +1,298 @@
+//! `suraes dap`, which builds the program with places to stop at, runs it, and says where it stands. It speaks the
+//! Debug Adapter Protocol; another debugger that does could take its place.
+//!
+//! As with the language server, one task writes, one reads, and the UI thread hears of it between frames.
+import data.framing.{Framing, framed}
+import data.server.{at, jnum, jobj, jtext, listAt, numberAt, textAt}
+import domain.debugging.{Frame, Stop, Value}
+import domain.project.{Spot}
+import pkg.ui
+import std.json
+import std.net
+import std.process
+import std.process.{Process}
+import std.task
+import std.task.{Channel}
+
+/// What it tells unasked.
+public enum News {
+    /// What the program wrote, or the debugger.
+    said(String)
+    running
+    /// Why, and where it is; the values of the innermost function.
+    still(why: String, isPanic: Bool, frames: [Frame], values: [Value])
+    /// The program can stop, or not, at the place with that number (`Debugger.placed`).
+    placed(path: String, line: Int, isLost: Bool)
+    ended(String)
+}
+
+typealias Answer = (Result[json.Value, String]) -> ()
+
+public class Debugger {
+    process: Process
+    /// Messages; an empty one ends it.
+    outbox: Channel[String]
+    /// Messages; nil once it has ended.
+    inbox: Channel[json.Value?]
+    public onNews: ((News) -> ())? = nil
+    waiting: [Int: Answer] = [:]
+    lastSeq: Int = 0
+    /// The places told of, by the number they were given.
+    places: [Int: (String, Int)] = [:]
+    stops: [Stop] = []
+    /// How the program ended.
+    ending: String = "done"
+    /// Whether places may be told of already.
+    isOpen: Bool = false
+    isOver: Bool = false
+    /// Counts the times the program stood still: what was asked at an older one is not heard.
+    turn: Int = 0
+
+    fun ask(command: String, args: json.Value, done: Answer) {
+        if self.isOver {
+            return
+        }
+        self.lastSeq += 1
+        self.waiting[self.lastSeq] = done
+        self.outbox.send(jobj([("seq", jnum(self.lastSeq)), ("type", jtext("request")), ("command", jtext(command)), ("arguments", args)]).toString())
+    }
+
+    fun tell(news: News) {
+        if let f = self.onNews {
+            f(news)
+        }
+    }
+
+    /// Builds and starts `program` (a file, or the folder of a project), in the folder `dir`.
+    public fun launch(program: String, dir: String, stops: [Stop]) {
+        self.stops = stops
+        self.ask("initialize", jobj([("clientID", jtext("suraes-ide")), ("adapterID", jtext("suraes")), ("linesStartAt1", json.Value.bool(true)), ("columnsStartAt1", json.Value.bool(true))])) { _ -> () }
+        self.ask("launch", jobj([("program", jtext(program)), ("cwd", jtext(dir))])) { r ->
+            if let .err(why) = r {
+                self.ending = why
+            }
+        }
+        self.listen()
+    }
+
+    /// The places to stop at in `path` are these now, and no others.
+    public fun setStops(path: String, l: [Stop]) {
+        self.stops = self.stops.filter({ s -> s.path != path }) + l
+        if self.isOpen {
+            self.sendStops(path, l)
+        }
+    }
+
+    fun sendStops(path: String, l: [Stop]) {
+        let list = l.map { s ->
+            var fields = [("line", jnum(s.line + 1))]
+            if !s.condition.isEmpty {
+                fields.push(("condition", jtext(s.condition)))
+            }
+            if !s.writes.isEmpty {
+                fields.push(("logMessage", jtext(s.writes)))
+            }
+            jobj(fields)
+        }
+        self.ask("setBreakpoints", jobj([("source", jobj([("path", jtext(path))])), ("breakpoints", json.Value.arr(list))])) { r ->
+            let v = r.ok() ?? return
+            let answers = listAt(v, "breakpoints")
+            for i in 0..<answers.count.min(l.count) {
+                self.places[numberAt(answers[i], "id")] = (path, l[i].line)
+                self.heardPlace(answers[i])
+            }
+        }
+    }
+
+    fun heardPlace(v: json.Value) {
+        let (path, line) = self.places.get(numberAt(v, "id")) ?? return
+        // (one that is not found yet has no words: nothing is known of it)
+        self.tell(.placed(path: path, line: line, isLost: !textAt(v, "message").isEmpty))
+    }
+
+    /// "continue", "next", "stepIn", "stepOut" or "pause".
+    public fun go(how: String) {
+        if how != "pause" {
+            self.turn += 1
+            self.tell(.running)
+        }
+        self.ask(how, jobj([("threadId", jnum(1))])) { _ -> () }
+    }
+
+    /// The parts of a value, while the program stands still.
+    public fun parts(ref: Int, done: ([Value]) -> ()) {
+        let mine = self.turn
+        self.ask("variables", jobj([("variablesReference", jnum(ref))])) { r ->
+            if mine == self.turn {
+                done(valuesIn(r))
+            }
+        }
+    }
+
+    /// Ends the program and the debugger.
+    public fun stop() {
+        if self.isOver {
+            return
+        }
+        self.ending = "stopped"
+        self.outbox.send("")
+    }
+
+    /// The same, and nothing more is heard of it.
+    public fun leave() {
+        self.stop()
+        self.isOver = true
+        self.onNews = nil
+        self.waiting = [:]
+    }
+
+    /// Waits off the UI thread for what it says next, for as long as it runs.
+    fun listen() {
+        let ch = self.inbox
+        ui.background({ ch.receive(timeout: 5.0) }) { m ->
+            if self.isOver {
+                return
+            }
+            if let x = m {
+                self.hear(x)
+                while let y = ch.receive(timeout: 0.0) {
+                    self.hear(y)
+                }
+            }
+            if !self.isOver {
+                self.listen()
+            }
+        }
+    }
+
+    fun hear(m: json.Value?) {
+        if self.isOver {
+            return
+        }
+        let v = m else {
+            self.waiting = [:]
+            self.tell(.ended(self.ending))
+            self.isOver = true
+            self.onNews = nil
+            return
+        }
+        if textAt(v, "type") == "response" {
+            let id = numberAt(v, "request_seq")
+            if let done = self.waiting.get(id) {
+                self.waiting.remove(id)
+                done(if at(v, "success").asBool() == some(true) { ok(at(v, "body")) } else { err(textAt(v, "message")) })
+            }
+            return
+        }
+        let body = at(v, "body")
+        when textAt(v, "event") {
+            "initialized" -> {
+                self.isOpen = true
+                var paths: [String] = []
+                for s in self.stops {
+                    if !paths.contains(s.path) {
+                        paths.push(s.path)
+                        self.sendStops(s.path, self.stops.filter { x -> x.path == s.path })
+                    }
+                }
+                self.ask("configurationDone", jobj([])) { _ -> self.tell(.running) }
+            }
+            "breakpoint" -> self.heardPlace(at(body, "breakpoint"))
+            "output" -> self.tell(.said(textAt(body, "output")))
+            "stopped" -> self.look(textAt(body, "reason"), textAt(body, "text"))
+            "exited" -> if numberAt(body, "exitCode") != 0 && self.ending == "done" {
+                self.ending = "ended with code {numberAt(body, "exitCode")}"
+            }
+            "terminated" -> self.outbox.send("")
+            _ -> ()
+        }
+    }
+
+    /// Asks where the program stands and for its values, then tells of all at once.
+    fun look(why: String, text: String) {
+        self.turn += 1
+        let mine = self.turn
+        self.ask("stackTrace", jobj([("threadId", jnum(1))])) { r ->
+            if mine != self.turn {
+                return
+            }
+            let frames = when r {
+                .ok(v) -> listAt(v, "stackFrames").map { f -> Frame(name: textAt(f, "name"), spot: Spot(path: textAt(f, "source.path"), line: numberAt(f, "line") - 1)) }
+                .err(_) -> []
+            }
+            let isPanic = why == "exception"
+            let words = if isPanic { text } else { why }
+            self.ask("scopes", jobj([("frameId", jnum(1))])) { r2 ->
+                if mine != self.turn {
+                    return
+                }
+                let scope = if let .ok(v) = r2 { listAt(v, "scopes").first() } else { nil }
+                if let x = scope {
+                    self.parts(numberAt(x, "variablesReference")) { values -> self.tell(.still(why: words, isPanic: isPanic, frames: frames, values: values)) }
+                } else {
+                    self.tell(.still(why: words, isPanic: isPanic, frames: frames, values: []))
+                }
+            }
+        }
+    }
+}
+
+fun valuesIn(r: Result[json.Value, String]) -> [Value] = when r {
+    .ok(v) -> listAt(v, "variables").map { x -> Value(name: textAt(x, "name"), ty: textAt(x, "type"), text: textAt(x, "value"), ref: numberAt(x, "variablesReference")) }
+    .err(_) -> []
+}
+
+fun writeAll(p: Process, from: Channel[String]) {
+    while let m = from.receive() {
+        if m.isEmpty {
+            let _ = p.input.writeText(framed("{{\"seq\":0,\"type\":\"request\",\"command\":\"disconnect\"}}"))
+            p.input.close()
+            // (it ends the program first, which may take a moment)
+            if p.wait(timeout: 4.0).isErr() {
+                p.kill()
+                let _ = p.wait(timeout: 2.0)
+            }
+            return
+        }
+        if p.input.writeText(framed(m)).isErr() {
+            return
+        }
+    }
+}
+
+fun readAll(p: Process, to: Channel[json.Value?]) {
+    let framing = Framing()
+    loop {
+        let bytes = p.out.read().ok() ?? []
+        if bytes.isEmpty {
+            break
+        }
+        for m in framing.feed(bytes) {
+            if let .ok(v) = json.decode[json.Value](m) {
+                to.send(some(v))
+            }
+        }
+    }
+    to.send(nil)
+}
+
+/// Whether this `suraes` has a debugger.
+public fun isIn(compiler: String) -> Bool = when process.output(compiler, ["--help"], timeout: 10.0) {
+    .ok(o) -> (o.text() + o.errorText()).contains("suraes dap")
+    .err(_) -> false
+}
+
+public fun start(compiler: String, dir: String) -> Result[Debugger, String] {
+    let p = when process.start(compiler, ["dap"], dir: dir) {
+        .ok(p) -> p
+        .err(e) -> return err(e.message())
+    }
+    let outbox = Channel[String](1024)
+    let inbox = Channel[json.Value?](1024)
+    task.spawnDetached { writeAll(p, outbox) }
+    task.spawnDetached { readAll(p, inbox) }
+    task.spawnDetached {
+        while !(p.errors.read().ok() ?? []).isEmpty {}
+    }
+    ok(Debugger(process: p, outbox: outbox, inbox: inbox))
+}
