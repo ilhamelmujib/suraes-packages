@@ -1,0 +1,722 @@
+//! The app.
+
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.url
+import std.x509
+import pkg.websocket
+import errors.{DiscordError}
+import events
+import events.{Asked, Event, Message, Person}
+import parts
+import parts.{Embed, Field, File, Row, Slash}
+
+/// How many things may wait for `work`, and how many commands are answered at the same time.
+const WAITING = 10000
+const AT_ONCE = 500
+
+/// What `run` hears of. Commands, buttons and forms come without any of these.
+public enum Listen {
+    /// Messages in channels and to the app alone. Their text is empty, except where they are to the app alone or call it: for that see `contents`.
+    messages
+    /// The text of all messages. Switch on "Message Content Intent" on the page of the app.
+    contents
+    reactions
+    /// Servers, their channels, roles and threads.
+    servers
+    /// Who comes, goes and changes. Switch on "Server Members Intent" on the page of the app.
+    members
+    voice
+    /// Bits of Discord's documentation.
+    bits(Int)
+}
+
+/// An app with the token of its bot. No request is sent yet.
+///
+/// @param token from the page "Bot" of the app
+/// @param patience how many seconds, at most, a call waits when Discord says that there were too many
+public fun connect(token: String, timeout: Double = 30.0, patience: Double = 60.0, endpoint: String = "https://discord.com/api/v10", roots: [x509.Cert] = []) -> Result[Discord, DiscordError] {
+    let t = if token.startsWith("Bot ") { token[4:] } else { token }
+    if t.isEmpty || !t.bytes().all { it > 32 && it < 127 } {
+        return err(.invalid("this is no token"))
+    }
+    ok(Discord(token: t, patience: patience, endpoint: endpoint, roots: roots, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots)))
+}
+
+/// Sends a message to a webhook, an address of Discord that belongs to one channel. It needs no app and no token.
+///
+/// @param name shown instead of the name of the webhook
+/// @param loud whether `@everyone` and roles in the text call them
+public fun notify(webhook: String, text: String = "", embeds: [Embed] = [], files: [File] = [], name: String = "", loud: Bool = false) -> Result[(), DiscordError] {
+    let (base, rest) = webhook.splitOnce("/webhooks/") ?? return err(.invalid("this is no address of a webhook"))
+    // (the address is a secret: it stays out of the errors)
+    let d = Discord(token: "", patience: 60.0, endpoint: base, roots: [], http: http.Client(timeout: 30.0, maxRedirects: 0))
+    var m = said(text, embeds, [], files, loud)?
+    if !name.isEmpty {
+        m["username"] = parts.text(name)
+    }
+    let path = "/webhooks/{rest.split("?")[0]}"
+    d.exchange("POST", "{path}?wait=true", m, files, false)?
+    ok(())
+}
+
+/// The fields of a message.
+fun said(text: String, embeds: [Embed], rows: [Row], files: [File], loud: Bool) -> Result[[String: js.Value], DiscordError] {
+    if text.trim().isEmpty && embeds.isEmpty && files.isEmpty && rows.isEmpty {
+        return err(.invalid("the message is empty"))
+    }
+    if text.count > 2000 {
+        return err(.invalid("a message has at most 2000 characters, this one has {text.count}; an Embed takes 4096, a File more"))
+    }
+    var m = ["content": parts.text(text), "allowed_mentions": js.Value.obj(["parse": js.Value.arr((if loud { ["users", "roles", "everyone"] } else { ["users"] }).map { parts.text(it) })])]
+    if !embeds.isEmpty {
+        m["embeds"] = js.Value.arr(embeds.map { parts.embedJson(it) })
+    }
+    if !rows.isEmpty {
+        m["components"] = js.Value.arr(rows.map { it.json })
+    }
+    ok(m)
+}
+
+/// What the server said about how often it may be asked.
+struct Limits {
+    /// The bucket of each route, once it is known.
+    buckets: [String: String] = [:]
+    /// Until when a bucket is used up.
+    until: [String: Double] = [:]
+}
+
+/// Where the connection for events is.
+struct Session {
+    id: String = ""
+    address: String = ""
+    seq: Int = -1
+}
+
+/// An app. Share one by all tasks of a program: it keeps its connections.
+///
+/// Every function that sends something takes `more`: any field of Discord's documentation by its name, with its value as JSON.
+public class Discord {
+    let token: String
+    let patience: Double
+    let endpoint: String
+    let roots: [x509.Cert]
+    let http: http.Client
+    let limits: Mutex[Limits] = Mutex(Limits())
+    let session: Mutex[Session] = Mutex(Session())
+    let stopping: Atomic[Bool] = Atomic(false)
+    let busy: Atomic[Int] = Atomic(0)
+    let open: Mutex[websocket.WebSocket?] = Mutex(nil)
+    /// The id of the app, once it is known.
+    let own: Mutex[String] = Mutex("")
+
+    // ---------- anything ----------
+
+    /// Any method of the API: its answer.
+    ///
+    /// ```
+    /// let c = app.call("GET", "/channels/{id}")?
+    /// app.call("PUT", "/guilds/{server}/members/{user}/roles/{role}")?
+    /// ```
+    ///
+    /// @param body JSON, or ""
+    public fun call(method: String, path: String, body: String = "") -> Result[js.Value, DiscordError] {
+        if !path.startsWith("/") || path.contains("..") {
+            return err(.invalid("a path begins with /"))
+        }
+        var fields: js.Value? = nil
+        if !body.isEmpty {
+            fields = some(js.decode[js.Value](body).mapErr { _ -> DiscordError.invalid("the body is no JSON") }?)
+        }
+        self.ask(method, path, fields, [], method != "POST")
+    }
+
+    internal fun exchange(method: String, path: String, fields: [String: js.Value], files: [File], again: Bool) -> Result[js.Value, DiscordError] = self.ask(method, path, some(js.Value.obj(fields)), files, again)
+
+    /// @param again whether the request may go again after a broken connection
+    fun ask(method: String, path: String, fields: js.Value?, files: [File], again: Bool) -> Result[js.Value, DiscordError] {
+        let json = fields.map { it.toString() } ?? ""
+        let body = if !files.isEmpty {
+            var l = [http.field("payload_json", json)]
+            for (i, f) in files.enumerate() {
+                l.append(http.dataPart("files[{i}]", f.data, f.name))
+            }
+            http.multipartBody(l)
+        } else if json.isEmpty {
+            http.Body()
+        } else {
+            http.jsonBody(json)
+        }
+        var headers = ["User-Agent": "DiscordBot (https://github.com/ilhamelmujib/suraes-packages, 0.1.0)"]
+        // answers to commands and webhooks have their token in the path
+        if !self.token.isEmpty && !path.startsWith("/interactions/") && !path.startsWith("/webhooks/") {
+            headers["Authorization"] = "Bot {self.token}"
+        }
+        let (route, major) = routeOf(method, path)
+        var waited = 0.0
+        var tried = 0
+        loop {
+            // the last answer said that nothing is left
+            let now = time.now()
+            let until = self.limits.with { l -> (l.until.get("{l.buckets.get(route) ?? route} {major}") ?? 0.0).max(l.until.get("all") ?? 0.0) }
+            if until > now {
+                waited += until - now
+                if waited > self.patience {
+                    return err(.busy(until - now))
+                }
+                time.sleep(until - now)
+                continue
+            }
+            when self.http.send(method, "{self.endpoint}{path}", body: body, headers: headers) {
+                ok(r) -> {
+                    let v = js.decode[js.Value](r.text().ok() ?? "").ok() ?? js.Value.null
+                    self.note(route, major, r, v)
+                    if r.isSuccess() {
+                        return ok(v)
+                    }
+                    if r.status == 429 {
+                        continue
+                    }
+                    if !again || r.status < 500 || tried >= 3 {
+                        return err(.server(status: r.status, code: events.numberAt(v, "code"), message: whyOf(v)))
+                    }
+                }
+                err(e) -> if !again || tried >= 3 {
+                    return err(.connect(hidden(e.message(), path)))
+                }
+            }
+            pause(tried)
+            tried += 1
+        }
+    }
+
+    /// Remembers what an answer says about limits.
+    fun note(route: String, major: String, r: http.Response, v: js.Value) {
+        let now = time.now()
+        let bucket = r.headers.get("x-ratelimit-bucket") ?? ""
+        let left = r.headers.get("x-ratelimit-remaining") ?? ""
+        let after = (r.headers.get("x-ratelimit-reset-after") ?? "").parseDouble().ok() ?? 0.0
+        self.limits.with { inout l ->
+            if l.until.count > 1000 {
+                var live: [String: Double] = [:]
+                for (k, t) in l.until {
+                    if t > now {
+                        live[k] = t
+                    }
+                }
+                l.until = live
+            }
+            if !bucket.isEmpty {
+                l.buckets[route] = bucket
+            }
+            let key = "{if bucket.isEmpty { route } else { bucket }} {major}"
+            if r.status == 429 {
+                let wait = (events.at(v, "retry_after").asDouble() ?? (r.headers.get("retry-after") ?? "").parseDouble().ok() ?? 1.0).max(0.05)
+                l.until[if events.flagAt(v, "global") || v.isNull() { "all" } else { key }] = now + wait
+            } else if left == "0" && after > 0.0 {
+                l.until[key] = now + after
+            }
+        }
+    }
+
+    /// Who the app is.
+    public fun me() -> Result[Person, DiscordError] = when events.toEvent("READY", js.Value.obj(["user": self.call("GET", "/users/@me")?])) {
+        .ready(p) -> ok(p)
+        _ -> err(.connect("no answer"))
+    }
+
+    fun appId() -> Result[String, DiscordError] {
+        let known = self.own.get()
+        if !known.isEmpty {
+            return ok(known)
+        }
+        let id = events.textAt(self.call("GET", "/applications/@me")?, "id")
+        self.own.with { inout x -> x = id }
+        ok(id)
+    }
+
+    // ---------- messages ----------
+
+    /// Sends a message. When the connection breaks it is sent again; Discord knows it by a number, so it appears once.
+    ///
+    /// @param channel the id of the channel
+    /// @param text up to 2000 characters, with Markdown; put what others wrote through `esc`
+    /// @param answer the id of a message to answer
+    /// @param loud whether `@everyone` and roles in the text call them; people are called always
+    public fun send(channel: String, text: String = "", embeds: [Embed] = [], rows: [Row] = [], files: [File] = [], answer: String = "", loud: Bool = false, more: [String: String] = [:]) -> Result[Message, DiscordError] {
+        var m = said(text, embeds, rows, files, loud)?
+        if !answer.isEmpty {
+            m["message_reference"] = js.Value.obj(["message_id": parts.text(answer), "fail_if_not_exists": parts.yes(false)])
+        }
+        var chance = Rng()
+        m["nonce"] = parts.text("{Int(time.now() * 1000000.0)}{Int(chance.next() * 100000000.0)}")
+        m["enforce_nonce"] = parts.yes(true)
+        for (k, v) in more {
+            m[k] = js.decode[js.Value](v).mapErr { _ -> DiscordError.invalid("`more`: {k} is no JSON") }?
+        }
+        ok(events.toMessage(self.exchange("POST", "/channels/{idOf(channel)?}/messages", m, files, true)?))
+    }
+
+    /// The channel for messages to one person alone.
+    public fun direct(user: String) -> Result[String, DiscordError] = ok(events.textAt(self.exchange("POST", "/users/@me/channels", ["recipient_id": parts.text(user)], [], true)?, "id"))
+
+    /// Changes a message of the app. What is not given, stays: `rows: []` with `clear: true` takes the buttons away.
+    ///
+    /// @param clear whether embeds and rows that are not given go away
+    public fun edit(channel: String, message: String, text: String = "", embeds: [Embed] = [], rows: [Row] = [], clear: Bool = false) -> Result[(), DiscordError] {
+        self.exchange("PATCH", "/channels/{idOf(channel)?}/messages/{idOf(message)?}", changed(text, embeds, rows, clear)?, [], true)?
+        ok(())
+    }
+
+    public fun delete(channel: String, message: String) -> Result[(), DiscordError] {
+        self.ask("DELETE", "/channels/{idOf(channel)?}/messages/{idOf(message)?}", nil, [], true)?
+        ok(())
+    }
+
+    /// Puts an emoji to a message.
+    ///
+    /// @param emoji `👍`, or `name:id` for one of a server
+    public fun react(channel: String, message: String, emoji: String) -> Result[(), DiscordError] = self.reaction("PUT", channel, message, emoji)
+
+    /// Takes an emoji of the app away.
+    public fun unreact(channel: String, message: String, emoji: String) -> Result[(), DiscordError] = self.reaction("DELETE", channel, message, emoji)
+
+    fun reaction(method: String, channel: String, message: String, emoji: String) -> Result[(), DiscordError] {
+        if emoji.isEmpty {
+            return err(.invalid("no emoji"))
+        }
+        self.ask(method, "/channels/{idOf(channel)?}/messages/{idOf(message)?}/reactions/{url.percentEncode(emoji)}/@me", nil, [], true)?
+        ok(())
+    }
+
+    // ---------- commands ----------
+
+    /// Tells Discord which commands the app has: these, and no others. Call it when the program starts; it changes nothing when they are the same.
+    ///
+    /// @param server only on this server, by its id
+    public fun commands(list: [Slash], server: String = "") -> Result[(), DiscordError] {
+        let place = if server.isEmpty { "" } else { "/guilds/{idOf(server)?}" }
+        self.ask("PUT", "/applications/{self.appId()?}{place}/commands", some(js.Value.arr(list.map { it.json })), [], true)?
+        ok(())
+    }
+
+    /// Answers a command, a button or a form: within three seconds, or after `later`. More answers follow for fifteen minutes.
+    ///
+    /// @param quiet whether only the one who asked sees it. After `later`, what was said there counts for the first answer
+    public fun reply(to: Asked, text: String = "", embeds: [Embed] = [], rows: [Row] = [], files: [File] = [], quiet: Bool = false, loud: Bool = false) -> Result[(), DiscordError] {
+        var m = said(text, embeds, rows, files, loud)?
+        if to.state.compareSwap(2, 1) {
+            let r = self.exchange("PATCH", "/webhooks/{to.app}/{to.token}/messages/@original", m, files, true)
+            if !r.isOk() {
+                to.state.store(2)
+            }
+            return r.map { _ -> () }
+        }
+        if quiet {
+            m["flags"] = parts.number(64)
+        }
+        if to.state.compareSwap(0, 1) {
+            return self.first(to, 4, some(m), files)
+        }
+        self.exchange("POST", "/webhooks/{to.app}/{to.token}?wait=true", m, files, false)?
+        ok(())
+    }
+
+    /// Says that the answer takes longer than three seconds: Discord shows that the app is thinking, until `reply`.
+    ///
+    /// @param quiet whether only the one who asked sees that, and the answer
+    public fun later(to: Asked, quiet: Bool = false) -> Result[(), DiscordError] {
+        if !to.state.compareSwap(0, 2) {
+            return err(.invalid("there was an answer already"))
+        }
+        self.first(to, 5, if quiet { some(["flags": parts.number(64)]) } else { nil }, [])
+    }
+
+    /// Changes the message with the button that was pressed. What is not given, stays.
+    ///
+    /// @param clear whether embeds and rows that are not given go away
+    public fun change(to: Asked, text: String = "", embeds: [Embed] = [], rows: [Row] = [], clear: Bool = false) -> Result[(), DiscordError] {
+        let m = changed(text, embeds, rows, clear)?
+        if !to.state.compareSwap(0, 1) {
+            return err(.invalid("there was an answer already"))
+        }
+        self.first(to, 7, some(m), [])
+    }
+
+    /// Shows a form to somebody who used a command or pressed a button. It comes back as `Event.submitted`.
+    public fun show(to: Asked, id: String, title: String, fields: [Field]) -> Result[(), DiscordError] {
+        if !to.state.compareSwap(0, 1) {
+            return err(.invalid("a form can only be the first answer"))
+        }
+        self.first(to, 9, some(["custom_id": parts.text(id), "title": parts.text(title), "components": js.Value.arr(fields.map { it.json })]), [])
+    }
+
+    /// What fits, for `Event.typing`: up to 25 texts.
+    public fun suggest(to: Asked, list: [String]) -> Result[(), DiscordError] {
+        if !to.state.compareSwap(0, 1) {
+            return err(.invalid("there was an answer already"))
+        }
+        self.first(to, 8, some(["choices": js.Value.arr(list[:list.count.min(25)].map { js.Value.obj(["name": parts.text(it), "value": parts.text(it)]) })]), [])
+    }
+
+    fun first(to: Asked, kind: Int, data: [String: js.Value]?, files: [File]) -> Result[(), DiscordError] {
+        var m = ["type": parts.number(kind)]
+        if let some(d) = data {
+            m["data"] = js.Value.obj(d)
+        }
+        let r = self.exchange("POST", "/interactions/{to.id}/{to.token}/callback", m, files, false)
+        if !r.isOk() {
+            // (nothing was said: `reply` may try again)
+            to.state.store(0)
+        }
+        r.map { _ -> () }
+    }
+
+    // ---------- events ----------
+
+    /// Receives what happens and gives it to `work`, until `stop`. It needs no address on the internet.
+    ///
+    /// Commands, buttons and forms are worked on side by side, as Discord waits only three seconds for each. Everything else
+    /// comes one after the other. When `work` returns an error or panics, `problem` hears of it and the next one follows.
+    ///
+    /// After a broken connection, what was missed comes later. What is waiting when the program is killed is lost.
+    ///
+    /// @param bots whether messages of bots come too, also those of this app. Two bots that answer each other never end
+    /// @param problem without it, problems are printed
+    public fun run(listen: [Listen] = [.messages], bots: Bool = false, problem: ((String) -> ())? = nil, work: (Event) -> Result[(), Error]) -> Result[(), DiscordError] {
+        let say = { m: String -> when problem {
+            some(f) -> f(m)
+            nil -> print("discord: {m}")
+        } }
+        self.stopping.store(false)
+        var bits = 0
+        for l in listen {
+            bits = bits | when l {
+                .messages -> 4608
+                .contents -> 37376
+                .reactions -> 9216
+                .servers -> 1
+                .members -> 2
+                .voice -> 128
+                .bits(b) -> b
+            }
+        }
+        let inbox = Channel[Note](capacity: WAITING)
+        task.spawnDetached { self.keep(inbox, bits) }
+        var end: Result[(), DiscordError] = ok(())
+        while let some(n) = inbox.receive() {
+            when n {
+                .trouble(m) -> say(m)
+                .over(e) -> end = err(e)
+                .event(e) -> {
+                    if let .message(m) = e {
+                        if m.author.isBot && !bots {
+                            continue
+                        }
+                    }
+                    if isAsked(e) && self.busy.load() < AT_ONCE {
+                        self.busy.add(1)
+                        task.spawnDetached {
+                            if let some(m) = tryWork(work, e) {
+                                inbox.trySend(.trouble(m))
+                            }
+                            self.busy.add(-1)
+                        }
+                    } else if let some(m) = tryWork(work, e) {
+                        say(m)
+                    }
+                }
+            }
+        }
+        end
+    }
+
+    /// Lets `run` return, after what has arrived is done. The app is then offline.
+    public fun stop() {
+        self.stopping.store(true)
+        if let some(w) = self.open.get() {
+            w.sendClose(code: 1000).ok()
+            w.abort()
+        }
+    }
+
+    /// Always one connection, which goes on where the last one ended.
+    fun keep(inbox: Channel[Note], bits: Int) {
+        var tried = 0
+        while !self.stopping.load() {
+            let begin = time.now()
+            when self.live(inbox, bits) {
+                ok(why) -> {
+                    if self.stopping.load() {
+                        break
+                    }
+                    if time.now() - begin > 30.0 {
+                        tried = 0
+                    }
+                    if !why.isEmpty {
+                        inbox.trySend(.trouble(why))
+                    }
+                    if !why.isEmpty || tried > 0 {
+                        pause(tried)
+                    }
+                    tried += 1
+                }
+                err(e) -> {
+                    let goesOn = when e {
+                        .connect(_) -> true
+                        .server(status, _, _) -> status >= 500
+                        _ -> false
+                    }
+                    if self.stopping.load() {
+                        break
+                    }
+                    if !goesOn {
+                        inbox.send(.over(e))
+                        break
+                    }
+                    // the address to go on at may be gone; the next try begins with the first one
+                    if tried >= 2 {
+                        self.session.with { inout s -> s.address = "" }
+                    }
+                    inbox.trySend(.trouble(e.message()))
+                    pause(tried)
+                    tried += 1
+                }
+            }
+        }
+        while self.busy.load() > 0 {
+            time.sleep(0.01)
+        }
+        inbox.close()
+    }
+
+    /// One connection, from its beginning to its end: why it ended, or "" when Discord asked for a new one.
+    fun live(inbox: Channel[Note], bits: Int) -> Result[String, DiscordError] {
+        let s = self.session.get()
+        let resumes = !s.id.isEmpty
+        var address = s.address
+        if address.isEmpty {
+            let g = self.call("GET", "/gateway/bot")?
+            address = events.textAt(g, "url")
+            // after a thousand new sessions in a day, Discord takes the token away
+            if !resumes && events.at(g, "session_start_limit.remaining").asInt() == some(0) {
+                return err(.busy(Double(events.numberAt(g, "session_start_limit.reset_after")) / 1000.0))
+            }
+        }
+        let w = websocket.connect("{address}{if address.endsWith("/") { "" } else { "/" }}?v=10&encoding=json", maxMessage: 64 * 1024 * 1024, tlsRoots: self.roots).mapErr { e ->
+            DiscordError.connect("the connection for events: {e.message()}")
+        }?
+        self.open.with { inout x -> x = some(w) }
+        if self.stopping.load() {
+            w.abort()
+        }
+        let r = self.listen(w, inbox, bits, s)
+        self.open.with { inout x -> x = nil }
+        // (not a polite end, with which Discord would forget the session)
+        w.abort()
+        r
+    }
+
+    fun listen(w: websocket.WebSocket, inbox: Channel[Note], bits: Int, s: Session) -> Result[String, DiscordError] {
+        var every = 0.0
+        var next = time.now() + 20.0
+        var answered = true
+        var full = false
+        loop {
+            let now = time.now()
+            if now >= next {
+                if every == 0.0 {
+                    return ok("Discord did not say hello")
+                }
+                if !answered {
+                    return ok("the connection is dead")
+                }
+                if !self.beat(w) {
+                    return ok("the connection is lost")
+                }
+                answered = false
+                next = now + every
+            }
+            let got = when w.receive(timeout: (next - now).max(0.001)) {
+                ok(some(.text(t))) -> t
+                ok(some(_)) -> continue
+                err(.timeout) -> continue
+                _ -> return self.ended(w.closeCode())
+            }
+            let v = js.decode[js.Value](got).ok() ?? continue
+            let d = events.at(v, "d")
+            when events.numberAt(v, "op") {
+                0 -> {
+                    let name = events.textAt(v, "t")
+                    if name == "READY" {
+                        self.session.with { inout x -> x = Session(id: events.textAt(d, "session_id"), address: events.textAt(d, "resume_gateway_url")) }
+                        self.own.with { inout x -> x = events.textAt(d, "application.id") }
+                    }
+                    self.session.with { inout s -> s.seq = events.numberAt(v, "s") }
+                    if name == "RESUMED" {
+                        continue
+                    }
+                    if inbox.trySend(.event(events.toEvent(name, d))) {
+                        full = false
+                    } else if !full {
+                        // (it cannot be said through the inbox, which is full)
+                        full = true
+                        print("discord: {WAITING} events wait for `work`; what comes now is lost")
+                    }
+                }
+                1 -> if !self.beat(w) {
+                    return ok("the connection is lost")
+                }
+                7 -> return ok("")
+                9 -> {
+                    if !(d.asBool() ?? false) {
+                        self.session.with { inout x -> x = Session() }
+                    }
+                    var chance = Rng()
+                    time.sleep(1.0 + 4.0 * chance.next())
+                    return ok("")
+                }
+                10 -> {
+                    every = Double(events.numberAt(d, "heartbeat_interval").max(100)) / 1000.0
+                    var chance = Rng()
+                    next = time.now() + every * chance.next()
+                    let hello = if !s.id.isEmpty {
+                        "\{\"op\":6,\"d\":\{\"token\":{js.encode(self.token)},\"session_id\":{js.encode(s.id)},\"seq\":{if s.seq < 0 { "null" } else { "{s.seq}" }}\}\}"
+                    } else {
+                        "\{\"op\":2,\"d\":\{\"token\":{js.encode(self.token)},\"intents\":{bits},\"properties\":\{\"os\":\"suraes\",\"browser\":\"suraes\",\"device\":\"suraes\"\}\}\}"
+                    }
+                    if w.send(hello).isErr() {
+                        return ok("the connection is lost")
+                    }
+                }
+                11 -> answered = true
+                _ -> {}
+            }
+        }
+        ok("")
+    }
+
+    fun beat(w: websocket.WebSocket) -> Bool {
+        let n = self.session.get().seq
+        w.send("\{\"op\":1,\"d\":{if n < 0 { "null" } else { "{n}" }}\}").isOk()
+    }
+
+    /// What the code means with which Discord ended the connection.
+    fun ended(code: Int) -> Result[String, DiscordError] {
+        when code {
+            4004 -> err(.refused("the token is wrong"))
+            4010 | 4011 -> err(.refused("the app is on too many servers for one connection ({code})"))
+            4012 | 4013 -> err(.refused("Discord does not know what `listen` asks for ({code})"))
+            4014 -> err(.refused("`contents` or `members` is not switched on: on the page of the app, under Bot, Privileged Gateway Intents"))
+            4003 | 4007 | 4009 -> {
+                self.session.with { inout x -> x = Session() }
+                ok("a new session is needed ({code})")
+            }
+            _ -> ok("the connection is lost{if code == 0 { "" } else { " ({code})" }}")
+        }
+    }
+}
+
+enum Note {
+    event(Event)
+    trouble(String)
+    over(DiscordError)
+}
+
+fun isAsked(e: Event) -> Bool = when e {
+    .command(_) | .pressed(_) | .submitted(_) | .typing(_) -> true
+    _ -> false
+}
+
+fun tryWork(work: (Event) -> Result[(), Error], e: Event) -> String? {
+    let r = scope {
+        let t = spawn work(e)
+        t.joinResult()
+    }
+    when r {
+        ok(ok(_)) -> nil
+        ok(err(x)) -> some(x.message())
+        err(p) -> some("panic: {p.message()}")
+    }
+}
+
+/// Waits before another try, not all programs at the same moment.
+fun pause(tried: Int) {
+    var chance = Rng()
+    time.sleep(0.5 * Double(1 << tried.min(6)) * (0.5 + chance.next() / 2.0))
+}
+
+/// A route without its ids, and the id that has limits of its own: the channel, the server or the webhook.
+internal fun routeOf(method: String, path: String) -> (String, String) {
+    let l = path.split("?")[0].split("/")
+    var major = ""
+    var out: [String] = [method]
+    for (i, p) in l.enumerate() {
+        let before = if i > 0 { l[i - 1] } else { "" }
+        if i == 2 && ["channels", "guilds", "webhooks", "interactions"].contains(before) {
+            major = p
+        }
+        if i == 3 && ["webhooks", "interactions"].contains(l[1]) {
+            // the token
+            major += p
+            out.append("*")
+        } else if !p.isEmpty && p.bytes().all { it >= 48 && it <= 57 } {
+            out.append("*")
+        } else if before == "reactions" {
+            out.append("*")
+        } else {
+            out.append(p)
+        }
+    }
+    (out.join("/"), major)
+}
+
+/// What is wrong, with the fields that Discord names.
+fun whyOf(v: js.Value) -> String {
+    var out: [String] = []
+    collect(events.at(v, "errors"), "", &out)
+    let m = events.textAt(v, "message")
+    let head = if m.isEmpty { "Discord said nothing more" } else { m }
+    if out.isEmpty { head } else { "{head}: {out.join("; ")}" }
+}
+
+fun collect(v: js.Value, path: String, inout out: [String]) {
+    for (k, x) in v.asMap() ?? [:] {
+        if k == "_errors" {
+            for e in x.asList() ?? [] {
+                out.append("{path}: {events.textAt(e, "message")}")
+            }
+        } else {
+            collect(x, if path.isEmpty { k } else { "{path}.{k}" }, &out)
+        }
+    }
+}
+
+/// A message of an error without the token in the path.
+fun hidden(m: String, path: String) -> String {
+    let l = path.split("?")[0].split("/")
+    if l.count > 3 && ["webhooks", "interactions"].contains(l[1]) { m.replace(l[3], "…") } else { m }
+}
+
+fun changed(text: String, embeds: [Embed], rows: [Row], clear: Bool) -> Result[[String: js.Value], DiscordError] {
+    var m: [String: js.Value] = ["allowed_mentions": js.Value.obj(["parse": js.Value.arr([parts.text("users")])])]
+    if !text.isEmpty {
+        m["content"] = parts.text(text)
+    }
+    if !embeds.isEmpty || clear {
+        m["embeds"] = js.Value.arr(embeds.map { parts.embedJson(it) })
+    }
+    if !rows.isEmpty || clear {
+        m["components"] = js.Value.arr(rows.map { it.json })
+    }
+    if m.count == 1 {
+        return err(.invalid("there is nothing to change"))
+    }
+    ok(m)
+}
+
+fun idOf(id: String) -> Result[String, DiscordError] = if id.isEmpty || !id.bytes().all { it >= 48 && it <= 57 } { err(.invalid("this is no id: {id}")) } else { ok(id) }
