@@ -1,0 +1,513 @@
+//! The app.
+
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.x509
+import pkg.websocket
+import blocks
+import blocks.{Block}
+import errors.{SlackError}
+import events
+import events.{Event, Update}
+
+/// How many events may wait for `work`. What comes while there are so many is not confirmed, and Slack sends it again.
+const WAITING = 1000
+
+/// Who the app is.
+public struct Me {
+    /// The id of its user, for `mention`.
+    public user: String
+    public bot: String
+    public team: String
+    public name: String
+}
+
+/// A message that was sent.
+public struct Sent {
+    /// The id of the channel, also when it was sent to a name.
+    public channel: String
+    public id: String
+}
+
+/// Connects to a workspace. No request is sent yet.
+///
+/// @param token the "Bot User OAuth Token", `xoxb-…`
+/// @param appToken the "App-Level Token", `xapp-…`, for `run`; "" when Slack sends events to an address of yours
+/// @param patience how many seconds, at most, a call waits when Slack says that there were too many
+public fun connect(token: String, appToken: String = "", timeout: Double = 30.0, patience: Int = 60, endpoint: String = "https://slack.com/api",
+    roots: [x509.Cert] = []) -> Result[Slack, SlackError] {
+    for t in [token, appToken] {
+        if !t.bytes().all { it > 32 && it < 127 } {
+            return err(.invalid("this is no token"))
+        }
+    }
+    if token.isEmpty {
+        return err(.invalid("the token is empty"))
+    }
+    if token.startsWith("xapp-") {
+        return err(.invalid("this is the token of the app; the first one is that of the bot, xoxb-…"))
+    }
+    if !appToken.isEmpty && !appToken.startsWith("xapp-") {
+        return err(.invalid("the token of the app begins with xapp-"))
+    }
+    ok(Slack(token: token, appToken: appToken, endpoint: endpoint, patience: patience, roots: roots, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots)))
+}
+
+/// Sends a message to an "incoming webhook", an address of Slack that belongs to one channel. It needs no token.
+public fun notify(webhook: String, text: String, blocks: [Block] = []) -> Result[(), SlackError] {
+    if !webhook.startsWith("https://") && !webhook.startsWith("http://127.0.0.1:") {
+        return err(.invalid("the address of a webhook begins with https://"))
+    }
+    speak(http.Client(timeout: 30.0, maxRedirects: 0), webhook, ["\"text\":{js.encode(text)}"] + blocksOf(blocks))
+}
+
+fun blocksOf(list: [Block]) -> [String] = if list.isEmpty { [] } else { ["\"blocks\":{blocks.written(list)}"] }
+
+/// Sends to one of the addresses that answer with a plain `ok`. (They are secrets: they stay out of the errors.)
+fun speak(web: http.Client, address: String, members: [String]) -> Result[(), SlackError] {
+    let r = web.send("POST", address, body: http.jsonBody("\{{members.join(",")}\}")).mapErr { e -> SlackError.connect("Slack: {e.message().replace(address, "…")}") }?
+    if !r.isSuccess() {
+        let why = r.text().ok() ?? ""
+        return err(.server(method: "webhook", code: if why.isEmpty { "HTTP {r.status}" } else { why[:why.count.min(200)] }, needed: ""))
+    }
+    ok(())
+}
+
+/// Waits before another try, not all programs at the same moment.
+fun pause(tried: Int) {
+    var chance = Rng()
+    time.sleep(0.5 * Double(1 << tried.min(6)) * (0.5 + chance.next() / 2.0))
+}
+
+/// An app in one workspace. Share one by all tasks of a program: it keeps its connections.
+///
+/// Every function that sends something takes `more`: any argument of Slack's documentation by its name, with a value as text, or
+/// as JSON where it is an object: `["unfurl_links": "false"]`.
+public class Slack {
+    let token: String
+    let appToken: String
+    let endpoint: String
+    let patience: Int
+    let roots: [x509.Cert]
+    let http: http.Client
+    let stopping: Atomic[Bool] = Atomic(false)
+    /// The connections of `run`.
+    let open: Mutex[[Int: websocket.WebSocket]] = Mutex([:])
+    let dialed: Atomic[Int] = Atomic(0)
+    /// The ids of the last events, as Slack sometimes sends one again.
+    let seen: Mutex[Seen] = Mutex(Seen())
+
+    // ---------- anything ----------
+
+    /// Any method of the API: its answer.
+    ///
+    /// ```
+    /// let u = slack.call("users.lookupByEmail", ["email": "ada@example.com"])?
+    /// ```
+    public fun call(method: String, params: [String: String] = [:]) -> Result[js.Value, SlackError] = self.ask(self.token, method, params)
+
+    fun ask(token: String, method: String, params: [String: String]) -> Result[js.Value, SlackError] {
+        if method.isEmpty || !method.bytes().all { (it >= 65 && it <= 90) || (it >= 97 && it <= 122) || it == 46 } {
+            return err(.invalid("no method: {method}"))
+        }
+        var fields: [(String, String)] = []
+        for (k, v) in params {
+            fields.append((k, v))
+        }
+        // questions go again after a broken connection; a message does not, as it may have arrived
+        let name = method.split(".").last() ?? ""
+        let repeats = ["list", "info", "history", "replies", "test", "open", "update", "delete", "get", "lookupByEmail", "members"].contains(name) && method != "views.open"
+        var tried = 0
+        var waited = 0
+        loop {
+            when self.http.send("POST", "{self.endpoint}/{method}", body: http.formBody(fields), headers: ["Authorization": "Bearer {token}"]) {
+                ok(r) -> {
+                    let v = js.decode[js.Value](r.text().ok() ?? "").ok() ?? js.Value.null
+                    if events.at(v, "ok").asBool() ?? false {
+                        return ok(v)
+                    }
+                    let code = events.textAt(v, "error")
+                    if r.status == 429 || code == "ratelimited" || code == "rate_limited" {
+                        let wait = ((r.headers.get("retry-after") ?? "").parseInt().ok() ?? 1).max(1)
+                        if waited + wait > self.patience {
+                            return err(.busy(wait))
+                        }
+                        waited += wait
+                        time.sleep(Double(wait))
+                        continue
+                    }
+                    if !(repeats && r.status >= 500) || tried >= 3 {
+                        return err(.server(method: method, code: if code.isEmpty { "HTTP {r.status}" } else { code }, needed: events.textAt(v, "needed")))
+                    }
+                }
+                err(e) -> if !repeats || tried >= 3 {
+                    return err(.connect("Slack: {e.message()}"))
+                }
+            }
+            pause(tried)
+            tried += 1
+        }
+    }
+
+    /// Everything in a list, page after page: how many there were. Return an error from `body` to stop.
+    ///
+    /// ```
+    /// slack.each("conversations.list", "channels") { c -> … }?
+    /// slack.each("conversations.history", "messages", ["channel": id]) { m -> … }?
+    /// ```
+    ///
+    /// @param key where the list is in the answer
+    public fun each(method: String, key: String, params: [String: String] = [:], body: (js.Value) -> Result[(), Error]) -> Result[Int, Error] {
+        var p = params
+        if p.get("limit") == nil {
+            p["limit"] = "200"
+        }
+        var n = 0
+        loop {
+            let page = self.call(method, p)?
+            for v in events.at(page, key).asList() ?? [] {
+                body(v)?
+                n += 1
+            }
+            let next = events.textAt(page, "response_metadata.next_cursor")
+            if next.isEmpty {
+                return ok(n)
+            }
+            p["cursor"] = next
+        }
+    }
+
+    /// Who the app is.
+    public fun me() -> Result[Me, SlackError] {
+        let v = self.call("auth.test")?
+        ok(Me(user: events.textAt(v, "user_id"), bot: events.textAt(v, "bot_id"), team: events.textAt(v, "team_id"), name: events.textAt(v, "user")))
+    }
+
+    // ---------- messages ----------
+
+    /// Sends a message.
+    ///
+    /// @param channel the id of a channel, its `#name`, or the id of a person, for a message to them alone
+    /// @param text with Slack's formatting; put what others wrote through `esc`. With `blocks` it is what notifications and screen readers say
+    /// @param markdown whether `text` is Markdown instead, up to 12000 characters; not together with `blocks`
+    /// @param thread the id of a message to answer
+    public fun send(channel: String, text: String, thread: String = "", blocks: [Block] = [], markdown: Bool = false, more: [String: String] = [:]) -> Result[Sent, SlackError] {
+        var p = said(channel, text, thread, blocks, markdown)?
+        for (k, v) in more {
+            p[k] = v
+        }
+        let v = self.call("chat.postMessage", p)?
+        ok(Sent(channel: events.textAt(v, "channel"), id: events.textAt(v, "ts")))
+    }
+
+    /// Sends a message that only one person in the channel sees, until they close Slack.
+    public fun whisper(channel: String, user: String, text: String, thread: String = "", blocks: [Block] = []) -> Result[(), SlackError] {
+        var p = said(channel, text, thread, blocks, false)?
+        p["user"] = user
+        self.call("chat.postEphemeral", p)?
+        ok(())
+    }
+
+    /// Changes a message of the app. Without `blocks` it has none afterwards.
+    ///
+    /// @param channel its id (`Sent.channel`); a name does not do here
+    public fun edit(channel: String, message: String, text: String, blocks: [Block] = [], markdown: Bool = false) -> Result[(), SlackError] {
+        var p = said(channel, text, "", blocks, markdown)?
+        p["ts"] = message
+        if blocks.isEmpty && !markdown {
+            p["blocks"] = "[]"
+        }
+        self.call("chat.update", p)?
+        ok(())
+    }
+
+    public fun delete(channel: String, message: String) -> Result[(), SlackError] {
+        self.call("chat.delete", ["channel": channel, "ts": message])?
+        ok(())
+    }
+
+    /// Puts an emoji to a message, by its name: `thumbsup`. When it is there already, that is no error.
+    public fun react(channel: String, message: String, emoji: String) -> Result[(), SlackError] = self.reaction("reactions.add", "already_reacted", channel, message, emoji)
+
+    /// Takes an emoji of the app away.
+    public fun unreact(channel: String, message: String, emoji: String) -> Result[(), SlackError] = self.reaction("reactions.remove", "no_reaction", channel, message, emoji)
+
+    fun reaction(method: String, fine: String, channel: String, message: String, emoji: String) -> Result[(), SlackError] {
+        var name = emoji
+        if name.count > 2 && name.startsWith(":") && name.endsWith(":") {
+            name = name[1:name.count - 1]
+        }
+        when self.call(method, ["channel": channel, "timestamp": message, "name": name]) {
+            ok(_) -> ok(())
+            err(e) -> if e.code() == fine { ok(()) } else { err(e) }
+        }
+    }
+
+    /// Answers a command or a pressed button, up to five times within half an hour. It needs no permission, and works in channels the app is not in.
+    ///
+    /// @param to `Command.replyTo` or `Press.replyTo`
+    /// @param everyone whether the whole channel sees it, instead of the one who asked
+    /// @param replace whether it takes the place of the message with the button
+    public fun reply(to: String, text: String, blocks: [Block] = [], everyone: Bool = false, replace: Bool = false) -> Result[(), SlackError] {
+        if to.isEmpty {
+            return err(.invalid("there is no address to reply to"))
+        }
+        speak(self.http, to, ["\"text\":{js.encode(text)}", "\"response_type\":\"{if everyone { "in_channel" } else { "ephemeral" }}\"", "\"replace_original\":{replace}"] + blocksOf(blocks))
+    }
+
+    /// Sends a file into a channel.
+    ///
+    /// @param channel the id of the channel; a name does not do here
+    /// @param text a message above it
+    /// @return the id of the file
+    public fun upload(channel: String, name: String, data: [UInt8], text: String = "", thread: String = "") -> Result[String, SlackError] {
+        if data.isEmpty || name.isEmpty || channel.isEmpty {
+            return err(.invalid("a file needs a channel, a name and something in it"))
+        }
+        let place = self.call("files.getUploadURLExternal", ["filename": name, "length": "{data.count}"])?
+        let id = events.textAt(place, "file_id")
+        let r = self.http.send("POST", events.textAt(place, "upload_url"), body: http.body(data)).mapErr { e -> SlackError.connect("Slack: the file did not arrive: {e.message()}") }?
+        if !r.isSuccess() {
+            return err(.server(method: "upload", code: "HTTP {r.status}", needed: ""))
+        }
+        var p = ["files": "[\{\"id\":{js.encode(id)},\"title\":{js.encode(name)}\}]", "channel_id": channel]
+        if !text.isEmpty {
+            p["initial_comment"] = text
+        }
+        if !thread.isEmpty {
+            p["thread_ts"] = thread
+        }
+        self.call("files.completeUploadExternal", p)?
+        ok(id)
+    }
+
+    // ---------- events ----------
+
+    /// Receives what happens through a connection of its own ("Socket Mode") and gives each thing to `work`, one after the other,
+    /// until `stop`. It needs no address on the internet.
+    ///
+    /// Slack wants to hear within three seconds that something arrived; `run` says so itself, so `work` may take its time. When it
+    /// returns an error or panics, `problem` hears of it, and the next one follows. What is waiting when the program is killed is lost.
+    ///
+    /// @param bots whether messages of apps come too, also those of this app. Two bots that answer each other never end
+    /// @param problem without it, problems are printed
+    public fun run(work: (Update) -> Result[(), Error], bots: Bool = false, problem: ((String) -> ())? = nil) -> Result[(), SlackError] {
+        if self.appToken.isEmpty {
+            return err(.invalid("run needs the token of the app: connect(…, appToken: \"xapp-…\")"))
+        }
+        let say = { m: String -> when problem {
+            some(f) -> f(m)
+            nil -> print("slack: {m}")
+        } }
+        self.stopping.store(false)
+        let inbox = Channel[Note](capacity: WAITING)
+        task.spawnDetached { self.keep(inbox) }
+        var end: Result[(), SlackError] = ok(())
+        while let some(n) = inbox.receive() {
+            when n {
+                .trouble(m) -> say(m)
+                .over(e) -> {
+                    end = err(e)
+                    self.stop()
+                }
+                .update(u) -> {
+                    if !bots && ofBot(u) {
+                        continue
+                    }
+                    let r = scope {
+                        let t = spawn work(u)
+                        t.joinResult()
+                    }
+                    when r {
+                        ok(ok(_)) -> {}
+                        ok(err(e)) -> say("{u.id}: {e.message()}")
+                        err(p) -> say("{u.id}: panic: {p.message()}")
+                    }
+                }
+            }
+        }
+        end
+    }
+
+    /// Lets `run` return, after what has arrived is done.
+    public fun stop() {
+        self.stopping.store(true)
+        for (_, w) in self.open.get() {
+            w.abort()
+        }
+    }
+
+    /// Always one connection. Slack ends each after some hours and says so before: then the next one is opened while the old one
+    /// is still read.
+    fun keep(inbox: Channel[Note]) {
+        var tried = 0
+        let old: Mutex[Int] = Mutex(0)
+        while !self.stopping.load() {
+            when self.dial() {
+                ok((id, w)) -> {
+                    let begin = time.now()
+                    let replaced = self.listen(w, inbox)
+                    if replaced {
+                        old.with { inout n -> n += 1 }
+                        task.spawnDetached {
+                            self.listen(w, inbox)
+                            self.forget(id)
+                            old.with { inout n -> n -= 1 }
+                        }
+                    } else {
+                        self.forget(id)
+                    }
+                    // (one that breaks at once is not tried again at once)
+                    if replaced || time.now() - begin > 30.0 {
+                        tried = 0
+                    } else if !self.stopping.load() {
+                        inbox.trySend(.trouble("the connection is lost"))
+                        pause(tried)
+                        tried += 1
+                    }
+                }
+                err(e) -> {
+                    if self.stopping.load() {
+                        break
+                    }
+                    when e {
+                        .connect(_) | .busy(_) | .answer(_) -> {}
+                        .server(_, code, _) -> if !["internal_error", "fatal_error", "service_unavailable", "request_timeout"].contains(code) && !code.startsWith("HTTP 5") {
+                            // a wrong token, or Socket Mode is switched off: trying again does not help
+                            inbox.trySend(.over(e))
+                            break
+                        }
+                        _ -> {
+                            inbox.trySend(.over(e))
+                            break
+                        }
+                    }
+                    inbox.trySend(.trouble(e.message()))
+                    pause(tried)
+                    tried += 1
+                }
+            }
+        }
+        while old.get() > 0 {
+            time.sleep(0.01)
+        }
+        inbox.close()
+    }
+
+    fun dial() -> Result[(Int, websocket.WebSocket), SlackError] {
+        let v = self.ask(self.appToken, "apps.connections.open", [:])?
+        let w = websocket.connect(events.textAt(v, "url"), tlsRoots: self.roots).mapErr { _ -> SlackError.connect("Slack: the connection for events cannot be opened") }?
+        let id = self.dialed.add(1)
+        self.open.with { inout l -> l[id] = w }
+        if self.stopping.load() {
+            w.abort()
+        }
+        ok((id, w))
+    }
+
+    fun forget(id: Int) {
+        if let some(w) = self.open.get().get(id) {
+            w.abort()
+        }
+        self.open.with { inout l -> l.remove(id) }
+    }
+
+    /// Reads a connection: true when Slack asks for a new one, false when this one is over.
+    fun listen(w: websocket.WebSocket, inbox: Channel[Note]) -> Bool {
+        var asked = false
+        loop {
+            // Slack sends a ping every few seconds; a connection that is silent for so long is dead
+            let text = when w.receive(timeout: 60.0) {
+                ok(some(.text(t))) -> t
+                ok(some(_)) -> continue
+                err(.timeout) -> {
+                    if asked || time.now() - w.lastHeard() > 60.0 {
+                        return false
+                    }
+                    asked = w.ping().isOk()
+                    continue
+                }
+                _ -> return false
+            }
+            asked = false
+            let v = js.decode[js.Value](text).ok() ?? continue
+            if events.textAt(v, "type") == "disconnect" {
+                return true
+            }
+            let id = events.textAt(v, "envelope_id")
+            if id.isEmpty {
+                continue
+            }
+            let u = events.toUpdate(events.at(v, "payload"))
+            let taken = self.seen.with { inout s ->
+                if s.has(u.id) {
+                    true
+                } else if inbox.trySend(.update(u)) {
+                    s.add(u.id)
+                    true
+                } else {
+                    false
+                }
+            }
+            if !taken {
+                // no room: without an answer Slack sends it again
+                continue
+            }
+            if w.send("\{\"envelope_id\":{js.encode(id)}\}").isErr() {
+                return false
+            }
+        }
+        false
+    }
+}
+
+/// The ids of the last thousand events, and up to a thousand before them.
+struct Seen {
+    last: Set[String] = Set()
+    before: Set[String] = Set()
+
+    fun has(id: String) -> Bool = !id.isEmpty && (self.last.contains(id) || self.before.contains(id))
+
+    mutating fun add(id: String) {
+        if self.last.count >= 1000 {
+            self.before = self.last
+            self.last = Set()
+        }
+        self.last.insert(id)
+    }
+}
+
+enum Note {
+    update(Update)
+    trouble(String)
+    over(SlackError)
+}
+
+fun ofBot(u: Update) -> Bool = when u.event {
+    .message(m) | .mention(m) -> m.isBot
+    _ -> false
+}
+
+fun said(channel: String, text: String, thread: String, list: [Block], markdown: Bool) -> Result[[String: String], SlackError] {
+    if channel.isEmpty {
+        return err(.invalid("the channel is empty"))
+    }
+    if text.trim().isEmpty {
+        return err(.invalid("the text is empty; with blocks, it is what a notification says"))
+    }
+    if markdown && !list.isEmpty {
+        return err(.invalid("Slack takes Markdown or blocks, not both"))
+    }
+    var p = ["channel": channel, if markdown { "markdown_text" } else { "text" }: text]
+    if !thread.isEmpty {
+        p["thread_ts"] = thread
+    }
+    if !list.isEmpty {
+        p["blocks"] = blocks.written(list)
+    }
+    ok(p)
+}
