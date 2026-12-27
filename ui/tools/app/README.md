@@ -30,6 +30,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
     app dev                                     hot reload in a desktop window
+    app devices [--json]                        where the app can run from here
     app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
     app preview [--size 390x844]                the app with no window, for another program to show (macOS)

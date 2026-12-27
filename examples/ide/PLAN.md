@@ -6,12 +6,12 @@ save shows in the running app with its state kept.
 ## What there is
 
 `suraes app` (the tool in [`ui/tools/app`](../../ui/tools/app/README.md)) does most of it on the command line. The IDE uses
-none of it but the preview.
+it for the preview and for Run.
 
 | Where | Runs | Hot reload | Missing |
 |---|---|---|---|
 | Preview in the IDE | yes, on a Mac | yes, state kept | Linux, Windows |
-| macOS window | `app run` | `app dev` | the window outlives a killed `app dev` |
+| macOS window | `app run` | `app dev` | |
 | iOS simulator | `app ios run` | `app ios dev` | only simulators named `suraes-*` |
 | iPhone | `app ios --device` builds | not possible: iOS runs only signed code | install and launch |
 | Android, emulator or phone | `app android run` | `app android dev` | |
@@ -26,15 +26,15 @@ later.
 
 Each stage is of use by itself. Order: what already works on the command line comes first.
 
-**1. A device to choose, and Run.** The tab bar gets a menu by the Run button: this computer, each simulator, each emulator
-and phone, the browser. The list comes from a new `suraes app devices --json`, so that it is one list for the IDE and for
-people. Run then does `app … dev` for that device. *Done when* an app opens on a simulator, an emulator, in a Mac window and
-in a browser from the IDE, and Stop ends it.
+**1. A device to choose, and Run.** Written on 27 December 2026. Beside the Run button (or Shift-Command-R) is the list of
+this computer, each simulator, each emulator and phone, and the browser; it comes from `suraes app devices --json`. Run then
+does `suraes app … dev --lines` there, and Stop ends the app too. Tried from the IDE in a window on a Mac. *Left:* a first run on a
+simulator, an emulator and a phone, and the time each takes to start.
 
-**2. Reload that says how it goes.** `app … dev` prints for people. It gets the same lines as the preview (`starting`,
-`building`, `ready MS`, `broken "WHY"`), and ends when its stdin does, with the window or the app it started. The IDE shows
-the state by the device's name, puts what is wrong in *Problems*, and keeps what each device writes in a list of its own. It also gets "Reload" and "Start Again". *Done when* a save with
-a mistake leaves the app as it was and the next good one goes on, on all three.
+**2. Reload that says how it goes.** Written on 27 December 2026. With `--lines` the tool says `starting`, `building`,
+`ready MS`, `broken "WHY"` and `at URL`, and ends the app when its stdin is closed. The status bar shows this by the device's
+name. A save with a mistake leaves the app as it was. *Left:* "Reload" and "Start Again", and tests while the app runs (one tool
+runs at a time).
 
 **3. The web.** `app web dev`: builds the module at a save and tells the page, which loads the new module. The state is carried
 over as the native hosts do it: by the names of variables and the order of signals. The first step is a reload that comes back
