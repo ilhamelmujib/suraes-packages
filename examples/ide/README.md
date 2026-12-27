@@ -45,7 +45,7 @@ the rest works.
 - Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
   always).
 - Is light or dark as the Mac is, or as you say (the *View* menu).
-- Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it.
+- Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it, each file at the line you were in.
 
 Not there: Git's stashes and staging part of a file, a debugger.
 
