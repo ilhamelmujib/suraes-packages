@@ -44,6 +44,7 @@ BRANDS = {
     "grpc": ("#244C5A", "#74cbca", None),
     "elasticsearch": ("#005571", "#2fb6c4", None),
     "sqlserver": ("#CC2927", "#ee5a55", None),
+    "telegram": ("#26A5E4", "#5cc0f0", None),
     "dynamodb": ("#4053D6", "#8a97f5", None),
     "stripe": ("#635BFF", "#9a95ff", None),
 }
@@ -182,7 +183,7 @@ def package_banner(pkg, product, lines, sub, dark):
 
 # the packages on the front banner, in rows of eight: the products first
 ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "sqlserver", "mongodb", "dynamodb", "elasticsearch", "clickhouse", "kafka",
-                 "amqp", "nats", "mqtt", "s3", "stripe", "openai", "anthropic", "hf", "mcp",
+                 "amqp", "nats", "mqtt", "s3", "stripe", "telegram", "openai", "anthropic", "hf", "mcp",
                  "otel", "grpc", "jwt", "yaml", "markdown",
                  "web", "websocket", "session", "auth", "passkeys", "oauth", "webhooks", "live", "ratelimit",
                  "templates", "ui", "smtp", "push", "jobs", "lease", "cache", "pgvector", "embed",
@@ -211,7 +212,7 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Forty-six packages,", "written in suraes."], t, size=60)
+    words, y = headline(76, 234, ["Forty-seven packages,", "written in suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')

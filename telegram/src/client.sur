@@ -1,0 +1,361 @@
+//! The bot.
+
+import std.crypto
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Atomic, Mutex}
+import std.time
+import std.url
+import std.x509
+import content
+import content.{Button, File, Kind}
+import errors.{TelegramError}
+import objects
+import objects.{Message, Update, User}
+
+/// The kinds of updates that `Bot.run` and `Bot.setWebhook` ask for when you name none.
+const USUAL = ["message", "edited_message", "channel_post", "callback_query"]
+
+/// A command of the bot, for the menu of the app.
+public struct Command {
+    public name: String
+    public description: String
+}
+
+/// Connects to Telegram as a bot. No request is sent yet.
+///
+/// @param token from @BotFather, `123456:ABC…`
+/// @param patience how many seconds, at most, a call waits when Telegram says that there were too many
+/// @param endpoint a Bot API server of your own, which takes larger files
+public fun connect(token: String, timeout: Double = 60.0, patience: Int = 60, endpoint: String = "https://api.telegram.org", roots: [x509.Cert] = []) -> Result[Bot, TelegramError] {
+    let (id, secret) = token.splitOnce(":") ?? ("", "")
+    if id.isEmpty || secret.isEmpty || !token.bytes().all { (it >= 48 && it <= 58) || (it >= 65 && it <= 90) || (it >= 97 && it <= 122) || it == 45 || it == 95 } {
+        return err(.invalid("this is no token of a bot"))
+    }
+    if !endpoint.startsWith("https://") && !endpoint.startsWith("http://") {
+        return err(.invalid("an endpoint begins with https:// or http://"))
+    }
+    ok(Bot(token: token, endpoint: endpoint, patience: patience, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots)))
+}
+
+/// One update of a webhook, when Telegram sent it.
+///
+/// @param header the header `X-Telegram-Bot-Api-Secret-Token`
+/// @param secret what `setWebhook` was given
+public fun update(body: String, header: String, secret: String) -> Result[Update, TelegramError] {
+    if secret.isEmpty || !crypto.equal(header.bytes(), secret.bytes()) {
+        return err(.invalid("the webhook does not come from Telegram: its secret is another"))
+    }
+    let v = js.decode[js.Value](body).mapErr { e -> TelegramError.answer("the webhook is no JSON: {e.message()}") }?
+    ok(objects.toUpdate(v) ?? return err(.answer("the webhook is no update")))
+}
+
+/// A bot. Share one by all tasks of a program: it keeps its connections.
+///
+/// Every function that sends something takes `more`: any parameter of Telegram's documentation by its name, with a value as
+/// text, or as JSON where it is an object: `["link_preview_options": "\{\"is_disabled\":true\}"]`.
+public class Bot {
+    let token: String
+    let endpoint: String
+    let patience: Int
+    let http: http.Client
+    let stopping: Atomic[Bool] = Atomic(false)
+    /// The request that waits for updates.
+    let waiting: Mutex[http.Call?] = Mutex(nil)
+
+    // ---------- anything ----------
+
+    /// Any method of the API: its result.
+    ///
+    /// ```
+    /// let n = bot.call("getChatMemberCount", ["chat_id": chat])?
+    /// ```
+    public fun call(method: String, params: [String: String] = [:]) -> Result[js.Value, TelegramError] = self.ask(method, params)
+
+    fun ask(method: String, params: [String: String], field: String = "", file: File? = nil, call: http.Call? = nil) -> Result[js.Value, TelegramError] {
+        if method.isEmpty || !method.bytes().all { (it >= 65 && it <= 90) || (it >= 97 && it <= 122) } {
+            return err(.invalid("no method: {method}"))
+        }
+        var fields: [(String, String)] = []
+        for (k, v) in params {
+            fields.append((k, v))
+        }
+        var upload: http.Part? = nil
+        when file {
+            nil -> {}
+            some(.id(id)) -> fields.append((field, id))
+            some(.url(u)) -> fields.append((field, u))
+            some(.path(p)) -> upload = some(http.filePart(field, p))
+            some(.bytes(data, name)) -> upload = some(http.dataPart(field, data, name))
+        }
+        let body = when upload {
+            some(part) -> http.multipartBody(fields.map { (k, v) -> http.field(k, v) } + [part])
+            nil -> http.formBody(fields)
+        }
+        // what may happen twice without harm goes again after a broken connection; a message does not
+        let repeats = ["get", "set", "edit", "delete", "answer"].any { method.startsWith(it) } && method != "getUpdates"
+        var tried = 0
+        var waited = 0
+        loop {
+            when self.http.send("POST", "{self.endpoint}/bot{self.token}/{method}", body: body, call: call) {
+                ok(r) -> {
+                    let v = js.decode[js.Value](r.text().ok() ?? "").ok() ?? js.Value.null
+                    if objects.flagAt(v, "ok") {
+                        return ok(objects.at(v, "result"))
+                    }
+                    let wait = objects.intAt(v, "parameters.retry_after")
+                    if r.status == 429 || wait > 0 {
+                        if waited + wait.max(1) > self.patience {
+                            return err(.busy(wait))
+                        }
+                        waited += wait.max(1)
+                        time.sleep(Double(wait.max(1)))
+                        continue
+                    }
+                    let moved = objects.idAt(v, "parameters.migrate_to_chat_id")
+                    if !moved.isEmpty {
+                        return err(.moved(moved))
+                    }
+                    if !(repeats && r.status >= 500) || tried >= 3 {
+                        let reason = objects.textAt(v, "description")
+                        return err(.server(code: r.status, reason: if reason.isEmpty { "Telegram has a problem" } else { reason }))
+                    }
+                }
+                // (the token stands in the address: it must not get into a log)
+                err(e) -> if !repeats || tried >= 3 {
+                    return err(.connect("Telegram: {e.message().replace(self.token, "…")}"))
+                }
+            }
+            pause(tried)
+            tried += 1
+        }
+    }
+
+    /// Who the bot is.
+    public fun me() -> Result[User, TelegramError] = ok(objects.toUser(self.ask("getMe", [:])?))
+
+    // ---------- messages ----------
+
+    /// Sends a message.
+    ///
+    /// @param chat the id of the chat, or `@name` of a public channel
+    /// @param text up to 4096 characters; `pieces` cuts a longer one
+    /// @param html whether `<b>`, `<i>`, `<a href="…">`, `<code>`, `<pre>` and others in it are formatting; put what others wrote through `esc`
+    /// @param answers the id of a message it is an answer to
+    /// @param buttons rows of buttons under it
+    /// @param silent without a sound
+    /// @param topic of a group with topics
+    public fun send(chat: String, text: String, html: Bool = false, answers: Int = 0, buttons: [[Button]] = [], silent: Bool = false, topic: Int = 0,
+        more: [String: String] = [:]) -> Result[Message, TelegramError] {
+        content.checkText(text)?
+        var p = target(chat, answers, buttons, silent, topic)?
+        p["text"] = text
+        self.sent("sendMessage", p, html, more)
+    }
+
+    /// Sends a file, with a text of up to 1024 characters under it.
+    ///
+    /// ```
+    /// bot.sendFile(chat, .path("report.pdf"), text: "The report of December")?
+    /// bot.sendFile(chat, .bytes(png, name: "chart.png"), kind: .photo)?
+    /// ```
+    public fun sendFile(chat: String, file: File, kind: Kind = .document, text: String = "", html: Bool = false, answers: Int = 0, buttons: [[Button]] = [],
+        silent: Bool = false, topic: Int = 0, more: [String: String] = [:]) -> Result[Message, TelegramError] {
+        var p = target(chat, answers, buttons, silent, topic)?
+        if !text.isEmpty {
+            p["caption"] = text
+        }
+        self.sent(kind.method(), p, html, more, kind.field(), some(file))
+    }
+
+    fun sent(method: String, p: [String: String], html: Bool, more: [String: String], field: String = "", file: File? = nil) -> Result[Message, TelegramError] {
+        var all = p
+        if html {
+            all["parse_mode"] = "HTML"
+        }
+        for (k, v) in more {
+            all[k] = v
+        }
+        ok(objects.toMessage(self.ask(method, all, field, file)?))
+    }
+
+    /// Changes the text of a message of the bot, and its buttons: without `buttons` they go away. The same text again is no error.
+    public fun edit(chat: String, message: Int, text: String, html: Bool = false, buttons: [[Button]] = [], more: [String: String] = [:]) -> Result[(), TelegramError] {
+        content.checkText(text)?
+        var p = target(chat, 0, buttons, false, 0)?
+        p["message_id"] = "{message}"
+        p["text"] = text
+        when self.sent("editMessageText", p, html, more) {
+            ok(_) -> ok(())
+            err(e) -> if e.isSame() { ok(()) } else { err(e) }
+        }
+    }
+
+    public fun delete(chat: String, message: Int) -> Result[(), TelegramError] = self.done("deleteMessage", ["chat_id": chat, "message_id": "{message}"])
+
+    /// Puts an emoji to a message, one of those Telegram allows; "" takes it away.
+    public fun react(chat: String, message: Int, emoji: String) -> Result[(), TelegramError] =
+        self.done("setMessageReaction", ["chat_id": chat, "message_id": "{message}", "reaction": if emoji.isEmpty { "[]" } else { "[\{\"type\":\"emoji\",\"emoji\":{js.encode(emoji)}\}]" }])
+
+    /// Shows "typing…" for five seconds, or until the next message.
+    public fun typing(chat: String) -> Result[(), TelegramError] = self.done("sendChatAction", ["chat_id": chat, "action": "typing"])
+
+    /// Answers the press of a button.
+    ///
+    /// @param text shown for a moment at the top; "" shows nothing
+    /// @param alert shows it in a window instead, which has to be closed
+    public fun answer(press: String, text: String = "", alert: Bool = false) -> Result[(), TelegramError] {
+        var p = ["callback_query_id": press]
+        if !text.isEmpty {
+            p["text"] = text
+        }
+        if alert {
+            p["show_alert"] = "true"
+        }
+        self.done("answerCallbackQuery", p)
+    }
+
+    /// The commands that the app offers.
+    public fun setCommands(commands: [Command]) -> Result[(), TelegramError] =
+        self.done("setMyCommands", ["commands": "[{commands.map { "\{\"command\":{js.encode(it.name)},\"description\":{js.encode(it.description)}\}" }.join(",")}]"])
+
+    /// Fetches a file that somebody sent, up to 20 MB, into `path`.
+    ///
+    /// @param file `Attachment.id`
+    public fun download(file: String, path: String) -> Result[(), TelegramError] {
+        let place = objects.textAt(self.ask("getFile", ["file_id": file])?, "file_path")
+        if place.isEmpty {
+            return err(.answer("Telegram does not say where the file is"))
+        }
+        let r = self.http.download("{self.endpoint}/file/bot{self.token}/{url.percentEncode(place, keep: "-._~/")}", path).mapErr { e -> TelegramError.connect("Telegram: {e.message().replace(self.token, "…")}") }?
+        if r.status != 200 {
+            return err(.server(code: r.status, reason: "the file cannot be fetched"))
+        }
+        ok(())
+    }
+
+    fun done(method: String, params: [String: String]) -> Result[(), TelegramError] {
+        self.ask(method, params)?
+        ok(())
+    }
+
+    // ---------- updates ----------
+
+    /// Fetches what happened and gives each thing to `work`, one after the other, until `stop`. It needs no address on the internet.
+    ///
+    /// When `work` returns an error or panics, `problem` hears of it, and the next one follows. Something is given twice only when
+    /// the program ended in the middle of it. A broken connection is waited out.
+    ///
+    /// @param kinds what to ask for, by Telegram's names; without them messages, changed messages, posts and pressed buttons
+    /// @param problem without it, problems are printed
+    public fun run(work: (Update) -> Result[(), Error], kinds: [String] = [], problem: ((String) -> ())? = nil) -> Result[(), TelegramError] {
+        let say = { m: String -> when problem {
+            some(f) -> f(m)
+            nil -> print("telegram: {m}")
+        } }
+        self.stopping.store(false)
+        let allowed = js.encode(if kinds.isEmpty { USUAL } else { kinds })
+        var next = 0
+        var tried = 0
+        while !self.stopping.load() {
+            let call = http.Call()
+            self.waiting.with { inout w -> w = some(call) }
+            if self.stopping.load() {
+                break
+            }
+            // (Telegram answers after 50 seconds when nothing happened)
+            let got = self.ask("getUpdates", ["offset": "{next}", "timeout": "50", "allowed_updates": allowed], call: some(call))
+            self.waiting.with { inout w -> w = nil }
+            when got {
+                ok(v) -> {
+                    tried = 0
+                    for x in v.asList() ?? [] {
+                        if self.stopping.load() {
+                            break
+                        }
+                        let u = objects.toUpdate(x) ?? continue
+                        next = u.id + 1
+                        let r = scope {
+                            let t = spawn work(u)
+                            t.joinResult()
+                        }
+                        when r {
+                            ok(ok(_)) -> {}
+                            ok(err(e)) -> say("update {u.id}: {e.message()}")
+                            err(p) -> say("update {u.id}: panic: {p.message()}")
+                        }
+                    }
+                }
+                err(.server(code, reason)) -> {
+                    // 401: the token is wrong; 409: another program asks with it, or there is a webhook
+                    if code < 500 {
+                        return err(.server(code: code, reason: reason))
+                    }
+                    say(reason)
+                    pause(tried.min(6))
+                    tried += 1
+                }
+                err(e) -> if !self.stopping.load() {
+                    say(e.message())
+                    pause(tried.min(6))
+                    tried += 1
+                }
+            }
+        }
+        // tells Telegram what is done, so that the next start does not get it again
+        if next > 0 {
+            let _ = self.ask("getUpdates", ["offset": "{next}", "timeout": "0", "limit": "1", "allowed_updates": allowed])
+        }
+        ok(())
+    }
+
+    /// Lets `run` return, after the update it is at.
+    public fun stop() {
+        self.stopping.store(true)
+        if let some(c) = self.waiting.get() {
+            c.cancel()
+        }
+    }
+
+    /// Has Telegram send updates to an address of yours, instead of `run`. Read them with `telegram.update`.
+    ///
+    /// @param secret 1 to 256 letters, digits, `_` and `-`, that show that a request comes from Telegram
+    public fun setWebhook(address: String, secret: String, kinds: [String] = []) -> Result[(), TelegramError] {
+        if secret.isEmpty {
+            return err(.invalid("without a secret, anybody could send updates to the address"))
+        }
+        self.done("setWebhook", ["url": address, "secret_token": secret, "allowed_updates": js.encode(if kinds.isEmpty { USUAL } else { kinds })])
+    }
+
+    /// Ends the webhook, so that `run` works again.
+    public fun deleteWebhook() -> Result[(), TelegramError] = self.done("deleteWebhook", [:])
+}
+
+/// Waits before another try, not all programs at the same moment.
+fun pause(tried: Int) {
+    var chance = Rng()
+    time.sleep(0.5 * Double(1 << tried.min(6)) * (0.5 + chance.next() / 2.0))
+}
+
+/// What all messages have.
+fun target(chat: String, answers: Int, buttons: [[Button]], silent: Bool, topic: Int) -> Result[[String: String], TelegramError] {
+    if chat.isEmpty {
+        return err(.invalid("the id of the chat is empty"))
+    }
+    var p = ["chat_id": chat]
+    if answers != 0 {
+        // (and without it, when that message is gone)
+        p["reply_parameters"] = "\{\"message_id\":{answers},\"allow_sending_without_reply\":true\}"
+    }
+    if !buttons.isEmpty {
+        p["reply_markup"] = content.markup(buttons)
+    }
+    if silent {
+        p["disable_notification"] = "true"
+    }
+    if topic != 0 {
+        p["message_thread_id"] = "{topic}"
+    }
+    ok(p)
+}
