@@ -27,6 +27,8 @@
 - **`Color.opacity`:** `bg: tint.opacity(0.22)` for a see-through shade of a colour. It works for a role, which goes on
   following the theme (`Color.accent.opacity(0.22)`), and for a pair, in light and in dark; before, one wrote the last two
   digits of `#rrggbbaa` by hand, which only a plain `#rrggbb` can take.
+- **`app ios debug` and `app android debug`** run the app on a simulator, an emulator or an Android phone for a debugger
+  (`suraes dap`, with the command as its `runner`): it stops at lines there, with its variables.
 - **`CodeBuffer.setNotes`** writes words after the ends of lines that are not in the text, such as what a variable holds.
 - **`CodeBuffer.setStops` and `setHere`** for a debugger: the filled numbers of the lines where a program stops, and the line where it
   stands. `onNumber` is told when a number is pressed.
