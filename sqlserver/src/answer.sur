@@ -1,0 +1,336 @@
+//! Reading an answer: the tokens the server writes one after the other.
+
+import bytes.{int32, le16, le32, int64, set32, utf16}
+import errors.{ServerMessage, SqlServerError}
+import link.{Link}
+import pages
+import rows.{Layout, Table}
+import shapes.{Form, Shape, kindOf}
+
+/// What comes next in an answer.
+internal enum Token {
+    columns
+    /// `sparse`: the columns that are NULL are left out.
+    row(sparse: Bool)
+    /// `whole`: it ends a procedure, whose statements were counted already.
+    done(whole: Bool)
+    error
+    info
+    welcome
+    change
+    other(Int)
+}
+
+internal fun token(l: Link) -> Result[Token, SqlServerError] {
+    let b = l.byte()?
+    ok(when b {
+        0xd1 -> .row(sparse: false)
+        0xd2 -> .row(sparse: true)
+        0x81 -> .columns
+        0xfd | 0xff -> .done(whole: false)
+        0xfe -> .done(whole: true)
+        0xaa -> .error
+        0xab -> .info
+        0xad -> .welcome
+        0xe3 -> .change
+        else -> .other(b)
+    })
+}
+
+/// The end of a statement.
+internal struct Done {
+    /// How many rows it was about, when the server counted them.
+    internal rows: Int
+    /// Whether they were changed, not read.
+    internal changed: Bool
+    /// The server stopped because it was asked to.
+    internal interrupted: Bool
+}
+
+/// A text with its length in 16-bit units before it, in one byte or two.
+fun shortText(l: Link) -> Result[String, SqlServerError] {
+    let n = l.byte()?
+    let b = l.take(2 * n)?
+    ok(utf16(b, 0, b.count))
+}
+
+fun longText(l: Link) -> Result[String, SqlServerError] {
+    let n = l.short()?
+    let b = l.take(2 * n)?
+    ok(utf16(b, 0, b.count))
+}
+
+/// The type of a column or value.
+fun shape(l: Link) -> Result[Shape, SqlServerError] {
+    let type = l.byte()?
+    var s = Shape(kind: kindOf(type), type: type)
+    when type {
+        0x1f -> { s.form = .fixed(0) }
+        0x30 | 0x32 -> { s.form = .fixed(1) }
+        0x34 -> { s.form = .fixed(2) }
+        0x38 | 0x3a | 0x3b | 0x7a -> { s.form = .fixed(4) }
+        0x3c | 0x3d | 0x3e | 0x7f -> { s.form = .fixed(8) }
+        0x28 -> {}
+        0x29 | 0x2a | 0x2b -> { s.scale = l.byte()? }
+        0x24 | 0x26 | 0x68 | 0x6d | 0x6e | 0x6f -> { s.max = l.byte()? }
+        0x6a | 0x6c | 0x37 | 0x3f -> {
+            s.max = l.byte()?
+            s.precision = l.byte()?
+            s.scale = l.byte()?
+        }
+        0xa7 | 0xaf | 0xe7 | 0xef -> {
+            s.max = l.short()?
+            s.collation = l.take(5)?
+            s.page = pages.pageOf(s.collation, 0)
+            s.form = if s.max == 65535 { .pieces } else { .long }
+        }
+        0xa5 | 0xad -> {
+            s.max = l.short()?
+            s.form = if s.max == 65535 { .pieces } else { .long }
+        }
+        0xf1 -> {
+            s.form = .pieces
+            s.max = 65535
+            if l.byte()? != 0 {
+                // the schema: database, owner, collection
+                shortText(l)?
+                shortText(l)?
+                longText(l)?
+            }
+        }
+        0xf0 -> {
+            // a type of the server's own, as geography: its size, and four names
+            s.max = l.short()?
+            s.form = .pieces
+            for _ in 0..<3 {
+                shortText(l)?
+            }
+            longText(l)?
+        }
+        0x23 | 0x63 -> {
+            s.max = l.long()?
+            s.collation = l.take(5)?
+            s.page = pages.pageOf(s.collation, 0)
+            s.form = .old
+        }
+        0x22 -> {
+            s.max = l.long()?
+            s.form = .old
+        }
+        0x62 -> {
+            s.max = l.long()?
+            s.form = .variant
+        }
+        else -> return err(l.nonsense("a type {type}"))
+    }
+    ok(s)
+}
+
+internal fun columns(l: Link) -> Result[Layout, SqlServerError] {
+    let lay = Layout()
+    let n = l.short()?
+    if n == 0xffff {
+        return ok(lay)
+    }
+    for _ in 0..<n {
+        l.skip(4)?
+        lay.flags.append(l.short()?)
+        let s = shape(l)?
+        if s.form == .old {
+            for _ in 0..<l.byte()? {
+                longText(l)?
+            }
+        }
+        lay.shapes.append(s)
+        lay.columns.append(shortText(l)?)
+    }
+    ok(lay)
+}
+
+/// Reads one value: where it starts and ends in the link's bytes, (-1, 0) for NULL. A value in several
+/// pieces is noted in `apart`, with the place of its first piece.
+fun value(l: Link, form: Form, inout apart: [(Int, Int)], cell: Int) -> Result[(Int, Int), SqlServerError] {
+    var n = 0
+    when form {
+        .fixed(k) -> {
+            if k == 0 {
+                return ok((-1, 0))
+            }
+            n = k
+        }
+        .short -> {
+            n = l.byte()?
+            if n == 0 {
+                return ok((-1, 0))
+            }
+        }
+        .long -> {
+            n = l.short()?
+            if n == 65535 {
+                return ok((-1, 0))
+            }
+        }
+        .variant -> {
+            n = l.long()?
+            if n == 0 {
+                return ok((-1, 0))
+            }
+        }
+        .old -> {
+            let pointer = l.byte()?
+            if pointer == 0 {
+                return ok((-1, 0))
+            }
+            l.skip(pointer + 8)?
+            n = l.long()?
+        }
+        .pieces -> {
+            l.need(8)?
+            let whole = int64(l.buf, l.pos)
+            l.pos += 8
+            if whole == -1 {
+                return ok((-1, 0))
+            }
+            let first = l.pos
+            var size = 0
+            var count = 0
+            loop {
+                let k = l.long()?
+                if k == 0 {
+                    break
+                }
+                l.skip(k)?
+                size += k
+                count += 1
+            }
+            if count > 1 {
+                apart.append((cell, first))
+            }
+            return ok((first + 4, first + 4 + size))
+        }
+    }
+    l.skip(n)?
+    ok((l.pos - n, l.pos))
+}
+
+/// Moves the pieces of a value together: they start at `first`, each with its length before it.
+fun join(l: Link, first: Int) {
+    var at = first
+    var to = first + 4
+    loop {
+        let n = le32(l.buf, at)
+        if n == 0 {
+            return
+        }
+        if at != first {
+            l.buf.copyWithin((at + 4)..<(at + 4 + n), to)
+        }
+        to += n
+        at += 4 + n
+    }
+}
+
+/// Reads a row and adds where its values are to `cells`.
+internal fun row(l: Link, lay: Layout, sparse: Bool, inout cells: [Int]) -> Result[(), SqlServerError] {
+    let n = lay.shapes.count
+    let at = cells.count
+    var absent = 0
+    if sparse {
+        // one bit for each column that is NULL and left out
+        l.skip((n + 7) / 8)?
+        absent = l.pos - (n + 7) / 8
+    }
+    var apart: [(Int, Int)] = []
+    for k in 0..<n {
+        if sparse && Int(l.buf[absent + k / 8]) >> (k % 8) & 1 == 1 {
+            cells.append(-1)
+            cells.append(0)
+            continue
+        }
+        when value(l, lay.shapes[k].form, &apart, k) {
+            ok((s, e)) -> {
+                cells.append(s)
+                cells.append(e)
+            }
+            err(e) -> {
+                cells.truncate(at)
+                return err(e)
+            }
+        }
+    }
+    // only now, so that a row that was cut off by a time limit can be read again from its start
+    for (_, first) in apart {
+        join(l, first)
+    }
+    ok(())
+}
+
+/// An output parameter, which is not kept.
+internal fun output(l: Link) -> Result[(), SqlServerError] {
+    l.skip(2)?
+    shortText(l)?
+    l.skip(7)?
+    let s = shape(l)?
+    var apart: [(Int, Int)] = []
+    let _ = value(l, s.form, &apart, 0)?
+    ok(())
+}
+
+internal fun message(l: Link) -> Result[ServerMessage, SqlServerError] {
+    l.skip(2)?
+    let number = l.long()?
+    let state = l.byte()?
+    let severity = l.byte()?
+    let text = longText(l)?
+    shortText(l)?
+    let procedure = shortText(l)?
+    let line = l.long()?
+    ok(ServerMessage(number: number, text: text, severity: severity, state: state, procedure: procedure, line: line))
+}
+
+internal fun done(l: Link) -> Result[Done, SqlServerError] {
+    let status = l.short()?
+    let command = l.short()?
+    l.need(8)?
+    let n = int64(l.buf, l.pos)
+    l.pos += 8
+    // 0xc1 is `select`; `select … into` has it too, and changes nothing that is there
+    ok(Done(rows: if status & 0x10 != 0 { n } else { 0 }, changed: command != 0xc1, interrupted: status & 0x20 != 0))
+}
+
+/// What a change of the session says: its number, and the old and new value as bytes.
+internal fun change(l: Link) -> Result[(Int, [UInt8]), SqlServerError] {
+    let n = l.short()?
+    let b = l.take(n)?
+    if n == 0 {
+        return ok((0, []))
+    }
+    ok((Int(b[0]), b[1:]))
+}
+
+/// Passes over a token that says nothing a client needs.
+internal fun other(l: Link, token: Int) -> Result[(), SqlServerError] {
+    when token {
+        // the value a procedure returned
+        0x79 -> l.skip(4)
+        0xac -> output(l)
+        // the state of the session, and what the login may ask next
+        0xe4 | 0xee -> {
+            let n = l.long()?
+            l.skip(n)
+        }
+        0xa4 | 0xa5 | 0xa9 | 0xed -> {
+            let n = l.short()?
+            l.skip(n)
+        }
+        // what the server can do of what was asked for
+        0xae -> {
+            while l.byte()? != 0xff {
+                let n = l.long()?
+                l.skip(n)?
+            }
+            ok(())
+        }
+        else -> err(l.nonsense("a token {token}"))
+    }
+}

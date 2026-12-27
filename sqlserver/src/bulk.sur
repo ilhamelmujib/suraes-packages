@@ -1,0 +1,335 @@
+//! Many rows into a table at once: the server's own form of a bulk load.
+
+import bytes.{put16, put32, put64, putUtf16, set32}
+import client.{Client, nobody, quote}
+import errors.{SqlServerError}
+import link
+import shapes.{Shape}
+import values.{Value}
+
+/// How the values of a column travel. The server turns them into the type of the column.
+enum Wire {
+    int
+    bit
+    float
+    /// at most 4000 units of UTF-16
+    text
+    /// without limit
+    longText
+    /// at most 8000
+    bytes
+    longBytes
+}
+
+/// Writes the rows of a bulk load (`insertInto`): the values of a row in the order of the columns, then
+/// `endRow`. What was written goes to the server as soon as it fills a packet.
+public class BulkWriter {
+    db: Client
+    names: [String]
+    wires: [Wire]
+    /// The columns whose numbers come without a length: those that are never NULL.
+    bare: [Bool]
+    out: [UInt8] = []
+    at: Int = 0
+    count: Int = 0
+    failure: SqlServerError? = nil
+
+    /// The wire type of the next column, after noting that a value for it comes.
+    fun next() -> Wire? {
+        if self.failure != nil {
+            return nil
+        }
+        if self.at == self.wires.count {
+            self.fail("row {self.count + 1} has more than {self.wires.count} values")
+            return nil
+        }
+        if self.at == 0 {
+            self.out.append(0xd1)
+        }
+        self.at += 1
+        some(self.wires[self.at - 1])
+    }
+
+    fun fail(why: String) {
+        if self.failure == nil {
+            self.failure = some(.decode(why))
+        }
+    }
+
+    fun wrong(what: String) {
+        self.fail("row {self.count + 1}: {what} does not fit column `{self.names[self.at - 1]}`")
+    }
+
+    /// The length of a number, where it has one.
+    fun size(n: Int) {
+        if !self.bare[self.at - 1] {
+            self.out.append(UInt8(n))
+        }
+    }
+
+    /// A `NULL`; a column with a default gets the default. (One that is `not null` takes it only when it is left
+    /// out of the columns.)
+    public fun null() {
+        when self.next() {
+            some(.int | .bit | .float) -> {
+                if self.bare[self.at - 1] {
+                    return self.wrong("NULL")
+                }
+                self.out.append(0)
+            }
+            some(.text | .bytes) -> put16(&self.out, 0xffff)
+            some(.longText | .longBytes) -> put64(&self.out, -1)
+            nil -> {}
+        }
+    }
+
+    public fun int(n: Int) {
+        when self.next() {
+            some(.int) -> {
+                self.size(8)
+                put64(&self.out, n)
+            }
+            some(.bit) -> {
+                if n != 0 && n != 1 {
+                    return self.wrong("{n}")
+                }
+                self.size(1)
+                self.out.append(UInt8(n))
+            }
+            some(.float) -> {
+                self.size(8)
+                put64(&self.out, Double(n).toBits())
+            }
+            some(.text) -> self.putShort("{n}")
+            some(.longText) -> self.putLong("{n}")
+            some(.bytes | .longBytes) -> self.wrong("a number")
+            nil -> {}
+        }
+    }
+
+    public fun double(d: Double) {
+        when self.next() {
+            some(.float) -> {
+                self.size(8)
+                put64(&self.out, d.toBits())
+            }
+            some(.text) -> self.putShort("{d}")
+            some(.longText) -> self.putLong("{d}")
+            some(_) -> self.wrong("{d}")
+            nil -> {}
+        }
+    }
+
+    public fun bool(b: Bool) {
+        self.int(if b { 1 } else { 0 })
+    }
+
+    /// A text; for a column of another type but `varbinary`, what the server reads as it: `2026-12-27` for a
+    /// `date`, `12.50` for a `decimal`.
+    public fun text(s: String) {
+        when self.next() {
+            some(.text) -> self.putShort(s)
+            some(.longText) -> self.putLong(s)
+            some(.int) -> when s.parseInt() {
+                ok(n) -> {
+                    self.size(8)
+                    put64(&self.out, n)
+                }
+                err(_) -> self.wrong("\"{s}\"")
+            }
+            some(_) -> self.wrong("a text")
+            nil -> {}
+        }
+    }
+
+    public fun bytes(b: [UInt8]) {
+        when self.next() {
+            some(.bytes) -> {
+                if b.count > 8000 {
+                    return self.wrong("a value of {b.count} bytes")
+                }
+                put16(&self.out, b.count)
+                self.out.addAll(b)
+            }
+            some(.longBytes) -> {
+                put64(&self.out, -2)
+                if !b.isEmpty {
+                    put32(&self.out, b.count)
+                    self.out.addAll(b)
+                }
+                put32(&self.out, 0)
+            }
+            some(_) -> self.wrong("bytes")
+            nil -> {}
+        }
+    }
+
+    /// Any value, as a parameter of a statement is written.
+    public fun value(v: Value) {
+        when v {
+            .null | .nullBytes -> self.null()
+            .bool(b) -> self.bool(b)
+            .int(n) -> self.int(n)
+            .double(d) -> self.double(d)
+            .text(s) | .varchar(s) -> self.text(s)
+            .bytes(b) -> self.bytes(b)
+        }
+    }
+
+    fun putShort(s: String) {
+        // the length is known after the text
+        let at = self.out.count
+        put16(&self.out, 0)
+        let n = 2 * putUtf16(&self.out, s)
+        if n > 8000 {
+            return self.wrong("a text of {n / 2} characters")
+        }
+        self.out[at] = UInt8(n & 255)
+        self.out[at + 1] = UInt8(n >> 8)
+    }
+
+    fun putLong(s: String) {
+        put64(&self.out, -2)
+        if !s.isEmpty {
+            let at = self.out.count
+            put32(&self.out, 0)
+            let units = putUtf16(&self.out, s)
+            set32(&self.out, at, 2 * units)
+        }
+        put32(&self.out, 0)
+    }
+
+    /// Ends the row; an error of any value of it comes back here.
+    public fun endRow() -> Result[(), SqlServerError] {
+        if let some(e) = self.failure {
+            return err(e)
+        }
+        if self.at != self.wires.count {
+            self.fail("row {self.count + 1} has {self.at} values for {self.wires.count} columns")
+            return err(self.failure ?? .noRows)
+        }
+        self.at = 0
+        self.count += 1
+        if self.out.count > 65536 {
+            self.db.link.send(link.BULK, &self.out, last: false)?
+        }
+        ok(())
+    }
+}
+
+extension Client {
+    /// Inserts the rows that `body` writes into `table`, much faster than an `insert` for each: they go in one
+    /// stream, and the server writes them page by page.
+    ///
+    /// ```
+    /// let n = db.insertInto("reading", ["sensor", "at", "value"]) { w ->
+    ///     for r in readings {
+    ///         w.int(r.sensor)
+    ///         w.text(r.at)
+    ///         w.double(r.value)
+    ///         w.endRow()?
+    ///     }
+    ///     ok(())
+    /// }?
+    /// ```
+    ///
+    /// Triggers do not run, and `check` and `foreign key` constraints are not looked at, unless `checked`.
+    ///
+    /// @param table the name as SQL writes it, `dbo.reading` or `[my table]`; not from users.
+    /// @param columns the columns the rows have values for; the others get their defaults.
+    /// @param checked triggers run, and constraints are looked at, as for an `insert`.
+    /// @return how many rows were inserted. When `body` returns an error, or the server refuses a row, none are.
+    public fun insertInto(table: String, columns: [String], checked: Bool = false,
+        body: (BulkWriter) -> Result[(), SqlServerError]) -> Result[Int, SqlServerError] {
+        if columns.isEmpty {
+            return err(.decode("insertInto: no columns"))
+        }
+        let names = columns.map { quote(it) }.join(", ")
+        let target = self.query("select top 0 {names} from {table}")?
+        let shapes = target.shapes()
+        let nullable = target.nullable()
+        var wires: [Wire] = []
+        var types: [String] = []
+        var bare: [Bool] = []
+        var meta: [UInt8] = [0x81]
+        put16(&meta, columns.count)
+        for k in 0..<columns.count {
+            let wire = wireOf(shapes[k])
+            wires.append(wire)
+            types.append("{quote(columns[k])} {typeOf(wire)}")
+            put32(&meta, 0)
+            let always = !nullable[k]
+            bare.append(always && (wire == .int || wire == .bit || wire == .float))
+            put16(&meta, if always { 0 } else { 1 })
+            when wire {
+                .int -> meta.addAll(if always { [0x7f] } else { [0x26, 8] })
+                .bit -> meta.addAll(if always { [0x32] } else { [0x68, 1] })
+                .float -> meta.addAll(if always { [0x3e] } else { [0x6d, 8] })
+                .text | .longText -> {
+                    meta.append(0xe7)
+                    put16(&meta, if wire == .text { 8000 } else { 0xffff })
+                    meta.addAll(self.collation)
+                }
+                .bytes | .longBytes -> {
+                    meta.append(0xa5)
+                    put16(&meta, if wire == .bytes { 8000 } else { 0xffff })
+                }
+            }
+            meta.append(UInt8(columns[k].chars().map { if Int(it) > 65535 { 2 } else { 1 } }.sum()))
+            putUtf16(&meta, columns[k])
+        }
+        self.execute("insert bulk {table} ({types.join(", ")}){if checked { " with (check_constraints, fire_triggers)" } else { "" }}")?
+        let w = BulkWriter(db: self, names: columns, wires: wires, bare: bare, out: meta)
+        let r = body(w)
+        let failure = if r.isErr() { r.err() } else { w.failure }
+        if let some(e) = failure {
+            self.dropLoad()?
+            return err(e)
+        }
+        if w.at != 0 {
+            self.dropLoad()?
+            return err(.decode("the last row was not ended with endRow"))
+        }
+        w.out.append(0xfd)
+        for _ in 0..<12 {
+            w.out.append(0)
+        }
+        self.link.send(link.BULK, &w.out)?
+        let got = self.read(false, nobody)?
+        if let some(m) = got.error {
+            return err(.server(m))
+        }
+        ok(got.affected)
+    }
+
+    /// `insertInto` with the rows in a list.
+    public fun insertRows(table: String, columns: [String], rows: [[Value]], checked: Bool = false) -> Result[Int, SqlServerError] =
+        self.insertInto(table, columns, checked: checked) { w ->
+        for row in rows {
+            for v in row {
+                w.value(v)
+            }
+            w.endRow()?
+        }
+        ok(())
+    }
+}
+
+fun wireOf(s: Shape) -> Wire = when s.kind {
+    .int -> .int
+    .bit -> .bit
+    .real | .float -> .float
+    .bytes -> if s.max > 8000 { .longBytes } else { .bytes }
+    .wide | .narrow | .xml | .variant -> if s.max > 8000 { .longText } else { .text }
+    else -> .text
+}
+
+fun typeOf(w: Wire) -> String = when w {
+    .int -> "bigint"
+    .bit -> "bit"
+    .float -> "float"
+    .text -> "nvarchar(4000)"
+    .longText -> "nvarchar(max)"
+    .bytes -> "varbinary(8000)"
+    .longBytes -> "varbinary(max)"
+}

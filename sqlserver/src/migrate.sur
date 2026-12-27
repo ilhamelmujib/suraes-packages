@@ -1,0 +1,179 @@
+//! Changes of the schema, kept as files and applied once.
+
+import client.{Client}
+import errors.{SqlServerError}
+import files
+import files.{Migration}
+import values.{Value}
+
+/// The state of one migration, from `Client.migrationStatus`.
+public struct MigrationState {
+    public version: Int
+    public name: String
+    public applied: Bool
+    /// When it was applied (UTC), or "".
+    public appliedAt: String = ""
+}
+
+extension Client {
+    fun migrationTable() -> Result[(), SqlServerError] =
+        self.batch("if object_id(N'suraes_migrations') is null create table suraes_migrations (version bigint not null primary key, " +
+            "name nvarchar(255) not null, checksum char(64) not null, " +
+            "applied_at datetime2(3) not null default sysutcdatetime())")
+
+    fun applied() -> Result[[Int: (String, String, String)], SqlServerError] {
+        var out: [Int: (String, String, String)] = [:]
+        let rs = self.query("SELECT version, name, checksum, applied_at FROM suraes_migrations ORDER BY version")?
+        for r in rs.rows() {
+            out[r.int("version")?] = (r.text("name")?, r.text("checksum")?, r.text("applied_at")?)
+        }
+        ok(out)
+    }
+
+    /// Runs `body` while holding the migration lock, so two programs that start at once
+    /// do not both migrate.
+    fun locked[T](body: () -> Result[T, SqlServerError]) -> Result[T, SqlServerError] {
+        let got = self.queryRow("declare @r int; exec @r = sp_getapplock @Resource = N'suraes_migrations', @LockMode = N'Exclusive', " +
+            "@LockOwner = N'Session', @LockTimeout = 60000; select @r as got")?
+        if got.int("got")? < 0 {
+            return err(.migration("another program holds the migration lock"))
+        }
+        let r = body()
+        let _ = self.batch("exec sp_releaseapplock @Resource = N'suraes_migrations', @LockOwner = N'Session'")
+        r
+    }
+
+    /// Applies the migrations in `dir` that are not applied yet, in order of their
+    /// numbers, each in its own transaction (unless its first line is
+    /// `-- no transaction`), so one that fails is undone as a whole. A line with only `GO`
+    /// ends a part that is sent by itself (`Client.batch`). Files are
+    /// named `001_create_users.up.sql`, with an optional `001_create_users.down.sql`
+    /// that undoes it (`Client.rollbackMigrations`).
+    ///
+    /// @return the names of the migrations applied now; `err(.migration(…))` when an
+    ///   applied migration's file was changed since.
+    public fun migrate(dir: String = "migrations") -> Result[[String], SqlServerError] {
+        let list = when files.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(.migration(why))
+        }
+        self.migrateList(list)
+    }
+
+    /// `Client.migrate` with the migrations given in the program (so that one binary
+    /// carries its schema).
+    public fun migrateList(list: [Migration]) -> Result[[String], SqlServerError] {
+        self.migrationTable()?
+        self.locked {
+            let done = self.applied()?
+            var ran: [String] = []
+            for m in list {
+                let sum = files.checksum(m.up)
+                if let some((name, old, _)) = done.get(m.version) {
+                    if old != sum {
+                        return err(.migration("{m.version}_{name} was changed after it was applied"))
+                    }
+                    continue
+                }
+                let label = "{m.version}_{m.name}"
+                let record = [Value.int(m.version), .text(m.name), .text(sum)]
+                let insert = "INSERT INTO suraes_migrations (version, name, checksum) VALUES (@p1, @p2, @p3)"
+                if files.outsideTransaction(m.up) {
+                    if let err(e) = self.batch(m.up) {
+                        return err(.migration("{label}: {e.message()}"))
+                    }
+                    self.execute(insert, record)?
+                } else {
+                    let r = self.transaction { db ->
+                        db.batch(m.up)?
+                        db.execute(insert, record)
+                    }
+                    if let err(e) = r {
+                        return err(.migration("{label}: {e.message()}"))
+                    }
+                }
+                ran.append(label)
+            }
+            ok(ran)
+        }
+    }
+
+    /// Undoes the last `steps` applied migrations with their `.down.sql` files, newest
+    /// first.
+    ///
+    /// @return the names of the migrations rolled back.
+    public fun rollbackMigrations(dir: String = "migrations", steps: Int = 1) -> Result[[String], SqlServerError] {
+        let list = when files.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(.migration(why))
+        }
+        self.rollbackList(list, steps: steps)
+    }
+
+    /// `Client.rollbackMigrations` with the migrations given in the program.
+    public fun rollbackList(list: [Migration], steps: Int = 1) -> Result[[String], SqlServerError] {
+        self.migrationTable()?
+        var byVersion: [Int: Migration] = [:]
+        for m in list {
+            byVersion[m.version] = m
+        }
+        self.locked {
+            let done = self.applied()?
+            var versions: [Int] = []
+            for (v, _) in done {
+                versions.append(v)
+            }
+            let newest = versions.sorted().reversed()
+            var undone: [String] = []
+            for v in newest {
+                if undone.count >= steps {
+                    break
+                }
+                let (name, _, _) = done[v]
+                let label = "{v}_{name}"
+                let m = byVersion.get(v) else {
+                    return err(.migration("{label} is applied but its file is gone"))
+                }
+                if m.down == "" {
+                    return err(.migration("{label} has no .down.sql"))
+                }
+                let remove = "DELETE FROM suraes_migrations WHERE version = @p1"
+                if files.outsideTransaction(m.down) {
+                    if let err(e) = self.batch(m.down) {
+                        return err(.migration("{label}: {e.message()}"))
+                    }
+                    self.execute(remove, [.int(v)])?
+                } else {
+                    let r = self.transaction { db ->
+                        db.batch(m.down)?
+                        db.execute(remove, [.int(v)])
+                    }
+                    if let err(e) = r {
+                        return err(.migration("{label}: {e.message()}"))
+                    }
+                }
+                undone.append(label)
+            }
+            ok(undone)
+        }
+    }
+
+    /// Each migration in `dir` and whether it is applied.
+    public fun migrationStatus(dir: String = "migrations") -> Result[[MigrationState], SqlServerError] {
+        let list = when files.loadDir(dir) {
+            ok(l) -> l
+            err(why) -> return err(.migration(why))
+        }
+        self.migrationTable()?
+        let done = self.applied()?
+        var out: [MigrationState] = []
+        for m in list {
+            if let some((_, _, at)) = done.get(m.version) {
+                out.append(MigrationState(version: m.version, name: m.name, applied: true, appliedAt: at))
+            } else {
+                out.append(MigrationState(version: m.version, name: m.name, applied: false))
+            }
+        }
+        ok(out)
+    }
+}

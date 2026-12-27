@@ -1,0 +1,309 @@
+//! Connections shared by the tasks of a program.
+
+import std.record
+import std.time
+import client
+import client.{Client}
+import errors.{SqlServerError}
+import link.{Encryption}
+import settings
+import settings.{Settings}
+import values.{Value}
+
+/// A pool of connections, opened as they are needed. The first is opened now, so that a wrong address or
+/// password is found here.
+///
+/// @param addr … `appName`, `readOnly`: as in `connect`.
+/// @param size the most connections open at once; a `Pool.with` past that waits for one to be given back.
+///   A caller's bug if it is less than 1.
+/// @param maxLifetime a connection opened longer ago than this many seconds is closed and opened again when
+///   it is next taken (so that, after a failover, the pool reaches the new server); 0: kept as long as it works.
+/// @param waitTimeout the most seconds a `Pool.with` waits for a connection when all are in use, then
+///   `err(.pool(…))`; 0 (the default) waits without limit.
+/// @return the pool, or the error of its first connection.
+public fun pool(addr: String = "127.0.0.1:1433", user: String = "sa", password: String = "", database: String = "",
+    encryption: Encryption = .verified, roots: String = "", serverName: String = "", timeout: Double = 0.0,
+    connectTimeout: Double = 15.0, appName: String = "suraes", readOnly: Bool = false, size: Int = 10,
+    maxLifetime: Double = 3600.0, waitTimeout: Double = 0.0) -> Result[Pool, SqlServerError] =
+        makePool(Settings(addr: settings.withPort(addr)?, user: user, password: password, database: database,
+            encryption: encryption, roots: roots, serverName: serverName, timeout: timeout,
+            connectTimeout: connectTimeout, appName: appName, readOnly: readOnly), size, maxLifetime, waitTimeout)
+
+/// `pool` with a URL of `connectUrl`'s form.
+public fun poolUrl(url: String, size: Int = 10, timeout: Double = 0.0, maxLifetime: Double = 3600.0,
+    waitTimeout: Double = 0.0) -> Result[Pool, SqlServerError] {
+    var s = settings.parse(url)?
+    s.timeout = timeout
+    makePool(s, size, maxLifetime, waitTimeout)
+}
+
+fun makePool(s: Settings, size: Int, maxLifetime: Double, waitTimeout: Double) -> Result[Pool, SqlServerError] {
+    if size < 1 {
+        panic("sqlserver.pool: size {size}: a pool needs at least one connection")
+    }
+    var slots: [Mutex[Slot]] = []
+    var busy: [Atomic[Bool]] = []
+    for _ in 0..<size {
+        slots.append(Mutex(Slot()))
+        busy.append(Atomic(false))
+    }
+    let p = Pool(settings: s, size: size, maxLifetime: maxLifetime, waitTimeout: waitTimeout, slots: slots, busy: busy,
+        wake: Channel[Int]())
+    p.with { _ -> ok(()) }?
+    ok(p)
+}
+
+/// A connection of a `Pool`, when it was opened, and when it was last given back.
+class Slot {
+    client: Client? = nil
+    opened: Double = 0.0
+    used: Double = 0.0
+}
+
+/// What a `Pool` holds at one moment (`Pool.stats`).
+public struct PoolStats {
+    /// The most connections (the pool's `size`).
+    public size: Int
+    /// The connections open now, in use or not.
+    public open: Int
+    /// The connections in a `Pool.with` now.
+    public inUse: Int
+    /// The connections opened since the pool was made: more than `open` when some were
+    /// replaced (closed by the server, broken, or past `maxLifetime`).
+    public opened: Int
+    /// How many times a `Pool.with` waited because every connection was in use.
+    public waited: Int
+}
+
+/// Connections to one server, shared by the tasks of a program: each `with` takes a connection that is not
+/// in use (opening one when there are fewer than `size`), runs its closure with it, and gives it back.
+///
+/// ```
+/// let db = sqlserver.poolUrl(env.var("DATABASE_URL") ?? "", size: 8)?
+/// scope {
+///     for id in ids {
+///         spawn {
+///             db.execute("update item set seen = sysutcdatetime() where id = @p1", [.int(id)])
+///         }
+///     }
+/// }
+/// let items: [Item] = db.queryAs("select id, name from item")?
+/// ```
+///
+/// The next user of a connection gets it as new: the server forgets `set` options, temporary tables and the
+/// chosen database, without a round trip of its own. A transaction left open is rolled back, and `with` returns
+/// `err(.pool(…))` if the closure succeeded.
+///
+/// A connection that broke, that the server closed while it was not in use, or that is older than
+/// `maxLifetime` is replaced by a new one. The pool closes its connections when nobody uses it any more, or
+/// at `close`.
+///
+/// A `with` inside another `with` of the same pool takes a second connection: with every connection in
+/// use, it waits for itself.
+public class Pool {
+    let settings: Settings
+    let size: Int
+    let maxLifetime: Double
+    let waitTimeout: Double
+    let slots: [Mutex[Slot]]
+    /// Whether each slot is taken by a `with`: taken and given back with an atomic
+    /// instruction, so that callers do not wait for each other's lock.
+    let busy: [Atomic[Bool]]
+    /// The callers that wait for a slot and have not been sent a wake-up yet (`wait`).
+    let waiting: Atomic[Int] = Atomic(0)
+    /// Wake-ups for the callers that wait: one is sent for each count taken from
+    /// `waiting`, so none is lost and none is left over.
+    let wake: Channel[Int]
+    let closed: Atomic[Bool] = Atomic(false)
+    let nOpen: Atomic[Int] = Atomic(0)
+    let nOpened: Atomic[Int] = Atomic(0)
+    let nWaited: Atomic[Int] = Atomic(0)
+
+    /// Takes a slot not in use, the first one free, so that a quiet program keeps using
+    /// few connections; -1 when all are in use.
+    fun claim() -> Int {
+        for i in 0..<self.size {
+            if !self.busy[i].load() && self.busy[i].compareSwap(false, true) {
+                return i
+            }
+        }
+        -1
+    }
+
+    /// Gives slot `i` back: to a caller that waits for one, which gets it through
+    /// `wake` (so that the giver, going on, cannot take it again first and leave the
+    /// woken caller with nothing), else to the free slots.
+    fun giveBack(i: Int) {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                break
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                self.wake.send(i)
+                return
+            }
+        }
+        // an atomic read-modify-write, not a store: a caller that counted itself in
+        // `waiting` after the look above then finds the slot free
+        self.busy[i].compareSwap(true, false)
+    }
+
+    /// Takes back this caller's count in `waiting`; when a giver took it already and
+    /// sent a slot, passes that slot on.
+    fun stopWaiting() {
+        loop {
+            let w = self.waiting.load()
+            if w == 0 {
+                self.giveBack(self.wake.receive() ?? 0)
+                return
+            }
+            if self.waiting.compareSwap(w, w - 1) {
+                return
+            }
+        }
+    }
+
+    /// Takes a slot, waiting while all are in use (up to `waitTimeout`).
+    fun acquire() -> Result[Int, SqlServerError] {
+        let first = self.claim()
+        if first >= 0 {
+            return ok(first)
+        }
+        self.nWaited.add(1)
+        let until = time.now() + self.waitTimeout
+        // counted before looking again: a slot given back after the look comes to us
+        self.waiting.add(1)
+        let i = self.claim()
+        if i >= 0 || self.closed.load() {
+            self.stopWaiting()
+            return if i >= 0 { ok(i) } else { err(.pool("the pool is closed")) }
+        }
+        // a giver takes our count and sends us its slot
+        var got = -1
+        if self.waitTimeout <= 0.0 {
+            got = self.wake.receive() ?? -1
+        } else {
+            // a channel has no timeout: look again after a nap that grows to 1 ms
+            var nap = 0.00005
+            while got < 0 {
+                select {
+                    j = self.wake.receive() -> { got = j ?? -1 }
+                    else -> {
+                        if time.now() >= until {
+                            self.stopWaiting()
+                            return err(.pool("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+                        }
+                        time.sleep(nap)
+                        nap = (nap * 2.0).min(0.001)
+                    }
+                }
+            }
+        }
+        if self.closed.load() {
+            // passed on: the next caller that waits learns it too
+            self.giveBack(got)
+            return err(.pool("the pool is closed"))
+        }
+        ok(got)
+    }
+
+    /// Closes a slot's connection.
+    fun discard(s: Slot) {
+        if let c = s.client {
+            c.close()
+            s.client = nil
+            self.nOpen.add(-1)
+        }
+    }
+
+    /// Runs `body` with a connection of the pool, and gives the connection back when it
+    /// returns (also when it panics). Waits while every connection is in use.
+    ///
+    /// @return what `body` returned; `err(.connect(…))` / `err(.auth(…))` when a new
+    ///   connection was needed and could not be opened; `err(.pool(…))` when the pool is
+    ///   closed, no connection was free within `waitTimeout`, or `body` left a
+    ///   transaction open.
+    public fun with[R](body: (Client) -> Result[R, SqlServerError]) -> Result[R, SqlServerError] {
+        if self.closed.load() {
+            return err(.pool("the pool is closed"))
+        }
+        let i = self.acquire()?
+        defer {
+            self.giveBack(i)
+        }
+        self.slots[i].with { inout s ->
+            let now = time.now()
+            if let c = s.client {
+                let old = self.maxLifetime > 0.0 && now - s.opened > self.maxLifetime
+                // looking costs a call to the system: only after a second unused
+                if old || !c.link.broken.isEmpty || now - s.used > 1.0 && !c.link.quiet() {
+                    self.discard(s)
+                } else {
+                    // with its next request the server forgets what the last user of the connection
+                    // left behind: `set` options, temporary tables, an open transaction
+                    c.link.fresh = true
+                }
+            }
+            if s.client == nil {
+                let c = client.open(self.settings)?
+                s.client = c
+                s.opened = now
+                self.nOpen.add(1)
+                self.nOpened.add(1)
+            }
+            let c = s.client ?? panic("pool: no connection")
+            var r = body(c)
+            c.logger = nil
+            c.listener = nil
+            if c.link.broken.isEmpty && c.inTransaction() {
+                let _ = c.rollback()
+                if r.isOk() {
+                    r = err(.pool("the closure left a transaction open; it was rolled back"))
+                }
+            }
+            if !c.link.broken.isEmpty || self.closed.load() {
+                self.discard(s)
+            } else {
+                s.used = time.now()
+            }
+            r
+        }
+    }
+
+    /// Runs `body` in a transaction (`Client.transaction`) on a connection of the pool.
+    public fun transaction[T](body: (Client) -> Result[T, SqlServerError]) -> Result[T, SqlServerError] =
+        self.with { db -> db.transaction(body) }
+
+    /// `Client.execute` on a connection of the pool.
+    public fun execute(sql: String, params: [Value] = []) -> Result[Int, SqlServerError] =
+        self.with { db -> db.execute(sql, params) }
+
+    /// `Client.batch` on a connection of the pool.
+    public fun batch(sql: String) -> Result[(), SqlServerError] = self.with { db -> db.batch(sql) }
+
+    /// `Client.queryAs` on a connection of the pool.
+    public fun queryAs[T: record.Record](sql: String, params: [Value] = []) -> Result[[T], SqlServerError] =
+        self.with { db -> db.queryAs(sql, params) }
+
+    /// How many connections are open, in use, and were opened, and how often a caller
+    /// waited.
+    public fun stats() -> PoolStats =
+        PoolStats(size: self.size, open: self.nOpen.load(), inUse: self.busy.filter { b -> b.load() }.count,
+            opened: self.nOpened.load(), waited: self.nWaited.load())
+
+    /// Closes the connections not in use now, and each one in use when it is given
+    /// back. A `with` after this returns `err(.pool(…))`. Closing a closed pool does
+    /// nothing.
+    public fun close() {
+        self.closed.store(true)
+        // each slot given back goes to a caller that waits, which sees the pool closed
+        // and passes it on
+        for i in 0..<self.size {
+            if self.busy[i].compareSwap(false, true) {
+                self.slots[i].with { inout s -> self.discard(s) }
+                self.giveBack(i)
+            }
+        }
+    }
+}

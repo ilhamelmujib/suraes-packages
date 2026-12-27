@@ -1,0 +1,323 @@
+// Against a real server: SQLSERVER_URL=sqlserver://sa:password@host:port?TrustServerCertificate=true
+import std.env
+import std.record
+import std.task.{Atomic}
+import std.time
+import bulk.{BulkWriter}
+import client
+import client.{Client, QueryEvent}
+import errors.{ServerMessage, SqlServerError}
+import files.{Migration}
+import migrate.{MigrationState}
+import pool
+import rows.{Row}
+import values.{Value}
+
+fun server(timeout: Double = 0.0) -> Client? {
+    let url = env.var("SQLSERVER_URL") ?? return nil
+    some(client.connectUrl(url, timeout: timeout).expect("no server at SQLSERVER_URL"))
+}
+
+/// The whole number a query returns.
+fun number(db: Client, sql: String, params: [Value] = []) -> Result[Int, SqlServerError] = (db.queryRow(sql, params)?).intAt(0)
+
+@derive(Record)
+struct Book {
+    id: Int
+    title: String
+    price: Double?
+    sold: Bool = false
+}
+
+@derive(Json)
+struct Sale {
+    id: Int
+    title: String
+    price: Double?
+    sold: Bool
+}
+
+fun books(db: Client) {
+    db.batch("drop table if exists #book; create table #book (id int identity primary key, title nvarchar(100) not null unique, price decimal(9,2), sold bit not null default 0)").unwrap()
+}
+
+@test
+fun statements() {
+    let db = server() ?? return
+    assert(db.serverVersion().contains("."))
+    assertEq(db.databaseName(), "master")
+    books(db)
+    let r = db.query("insert #book (title, price) output inserted.id values (@p1, @p2), (@p3, null)", [.text("The Sea"), .text("12.50"), .text("Caf\u{e9} \u{1f600}")]).unwrap()
+    assertEq(r.affected, 2)
+    assertEq(r.rows().map { it.intAt(0).unwrap() }, [1, 2])
+    assertEq(db.execute("update #book set sold = 1 where id = @p1", [.int(1)]).unwrap(), 1)
+    let all: [Book] = db.queryAs("select id, title, price, sold from #book order by id").unwrap()
+    assertEq(all.map { "{it.id} {it.title} {it.price ?? 0.0} {it.sold}" }, ["1 The Sea 12.5 true", "2 Caf\u{e9} \u{1f600} 0.0 false"])
+    let some_: [Book] = db.queryAs("select id, title, price from #book where id = 1").unwrap()
+    assert(!some_[0].sold)
+    let json: [Sale] = db.query("select id, title, price, sold from #book order by id").unwrap().decode().unwrap()
+    assertEq(json[0], Sale(id: 1, title: "The Sea", price: some(12.5), sold: true))
+    // errors say which one, and the connection goes on
+    let twice = db.execute("insert #book (title) values (N'The Sea')").err().unwrap()
+    assert(twice.isDuplicate())
+    assertEq(twice.code(), 2627)
+    assertEq(db.query("select * from nowhere").err().unwrap().code(), 208)
+    assertEq(db.query("select @p1 + @p2", [.int(1)]).err().unwrap().code(), 137)
+    assert(db.queryRow("select 1 as a where 1 = 0").err().unwrap().message().contains("no rows"))
+    let row = db.queryRow("select cast(1.5 as decimal(3,1)) as a, null as b, N'x' as c, 2 as d").unwrap()
+    assert(row.int("a").isErr() && row.int("b").isErr() && row.int("c").isErr() && row.bool("d").isErr() && row.int("nope").isErr())
+    assertEq(row.double("d").unwrap(), 2.0)
+    // several results, and none
+    let parts = db.queryAll("select 1 as a; select 2 as b, 3 as c union all select 4, 5; delete #book").unwrap()
+    assertEq(parts.map { it.count }, [1, 2])
+    assertEq(parts[1].row(1).int("c").unwrap(), 5)
+    assertEq(parts[0].affected, 2)
+    assertEq(db.query("declare @x int = 1").unwrap().columns, [])
+    // a column with NULLs in most places, which the server sends in its short form
+    let wide = "select " + (0..<40).toList().map { i -> if i % 9 == 0 { "{i} as c{i}" } else { "cast(null as int) as c{i}" } }.join(", ")
+    let w = db.queryRow(wide).unwrap()
+    for i in 0..<40 {
+        assertEq(w.valueAt(i).unwrap(), if i % 9 == 0 { some("{i}") } else { nil })
+    }
+    db.ping().unwrap()
+}
+
+@test
+fun valuesGoInAsTheyComeOut() {
+    let db = server() ?? return
+    for n in [0, 1, 3999, 4000, 4001, 8000, 8001, 70000] {
+        let s = "\u{e9}".repeat(n)
+        let b = (0..<n).toList().map { UInt8(it % 256) }
+        let r = db.queryRow("select @p1 as a, @p2 as b, @p3 as c, datalength(@p2) as d", [.text(s), .varchar(s), .bytes(b)]).unwrap()
+        assert(r.text("a").unwrap() == s && r.text("b").unwrap() == s && r.bytes("c").unwrap() == b, "{n}")
+        // one byte for each character
+        assertEq(r.int("d").unwrap(), n)
+    }
+    // characters a varchar cannot have go as nvarchar
+    assertEq(db.queryRow("select @p1", [.varchar("\u{4e2d}")]).unwrap().textAt(0).unwrap(), "\u{4e2d}")
+    // a varchar parameter lets the index be used, and says what it is
+    assertEq(db.queryRow("select sql_variant_property(cast(@p1 as sql_variant), 'BaseType')", [.varchar("a")]).unwrap().textAt(0).unwrap(), "varchar")
+    db.batch("drop table if exists #v; create table #v (b varbinary(10), n int, d date)").unwrap()
+    db.execute("insert #v values (@p1, @p2, @p3)", [.nullBytes, .null, .null]).unwrap()
+    db.execute("insert #v values (@p1, @p2, @p3)", [.bytes([]), .int(-1), .text("2026-12-27")]).unwrap()
+    assertEq(db.query("select * from #v").unwrap().toJson().unwrap(), "[\{\"b\":null,\"n\":null,\"d\":null\},\{\"b\":\"0x\",\"n\":-1,\"d\":\"2026-12-27\"\}]")
+    for n in [-9223372036854775808, 9223372036854775807, 0] {
+        assertEq(db.queryRow("select @p1", [.int(n)]).unwrap().intAt(0).unwrap(), n)
+    }
+    for d in [0.1, -1.7976931348623157e308, 2.3e-308, 0.0] {
+        assertEq(db.queryRow("select @p1", [.double(d)]).unwrap().doubleAt(0).unwrap(), d)
+    }
+}
+
+const MANY = "select top (@p1) row_number() over (order by (select null)) as n, cast(replicate('x', 100) as varchar(100)) as t from sys.all_columns a cross join sys.all_columns b"
+
+@test
+fun rowsAsTheyArrive() {
+    let db = server() ?? return
+    var sum = 0
+    var kept: [Row] = []
+    let n = db.queryEach(MANY, [.int(50000)]) { r ->
+        sum += r.intAt(0)?
+        if r.intAt(0)? % 10000 == 0 {
+            kept.append(r)
+        }
+        ok(())
+    }.unwrap()
+    assertEq((n, sum), (50000, 1250025000))
+    assertEq(kept.map { it.int("n").unwrap() }, [10000, 20000, 30000, 40000, 50000])
+    assertEq(kept[0].text("t").unwrap(), "x".repeat(100))
+    assertEq(db.query(MANY, [.int(3000)]).unwrap().row(2999).intAt(0).unwrap(), 3000)
+    // the reader has enough: a result that would take minutes ends at once, and the connection goes on
+    let started = time.now()
+    let stopped = db.queryEach(MANY, [.int(100000000)]) { r -> if r.intAt(0)? == 1000 { err(.decode("enough")) } else { ok(()) } }
+    assert(stopped.err().unwrap().message().contains("enough"))
+    assert(time.now() - started < 5.0)
+    assertEq(db.queryRow("select 7").unwrap().intAt(0).unwrap(), 7)
+    // the client is busy while a closure reads
+    var refused = ""
+    db.queryEach("select 1") { _ ->
+        refused = db.query("select 2").err().unwrap().message()
+        ok(())
+    }.unwrap()
+    assert(refused.contains("second client"), refused)
+    // rows that came before an error were given
+    var seen = 0
+    let failed = db.queryEach("select 1 as a union all select 2; select 1 / 0") { _ ->
+        seen += 1
+        ok(())
+    }
+    assertEq((failed.err().unwrap().code(), seen), (8134, 2))
+    // large values, in pieces
+    let big = db.queryRow("select replicate(cast(N'ab\u{e9}' as nvarchar(max)), 200000) as a, 5 as b, cast(replicate(cast('q' as varchar(max)), 300000) as varbinary(max)) as c").unwrap()
+    assert(big.text("a").unwrap() == "ab\u{e9}".repeat(200000))
+    assertEq((big.int("b").unwrap(), big.bytes("c").unwrap().count), (5, 300000))
+}
+
+@test
+fun timeLimits() {
+    let db = server(timeout: 0.5) ?? return
+    let started = time.now()
+    let e = db.query("waitfor delay '00:00:20'").err().unwrap()
+    assert(e.message().contains("took longer than 0.5 s"), e.message())
+    assert(time.now() - started < 5.0)
+    assertEq(db.queryRow("select 7").unwrap().intAt(0).unwrap(), 7)
+    // also in the middle of rows
+    var seen = 0
+    let late = db.queryEach("select 1 as a; raiserror('', 0, 1) with nowait; waitfor delay '00:00:20'; select 2 as a") { _ ->
+        seen += 1
+        ok(())
+    }
+    assert(late.err().unwrap().message().contains("took longer"))
+    assertEq(seen, 1)
+    assertEq(db.queryRow("select 8").unwrap().intAt(0).unwrap(), 8)
+}
+
+@test
+fun transactions() {
+    let db = server() ?? return
+    books(db)
+    let count = { db.queryRow("select count(*) from #book").unwrap().intAt(0).unwrap() }
+    db.transaction { t -> t.execute("insert #book (title) values (N'a')") }.unwrap()
+    assertEq(count(), 1)
+    let failed = db.transaction { t ->
+        t.execute("insert #book (title) values (N'b')")?
+        t.execute("insert #book (title) values (N'a')")
+    }
+    assert(failed.err().unwrap().isDuplicate())
+    assert(!db.inTransaction())
+    assertEq(count(), 1)
+    // an inner failure undoes the inner part
+    db.transaction { t ->
+        t.execute("insert #book (title) values (N'c')")?
+        assert(t.inTransaction())
+        let inner = t.transaction { u ->
+            u.execute("insert #book (title) values (N'd')")?
+            u.execute("insert #book (title) values (N'a')")
+        }
+        assert(inner.isErr())
+        t.execute("insert #book (title) values (N'e')")
+    }.unwrap()
+    assertEq(db.query("select title from #book order by title").unwrap().rows().map { it.textAt(0).unwrap() }, ["a", "c", "e"])
+    // an error that ends the transaction on the server
+    let ended = db.transaction { t ->
+        t.batch("set xact_abort on")?
+        t.execute("insert #book (title) values (N'f')")?
+        t.execute("insert #book (title) values (N'a')")
+    }
+    assert(ended.err().unwrap().isDuplicate())
+    assert(!db.inTransaction())
+    assertEq(count(), 3)
+}
+
+@test
+fun bulk_() {
+    let db = server() ?? return
+    db.batch("drop table if exists #reading; create table #reading (id int identity, sensor int not null check (sensor > 0), at datetime2(3) not null, value float, ok bit not null default 1, note nvarchar(20) default N'none', big nvarchar(max))").unwrap()
+    let n = db.insertInto("#reading", ["sensor", "at", "value", "note", "big"]) { w ->
+        for i in 0..<20000 {
+            w.int(i + 1)
+            w.text("2026-12-27 10:00:00.{100 + i % 900}")
+            w.double(Double(i) / 4.0)
+            if i % 2 == 0 { w.text("n\u{e9} {i}") } else { w.null() }
+            w.text(if i == 777 { "\u{e9}".repeat(200000) } else { "" })
+            w.endRow()?
+        }
+        ok(())
+    }.unwrap()
+    assertEq(n, 20000)
+    let r = db.queryRow("select count(*) as n, sum(cast(sensor as bigint)) as s, sum(value) as v, count(note) as notes, max(len(big)) as big, min(at) as at from #reading").unwrap()
+    assertEq(r.values().unwrap(), ["20000", "200010000", "49997500", "20000", "200000", "2026-12-27 10:00:00.100"].map { some(it) })
+    // nothing stays of a load that fails, wherever it fails
+    let left = { db.queryRow("select count(*) from #reading").unwrap().intAt(0).unwrap() }
+    let own = db.insertInto("#reading", ["sensor", "at"]) { w ->
+        for _ in 0..<9000 {
+            w.int(1)
+            w.text("2026-12-27")
+            w.endRow()?
+        }
+        err(.decode("changed my mind"))
+    }
+    assert(own.err().unwrap().message().contains("changed my mind"))
+    assertEq(left(), 20000)
+    assert(db.insertRows("#reading", ["sensor", "at"], [[.int(1), .text("no date")]]).isErr())
+    assert(db.insertRows("#reading", ["sensor", "at"], [[.int(1)]]).err().unwrap().message().contains("1 values for 2"))
+    assert(db.insertRows("#reading", ["sensor"], [[.text("x")]]).err().unwrap().message().contains("does not fit column `sensor`"))
+    assert(db.insertRows("#reading", ["sensor"], [[.null]]).err().unwrap().message().contains("NULL does not fit"))
+    assertEq(db.insertRows("#reading", ["sensor", "at", "ok"], [[.int(1), .null, .bool(true)]]).err().unwrap().code(), 515)
+    assert(db.insertRows("#reading", ["nope"], [[.int(1)]]).isErr())
+    assertEq(db.insertRows("#reading", ["sensor", "at"], [[.int(0), .text("2026-12-27")]], checked: true).err().unwrap().code(), 547)
+    assertEq(left(), 20000)
+    assertEq(db.insertRows("#reading", ["sensor", "at"], []).unwrap(), 0)
+    let undone = db.transaction { t ->
+        t.insertRows("#reading", ["sensor", "at"], [[.int(5), .text("2026-12-27")]])?
+        t.execute("select 1 / 0")
+    }
+    assertEq(undone.err().unwrap().code(), 8134)
+    assertEq(left(), 20000)
+}
+
+@test
+fun messagesAndTheLog() {
+    let db = server() ?? return
+    let said = Mutex([""])
+    db.onMessage { m -> said.with { inout s -> s.append(m.text) } }
+    db.onQuery { e -> said.with { inout s -> s.append("{e.params} {e.rows} {e.error.isEmpty}") } }
+    db.query("print 'hello'; select 1 as a union all select @p1", [.int(2)]).unwrap()
+    let _ = db.query("select nope")
+    assertEq(said.with { inout s -> s[1:] }, ["hello", "1 2 true", "0 0 false"])
+}
+
+@test
+fun scripts() {
+    let db = server() ?? return
+    db.batch("drop view if exists suraes_v; drop table if exists suraes_migrations, suraes_a").unwrap()
+    let one = Migration(version: 1, name: "a", up: "create table suraes_a (n int)\nGO\ncreate view suraes_v as select n from suraes_a\ngo\n", down: "drop view suraes_v; drop table suraes_a")
+    let two = Migration(version: 2, name: "b", up: "alter table suraes_a add m int; alter table nowhere add m int")
+    assertEq(db.migrateList([one]).unwrap(), ["1_a"])
+    assertEq(db.migrateList([one]).unwrap(), [])
+    assert(db.migrateList([one, two]).err().unwrap().message().contains("2_b"))
+    // the failed one is undone as a whole
+    assertEq(db.query("select * from suraes_v").unwrap().columns, ["n"])
+    assertEq(db.queryRow("select col_length('suraes_a', 'm')").unwrap().valueAt(0).unwrap(), nil)
+    assert(db.migrateList([Migration(version: 1, name: "a", up: "select 1")]).err().unwrap().message().contains("changed"))
+    assertEq(db.rollbackList([one]).unwrap(), ["1_a"])
+    db.batch("drop table suraes_migrations").unwrap()
+}
+
+@test
+fun sharedConnections() {
+    let url = env.var("SQLSERVER_URL") ?? return
+    let p = pool.poolUrl(url, size: 4).unwrap()
+    let sum = Atomic(0)
+    scope {
+        for i in 0..<40 {
+            spawn {
+                let n = p.with { db -> number(db, "select @p1", [.int(i)]) }.unwrap()
+                sum.add(n)
+            }
+        }
+    }
+    assertEq(sum.load(), 780)
+    assert(p.stats().opened <= 4)
+    // the next user finds nothing of the last one
+    let q = pool.poolUrl(url, size: 1).unwrap()
+    q.with { db ->
+        db.batch("create table #mine (n int); set language Deutsch; use tempdb")?
+        ok(())
+    }.unwrap()
+    q.with { db ->
+        assertEq((db.queryRow("select @@language, db_name(), object_id('tempdb..#mine')")?).values()?, [some("us_english"), some("master"), nil])
+        ok(())
+    }.unwrap()
+    let open = q.with { db -> db.begin() }
+    assert(open.err().unwrap().message().contains("left a transaction open"))
+    assertEq(q.with { db -> number(db, "select @@trancount") }.unwrap(), 0)
+    // a connection the server ended is replaced
+    let id = q.with { db -> number(db, "select @@spid") }.unwrap()
+    p.batch("kill {id}").unwrap()
+    time.sleep(1.2)
+    assertEq(q.with { db -> number(db, "select 5") }.unwrap(), 5)
+    assertEq(q.stats().opened, 2)
+    q.close()
+    assert(q.execute("select 1").isErr())
+}

@@ -1,0 +1,748 @@
+//! One connection to a server.
+
+import std.fs
+import std.json
+import std.log as logs
+import std.net
+import std.record
+import std.time
+import std.tls
+import std.x509
+import answer
+import answer.{Token}
+import bytes.{int64, le16, put16, put32, putUtf16, set32, utf16}
+import errors.{ServerMessage, SqlServerError}
+import link
+import link.{Encryption, Link}
+import rows
+import rows.{Layout, Row, Rows, Table}
+import settings
+import settings.{Settings}
+import values
+import values.{Value}
+
+/// A statement that ran, for the query log (`Client.onQuery`).
+public struct QueryEvent {
+    public sql: String
+    /// The number of parameters.
+    public params: Int
+    /// How long it took, from sending it to the end of its answer.
+    public seconds: Double
+    /// The rows it returned or changed.
+    public rows: Int
+    /// The error, or "" when it succeeded.
+    public error: String = ""
+
+    public fun toString() -> String {
+        let ms = (self.seconds * 1000000.0).round() / 1000.0
+        let tail = if self.error.isEmpty { "{self.rows} rows" } else { "error: {self.error}" }
+        "[{ms} ms] {self.sql} ({tail})"
+    }
+
+    /// Writes the event with `std.log`: at `debug`, or at `warn` when it failed.
+    /// `db.onQuery { e -> e.log() }` logs every statement; `SURAES_LOG=debug` shows them.
+    public fun log() {
+        let ms = (self.seconds * 1000000.0).round() / 1000.0
+        if self.error.isEmpty {
+            logs.debug().str("sql", self.sql).int("params", self.params).float("ms", ms).int("rows", self.rows).msg("query")
+        } else {
+            logs.warn().str("sql", self.sql).int("params", self.params).float("ms", ms).str("error", self.error).msg("query failed")
+        }
+    }
+}
+
+/// The values a query reads into a list.
+class Gathered[T] {
+    items: [T] = []
+}
+
+/// Connects to the server at `addr` and logs in.
+///
+/// @param addr `host:port`, or only the host (port 1433).
+/// @param user a login of the server ("SQL Server authentication"). Windows and Microsoft Entra logins are
+///   not supported.
+/// @param database the database to use; empty: the login's own.
+/// @param encryption how the connection is protected. A server with the certificate its installer made,
+///   as in a container, needs `.unverified`.
+/// @param roots a PEM file with the certificates to trust instead of the system's.
+/// @param serverName the name in the server's certificate, when it is not the host of `addr`.
+/// @param timeout the most seconds the server may work on a statement without sending anything; then the
+///   statement is stopped and `err(.timeout(…))` comes back. 0 (the default): without limit.
+/// @param connectTimeout the most seconds for the connection and the login.
+/// @param appName what `sys.dm_exec_sessions` shows as the program.
+/// @param readOnly goes to a readable copy of the database, where an availability group has one.
+/// @return the client, or `err(.connect(…))` or `err(.auth(…))`.
+public fun connect(addr: String = "127.0.0.1:1433", user: String = "sa", password: String = "", database: String = "",
+    encryption: Encryption = .verified, roots: String = "", serverName: String = "", timeout: Double = 0.0,
+    connectTimeout: Double = 15.0, appName: String = "suraes", readOnly: Bool = false) -> Result[Client, SqlServerError] =
+        open(Settings(addr: settings.withPort(addr)?, user: user, password: password, database: database,
+            encryption: encryption, roots: roots, serverName: serverName, timeout: timeout,
+            connectTimeout: connectTimeout, appName: appName, readOnly: readOnly))
+
+/// Connects with a URL: `sqlserver://user:password@host:1433?database=app`. After the `?` stand the words of
+/// Microsoft's connection strings: `encrypt` (`true`, the default; `strict`; `disable`),
+/// `TrustServerCertificate`, `HostNameInCertificate`, `certificate` (a PEM file), `app name`,
+/// `ApplicationIntent` and `connection timeout`. In the user and the password, write `%40` for `@` and so on.
+///
+/// @param timeout as in `connect`.
+public fun connectUrl(url: String, timeout: Double = 0.0) -> Result[Client, SqlServerError] {
+    var s = settings.parse(url)?
+    s.timeout = timeout
+    open(s)
+}
+
+fun rootsOf(file: String) -> Result[[x509.Cert], SqlServerError] {
+    if file.isEmpty {
+        return ok([])
+    }
+    let text = when fs.readText(file) {
+        ok(t) -> t
+        err(e) -> return err(.connect("{file}: {e.message()}"))
+    }
+    let list = x509.parsePem(text)
+    if list.isEmpty {
+        return err(.connect("{file} has no certificates in it"))
+    }
+    ok(list)
+}
+
+/// A client that is logged in.
+internal fun open(s: Settings) -> Result[Client, SqlServerError] {
+    let checked = s.encryption == .verified || s.encryption == .strict
+    let roots = if checked { rootsOf(s.roots)? } else { [] }
+    var to = s
+    // a server may send the client on to another one, as Azure does
+    for _ in 0..<5 {
+        let conn = when net.connect(to.addr, timeout: s.connectTimeout) {
+            ok(c) -> c
+            err(e) -> return err(.connect(e.message()))
+        }
+        conn.setTimeout(s.connectTimeout)
+        let config = tls.Config(serverName: if s.serverName.isEmpty { to.host() } else { s.serverName }, verifyChain: checked,
+            verifyName: checked, roots: roots, alpn: if s.encryption == .strict { ["tds/8.0"] } else { [] })
+        let db = Client(link: Link(conn: conn), settings: s)
+        let next = when db.enter(config) {
+            ok(n) -> n
+            err(e) -> {
+                db.close()
+                return err(when e {
+                    .io(m) -> .connect(m)
+                    else -> e
+                })
+            }
+        }
+        if next.isEmpty {
+            db.link.limit(s.timeout)
+            return ok(db)
+        }
+        db.close()
+        to.addr = next
+    }
+    err(.connect("the server sent the client on to another one five times"))
+}
+
+/// Adds a text of the login packet to `texts`, and where it is to `out`. A password is disguised as the
+/// protocol wants it, which hides it from nobody.
+fun place(inout out: [UInt8], inout texts: [UInt8], text: String, secret: Bool) {
+    put16(&out, 94 + texts.count)
+    let from = texts.count
+    put16(&out, putUtf16(&texts, text))
+    if secret {
+        for i in from..<texts.count {
+            let b = Int(texts[i])
+            texts[i] = UInt8((((b & 15) << 4) | (b >> 4)) ^ 0xa5)
+        }
+    }
+}
+
+/// One connection, used by one task at a time; tasks that share connections use a `Pool`. It closes itself
+/// when nobody uses it any more.
+public class Client: Drop {
+    internal link: Link
+    settings: Settings
+    /// The collation of the database, for texts.
+    internal collation: [UInt8] = [9, 4, 208, 0, 52]
+    version: String = ""
+    database: String = ""
+    /// The rows of an answer are being given to a closure.
+    busy: Bool = false
+    savepoints: Int = 0
+    /// The columns of the rows that are being read.
+    lay: Layout = Layout()
+    /// Where a server that sends us on wants us to go.
+    next: String = ""
+    internal logger: ((QueryEvent) -> ())? = nil
+    internal listener: ((ServerMessage) -> ())? = nil
+
+    fun drop() {
+        self.close()
+    }
+
+    /// Greets and logs in; the address to go to instead, or "".
+    fun enter(config: tls.Config) -> Result[String, SqlServerError] {
+        self.link.greet(self.settings.encryption, config)?
+        var body = self.loginPacket()
+        self.link.login(&body)?
+        let got = self.read(false, nobody)?
+        if let some(m) = got.error {
+            return err(.auth(m.text))
+        }
+        if self.version.isEmpty && self.next.isEmpty {
+            return err(.auth("the server did not answer the login"))
+        }
+        ok(self.next)
+    }
+
+    fun loginPacket() -> [UInt8] {
+        let s = self.settings
+        var out: [UInt8] = []
+        put32(&out, 0)
+        put32(&out, if s.encryption == .strict { 0x08000000 } else { 0x74000004 })
+        // packets of 8000 bytes fit in one TLS record and in the server's own pages
+        put32(&out, 8000)
+        put32(&out, 0)
+        put32(&out, 0)
+        put32(&out, 0)
+        // the database and language must exist; settings as an ODBC client has them (`ansi_nulls`,
+        // `quoted_identifier`, texts of any length)
+        out.addAll([0xe0, 0x03, if s.readOnly { 0x20 } else { 0 }, 0x10])
+        put32(&out, 0)
+        put32(&out, 0x409)
+        // the places and lengths of the texts, then the texts
+        var texts: [UInt8] = []
+        place(&out, &texts, "", false)
+        place(&out, &texts, s.user, false)
+        place(&out, &texts, s.password, true)
+        place(&out, &texts, s.appName, false)
+        place(&out, &texts, s.host(), false)
+        // the extension: a place where the place of the wished features stands
+        put16(&out, 94 + texts.count)
+        put16(&out, 4)
+        let extra = texts.count
+        put32(&texts, 0)
+        place(&out, &texts, "suraes", false)
+        place(&out, &texts, "", false)
+        place(&out, &texts, s.database, false)
+        out.addAll([0, 0, 0, 0, 0, 0])
+        for _ in 0..<3 {
+            put16(&out, 94 + texts.count)
+            put16(&out, 0)
+        }
+        put32(&out, 0)
+        set32(&texts, extra, 94 + texts.count)
+        // texts of UTF-8 collations come as they are
+        texts.addAll([0x0a, 1, 0, 0, 0, 1, 0xff])
+        out.addAll(texts)
+        set32(&out, 0, out.count)
+        out
+    }
+
+    // ---------- requests ----------
+
+    fun ready() -> Result[(), SqlServerError] {
+        if !self.link.broken.isEmpty {
+            return err(.io(self.link.broken))
+        }
+        if self.busy {
+            return err(.io("the rows of another statement are still being read; use a second client"))
+        }
+        ok(())
+    }
+
+    /// Sends a statement: as it is, or with its parameters to `sp_executesql`.
+    fun ask(sql: String, params: [Value]) -> Result[(), SqlServerError] {
+        self.ready()?
+        var body: [UInt8] = []
+        self.link.start(&body)
+        if params.isEmpty {
+            putUtf16(&body, sql)
+            return self.link.send(link.BATCH, &body)
+        }
+        put16(&body, 0xffff)
+        put16(&body, 10)
+        put16(&body, 0)
+        put16(&body, 0)
+        values.putText(&body, sql, self.collation)
+        var types: [String] = []
+        var rest: [UInt8] = []
+        for i in 0..<params.count {
+            put16(&rest, 0)
+            types.append("@p{i + 1} {values.put(&rest, params[i], self.collation)}")
+        }
+        put16(&body, 0)
+        values.putText(&body, types.join(","), self.collation)
+        body.addAll(rest)
+        self.link.send(link.RPC, &body)
+    }
+
+    // ---------- answers ----------
+
+    /// Reads an answer to its end. The rows are kept when `keep`, else they are given to `body` as they
+    /// arrive.
+    internal fun read(keep: Bool, body: (Row) -> Result[(), SqlServerError]) -> Result[Got, SqlServerError] {
+        var got = Got()
+        var start = 0
+        let r = self.tokens(keep, body, &got, &start)
+        if let err(e) = r {
+            if self.link.late {
+                self.link.late = false
+                // from the start of what was cut off
+                self.link.pos = start
+                self.stop()?
+                return err(.timeout(self.settings.timeout))
+            }
+            if let some(m) = got.error {
+                // it said why before it closed the connection
+                return err(.server(m))
+            }
+            return err(e)
+        }
+        ok(got)
+    }
+
+    fun tokens(keep: Bool, body: (Row) -> Result[(), SqlServerError], inout got: Got, inout start: Int) -> Result[(), SqlServerError] {
+        let l = self.link
+        self.lay = Layout()
+        var cells: [Int] = []
+        var count = 0
+        loop {
+            start = l.pos
+            if l.pos == l.buf.count {
+                if !keep && count > 0 {
+                    // nothing more is here yet: what came goes to its reader first
+                    self.give(&cells, &count, &got, body)?
+                }
+                if l.ended {
+                    break
+                }
+                if !keep {
+                    l.buf.truncate(0)
+                    l.pos = 0
+                    start = 0
+                }
+            }
+            let token = answer.token(l)?
+            when token {
+                .row(sparse) -> {
+                    answer.row(l, self.lay, sparse, &cells)?
+                    count += 1
+                    if !keep && l.pos > 65536 {
+                        self.give(&cells, &count, &got, body)?
+                    }
+                    continue
+                }
+                .columns -> {
+                    self.lay = answer.columns(l)?
+                }
+                .done(whole) -> {
+                    let d = answer.done(l)?
+                    if d.changed && !whole {
+                        got.affected += d.rows
+                    }
+                    if !self.lay.columns.isEmpty {
+                        if keep {
+                            got.parts.append(Part(lay: self.lay, cells: cells, count: count))
+                            cells = []
+                            count = 0
+                        } else {
+                            self.give(&cells, &count, &got, body)?
+                        }
+                        self.lay = Layout()
+                    }
+                }
+                else -> self.session(token, &got)?
+            }
+        }
+        ok(())
+    }
+
+    /// Gives the rows that came to `body`, with the bytes they are in.
+    fun give(inout cells: [Int], inout count: Int, inout got: Got, body: (Row) -> Result[(), SqlServerError]) -> Result[(), SqlServerError] {
+        if count == 0 {
+            return ok(())
+        }
+        let l = self.link
+        let data = l.buf
+        l.buf = data[l.pos:]
+        l.pos = 0
+        let t = Table(lay: self.lay, data: data, cells: cells)
+        let n = count
+        cells = []
+        count = 0
+        self.busy = true
+        defer {
+            self.busy = false
+        }
+        for i in 0..<n {
+            got.given += 1
+            if let err(e) = body(rows.rowOf(t, i)) {
+                got.refused = true
+                return err(e)
+            }
+        }
+        ok(())
+    }
+
+    /// Everything that is about the session and not about rows.
+    fun session(token: Token, inout got: Got) -> Result[(), SqlServerError] {
+        let l = self.link
+        when token {
+            .error -> {
+                let m = answer.message(l)?
+                // what follows the first one is mostly "the statement has been terminated"
+                if got.error == nil {
+                    got.error = some(m)
+                }
+            }
+            .info -> {
+                let m = answer.message(l)?
+                if let some(f) = self.listener {
+                    f(m)
+                }
+            }
+            .welcome -> {
+                let n = l.short()?
+                let b = l.take(n)?
+                self.version = "{b[n - 4]}.{b[n - 3]}.{(Int(b[n - 2]) << 8) | Int(b[n - 1])}"
+            }
+            .change -> {
+                let (what, b) = answer.change(l)?
+                when what {
+                    1 -> { self.database = utf16(b, 1, 1 + 2 * Int(b[0])) }
+                    4 -> { l.size = utf16(b, 1, 1 + 2 * Int(b[0])).parseInt().ok() ?? l.size }
+                    7 -> {
+                        if b[0] == 5 {
+                            self.collation = b[1:6]
+                        }
+                    }
+                    // a transaction begins, or joins; it is committed, rolled back, or ends
+                    8 | 11 -> { l.transaction = int64(b, 1) }
+                    9 | 10 | 12 | 17 -> { l.transaction = 0 }
+                    20 -> {
+                        // length, protocol, port, host
+                        let port = le16(b, 3)
+                        self.next = "{utf16(b, 7, 7 + 2 * le16(b, 5))}:{port}"
+                    }
+                    else -> {}
+                }
+            }
+            .other(b) -> answer.other(l, b)?
+            // rows and their ends are read by the caller
+            else -> {}
+        }
+        ok(())
+    }
+
+    /// Stops the statement that runs, and reads what it sent meanwhile.
+    fun stop() -> Result[(), SqlServerError] {
+        let l = self.link
+        l.interrupt()?
+        l.limit(10.0)
+        let r = self.untilStopped()
+        l.late = false
+        if r.isErr() {
+            return err(l.lose("the server did not stop the statement"))
+        }
+        l.limit(self.settings.timeout)
+        ok(())
+    }
+
+    fun untilStopped() -> Result[(), SqlServerError] {
+        let l = self.link
+        var cells: [Int] = []
+        var got = Got()
+        loop {
+            if l.pos == l.buf.count {
+                l.buf.truncate(0)
+                l.pos = 0
+                // the word that it stopped may come as an answer of its own
+                l.packet()?
+            }
+            let token = answer.token(l)?
+            when token {
+                .row(sparse) -> {
+                    answer.row(l, self.lay, sparse, &cells)?
+                    cells.truncate(0)
+                }
+                .columns -> { self.lay = answer.columns(l)? }
+                .done(_) -> {
+                    if (answer.done(l)?).interrupted {
+                        return ok(())
+                    }
+                }
+                else -> self.session(token, &got)?
+            }
+        }
+        ok(())
+    }
+
+    // ---------- statements ----------
+
+    /// Runs a statement, or several, with `@p1`, `@p2`, … for `params`, and returns every result with
+    /// columns, in order; without any, one that has only `affected`.
+    public fun queryAll(sql: String, params: [Value] = []) -> Result[[Rows], SqlServerError] {
+        let started = time.now()
+        let r = self.run(sql, params)
+        when r {
+            ok(all) -> self.note(sql, params.count, started, all.map { it.count }.sum() + all[0].affected, "")
+            err(e) -> self.note(sql, params.count, started, 0, e.message())
+        }
+        r
+    }
+
+    fun run(sql: String, params: [Value]) -> Result[[Rows], SqlServerError] {
+        self.ask(sql, params)?
+        let got = self.read(true, nobody)?
+        if let some(m) = got.error {
+            return err(.server(m))
+        }
+        if got.parts.isEmpty {
+            return ok([rows.rowsOf(nil, 0, got.affected)])
+        }
+        // the results share the bytes of the answer
+        let data = self.link.buf
+        self.link.buf = []
+        self.link.pos = 0
+        ok(got.parts.map { p -> rows.rowsOf(some(Table(lay: p.lay, data: data, cells: p.cells)), p.count, got.affected) })
+    }
+
+    /// Runs a statement with `@p1`, `@p2`, … for `params` and returns its rows.
+    ///
+    /// ```
+    /// let r = db.query("select id, title from book where year > @p1", [.int(2000)])?
+    /// ```
+    ///
+    /// @return the rows (of the first result, when there are several), or `err(.server(…))` when the
+    ///   server refuses the statement.
+    public fun query(sql: String, params: [Value] = []) -> Result[Rows, SqlServerError] = ok((self.queryAll(sql, params)?)[0])
+
+    /// Runs a statement and calls `body` with each row as it arrives, while the next ones are still on
+    /// their way: only a part of a big result is in memory at a time. A row may be kept after `body`
+    /// returns.
+    ///
+    /// @return the number of rows. When `body` returns an error, the server is told to stop, and that
+    ///   error is returned.
+    public fun queryEach(sql: String, params: [Value] = [], body: (Row) -> Result[(), SqlServerError]) -> Result[Int, SqlServerError] {
+        let started = time.now()
+        let r = self.stream(sql, params, body)
+        when r {
+            ok(n) -> self.note(sql, params.count, started, n, "")
+            err(e) -> self.note(sql, params.count, started, 0, e.message())
+        }
+        r
+    }
+
+    fun stream(sql: String, params: [Value], body: (Row) -> Result[(), SqlServerError]) -> Result[Int, SqlServerError] {
+        self.ask(sql, params)?
+        var got = Got()
+        var start = 0
+        when self.tokens(false, body, &got, &start) {
+            ok(_) -> {}
+            err(e) -> {
+                if got.refused {
+                    self.stop()?
+                } else if self.link.late {
+                    self.link.late = false
+                    self.link.pos = start
+                    self.stop()?
+                    return err(.timeout(self.settings.timeout))
+                }
+                return err(e)
+            }
+        }
+        if let some(m) = got.error {
+            return err(.server(m))
+        }
+        ok(got.given)
+    }
+
+    /// Runs a statement and reads its rows into values of a struct with `@derive(Record)` while they
+    /// arrive: each field from the column of its name.
+    ///
+    /// ```
+    /// @derive(Record)
+    /// struct Book {
+    ///     id: Int
+    ///     title: String
+    /// }
+    ///
+    /// let books: [Book] = db.queryAs("select id, title from book")?
+    /// ```
+    ///
+    /// @return the values, or `err(.decode(…))` when a column is missing or has another type.
+    public fun queryAs[T: record.Record](sql: String, params: [Value] = []) -> Result[[T], SqlServerError] {
+        let got = Gathered[T]()
+        self.queryEach(sql, params) { r ->
+            when T.fromRecord(r) {
+                ok(v) -> {
+                    got.items.append(v)
+                    ok(())
+                }
+                err(e) -> err(.decode(e.message()))
+            }
+        }?
+        ok(got.items)
+    }
+
+    /// Runs a statement and returns its first row, or `err(.noRows)`.
+    public fun queryRow(sql: String, params: [Value] = []) -> Result[Row, SqlServerError] {
+        let r = self.query(sql, params)?
+        when r.first() {
+            some(row) -> ok(row)
+            nil -> err(.noRows)
+        }
+    }
+
+    /// Runs a statement and returns how many rows it inserted, updated or deleted.
+    public fun execute(sql: String, params: [Value] = []) -> Result[Int, SqlServerError] =
+        ok((self.query(sql, params)?).affected)
+
+    /// Runs statements without parameters: a schema, a script. As in Microsoft's tools, a line with only
+    /// `GO` ends a part that is sent by itself, which `create view` and `create procedure` need.
+    public fun batch(sql: String) -> Result[(), SqlServerError] {
+        for part in parts(sql) {
+            self.queryAll(part)?
+        }
+        ok(())
+    }
+
+    /// Whether the server answers.
+    public fun ping() -> Result[(), SqlServerError] {
+        self.run("select 1", [])?
+        ok(())
+    }
+
+    // ---------- transactions ----------
+
+    /// Whether a transaction is open.
+    public fun inTransaction() -> Bool = self.link.transaction != 0
+
+    /// Begins a transaction; `transaction` does it and ends it.
+    public fun begin() -> Result[(), SqlServerError] = self.batch("begin transaction")
+
+    public fun commit() -> Result[(), SqlServerError] = self.batch("commit transaction")
+
+    public fun rollback() -> Result[(), SqlServerError] = self.batch("rollback transaction")
+
+    /// Runs `body` in a transaction: it commits when `body` returns `ok`, and rolls back when it returns
+    /// `err`. Inside another transaction it uses a savepoint, so that an inner failure undoes only the
+    /// inner part.
+    ///
+    /// Some errors, as a deadlock (`e.isDeadlock()`), end the whole transaction on the server: run it again.
+    ///
+    /// @return what `body` returned, or the error of the commit.
+    public fun transaction[T](body: (Client) -> Result[T, SqlServerError]) -> Result[T, SqlServerError] {
+        let inner = self.inTransaction()
+        let name = "suraes_{self.savepoints}"
+        if inner {
+            self.batch("save transaction {name}")?
+            self.savepoints += 1
+        } else {
+            self.begin()?
+        }
+        let r = body(self)
+        if inner {
+            self.savepoints -= 1
+        }
+        when r {
+            ok(v) -> {
+                if !inner {
+                    self.commit()?
+                }
+                ok(v)
+            }
+            err(e) -> {
+                // the server may have ended it already
+                if self.inTransaction() {
+                    let _ = self.batch(if inner { "rollback transaction {name}" } else { "rollback transaction" })
+                }
+                err(e)
+            }
+        }
+    }
+
+    // ---------- the rest ----------
+
+    /// Gives up a bulk load whose rows are on their way: none is inserted.
+    internal fun dropLoad() -> Result[(), SqlServerError] {
+        var end: [UInt8] = []
+        // the last packet says that what came is to be ignored
+        self.link.send(link.BULK, &end, ignore: true)?
+        self.read(false, nobody)?
+        ok(())
+    }
+
+    fun note(sql: String, params: Int, started: Double, n: Int, error: String) {
+        if let some(f) = self.logger {
+            f(QueryEvent(sql: sql, params: params, seconds: time.now() - started, rows: n, error: error))
+        }
+    }
+
+    /// Calls `f` after each statement with what ran, how long it took, and its rows or error:
+    /// `db.onQuery { e -> if e.seconds > 0.1 { print(e) } }` prints the slow ones.
+    public fun onQuery(f: (QueryEvent) -> ()) {
+        self.logger = some(f)
+    }
+
+    /// Calls `f` with what the server says beside the results: the texts of `print`, and warnings.
+    public fun onMessage(f: (ServerMessage) -> ()) {
+        self.listener = some(f)
+    }
+
+    /// The server's version, like `16.0.4335`: 16 is SQL Server 2022, 15 is 2019.
+    public fun serverVersion() -> String = self.version
+
+    /// The database in use.
+    public fun databaseName() -> String = self.database
+
+    /// Whether the connection is encrypted.
+    public fun encrypted() -> Bool = self.link.encrypted()
+
+    /// Closes the connection. Further calls fail with `.io`.
+    public fun close() {
+        if self.link.broken.isEmpty {
+            let _ = self.link.lose("the client was closed")
+        }
+    }
+}
+
+/// A result while the answer is read: where its values are in the bytes of the answer.
+internal struct Part {
+    lay: Layout
+    cells: [Int]
+    count: Int
+}
+
+/// What an answer had.
+internal struct Got {
+    parts: [Part] = []
+    internal affected: Int = 0
+    internal error: ServerMessage? = nil
+    given: Int = 0
+    /// The closure that reads the rows returned an error.
+    refused: Bool = false
+}
+
+internal fun nobody(row: Row) -> Result[(), SqlServerError] = ok(())
+
+/// A name for a statement: `quote("my table")` is `[my table]`.
+public fun quote(name: String) -> String = "[{name.replace("]", "]]")}]"
+
+/// The parts of a script: what stands between the lines that have only `GO`.
+internal fun parts(sql: String) -> [String] {
+    if !sql.lowercased().contains("go") {
+        return [sql]
+    }
+    var out: [String] = []
+    var part: [String] = []
+    for line in sql.split("\n") {
+        if line.trim().lowercased() == "go" {
+            out.append(part.join("\n"))
+            part = []
+        } else {
+            part.append(line)
+        }
+    }
+    out.append(part.join("\n"))
+    out.filter { !it.trim().isEmpty }
+}

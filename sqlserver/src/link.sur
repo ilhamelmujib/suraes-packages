@@ -1,0 +1,356 @@
+//! The connection under the client: packets, the first greeting, TLS, and reading piece by piece.
+
+import std.net
+import std.tls
+import bytes.{put16, put32, put64, le16, le32}
+import errors.{SqlServerError}
+
+internal const BATCH = 1
+internal const RPC = 3
+internal const ATTENTION = 6
+internal const BULK = 7
+const LOGIN = 16
+const PRELOGIN = 18
+
+/// How the connection is protected.
+public enum Encryption {
+    /// TLS, with the server's certificate checked: signed by a root the system trusts (or one of
+    /// `roots`), for the host's name. The default.
+    verified
+    /// The same with everything inside TLS from the first byte (TDS 8.0): SQL Server 2022, Azure SQL.
+    strict
+    /// TLS without looking at the certificate, as a server fresh from its installer or a container needs.
+    /// Somebody between the two could read along.
+    unverified
+    /// No TLS. The password goes over the network readable.
+    none
+}
+
+/// One connection, with the bytes that came and are not used yet.
+internal class Link {
+    internal conn: net.Conn
+    sec: tls.TlsConn? = nil
+    /// What came, as the network cut it.
+    raw: [UInt8] = []
+    rawPos: Int = 0
+    /// The insides of the packets, one after the other, and how far they are read.
+    internal buf: [UInt8] = []
+    internal pos: Int = 0
+    /// The answer has no more packets.
+    internal ended: Bool = true
+    /// Why the connection cannot be used any more, or "".
+    internal broken: String = ""
+    /// A read waited as long as it may.
+    internal late: Bool = false
+    /// The most bytes of a packet, with its header.
+    internal size: Int = 4096
+    /// The number of the transaction the server opened, 0 without one.
+    internal transaction: Int = 0
+    /// The next request asks the server to forget what the last user of the session set.
+    internal fresh: Bool = false
+    number: Int = 0
+
+    internal fun encrypted() -> Bool = self.sec != nil
+
+    /// Marks the connection as lost.
+    internal fun lose(why: String) -> SqlServerError {
+        if self.broken.isEmpty {
+            self.broken = why
+            self.shut()
+        }
+        SqlServerError.io(why)
+    }
+
+    /// Marks the connection as lost because of bytes that make no sense.
+    internal fun nonsense(what: String) -> SqlServerError {
+        let _ = self.lose("the server sent bytes that are not the protocol ({what})")
+        SqlServerError.protocol(what)
+    }
+
+    internal fun shut() {
+        when self.sec {
+            some(t) -> t.close()
+            nil -> self.conn.close()
+        }
+    }
+
+    internal fun limit(seconds: Double) {
+        self.conn.setTimeout(seconds)
+    }
+
+    // ---------- sending ----------
+
+    fun write(out: [UInt8]) -> Result[(), SqlServerError] {
+        if !self.broken.isEmpty {
+            return err(.io(self.broken))
+        }
+        let r = when self.sec {
+            some(t) -> t.write(out)
+            nil -> self.conn.write(out)
+        }
+        r.mapErr { e -> self.lose(e.message()) }
+    }
+
+    /// The header of a packet with `n` bytes inside.
+    fun header(inout out: [UInt8], type: Int, n: Int, last: Bool) {
+        var status = if last { 1 } else { 0 }
+        if self.fresh && (type == BATCH || type == RPC) {
+            // resets the session before the request runs
+            status |= 8
+            self.fresh = false
+        }
+        out.append(UInt8(type))
+        out.append(UInt8(status))
+        out.append(UInt8((n + 8) >> 8))
+        out.append(UInt8((n + 8) & 255))
+        out.append(0)
+        out.append(0)
+        self.number = (self.number + 1) & 255
+        out.append(UInt8(self.number))
+        out.append(0)
+    }
+
+    /// Sends `body` as packets. Without `last`, what does not fill a packet stays in `body`.
+    internal fun send(type: Int, inout body: [UInt8], last: Bool = true, ignore: Bool = false) -> Result[(), SqlServerError] {
+        let room = self.size - 8
+        var out: [UInt8] = []
+        out.reserveCapacity(body.count + 8 * (body.count / room + 1))
+        var at = 0
+        while body.count - at > room {
+            self.header(&out, type, room, false)
+            out.addAll(body[at:at + room])
+            at += room
+            if self.sec != nil {
+                // the server wants each packet to start a record of TLS, and hangs up otherwise
+                self.write(out)?
+                out.truncate(0)
+            }
+        }
+        if last {
+            self.header(&out, type, body.count - at, true)
+            if ignore {
+                out[out.count - 7] |= 2
+            }
+            out.addAll(body[at:])
+            body.truncate(0)
+            self.buf.truncate(0)
+            self.pos = 0
+            self.ended = false
+        } else {
+            body = body[at:]
+            if out.isEmpty {
+                return ok(())
+            }
+        }
+        self.write(out)
+    }
+
+    /// The headers that start each request: the transaction it belongs to.
+    internal fun start(inout body: [UInt8]) {
+        put32(&body, 22)
+        put32(&body, 18)
+        put16(&body, 2)
+        put64(&body, self.transaction)
+        put32(&body, 1)
+    }
+
+    /// Asks the server to stop what it does; it says so at the end of its answer.
+    internal fun interrupt() -> Result[(), SqlServerError] {
+        var out: [UInt8] = []
+        self.header(&out, ATTENTION, 0, true)
+        self.write(out)
+    }
+
+    // ---------- reading ----------
+
+    fun more() -> Result[(), SqlServerError] {
+        if !self.broken.isEmpty {
+            return err(.io(self.broken))
+        }
+        if self.rawPos == self.raw.count {
+            self.raw.truncate(0)
+            self.rawPos = 0
+        } else if self.rawPos > 65536 {
+            self.raw = self.raw[self.rawPos:]
+            self.rawPos = 0
+        }
+        let r = when self.sec {
+            some(t) -> t.readInto(&self.raw, max: 65536)
+            nil -> self.conn.readInto(&self.raw, max: 65536)
+        }
+        when r {
+            ok(0) -> err(self.lose("the server closed the connection"))
+            ok(_) -> ok(())
+            err(e) -> {
+                if e.message().endsWith("timed out") {
+                    // nothing is lost: the bytes can still come
+                    self.late = true
+                    return err(.io(e.message()))
+                }
+                err(self.lose(e.message()))
+            }
+        }
+    }
+
+    /// Takes the next packet and adds its inside to `buf`; its type.
+    internal fun packet() -> Result[Int, SqlServerError] {
+        while self.raw.count - self.rawPos < 8 {
+            self.more()?
+        }
+        let n = (Int(self.raw[self.rawPos + 2]) << 8) | Int(self.raw[self.rawPos + 3])
+        if n < 8 {
+            return err(self.nonsense("a packet of {n} bytes"))
+        }
+        while self.raw.count - self.rawPos < n {
+            self.more()?
+        }
+        let at = self.rawPos
+        let type = Int(self.raw[at])
+        self.ended = self.raw[at + 1] & 1 != 0
+        self.buf.addAll(self.raw[at + 8:at + n])
+        self.rawPos = at + n
+        ok(type)
+    }
+
+    /// Waits until `n` bytes can be read at `pos`.
+    internal fun need(n: Int) -> Result[(), SqlServerError] {
+        while self.buf.count - self.pos < n {
+            if self.ended {
+                return err(self.nonsense("an answer that ends too early"))
+            }
+            self.packet()?
+        }
+        ok(())
+    }
+
+    internal fun byte() -> Result[Int, SqlServerError] {
+        self.need(1)?
+        self.pos += 1
+        ok(Int(self.buf[self.pos - 1]))
+    }
+
+    internal fun short() -> Result[Int, SqlServerError] {
+        self.need(2)?
+        self.pos += 2
+        ok(le16(self.buf, self.pos - 2))
+    }
+
+    internal fun long() -> Result[Int, SqlServerError] {
+        self.need(4)?
+        self.pos += 4
+        ok(le32(self.buf, self.pos - 4))
+    }
+
+    internal fun skip(n: Int) -> Result[(), SqlServerError] {
+        self.need(n)?
+        self.pos += n
+        ok(())
+    }
+
+    internal fun take(n: Int) -> Result[[UInt8], SqlServerError] {
+        self.need(n)?
+        self.pos += n
+        ok(self.buf[self.pos - n:self.pos])
+    }
+
+    /// Whether nothing came that nobody asked for, as when the server closes a connection.
+    internal fun quiet() -> Bool {
+        if !self.broken.isEmpty {
+            return false
+        }
+        let r = when self.sec {
+            some(t) -> t.tryReadInto(&self.raw, max: 4096)
+            nil -> self.conn.tryReadInto(&self.raw, max: 4096)
+        }
+        when r {
+            ok(nil) -> true
+            _ -> {
+                let _ = self.lose("the server closed the connection")
+                false
+            }
+        }
+    }
+
+    // ---------- the start ----------
+
+    /// The first exchange, and TLS as `how` says.
+    internal fun greet(how: Encryption, config: tls.Config) -> Result[(), SqlServerError] {
+        if how == .strict {
+            self.sec = some(when tls.client(self.conn, config) {
+                ok(t) -> t
+                err(e) -> return err(.connect(e.message()))
+            })
+        }
+        // the options (number, place, length), then what they hold
+        var hello: [UInt8] = []
+        var held: [UInt8] = []
+        let wish = when how {
+            .none -> UInt8(2)
+            .strict -> UInt8(1)
+            else -> UInt8(1)
+        }
+        for (option, value) in [(0, [UInt8(16), 0, 0, 0, 0, 0]), (1, [wish]), (2, [UInt8(0)]), (3, [UInt8(0), 0, 0, 0]), (4, [UInt8(0)])] {
+            let at = 26 + held.count
+            hello.append(UInt8(option))
+            hello.append(UInt8(at >> 8))
+            hello.append(UInt8(at & 255))
+            hello.append(0)
+            hello.append(UInt8(value.count))
+            held.addAll(value)
+        }
+        hello.append(255)
+        hello.addAll(held)
+        self.send(PRELOGIN, &hello)?
+        while !self.ended {
+            self.packet()?
+        }
+        let theirs = self.wishOfServer()?
+        if how == .strict {
+            return ok(())
+        }
+        if how == .none {
+            // 1 and 3: it insists
+            if theirs == 1 || theirs == 3 {
+                return err(.connect("the server wants an encrypted connection"))
+            }
+            return ok(())
+        }
+        if theirs == 2 {
+            return err(.connect("the server has no TLS (encryption: .none connects without)"))
+        }
+        // the handshake travels inside packets, what follows does not
+        let carrier = tls.Carrier(
+            send: { records ->
+                var body = records
+                self.send(PRELOGIN, &body).mapErr { e -> Error.msg(e.message()) }
+            },
+            receive: {
+                self.buf.truncate(0)
+                self.pos = 0
+                self.packet().mapErr { e -> Error.msg(e.message()) }?
+                ok(self.buf)
+            },
+        )
+        when tls.clientOver(self.conn, config, carrier) {
+            ok(t) -> { self.sec = some(t) }
+            err(e) -> return err(.connect(e.message()))
+        }
+        ok(())
+    }
+
+    /// What the server's greeting says about encryption.
+    fun wishOfServer() -> Result[Int, SqlServerError] {
+        var at = 0
+        let d = self.buf
+        while at + 5 <= d.count && d[at] != 255 {
+            let place = (Int(d[at + 1]) << 8) | Int(d[at + 2])
+            if d[at] == 1 && place < d.count {
+                return ok(Int(d[place]))
+            }
+            at += 5
+        }
+        err(.connect("another program answered, not SQL Server"))
+    }
+
+    internal fun login(inout body: [UInt8]) -> Result[(), SqlServerError] = self.send(LOGIN, &body)
+}
