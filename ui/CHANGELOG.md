@@ -23,6 +23,9 @@
   the usual colour and nobody was told. It holds everywhere a colour is given or taken: views, `Pen`, `TextStyle`, `Palette`,
   gradients, charts, `ColorPicker`, `ColorMixer`, `Swatches`, `ui.accentColor`, `ui.roleColor`, `ui.mixColor`. Beware of a colour
   put into a text, `"{shade}"`: that is `"{shade.code}"` now.
+- **`Color.opacity`:** `bg: tint.opacity(0.22)` for a see-through shade of a colour. It works for a role, which goes on
+  following the theme (`Color.accent.opacity(0.22)`), and for a pair, in light and in dark; before, one wrote the last two
+  digits of `#rrggbbaa` by hand, which only a plain `#rrggbb` can take.
 - **A field of type `Load` starts as `.idle`** without `= .idle`.
 - **`Box` and `Circle`:** `Box(size=44, radius=12, bg="surface") [ Icon(.photo) ]` and `Circle(8, bg="danger")`, with what is
   in them in the middle, for what was a `Column` with a width, a height and half of it as its radius.
