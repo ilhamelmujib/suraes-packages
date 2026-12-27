@@ -9,10 +9,10 @@
 ## Install
 
 ```sh
-suraes add amqp               # or amqp@0.1.3
+suraes add amqp               # or amqp@0.2.0
 ```
 
-It needs suraes 0.4 or later.
+It needs suraes 0.6 or later. RabbitMQ 4.4 takes only queues that are `durable` or `exclusive`.
 
 ## Quick start
 
@@ -149,6 +149,39 @@ connection sends and do not wait.
 Direct reply-to works: consume `amq.rabbitmq.reply-to` with `autoAck=true` before publishing
 a request that names it in `replyTo`.
 
+### Staying connected
+
+A connection ends when the network or the broker does. `amqp.link` makes the next one, and
+publishes and consumes across the gap:
+
+```suraes
+let l = amqp.link(["amqp://app:secret@rabbit-1/", "amqp://app:secret@rabbit-2/"]) { ch ->
+    let _ = ch.queueDeclare("jobs", durable=true)?      // on every new connection
+    ok(())
+}?
+
+l.publish("", "jobs", job, props=Props(deliveryMode=2, messageId=id))?    // the broker has it now
+
+l.consume("jobs", prefetch=20) { d ->
+    if work(d) { Verdict.done } else { Verdict.drop }
+}?
+```
+
+- `publish` returns when the broker has confirmed the message. If the connection goes before that,
+  it is sent again on the next one, for up to `timeout` seconds (30). Nobody can know whether a
+  message arrived whose confirm was lost, so it **may come twice**: a `messageId` tells.
+- `consume` runs until the link is closed, one message at a time; start it in several tasks for more.
+  The handler answers `.done`, `.again` (it comes back at once) or `.drop` (to the dead-letter
+  exchange, if the queue has one). A message whose connection is lost before the answer comes again.
+- The first connection is made at once, and a wrong password or a failing `setup` is an error there.
+  Later ones are tried after 0.1 seconds, then longer each time, up to 10, by turns over the
+  addresses. `std.log` tells when a connection is lost and when it is back.
+- `close(grace=10.0)` lets the handlers finish the message they are at.
+- `connection()` gives the connection of the moment for everything else; its channels end with it.
+
+A `Connection` made with `amqp.connect` stays as it is: when it is lost, its channels and consumers
+end with an error.
+
 ### Sharing
 
 A `Connection` and its channels can be shared by tasks: methods, publishes and
@@ -158,8 +191,6 @@ own.
 
 ### Not supported
 
-- Reconnecting: a lost connection ends its channels and consumers with an error. Make a new
-  connection.
 - Client certificates in TLS and the `EXTERNAL` mechanism: `std.tls` has no client
   certificates yet.
 - AMQP 1.0, and RabbitMQ streams through their own protocol. Stream queues can be used over
@@ -181,11 +212,15 @@ AMQPS_URL=amqps://guest:guest@localhost:35671/ AMQP_CA=/tmp/amqp-tls/ca.pem sura
 
 - `tests/frame_test.sur` checks the codec: field tables of every type, properties, frames and
   bits.
-- `tests/live_test.sur` runs against RabbitMQ 4: publish and consume, big messages split
+- `tests/live_test.sur` runs against RabbitMQ 4 (last 4.4.2): publish and consume, big messages split
   into frames, channel errors (404, 406, and a publish to a missing exchange), exchanges and
   bindings, confirms and nacks, returned messages, prefetch with nack and redelivery,
   reject and recover, transactions, a consumer cancelled by the broker, request/reply,
   eight tasks on one channel, refused logins, and a closed connection.
+- `tests/link_test.sur` cuts the line between a link and the broker while four tasks publish and three
+  consume: all 600 messages arrive. Also a broker that is away, mistakes in the setup, a queue
+  deleted under its consumer, and closing. By hand: RabbitMQ stopped for six seconds under a
+  running link, 7,348 messages published and as many received.
 - `tests/tls_test.sur` checks TLS: certificate checks and large and many messages.
 
 The tests pass without doing anything when no broker answers.

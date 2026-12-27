@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+Needs suraes 0.6.
+
+- **`amqp.link`**: a connection that is made again when it is lost, on one of several addresses.
+  `publish` waits for the broker's confirm and sends again across the gap, `consume` goes on with
+  the next connection, and `setup` declares what the program needs on each.
+- Tested with RabbitMQ 4.4.2, which takes only queues that are `durable` or `exclusive`.
+
 ## 0.1.3
 
 - Runs on suraes 0.7 too.

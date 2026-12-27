@@ -10,7 +10,7 @@
 //! fun main() -> Result[(), Error] {
 //!     let c = amqp.connect("amqp://guest:guest@127.0.0.1:5672/")?
 //!     let ch = c.channel()?
-//!     let q = ch.queueDeclare("hello")?
+//!     let q = ch.queueDeclare("hello", durable=true)?
 //!     ch.publish("", q.name, "hi".bytes())?
 //!     let cons = ch.consume(q.name)?
 //!     let d = cons.next()?
@@ -27,11 +27,15 @@
 //! pieces, so many small messages cost few system calls. The writer sends heartbeats when the
 //! connection is quiet, and the reader finds a broker that has gone silent.
 //!
-//! Not supported: reconnecting (a lost connection ends its channels and consumers with an
-//! error: make a new one), client certificates in TLS and the `EXTERNAL` mechanism (`std.tls`
-//! has none yet), and AMQP 1.0.
+//! A lost connection ends its channels and consumers with an error; a [link] makes the next one
+//! and goes on.
+//!
+//! Not supported: client certificates in TLS and the `EXTERNAL` mechanism (`std.tls` has none
+//! yet), and AMQP 1.0.
 
+import std.crypto
 import std.fs
+import std.log as logs
 import std.net
 import std.task
 import std.task.{Mutex, Atomic}
@@ -2612,4 +2616,355 @@ fun handshake(io: Io, u: url.Uri, hb: Int, fm: Int, cm: Int, name: String, extra
         return err(AmqpError.protocol("{frame.methodName(m3)} instead of connection.open-ok"))
     }
     ok(Handshake(info=ServerInfo(properties=props, frameMax=frMax, channelMax=chMax, heartbeat=heartbeatInUse), rest=buf))
+}
+
+// ---------- a link that comes back ----------
+
+/// What becomes of a message that [Link.consume] gave to its handler.
+public enum Verdict {
+    /// It is done: the broker forgets it.
+    done
+    /// It goes back to the queue, and comes again at once, here or to another consumer.
+    again
+    /// It is refused for good: it goes to the queue's dead-letter exchange, or away when there is none.
+    drop
+}
+
+struct LinkState {
+    conn: Connection? = nil
+    publisher: AmqpChannel? = nil
+    /// seconds between two tries, and when the next one may be
+    pause: Double = 0.1
+    next: Double = 0.0
+    failed: AmqpError? = nil
+    /// whether the outage was told
+    isTold: Bool = false
+}
+
+/// A connection that is made again when it is lost. Made by [link].
+public class Link {
+    let urls: [String]
+    let name: String
+    let setup: (AmqpChannel) -> Result[(), AmqpError]
+    state: Mutex[LinkState] = Mutex(LinkState())
+    dialing: Atomic[Bool] = Atomic(false)
+    stopped: Atomic[Bool] = Atomic(false)
+    consumers: Atomic[Int] = Atomic(0)
+    made: Atomic[Int] = Atomic(0)
+
+    /// Whether there is a connection now.
+    public fun isOpen() -> Bool = self.state.with { s -> isLive(s.conn) }
+
+    /// How many connections were made so far: 1 until the first is lost.
+    public fun connections() -> Int = self.made.load()
+
+    /// The connection of now, for what a link does not do itself; waits at most `timeout`
+    /// seconds for one. Channels opened on it end with it.
+    public fun connection(timeout: Double = 30.0) -> Result[Connection, AmqpError] = self.live(time.now() + timeout)
+
+    /// Publishes a message and waits until the broker has taken it. When the connection is lost
+    /// before that, the message is sent again on the next one, for at most `timeout` seconds in all.
+    ///
+    /// Nobody can know whether a message arrived whose answer was lost, so **it may be there twice**:
+    /// give it a `messageId` if that matters.
+    ///
+    /// @return an error when the time is up, the broker refuses the message, or the exchange is not there.
+    public fun publish(exchange: String, routingKey: String, body: [UInt8], props: Props = Props(), timeout: Double = 30.0) -> Result[(), AmqpError] {
+        let deadline = time.now() + timeout
+        loop {
+            let c = self.live(deadline)?
+            let ch = when self.publisherOn(c) {
+                ok(x) -> x
+                err(e) -> {
+                    if isLost(e) && time.now() < deadline {
+                        continue
+                    }
+                    return err(e)
+                }
+            }
+            let left = (deadline - time.now()).max(0.001)
+            when ch.publishConfirmed(exchange, routingKey, body, props=props, timeout=left) {
+                ok(_) -> return ok(())
+                err(.channelClosed(_, _, _)) -> {
+                    // Somebody's message closed the channel that all share, perhaps not this one:
+                    // on a channel of its own it is clear.
+                    self.forget(ch)
+                    when self.alone(c, exchange, routingKey, body, props, deadline) {
+                        ok(_) -> return ok(())
+                        err(e) -> if !isLost(e) {
+                            return err(e)
+                        }
+                    }
+                }
+                err(e) -> {
+                    if !isLost(e) {
+                        return err(e)
+                    }
+                    self.forget(ch)
+                }
+            }
+            if time.now() >= deadline {
+                return err(AmqpError.timeout)
+            }
+        }
+    }
+
+    /// Gives each message of `queue` to `handler`, one after the other, and tells the broker what
+    /// it says. When the connection is lost it goes on with the next one; the message it was at then
+    /// comes again. Returns when the link is closed; start it in a task of its own, and more than
+    /// once for several messages at the same time.
+    ///
+    /// @param prefetch how many messages the broker sends ahead.
+    /// @return an error when the queue cannot be consumed from at the start.
+    public fun consume(queue: String, prefetch: Int = 20, args: [(String, Value)] = [], handler: (Delivery) -> Verdict) -> Result[(), AmqpError] {
+        let _ = self.consumers.add(1)
+        defer { let _ = self.consumers.add(-1) }
+        var hasBegun = false
+        while !self.stopped.load() {
+            let c = when self.live(-1.0) {
+                ok(x) -> x
+                err(_) -> break
+            }
+            let ch = when c.channel() {
+                ok(x) -> x
+                err(_) -> continue
+            }
+            // (also when this task is cancelled, which cannot use the network itself any more:
+            // the broker would keep what it sent ahead for a channel that nobody reads)
+            defer {
+                let t = task.spawnDetached { let _ = ch.close() }
+                let _ = t.join()
+            }
+            when subscribe(ch, queue, prefetch, args) {
+                ok(cons) -> {
+                    hasBegun = true
+                    self.work(cons, handler)
+                }
+                err(e) -> {
+                    if !hasBegun && !isLost(e) {
+                        return err(e)
+                    }
+                    if !isLost(e) {
+                        // the queue went away while the connection stood: make it again
+                        self.pauseFor(1.0)
+                        if let ok(fresh) = c.channel() {
+                            let _ = (self.setup)(fresh)
+                            let _ = fresh.close()
+                        }
+                    }
+                }
+            }
+        }
+        ok(())
+    }
+
+    /// Ends the link: the handlers finish the message they are at (for at most `grace` seconds), what was
+    /// sent ahead goes back to its queue, and the connection is closed.
+    public fun close(grace: Double = 10.0) {
+        self.stopped.store(true)
+        let end = time.now() + grace
+        while self.consumers.load() > 0 && time.now() < end {
+            time.sleep(0.005)
+        }
+        // (one that is just being made)
+        while self.dialing.load() {
+            time.sleep(0.005)
+        }
+        let old = self.state.with { inout s ->
+            let x = s.conn
+            s.conn = nil
+            s.publisher = nil
+            x
+        }
+        if let some(c) = old {
+            c.close()
+        }
+    }
+
+    fun work(cons: Consumer, handler: (Delivery) -> Verdict) {
+        while !self.stopped.load() {
+            when cons.next(0.25) {
+                ok(d) -> {
+                    let v = handler(d)
+                    // (an error here is a lost connection: the message comes again)
+                    let _ = when v {
+                        .done -> d.ack()
+                        .again -> d.nack(requeue=true)
+                        .drop -> d.nack(requeue=false)
+                    }
+                }
+                err(.timeout) -> {}
+                err(_) -> return
+            }
+        }
+    }
+
+    fun pauseFor(seconds: Double) {
+        let end = time.now() + seconds
+        while !self.stopped.load() && time.now() < end {
+            time.sleep(0.02)
+        }
+    }
+
+    /// The connection of now, or the next one: whoever comes first makes it, the others wait.
+    /// `deadline`: until when (negative: for ever).
+    fun live(deadline: Double) -> Result[Connection, AmqpError] {
+        loop {
+            if self.stopped.load() {
+                return err(AmqpError.closed("the link is closed"))
+            }
+            let now = self.state.with { s -> if isLive(s.conn) { s.conn } else { nil } }
+            if let some(c) = now {
+                return ok(c)
+            }
+            if self.dialing.compareSwap(false, true) {
+                defer { self.dialing.store(false) }
+                self.redial()
+                if self.isOpen() {
+                    continue
+                }
+            }
+            if deadline >= 0.0 && time.now() >= deadline {
+                return err(self.state.with { s -> s.failed } ?? AmqpError.timeout)
+            }
+            time.sleep(0.01)
+        }
+    }
+
+    /// Tries once to connect, if it is time to and nobody has.
+    fun redial() {
+        let (old, isDue) = self.state.with { inout s ->
+            if isLive(s.conn) {
+                return (nil, false)
+            }
+            let x = s.conn
+            s.conn = nil
+            s.publisher = nil
+            (x, time.now() >= s.next)
+        }
+        if let some(c) = old {
+            let why = c.closeReason()?.message() ?? "closed"
+            logs.warn().str("why", why).msg("amqp: connection lost")
+            self.state.with { inout s -> s.isTold = true }
+            c.close(timeout=0.0)
+        }
+        if !isDue {
+            return
+        }
+        when self.dial() {
+            ok(c) -> {
+                let _ = self.made.add(1)
+                let wasTold = self.state.with { inout s ->
+                    let t = s.isTold
+                    s = LinkState(conn=some(c))
+                    t
+                }
+                if wasTold {
+                    logs.info().msg("amqp: connected again")
+                }
+            }
+            err(e) -> self.state.with { inout s ->
+                s.failed = some(e)
+                // (by chance a little more or less, so that a thousand clients do not come at once)
+                s.next = time.now() + s.pause * (0.75 + Double(crypto.randomBytes(1)[0]) / 512.0)
+                s.pause = (s.pause * 2.0).min(10.0)
+            }
+        }
+    }
+
+    /// A connection to the first of the addresses that answers, set up.
+    fun dial() -> Result[Connection, AmqpError] {
+        var last = AmqpError.invalid("a link needs an address")
+        for u in self.urls {
+            when connect(u, name=self.name) {
+                ok(c) -> {
+                    when self.prepare(c) {
+                        ok(_) -> return ok(c)
+                        err(e) -> last = e
+                    }
+                    c.close(timeout=1.0)
+                }
+                err(e) -> last = e
+            }
+        }
+        err(last)
+    }
+
+    fun prepare(c: Connection) -> Result[(), AmqpError] {
+        let ch = c.channel()?
+        (self.setup)(ch)?
+        ch.close()
+    }
+
+    fun publisherOn(c: Connection) -> Result[AmqpChannel, AmqpError] {
+        let kept = self.state.with { s -> s.publisher }
+        if let some(ch) = kept {
+            if ch.isOpen() {
+                return ok(ch)
+            }
+        }
+        let ch = c.channel()?
+        ch.confirmSelect()?
+        // (another task may have been faster)
+        let (mine, spare) = self.state.with { inout s ->
+            if let some(x) = s.publisher {
+                if x.isOpen() {
+                    return (x, true)
+                }
+            }
+            s.publisher = some(ch)
+            (ch, false)
+        }
+        if spare {
+            let _ = ch.close()
+        }
+        ok(mine)
+    }
+
+    fun forget(ch: AmqpChannel) {
+        self.state.with { inout s ->
+            if let some(x) = s.publisher {
+                if x.is_same(ch) {
+                    s.publisher = nil
+                }
+            }
+        }
+    }
+
+    fun alone(c: Connection, exchange: String, routingKey: String, body: [UInt8], props: Props, deadline: Double) -> Result[(), AmqpError] {
+        let ch = c.channel()?
+        ch.confirmSelect()?
+        let r = ch.publishConfirmed(exchange, routingKey, body, props=props, timeout=(deadline - time.now()).max(0.001))
+        let _ = ch.close()
+        r
+    }
+}
+
+fun isLive(c: Connection?) -> Bool = if let some(x) = c { x.isOpen() } else { false }
+
+/// Whether the connection is at fault, not what was asked.
+fun isLost(e: AmqpError) -> Bool = when e {
+    .connect(_) | .connectionClosed(_, _) | .io(_) | .protocol(_) | .closed(_) -> true
+    else -> false
+}
+
+fun subscribe(ch: AmqpChannel, queue: String, prefetch: Int, args: [(String, Value)]) -> Result[Consumer, AmqpError] {
+    ch.qos(prefetch)?
+    ch.consume(queue, args=args)
+}
+
+/// Connects to one of `urls` (the nodes of one broker, tried in turn) and stays connected: a lost
+/// connection is made again, at first after a tenth of a second, later after up to ten.
+///
+/// `setup` declares the exchanges, queues and bindings the program needs. It runs on every new
+/// connection, before anything else, so that they are there also on a broker that was reset.
+///
+/// @param name a name for the connection, shown in RabbitMQ's management UI.
+/// @return an error when the first connection cannot be made, or `setup` fails.
+public fun link(urls: [String], name: String = "", take setup: (AmqpChannel) -> Result[(), AmqpError]) -> Result[Link, AmqpError] {
+    let l = Link(urls=urls, name=name, setup=setup)
+    let c = l.dial()?
+    l.made.store(1)
+    l.state.with { inout s -> s.conn = some(c) }
+    ok(l)
 }

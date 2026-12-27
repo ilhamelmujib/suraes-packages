@@ -1,0 +1,300 @@
+// A link that comes back, against a running broker (as live_test.sur) behind a proxy that this
+// test cuts. Without a broker every test here passes without doing anything.
+import std.crypto
+import std.net
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import frame.{Props}
+import lib.{AmqpError, Link, Verdict, connect, link}
+
+const BROKER = "127.0.0.1:35672"
+
+fun uniq() -> String = "suraes.test.{crypto.hex(crypto.randomBytes(6))}"
+
+fun hasBroker() -> Bool {
+    let ok(c) = connect("amqp://guest:guest@{BROKER}/", timeout=1.0) else { return false }
+    c.close()
+    true
+}
+
+struct Pair {
+    near: net.Conn
+    far: net.Conn
+}
+
+/// Passes bytes between a client and the broker, until it is told to cut.
+class Proxy {
+    let door: net.Listener
+    pairs: Mutex[[Pair]] = Mutex([])
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    refuses: Atomic[Bool] = Atomic(false)
+    accepted: Atomic[Int] = Atomic(0)
+
+    fun url() -> String = "amqp://guest:guest@{self.door.address}/"
+
+    fun run() {
+        loop {
+            let ok(near) = self.door.accept() else { return }
+            if self.refuses.load() {
+                near.close()
+                continue
+            }
+            let ok(far) = net.connect(BROKER) else { return }
+            let _ = self.accepted.add(1)
+            let p = Pair(near=near, far=far)
+            let a = task.spawnDetached { pass(p.near, p.far) }
+            let b = task.spawnDetached { pass(p.far, p.near) }
+            self.pairs.with { inout l -> l.append(p) }
+            self.tasks.with { inout l ->
+                l.append(a)
+                l.append(b)
+            }
+        }
+    }
+
+    fun cut() {
+        let all = self.pairs.with { inout l ->
+            let x = l
+            l = []
+            x
+        }
+        for p in all {
+            p.near.shutdown()
+            p.far.shutdown()
+        }
+    }
+
+    fun end() {
+        self.door.close()
+        self.cut()
+        let all = self.tasks.with { inout l ->
+            let x = l
+            l = []
+            x
+        }
+        for t in all {
+            t.join()
+        }
+    }
+}
+
+fun pass(from: net.Conn, to: net.Conn) {
+    loop {
+        let ok(b) = from.read() else { break }
+        if b.isEmpty || to.write(b).isErr() {
+            break
+        }
+    }
+    from.shutdown()
+    to.shutdown()
+}
+
+fun behind(run: (Proxy) -> Result[(), Error]) -> Result[(), Error] {
+    if !hasBroker() {
+        return ok(())
+    }
+    let p = Proxy(door=net.listen("127.0.0.1:0")?)
+    let t = task.spawnDetached { p.run() }
+    let r = run(p)
+    p.end()
+    t.join()
+    r
+}
+
+fun until(seconds: Double, isSo: () -> Bool) -> Bool {
+    let end = time.now() + seconds
+    while time.now() < end {
+        if isSo() {
+            return true
+        }
+        time.sleep(0.01)
+    }
+    isSo()
+}
+
+@test
+fun nothingIsLostWhenTheLineIsCut() -> Result[(), Error] {
+    behind { p ->
+        let q = uniq()
+        let l = link([p.url()]) { ch ->
+            let _ = ch.queueDeclare(q, durable=true)?
+            ok(())
+        }?
+        let got: Mutex[[String: Int]] = Mutex([:])
+        let readers = [task.spawnDetached {
+            l.consume(q, prefetch=5) { d ->
+                got.with { inout m -> m[d.text()] = (m.get(d.text()) ?? 0) + 1 }
+                Verdict.done
+            }
+        } for _ in 0..<3]
+        let writers = [task.spawnDetached {
+            for i in 0..<150 {
+                l.publish("", q, "{w}:{i}".bytes(), props=Props(deliveryMode=2)).unwrap()
+                if i % 50 == 25 && w == 0 {
+                    p.cut()
+                }
+            }
+        } for w in 0..<4]
+        for t in writers {
+            t.join()
+        }
+        assert(until(10.0) { got.with { m -> m.count } == 600 }, "{got.with { m -> m.count }}")
+        assertEq(l.connections(), 4)
+        let c = l.connection()?
+        let ch = c.channel()?
+        l.close()
+        for t in readers {
+            t.join()?
+        }
+        assert(!ch.isOpen())
+        assert(l.publish("", q, [], timeout=1.0).isErr())
+        // everything was acknowledged
+        let plain = connect("amqp://guest:guest@{BROKER}/")?
+        let left = (plain.channel()?).queueDelete(q)?
+        plain.close()
+        assertEq(left, 0)
+        ok(())
+    }
+}
+
+@test
+fun waitsForABrokerThatIsAway() -> Result[(), Error] {
+    behind { p ->
+        let q = uniq()
+        let l = link(["amqp://guest:guest@127.0.0.1:1/", p.url()]) { ch ->
+            let _ = ch.queueDeclare(q, durable=true)?
+            ok(())
+        }?
+        p.refuses.store(true)
+        p.cut()
+        assert(until(5.0) { !l.isOpen() })
+        let t0 = time.now()
+        assert(l.publish("", q, "x".bytes(), timeout=0.5).isErr())
+        assert(time.now() - t0 < 3.0)
+        let t = task.spawnDetached { l.publish("", q, "late".bytes(), timeout=20.0) }
+        time.sleep(0.3)
+        p.refuses.store(false)
+        t.join()?
+        let c = l.connection()?
+        let d = (c.channel()?).get(q)? ?? panic("nothing there")
+        assertEq(d.text(), "late")
+        let _ = (c.channel()?).queueDelete(q)?
+        l.close()
+        ok(())
+    }
+}
+
+@test
+fun mistakesAreToldAtOnce() -> Result[(), Error] {
+    if !hasBroker() {
+        return ok(())
+    }
+    let good = "amqp://guest:guest@{BROKER}/"
+    assert(link(["amqp://guest:wrong@{BROKER}/"]) { _ -> ok(()) }.isErr())
+    assert(link(["amqp://guest:guest@127.0.0.1:1/"]) { _ -> ok(()) }.isErr())
+    assert(link([]) { _ -> ok(()) }.isErr())
+    assert(link([good]) { ch ->
+        let _ = ch.queueDeclare("suraes.not.there", passive=true)?
+        ok(())
+    }.isErr())
+    let q = uniq()
+    let l = link([good]) { ch ->
+        let _ = ch.queueDeclare(q, exclusive=true)?
+        ok(())
+    }?
+    when l.consume("suraes.not.there") { _ -> Verdict.done } {
+        err(.channelClosed(404, _, _)) -> {}
+        r -> panic("{r}")
+    }
+    // one that publishes to nowhere closes the shared channel, and the others go on
+    let bad = [task.spawnDetached { l.publish("suraes.not.there", "x", "x".bytes(), timeout=5.0) } for _ in 0..<5]
+    let fine = [task.spawnDetached {
+        var n = 0
+        for _ in 0..<40 {
+            if l.publish("", q, "x".bytes(), timeout=5.0).isOk() {
+                n += 1
+            }
+        }
+        n
+    } for _ in 0..<4]
+    for t in bad {
+        when t.join() {
+            err(.channelClosed(404, _, _)) -> {}
+            r -> panic("{r}")
+        }
+    }
+    for t in fine {
+        assertEq(t.join(), 40)
+    }
+    assertEq(l.connections(), 1)
+    l.close()
+    ok(())
+}
+
+@test
+fun whatTheHandlerSays() -> Result[(), Error] {
+    if !hasBroker() {
+        return ok(())
+    }
+    let q = uniq()
+    let l = link(["amqp://guest:guest@{BROKER}/"]) { ch ->
+        let _ = ch.queueDeclare(q, durable=true)?
+        ok(())
+    }?
+    for t in ["a", "b", "c"] {
+        l.publish("", q, t.bytes())?
+    }
+    let seen: Mutex[[String]] = Mutex([])
+    let t = task.spawnDetached {
+        l.consume(q, prefetch=1) { d ->
+            seen.with { inout s -> s.append(d.text()) }
+            if d.text() == "b" { Verdict.drop } else if d.text() == "c" && !d.redelivered { Verdict.again } else { Verdict.done }
+        }
+    }
+    assert(until(5.0) { seen.with { s -> s.count } == 4 })
+    assertEq(seen.with { s -> s.join("") }, "abcc")
+    // a queue that is deleted under it is made again
+    let c = l.connection()?
+    let _ = (c.channel()?).queueDelete(q)?
+    time.sleep(0.1)
+    assert(until(8.0) { c.channel().unwrap().queueDeclare(q, passive=true).isOk() })
+    l.publish("", q, "d".bytes())?
+    assert(until(5.0) { seen.with { s -> s.count } == 5 })
+    let _ = (c.channel()?).queueDelete(q)?
+    l.close()
+    t.join()?
+    ok(())
+}
+
+@test
+fun closingFinishesTheMessage() -> Result[(), Error] {
+    if !hasBroker() {
+        return ok(())
+    }
+    let q = uniq()
+    let l = link(["amqp://guest:guest@{BROKER}/"]) { ch ->
+        let _ = ch.queueDeclare(q, durable=true)?
+        ok(())
+    }?
+    for i in 0..<5 {
+        l.publish("", q, "{i}".bytes())?
+    }
+    let started: Atomic[Int] = Atomic(0)
+    let t = task.spawnDetached {
+        l.consume(q) { _ ->
+            let _ = started.add(1)
+            time.sleep(0.4)
+            Verdict.done
+        }
+    }
+    assert(until(5.0) { started.load() == 1 })
+    l.close()
+    t.join()?
+    assertEq(started.load(), 1)
+    // the one it was at is done, the other four are back
+    let plain = connect("amqp://guest:guest@{BROKER}/")?
+    assertEq((plain.channel()?).queueDelete(q)?, 4)
+    plain.close()
+    ok(())
+}
