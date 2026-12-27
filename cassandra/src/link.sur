@@ -1,0 +1,367 @@
+//! One connection to one node. Many statements are on their way in it at once: each has a number, and a task reads the answers.
+
+import std.net
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.tls
+import bytes.{Reader, be16, be32, put16, put32, putLong, putString, set32}
+import errors.{CassandraError}
+
+internal const STARTUP = 1
+internal const QUERY = 7
+internal const PREPARE = 9
+internal const EXECUTE = 10
+internal const BATCH = 13
+const AUTH_RESPONSE = 15
+
+internal const ERROR = 0
+const READY = 2
+const AUTHENTICATE = 3
+internal const RESULT = 8
+const AUTH_CHALLENGE = 14
+const AUTH_SUCCESS = 16
+
+const HEADER = 9
+/// The most statements on their way in one connection.
+const NUMBERS = 32768
+/// The most bytes of an answer; servers stop at 256 MiB.
+const LARGEST = 1 << 29
+
+/// An answer: its kind and its bytes. A kind of -1: the connection was lost, and `why`.
+internal struct Reply {
+    internal op: Int
+    internal body: [UInt8] = []
+    internal why: String = ""
+}
+
+/// The socket and the TLS over it. The task that reads and the tasks that write take turns.
+class Wire {
+    sec: tls.TlsConn? = nil
+}
+
+/// Who waits for which number.
+class Waiting {
+    asked: [Int: Channel[Reply]] = [:]
+    free: [Int] = []
+    fresh: Int = 0
+    dead: String = ""
+}
+
+/// How to reach and enter a node.
+internal struct Door {
+    internal user: String = ""
+    internal password: String = ""
+    internal keyspace: String = ""
+    internal tls: tls.Config? = nil
+    internal connectTimeout: Double = 5.0
+}
+
+/// An open connection.
+internal class Link {
+    let conn: net.Conn
+    let secure: Bool
+    let wire: Mutex[Wire]
+    let waiting: Mutex[Waiting] = Mutex(Waiting())
+    /// What is to be written, from all tasks.
+    let out: Mutex[[UInt8]] = Mutex([])
+    /// Held by the one task that writes.
+    let turn: Mutex[Int] = Mutex(0)
+    /// When something came last, in milliseconds.
+    let heard: Atomic[Int] = Atomic(0)
+    let lost: Atomic[Bool] = Atomic(false)
+
+    internal fun isLost() -> Bool = self.lost.load()
+
+    internal fun shut() {
+        self.lost.store(true)
+        self.conn.shutdown()
+    }
+
+    /// Sends a request and waits for its answer.
+    internal fun ask(op: Int, body: [UInt8], timeout: Double) -> Result[Reply, CassandraError] {
+        let answer = Channel[Reply](capacity: 1)
+        let taken = self.waiting.with { inout w ->
+            if !w.dead.isEmpty {
+                -1
+            } else if let some(n) = w.free.removeLast() {
+                w.asked[n] = answer
+                n
+            } else if w.fresh < NUMBERS {
+                w.fresh += 1
+                w.asked[w.fresh - 1] = answer
+                w.fresh - 1
+            } else {
+                -2
+            }
+        }
+        if taken == -1 {
+            return err(.io("the connection is lost"))
+        }
+        if taken == -2 {
+            return err(.io("{NUMBERS} statements wait for this node already"))
+        }
+        let begin = now()
+        var frame: [UInt8] = []
+        frame.reserveCapacity(body.count + HEADER)
+        head(&frame, taken, op, body.count)
+        frame.addAll(body)
+        self.send(frame)
+        if let some(r) = answer.receive(timeout: timeout) {
+            return if r.op < 0 { err(.io(r.why)) } else { ok(r) }
+        }
+        // The number stays taken until the answer comes after all. When nothing at all came in this time, the node is gone.
+        if self.heard.load() < begin {
+            self.shut()
+        }
+        err(.timeout(timeout))
+    }
+
+    /// Writes a frame, together with those of other tasks that came while this one waited for its turn.
+    fun send(frame: [UInt8]) {
+        self.out.with { inout o -> o.addAll(frame) }
+        self.turn.with { inout n ->
+            let bytes = self.out.with { inout o ->
+                let all = o
+                o = []
+                all
+            }
+            if !bytes.isEmpty {
+                n += 1
+                if !self.push(bytes) {
+                    // the reading task tells everybody
+                    self.shut()
+                }
+            }
+        }
+    }
+
+    fun push(bytes: [UInt8]) -> Bool {
+        if !self.secure {
+            return self.conn.write(bytes).isOk()
+        }
+        var at = 0
+        while at < bytes.count {
+            let n = self.wire.with { inout w -> (w.sec ?? return -1).trySend(bytes, from: at).ok() ?? -1 }
+            if n < 0 {
+                return false
+            }
+            at += n
+            if at < bytes.count && !self.conn.wait(read: false, write: true).isOk() {
+                return false
+            }
+        }
+        true
+    }
+
+    /// The task that reads until the connection ends.
+    fun listen() {
+        let why = self.answers()
+        self.lost.store(true)
+        let left = self.waiting.with { inout w ->
+            w.dead = why
+            let all = w.asked
+            w.asked = [:]
+            all
+        }
+        for (_, c) in left {
+            c.trySend(Reply(op: -1, why: why))
+        }
+        self.wire.with { inout w ->
+            when w.sec {
+                some(t) -> t.close()
+                nil -> self.conn.close()
+            }
+        }
+    }
+
+    fun answers() -> String {
+        var buf: [UInt8] = []
+        var pos = 0
+        loop {
+            while buf.count - pos >= HEADER {
+                let size = be32(buf, pos + 5)
+                if Int(buf[pos]) != 0x84 || size < 0 || size > LARGEST {
+                    return "the node sent bytes that are not the protocol"
+                }
+                if buf.count - pos < HEADER + size {
+                    break
+                }
+                let number = be16(buf, pos + 2)
+                let flags = Int(buf[pos + 1])
+                let body = buf[pos + HEADER:pos + HEADER + size]
+                let op = Int(buf[pos + 4])
+                pos += HEADER + size
+                let who = self.waiting.with { inout w ->
+                    let c = w.asked.remove(number)
+                    if c != nil {
+                        w.free.append(number)
+                    }
+                    c
+                }
+                if let some(c) = who {
+                    when bare(body, flags) {
+                        ok(b) -> c.trySend(Reply(op: op, body: b))
+                        err(e) -> return e.message()
+                    }
+                }
+            }
+            if pos == buf.count {
+                buf.truncate(0)
+                pos = 0
+            } else if pos > 0 {
+                buf = buf[pos:]
+                pos = 0
+            }
+            if self.secure {
+                let got = self.wire.with { inout w -> when w.sec {
+                    some(t) -> t.tryReadInto(&buf, max: 65536)
+                    nil -> ok(some(0))
+                } }
+                when got {
+                    ok(some(0)) -> return "the node closed the connection"
+                    ok(some(_)) -> {}
+                    ok(nil) -> {
+                        if let err(e) = self.conn.wait(read: true) {
+                            return e.message()
+                        }
+                        continue
+                    }
+                    err(e) -> return e.message()
+                }
+            } else {
+                when self.conn.readInto(&buf, max: 65536) {
+                    ok(0) -> return "the node closed the connection"
+                    ok(_) -> {}
+                    err(e) -> return e.message()
+                }
+            }
+            self.heard.store(now())
+        }
+        ""
+    }
+}
+
+internal fun now() -> Int = Int(time.now() * 1000.0)
+
+fun head(inout out: [UInt8], number: Int, op: Int, size: Int) {
+    out.append(4)
+    out.append(0)
+    put16(&out, number)
+    out.append(UInt8(op))
+    put32(&out, size)
+}
+
+/// The body without what the flags put before it: a trace id, warnings, a payload.
+fun bare(body: [UInt8], flags: Int) -> Result[[UInt8], CassandraError] {
+    if flags & 0x0e == 0 {
+        return ok(body)
+    }
+    var r = Reader(data: body)
+    if flags & 2 != 0 {
+        r.need(16)?
+        r.pos += 16
+    }
+    if flags & 8 != 0 {
+        for _ in 0..<r.half()? {
+            r.string()?
+        }
+    }
+    if flags & 4 != 0 {
+        for _ in 0..<r.half()? {
+            r.string()?
+            r.span()?
+        }
+    }
+    ok(body[r.pos:])
+}
+
+/// What an ERROR says: its code and text, and where its details start.
+internal fun refused(body: [UInt8]) -> (Int, String, Int) {
+    var r = Reader(data: body)
+    let code = r.long().ok() ?? 0
+    let text = r.string().ok() ?? ""
+    (code, text, r.pos)
+}
+
+/// Opens a connection to `addr`, and enters.
+internal fun open(addr: String, door: Door) -> Result[Link, CassandraError] {
+    let conn = net.connect(addr, timeout: door.connectTimeout).mapErr { e -> CassandraError.connect("{addr}: {e.message()}") }?
+    conn.setTimeout(door.connectTimeout)
+    let wire = Wire()
+    if let some(c) = door.tls {
+        var config = c
+        if config.serverName.isEmpty {
+            config.serverName = hostOf(addr)
+        }
+        wire.sec = some(tls.client(conn, config).mapErr { e -> CassandraError.connect("{addr}: {e.message()}") }?)
+    }
+    conn.setTimeout(0.0)
+    let l = Link(conn: conn, secure: door.tls != nil, wire: Mutex(wire))
+    task.spawnDetached { l.listen() }
+    when enter(l, addr, door) {
+        ok(_) -> ok(l)
+        err(e) -> {
+            l.shut()
+            err(e)
+        }
+    }
+}
+
+internal fun hostOf(addr: String) -> String {
+    let parts = addr.split(":")
+    if parts.count < 2 {
+        return addr
+    }
+    let host = parts[:parts.count - 1].join(":")
+    if host.startsWith("[") && host.endsWith("]") { host[1:host.count - 1] } else { host }
+}
+
+fun enter(l: Link, addr: String, door: Door) -> Result[(), CassandraError] {
+    var body: [UInt8] = []
+    let options = [("CQL_VERSION", "3.0.0"), ("DRIVER_NAME", "suraes cassandra"), ("DRIVER_VERSION", "0.1.0")]
+    put16(&body, options.count)
+    for (k, v) in options {
+        putString(&body, k)
+        putString(&body, v)
+    }
+    let quiet = { e: CassandraError -> when e {
+        .io(m) -> CassandraError.connect("{addr}: {m}")
+        .timeout(s) -> CassandraError.connect("{addr}: no answer within {s} s")
+        else -> e
+    } }
+    var r = l.ask(STARTUP, body, door.connectTimeout).mapErr(quiet)?
+    var turns = 0
+    while r.op == AUTHENTICATE || r.op == AUTH_CHALLENGE {
+        if door.user.isEmpty {
+            return err(.auth("{addr} wants a user and a password"))
+        }
+        turns += 1
+        if turns > 3 {
+            return err(.auth("{addr} wants another kind of login"))
+        }
+        // SASL PLAIN
+        let secret = "\0{door.user}\0{door.password}"
+        body = []
+        putLong(&body, secret)
+        r = l.ask(AUTH_RESPONSE, body, door.connectTimeout).mapErr(quiet)?
+    }
+    if r.op == ERROR {
+        let (code, text, _) = refused(r.body)
+        return err(if code == 0x0100 { .auth(text) } else { .connect("{addr}: {text}") })
+    }
+    if r.op != READY && r.op != AUTH_SUCCESS {
+        return err(.connect("{addr}: this is not Cassandra"))
+    }
+    if !door.keyspace.isEmpty {
+        body = []
+        putLong(&body, "use \"{door.keyspace.replace("\"", "\"\"")}\"")
+        body.addAll([0, 1, 0])
+        r = l.ask(QUERY, body, door.connectTimeout).mapErr(quiet)?
+        if r.op == ERROR {
+            let (code, text, _) = refused(r.body)
+            return err(.server(code, text))
+        }
+    }
+    ok(())
+}

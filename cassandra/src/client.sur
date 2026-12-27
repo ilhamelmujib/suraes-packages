@@ -1,0 +1,902 @@
+//! The client: which node a statement goes to, and what happens when a node does not answer.
+
+import std.fs
+import std.random.{Rng}
+import std.record
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.tls
+import std.uuid
+import std.uuid.{Uuid}
+import std.x509
+import bytes.{Reader, put16, put32, put64, putLong}
+import errors.{CassandraError}
+import link
+import link.{BATCH, Door, ERROR, EXECUTE, Link, PREPARE, QUERY, RESULT, Reply}
+import ring
+import ring.{Ring}
+import rows
+import rows.{Row, Rows, Table}
+import types
+import types.{CqlType, Value}
+
+/// How many copies of the data must have answered.
+public enum Consistency {
+    any, one, two, three, quorum, all
+    /// More than half of the copies in the datacenter of the client. The default.
+    localQuorum
+    eachQuorum
+    /// Of a statement with `if`, and to read what such a statement has not finished writing.
+    serial
+    localSerial
+    localOne
+
+    fun code() -> Int = when self {
+        .any -> 0
+        .one -> 1
+        .two -> 2
+        .three -> 3
+        .quorum -> 4
+        .all -> 5
+        .localQuorum -> 6
+        .eachQuorum -> 7
+        .serial -> 8
+        .localSerial -> 9
+        .localOne -> 10
+    }
+}
+
+/// How the connections are protected.
+public enum Encryption {
+    /// No TLS. The password goes over the network readable.
+    none
+    /// TLS, with the certificate of each node checked: signed by a root the system trusts (or one of `roots`), for its address or
+    /// `serverName`.
+    verified
+    /// TLS without looking at the certificates. Somebody between the two could read along.
+    unverified
+}
+
+/// What a batch promises.
+public enum BatchKind {
+    /// All of its statements take effect in the end, or none.
+    logged
+    /// No promise when it has several partitions; cheaper.
+    unlogged
+    /// For counters.
+    counter
+}
+
+/// A node of the cluster, as the client sees it.
+public struct NodeInfo {
+    public address: String
+    public datacenter: String
+    /// Whether there is a connection to it now.
+    public connected: Bool
+}
+
+/// One node.
+class Node {
+    let addr: String
+    let datacenter: String
+    let links: [Mutex[Link?]]
+    /// Held while connecting, one for each of `links`, which are only held for a moment.
+    let doors: [Mutex[Int]]
+    let turn: Atomic[Int] = Atomic(0)
+    /// It is not tried again before this moment, in milliseconds.
+    let after: Atomic[Int] = Atomic(0)
+    let misses: Atomic[Int] = Atomic(0)
+    let dialing: Atomic[Bool] = Atomic(false)
+    /// The last list of the cluster did not have it.
+    let missing: Atomic[Bool] = Atomic(false)
+
+    fun live() -> Bool = self.links.any { l -> l.with { x -> when x {
+        some(k) -> !k.isLost()
+        nil -> false
+    } } }
+
+    fun shut() {
+        for l in self.links {
+            l.with { inout x ->
+                x?.shut()
+                x = nil
+            }
+        }
+    }
+}
+
+/// What is known of the cluster.
+struct Cluster {
+    nodes: [Node] = []
+    ring: Ring = Ring()
+    datacenter: String = ""
+}
+
+/// A statement the cluster has read.
+class Prepared {
+    let id: [UInt8]
+    let names: [String]
+    let params: [CqlType]
+    /// Which parameters are the partition key.
+    let key: [Int]
+}
+
+/// Connects to a cluster of Cassandra or ScyllaDB. The other nodes are found through the first one that answers.
+///
+/// @param hosts one or several nodes, `host:port`, separated by commas; without a port it is 9042
+/// @param keyspace the keyspace of tables written without one
+/// @param datacenter only its nodes are asked; empty: the one of the node that answers first
+/// @param consistency for every statement that says nothing else
+/// @param timeout the most seconds to wait for an answer
+/// @param connections how many connections to each node. One carries thousands of statements at once; ScyllaDB can use several
+/// @param roots a PEM file with the certificates to trust instead of the system's
+/// @param serverName the name in the certificates of the nodes, when it is not their address
+/// @param translate for nodes that say addresses which cannot be reached from here: gets `host:port`, returns the one to use.
+///   The port is the one in `hosts` when the cluster does not say it
+public fun connect(hosts: String = "127.0.0.1:9042", user: String = "", password: String = "", keyspace: String = "", datacenter: String = "",
+    consistency: Consistency = .localQuorum, timeout: Double = 12.0, connectTimeout: Double = 5.0, connections: Int = 1, encryption: Encryption = .none,
+    roots: String = "", serverName: String = "", translate: ((String) -> String)? = nil) -> Result[Client, CassandraError] {
+    if connections < 1 || connections > 64 {
+        return err(.invalid("connections is from 1 to 64"))
+    }
+    if timeout <= 0.0 || connectTimeout <= 0.0 {
+        return err(.invalid("a timeout is more than 0"))
+    }
+    let config = when encryption {
+        .none -> nil
+        .verified -> some(tls.Config(serverName: serverName, roots: rootsOf(roots)?))
+        .unverified -> some(tls.Config(serverName: serverName, verifyChain: false, verifyName: false))
+    }
+    let door = Door(user: user, password: password, keyspace: keyspace, tls: config, connectTimeout: connectTimeout)
+    let c = Client(door: door, hosts: hosts.split(",").map { withPort(it.trim()) }.filter { it != "" }, wanted: datacenter, consistency: consistency, timeout: timeout,
+        connections: connections, translate: translate)
+    c.enter()?
+    ok(c)
+}
+
+fun rootsOf(file: String) -> Result[[x509.Cert], CassandraError] {
+    if file.isEmpty {
+        return ok([])
+    }
+    let text = fs.readText(file).mapErr { e -> CassandraError.connect("{file}: {e.message()}") }?
+    let list = x509.parsePem(text)
+    if list.isEmpty { err(.connect("{file} has no certificates in it")) } else { ok(list) }
+}
+
+fun withPort(host: String) -> String {
+    let n = host.split(":").count
+    if host.isEmpty || n == 2 || host.contains("]:") {
+        return host
+    }
+    if n > 2 && !host.startsWith("[") { "[{host}]:9042" } else { "{host}:9042" }
+}
+
+/// A new `timeuuid`: it carries the moment, to the microsecond, so rows sorted by it are sorted by time. As text it is a `Value`:
+/// `.text(id.toString())`.
+public fun timeUuid() -> Uuid {
+    // units of 100 nanoseconds since 1582; the other half is random, so two of the same moment differ
+    let t = Int(time.now() * 1000000.0) * 10 + 0x01b21dd213814000
+    let (_, random) = uuid.v4().words()
+    uuid.fromWords((t & 0xffffffff) << 32 | ((t >> 32) & 0xffff) << 16 | 0x1000 | (t >> 48) & 0x0fff, random | 0x0000010000000000)
+}
+
+/// A client of a cluster. Share one by all tasks of a program: it keeps a connection to each node, and any number of statements can be
+/// on their way at once.
+public class Client {
+    let door: Door
+    let hosts: [String]
+    let wanted: String
+    let consistency: Consistency
+    let timeout: Double
+    let connections: Int
+    let translate: ((String) -> String)?
+    let map: Mutex[Cluster] = Mutex(Cluster())
+    let prepared: Mutex[[String: Prepared]] = Mutex([:])
+    let turn: Atomic[Int] = Atomic(0)
+    let looked: Atomic[Int] = Atomic(0)
+    let looking: Atomic[Bool] = Atomic(false)
+    let over: Atomic[Bool] = Atomic(false)
+
+    // ---------- the cluster ----------
+
+    fun newNode(addr: String, datacenter: String) -> Node = Node(addr: addr, datacenter: datacenter, links: [for _ in 0..<self.connections { Mutex(nil) }],
+        doors: [for _ in 0..<self.connections { Mutex(0) }])
+
+    /// The first connection, and what its node knows of the others.
+    fun enter() -> Result[(), CassandraError] {
+        if self.hosts.isEmpty {
+            return err(.invalid("hosts is empty"))
+        }
+        var last = CassandraError.connect("no node")
+        for h in self.hosts {
+            let first = when link.open(h, self.door) {
+                ok(l) -> l
+                err(e) -> {
+                    when e {
+                        .auth(_) | .server(_, _) -> return err(e)
+                        else -> {}
+                    }
+                    last = e
+                    continue
+                }
+            }
+            when self.learn(first, h) {
+                ok(_) -> {
+                    // (the first list is read again after five seconds)
+                    self.looked.store(link.now() - 55000)
+                    // the others are connected while the program goes on
+                    for n in self.map.get().nodes {
+                        self.wake(n)
+                    }
+                    return ok(())
+                }
+                err(e) -> {
+                    first.shut()
+                    last = e
+                }
+            }
+        }
+        err(last)
+    }
+
+    /// Asks a node who is in the cluster. `at` is the address it was reached under.
+    fun learn(l: Link, at: String) -> Result[(), CassandraError] {
+        let me = self.system(l, "select data_center, tokens from system.local")?
+        let mine = me.first() ?? return err(.protocol("system.local is empty"))
+        let home = mine.text("data_center")?
+        var found = [(at, home, tokensOf(mine))]
+        let port = self.hosts[0].split(":").last() ?? "9042"
+        // (Cassandra from 4.0 on, with the ports of the nodes; and all others)
+        let peers = when self.system(l, "select native_address as a, native_port as p, peer, data_center, tokens from system.peers_v2") {
+            ok(r) -> r
+            err(_) -> self.system(l, "select rpc_address as a, peer, data_center, tokens from system.peers")?
+        }
+        for r in peers.rows() {
+            // a node that is just coming or going has no tokens or datacenter yet
+            if r.isNull("tokens")? || r.isNull("data_center")? {
+                continue
+            }
+            var host = if r.isNull("a")? { "0.0.0.0" } else { r.text("a")? }
+            if host == "0.0.0.0" || host == "::" {
+                host = r.text("peer")?
+            }
+            let p = if r.columns().contains("p") && !r.isNull("p")? { r.text("p")? } else { port }
+            let said = if host.contains(":") { "[{host}]:{p}" } else { "{host}:{p}" }
+            let addr = when self.translate {
+                some(f) -> f(said)
+                nil -> said
+            }
+            found.append((addr, r.text("data_center")?, tokensOf(r)))
+        }
+        let before = self.map.get()
+        let dc = if !self.wanted.isEmpty { self.wanted } else if !before.datacenter.isEmpty { before.datacenter } else { home }
+        if !found.any { it.1 == dc } {
+            return err(.connect("no node in the datacenter {dc}; there is {Set(found.map { it.1 }).toList().sorted().join(", ")}"))
+        }
+        var nodes: [Node] = []
+        var tokens: [[Int]] = []
+        for (addr, place, t) in found {
+            if place != dc || nodes.any { it.addr == addr } {
+                continue
+            }
+            nodes.append(before.nodes.find { it.addr == addr } ?? self.newNode(addr, place))
+            tokens.append(t)
+        }
+        for n in nodes {
+            if n.addr == at {
+                n.links[0].with { inout x -> if x == nil {
+                    x = some(l)
+                } }
+            }
+        }
+        // While nodes come and go, a list may lack one that is well. It is let go when the next list lacks it too.
+        for n in nodes {
+            n.missing.store(false)
+        }
+        var left: [Node] = []
+        for n in before.nodes {
+            if !nodes.any { it.addr == n.addr } {
+                left.append(n)
+            }
+        }
+        for n in left {
+            if n.missing.load() {
+                n.shut()
+            } else {
+                n.missing.store(true)
+                nodes.append(n)
+                tokens.append([])
+            }
+        }
+        self.map.with { inout m -> m = Cluster(nodes: nodes, ring: ring.ringOf(tokens), datacenter: dc) }
+        ok(())
+    }
+
+    fun system(l: Link, cql: String) -> Result[Rows, CassandraError] {
+        var body: [UInt8] = []
+        putLong(&body, cql)
+        body.addAll([0, 1, 0])
+        when answerOf(l.ask(QUERY, body, self.door.connectTimeout)?)? {
+            .rows(t, n, next) -> ok(gathered(t, n, next))
+            _ -> err(.protocol("no rows"))
+        }
+    }
+
+    /// Connects to a node in the background, unless somebody does or it is too early.
+    fun wake(n: Node) {
+        if self.over.load() || n.after.load() > link.now() || !n.dialing.compareSwap(false, true) {
+            return
+        }
+        task.spawnDetached {
+            for i in 0..<n.links.count {
+                if !self.linkAt(n, i).isOk() {
+                    break
+                }
+            }
+            n.dialing.store(false)
+        }
+    }
+
+    /// The connection `i` to a node, made when there is none.
+    fun linkAt(n: Node, i: Int) -> Result[Link, CassandraError] {
+        if let some(l) = usable(n, i) {
+            return ok(l)
+        }
+        n.doors[i].with { _ ->
+            // somebody else may have made it meanwhile
+            if let some(l) = usable(n, i) {
+                return ok(l)
+            }
+            if self.over.load() {
+                return err(.closed)
+            }
+            when link.open(n.addr, self.door) {
+                ok(l) -> {
+                    n.misses.store(0)
+                    n.after.store(0)
+                    n.links[i].with { inout x -> x = some(l) }
+                    if self.over.load() {
+                        // closed while this was going on
+                        l.shut()
+                        return err(.closed)
+                    }
+                    ok(l)
+                }
+                err(e) -> {
+                    // half a second at first, up to half a minute
+                    let k = n.misses.add(1)
+                    n.after.store(link.now() + (500 << k.min(6)).min(30000))
+                    err(e)
+                }
+            }
+        }
+    }
+
+    /// A connection to a node that is there already, or a new one.
+    fun linkOf(n: Node) -> Result[Link, CassandraError] {
+        let count = n.links.count
+        let start = n.turn.add(1)
+        if count > 1 {
+            for k in 0..<count {
+                if let some(l) = usable(n, (start + k) % count) {
+                    return ok(l)
+                }
+            }
+        }
+        self.linkAt(n, start % count)
+    }
+
+    /// The nodes to try, the best first: those that hold the row, then the others in turn, then those without a connection.
+    fun order(key: [UInt8]?) -> [Node] {
+        let m = self.map.get()
+        let count = m.nodes.count
+        var all: [Node] = []
+        if let some(k) = key {
+            for i in m.ring.from(ring.token(k), 3) {
+                all.append(m.nodes[i])
+            }
+        }
+        let start = self.turn.add(1)
+        for i in 0..<count {
+            let n = m.nodes[(start + i) % count]
+            if !all.any { it.addr == n.addr } {
+                all.append(n)
+            }
+        }
+        let up = all.filter { it.live() }
+        let down = all.filter { !it.live() }
+        for n in down {
+            self.wake(n)
+        }
+        if link.now() - self.looked.load() > 60000 {
+            self.look()
+        }
+        up + down
+    }
+
+    /// The address of the node a row with this partition key is asked of first.
+    internal fun placeOf(key: [UInt8]) -> String = self.order(some(key))[0].addr
+
+    /// Asks again who is in the cluster, in the background.
+    fun look() {
+        if self.over.load() || !self.looking.compareSwap(false, true) {
+            return
+        }
+        self.looked.store(link.now())
+        task.spawnDetached {
+            for n in self.map.get().nodes {
+                if n.live() {
+                    if let ok(l) = self.linkOf(n) {
+                        if self.learn(l, n.addr).isOk() {
+                            break
+                        }
+                    }
+                }
+            }
+            self.looking.store(false)
+        }
+    }
+
+    /// The nodes of the client's datacenter.
+    public fun nodes() -> [NodeInfo] = self.map.get().nodes.map { n -> NodeInfo(address: n.addr, datacenter: n.datacenter, connected: n.live()) }
+
+    /// Ends all connections. Statements on their way fail.
+    public fun close() {
+        self.over.store(true)
+        for n in self.map.get().nodes {
+            n.shut()
+        }
+    }
+
+    // ---------- statements ----------
+
+    /// Sends a request to the best node, and to the next ones when that is safe.
+    ///
+    /// @param make the request for a connection; it may prepare statements there
+    /// @param again whether the statement may run twice
+    fun run(key: [UInt8]?, again: Bool, make: (Link) -> Result[(Int, [UInt8]), CassandraError], forget: () -> ()) -> Result[Answer, CassandraError] {
+        if self.over.load() {
+            return err(.closed)
+        }
+        var last = CassandraError.connect("no node can be reached")
+        var tried = 0
+        for n in self.order(key) {
+            if tried == 5 {
+                break
+            }
+            tried += 1
+            let l = when self.linkOf(n) {
+                ok(l) -> l
+                err(e) -> {
+                    last = e
+                    continue
+                }
+            }
+            var here = 0
+            while here < 3 {
+                here += 1
+                let (op, body) = when make(l) {
+                    ok(x) -> x
+                    err(e) -> {
+                        // preparing changes nothing: the next node can do it
+                        if isBroken(e) {
+                            last = e
+                            break
+                        }
+                        return err(e)
+                    }
+                }
+                let r = when l.ask(op, body, self.timeout) {
+                    ok(r) -> r
+                    err(e) -> {
+                        if l.isLost() {
+                            self.look()
+                        }
+                        if !again {
+                            return err(e)
+                        }
+                        last = e
+                        break
+                    }
+                }
+                if r.op != ERROR {
+                    return answerOf(r)
+                }
+                let (code, text, at) = link.refused(r.body)
+                last = .server(code, text)
+                when code {
+                    // this node does not know the statement (any more)
+                    0x2500 -> forget()
+                    // it is just starting
+                    0x1002 -> break
+                    // nothing was done; another node may see more of the others
+                    0x1000 -> {
+                        if tried >= 2 {
+                            return err(last)
+                        }
+                        break
+                    }
+                    // enough copies answered, only not the one with the data
+                    0x1200 -> if !again || here >= 2 || !nearly(r.body, at) {
+                        return err(last)
+                    }
+                    0x0000 | 0x1001 | 0x1003 -> {
+                        if !again {
+                            return err(last)
+                        }
+                        break
+                    }
+                    _ -> return err(last)
+                }
+            }
+        }
+        err(last)
+    }
+
+    /// The statement as the cluster has read it: known already, or prepared through this connection.
+    fun prepare(l: Link, cql: String) -> Result[Prepared, CassandraError] {
+        if let some(p) = self.prepared.with { m -> m.get(cql) } {
+            return ok(p)
+        }
+        var body: [UInt8] = []
+        putLong(&body, cql)
+        let r = l.ask(PREPARE, body, self.timeout)?
+        if r.op == ERROR {
+            let (code, text, _) = link.refused(r.body)
+            return err(.server(code, text))
+        }
+        var d = Reader(data: r.body)
+        if r.op != RESULT || d.long()? != 4 {
+            return err(.protocol("no answer to a statement to prepare"))
+        }
+        let id = d.shortBytes()?
+        let t = Table()
+        var key: [Int] = []
+        rows.head(&d, t, true, &key)?
+        let p = Prepared(id: id, names: t.columns, params: t.types, key: key)
+        self.prepared.with { inout m ->
+            // a program that writes values into its statements would fill the memory
+            if m.count >= 5000 {
+                m = [:]
+            }
+            m[cql] = p
+        }
+        ok(p)
+    }
+
+    /// The id of a statement, and the values in the form of its columns.
+    fun bound(l: Link, cql: String, params: [Value]) -> Result[([UInt8], [UInt8]), CassandraError] {
+        let known = self.prepared.with { m -> m.get(cql) }
+        if let some(p) = known {
+            var body: [UInt8] = []
+            if putParams(&body, p, params, cql).isOk() {
+                return ok((p.id, body))
+            }
+            // the table may have changed since: the statement is prepared again before this is an error
+            self.prepared.with { inout m -> m.remove(cql) }
+        }
+        let p = self.prepare(l, cql)?
+        var body: [UInt8] = []
+        putParams(&body, p, params, cql)?
+        ok((p.id, body))
+    }
+
+    fun ask(cql: String, params: [Value], how: How) -> Result[Answer, CassandraError] {
+        let again = how.again || isRead(cql)
+        if params.isEmpty {
+            return self.run(nil, again, { _ ->
+                var body: [UInt8] = []
+                putLong(&body, cql)
+                put16(&body, how.level(self.consistency))
+                how.write(&body, 0)
+                ok((QUERY, body))
+            }, { () })
+        }
+        // where the row is can be told once the statement is known
+        let key = when self.prepared.with { m -> m.get(cql) } {
+            some(p) -> keyOf(p, params)
+            nil -> nil
+        }
+        self.run(key, again, { l ->
+            let (id, values) = self.bound(l, cql, params)?
+            var body: [UInt8] = []
+            put16(&body, id.count)
+            body.addAll(id)
+            put16(&body, how.level(self.consistency))
+            how.write(&body, 1)
+            body.addAll(values)
+            how.rest(&body)
+            ok((EXECUTE, body))
+        }, { self.prepared.with { inout m -> m.remove(cql) } })
+    }
+
+    /// Runs a statement and returns all of its rows, page after page. For more rows than fit into memory there are `each` and `page`.
+    ///
+    /// ```
+    /// let r = db.query("select title, year from book where author = ?", [.text("Pramoedya")])?
+    /// for b in r.rows() {
+    ///     print("{b.text("title")?} ({b.int("year")?})")
+    /// }
+    /// ```
+    ///
+    /// @param params a value for each `?`
+    /// @param pageSize how many rows come at a time
+    public fun query(cql: String, params: [Value] = [], consistency: Consistency? = nil, pageSize: Int = 5000) -> Result[Rows, CassandraError] {
+        var all = Rows()
+        var from: [UInt8] = []
+        loop {
+            when self.ask(cql, params, How(consistency: consistency, size: pageSize, from: from))? {
+                .rows(t, n, next) -> {
+                    all.add(t, n)
+                    if next.isEmpty {
+                        return ok(all)
+                    }
+                    from = next
+                }
+                .done -> return ok(all)
+            }
+        }
+    }
+
+    /// One page of the rows. `Rows.next` is where the following one starts; it can go to a browser and come back, as it is no secret
+    /// but also no proof: do not let others choose it for a statement that shows more than they may see.
+    ///
+    /// @param from `Rows.next` of the page before, of the same statement with the same values
+    public fun page(cql: String, params: [Value] = [], size: Int = 100, from: [UInt8] = [], consistency: Consistency? = nil) -> Result[Rows, CassandraError] =
+        when self.ask(cql, params, How(consistency: consistency, size: size, from: from))? {
+        .rows(t, n, next) -> ok(gathered(t, n, next))
+        .done -> ok(Rows())
+    }
+
+    /// Gives each row to `body`, page after page: how many there were. Return an error from `body` to stop.
+    public fun each(cql: String, params: [Value] = [], consistency: Consistency? = nil, pageSize: Int = 5000, body: (Row) -> Result[(), Error]) -> Result[Int, Error] {
+        var from: [UInt8] = []
+        var count = 0
+        loop {
+            let r = self.page(cql, params, size: pageSize, from: from, consistency: consistency)?
+            for i in 0..<r.count {
+                body(r.row(i))?
+            }
+            count += r.count
+            if r.next.isEmpty {
+                return ok(count)
+            }
+            from = r.next
+        }
+    }
+
+    /// The first row, or `err(.noRows)`.
+    public fun queryRow(cql: String, params: [Value] = [], consistency: Consistency? = nil) -> Result[Row, CassandraError] =
+        (self.page(cql, params, size: 1, consistency: consistency)?).first().okOr(CassandraError.noRows)
+
+    /// The rows as values of a struct with `@derive(Record)`: each field from the column of its name. A field can be a list (of a
+    /// `list`, `set` or `vector`), another such struct (of a user-defined type), or a list of structs with `key` and `value` (of a
+    /// `map`). A `timestamp` fills an `Int` with milliseconds, a `Double` with seconds, and a `String`.
+    public fun queryAs[T: record.Record](cql: String, params: [Value] = [], consistency: Consistency? = nil) -> Result[[T], CassandraError] =
+        (self.query(cql, params, consistency: consistency)?).records()
+
+    /// Runs a statement that returns no rows: whether it was applied, which is false only for one with `if` whose condition did not
+    /// hold. To see the values that were in the way, use `query`: they are in its row.
+    ///
+    /// @param idempotent whether it may run twice without harm: `set a = ?` may, `set n = n + 1` or adding to a list may not. Then it goes
+    ///   to another node when one fails while it is on its way
+    public fun execute(cql: String, params: [Value] = [], consistency: Consistency? = nil, idempotent: Bool = false) -> Result[Bool, CassandraError] =
+        applied(self.ask(cql, params, How(consistency: consistency, again: idempotent))?)
+
+    /// Runs a statement once for each list of values, many at the same time: the fast way to write a lot. At the first error no more are
+    /// started; those before it stay written.
+    ///
+    /// @param parallel how many are on their way at once
+    public fun executeAll(cql: String, all: [[Value]], parallel: Int = 128, consistency: Consistency? = nil, idempotent: Bool = false) -> Result[(), CassandraError] {
+        let next = Atomic(0)
+        let failed: Mutex[CassandraError?] = Mutex(nil)
+        scope {
+            for _ in 0..<parallel.min(all.count).max(1) {
+                spawn {
+                    loop {
+                        let i = next.add(1)
+                        if i >= all.count {
+                            break
+                        }
+                        if let err(e) = self.execute(cql, all[i], consistency: consistency, idempotent: idempotent) {
+                            next.store(all.count)
+                            failed.with { inout f -> if f == nil {
+                                f = some(e)
+                            } }
+                        }
+                    }
+                }
+            }
+        }
+        when failed.get() {
+            some(e) -> err(e)
+            nil -> ok(())
+        }
+    }
+
+    /// Runs several statements as one: they take effect together. It is for rows that belong together, not for speed; `executeAll` is
+    /// faster. The answer is that of `execute`.
+    ///
+    /// ```
+    /// db.batch([
+    ///     ("insert into book (id, title) values (?, ?)", [.int(7), .text("The Sea")]),
+    ///     ("insert into book_by_title (title, id) values (?, ?)", [.text("The Sea"), .int(7)]),
+    /// ])?
+    /// ```
+    public fun batch(statements: [(String, [Value])], kind: BatchKind = .logged, consistency: Consistency? = nil, idempotent: Bool = false) -> Result[Bool, CassandraError] {
+        if statements.isEmpty {
+            return ok(true)
+        }
+        if statements.count > 65535 {
+            return err(.invalid("a batch has at most 65535 statements"))
+        }
+        let how = How(consistency: consistency, again: idempotent)
+        let first = statements[0]
+        let key = when self.prepared.with { m -> m.get(first.0) } {
+            some(p) -> keyOf(p, first.1)
+            nil -> nil
+        }
+        applied(self.run(key, idempotent, { l ->
+            var body: [UInt8] = []
+            body.append(when kind {
+                .logged -> 0
+                .unlogged -> 1
+                .counter -> 2
+            })
+            put16(&body, statements.count)
+            for (cql, params) in statements {
+                if params.isEmpty {
+                    body.append(0)
+                    putLong(&body, cql)
+                    put16(&body, 0)
+                } else {
+                    let (id, values) = self.bound(l, cql, params)?
+                    body.append(1)
+                    put16(&body, id.count)
+                    body.addAll(id)
+                    body.addAll(values)
+                }
+            }
+            put16(&body, how.level(self.consistency))
+            body.append(0)
+            ok((BATCH, body))
+        }, { self.prepared.with { inout m -> for (cql, _) in statements {
+            m.remove(cql)
+        } } })?)
+    }
+}
+
+/// How a statement is to run.
+struct How {
+    consistency: Consistency? = nil
+    size: Int = 5000
+    from: [UInt8] = []
+    again: Bool = false
+
+    fun level(usual: Consistency) -> Int = (self.consistency ?? usual).code()
+
+    /// The flags of a request.
+    fun write(inout body: [UInt8], values: Int) {
+        body.append(UInt8(values | 4 | (if self.from.isEmpty { 0 } else { 8 })))
+        if values == 0 {
+            self.rest(&body)
+        }
+    }
+
+    /// What comes after the values.
+    fun rest(inout body: [UInt8]) {
+        put32(&body, self.size.clamp(1, 1000000))
+        if !self.from.isEmpty {
+            put32(&body, self.from.count)
+            body.addAll(self.from)
+        }
+    }
+}
+
+/// The connection `i` to a node, when it is there and works.
+fun usable(n: Node, i: Int) -> Link? {
+    let l = n.links[i].get()?
+    if l.isLost() { nil } else { some(l) }
+}
+
+/// What a node answered.
+enum Answer {
+    rows(Table, Int, [UInt8])
+    done
+}
+
+fun answerOf(r: Reply) -> Result[Answer, CassandraError] {
+    if r.op == ERROR {
+        let (code, text, _) = link.refused(r.body)
+        return err(.server(code, text))
+    }
+    var d = Reader(data: r.body)
+    if r.op != RESULT {
+        return err(.protocol("an answer of kind {r.op}"))
+    }
+    if d.long()? != 2 {
+        return ok(.done)
+    }
+    let (t, n, next) = rows.read(r.body, 4)?
+    ok(.rows(t, n, next))
+}
+
+fun gathered(t: Table, n: Int, next: [UInt8]) -> Rows {
+    var r = Rows(next: next)
+    r.add(t, n)
+    r
+}
+
+fun applied(a: Answer) -> Result[Bool, CassandraError] = when a {
+    .rows(t, n, _) -> if n > 0 && t.columns.first() == some("[applied]") { rows.rowOf(t, 0).boolAt(0) } else { ok(true) }
+    .done -> ok(true)
+}
+
+fun isBroken(e: CassandraError) -> Bool = when e {
+    .io(_) | .timeout(_) -> true
+    .server(code, _) -> code == 0 || code == 0x1001 || code == 0x1002
+    else -> false
+}
+
+fun isRead(cql: String) -> Bool = cql.trim()[:6.min(cql.trim().count)].lowercased() == "select"
+
+/// Whether a read that took too long is worth a second try: enough copies answered, but only with checksums.
+fun nearly(body: [UInt8], at: Int) -> Bool {
+    var r = Reader(data: body, pos: at)
+    let _ = r.half()
+    let got = r.long().ok() ?? 0
+    let wanted = r.long().ok() ?? 1
+    let data = r.octet().ok() ?? 1
+    got >= wanted && data == 0
+}
+
+fun putParams(inout body: [UInt8], p: Prepared, params: [Value], cql: String) -> Result[(), CassandraError] {
+    if params.count != p.params.count {
+        return err(.invalid("{params.count} values for {p.params.count} places in: {cql}"))
+    }
+    put16(&body, params.count)
+    for i in 0..<params.count {
+        if let err(e) = types.put(&body, p.params[i], params[i]) {
+            return err(when e {
+                .invalid(m) -> CassandraError.invalid("`{p.names[i]}`: {m}")
+                else -> e
+            })
+        }
+    }
+    ok(())
+}
+
+/// The partition key among the parameters, or `nil` when they do not have all of it.
+fun keyOf(p: Prepared, params: [Value]) -> [UInt8]? {
+    if p.key.isEmpty || params.count != p.params.count {
+        return nil
+    }
+    var parts: [[UInt8]] = []
+    for i in p.key {
+        if i >= params.count {
+            return nil
+        }
+        var one: [UInt8] = []
+        when params[i] {
+            .null | .unset -> return nil
+            v -> types.encode(&one, p.params[i], v).ok()?
+        }
+        parts.append(one)
+    }
+    some(ring.joined(parts))
+}
+
+fun tokensOf(r: Row) -> [Int] {
+    var out: [Int] = []
+    if let ok(list) = r.open("tokens") {
+        for i in 0..<list.count() {
+            if let ok(t) = list.textAt(i) {
+                if let ok(n) = t.parseInt() {
+                    out.append(n)
+                }
+            }
+        }
+    }
+    out
+}

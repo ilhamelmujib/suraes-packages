@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=30">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=30" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=31">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=31" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The forty-eight official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The forty-nine official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -521,6 +521,18 @@
       <code>v0.1.0</code> · <a href="slack/#readme">guide</a> · <a href="slack/CHANGELOG.md">changes</a>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cassandra.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="cassandra/">cassandra</a></h3>
+      Apache Cassandra and ScyllaDB: rows as your structs, pages, batches, conditions, vectors, TLS, and thousands of statements over one connection.
+      <br><br>
+      <b>Each statement goes to a node that holds the row</b>, and to another one when that node fails. The same tests pass on both databases. Its speed is not measured yet.
+      <br><br>
+      <code>v0.1.0</code> · <a href="cassandra/#readme">guide</a> · <a href="cassandra/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
 </table>
 
 ## Install
@@ -598,7 +610,7 @@ add` line, and every example built from a new project that adds the package.
 Apache 2.0 (`LICENSE`).
 
 <sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL of Oracle and/or its affiliates, Redis of Redis Ltd., SQLite of
-Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka of the Apache Software Foundation, RabbitMQ of Broadcom Inc., NATS, gRPC and
+Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka and Apache Cassandra of the Apache Software Foundation, ScyllaDB of ScyllaDB, Inc., RabbitMQ of Broadcom Inc., NATS, gRPC and
 OpenTelemetry of the Linux Foundation, ClickHouse of ClickHouse, Inc., Elasticsearch of
 Elasticsearch B.V., SQL Server of Microsoft Corporation, OpenSearch of the Linux Foundation, Amazon S3 and DynamoDB of Amazon.com, Inc. or its affiliates, Stripe of Stripe, Inc., Telegram of Telegram FZ-LLC, Slack of Slack Technologies, LLC, OpenAI of OpenAI, Anthropic of
 Anthropic PBC, and Hugging Face of Hugging Face, Inc. All other names and logos belong to their owners. These packages are not made, endorsed or
