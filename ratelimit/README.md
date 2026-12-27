@@ -26,20 +26,20 @@ import pkg.web
 
 var app = web.App()
 // each address: 60 a minute, at most 10 at once
-app.use(http.limit(ratelimit.keyed(ratelimit.rule(60, per=60.0, burst=10))))
+app.use(http.limit(ratelimit.keyed(ratelimit.rule(60, per: 60.0, burst: 10))))
 ```
 
 Without a web server:
 
 ```suraes
-let logins = ratelimit.keyed(ratelimit.rule(5, per=60.0))
+let logins = ratelimit.keyed(ratelimit.rule(5, per: 60.0))
 let d = logins.take("ip:203.0.113.7")
 if !d.allowed {
     print("again in {d.retryAfter} seconds")
 }
 
-let turn = ratelimit.limiter(ratelimit.rule(20, per=1.0))
-if turn.wait(timeout=30.0) {       // its turn, after the tasks that asked before
+let turn = ratelimit.limiter(ratelimit.rule(20, per: 1.0))
+if turn.wait(timeout: 30.0) {       // its turn, after the tasks that asked before
     call()
 }
 ```
@@ -48,11 +48,11 @@ if turn.wait(timeout=30.0) {       // its turn, after the tasks that asked befor
 
 | | |
 |---|---|
-| `ratelimit.rule(count, per=, burst=)` | `count` in `per` seconds, at most `burst` at once (without it, all of them) |
-| `ratelimit.limiter(rule)` | one limit for all: `take(n)`, and `wait(n, timeout=)`, which waits in turn |
-| `ratelimit.keyed(rule, most=)` | a limit for each caller: `take(key, n)`, `reset(key)`, `count()` |
-| `shared.shared(pool, rule, name=)` | the same in Redis (`import pkg.ratelimit.shared`): `take`, which can fail, and `check`, which cannot |
-| `http.limit(limits, name=, key=, cost=)` | the middleware (`import pkg.ratelimit.http`) |
+| `ratelimit.rule(count, per: , burst: )` | `count` in `per` seconds, at most `burst` at once (without it, all of them) |
+| `ratelimit.limiter(rule)` | one limit for all: `take(n)`, and `wait(n, timeout: )`, which waits in turn |
+| `ratelimit.keyed(rule, most: )` | a limit for each caller: `take(key, n)`, `reset(key)`, `count()` |
+| `shared.shared(pool, rule, name: )` | the same in Redis (`import pkg.ratelimit.shared`): `take`, which can fail, and `check`, which cannot |
+| `http.limit(limits, name: , key: , cost: )` | the middleware (`import pkg.ratelimit.http`) |
 
 A `Decision` has `allowed`, `limit`, `remaining`, `retryAfter` and `resetAfter` (seconds).
 

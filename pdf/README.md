@@ -26,10 +26,10 @@ import pkg.pdf.{Heading, Table, Text}
 
 fun main() -> Result[(), Error] {
     let rows = [["Coffee", "2", "36.00"], ["Tea", "1", "9.50"]]
-    let doc = pdf.document(title="Invoice 17", footer={ p -> Text("{p.number} of {p.count}", align=.center) }) [
+    let doc = pdf.document(title: "Invoice 17", footer: { p -> Text("{p.number} of {p.count}", align: .center) }) [
         Heading("Invoice 17")
-        Table(rows, header=["Item", "Pieces", "Price"], columns=[.share(1), .fit, .fit], align=[.left, .right, .right])
-        Text("Total 45.50", bold=true, align=.right)
+        Table(rows, header: ["Item", "Pieces", "Price"], columns: [.share(1), .fit, .fit], align: [.left, .right, .right])
+        Text("Total 45.50", bold: true, align: .right)
     ]?
     doc.write("invoice.pdf")?
 }
@@ -40,7 +40,7 @@ The parts are lists, so `for` and `if` stand between them as in a [ui](../ui) sc
 ```suraes
 app.get("/invoices/:id") { req ->
     let doc = invoice(req.param("id"))?
-    ok(web.Response(headers=[("Content-Type", "application/pdf")], body=web.Body.bytes(doc.bytes)))
+    ok(web.Response(headers: [("Content-Type", "application/pdf")], body: web.Body.bytes(doc.bytes)))
 }
 ```
 
@@ -50,15 +50,15 @@ app.get("/invoices/:id") { req ->
 
 | | |
 |---|---|
-| `Text(text, size=, bold=, italic=, color=, align=, fonts=, lineHeight=, link=, underline=)` | a text; `align` is `.left`, `.center`, `.right` or `.justify` |
-| `Rich [ Piece("a "), Piece("b", bold=true) ]` | a text whose pieces look different |
-| `Heading(text, level=)` | larger, never alone at the end of a page, and in the outline beside the pages |
-| `Row(columns=, gap=, across=) [ … ]` | side by side: each column `.fit`, `.fixed(points)` or `.share(n)` |
-| `Column(gap=, …) [ … ]` | one below the other; `size`, `bold`, `color`, `align` and `fonts` hold for all texts in it |
-| `Box(padding=, background=, border=, bar=, radius=, width=, height=, at=, …) [ … ]` | a column in a frame |
-| `Table(rows, header=, columns=, align=, lines=, headerColor=, stripe=)` | texts; `TableOf` takes any parts as cells |
-| `Image(picture, width=, height=)` | `pdf.picture(path)?` or `pdf.pictureOf(bytes)?` |
-| `Qr(text, size=, repair=)` | a QR code, drawn as shapes: sharp at every size |
+| `Text(text, size: , bold: , italic: , color: , align: , fonts: , lineHeight: , link: , underline: )` | a text; `align` is `.left`, `.center`, `.right` or `.justify` |
+| `Rich [ Piece("a "), Piece("b", bold: true) ]` | a text whose pieces look different |
+| `Heading(text, level: )` | larger, never alone at the end of a page, and in the outline beside the pages |
+| `Row(columns: , gap: , across: ) [ … ]` | side by side: each column `.fit`, `.fixed(points)` or `.share(n)` |
+| `Column(gap: , …) [ … ]` | one below the other; `size`, `bold`, `color`, `align` and `fonts` hold for all texts in it |
+| `Box(padding: , background: , border: , bar: , radius: , width: , height: , at: , …) [ … ]` | a column in a frame |
+| `Table(rows, header: , columns: , align: , lines: , headerColor: , stripe: )` | texts; `TableOf` takes any parts as cells |
+| `Image(picture, width: , height: )` | `pdf.picture(path)?` or `pdf.pictureOf(bytes)?` |
+| `Qr(text, size: , repair: )` | a QR code, drawn as shapes: sharp at every size |
 | `Drawing(width, height) { d -> … }` | lines, rectangles, circles, curves and texts by hand: a chart, a signature |
 | `Line()` `Space(points)` `PageBreak()` `Together [ … ]` | |
 
@@ -80,8 +80,8 @@ Without `fonts`, texts are in Helvetica, which every reader has: files stay smal
 Western Europe. For others, and for your own look, read TrueType files:
 
 ```suraes
-let inter = pdf.fonts("fonts/Inter-Regular.ttf", bold="fonts/Inter-Bold.ttf", others=["fonts/NotoSansSC-Regular.ttf"])?
-let doc = pdf.document(fonts=inter) [ … ]?
+let inter = pdf.fonts("fonts/Inter-Regular.ttf", bold: "fonts/Inter-Bold.ttf", others: ["fonts/NotoSansSC-Regular.ttf"])?
+let doc = pdf.document(fonts: inter) [ … ]?
 ```
 
 - Read them once, when the program starts: they can be used by many tasks at the same time.

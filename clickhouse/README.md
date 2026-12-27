@@ -20,13 +20,13 @@ import pkg.clickhouse
 import pkg.clickhouse.{Options, Block, Column}
 
 fun main() -> Result[(), Error] {
-    let db = clickhouse.connect(Options(addr="127.0.0.1:9000", password="secret"))?
+    let db = clickhouse.connect(Options(addr: "127.0.0.1:9000", password: "secret"))?
     db.exec("CREATE TABLE IF NOT EXISTS hits (id UInt64, url String) ENGINE = MergeTree ORDER BY id")?
     db.insert("hits", Block.of([
         Column.ofInts("id", [1, 2]),
         Column.ofStrings("url", ["/", "/about"]),
     ]))?
-    let b = db.query("SELECT id, url FROM hits WHERE id > \{min:UInt64\}", params=["min": "0"])?
+    let b = db.query("SELECT id, url FROM hits WHERE id > \{min:UInt64\}", params: ["min": "0"])?
     for i in 0..<b.rows {
         print("{b.columns[0].intAt(i)} {b.columns[1].stringAt(i)}")
     }
@@ -48,7 +48,7 @@ More in [examples/](examples/): [query.sur](examples/query.sur) (types, paramete
 | Columns | one flat list per column, as ClickHouse sends them: numbers in one `[Int]` or `[Double]` (copied in one piece), strings in one byte buffer with their ends; `intAt`, `doubleAt`, `stringAt`, `bytesOf`, `arrayAt`, `isNull`; `value(i)` gives any type as a `Value`, `text(i)` as the server's `toString` would |
 | Types | `Int8`…`Int256`, `UInt8`…`UInt256`, `Float32/64`, `Bool`, `Decimal(P, S)` (up to 256 bits), `String`, `FixedString`, `UUID`, `IPv4`, `IPv6`, `Date`, `Date32`, `DateTime`, `DateTime64` with time zones, `Enum8/16`, `Nullable`, `LowCardinality`, `Array`, `Map`, `Tuple` (named or not, nested to any depth), `Nothing`, `SimpleAggregateFunction` |
 | Inserts | `insert` (a block), `insertStream` (blocks from a function, one `INSERT`); columns matched by name and converted to the table's types: `ofInts` into any integer, date or decimal column, `ofStrings` into strings, enums, UUIDs, IP addresses, decimals and wide integers |
-| Compression | LZ4 or ZSTD with ClickHouse's CityHash128 checksum on every frame (`Options(compress=true)`, and `method="zstd"` for ZSTD through the [zstd](../zstd/) package), in suraes; frames of either kind are read, whatever the server picks |
+| Compression | LZ4 or ZSTD with ClickHouse's CityHash128 checksum on every frame (`Options(compress: true)`, and `method="zstd"` for ZSTD through the [zstd](../zstd/) package), in suraes; frames of either kind are read, whatever the server picks |
 | Pool | `connect` gives a `Client` that tasks share: a free connection per call, up to `size`; a broken or old one is replaced; `with` runs several calls on one connection |
 | Security | TLS through `std.tls` (the system's roots, a PEM file, or no check), password login |
 

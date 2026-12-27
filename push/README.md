@@ -25,10 +25,10 @@ import std.fs
 import pkg.push
 import pkg.push.{Message}
 
-let iphones = push.apns(key=fs.readText("AuthKey.p8")?, keyId="ABC1234567", team="DEF7654321", topic="com.example.app")?
+let iphones = push.apns(key: fs.readText("AuthKey.p8")?, keyId: "ABC1234567", team: "DEF7654321", topic: "com.example.app")?
 let androids = push.fcm(fs.readText("service-account.json")?)?
 
-let hello = Message(title="Budi", body="See you at nine?", data=["chat": "42"], group="chat-42", sound="default")
+let hello = Message(title: "Budi", body: "See you at nine?", data: ["chat": "42"], group: "chat-42", sound: "default")
 when iphones.send(token, hello) {
     .ok(id) -> print("sent {id}")
     .err(e) -> if e.isDead() {
@@ -45,10 +45,10 @@ message, signs its own tokens, and connects again when the service ends the conn
 
 | | |
 |---|---|
-| `push.apns(key=, keyId=, team=, topic=, address=)` | a client for one iPhone app: the text of its `.p8` key, the key's id, the team's id and the bundle id. `address=push.SANDBOX` for an app that Xcode put on the phone |
+| `push.apns(key: , keyId: , team: , topic: , address: )` | a client for one iPhone app: the text of its `.p8` key, the key's id, the team's id and the bundle id. `address=push.SANDBOX` for an app that Xcode put on the phone |
 | `push.fcm(account)` | a client for one Firebase project: the text of a service account's key file |
 | `send(token, message)` | to one device: the id the service gave the message, or a `PushError` |
-| `sendAll(tokens, message, parallel=200)` | to many, `parallel` at once: a result for each, in order |
+| `sendAll(tokens, message, parallel: 200)` | to many, `parallel` at once: a result for each, in order |
 | `sendToTopic`, `sendToCondition`, `follow`, `unfollow` | Firebase's topics |
 | `close()` | ends the connections |
 

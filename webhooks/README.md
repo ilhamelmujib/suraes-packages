@@ -41,9 +41,9 @@ app.post("/hooks") { req ->
 
 | | the header | says when | signs an id |
 |---|---|---|---|
-| `webhooks.standard(secrets, endpoint=, tolerance=)` | `webhook-signature` | yes | yes |
-| `webhooks.stripe(secrets, tolerance=)` | `Stripe-Signature` | yes | in the body |
-| `webhooks.slack(secrets, tolerance=)` | `X-Slack-Signature` | yes | no |
+| `webhooks.standard(secrets, endpoint: , tolerance: )` | `webhook-signature` | yes | yes |
+| `webhooks.stripe(secrets, tolerance: )` | `Stripe-Signature` | yes | in the body |
+| `webhooks.slack(secrets, tolerance: )` | `X-Slack-Signature` | yes | no |
 | `webhooks.github(secrets)` | `X-Hub-Signature-256` | no | no |
 | `webhooks.shopify(secrets)` | `X-Shopify-Hmac-Sha256` | no | no |
 
@@ -56,11 +56,11 @@ at the start, not a door left open.
 
 ```suraes
 let sender = webhooks.Sender()
-let to = webhooks.Endpoint(url=customer.url, secrets=[customer.secret])     // from webhooks.newSecret()
+let to = webhooks.Endpoint(url: customer.url, secrets: [customer.secret])     // from webhooks.newSecret()
 
 when sender.send(to, message.id, message.json)? {
     .delivered(_) -> done(message)
-    .failed(why, wait) -> tryAgain(message, webhooks.waitAfter(message.tries, asked=wait))
+    .failed(why, wait) -> tryAgain(message, webhooks.waitAfter(message.tries, asked: wait))
     .gone -> turnOff(customer)
     .refused(why) -> tell(customer, why)
 }

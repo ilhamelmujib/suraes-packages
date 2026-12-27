@@ -35,8 +35,8 @@ import pkg.web
 
 fun main() -> Result[(), Error] {
     // reads https://idp.example/.well-known/openid-configuration, checks that it is that issuer's
-    let client = oauth.connect("https://idp.example", "my-client-id", clientSecret="…",
-        redirectUri="https://app.example/callback", scopes=["openid", "profile", "email"])?
+    let client = oauth.connect("https://idp.example", "my-client-id", clientSecret: "…",
+        redirectUri: "https://app.example/callback", scopes: ["openid", "profile", "email"])?
 
     var app = web.App()
     app.get("/login") { req ->
@@ -69,9 +69,9 @@ The page opens in the system's browser and comes back to an address of the app's
 the app is a public client, without a secret, and PKCE protects the code:
 
 ```suraes
-let client = oauth.connect(oauth.googleIssuer(), clientId, redirectUri="com.googleusercontent.apps.…:/oauth2redirect",
-    scopes=["openid", "email", "profile"])?
-let login = client.authRequest(oauth.AuthOptions(prompt="select_account"))?
+let client = oauth.connect(oauth.googleIssuer(), clientId, redirectUri: "com.googleusercontent.apps.…:/oauth2redirect",
+    scopes: ["openid", "email", "profile"])?
+let login = client.authRequest(oauth.AuthOptions(prompt: "select_account"))?
 ui.browserSession(login.url, client.config.redirectUri) { r ->       // the ui package
     if let .done(url) = r {
         ui.background({ client.finishLoginAt(login, url) }, { token -> signedIn(token) })
@@ -87,26 +87,26 @@ server, which exchanges the code there and sends the app a one-time code of its 
 
 | | | |
 |---|---|---|
-| Authorization code with PKCE | `client.authRequest(options)` → `AuthRequest{url, state, nonce, verifier}`; `client.callbackCode(req, query)`; `client.exchange(code, verifier=…, nonce=…)`; `client.finishLogin(req, query)` does both | RFC 6749 §4.1, RFC 7636, RFC 9207 |
-| Client credentials | `client.clientCredentials(scopes=…, extra=[("audience", …)])` | RFC 6749 §4.4 |
+| Authorization code with PKCE | `client.authRequest(options)` → `AuthRequest{url, state, nonce, verifier}`; `client.callbackCode(req, query)`; `client.exchange(code, verifier: …, nonce: …)`; `client.finishLogin(req, query)` does both | RFC 6749 §4.1, RFC 7636, RFC 9207 |
+| Client credentials | `client.clientCredentials(scopes: …, extra: [("audience", …)])` | RFC 6749 §4.4 |
 | Refresh | `client.refresh(refreshToken)`; keeps the old refresh token when the server sends none | RFC 6749 §6 |
 | A token that renews itself | `oauth.refreshing(client, token)` and `oauth.serviceAccount(client)` → `TokenSource`: `token()`, `headers()`, `request(method, url)` (renews once on a `401`) | one refresh in flight |
 | Device flow | `client.deviceAuthorize()` → `DeviceAuth`; `client.pollDevice(auth)` (interval, `slow_down`, expiry) or `pollOnce` | RFC 8628 |
-| Revocation, introspection | `client.revoke(token, hint=…)`, `client.introspect(token, hint=…)` → `Introspection` | RFC 7009, RFC 7662 |
+| Revocation, introspection | `client.revoke(token, hint: …)`, `client.introspect(token, hint: …)` → `Introspection` | RFC 7009, RFC 7662 |
 | Client authentication | `AuthMethod.basic` (default with a secret), `.post`, `.privateKeyJwt` (with `clientKey`), `.none` (public client) | RFC 6749 §2.3, RFC 7523 |
-| Discovery | `oauth.discover(issuer)` → `Provider` (endpoints, algorithms, advertised PKCE and auth methods); `oauth.connect(issuer, clientId, …)` does that and makes the client; `discover(issuer, oauthMetadata=true)` reads RFC 8414 | OIDC Discovery 1.0, RFC 8414 |
-| ID tokens | `client.verifyIdToken(raw, nonce=…, accessToken=…, maxAge=…)` → `IdToken`; done for you by `exchange` and `finishLogin`, which put the result in `token.id` | OIDC Core §3.1.3.7 |
-| Userinfo | `client.userInfo(accessToken, subject=idToken.subject)` | OIDC Core §5.3 |
-| Logout | `client.logoutUrl(idTokenHint=…, postLogoutRedirect=…)` | RP-Initiated Logout |
+| Discovery | `oauth.discover(issuer)` → `Provider` (endpoints, algorithms, advertised PKCE and auth methods); `oauth.connect(issuer, clientId, …)` does that and makes the client; `discover(issuer, oauthMetadata: true)` reads RFC 8414 | OIDC Discovery 1.0, RFC 8414 |
+| ID tokens | `client.verifyIdToken(raw, nonce: …, accessToken: …, maxAge: …)` → `IdToken`; done for you by `exchange` and `finishLogin`, which put the result in `token.id` | OIDC Core §3.1.3.7 |
+| Userinfo | `client.userInfo(accessToken, subject: idToken.subject)` | OIDC Core §5.3 |
+| Logout | `client.logoutUrl(idTokenHint: …, postLogoutRedirect: …)` | RP-Initiated Logout |
 | Resource server helpers | `oauth.bearerFromHeader(header)`, `oauth.challengeParam(wwwAuthenticate, "error")` | RFC 6750 |
-| Plain OAuth 2.0 | fill `Endpoints(authorization=…, token=…)` yourself; `oauth.githubEndpoints()` is one | |
+| Plain OAuth 2.0 | fill `Endpoints(authorization: …, token: …)` yourself; `oauth.githubEndpoints()` is one | |
 | Presets (data only) | `googleIssuer()`, `appleIssuer()`, `gitlabIssuer()`, `microsoftIssuer(tenant)`, `keycloakIssuer(base, realm)`, `oktaIssuer(domain)`, `auth0Issuer(domain)` | addresses, nothing else |
 
 ### The pieces
 
 ```suraes
-var cfg = oauth.Config(clientId="…", clientSecret="…", redirectUri="https://app.example/cb",
-    scopes=["openid", "email"], endpoints=oauth.Endpoints(issuer=…, authorization=…, token=…, jwks=…))
+var cfg = oauth.Config(clientId: "…", clientSecret: "…", redirectUri: "https://app.example/cb",
+    scopes=["openid", "email"], endpoints: oauth.Endpoints(issuer: …, authorization: …, token: …, jwks: …))
 cfg.authMethod = some(oauth.AuthMethod.post)      // default: basic with a secret, none without
 cfg.leeway = 60                                   // seconds of clock difference for ID tokens
 cfg.idTokenAlgs = [jwt.Alg.rs256, jwt.Alg.es256]  // default: what the provider says it uses, else RS256
@@ -117,7 +117,7 @@ let client = oauth.newClient(cfg)?                // checks the configuration; n
 
 - A `Token` has `accessToken`, `tokenType`, `refreshToken`, `idToken` (the raw text), `id` (the
   **checked** `IdToken`, or nil), `scopes`, `expiresAt` (0 when the server gave no `expires_in`),
-  `extra` (the other members of the answer). `token.isExpired(leeway=10)`,
+  `extra` (the other members of the answer). `token.isExpired(leeway: 10)`,
   `token.authorization()` (`Bearer …`), `token.headers()`, `token.redacted()`.
 - An `AuthRequest` is `Json`: store it as text if you like. It holds the PKCE verifier and
   the nonce, so keep it on the server, not in a cookie the browser can read.

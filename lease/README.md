@@ -25,16 +25,16 @@ import pkg.lease
 import pkg.lease.inredis
 import pkg.redis
 
-let pool = redis.pool("127.0.0.1:6379", timeout=2.0, waitTimeout=2.0)?
+let pool = redis.pool("127.0.0.1:6379", timeout: 2.0, waitTimeout: 2.0)?
 let leases = lease.leases(inredis.store(pool))
 
 // one server writes the report; the others wait up to 30 seconds for their turn
-leases.run("report:2026-12", wait=30.0) { held ->
-    writeReport(token=held.token)
+leases.run("report:2026-12", wait: 30.0) { held ->
+    writeReport(token: held.token)
 }?
 
 // at most 3 calls at the same time, from all servers together
-let answer = leases.run("model-api", seats=3) { _ -> ask(question) }?
+let answer = leases.run("model-api", seats: 3) { _ -> ask(question) }?
 
 // one server does this, and another goes on when it dies
 leases.lead("cron") { held ->
@@ -51,17 +51,17 @@ In PostgreSQL only the store is another:
 import pkg.lease.inpostgres
 import pkg.postgres
 
-let leases = lease.leases(inpostgres.store(postgres.poolUrl(url, timeout=2.0)?)?)
+let leases = lease.leases(inpostgres.store(postgres.poolUrl(url, timeout: 2.0)?)?)
 ```
 
 ## What it does
 
 | | |
 |---|---|
-| `lease.leases(store, ttl=)` | leases in a store; `ttl` (15 seconds) after a server died, what it held is free again |
-| `tryHold(name, seats=)` | the lease if it is free now, else `nil` |
-| `hold(name, seats=, wait=)` | waits for it, in the order in which they came over all servers |
-| `run(name, seats=, wait=) { held -> … }` | holds it while the block runs |
+| `lease.leases(store, ttl: )` | leases in a store; `ttl` (15 seconds) after a server died, what it held is free again |
+| `tryHold(name, seats: )` | the lease if it is free now, else `nil` |
+| `hold(name, seats: , wait: )` | waits for it, in the order in which they came over all servers |
+| `run(name, seats: , wait: ) { held -> … }` | holds it while the block runs |
 | `lead(name) { held -> … }` | runs the block on one server at a time, and waits for its turn again when it lost the lease |
 | `count(name)` | how many hold it now |
 | `held.token`, `isHeld()`, `check()`, `waitLost(timeout)`, `release()` | what a holder has |

@@ -21,11 +21,11 @@ import pkg.kafka
 fun main() -> Result[(), Error] {
     let c = kafka.connect("127.0.0.1:9092").mapErr({ e -> Error.msg(e.message()) })?
     let p = c.producer().mapErr({ e -> Error.msg(e.message()) })?
-    let ack = p.sendText("greetings", "hello", key="ana").mapErr({ e -> Error.msg(e.message()) })?
+    let ack = p.sendText("greetings", "hello", key: "ana").mapErr({ e -> Error.msg(e.message()) })?
     print("partition {ack.partition}, offset {ack.offset}")
     p.close().mapErr({ e -> Error.msg(e.message()) })?
 
-    let cfg = kafka.ConsumerConfig(group="demo", topics=["greetings"], autoOffsetReset="earliest")
+    let cfg = kafka.ConsumerConfig(group: "demo", topics: ["greetings"], autoOffsetReset: "earliest")
     let cons = c.consumer(cfg).mapErr({ e -> Error.msg(e.message()) })?
     for r in cons.poll(5.0).mapErr({ e -> Error.msg(e.message()) })? {
         print(r.keyText(), r.text())
@@ -75,7 +75,7 @@ when e {
 The cases are `.connect`, `.io`, `.protocol`, `.broker(code, what)`, `.timeout`, `.closed`,
 `.unsupported`, `.auth` and `.config` (all but `.broker` carry a text). Without a `when`:
 `e.message()`, `e.isRetriable()`, `e.isTimeout()` and `e.isBroker(kafka.ERR_TOPIC_ALREADY_EXISTS)`.
-A record header is a plain struct, `kafka.Header(key="trace", value=id)`; `kafka.headerText(key, "text")`
+A record header is a plain struct, `kafka.Header(key: "trace", value: id)`; `kafka.headerText(key, "text")`
 is the shortcut for text values.
 
 ## Benchmarks

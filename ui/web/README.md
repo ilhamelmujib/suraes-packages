@@ -106,7 +106,7 @@ What a browser decides and a program cannot:
   `network error (the server cannot be reached, the name is unknown, or the browser did not let this
   page read the answer: CORS, mixed content)`. The browser's console says which.
 - **Headers** the browser owns (`Host`, `Cookie`, `Content-Length`, `Connection`, `Accept-Encoding`...)
-  are dropped. **Cookies** are not sent unless `Client(credentials=true)`, and then the server must
+  are dropped. **Cookies** are not sent unless `Client(credentials: true)`, and then the server must
   allow credentials. **Redirects** are followed by the browser. **Certificates** are the browser's.
 - An **https** page cannot fetch `http://` URLs (mixed content), except `http://localhost`.
 - **Cancelling** a `Call` is looked at while the request waits (it stops the wait), from the task that

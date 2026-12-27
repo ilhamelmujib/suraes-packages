@@ -18,10 +18,10 @@ fun app() -> Component {
     var email = ""
     chooseTheme("harbor")
     return {
-        Column(gap=16, padding=24, bg=currentTheme().page) [
-            Input(email, label="Email", hint="We never share it", keyboard=.email) { s -> email = s }
-            Button("Create account", size=.lg, block=true) { create(email) }
-            Button("Not now", style=.ghost, tone=.neutral, block=true) { skip() }
+        Column(gap: 16, padding: 24, bg: currentTheme().page) [
+            Input(email, label: "Email", hint: "We never share it", keyboard: .email) { s -> email = s }
+            Button("Create account", size: .lg, block: true) { create(email) }
+            Button("Not now", style: .ghost, tone: .neutral, block: true) { skip() }
         ]
     }
 }
@@ -61,7 +61,7 @@ values of `IconName` in the same way (`icon=.trash`):
 | `style` | solid, soft, outline, ghost, link |
 | `size` | xs, sm, md, lg, xl |
 
-`Button("Delete", tone=.danger, style=.soft, size=.sm, icon=.trash)`. A tone and a
+`Button("Delete", tone: .danger, style: .soft, size: .sm, icon: .trash)`. A tone and a
 style are independent, so there is no list of "danger-soft"-like names to learn. Space, type,
 radius and elevation are words too (`tokens.space("cosy")`, `tokens.type("heading")`); see
 [docs/components/design.md](docs/components/design.md).
@@ -75,8 +75,8 @@ gives `ui` its accent); light or dark stays `ui.theme("light" | "dark" | "system
 Your own, from one colour or from the seeds:
 
 ```suraes
-theme.use(theme.fromAccent("brand", "#0e7c86", greyHue=210.0, radius=8))
-theme.use(theme.make(theme.Seed(name="ink", accentHue=265.0, accentChroma=0.16, greyHue=260.0, greyTint=0.004, radius=4, brightAccent=false)))
+theme.use(theme.fromAccent("brand", "#0e7c86", greyHue: 210.0, radius: 8))
+theme.use(theme.make(theme.Seed(name: "ink", accentHue: 265.0, accentChroma: 0.16, greyHue: 260.0, greyTint: 0.004, radius: 4, brightAccent: false)))
 ```
 
 Colours are worked out in OKLCH and every pair that carries text is moved until it meets WCAG AA

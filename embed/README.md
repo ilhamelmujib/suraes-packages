@@ -55,8 +55,8 @@ use it.
 
 | | |
 |---|---|
-| `embed.load(name, precision=, revision=, cache=, refresh=)` | a model from the Hub |
-| `embed.open(dir, precision=, file=)` | a model in a folder |
+| `embed.load(name, precision: , revision: , cache: , refresh: )` | a model from the Hub |
+| `embed.open(dir, precision: , file: )` | a model in a folder |
 | `m.query(text)`, `m.passages(texts)` | vectors with the prefixes E5 and BGE were trained with |
 | `m.embed(texts)` | vectors of the texts as they are |
 | `embed.similarity(a, b)` | how close two vectors are |
@@ -78,7 +78,7 @@ file is mapped, so several programs share it in memory.
 
 From then on `load` opens that file and asks nobody: the program starts without a network, the
 model does not change under your stored vectors, and the download may be deleted.
-`load(…, refresh=true)` asks the Hub for a newer one.
+`load(…, refresh: true)` asks the Hub for a newer one.
 
 ### Precision
 

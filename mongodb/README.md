@@ -103,7 +103,7 @@ let back = bson.decode(bytes)?
 ```
 
 Extended JSON, relaxed or canonical, both ways: `bson.toJson(doc)`,
-`bson.toJson(doc, canonical=true)`, `bson.fromJson(text)`, `bson.parseJson(text)`. An
+`bson.toJson(doc, canonical: true)`, `bson.fromJson(text)`, `bson.parseJson(text)`. An
 ObjectId is `{"$oid": "…"}`, a date `{"$date": "2023-11-14T22:13:20.123Z"}`.
 
 ### Your own structs
@@ -155,29 +155,29 @@ let orders = db.collection("orders")
 | `client.withSession { s -> … }`, `startSession()` | [sessions](#transactions) |
 | `client.poolStats()`, `client.close()` | |
 | `db.collection(name)`, `db.listCollections()`, `listCollectionNames()` | |
-| `db.createCollection(name, capped=, size=, max=, validator=)`, `db.drop()`, `db.runCommand(cmd)` | |
+| `db.createCollection(name, capped: , size: , max: , validator: )`, `db.drop()`, `db.runCommand(cmd)` | |
 
 ## Collections
 
 | Call | Returns |
 |---|---|
-| `insertOne(doc)`, `insertMany(docs, ordered=true)` | `InsertOneResult(insertedId)`, `InsertManyResult(insertedIds, insertedCount)`. A missing `_id` is made. |
+| `insertOne(doc)`, `insertMany(docs, ordered: true)` | `InsertOneResult(insertedId)`, `InsertManyResult(insertedIds, insertedCount)`. A missing `_id` is made. |
 | `insertAs(value)`, `insertManyAs(values)` | the same, from structs |
 | `find(filter, projection, sort, skip, limit, batchSize, hint, maxTimeMs, allowDiskUse, comment, collation)` | a `Cursor` |
 | `findOne(filter, projection, sort, skip)`, `findOneAs[T](…)` | `Doc?`, `T?` |
 | `findAllAs[T](filter, projection, sort, skip, limit, batchSize)` | `[T]` |
 | `findAllRecords[T](…)`, `Cursor.allRecords[T]()` | `[T]`, for a `@derive(Record)` struct: read from the bytes, without JSON (the fastest) |
 | `RecordDecoder[T]().read(bytes, at)`, `decodeRecord[T](bytes)` | a `@derive(Record)` struct from the BSON bytes of a document |
-| `updateOne(filter, update, upsert=, arrayFilters=)`, `updateMany(…)`, `replaceOne(filter, doc, upsert=)`, `replaceOneAs` | `UpdateResult(matchedCount, modifiedCount, upsertedId, upsertedCount)` |
+| `updateOne(filter, update, upsert: , arrayFilters: )`, `updateMany(…)`, `replaceOne(filter, doc, upsert: )`, `replaceOneAs` | `UpdateResult(matchedCount, modifiedCount, upsertedId, upsertedCount)` |
 | `deleteOne(filter)`, `deleteMany(filter)` | `DeleteResult(deletedCount)` |
 | `countDocuments(filter, skip, limit)`, `estimatedDocumentCount()` | `Int` |
 | `distinct(field, filter)` | `[Bson]` |
-| `findOneAndUpdate(filter, update, upsert=, returnNew=, sort=, projection=)`, `findOneAndReplace`, `findOneAndDelete` | `Doc?` |
-| `bulkWrite([WriteModel.insertOne(doc), .updateOne(filter, update, upsert), .deleteMany(filter), …], ordered=true)` | `BulkWriteResult` |
+| `findOneAndUpdate(filter, update, upsert: , returnNew: , sort: , projection: )`, `findOneAndReplace`, `findOneAndDelete` | `Doc?` |
+| `bulkWrite([WriteModel.insertOne(doc), .updateOne(filter, update, upsert), .deleteMany(filter), …], ordered: true)` | `BulkWriteResult` |
 | `aggregate(pipeline, batchSize, allowDiskUse, hint)` | a `Cursor` |
-| `createIndex(keys, unique=, sparse=, expireAfterSeconds=, partialFilter=, name=)`, `createIndexes([IndexModel])`, `listIndexes()`, `dropIndex(name)`, `dropIndexes()` | |
+| `createIndex(keys, unique: , sparse: , expireAfterSeconds: , partialFilter: , name: )`, `createIndexes([IndexModel])`, `listIndexes()`, `dropIndex(name)`, `dropIndexes()` | |
 | `drop()` | a collection that is not there is not an error |
-| `withWriteConcern(w, journal=, timeoutMs=)`, `withReadConcern(level)`, `withReadPreference(p)` | the collection with other concerns |
+| `withWriteConcern(w, journal: , timeoutMs: )`, `withReadConcern(level)`, `withReadPreference(p)` | the collection with other concerns |
 
 A `Cursor` is read with `next()`, `all()`, or typed with `nextAs[T]()`, `allAs[T]()`;
 it asks the server for the next batch (`getMore`) as it needs it, and `close()` sends

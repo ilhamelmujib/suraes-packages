@@ -201,8 +201,8 @@ has a to-do list (`todo.sur`), a bulk load (`bulk.sur`), tasks sharing a pool
 ### Opening a database
 
 ```suraes
-let db = sqlite.open("app.db", journalMode="wal", busyTimeout=2.0)?     // creates it if needed
-let ro = sqlite.open("app.db", readOnly=true)?
+let db = sqlite.open("app.db", journalMode: "wal", busyTimeout: 2.0)?     // creates it if needed
+let ro = sqlite.open("app.db", readOnly: true)?
 let uri = sqlite.open("file:app.db?mode=ro&immutable=1")?
 let scratch = sqlite.open()?                                              // in memory
 ```
@@ -274,15 +274,15 @@ let ran = db.migrate("migrations")?        // ["1_create_users", "2_add_email"]
 Files named `001_create_users.up.sql`, with an optional `001_create_users.down.sql`. Each
 runs in its own transaction, once; the table `suraes_migrations` keeps its number, name,
 checksum and time, and a file changed after it was applied is an error.
-`db.rollbackMigrations(steps=1)` runs the `down` files, `db.migrationStatus()` lists
-them, and `db.migrateList([Migration(version=1, name="users", up="…", down="…")])`
+`db.rollbackMigrations(steps: 1)` runs the `down` files, `db.migrationStatus()` lists
+them, and `db.migrateList([Migration(version: 1, name: "users", up: "…", down: "…")])`
 carries the schema in the program. A first line of `-- no transaction` runs the file
 outside one (`VACUUM`, `PRAGMA journal_mode`).
 
 ### A pool for tasks
 
 ```suraes
-let db = sqlite.pool("app.db", readers=4)?
+let db = sqlite.pool("app.db", readers: 4)?
 scope {
     for id in ids {
         spawn { db.execute("update item set seen = 1 where id = ?", [sqlite.Value.int(id)]) }
@@ -310,7 +310,7 @@ lock.
 ### Functions written in suraes
 
 ```suraes
-db.createFunction("shout", 1, deterministic=true) { args ->
+db.createFunction("shout", 1, deterministic: true) { args ->
     when args[0] {
         .text(s) -> ok(sqlite.Value.text(s.uppercased()))
         else -> err("shout takes text")
@@ -358,7 +358,7 @@ and `rows` or `error`.
 On macOS `/usr/lib/libsqlite3.dylib` (in the system's library cache, so it is not a file you
 can see, but `dlopen` finds it), on Linux `libsqlite3.so.0` and then `libsqlite3.so`. To use
 another, set `SURAES_SQLITE_LIB=/path/to/libsqlite3.dylib`, or pass
-`sqlite.open(…, library="/path/…")`, to try a newer build (Homebrew's `sqlite`) or
+`sqlite.open(…, library: "/path/…")`, to try a newer build (Homebrew's `sqlite`) or
 one with extensions compiled in. `db.version()`, `db.libraryPath()` and
 `sqlite.libraryVersion()` say which one is in use.
 

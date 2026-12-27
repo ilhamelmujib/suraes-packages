@@ -27,8 +27,8 @@ import pkg.web
 let hub = live.hub()
 
 app.get("/live") { req ->
-    let some(who) = account(req) else { return ok(web.text("sign in", status=401)) }
-    ok(http.open(hub, req, topics=["user:{who}"]))
+    let some(who) = account(req) else { return ok(web.text("sign in", status: 401)) }
+    ok(http.open(hub, req, topics: ["user:{who}"]))
 }
 
 // anywhere in the program
@@ -40,7 +40,7 @@ For several servers, only the hub changes:
 ```suraes
 import pkg.live.shared
 
-let hub = live.hub(bus=some(shared.redisBus("redis://10.0.0.5:6379", name="shop")?))
+let hub = live.hub(bus: some(shared.redisBus("redis://10.0.0.5:6379", name: "shop")?))
 ```
 
 A page needs nothing but the browser's `WebSocket`; an app written in suraes has
@@ -51,15 +51,15 @@ A page needs nothing but the browser's `WebSocket`; an app written in suraes has
 
 | | |
 |---|---|
-| `live.hub(bus=, how=)` | the sockets of this server, by topic |
+| `live.hub(bus: , how: )` | the sockets of this server, by topic |
 | `hub.tell(topic, text)` | sends to every socket of the topic, at every server |
-| `hub.end(topic, code=, reason=)` | closes them after what waits: for an account that signed out |
+| `hub.end(topic, code: , reason: )` | closes them after what waits: for an account that signed out |
 | `hub.join(member, topic)`, `hub.leave(member, topic)` | changes what one socket hears |
 | `hub.hasLocal(topic)`, `hub.counts()` | who is here, and how it goes, at this server |
-| `hub.stop(grace=)` | closes all sockets (code 1001); call it before the web server's `stop` |
-| `http.open(hub, req, topics=, …)` | the answer that opens the socket (`import pkg.live.http`) |
+| `hub.stop(grace: )` | closes all sockets (code 1001); call it before the web server's `stop` |
+| `http.open(hub, req, topics: , …)` | the answer that opens the socket (`import pkg.live.http`) |
 | `member.send(message)` | to one socket alone, in the same order as what is told |
-| `shared.redisBus(url, name=)` | the bus in Redis (`import pkg.live.shared`) |
+| `shared.redisBus(url, name: )` | the bus in Redis (`import pkg.live.shared`) |
 
 `http.open` also takes `opened` (called once the socket is in its topics), `heard` (each message
 the app sends), `mayStay` (asked at least at every `ping`: is the session still good?),
@@ -89,7 +89,7 @@ The hub keeps its side by closing a socket whenever its app may have missed some
   any site opens, so the `Origin` has to be the request's own host, or be in `origins`. A proxy
   that changes the `Host` field makes your own page look like another site: let it pass `Host`
   on, or name your origin.
-- A session that ends elsewhere: `hub.end("user:42", code=4001)` closes its sockets at every
+- A session that ends elsewhere: `hub.end("user:42", code: 4001)` closes its sockets at every
   server, and `mayStay` catches what nobody told.
 
 ### With Redis

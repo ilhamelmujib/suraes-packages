@@ -31,12 +31,12 @@ struct Sale {
 
 fun main() -> Result[(), Error] {
     let sales = [Sale("2026-12-24", "Coffee", 2, 18.0), Sale("2026-12-27", "Tea", 1, 9.5)]
-    let book = xlsx.workbook(title="Sales") [
-        SheetOf("Sales", sales, columns=[
-            Column("Day", { xlsx.dated(it.day) }, total=.label("Total")),
+    let book = xlsx.workbook(title: "Sales") [
+        SheetOf("Sales", sales, columns: [
+            Column("Day", { xlsx.dated(it.day) }, total: .label("Total")),
             Column("Item", { it.item }),
-            Column("Pieces", { it.pieces }, total=.sum),
-            Column("Price", { it.price }, format=.money("€", 2)),
+            Column("Pieces", { it.pieces }, total: .sum),
+            Column("Price", { it.price }, format: .money("€", 2)),
         ])
     ]?
     book.write("sales.xlsx")?
@@ -56,7 +56,7 @@ them. `book.bytes` is the file, for a response with `xlsx.CONTENT_TYPE` or for a
 | `Cell.time(seconds)` | a time or a duration |
 | `formula("C@row*D@row", result)` | a formula; `@row` is the number of its row. `result` is for programs that show a file and do not calculate |
 | `link("Site", "https://…")` | a link; `#Sales!B7` leads to a cell |
-| `styled(value, Style(bold=true, color="#b3261e"))` | a look of its own |
+| `styled(value, Style(bold: true, color: "#b3261e"))` | a look of its own |
 | your own type | with `extension Status: xlsx.Value { fun cell() -> xlsx.Cell = … }` |
 
 A `Column` (or `Col`, for `Sheet`) can have a `width`, a `format` (`.integer`, `.decimal(2)`, `.percent(1)`, `.money("€", 2)`, `.code("yyyy-mm")`, …), `align`,
@@ -69,7 +69,7 @@ The totals follow the filter. `Setup` is for the sheet: `filter`, `freeze`, `fre
 
 ```suraes
 let out = xlsx.create("orders.xlsx")?
-out.sheet("Orders", columns=[Col("Number"), Col("Paid", format=.money("€", 2))])?
+out.sheet("Orders", columns: [Col("Number"), Col("Paid", format: .money("€", 2))])?
 for o in orders {
     out.row([o.number, o.paid])?
 }

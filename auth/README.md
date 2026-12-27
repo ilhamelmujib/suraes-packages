@@ -34,7 +34,7 @@ fun main() {
 - The hash has the form that other Argon2 libraries read and write, so accounts can move here and away.
 - `é` typed on two keyboards can be two different texts. They are the same password here.
 
-`Cost(memory=, passes=, lanes=)` sets the work. The default, 19 MiB and two passes, is the least that OWASP recommends. Each check that runs needs that much
+`Cost(memory: , passes: , lanes: )` sets the work. The default, 19 MiB and two passes, is the least that OWASP recommends. Each check that runs needs that much
 memory, so limit how often somebody can try, with [ratelimit](../ratelimit) for example.
 
 ## Authenticator apps
@@ -42,10 +42,10 @@ memory, so limit how often somebody can try, with [ratelimit](../ratelimit) for 
 ```suraes
 // setting up: show the link as a QR code, and store the secret once a first code was right
 let secret = auth.newSecret()
-let link = auth.setupLink(secret, account="ayu@example.com", issuer="Tidewater")
+let link = auth.setupLink(secret, account: "ayu@example.com", issuer: "Tidewater")
 
 // signing in
-if let some(used) = auth.checkCode(user.secret, typed, after=user.lastCode) {
+if let some(used) = auth.checkCode(user.secret, typed, after: user.lastCode) {
     // store `used` as the account's lastCode
 }
 ```

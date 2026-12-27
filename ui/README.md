@@ -50,14 +50,14 @@ fun app() -> Component {
     var count = 0
     var draft = ""
     return {
-        Column(gap=12, padding=16) [
-            Text("Count: {count}", size=28, bold=true)
-            Row(gap=8) [
-                Button("−", style=.soft) { count -= 1 }
+        Column(gap: 12, padding: 16) [
+            Text("Count: {count}", size: 28, bold: true)
+            Row(gap: 8) [
+                Button("−", style: .soft) { count -= 1 }
                 Button("+") { count += 1 }
             ]
-            Field(draft, placeholder="What needs doing?") { draft = it }
-            ListView(1000, itemHeight=48) { i -> Text("Row {i}") }
+            Field(draft, placeholder: "What needs doing?") { draft = it }
+            ListView(1000, itemHeight: 48) { i -> Text("Row {i}") }
         ]
     }
 }
@@ -78,22 +78,22 @@ What a view is given after it is made is written after it, one step a line, in t
 happens:
 
 ```suraes
-Icon(.heart, size=28)
-    .transform(scale=pop.get())
+Icon(.heart, size: 28)
+    .transform(scale: pop.get())
     .opacity(0.8)
-    .positioned(align=.topLeft, x=40, y=120)
+    .positioned(align: .topLeft, x: 40, y: 120)
 
 Column([photo, caption])
     .flex()
-    .clip(radius=12)
-    .pressable(shade=false) { open(p) }
-    .appear(from=.up, to=.fade)
+    .clip(radius: 12)
+    .pressable(shade: false) { open(p) }
+    .appear(from: .up, to: .fade)
 ```
 
 Each of these is the function of the same name with the view as its first argument
 (`n.opacity(0.8)` is `Opacity(n, 0.8)`), so both ways mean the same; the ones named for a
 property (`flex`, `key`, `label`, `width`, `height`, `bg`, `radius`, `border`, `shadow`,
-`disabled`) set it, and `padded(x=16, y=8)` leaves room round a view. The list is in
+`disabled`) set it, and `padded(x: 16, y: 8)` leaves room round a view. The list is in
 [`src/chain.sur`](src/chain.sur). `suraes fmt --wrap` breaks a long chain, a long call and a
 long list into lines like these.
 
@@ -151,8 +151,8 @@ How an app keeps its state, how a screen is written, and where each piece goes, 
 | Layout | `Column`, `Row`, `Scroll`, `Spacer`, flex, gap, padding, alignment |
 | Lists | `ListView(count) { i -> … }` builds, lays out, paints and hit-tests only the rows in view; each row is as tall as its content (or all `itemHeight` tall, faster still); `Scroll` and `List` refresh when pulled down (`onRefresh`, `refreshing`); `List(onEnd:)` asks for more when its last row comes near |
 | Text and fields | `Text(align:, maxLines:, lineHeight:, italic:, underline:, strike:)`; `Field(autofocus:, onFocus:, maxLength:, filter:, enabled:)`; `fieldRef()` moves the focus, Tab and a "next" return key go to the next field |
-| Drag and drop | `DragSource(child, data=id)` is held to lift it (a mouse drags at once), `DropTarget(child, accepts:, onOver:) { d -> }` takes it: outlined while it is over it, edges of scroll views scroll, what nothing takes slides back; screen readers pick up and drop |
-| Code | `CodeEditor(codeBuffer(text, language=CodeLanguage.suraes()))`: colours, line numbers, several carets (Alt-click), undo, marks under the text, only the lines in view laid out; `CodeBuffer` has the editing by itself (`replace`, `find`, `undo`, `onEdit`). No word wrap yet |
+| Drag and drop | `DragSource(child, data: id)` is held to lift it (a mouse drags at once), `DropTarget(child, accepts:, onOver:) { d -> }` takes it: outlined while it is over it, edges of scroll views scroll, what nothing takes slides back; screen readers pick up and drop |
+| Code | `CodeEditor(codeBuffer(text, language: CodeLanguage.suraes()))`: colours, line numbers, several carets (Alt-click), undo, marks under the text, only the lines in view laid out; `CodeBuffer` has the editing by itself (`replace`, `find`, `undo`, `onEdit`). No word wrap yet |
 | Desktop | `appMenus` (the menu bar of a Mac), `windowTitle`, `onWindowClose`, `quit`, `pickFolder`; [examples/ide](../examples/ide) is an editor made with them |
 | Selection | a long press or a double tap selects a word in a `Field` or a `SelectableText`, grips take more, a menu cuts, copies, pastes; the mouse and a right click on a Mac |
 | Control | `scrollRef()` scrolls to a place, a row or the end, `onScroll` hears where it is; `adaptive { width -> … }` builds for the width it gets; `InterceptBack` asks before a screen is left; `after` and `every` are timers |
@@ -173,7 +173,7 @@ How an app keeps its state, how a screen is written, and where each piece goes, 
 | Drawing and charts | `Drawing(height:) { p -> }` draws with a `Pen`: lines, rectangles, circles, filled polygons, arcs, wedges and text, cut to its box; `PlainLineChart(series, labels:, names:)`, `PlainBarChart(values, labels:)` and `PieChart(values, labels:)` with round axis values and keys, read out by screen readers; with `onPick` a finger reads a line or bar chart (`picked` shows a line and the values); `Gauge(value, max:, title:)`; `ColorPicker(selected) { c -> }` swatches and `ColorMixer(value) { c -> }` any colour (a saturation and brightness square and a hue bar; `hsvOf`, `hexOfHsv`) |
 | Calendars, timelines, trees | `Calendar(month, selected:, marked:, onMonth:) { day -> }` shows a month with event dots; `Timeline(steps)` with done, current and coming steps; `TreeView(items, expanded:, selected:, onToggle:) { id -> }` with folders that open (`toggled` keeps the open ones); `PlainPagination(page, pages:) { p -> }`; `Breadcrumbs(places) { i -> }`; `AvatarGroup(names, max:)` with "+3" |
 | Chat, boards, countdowns | `ChatView(messages)` shows `ChatMessage` bubbles by day, opening at the newest and staying there; `ChatComposer(draft) { draft, sent -> }` a growing field and a send button; `Kanban(columns, drag) { move -> }` cards dragged between columns (`kanbanMoved` applies the move); `PlainCountdown(until, onDone:)` ticks down each second |
-| Rich text, tables, Markdown | `RichText([span("Read the "), span("terms", link=url), span(" first", bold=true)])` wraps spans of several styles and opens links; `SelectableText(s)` is text to select and copy from (`copyText`, `pastedText` reach the clipboard); `Table(columns, rows, sortColumn:, onSort:)` sorts by a header, numbers as numbers; `MarkdownView(src)` shows Markdown (headings, lists, task boxes, code, quotes, tables, links) with the markdown package |
+| Rich text, tables, Markdown | `RichText([span("Read the "), span("terms", link: url), span(" first", bold: true)])` wraps spans of several styles and opens links; `SelectableText(s)` is text to select and copy from (`copyText`, `pastedText` reach the clipboard); `Table(columns, rows, sortColumn:, onSort:)` sorts by a header, numbers as numbers; `MarkdownView(src)` shows Markdown (headings, lists, task boxes, code, quotes, tables, links) with the markdown package |
 | Share and haptics | `share(text, subject:)` and `ShareButton(text)` open the system share sheet; `haptic("light" \| "medium" \| "heavy" \| "selection" \| "success" \| "warning" \| "error")` is felt in the hand (iOS feedback generators, Android haptic constants, a Mac's Force Touch trackpad) |
 | Device, battery, network | `deviceInfo()` (platform, model, system version, the app's version and build), `battery()` (level, charging), `network()` (online, and over "wifi", "cellular", "ethernet"; views are built again when iOS or macOS tells of a change; Android asks each time and needs `ACCESS_NETWORK_STATE` in `[app] permissions`) |
 | Screen, status bar, review | `keepScreenOn(on)` (iOS idle timer, Android `FLAG_KEEP_SCREEN_ON`, a Mac power assertion), `statusBarStyle(.light)`, `.dark` or `.auto` (iOS, Android), `requestReview()` (StoreKit on iOS and macOS; the Play Store page on Android) |
@@ -200,11 +200,11 @@ How an app keeps its state, how a screen is written, and where each piece goes, 
 | Panels and people | `Card(children, onTap:)`: the surface colour, rounded, with a thin border, pressable with `onTap`. `PlainDivider(vertical:, inset:)`: a hairline. `PlainAvatar(name, source:)`: a round picture, or the name's initials on a colour the name picks. `Column` and `Row` take `border` (a colour or role), `shadow` (a soft shadow that many points deep) and `gradient` (`gradient(from, to, across:)`); `Card(shadow:)` is raised instead of bordered |
 | Badges and progress | `CountBadge(child, count:, dot:)`: a count ("99+" past 99) or a dot in a pill on the corner of an icon, icon button or avatar, read after it ("Inbox, 3"). `Progress(value)`: a bar, or with `ring` a ring, from 0 to 1, read as a percentage |
 | Buttons and list rows | `PlainButton(text, style:, icon:, enabled:)`: text, filled, tonal or outlined, with an icon before the text; disabled ones are dimmed and do nothing. `ListItem(title, subtitle:, leading:, trailing:, onTap:)`: a list row read as one button. `Row(align:)` "center", "top" or "bottom" keeps every child at its own height there, and "baseline" lines its texts up on one baseline |
-| Boxes and circles | `Box(size=44, radius=12, bg="surface") [ Icon(.photo) ]`: a box of its own size with what is in it in the middle; with nothing in it a bar, a line or a placeholder (`Box(width=20, height=2, bg="accent")`). `Circle(8, bg="danger")`: a round one, for dots, badges and round buttons |
+| Boxes and circles | `Box(size: 44, radius: 12, bg: "surface") [ Icon(.photo) ]`: a box of its own size with what is in it in the middle; with nothing in it a bar, a line or a placeholder (`Box(width: 20, height: 2, bg: "accent")`). `Circle(8, bg: "danger")`: a round one, for dots, badges and round buttons |
 | Layers | `Stack(layers)`: views one over the other, the last on top; a tap goes to the top one under the finger. `Positioned(child, align:, margin:, x:, y:)` pins a layer at its own size to a side or corner, or at a place of its own. `Fab(icon, label, text:)`: a floating action button to pin over a screen. `Fit(child)` makes a row or column as wide as what is in it; `Center(child)`, `Align(child, at:)`, `Sized(child, width:, height:)` and `Aspect(child, ratio)` place and size one view |
 | Flowing and grids | `Wrap(children, gap:, runGap:)`: children at their own width, onto the next line when one is full (tags, chips). `Grid(children, columns:, minWidth:)`: equal columns, a fixed number or as many as fit, rows as tall as their tallest cell; `LazyGrid(count, columns:, itemHeight:) { i -> … }` builds only the rows in view |
 | Fonts | `useFont("Lora", ["fonts/Lora-Regular.ttf", "fonts/Lora-Bold.ttf"])` adds the app's own (`.ttf`, `.otf`, variable; each file says its weight and slope), `defaultFont("Lora")` uses it everywhere; `Text(font:, weight:, letterSpacing:)`, also in `span` and `TextStyle`; "mono" and "serif" are the system's |
-| Text styles and opacity | `Text(s, .title)`: display, title, heading, subtitle, body, small or caption. An app adds its own in an `extension TextStyle { static let price = TextStyle(size=20, bold=true) }` and writes `Text("$9", .price)`; `setTextStyle(.title, TextStyle(…))` changes a built-in one. `Opacity(child, value)` shows a view see-through; `Transform(child, dx:, dy:, scale:, rotate:)` paints it moved, scaled and turned (taps follow it), for motion with `animated`; `Appear(child, from:, to:)` makes a view fade, slide or grow in the first time it shows, and out when it leaves |
+| Text styles and opacity | `Text(s, .title)`: display, title, heading, subtitle, body, small or caption. An app adds its own in an `extension TextStyle { static let price = TextStyle(size: 20, bold: true) }` and writes `Text("$9", .price)`; `setTextStyle(.title, TextStyle(…))` changes a built-in one. `Opacity(child, value)` shows a view see-through; `Transform(child, dx:, dy:, scale:, rotate:)` paints it moved, scaled and turned (taps follow it), for motion with `animated`; `Appear(child, from:, to:)` makes a view fade, slide or grow in the first time it shows, and out when it leaves |
 | Work off the UI thread | `background(work) { result -> … }`: `work` runs on a task of its own (a network call, a file), `done` gets its result on the UI thread and the screen is drawn again |
 | Animation | `animated(v)`: a number that eases to a new value (`to(v, duration:, curve:)`, curves `easeOut`, `easeIn`, `easeInOut`, `linear`, `spring`), the screen drawn each frame only while it moves; `mixColor` for colours between two; switches and checkboxes slide, dialogs fade in and out, sheets slide up and down, screens slide |
 | Components | about 150 ready, styled parts through one module, named like types: `import pkg.ui.{Button, Alert}` then `Button("Save") { … }` (written by area in `src/parts`: `actions`, `display`, `feedback`, `forms`, `navigation`, `overlays`, `layout` and the blocks `marketing`, `accounts`, `commerce`, `apps`): buttons, inputs, alerts, tabs, menus, dialogs, pricing, sign-in, carts. One model of `tone`, `style` and `size`, six computed themes in light and dark (`chooseTheme("harbor")`, `themeFromAccent("brand", "#0e7c86")`), contrast checked in every theme, 44 point targets, right-to-left and text at twice the size tested. See [COMPONENTS.md](COMPONENTS.md) |

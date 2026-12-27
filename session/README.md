@@ -29,10 +29,10 @@ fun main() {
     app.use(guard.sameSite())
 
     // after the password was right
-    app.post("/login") { req -> guard.enter(req, web.redirect("/", status=303), user="42") }
+    app.post("/login") { req -> guard.enter(req, web.redirect("/", status: 303), user: "42") }
     // 401 without a session
     app.get("/") { req -> ok(web.text("hello {(guard.need(req)?).user}")) }
-    app.post("/logout") { req -> guard.leave(req, web.redirect("/", status=303)) }
+    app.post("/logout") { req -> guard.leave(req, web.redirect("/", status: 303)) }
     app.listen("127.0.0.1:8080").unwrap()
 }
 ```
@@ -40,7 +40,7 @@ fun main() {
 - `guard.who(req)` gives `nil` instead of 401. An app on a phone sends the token as `Authorization: Bearer …`, and the same functions find it.
 - `sameSite` answers 403 to a form or script of another site (cross-site request forgery), by what the browser says in `Sec-Fetch-Site` and `Origin`. No
   hidden fields in your forms are needed. **A GET always passes, so it must not change anything.**
-- The cookie is `__Host-session`: HTTPS only, out of reach of scripts, and no other subdomain can set it. Over plain HTTP say `guard(…, secure=false)`.
+- The cookie is `__Host-session`: HTTPS only, out of reach of scripts, and no other subdomain can set it. Over plain HTTP say `guard(…, secure: false)`.
 - `guard.renew(req, res)` gives a new token once somebody may do more, after a second step for example.
 
 ## The devices of an account
@@ -50,7 +50,7 @@ for s in sessions.list("42")? {
     print("{s.about}, last used {s.seen}")       // Firefox on Linux, last used 1798362000
 }
 sessions.endOne("42", id)?                       // the `id` of one in the list
-sessions.endAll("42", keep=token)?               // after a new password: everywhere but here
+sessions.endAll("42", keep: token)?               // after a new password: everywhere but here
 ```
 
 An ended session is over with the next request, on every server. That is what a signed token ([jwt](../jwt)) cannot do before it runs out; it
@@ -67,7 +67,7 @@ let b = session.sessions(inredis.store(redis.pool("127.0.0.1:6379")?))          
 let c = session.sessions(inpostgres.store(postgres.poolUrl("postgres://…")?)?)    // PostgreSQL 11 or later; makes its table
 ```
 
-A session ends after 14 days without a request, and after 90 days in any case: `sessions(store, idle=…, longest=…)`, in seconds. The last request is written
+A session ends after 14 days without a request, and after 90 days in any case: `sessions(store, idle: …, longest: …)`, in seconds. The last request is written
 down at most once an hour, so most requests only read. Another database: implement the eight functions of `Store`.
 
 ## Without `web`

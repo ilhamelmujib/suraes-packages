@@ -23,13 +23,13 @@ A site, once:
 ```suraes
 import pkg.passkeys
 
-let site = passkeys.site(id="example.org", name="Example", origins=["https://example.org"])
+let site = passkeys.site(id: "example.org", name: "Example", origins: ["https://example.org"])
 ```
 
 Making a passkey, for a person who is signed in or has just signed up, takes two requests:
 
 ```suraes
-let start = site.startRegister(passkeys.User(id=user.id, name=user.email))
+let start = site.startRegister(passkeys.User(id: user.id, name: user.email))
 // 1. keep start.challenge for this browser, and answer with start.options
 
 let made = site.finishRegister(answer, challenge, user.id)?
@@ -61,9 +61,9 @@ signing in and signing out. Start it with `suraes run` and open `http://localhos
 
 | | |
 |---|---|
-| `passkeys.site(id, name, origins, verification=, algorithms=, framedBy=, timeout=)` | the site that people sign in to |
-| `startRegister(user, has=)`, `finishRegister(answer, challenge, user)` | makes a passkey; `has` keeps an authenticator from making a second one |
-| `startSignIn(allow=)`, `finishSignIn(answer, challenge, passkey)` | signs in; with `allow`, only with one of these (a second step, or before something that matters) |
+| `passkeys.site(id, name, origins, verification: , algorithms: , framedBy: , timeout: )` | the site that people sign in to |
+| `startRegister(user, has: )`, `finishRegister(answer, challenge, user)` | makes a passkey; `has` keeps an authenticator from making a second one |
+| `startSignIn(allow: )`, `finishSignIn(answer, challenge, passkey)` | signs in; with `allow`, only with one of these (a second step, or before something that matters) |
 | `passkeys.idOf(answer)` | which passkey to look up |
 | `Passkey` | what to keep: a row of a table, or JSON |
 | `SignedIn.verified` | whether a fingerprint, a face or a PIN was asked for |

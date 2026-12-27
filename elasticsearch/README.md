@@ -29,10 +29,10 @@ struct Book {
 }
 
 fun main() -> Result[(), Error] {
-    let es = elasticsearch.connect("http://127.0.0.1:9200", user="elastic", password="secret")?
-    es.put("books", "1", Book(title="The old man and the sea", year=1952), refresh=true)?
+    let es = elasticsearch.connect("http://127.0.0.1:9200", user: "elastic", password: "secret")?
+    es.put("books", "1", Book(title: "The old man and the sea", year: 1952), refresh: true)?
 
-    let found: Found[Book] = es.search("books", q.match("title", "sea"), highlight=["title"])?
+    let found: Found[Book] = es.search("books", q.match("title", "sea"), highlight: ["title"])?
     print("{found.total} found")
     for h in found.hits {
         print("{h.doc.year}: {h.pieces.get("title")}")      // The old man and the <em>sea</em>
@@ -44,9 +44,9 @@ fun main() -> Result[(), Error] {
 Queries go into each other:
 
 ```suraes
-q.within(q.matchAny(["title^3", "body"], "old sea", typos=true), [
+q.within(q.matchAny(["title^3", "body"], "old sea", typos: true), [
     q.equals("language", "en"),
-    q.range("year", from=1950, below=2000),
+    q.range("year", from: 1950, below: 2000),
 ])
 ```
 
@@ -70,8 +70,8 @@ It reads the index as it was at the beginning, also while others write.
 ```suraes
 import pkg.elasticsearch.group
 
-let found: Found[Book] = es.search("books", q.everything(), size=0, groups=[
-    "languages": group.values("language", inside=["cheapest": group.min("price")]),
+let found: Found[Book] = es.search("books", q.everything(), size: 0, groups: [
+    "languages": group.values("language", inside: ["cheapest": group.min("price")]),
 ])?
 for b in found.groups.buckets("languages") {
     print("{b.key}: {b.count}, from {b.groups.number("cheapest")}")
@@ -91,13 +91,13 @@ let r = w.finish()?
 print("{r.written} written, {r.failed.count} failed")      // each with its id and the reason
 
 let got = es.get[Book]("books", "1")? ?? return ok(())
-es.put("books", "1", changed, over=got)?       // a conflict, if somebody was faster
+es.put("books", "1", changed, over: got)?       // a conflict, if somebody was faster
 ```
 
 `put`, `add`, `create`, `change`, `delete` and `deleteWhere` write single documents. What is written is found after a second at most, or at once with
 `refresh=true`.
 
-`es.createIndex("books-2", fields=["title": "text", "language": "keyword"])` makes an index, and `es.point("books", "books-2")` changes a name over to it
+`es.createIndex("books-2", fields: ["title": "text", "language": "keyword"])` makes an index, and `es.point("books", "books-2")` changes a name over to it
 in one step.
 
 ## Good to know
@@ -106,7 +106,7 @@ in one step.
 - When the server is busy a request is sent again, three times by default. After a connection that broke, only if a second time does no harm: `add` and
   `create` are not repeated then.
 - Several nodes of a cluster go into one address with commas, and take turns: `connect("https://a:9200,https://b:9200")`.
-- `connect(…, apiKey="…")` for API keys. For the certificate that Elasticsearch makes itself: `roots=x509.parsePem(…)`.
+- `connect(…, apiKey: "…")` for API keys. For the certificate that Elasticsearch makes itself: `roots=x509.parsePem(…)`.
 - Whole numbers keep all their digits; the numbers of groups are `Double`.
 
 ## Limits

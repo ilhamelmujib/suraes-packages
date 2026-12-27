@@ -37,9 +37,9 @@ struct Session {
 
 fun main() -> Result[(), Error] {
     let key = jwt.generateHmac(jwt.Alg.hs256)           // 32 random bytes; keep them in a vault
-    let token = jwt.sign(Session(sub="ani", role="editor", exp=jwt.now() + 900), key, jwt.Alg.hs256)?
+    let token = jwt.sign(Session(sub: "ani", role: "editor", exp: jwt.now() + 900), key, jwt.Alg.hs256)?
 
-    let verifier = jwt.Verifier(algs=[jwt.Alg.hs256], keys=[key], leeway=5)
+    let verifier = jwt.Verifier(algs: [jwt.Alg.hs256], keys: [key], leeway: 5)
     let t = verifier.verify[Session](token)?             // checks the signature, `exp`, …
     print("{t.claims.sub} is an {t.claims.role}")
     ok(())
@@ -115,10 +115,10 @@ let secret = jwt.Key.hmac(bytes)                         // HS*; at least 32 byt
 let rsa = jwt.Key.fromPem(fs.readText("key.pem")?)?      // PKCS #1, PKCS #8, SPKI, SEC 1, a certificate
 let ec = jwt.Key.fromJwk(text)?                          // RSA, EC and oct JWKs
 let fresh = jwt.generateRsa(2048)?                       // about a second
-let curve = jwt.generateEc("P-256", kid="2024-06")?
+let curve = jwt.generateEc("P-256", kid: "2024-06")?
 
-rsa.toJwk()?                  // the public JWK; toJwk(includePrivate=true) adds the private members
-rsa.toPem(includePrivate=true)?
+rsa.toJwk()?                  // the public JWK; toJwk(includePrivate: true) adds the private members
+rsa.toPem(includePrivate: true)?
 rsa.thumbprint()              // RFC 7638, base64url SHA-256: a good `kid`
 rsa.publicKey()               // what to publish
 ```
@@ -137,9 +137,9 @@ an EC point must be on its curve (and match `d`), an RSA private key must be con
 
 ```suraes
 // sign: any `@derive(Json)` struct, or a map `[String: json.Value]` for claims without a fixed shape
-let token = jwt.sign(claims, key, jwt.Alg.rs256, kid="2024-06", typ="JWT", headers=["x-env": json.Value.str("prod")])?
+let token = jwt.sign(claims, key, jwt.Alg.rs256, kid: "2024-06", typ: "JWT", headers: ["x-env": json.Value.str("prod")])?
 
-var v = jwt.Verifier(algs=[jwt.Alg.rs256, jwt.Alg.es256], keys=jwkSet.keys)
+var v = jwt.Verifier(algs: [jwt.Alg.rs256, jwt.Alg.es256], keys: jwkSet.keys)
 v.issuers = ["https://auth.example.com"]       // `iss` must be one of them
 v.audiences = ["my-api"]                       // `aud` (a string or a list) must contain one
 v.leeway = 30                                  // seconds of clock difference for exp/nbf/iat
@@ -174,7 +174,7 @@ let key = set.find("2024-06")                  // Key?
 let doc = set.toJwks()?                        // public keys only
 
 // keys from an identity provider, cached, refreshed when a token names an unknown `kid`
-let client = jwt.jwksClient("https://auth.example.com/.well-known/jwks.json", ttl=300.0, minRefresh=60.0)
+let client = jwt.jwksClient("https://auth.example.com/.well-known/jwks.json", ttl: 300.0, minRefresh: 60.0)
 let t = client.verify[Claims](verifier, token)?
 ```
 
@@ -196,14 +196,14 @@ import pkg.jwt
 fun login(req: web.Request, ctx: Ctx) -> web.Response {
     let user = checkPassword(req) ?? return web.unauthorized()
     let now = jwt.now()
-    let access = jwt.sign(Access(sub=user, exp=now + 600), ctx.key, jwt.Alg.es256)?
-    let refresh = jwt.sign(Refresh(sub=user, jti=newId(), exp=now + 14 * 86400), ctx.key, jwt.Alg.es256, typ="refresh+jwt")?
-    return web.json(Tokens(access=access, refresh=refresh))
+    let access = jwt.sign(Access(sub: user, exp: now + 600), ctx.key, jwt.Alg.es256)?
+    let refresh = jwt.sign(Refresh(sub: user, jti: newId(), exp: now + 14 * 86400), ctx.key, jwt.Alg.es256, typ: "refresh+jwt")?
+    return web.json(Tokens(access: access, refresh: refresh))
 }
 
 // POST /refresh: a refresh token (its own `typ`) buys a new access token, once
 fun refresh(req: web.Request, ctx: Ctx) -> web.Response {
-    var v = jwt.Verifier(algs=[jwt.Alg.es256], keys=[ctx.key.publicKey()], required=["exp", "jti"])
+    var v = jwt.Verifier(algs: [jwt.Alg.es256], keys: [ctx.key.publicKey()], required: ["exp", "jti"])
     v.typ = "refresh+jwt"
     let t = v.verify[Refresh](req.text()) ?? return web.unauthorized()
     if !ctx.store.useOnce(t.claims.jti) { return web.unauthorized() }     // a stolen token works once

@@ -18,7 +18,7 @@ and `RESULTS.md`.
 
 The implementations:
 
-- **suraes zstd**: `Compressor(level=1 | 3)`, `Decompressor()`.
+- **suraes zstd**: `Compressor(level: 1 | 3)`, `Decompressor()`.
 - **libzstd 1.6.0** (C) through Rust's `zstd` crate 0.13.6: `bulk::Compressor::new(1 | 3)`,
   `bulk::Decompressor`.
 - **klauspost/compress 1.21.0** (Go): `SpeedFastest` for level 1 and `SpeedDefault` for

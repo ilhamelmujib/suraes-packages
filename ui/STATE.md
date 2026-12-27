@@ -117,15 +117,15 @@ fun cartScreen(cart: Cart) -> Component {
     }
     return {
         let due = total(cart.items) - discount
-        Column(gap=10, padding=16) [
+        Column(gap: 10, padding: 16) [
             Text("{cart.items.count} items")
-            Text("To pay: {due} cents", size=22, bold=true)
-            Field(cart.coupon, placeholder="Coupon") { s -> cart.coupon = s }
+            Text("To pay: {due} cents", size: 22, bold: true)
+            Field(cart.coupon, placeholder: "Coupon") { s -> cart.coupon = s }
             PlainButton(if isBusy { "Checking…" } else { "Apply" }) { apply() }
-            if problem != "" { Text(problem, color="danger") }
-            Row(gap=8) [
+            if problem != "" { Text(problem, color: "danger") }
+            Row(gap: 8) [
                 PlainButton("Add tea") {
-                    cart.items = reduce(cart.items, .add(Item(name="tea", cents=450)))
+                    cart.items = reduce(cart.items, .add(Item(name: "tea", cents: 450)))
                 }
                 PlainButton("Empty") { cart.items = reduce(cart.items, .clear) }
             ]
@@ -134,7 +134,7 @@ fun cartScreen(cart: Cart) -> Component {
 }
 
 fun main() {
-    let cart = ui.kept(Cart(items=[Item(name="mug", cents=1200)]))
+    let cart = ui.kept(Cart(items: [Item(name: "mug", cents: 1200)]))
     ui.run(cartScreen(cart))
 }
 ```
@@ -198,7 +198,7 @@ import rules.{Item, total, reduce}
 
 @test
 fun removesByName() {
-    let items = [Item(name="mug", cents=1200), Item(name="tea", cents=450)]
+    let items = [Item(name: "mug", cents: 1200), Item(name: "tea", cents: 450)]
     assertEq(total(reduce(items, .remove("mug"))), 450)
 }
 ```
@@ -272,15 +272,15 @@ fun searchScreen(work: Work, take find: (String) -> Result[[String], String]) ->
     return {
         let s = store.now()
         Column([
-            Field(s.words, placeholder="A city", label="Search cities", key="words") { t -> store.send(.typed(t)) },
+            Field(s.words, placeholder: "A city", label: "Search cities", key: "words") { t -> store.send(.typed(t)) },
             when s.found {
                 .idle -> Text("Search for a city.")
-                .loading(nil) -> Spinner(label="Searching")
-                .failed(problem, _) -> Column([Text(problem), PlainButton("Try again") { store.send(.retryPressed) }], gap=8)
+                .loading(nil) -> Spinner(label: "Searching")
+                .failed(problem, _) -> Column([Text(problem), PlainButton("Try again") { store.send(.retryPressed) }], gap: 8)
                 // (one on its way leaves what was found on the screen)
-                .loading(some(l)) | .ready(l) -> if l.isEmpty { Text("No city by that name.") } else { ListView(l.count, itemHeight=44) { i -> Text(l[i]) } }
+                .loading(some(l)) | .ready(l) -> if l.isEmpty { Text("No city by that name.") } else { ListView(l.count, itemHeight: 44) { i -> Text(l[i]) } }
             },
-        ], gap=12, padding=16)
+        ], gap: 12, padding: 16)
     }
 }
 ```
@@ -429,7 +429,7 @@ public fun newChat(chats: any ChatRepository, work: Work, toChat: (String) -> ()
 The view takes a `NewChat` and says `p.now()` and `p.send(.typed(t))`; the route closes it with `p.close()`. A class
 with only a `store`, whose `now`, `send` and `close` pass the call on, adds nothing: leave it out.
 
-- **A value the view only reads belongs in the state,** set when the store is made: `AdListState(canAdvertise=true)`, not
+- **A value the view only reads belongs in the state,** set when the store is made: `AdListState(canAdvertise: true)`, not
   a field beside the store.
 - **A class is right when the page holds something else that lives as long as it does** and must be paused or closed
   with it, or that changes with every frame: a recorder, a player, a live line, a timer, a scroll position. Its `close`
@@ -471,7 +471,7 @@ const unreadColor = "#4c8dff"    // not NEWS
 
 - **No second name for a constant of another file.** `const TALL = recording.TALL` sends the reader to look it up:
   write `recording.controlHeight` where it is used.
-- **A number used once, whose place says what it is, needs no name:** `Row(gap=12, padX=16)`.
+- **A number used once, whose place says what it is, needs no name:** `Row(gap: 12, padX: 16)`.
 - **`CAPITALS` are for what is not a matter of looks:** limits and rules (`MOST_PHOTOS`, `PAGE`), texts, and the
   colours and sizes that the whole app shares in its design package.
 - **What a value is called for the reader belongs to the value.** "The nickname, or the username without one" is

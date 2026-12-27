@@ -69,7 +69,7 @@ fun main() {
 
 | | |
 |---|---|
-| `templates.generate(dir=, out=, runtime=)` | every template in `dir` (default `templates`) to one module, `out` (default `src/views.sur`); returns how many, or the file and line of a mistake |
+| `templates.generate(dir: , out: , runtime: )` | every template in `dir` (default `templates`) to one module, `out` (default `src/views.sur`); returns how many, or the file and line of a mistake |
 | `views.page(…) -> String` | renders `page.html` with its parameters |
 | `views.pageTo(&out, …)` | renders it into a `[UInt8]` buffer: several templates into one response, or a buffer used again |
 | `templates.compileTemplate(name, source)` | the code of one template, as a string |
@@ -198,7 +198,7 @@ A layout is a template with a `content: templates.Html` parameter:
 {# templates/index.html #}
 {% params user: User %}
 {% import model.{User} %}
-{% call layout(title="Home") %}
+{% call layout(title: "Home") %}
 <h1>Welcome, {{ user.name }}</h1>
 {% include userCard(user) %}
 {% endcall %}

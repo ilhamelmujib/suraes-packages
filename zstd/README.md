@@ -37,13 +37,13 @@ fun main() -> Result[(), zstd.ZstdError] {
 
 | | |
 |---|---|
-| `zstd.compress(data, level=3, checksum=false, dictionary=nil) -> [UInt8]` | `data` as one frame, which says how long its content is |
-| `zstd.decompress(data, maxSize=-1, dictionary=nil) -> Result[[UInt8], ZstdError]` | the content of one frame, or of several one after the other |
-| `zstd.Compressor(level=, checksum=, dictionary=)` | keeps its tables and buffers between calls: `compress(data)`, and `compressTo(data, from, to, &out)`, which writes to the end of a list |
-| `zstd.Decompressor(dictionary=)` | the same for reading: `decompress(data, maxSize=)` and `decompressTo(data, from, to, &out, maxSize=)` |
+| `zstd.compress(data, level: 3, checksum: false, dictionary: nil) -> [UInt8]` | `data` as one frame, which says how long its content is |
+| `zstd.decompress(data, maxSize: -1, dictionary: nil) -> Result[[UInt8], ZstdError]` | the content of one frame, or of several one after the other |
+| `zstd.Compressor(level: , checksum: , dictionary: )` | keeps its tables and buffers between calls: `compress(data)`, and `compressTo(data, from, to, &out)`, which writes to the end of a list |
+| `zstd.Decompressor(dictionary: )` | the same for reading: `decompress(data, maxSize: )` and `decompressTo(data, from, to, &out, maxSize: )` |
 | `zstd.dictionary(bytes) -> Result[Dictionary, ZstdError]` | a dictionary from a file of `zstd --train`, or from any bytes like the data to come |
-| `zstd.Reader(dictionary=, maxWindow=)` | reads a stream in pieces: `read(bytes)` gives what they decode to, `atEnd()` says whether a frame just ended |
-| `zstd.Writer(level=, checksum=, dictionary=, frameSize=)` | writes a stream in pieces: `write(bytes)`, `flush()`, `finish()` |
+| `zstd.Reader(dictionary: , maxWindow: )` | reads a stream in pieces: `read(bytes)` gives what they decode to, `atEnd()` says whether a frame just ended |
+| `zstd.Writer(level: , checksum: , dictionary: , frameSize: )` | writes a stream in pieces: `write(bytes)`, `flush()`, `finish()` |
 | `zstd.contentSize(data) -> Int?` | how many bytes the first frame holds, when its header says so |
 | `zstd.isFrame(data)`, `zstd.bound(n)` | whether bytes start with a frame; the most bytes that `n` bytes compress to |
 
@@ -82,8 +82,8 @@ itself. A dictionary holds bytes like theirs, and every frame reaches back into 
 
 ```suraes
 let dictionary = zstd.dictionary(fs.readBytes("events.dict")?)?
-let pack = zstd.Compressor(dictionary=some(dictionary))
-let unpack = zstd.Decompressor(dictionary=some(dictionary))
+let pack = zstd.Compressor(dictionary: some(dictionary))
+let unpack = zstd.Decompressor(dictionary: some(dictionary))
 let frame = pack.compress(message)
 let back = unpack.decompress(frame)?
 ```
@@ -128,7 +128,7 @@ A frame of 3 KB can hold 100 MB. `maxSize` is the most bytes a result may have, 
 that holds more is refused before any of it is made:
 
 ```suraes
-when zstd.decompress(body, maxSize=1_000_000) {
+when zstd.decompress(body, maxSize: 1_000_000) {
     .ok(plain) -> use(plain)
     .err(.tooLarge(limit)) -> reject("more than {limit} bytes")
     .err(e) -> reject(e.message())
@@ -149,7 +149,7 @@ connection or queue ([examples/messages.sur](examples/messages.sur)). They are c
 and not for two tasks at once: give each task its own.
 
 ```suraes
-let pack = zstd.Compressor(level=1)
+let pack = zstd.Compressor(level: 1)
 var out: [UInt8] = []
 for message in batch {
     out.truncate(0)
