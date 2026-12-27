@@ -44,8 +44,7 @@ notifications and Windows Hello answer "not available". See
 ## Quick start
 
 ```suraes
-import pkg.ui
-import pkg.ui.{Component, Button, Column, Row, Text, Field, ListView}
+import pkg.ui.*
 
 fun app() -> Component {
     var count = 0
@@ -57,16 +56,19 @@ fun app() -> Component {
                 Button("−", style=.soft) { count -= 1 }
                 Button("+") { count += 1 }
             ]
-            Field(draft, placeholder="What needs doing?") { s -> draft = s }
+            Field(draft, placeholder="What needs doing?") { draft = it }
             ListView(1000, itemHeight=48) { i -> Text("Row {i}") }
         ]
     }
 }
 
 fun main() {
-    ui.run(app())
+    run(app())
 }
 ```
+
+`import pkg.ui.*` brings every name; in a file with many of its own, name the ones it uses
+(`import pkg.ui.{Button, Column}`), or write `import pkg.ui` and `ui.run`.
 
 A component sets up its state once (a `var` for each value) and returns the closure that draws it. After a tap, an
 edit or a scroll, that closure runs again; the tree is laid out, and only the parts
@@ -198,10 +200,11 @@ How an app keeps its state, how a screen is written, and where each piece goes, 
 | Panels and people | `Card(children, onTap:)`: the surface colour, rounded, with a thin border, pressable with `onTap`. `PlainDivider(vertical:, inset:)`: a hairline. `PlainAvatar(name, source:)`: a round picture, or the name's initials on a colour the name picks. `Column` and `Row` take `border` (a colour or role), `shadow` (a soft shadow that many points deep) and `gradient` (`gradient(from, to, across:)`); `Card(shadow:)` is raised instead of bordered |
 | Badges and progress | `CountBadge(child, count:, dot:)`: a count ("99+" past 99) or a dot in a pill on the corner of an icon, icon button or avatar, read after it ("Inbox, 3"). `Progress(value)`: a bar, or with `ring` a ring, from 0 to 1, read as a percentage |
 | Buttons and list rows | `PlainButton(text, style:, icon:, enabled:)`: text, filled, tonal or outlined, with an icon before the text; disabled ones are dimmed and do nothing. `ListItem(title, subtitle:, leading:, trailing:, onTap:)`: a list row read as one button. `Row(align:)` "center", "top" or "bottom" keeps every child at its own height there, and "baseline" lines its texts up on one baseline |
+| Boxes and circles | `Box(size=44, radius=12, bg="surface") [ Icon(.photo) ]`: a box of its own size with what is in it in the middle; with nothing in it a bar, a line or a placeholder (`Box(width=20, height=2, bg="accent")`). `Circle(8, bg="danger")`: a round one, for dots, badges and round buttons |
 | Layers | `Stack(layers)`: views one over the other, the last on top; a tap goes to the top one under the finger. `Positioned(child, align:, margin:, x:, y:)` pins a layer at its own size to a side or corner, or at a place of its own. `Fab(icon, label, text:)`: a floating action button to pin over a screen. `Fit(child)` makes a row or column as wide as what is in it; `Center(child)`, `Align(child, at:)`, `Sized(child, width:, height:)` and `Aspect(child, ratio)` place and size one view |
 | Flowing and grids | `Wrap(children, gap:, runGap:)`: children at their own width, onto the next line when one is full (tags, chips). `Grid(children, columns:, minWidth:)`: equal columns, a fixed number or as many as fit, rows as tall as their tallest cell; `LazyGrid(count, columns:, itemHeight:) { i -> … }` builds only the rows in view |
-| Fonts | `useFont("Lora", ["fonts/Lora-Regular.ttf", "fonts/Lora-Bold.ttf"])` adds the app's own (`.ttf`, `.otf`, variable; each file says its weight and slope), `defaultFont("Lora")` uses it everywhere; `Text(font:, weight:, letterSpacing:)`, also in `span` and `textStyle`; "mono" and "serif" are the system's |
-| Text styles and opacity | `Text(s, style:)`: display, title, heading, subtitle, body, small or caption; `textStyle(name, size:, bold:, color:, font:, weight:, letterSpacing:)` changes one or adds the app's own. `Opacity(child, value)` shows a view see-through; `Transform(child, dx:, dy:, scale:, rotate:)` paints it moved, scaled and turned (taps follow it), for motion with `animated`; `Appear(child, from:, to:)` makes a view fade, slide or grow in the first time it shows, and out when it leaves |
+| Fonts | `useFont("Lora", ["fonts/Lora-Regular.ttf", "fonts/Lora-Bold.ttf"])` adds the app's own (`.ttf`, `.otf`, variable; each file says its weight and slope), `defaultFont("Lora")` uses it everywhere; `Text(font:, weight:, letterSpacing:)`, also in `span` and `TextStyle`; "mono" and "serif" are the system's |
+| Text styles and opacity | `Text(s, .title)`: display, title, heading, subtitle, body, small or caption. An app adds its own in an `extension TextStyle { static let price = TextStyle(size=20, bold=true) }` and writes `Text("$9", .price)`; `setTextStyle(.title, TextStyle(…))` changes a built-in one. `Opacity(child, value)` shows a view see-through; `Transform(child, dx:, dy:, scale:, rotate:)` paints it moved, scaled and turned (taps follow it), for motion with `animated`; `Appear(child, from:, to:)` makes a view fade, slide or grow in the first time it shows, and out when it leaves |
 | Work off the UI thread | `background(work) { result -> … }`: `work` runs on a task of its own (a network call, a file), `done` gets its result on the UI thread and the screen is drawn again |
 | Animation | `animated(v)`: a number that eases to a new value (`to(v, duration:, curve:)`, curves `easeOut`, `easeIn`, `easeInOut`, `linear`, `spring`), the screen drawn each frame only while it moves; `mixColor` for colours between two; switches and checkboxes slide, dialogs fade in and out, sheets slide up and down, screens slide |
 | Components | about 150 ready, styled parts through one module, named like types: `import pkg.ui.{Button, Alert}` then `Button("Save") { … }` (written by area in `src/parts`: `actions`, `display`, `feedback`, `forms`, `navigation`, `overlays`, `layout` and the blocks `marketing`, `accounts`, `commerce`, `apps`): buttons, inputs, alerts, tabs, menus, dialogs, pricing, sign-in, carts. One model of `tone`, `style` and `size`, six computed themes in light and dark (`chooseTheme("harbor")`, `themeFromAccent("brand", "#0e7c86")`), contrast checked in every theme, 44 point targets, right-to-left and text at twice the size tested. See [COMPONENTS.md](COMPONENTS.md) |

@@ -10,6 +10,14 @@
   `src/phrasedata.sur`. The menus of a Mac app take the language it starts in. No native reader has checked the translations.
 - **Changed:** in English, a group of one is read as "1 person" (it was "1 people"), and so are one day, hour and minute.
   `Item.value` of the accessibility tree is in the app's language: ask `Item.checked` whether a box is ticked or a switch is on.
+- **Breaking: a text style is a value, not a name in quotes.** `Text("Tickets", .title)` for `Text("Tickets", style="title")`.
+  An app's own styles are named in an extension, `extension TextStyle { static let price = TextStyle(size=20, bold=true) }`,
+  and used the same way: `Text("$9", .price)`; a style may also give the line height, italics and the most lines.
+  `setTextStyle(.title, TextStyle(size=30))` changes a built-in one for the whole app; `textStyle(…)` is gone. To move: `style="x"` →
+  `.x`, and each `textStyle("x", …)` of your own → a `static let x`. Needs a suraes with `static let` in types.
+- **A field of type `Load` starts as `.idle`** without `= .idle`.
+- **`Box` and `Circle`:** `Box(size=44, radius=12, bg="surface") [ Icon(.photo) ]` and `Circle(8, bg="danger")`, with what is
+  in them in the middle, for what was a `Column` with a width, a height and half of it as its radius.
 - **`app web dev`** builds the app again at each save, and the page loads itself again at the screen it was on.
   It asks the compiler to keep the code of what did not change: with a suraes that can, a build after an edit takes a third
   of the time.
