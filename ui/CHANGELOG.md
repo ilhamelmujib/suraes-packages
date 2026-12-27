@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **The components speak the app's language.** "Cancel", "Choose…", "Next page", the edit menu, the words of `SignIn`,
+  `ErrorPage` and the other blocks, and what a screen reader says ("selected", "Step 2 of 5") are in English, Indonesian,
+  Malay, Arabic, Spanish, French, German, Portuguese, Japanese, Chinese (simplified) and Korean. They follow the language of
+  the app's texts files, so an app only in English stays English on any phone; an app with no texts files has the one it chose
+  with `ui.setLanguage`. A line `pkg.ui.cancel = …` in a texts file says it otherwise, or in one more language; the keys are in
+  `src/phrasedata.sur`. The menus of a Mac app take the language it starts in. No native reader has checked the translations.
+- **Changed:** in English, a group of one is read as "1 person" (it was "1 people"), and so are one day, hour and minute.
+  `Item.value` of the accessibility tree is in the app's language: ask `Item.checked` whether a box is ticked or a switch is on.
 - **`app web dev`** builds the app again at each save, and the page loads itself again at the screen it was on.
 - **`app devices`** lists where the app can run from here: this computer, simulators, emulators, phones and the browser
   (`--json` for a program). `app dev`, `app ios dev`, `app android dev` and `app web run` take `--lines`: they say how it goes
