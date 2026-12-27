@@ -1,0 +1,486 @@
+// Without a database: what is written and read, and a played cluster that breaks at the worst moments.
+import std.net
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Mutex, Task}
+import std.time
+import client
+import client.{Client}
+import errors.{Neo4jError}
+import link
+import link.{Link}
+import pack
+import pack.{Unpacker}
+import rows.{Row}
+import values
+import values.{Duration, Moment, Value}
+
+// ---------- a played server ----------
+
+/// What a server does about a request.
+enum Act {
+    fine([String: Value])
+    rows([Value], [String: Value])
+    fail(String)
+    /// Hangs up without an answer.
+    drop
+}
+
+class Server {
+    let door: net.Listener
+    let major: Int
+    let minor: Int
+    /// `connection request text` of all that came.
+    let log: Mutex[[String]] = Mutex([])
+    let conns: Mutex[[net.Conn]] = Mutex([])
+    let tasks: Mutex[[Task[()]]] = Mutex([])
+    /// The answers, first come first served, for a request whose text begins with the word.
+    let plan: Mutex[[(String, Act)]] = Mutex([])
+
+    fun addr() -> String = self.door.address
+
+    fun next(name: String) -> Act = self.plan.with { inout l ->
+        for (i, (k, _)) in l.enumerate() {
+            if name.startsWith(k) {
+                return l.remove(i).1
+            }
+        }
+        if name.startsWith("PULL") { .fine(["bookmark": .text("mark")]) } else if name.startsWith("RUN") { .fine(["fields": .list([.text("x")])]) } else { .fine(["bookmark": .text("mark-{name}")]) }
+    }
+
+    fun then(name: String, act: Act) {
+        self.plan.with { inout l -> l.append((name, act)) }
+    }
+
+    fun seen(name: String) -> Int = self.log.with { l -> l.filter { it.contains(name) }.count }
+
+    fun serve() {
+        var n = 0
+        while let ok(c) = self.door.accept() {
+            n += 1
+            let k = n
+            self.conns.with { inout l -> l.append(c) }
+            let t = task.spawnDetached { self.talk(c, k) }
+            self.tasks.with { inout l -> l.append(t) }
+        }
+    }
+
+    fun talk(c: net.Conn, n: Int) {
+        let l = Link(conn: c)
+        if self.greet(l).isErr() {
+            c.close()
+            return
+        }
+        var failed = false
+        while let ok((tag, u)) = l.hear() {
+            var r = u
+            var said = ""
+            while let ok(v) = r.value() {
+                said += " {v.toString()}"
+            }
+            let name = when tag {
+                0x01 -> "HELLO"
+                0x6A -> "LOGON"
+                0x02 -> break
+                0x0F -> "RESET"
+                0x10 -> "RUN"
+                0x11 -> "BEGIN"
+                0x12 -> "COMMIT"
+                0x13 -> "ROLLBACK"
+                0x3F -> "PULL"
+                0x66 -> "ROUTE"
+                _ -> "?"
+            }
+            self.log.with { inout l -> l.append("{n} {name}{said}") }
+            if name == "RESET" {
+                failed = false
+            }
+            var b: [UInt8] = []
+            if failed {
+                l.say(0x7E, [])
+            } else {
+                when self.next("{name}{said}") {
+                    .fine(m) -> {
+                        pack.putMap(&b, m).expect("map")
+                        l.say(0x70, b, count: 1)
+                    }
+                    .rows(rows, m) -> {
+                        for x in rows {
+                            var o: [UInt8] = []
+                            pack.put(&o, .list([x])).expect("row")
+                            l.say(0x71, o, count: 1)
+                        }
+                        pack.putMap(&b, m).expect("map")
+                        l.say(0x70, b, count: 1)
+                    }
+                    .fail(code) -> {
+                        failed = true
+                        pack.putMap(&b, ["code": .text(code), "message": .text("played")]).expect("map")
+                        l.say(0x7F, b, count: 1)
+                    }
+                    .drop -> break
+                }
+            }
+            if l.flush().isErr() {
+                break
+            }
+        }
+        c.close()
+    }
+
+    fun greet(l: Link) -> Result[(), Neo4jError] {
+        var hello: [UInt8] = []
+        while hello.count < 20 {
+            if (l.conn.readInto(&hello, max: 20 - hello.count).ok() ?? 0) == 0 {
+                return err(.connect("gone"))
+            }
+        }
+        if self.major == 0 {
+            // a web server
+            l.conn.write("HTTP/1.1 400 Bad Request\r\n\r\n".bytes()).ok()
+            return err(.connect("web"))
+        }
+        // (an empty message first, as servers send while they work)
+        l.conn.write([0, 0, UInt8(self.minor), UInt8(self.major), 0, 0]).mapErr { e -> Neo4jError.connect(e.message()) }
+    }
+
+    fun end() {
+        self.door.close()
+        self.hangUp()
+        let all = self.tasks.with { inout l ->
+            let x = l
+            l = []
+            x
+        }
+        for t in all {
+            t.join()
+        }
+    }
+
+    fun hangUp() {
+        let all = self.conns.with { inout l ->
+            let x = l
+            l = []
+            x
+        }
+        for c in all {
+            c.shutdown()
+        }
+    }
+}
+
+fun played(n: Int, body: ([Server]) -> (), major: Int = 5, minor: Int = 4) {
+    var all: [Server] = []
+    var tasks: [Task[()]] = []
+    for _ in 0..<n {
+        let s = Server(door: net.listen("127.0.0.1:0").expect("listen"), major: major, minor: minor)
+        all.append(s)
+        tasks.append(task.spawnDetached { s.serve() })
+    }
+    body(all)
+    for s in all {
+        s.end()
+    }
+    for t in tasks {
+        t.join()
+    }
+}
+
+fun to(s: Server, size: Int = 4, waitTimeout: Double = 5.0, retry: Double = 5.0) -> Client =
+    client.connect("bolt://{s.addr()}", user: "me", password: "secret", size: size, waitTimeout: waitTimeout, retry: retry, timeout: 5.0).expect("connect")
+
+fun said[T](r: Result[T, Neo4jError]) -> String = when r {
+    ok(_) -> "ok"
+    err(.unsure(_)) -> "unsure"
+    err(.connect(_)) -> "connect"
+    err(.busy(_)) -> "busy"
+    err(.auth(_)) -> "auth"
+    err(e) -> if e.code().isEmpty { e.message() } else { e.code() }
+}
+
+// ---------- lost connections ----------
+
+@test
+fun aLostConnectionIsNotHidden() {
+    played(1) { all ->
+        let s = all[0]
+        let db = to(s)
+        // a statement that may write: nobody knows; one that reads is done again
+        s.then("RUN CREATE", .drop)
+        assertEq(said(db.run("CREATE (:A)")), "unsure")
+        assertEq(s.seen("RUN CREATE"), 1)
+        s.then("RUN MATCH", .drop)
+        assertEq(said(db.run("MATCH (n) RETURN n", reads: true)), "ok")
+        assertEq(s.seen("RUN MATCH"), 2)
+        // before the commit nothing has happened yet, so all is done again
+        s.then("RUN SET", .drop)
+        var times = 0
+        assertEq(said(db.write { tx ->
+            times += 1
+            tx.run("SET 1")
+        }), "ok")
+        assertEq(times, 2)
+        // while it commits: nobody knows
+        s.then("COMMIT", .drop)
+        times = 0
+        assertEq(said(db.write { tx ->
+            times += 1
+            tx.run("SET 2")
+        }), "unsure")
+        assertEq(times, 1)
+        // a server that went away while nobody asked for anything is no error at all
+        s.hangUp()
+        time.sleep(1.1)
+        assertEq(said(db.run("CREATE (:B)")), "ok")
+        db.close()
+    }
+}
+
+@test
+fun whatMayHelpIsTriedAgain() {
+    played(1) { all ->
+        let s = all[0]
+        let db = to(s)
+        s.then("RUN SET", .fail("Neo.TransientError.Transaction.DeadlockDetected"))
+        s.then("COMMIT", .fail("Neo.TransientError.Transaction.DeadlockDetected"))
+        var times = 0
+        assertEq(said(db.write { tx ->
+            times += 1
+            tx.run("SET 1")
+        }), "ok")
+        assertEq(times, 3)
+        s.then("RUN CREATE", .fail("Neo.TransientError.General.MemoryPoolOutOfMemoryError"))
+        assertEq(said(db.run("CREATE (:A)")), "ok")
+        assertEq(s.seen("RUN CREATE"), 2)
+        // not what cannot help, and not what has committed a part already
+        s.then("RUN WRONG", .fail("Neo.ClientError.Statement.SyntaxError"))
+        assertEq(said(db.run("WRONG")), "Neo.ClientError.Statement.SyntaxError")
+        s.then("RUN CALL", .fail("Neo.TransientError.Transaction.DeadlockDetected"))
+        assertEq(said(db.run("CALL \{ CREATE (:A) \} in transactions")), "Neo.TransientError.Transaction.DeadlockDetected")
+        assertEq(s.seen("RUN CALL"), 1)
+        db.close()
+        // and never when that is asked for
+        let once = to(s, retry: 0.0)
+        s.then("RUN SET", .fail("Neo.TransientError.Transaction.DeadlockDetected"))
+        assertEq(said(once.write { tx -> tx.run("SET 1") }), "Neo.TransientError.Transaction.DeadlockDetected")
+        once.close()
+    }
+}
+
+@test
+fun aRequestTravelsWithTheNext() {
+    played(1) { all ->
+        let s = all[0]
+        let db = to(s)
+        db.write { tx ->
+            tx.run("SET 1")?
+            tx.run("SET 2")
+        }.expect("write")
+        db.run("CREATE (:A)").expect("run")
+        let l = s.log.get().map { it.split(" ")[1] }
+        assertEq(l, ["HELLO", "LOGON", "BEGIN", "RUN", "PULL", "RUN", "PULL", "COMMIT", "RUN", "PULL"])
+        // what one transaction did is seen by the next, and the password is only in the login
+        let last = s.log.get().filter { it.contains("CREATE") }[0]
+        assert(last.contains("\"bookmarks\":[\"mark-COMMIT\"]") && last.contains("\"tx_timeout\":5000"), last)
+        assertEq(s.seen("secret"), 1)
+        assertEq(db.bookmarks(), ["mark"])
+        db.close()
+    }
+}
+
+@test
+fun piecesAndKeptAlive() {
+    played(1) { all ->
+        let s = all[0]
+        let db = to(s)
+        s.then("PULL", .rows([.int(1), .int(2)], ["has_more": .bool(true)]))
+        s.then("PULL", .rows([.int(3)], ["stats": .map(["nodes-created": .int(7), "contains-updates": .bool(true)])]))
+        var sum = 0
+        assertEq(db.each("MATCH") { r ->
+            sum += r.int("x")?
+            ok(())
+        }.expect("each"), 3)
+        assertEq(sum, 6)
+        s.then("PULL", .rows([], ["stats": .map(["nodes-created": .int(7)]), "statuses": .list([.map(["gql_status": .text("00000")]), .map(["title": .text("Old"), "description": .text("Do not")])])]))
+        let r = db.run("MATCH").expect("run")
+        assertEq(r.changes.get("nodes-created"), some(7))
+        assertEq(r.notices, ["Old: Do not"])
+        db.close()
+    }
+}
+
+@test
+fun oneConnectionForTwo() {
+    played(1) { all ->
+        let db = to(all[0], size: 1, waitTimeout: 0.2)
+        assertEq(said(db.write { _ -> db.run("RETURN 1") }), "busy")
+        assertEq(said(db.run("RETURN 1")), "ok")
+        // 20 tasks take turns
+        let bad: Atomic[Int] = Atomic(0)
+        scope {
+            for _ in 0..<20 {
+                spawn {
+                    if db.run("RETURN 1").isErr() {
+                        bad.add(1)
+                    }
+                }
+            }
+        }
+        assertEq(bad.load(), 0)
+        assertEq(all[0].seen("HELLO"), 1)
+        db.close()
+    }
+}
+
+// ---------- a cluster ----------
+
+fun table(readers: [Server], writers: [Server], routers: [Server], ttl: Int = 300) -> Act {
+    let part = { l: [Server], role: String -> Value.map(["role": .text(role), "addresses": .list(l.map { Value.text(it.addr()) })]) }
+    Act.fine(["rt": .map(["ttl": .int(ttl), "servers": .list([part(readers, "READ"), part(writers, "WRITE"), part(routers, "ROUTE")])])])
+}
+
+@test
+fun aClusterChangesItsLeader() {
+    played(3) { all ->
+        let (a, b, c) = (all[0], all[1], all[2])
+        a.then("ROUTE", table([b, c], [a], [a, b, c]))
+        let db = client.connect("neo4j://{a.addr()}?policy=near", user: "me", password: "x", timeout: 5.0, retry: 10.0).expect("connect")
+        assertEq(a.seen("policy"), 2)
+        db.run("CREATE (:A)").expect("write")
+        db.run("MATCH (n)", reads: true).expect("read")
+        db.read { tx -> tx.run("MATCH (m)") }.expect("read")
+        assertEq(a.seen("RUN CREATE"), 1)
+        assertEq(a.seen("RUN MATCH"), 0)
+        assertEq(b.seen("RUN MATCH") + c.seen("RUN MATCH"), 2)
+        // the leader is another one now: it is asked for again, and the statement goes there
+        a.then("RUN CREATE", .fail("Neo.ClientError.Cluster.NotALeader"))
+        a.then("ROUTE", table([a, c], [b], [a, b, c]))
+        db.run("CREATE (:B)").expect("write")
+        assertEq(b.seen("RUN CREATE (:B)"), 1)
+        // a server that dies: its work goes to the others
+        b.then("RUN SET", .drop)
+        b.door.close()
+        b.hangUp()
+        a.then("ROUTE", table([a], [c], [a, c]))
+        c.then("ROUTE", table([a], [c], [a, c]))
+        db.write { tx -> tx.run("SET 1") }.expect("write")
+        assertEq(c.seen("RUN SET"), 1)
+        db.close()
+    }
+}
+
+@test
+fun theTableGetsOld() {
+    played(1) { all ->
+        let s = all[0]
+        s.then("ROUTE", table([s], [s], [s], ttl: 1))
+        s.then("ROUTE", table([s], [s], [s]))
+        let db = client.connect("neo4j://{s.addr()}", user: "me", password: "x").expect("connect")
+        db.run("MATCH (n)").expect("run")
+        assertEq(s.seen("ROUTE"), 1)
+        time.sleep(1.1)
+        db.run("MATCH (n)").expect("run")
+        db.run("MATCH (n)").expect("run")
+        assertEq(s.seen("ROUTE"), 2)
+        db.close()
+    }
+}
+
+// ---------- entering ----------
+
+@test
+fun olderServers() {
+    for (major, minor) in [(4, 4), (5, 0), (5, 1), (6, 0)] {
+        played(1, { all ->
+            let db = to(all[0])
+            db.run("RETURN 1").expect("run")
+            // before 5.1 the password is a part of the greeting
+            assertEq(all[0].seen("LOGON"), if major * 10 + minor >= 51 { 1 } else { 0 })
+            assertEq(all[0].seen("patch_bolt"), if major == 4 { 1 } else { 0 })
+            assertEq(all[0].seen("bolt_agent"), if major * 10 + minor >= 53 { 1 } else { 0 })
+            db.close()
+        }, major: major, minor: minor)
+    }
+}
+
+@test
+fun wrongDoors() {
+    let at = { url: String -> said(client.connect(url, connectTimeout: 1.0)) }
+    assert(at("http://localhost").contains("begins with http://"))
+    assert(at("neo4j://me:secret@localhost").contains("arguments of their own"))
+    assert(!at("neo4j://me:secret@localhost").contains("secret"))
+    assertEq(said(client.connect("bolt://localhost", size: 0)), "neo4j: size 0: at least one connection is needed")
+    assertEq(at("bolt://127.0.0.1:1"), "connect")
+    played(1, { all ->
+        let r = client.connect("bolt://{all[0].addr()}")
+        assert(r.mapErr { e -> e.message() }.err().expect("in").contains("speaks HTTP"))
+    }, major: 0)
+    played(1) { all ->
+        all[0].then("LOGON", .fail("Neo.ClientError.Security.Unauthorized"))
+        assertEq(at("bolt://{all[0].addr()}"), "auth")
+        // an encrypted connection to a server without encryption ends in time
+        assertEq(at("bolt+s://{all[0].addr()}"), "connect")
+    }
+}
+
+// ---------- values ----------
+
+@test
+fun theBytesOfTheSpecification() {
+    let cases: [(Value, [UInt8])] = [
+        (.null, [0xC0]), (.bool(true), [0xC3]), (.int(1), [0x01]), (.int(-1), [0xFF]), (.int(-17), [0xC8, 0xEF]), (.int(1234), [0xC9, 0x04, 0xD2]),
+        (.double(1.23), [0xC1, 0x3F, 0xF3, 0xAE, 0x14, 0x7A, 0xE1, 0x47, 0xAE]), (.text("A"), [0x81, 0x41]),
+        (.text("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), [0xD0, 0x1A] + "ABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes()), (.bytes([1, 2, 3]), [0xCC, 3, 1, 2, 3]),
+        (.list([.int(1), .int(2), .int(3)]), [0x93, 1, 2, 3]), (.map(["one": .text("eins")]), [0xA1, 0x83, 0x6F, 0x6E, 0x65, 0x84, 0x65, 0x69, 0x6E, 0x73]),
+    ]
+    for (v, want) in cases {
+        var b: [UInt8] = []
+        pack.put(&b, v).expect("put")
+        assertEq(b, want)
+        var u = Unpacker(data: b)
+        assertEq(u.value().expect("value").toJson(), v.toJson())
+    }
+}
+
+@test
+fun nonsenseIsAnError() {
+    var chance = Rng(20261227)
+    var fine = 0
+    for i in 0..<200000 {
+        var b: [UInt8] = []
+        // often a structure, whose tags are rare in noise
+        if i % 2 == 0 {
+            b = [UInt8(0xB0 + chance.nextInt(0, 9)), [UInt8(0x4E), 0x52, 0x72, 0x50, 0x44, 0x54, 0x74, 0x49, 0x69, 0x46, 0x66, 0x64, 0x45, 0x58, 0x59, 0x56, 0x3F][chance.nextInt(0, 17)]]
+        }
+        for _ in 0..<chance.nextInt(0, 24) {
+            b.append(UInt8(if chance.nextInt(0, 3) == 0 { chance.nextInt(0x80, 0xF0) } else { chance.nextInt(0, 256) }))
+        }
+        var u = Unpacker(data: b)
+        if let ok(v) = u.value() {
+            fine += 1
+            assert(v.toJson().count > 0)
+        }
+    }
+    assert(fine > 100)
+}
+
+@derive(Json)
+struct Thing {
+    id: Int
+    name: String
+    price: Double
+    more: [String: Bool]
+    none: Int?
+}
+
+@test
+fun valuesFromStructs() {
+    let v = values.value([Thing(id: 9007199254740993, name: "a \"b\" \\ \u{e9}\n", price: 3.0, more: ["x": true, "y": false], none: nil)])
+    assertEq(v.toJson(), "[\{\"id\":9007199254740993,\"name\":\"a \\\"b\\\" \\\\ \u{e9}\\n\",\"price\":3.0,\"more\":\{\"x\":true,\"y\":false\},\"none\":null\}]")
+    let empty: [String: Int] = [:]
+    assertEq(values.value(empty).toJson(), "\{\}")
+    assertEq(values.moment(1798342777.5).toString(), "2026-12-27T03:39:37.5Z")
+    assertEq(Value.duration(Duration(months: 14, days: 3, seconds: -4, nanos: 500000000)).toString(), "P14M3DT-3.5S")
+    assertEq(Value.duration(Duration()).toString(), "PT0S")
+    assert(values.day("2026-02-30") == nil)
+}

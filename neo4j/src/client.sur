@@ -1,0 +1,642 @@
+//! The client: connections, transactions, and which server gets a statement.
+
+import std.fs
+import std.random.{Rng}
+import std.time
+import std.url as url_
+import std.x509
+import errors.{Neo4jError}
+import link
+import link.{Door, Link}
+import pack
+import rows.{Row, Rows}
+import values.{Value}
+
+/// How many records are asked for at once by `each`.
+const PIECE = 1000
+
+/// A place for a connection.
+class Slot {
+    link: Link? = nil
+    used: Double = 0.0
+}
+
+/// A server, and its connections.
+class Host {
+    let addr: String
+    let slots: [Mutex[Slot]]
+    /// The places that nobody uses; the last one is the next to be taken, so that a quiet program needs few connections.
+    let free: Mutex[[Int]]
+    /// One entry for each of them, to wait for.
+    let tokens: Channel[Int]
+    let inUse: Atomic[Int] = Atomic(0)
+}
+
+fun hostAt(addr: String, size: Int) -> Host {
+    var slots: [Mutex[Slot]] = []
+    var free: [Int] = []
+    let tokens = Channel[Int](size)
+    for i in 0..<size {
+        slots.append(Mutex(Slot()))
+        free.append(size - 1 - i)
+        tokens.send(0)
+    }
+    Host(addr: addr, slots: slots, free: Mutex(free), tokens: tokens)
+}
+
+/// Which servers do what, and until when that holds.
+struct Table {
+    readers: [String] = []
+    writers: [String] = []
+    routers: [String] = []
+    until: Double = 0.0
+}
+
+/// A database, to be shared by all tasks of a program.
+///
+/// ```
+/// let db = neo4j.connect("neo4j+s://example.databases.neo4j.io", user: "neo4j", password: "…")?
+/// db.run("CREATE (:Person \{name: $name\})", ["name": .text("Siti")])?
+/// ```
+public class Client {
+    let door: Door
+    let seed: String
+    let routed: Bool
+    let database: String
+    let timeout: Double
+    let retry: Double
+    let waitTimeout: Double
+    let size: Int
+    let hosts: Mutex[[String: Host]] = Mutex([:])
+    let table: Mutex[Table] = Mutex(Table())
+    /// One task at a time asks who does what.
+    let asking: Mutex[Int] = Mutex(0)
+    /// What the next transaction has to see.
+    let marks: Mutex[[String]] = Mutex([])
+    let over: Atomic[Bool] = Atomic(false)
+
+    // ---------- connections ----------
+
+    fun host(addr: String) -> Host = self.hosts.with { inout m ->
+        if let some(h) = m.get(addr) {
+            return h
+        }
+        let h = hostAt(addr, self.size)
+        m[addr] = h
+        h
+    }
+
+    /// Runs `body` with a connection to a server.
+    fun on[R](h: Host, body: (Link) -> Result[R, Neo4jError]) -> Result[R, Neo4jError] {
+        if self.over.load() {
+            return err(.invalid("the client is closed"))
+        }
+        if h.tokens.receive(timeout: self.waitTimeout) == nil {
+            return err(.busy("no connection was free within {self.waitTimeout} s (all {self.size} in use)"))
+        }
+        let i = h.free.with { inout f -> f.pop() ?? panic("neo4j: a token without a place") }
+        h.inUse.add(1)
+        defer {
+            h.inUse.add(-1)
+            h.free.with { inout f -> f.append(i) }
+            h.tokens.send(0)
+        }
+        h.slots[i].with { inout s ->
+            if let some(l) = s.link {
+                // (what a transaction that panicked left behind, or a connection that may have died while it was not used)
+                if l.broken.isEmpty && (l.dirty || l.owed > 0 || time.now() - s.used > 1.0) {
+                    l.limit(5.0)
+                    l.clean().ok()
+                }
+                if !l.broken.isEmpty {
+                    s.link = nil
+                }
+            }
+            let l = when s.link {
+                some(l) -> l
+                nil -> {
+                    let l = link.open(h.addr, self.door)?
+                    s.link = some(l)
+                    l
+                }
+            }
+            var silence = if self.timeout > 0.0 { self.timeout + 5.0 } else { 0.0 }
+            if l.hint > 0.0 && (silence == 0.0 || l.hint < silence) {
+                silence = l.hint
+            }
+            l.limit(silence)
+            let r = body(l)
+            if l.broken.isEmpty && (l.dirty || l.owed > 0) {
+                l.clean().ok()
+            }
+            if self.over.load() {
+                l.close()
+            }
+            if !l.broken.isEmpty {
+                s.link = nil
+            }
+            s.used = time.now()
+            r
+        }
+    }
+
+    // ---------- who does what ----------
+
+    /// Asks a server for the servers of the database.
+    fun ask(addr: String) -> Result[Table, Neo4jError] {
+        let marks = self.marks.get()
+        self.on(self.host(addr)) { l ->
+            var b: [UInt8] = []
+            var c: [String: Value] = ["address": .text(self.seed)]
+            for (k, v) in self.door.context ?? [:] {
+                c[k] = Value.text(v)
+            }
+            pack.putMap(&b, c)?
+            pack.put(&b, .list(marks.map { Value.text(it) }))?
+            pack.putMap(&b, if self.database.isEmpty { [:] } else { ["db": .text(self.database)] })?
+            l.say(link.ROUTE, b, count: 3)
+            l.flush()?
+            let rt = pack.mapOf((l.done()?).get("rt") ?? Value.null)
+            var t = Table(until: time.now() + Double(pack.intOf(rt.get("ttl") ?? Value.int(300)).max(1)))
+            for s in pack.listOf(rt.get("servers") ?? Value.null) {
+                let m = pack.mapOf(s)
+                let a = pack.texts(m.get("addresses") ?? Value.null)
+                when (m.get("role") ?? Value.null).toString() {
+                    "READ" -> t.readers = a
+                    "WRITE" -> t.writers = a
+                    "ROUTE" -> t.routers = a
+                    _ -> {}
+                }
+            }
+            if t.readers.isEmpty && t.writers.isEmpty {
+                return err(.connect("{addr} knows no server for this database"))
+            }
+            ok(t)
+        }
+    }
+
+    /// The server for the next statement.
+    fun choose(reads: Bool) -> Result[Host, Neo4jError] {
+        if !self.routed {
+            return ok(self.host(self.seed))
+        }
+        var t = self.table.get()
+        let fits = { t: Table -> time.now() < t.until && !(if reads { t.readers } else { t.writers }).isEmpty }
+        if !fits(t) {
+            t = self.asking.with { _ ->
+                // somebody else may have asked meanwhile
+                let now = self.table.get()
+                if fits(now) {
+                    return ok(now)
+                }
+                var last = Neo4jError.connect("no server")
+                for a in now.routers + [self.seed] {
+                    when self.ask(a) {
+                        ok(n) -> {
+                            self.table.with { inout x -> x = n }
+                            return ok(n)
+                        }
+                        err(e) -> {
+                            last = e
+                            if let .auth(_) = e {
+                                break
+                            }
+                        }
+                    }
+                }
+                err(last)
+            }?
+        }
+        let l = if reads { t.readers } else { t.writers }
+        if l.isEmpty {
+            // (while the servers elect a new leader)
+            return err(.connect("there is no server that takes writes now"))
+        }
+        // the one with the least to do
+        var best = self.host(l[0])
+        for a in l[1:] {
+            let h = self.host(a)
+            if h.inUse.load() < best.inUse.load() {
+                best = h
+            }
+        }
+        ok(best)
+    }
+
+    /// Learns from an error that a server is away, or not the leader any more.
+    fun learn(addr: String, e: Neo4jError) {
+        if !self.routed {
+            return
+        }
+        if e.isMoved() {
+            self.table.with { inout t -> t.writers = t.writers.filter { it != addr } }
+        } else if let .connect(_) = e {
+            self.table.with { inout t ->
+                t.readers = t.readers.filter { it != addr }
+                t.writers = t.writers.filter { it != addr }
+                t.routers = t.routers.filter { it != addr }
+            }
+        }
+    }
+
+    /// Runs `body` on a server that fits, again while that may help.
+    fun again[R](reads: Bool, body: (Link) -> Result[R, Neo4jError]) -> Result[R, Neo4jError] {
+        let until = time.now() + self.retry
+        var nap = 0.05
+        var chance = Rng()
+        var first = true
+        loop {
+            var addr = ""
+            let r = when self.choose(reads) {
+                ok(h) -> {
+                    addr = h.addr
+                    self.on(h, body)
+                }
+                err(e) -> err(e)
+            }
+            let e = when r {
+                ok(x) -> return ok(x)
+                err(e) -> e
+            }
+            self.learn(addr, e)
+            if !e.isTransient() || self.retry <= 0.0 {
+                return err(e)
+            }
+            // half of the time is chance, so that those who were in each other's way are not again
+            let wait = if first && !e.code().contains(".TransientError.") { 0.0 } else { nap * (0.5 + 0.5 * chance.next()) }
+            first = false
+            if time.now() + wait > until {
+                return err(e)
+            }
+            time.sleep(wait)
+            nap = (nap * 2.0).min(2.0)
+        }
+    }
+
+    // ---------- statements ----------
+
+    /// What a transaction is to know; `marks` is what it has to see.
+    fun extra(reads: Bool, marks: [String]) -> [String: Value] {
+        var m: [String: Value] = [:]
+        if reads {
+            m["mode"] = Value.text("r")
+        }
+        if !marks.isEmpty {
+            m["bookmarks"] = Value.list(marks.map { Value.text(it) })
+        }
+        if !self.database.isEmpty {
+            m["db"] = Value.text(self.database)
+        }
+        if self.timeout > 0.0 {
+            m["tx_timeout"] = Value.int(Int(self.timeout * 1000.0).max(1))
+        }
+        m
+    }
+
+    /// The next transaction sees what this one did.
+    fun saw(before: [String], m: [String: Value]) {
+        if let some(.text(b)) = m.get("bookmark") {
+            self.marks.with { inout l -> l = l.filter { !before.contains(it) && it != b } + [b] }
+        }
+    }
+
+    /// Runs one statement in a transaction of its own, and returns its rows.
+    ///
+    /// It is tried again when the database says that this may help, as after a deadlock. If the connection is lost while a statement
+    /// runs that may write, the error is `.unsure`: nobody knows whether it was done.
+    ///
+    /// @param reads the statement only reads: any server of a cluster may answer, and it is tried again after a lost connection.
+    public fun run(cypher: String, params: [String: Value] = [:], reads: Bool = false) -> Result[Rows, Neo4jError] {
+        let marks = self.marks.get()
+        // `CALL { … } IN TRANSACTIONS` commits as it goes, so what is done must not be done again
+        let parts = cypher.uppercased().contains("TRANSACTIONS")
+        var stop: Neo4jError? = nil
+        let r = self.again(reads) { l ->
+            var out = Rows()
+            when statement(l, cypher, params, self.extra(reads, marks), -1, { c -> out.columns = c }) { v ->
+                out.rows.append(Row(columns: out.columns, values: v))
+                ok(())
+            } {
+                ok(m) -> {
+                    finish(&out, m)
+                    self.saw(marks, m)
+                    ok(out)
+                }
+                err(e) -> {
+                    let e = lost(e, l, reads)
+                    if parts && l.sent {
+                        stop = some(e)
+                        return ok(out)
+                    }
+                    err(e)
+                }
+            }
+        }
+        if let some(e) = stop {
+            return err(e)
+        }
+        r
+    }
+
+    /// Runs one statement and gives its rows to `body` one by one, for more rows than fit into memory: the next ones are only asked for
+    /// when `body` is done with those before. An error of `body` ends it, and undoes what the statement did.
+    ///
+    /// It is not tried again: `body` would see the same rows twice.
+    ///
+    /// @return how many rows there were.
+    public fun each(cypher: String, params: [String: Value] = [:], reads: Bool = false, body: (Row) -> Result[(), Error]) -> Result[Int, Error] {
+        let marks = self.marks.get()
+        let h = self.choose(reads)?
+        var stop: Error? = nil
+        var n = 0
+        let r = self.on(h) { l ->
+            var columns: [String] = []
+            let r = statement(l, cypher, params, self.extra(reads, marks), PIECE, { c -> columns = c }) { v ->
+                n += 1
+                if let err(e) = body(Row(columns: columns, values: v)) {
+                    stop = some(e)
+                    return err(.invalid("stopped"))
+                }
+                ok(())
+            }
+            let m = r.mapErr { e -> lost(e, l, reads) }?
+            self.saw(marks, m)
+            ok(())
+        }
+        if let some(e) = stop {
+            return err(e)
+        }
+        if let err(e) = r {
+            self.learn(h.addr, e)
+        }
+        r?
+        ok(n)
+    }
+
+    /// Runs `body` in a transaction: all of it happens, or, when `body` returns an error, nothing.
+    ///
+    /// ```
+    /// db.write { tx ->
+    ///     let from = tx.run("MATCH (a:Account \{id: $id\}) SET a.sum = a.sum - $n RETURN a.sum AS sum", ["id": .int(1), "n": .int(50)])?
+    ///     if from.count() == 0 || from.rows[0].int("sum")? < 0 {
+    ///         return err(.invalid("not enough"))
+    ///     }
+    ///     tx.run("MATCH (a:Account \{id: $id\}) SET a.sum = a.sum + $n", ["id": .int(2), "n": .int(50)])
+    /// }?
+    /// ```
+    ///
+    /// `body` may run more than once: after a deadlock, or when the connection is lost, all of it is done again. So it should change
+    /// nothing but the database.
+    public fun write[T](body: (Tx) -> Result[T, Neo4jError]) -> Result[T, Neo4jError] = self.transaction(false, body)
+
+    /// `write` for a transaction that only reads: in a cluster it goes to any server that has the data.
+    public fun read[T](body: (Tx) -> Result[T, Neo4jError]) -> Result[T, Neo4jError] = self.transaction(true, body)
+
+    fun transaction[T](reads: Bool, body: (Tx) -> Result[T, Neo4jError]) -> Result[T, Neo4jError] = self.again(reads) { l ->
+        let marks = self.marks.get()
+        var b: [UInt8] = []
+        pack.putMap(&b, self.extra(reads, marks))?
+        // it leaves together with the first statement
+        l.say(link.BEGIN, b, count: 1)
+        let tx = Tx(l: l, begun: false)
+        let r = body(tx)
+        tx.over = true
+        if let some(e) = tx.failed {
+            // (an error that `body` did not pass on: the database has undone everything all the same)
+            return when r {
+                ok(_) -> err(e)
+                err(x) -> err(x)
+            }
+        }
+        let x = when r {
+            ok(x) -> x
+            err(e) -> {
+                if tx.begun {
+                    l.say(link.ROLLBACK, [])
+                    if l.flush().isOk() {
+                        l.done().ok()
+                    }
+                } else {
+                    l.forget()
+                }
+                return err(e)
+            }
+        }
+        l.say(link.COMMIT, [])
+        l.flush().mapErr { e -> lost(e, l, reads) }?
+        if !tx.begun {
+            l.done()?
+        }
+        let m = l.done().mapErr { e -> lost(e, l, reads) }?
+        self.saw(marks, m)
+        ok(x)
+    }
+
+    /// What the next transaction has to see, to hand to another program (`see`): in a cluster its reads then wait until the server they
+    /// go to has it. Within one client this happens by itself.
+    public fun bookmarks() -> [String] = self.marks.get()
+
+    /// The next transactions see what another client did (`bookmarks`).
+    public fun see(bookmarks: [String]) {
+        self.marks.with { inout l -> l = l.filter { !bookmarks.contains(it) } + bookmarks }
+    }
+
+    /// The name and version of the server: `Neo4j/2026.11.0`.
+    public fun version() -> Result[String, Neo4jError] = self.again(true) { l -> ok(l.server) }
+
+    /// Closes the connections: those in use when their work is done.
+    public fun close() {
+        self.over.store(true)
+        for (_, h) in self.hosts.get() {
+            // each place that is free now; the others close when they are given back
+            for i in h.free.get() {
+                h.slots[i].with { inout s ->
+                    s.link?.close()
+                    s.link = nil
+                }
+            }
+        }
+    }
+}
+
+/// A transaction (`Client.write`, `Client.read`); it ends with the function that got it.
+public class Tx {
+    let l: Link
+    begun: Bool
+    failed: Neo4jError? = nil
+    over: Bool = false
+    /// While `each` gives rows.
+    giving: Bool = false
+
+    fun go(cypher: String, params: [String: Value], piece: Int, columns: ([String]) -> (), row: ([Value]) -> Result[(), Neo4jError]) -> Result[[String: Value], Neo4jError] {
+        if self.over {
+            return err(.invalid("the transaction is over"))
+        }
+        if self.giving {
+            return err(.invalid("a statement inside `each` of the same transaction: collect the rows first"))
+        }
+        if let some(e) = self.failed {
+            return err(e)
+        }
+        self.giving = true
+        defer {
+            self.giving = false
+        }
+        let first = !self.begun
+        let r = statement(self.l, cypher, params, [:], piece, columns, row, begins: first)
+        if self.l.sent {
+            self.begun = true
+        }
+        if let err(e) = r {
+            if self.l.dirty || !self.l.broken.isEmpty {
+                self.failed = some(e)
+            }
+        }
+        r
+    }
+
+    /// Runs a statement and returns its rows. After an error of the database the transaction is lost: `write` returns that error.
+    public fun run(cypher: String, params: [String: Value] = [:]) -> Result[Rows, Neo4jError] {
+        var out = Rows()
+        let m = self.go(cypher, params, -1, { c -> out.columns = c }) { v ->
+            out.rows.append(Row(columns: out.columns, values: v))
+            ok(())
+        }?
+        finish(&out, m)
+        ok(out)
+    }
+
+    /// Runs a statement and gives its rows to `body` one by one (`Client.each`). An error of `body` ends the transaction.
+    public fun each(cypher: String, params: [String: Value] = [:], body: (Row) -> Result[(), Neo4jError]) -> Result[Int, Neo4jError] {
+        var columns: [String] = []
+        var n = 0
+        self.go(cypher, params, PIECE, { c -> columns = c }) { v ->
+            n += 1
+            body(Row(columns: columns, values: v))
+        }?
+        ok(n)
+    }
+}
+
+/// What a lost connection means for a statement that was on its way.
+fun lost(e: Neo4jError, l: Link, reads: Bool) -> Neo4jError = when e {
+    .connect(m) if !reads && l.sent -> .unsure(m)
+    _ -> e
+}
+
+/// Runs one statement: both of its requests travel together, so it takes one round trip.
+fun statement(l: Link, cypher: String, params: [String: Value], extra: [String: Value], piece: Int, columns: ([String]) -> (), row: ([Value]) -> Result[(), Neo4jError], begins: Bool = false) -> Result[[String: Value], Neo4jError] {
+    l.sent = false
+    var b: [UInt8] = []
+    pack.putText(&b, cypher)
+    pack.putMap(&b, params)?
+    pack.putMap(&b, extra)?
+    l.say(link.RUN, b, count: 3)
+    pull(l, piece)?
+    l.sent = true
+    l.flush()?
+    if begins {
+        l.done()?
+    }
+    let head = l.done()?
+    columns(pack.texts(head.get("fields") ?? Value.null))
+    loop {
+        let m = l.answer(row).mapErr { e ->
+            // (what the server still has for us is not wanted any more)
+            l.dirty = true
+            e
+        }?
+        when m.get("has_more") {
+            some(.bool(true)) -> {
+                pull(l, piece)?
+                l.flush()?
+            }
+            _ -> return ok(m)
+        }
+    }
+}
+
+fun pull(l: Link, n: Int) -> Result[(), Neo4jError] {
+    var b: [UInt8] = []
+    pack.putMap(&b, ["n": .int(n)])?
+    l.say(link.PULL, b, count: 1)
+    ok(())
+}
+
+/// What the database says about a statement when it is done.
+fun finish(inout r: Rows, m: [String: Value]) {
+    for (k, v) in pack.mapOf(m.get("stats") ?? Value.null) {
+        if let .int(n) = v {
+            r.changes[k] = n
+        }
+    }
+    for n in pack.listOf(m.get("notifications") ?? m.get("statuses") ?? Value.null) {
+        let x = pack.mapOf(n)
+        if let some(t) = x.get("title") {
+            r.notices.append("{t.toString()}: {(x.get("description") ?? Value.null).toString()}")
+        }
+    }
+    r.plan = m.get("profile") ?? m.get("plan") ?? Value.null
+}
+
+/// Connects to a database. The first connection is made now, so that a wrong address or password is found here.
+///
+/// @param url `neo4j://host:7687` for a cluster or a single server: the servers say themselves who takes writes and who reads.
+///   `bolt://host:7687` for exactly this server; Memgraph needs this one. With `+s` the connection is encrypted and the certificate is
+///   checked (`neo4j+s://…`, as in Aura); with `+ssc` any certificate is taken, which does not protect from somebody in between.
+/// @param database the name of the database; empty: the one that the user has by default.
+/// @param timeout the most seconds of a transaction, which the server then stops; 0: as long as the server allows.
+/// @param size the most connections to each server.
+/// @param waitTimeout the most seconds to wait for a free connection when all are in use, then `.busy`.
+/// @param retry for how many seconds a transaction is tried again when the database says that this may help; 0: never.
+/// @param roots a PEM file with the certificates to trust in place of those of the system.
+public fun connect(url: String, user: String = "neo4j", password: String = "", database: String = "", timeout: Double = 60.0, size: Int = 20,
+    connectTimeout: Double = 10.0, waitTimeout: Double = 30.0, retry: Double = 30.0, roots: String = "") -> Result[Client, Neo4jError] {
+    if size < 1 {
+        return err(.invalid("size {size}: at least one connection is needed"))
+    }
+    let parts = url.split("://")
+    if parts.count > 2 {
+        return err(.invalid("not an address: {url}"))
+    }
+    let scheme = if parts.count == 2 { parts[0] } else { "bolt" }
+    let rest = parts[parts.count - 1]
+    let crypt = when scheme {
+        "bolt" | "neo4j" -> 0
+        "bolt+ssc" | "neo4j+ssc" -> 1
+        "bolt+s" | "neo4j+s" -> 2
+        _ -> return err(.invalid("the address begins with {scheme}://, not with neo4j://, neo4j+s://, bolt:// or bolt+s://"))
+    }
+    let routed = scheme.startsWith("neo4j")
+    let halves = rest.split("?")
+    var addr = halves[0]
+    while addr.endsWith("/") {
+        addr = addr[:addr.count - 1]
+    }
+    if addr.isEmpty || addr.contains("@") || addr.contains("/") {
+        return err(.invalid("an address is a host and perhaps a port; user and password are arguments of their own"))
+    }
+    let port = if addr.startsWith("[") { addr.contains("]:") } else { addr.contains(":") }
+    if !port {
+        addr = "{addr}:7687"
+    }
+    var context: [String: String]? = nil
+    if routed {
+        var c: [String: String] = ["address": addr]
+        if halves.count > 1 {
+            for (k, v) in url_.parseQuery(halves[1], lenient: false) ?? return err(.invalid("not an address: {url}")) {
+                c[k] = v
+            }
+        }
+        context = some(c)
+    }
+    let certs = if roots.isEmpty { [] } else { x509.parsePem(fs.readText(roots).mapErr { e -> Neo4jError.invalid("roots: {e.message()}") }?) }
+    if !roots.isEmpty && certs.isEmpty {
+        return err(.invalid("roots: {roots} has no certificate"))
+    }
+    let c = Client(door: Door(user: user, password: password, tls: crypt, roots: certs, connectTimeout: connectTimeout, context: context),
+        seed: addr, routed: routed, database: database, timeout: timeout, retry: retry, waitTimeout: waitTimeout, size: size)
+    let h = c.choose(true)?
+    c.on(h) { _ -> ok(()) }?
+    ok(c)
+}

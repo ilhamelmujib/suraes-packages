@@ -1,0 +1,359 @@
+//! One connection, which speaks Bolt.
+
+import std.net
+import std.time
+import std.tls
+import std.x509
+import errors.{Neo4jError}
+import pack
+import pack.{Unpacker}
+import values.{Value}
+
+internal const HELLO = 0x01
+internal const LOGON = 0x6A
+internal const GOODBYE = 0x02
+internal const RESET = 0x0F
+internal const RUN = 0x10
+internal const BEGIN = 0x11
+internal const COMMIT = 0x12
+internal const ROLLBACK = 0x13
+internal const DISCARD = 0x2F
+internal const PULL = 0x3F
+internal const ROUTE = 0x66
+
+internal const SUCCESS = 0x70
+internal const RECORD = 0x71
+internal const IGNORED = 0x7E
+internal const FAILURE = 0x7F
+
+/// The most bytes of a message.
+const LARGEST = 1 << 30
+
+/// How to reach and enter a server.
+internal struct Door {
+    internal user: String = ""
+    internal password: String = ""
+    /// 0: none, 1: any certificate, 2: a checked one.
+    internal tls: Int = 0
+    internal roots: [x509.Cert] = []
+    internal connectTimeout: Double = 5.0
+    internal agent: String = "suraes-neo4j/0.1.0"
+    /// The address that was asked for first, when the servers say themselves where to go.
+    internal context: [String: String]? = nil
+}
+
+internal class Link {
+    internal conn: net.Conn
+    sec: tls.TlsConn? = nil
+    raw: [UInt8] = []
+    pos: Int = 0
+    out: [UInt8] = []
+    /// Why it cannot be used any more, or "".
+    internal broken: String = ""
+    /// How many answers are still to come.
+    internal owed: Int = 0
+    /// Whether the server waits for a RESET: after a failure, or in the middle of something.
+    internal dirty: Bool = false
+    /// Whether the last statement has left this program (`statement`).
+    internal sent: Bool = false
+    internal major: Int = 0
+    internal minor: Int = 0
+    /// `Neo4j/2026.11.0`
+    internal server: String = ""
+    /// How many seconds of silence mean that the connection is dead, as the server says; 0: it does not.
+    internal hint: Double = 0.0
+
+    internal fun lose(why: String) -> Neo4jError {
+        if self.broken.isEmpty {
+            self.broken = why
+            when self.sec {
+                some(t) -> t.close()
+                nil -> self.conn.close()
+            }
+        }
+        Neo4jError.connect(why)
+    }
+
+    internal fun close() {
+        if self.broken.isEmpty {
+            self.say(GOODBYE, [])
+            self.flush().ok()
+            self.lose("closed")
+        }
+    }
+
+    // ---------- sending ----------
+
+    /// Puts a message behind those that wait for `flush`.
+    internal fun say(tag: Int, fields: [UInt8], count: Int = 0) {
+        var body: [UInt8] = [UInt8(0xB0 + count), UInt8(tag)]
+        body.addAll(fields)
+        var at = 0
+        while at < body.count {
+            let n = (body.count - at).min(65535)
+            self.out.append(UInt8(n >> 8))
+            self.out.append(UInt8(n & 255))
+            self.out.addAll(body[at:at + n])
+            at += n
+        }
+        self.out.append(0)
+        self.out.append(0)
+        self.owed += 1
+    }
+
+    /// Takes back what waits for `flush`.
+    internal fun forget() {
+        self.out = []
+        self.owed = 0
+    }
+
+    internal fun flush() -> Result[(), Neo4jError] {
+        if !self.broken.isEmpty {
+            return err(.connect(self.broken))
+        }
+        let bytes = self.out
+        self.out = []
+        let r = when self.sec {
+            some(t) -> t.write(bytes)
+            nil -> self.conn.write(bytes)
+        }
+        r.mapErr { e -> self.lose(e.message()) }
+    }
+
+    // ---------- reading ----------
+
+    fun need(n: Int) -> Result[(), Neo4jError] {
+        while self.raw.count - self.pos < n {
+            if !self.broken.isEmpty {
+                return err(.connect(self.broken))
+            }
+            if self.pos == self.raw.count {
+                self.raw.truncate(0)
+                self.pos = 0
+            } else if self.pos > 65536 {
+                self.raw = self.raw[self.pos:]
+                self.pos = 0
+            }
+            let r = when self.sec {
+                some(t) -> t.readInto(&self.raw, max: 65536)
+                nil -> self.conn.readInto(&self.raw, max: 65536)
+            }
+            when r {
+                ok(0) -> return err(self.lose("the server closed the connection"))
+                ok(_) -> {}
+                err(e) -> return err(self.lose(e.message()))
+            }
+        }
+        ok(())
+    }
+
+    /// The next message: its tag, and its fields still as bytes.
+    internal fun hear() -> Result[(Int, Unpacker), Neo4jError] {
+        var body: [UInt8] = []
+        loop {
+            self.need(2)?
+            let n = (Int(self.raw[self.pos]) << 8) | Int(self.raw[self.pos + 1])
+            self.pos += 2
+            if n == 0 {
+                // (an empty message only says that the server is alive)
+                if body.isEmpty {
+                    continue
+                }
+                break
+            }
+            self.need(n)?
+            body.addAll(self.raw[self.pos:self.pos + n])
+            self.pos += n
+            if body.count > LARGEST {
+                return err(self.lose("a message of more than {LARGEST} bytes"))
+            }
+        }
+        var u = Unpacker(data: body)
+        when u.structure() {
+            ok((tag, _)) -> ok((tag, u))
+            err(e) -> {
+                self.lose(e.message())
+                err(e)
+            }
+        }
+    }
+
+    /// The answer to one request: what it says, after `row` got the records before it.
+    internal fun answer(row: ([Value]) -> Result[(), Neo4jError]) -> Result[[String: Value], Neo4jError] {
+        var stop: Neo4jError? = nil
+        loop {
+            let (tag, u) = self.hear()?
+            var r = u
+            if tag == RECORD {
+                if stop == nil {
+                    when r.value() {
+                        ok(v) -> if let err(e) = row(pack.listOf(v)) {
+                            stop = some(e)
+                        }
+                        err(e) -> stop = some(e)
+                    }
+                }
+                continue
+            }
+            self.owed -= 1
+            if let some(e) = stop {
+                return err(e)
+            }
+            if tag == IGNORED {
+                self.dirty = true
+                return err(.server(code: "ignored", message: "the statement before it failed"))
+            }
+            let m = pack.mapOf(r.value()?)
+            if tag == SUCCESS {
+                return ok(m)
+            }
+            if tag != FAILURE {
+                return err(self.lose("an answer with the tag {tag}"))
+            }
+            self.dirty = true
+            let code = (m.get("neo4j_code") ?? m.get("code") ?? Value.null).toString()
+            let text = (m.get("message") ?? Value.null).toString()
+            return err(if code.startsWith("Neo.ClientError.Security.") && code != "Neo.ClientError.Security.Forbidden" { .auth("{text} ({code})") } else { .server(code: code, message: text) })
+        }
+    }
+
+    /// The answer to one request that has no records.
+    internal fun done() -> Result[[String: Value], Neo4jError] = self.answer { _ -> ok(()) }
+
+    /// Makes the connection as new: whatever ran is stopped, and an open transaction is gone.
+    internal fun clean() -> Result[(), Neo4jError] {
+        self.say(RESET, [])
+        self.flush()?
+        // the answers that were still to come arrive first
+        while self.owed > 1 {
+            when self.done() {
+                ok(_) | err(.server(_, _)) -> {}
+                err(e) -> return err(self.lose(e.message()))
+            }
+        }
+        if let err(e) = self.done() {
+            return err(self.lose(e.message()))
+        }
+        self.dirty = false
+        ok(())
+    }
+
+    internal fun limit(seconds: Double) {
+        self.conn.setTimeout(seconds)
+    }
+}
+
+/// A connection that is logged in.
+internal fun open(addr: String, door: Door) -> Result[Link, Neo4jError] {
+    let conn = net.connect(addr, timeout: door.connectTimeout).mapErr { e -> Neo4jError.connect("{addr}: {e.message()}") }?
+    conn.setTimeout(door.connectTimeout)
+    let l = Link(conn: conn)
+    when enter(l, addr, door) {
+        ok(_) -> ok(l)
+        err(e) -> {
+            l.lose("closed")
+            err(e)
+        }
+    }
+}
+
+fun enter(l: Link, addr: String, door: Door) -> Result[(), Neo4jError] {
+    if door.tls > 0 {
+        let checked = door.tls == 2
+        l.sec = some(tls.client(l.conn, tls.Config(serverName: hostOf(addr), verifyChain: checked, verifyName: checked, roots: door.roots)).mapErr { e -> Neo4jError.connect("{addr}: TLS: {e.message()}") }?)
+    }
+    // the newest way to agree on a version, then 5.8 to 5.0, then 4.4
+    l.out = [0x60, 0x60, 0xB0, 0x17, 0, 0, 1, 0xFF, 0, 8, 8, 5, 0, 0, 4, 4, 0, 0, 0, 0]
+    l.flush()?
+    l.need(4)?
+    let v = l.raw[l.pos:l.pos + 4]
+    l.pos += 4
+    if v == [72, 84, 84, 80] {
+        return err(.connect("{addr} speaks HTTP: the port for programs is usually 7687"))
+    }
+    if v[2] == 1 && v[3] == 0xFF {
+        let n = varint(l)?
+        var best = (0, 0)
+        for _ in 0..<n.min(1000) {
+            l.need(4)?
+            let range = Int(l.raw[l.pos + 1])
+            let minor = Int(l.raw[l.pos + 2])
+            let major = Int(l.raw[l.pos + 3])
+            l.pos += 4
+            for m in (minor - range).max(0)..=minor {
+                if (major == 6 && m == 0 || major == 5 && m <= 8 || major == 4 && m == 4) && (major * 100 + m > best.0 * 100 + best.1) {
+                    best = (major, m)
+                }
+            }
+        }
+        varint(l)?
+        l.major = best.0
+        l.minor = best.1
+        l.out = [0, 0, UInt8(best.1), UInt8(best.0), 0]
+    } else {
+        l.minor = Int(v[2])
+        l.major = Int(v[3])
+    }
+    if l.major == 0 {
+        return err(.connect("{addr} speaks no version of Bolt from 4.4 to 6.0"))
+    }
+    let auth: [String: Value] = if door.user.isEmpty { ["scheme": .text("none")] } else { ["scheme": .text("basic"), "principal": .text(door.user), "credentials": .text(door.password)] }
+    var hello: [String: Value] = ["user_agent": .text(door.agent)]
+    if l.major > 5 || l.major == 5 && l.minor >= 3 {
+        hello["bolt_agent"] = Value.map(["product": .text("suraes-neo4j/0.1.0"), "language": .text("Suraes")])
+    }
+    if l.major == 4 {
+        hello["patch_bolt"] = Value.list([.text("utc")])
+    }
+    if let some(c) = door.context {
+        var m: [String: Value] = [:]
+        for (k, x) in c {
+            m[k] = Value.text(x)
+        }
+        hello["routing"] = Value.map(m)
+    }
+    let apart = l.major > 5 || l.major == 5 && l.minor >= 1
+    if !apart {
+        for (k, x) in auth {
+            hello[k] = x
+        }
+    }
+    var b: [UInt8] = []
+    pack.putMap(&b, hello)?
+    l.say(HELLO, b, count: 1)
+    if apart {
+        var a: [UInt8] = []
+        pack.putMap(&a, auth)?
+        l.say(LOGON, a, count: 1)
+    }
+    l.flush()?
+    let m = l.done()?
+    l.server = (m.get("server") ?? Value.null).toString()
+    l.hint = Double(pack.intOf(pack.mapOf(m.get("hints") ?? Value.null).get("connection.recv_timeout_seconds") ?? Value.null))
+    if apart {
+        l.done()?
+    }
+    ok(())
+}
+
+fun varint(l: Link) -> Result[Int, Neo4jError] {
+    var v = 0
+    for i in 0..<9 {
+        l.need(1)?
+        let b = Int(l.raw[l.pos])
+        l.pos += 1
+        v |= (b & 127) << (7 * i)
+        if b < 128 {
+            return ok(v)
+        }
+    }
+    err(.protocol("a number that does not end"))
+}
+
+/// `example.com` of `example.com:7687`, `::1` of `[::1]:7687`.
+internal fun hostOf(addr: String) -> String {
+    if addr.startsWith("[") {
+        return addr[1:].split("]")[0]
+    }
+    addr.split(":")[0]
+}

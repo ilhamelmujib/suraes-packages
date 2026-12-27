@@ -1,0 +1,437 @@
+//! Values as bytes: PackStream.
+
+import std.net
+import errors.{Neo4jError}
+import values.{Duration, Moment, Node, Numbers, Path, Point, Relationship, Value, Vector}
+
+fun big(inout o: [UInt8], v: Int, n: Int) {
+    var shift = (n - 1) * 8
+    while shift >= 0 {
+        o.append(UInt8((v >> shift) & 255))
+        shift -= 8
+    }
+}
+
+/// A head with a size: `small + n` below 16, else a mark of its own for 8, 16 and 32 bits.
+fun sized(inout o: [UInt8], n: Int, small: Int, mark: Int) {
+    if n < 16 && small > 0 {
+        o.append(UInt8(small + n))
+    } else if n < 256 {
+        o.append(UInt8(mark))
+        o.append(UInt8(n))
+    } else if n < 65536 {
+        o.append(UInt8(mark + 1))
+        big(&o, n, 2)
+    } else {
+        o.append(UInt8(mark + 2))
+        big(&o, n, 4)
+    }
+}
+
+internal fun putInt(inout o: [UInt8], v: Int) {
+    if v >= -16 && v < 128 {
+        o.append(UInt8(v & 255))
+    } else if v >= -128 && v < 128 {
+        o.append(0xC8)
+        big(&o, v, 1)
+    } else if v >= -32768 && v < 32768 {
+        o.append(0xC9)
+        big(&o, v, 2)
+    } else if v >= -2147483648 && v < 2147483648 {
+        o.append(0xCA)
+        big(&o, v, 4)
+    } else {
+        o.append(0xCB)
+        big(&o, v, 8)
+    }
+}
+
+fun putDouble(inout o: [UInt8], x: Double) {
+    o.append(0xC1)
+    big(&o, x.toBits(), 8)
+}
+
+internal fun putText(inout o: [UInt8], s: String) {
+    let b = s.bytes()
+    sized(&o, b.count, 0x80, 0xD0)
+    o.addAll(b)
+}
+
+fun head(inout o: [UInt8], tag: Int, fields: Int) {
+    o.append(UInt8(0xB0 + fields))
+    o.append(UInt8(tag))
+}
+
+fun ints(inout o: [UInt8], l: [Int]) {
+    for v in l {
+        putInt(&o, v)
+    }
+}
+
+internal fun putMap(inout o: [UInt8], m: [String: Value]) -> Result[(), Neo4jError] {
+    sized(&o, m.count, 0xA0, 0xD8)
+    for (k, v) in m {
+        putText(&o, k)
+        put(&o, v)?
+    }
+    ok(())
+}
+
+internal fun put(inout o: [UInt8], v: Value) -> Result[(), Neo4jError] {
+    when v {
+        .null -> o.append(0xC0)
+        .bool(b) -> o.append(if b { 0xC3 } else { 0xC2 })
+        .int(n) -> putInt(&o, n)
+        .double(x) -> putDouble(&o, x)
+        .text(s) -> putText(&o, s)
+        .bytes(b) -> {
+            sized(&o, b.count, 0, 0xCC)
+            o.addAll(b)
+        }
+        .list(l) -> {
+            sized(&o, l.count, 0x90, 0xD4)
+            for x in l {
+                put(&o, x)?
+            }
+        }
+        .map(m) -> putMap(&o, m)?
+        .date(d) -> {
+            head(&o, 0x44, 1)
+            putInt(&o, d)
+        }
+        .time(n, z) -> {
+            head(&o, 0x54, 2)
+            ints(&o, [n, z])
+        }
+        .localTime(n) -> {
+            head(&o, 0x74, 1)
+            putInt(&o, n)
+        }
+        .dateTime(m) -> {
+            if m.zone.isEmpty {
+                head(&o, 0x49, 3)
+                ints(&o, [m.seconds, m.nanos, m.offset])
+            } else {
+                head(&o, 0x69, 3)
+                ints(&o, [m.seconds, m.nanos])
+                putText(&o, m.zone)
+            }
+        }
+        .localDateTime(s, n) -> {
+            head(&o, 0x64, 2)
+            ints(&o, [s, n])
+        }
+        .duration(d) -> {
+            head(&o, 0x45, 4)
+            ints(&o, [d.months, d.days, d.seconds, d.nanos])
+        }
+        .point(p) -> {
+            head(&o, if p.is3d { 0x59 } else { 0x58 }, if p.is3d { 4 } else { 3 })
+            putInt(&o, p.srid)
+            putDouble(&o, p.x)
+            putDouble(&o, p.y)
+            if p.is3d {
+                putDouble(&o, p.z)
+            }
+        }
+        .vector(x) -> putVector(&o, x)
+        .node(_) | .relationship(_) | .path(_) -> return err(.invalid("{v.kind()} cannot be a parameter: find it again with `elementId`, or by an id of your own"))
+    }
+    ok(())
+}
+
+fun putVector(inout o: [UInt8], v: Vector) {
+    let (mark, width) = when v.kind {
+        .int8 -> (0xC8, 1)
+        .int16 -> (0xC9, 2)
+        .int32 -> (0xCA, 4)
+        .int64 -> (0xCB, 8)
+        .float32 -> (0xC6, 4)
+        .float64 -> (0xC1, 8)
+    }
+    head(&o, 0x56, 2)
+    o.addAll([0xCC, 1, UInt8(mark)])
+    sized(&o, v.items.count * width, 0, 0xCC)
+    for x in v.items {
+        big(&o, when v.kind {
+            .float32 -> singleBits(x)
+            .float64 -> x.toBits()
+            _ -> Int(x)
+        }, width)
+    }
+}
+
+/// Reads values from one message.
+internal struct Unpacker {
+    internal data: [UInt8]
+    internal pos: Int = 0
+    depth: Int = 0
+
+    mutating fun number(n: Int) -> Result[Int, Neo4jError] {
+        if self.pos + n > self.data.count {
+            return err(.protocol("a message that ends too early"))
+        }
+        var v = 0
+        for i in 0..<n {
+            v = (v << 8) | Int(self.data[self.pos + i])
+        }
+        self.pos += n
+        ok(v)
+    }
+
+    mutating fun signed(n: Int) -> Result[Int, Neo4jError] {
+        let v = self.number(n)?
+        let away = 64 - 8 * n
+        ok((v << away) >> away)
+    }
+
+    mutating fun take_(n: Int) -> Result[[UInt8], Neo4jError] {
+        if n < 0 || self.pos + n > self.data.count {
+            return err(.protocol("a message that ends too early"))
+        }
+        self.pos += n
+        ok(self.data[self.pos - n:self.pos])
+    }
+
+    /// A structure: its tag, and how many fields follow.
+    internal mutating fun structure() -> Result[(Int, Int), Neo4jError] {
+        let m = self.number(1)?
+        if m < 0xB0 || m > 0xBF {
+            return err(.protocol("a value where a structure should be"))
+        }
+        ok((self.number(1)?, m - 0xB0))
+    }
+
+    mutating fun text(n: Int) -> Result[Value, Neo4jError] = ok(.text(net.text(self.take_(n)?) ?? return err(.protocol("text that is not UTF-8"))))
+
+    mutating fun list(n: Int) -> Result[[Value], Neo4jError] {
+        // (each item has a byte at least)
+        if n > self.data.count - self.pos {
+            return err(.protocol("a list of {n} items in too few bytes"))
+        }
+        var l: [Value] = []
+        l.reserveCapacity(n)
+        for _ in 0..<n {
+            l.append(self.value()?)
+        }
+        ok(l)
+    }
+
+    mutating fun map(n: Int) -> Result[Value, Neo4jError] {
+        var m: [String: Value] = [:]
+        for _ in 0..<n {
+            let k = when self.value()? {
+                .text(s) -> s
+                _ -> return err(.protocol("a map whose key is no text"))
+            }
+            m[k] = self.value()?
+        }
+        ok(.map(m))
+    }
+
+    internal mutating fun value() -> Result[Value, Neo4jError] {
+        self.depth += 1
+        if self.depth > 200 {
+            return err(.protocol("values that are 200 deep"))
+        }
+        let v = self.any()
+        self.depth -= 1
+        v
+    }
+
+    mutating fun any() -> Result[Value, Neo4jError] {
+        let m = self.number(1)?
+        if m < 0x80 {
+            return ok(.int(m))
+        }
+        if m >= 0xF0 {
+            return ok(.int(m - 256))
+        }
+        when m >> 4 {
+            0x8 -> return self.text(m & 15)
+            0x9 -> return ok(.list(self.list(m & 15)?))
+            0xA -> return self.map(m & 15)
+            0xB -> {
+                let tag = self.number(1)?
+                return self.special(tag, m & 15)
+            }
+            _ -> {}
+        }
+        when m {
+            0xC0 -> ok(Value.null)
+            0xC1 -> ok(Value.double(Double.fromBits(self.number(8)?)))
+            0xC2 -> ok(Value.bool(false))
+            0xC3 -> ok(Value.bool(true))
+            0xC8 -> ok(Value.int(self.signed(1)?))
+            0xC9 -> ok(Value.int(self.signed(2)?))
+            0xCA -> ok(Value.int(self.signed(4)?))
+            0xCB -> ok(Value.int(self.signed(8)?))
+            0xCC | 0xCD | 0xCE -> {
+                let n = self.number(1 << (m - 0xCC))?
+                ok(Value.bytes(self.take_(n)?))
+            }
+            0xD0 | 0xD1 | 0xD2 -> {
+                let n = self.number(1 << (m - 0xD0))?
+                self.text(n)
+            }
+            0xD4 | 0xD5 | 0xD6 -> {
+                let n = self.number(1 << (m - 0xD4))?
+                ok(Value.list(self.list(n)?))
+            }
+            0xD8 | 0xD9 | 0xDA -> {
+                let n = self.number(1 << (m - 0xD8))?
+                self.map(n)
+            }
+            _ -> err(Neo4jError.protocol("a value with the mark {m}"))
+        }
+    }
+
+    mutating fun special(tag: Int, n: Int) -> Result[Value, Neo4jError] {
+        let f = self.list(n)?
+        let wrong = Neo4jError.protocol("a structure {tag} with {n} fields")
+        ok(when (tag, n) {
+            (0x4E, 3) | (0x4E, 4) -> .node(Node(id: idOf(f, 0, 3), labels: texts(f[1]), properties: mapOf(f[2])))
+            (0x52, 5) | (0x52, 8) -> .relationship(Relationship(id: idOf(f, 0, 5), type: f[3].toString(), from: idOf(f, 1, 6), to: idOf(f, 2, 7), properties: mapOf(f[4])))
+            // (one without ends, inside a path)
+            (0x72, 3) | (0x72, 4) -> .relationship(Relationship(id: idOf(f, 0, 3), type: f[1].toString(), from: "", to: "", properties: mapOf(f[2])))
+            (0x50, 3) -> pathOf(f)?
+            (0x44, 1) -> .date(intOf(f[0]))
+            (0x54, 2) -> .time(intOf(f[0]), intOf(f[1]))
+            (0x74, 1) -> .localTime(intOf(f[0]))
+            (0x49, 3) -> .dateTime(Moment(seconds: intOf(f[0]), nanos: intOf(f[1]), offset: intOf(f[2])))
+            (0x69, 3) -> .dateTime(Moment(seconds: intOf(f[0]), nanos: intOf(f[1]), zone: f[2].toString()))
+            // (before Bolt 5 the seconds were those of the clock there)
+            (0x46, 3) -> .dateTime(Moment(seconds: intOf(f[0]) - intOf(f[2]), nanos: intOf(f[1]), offset: intOf(f[2])))
+            (0x64, 2) -> .localDateTime(intOf(f[0]), intOf(f[1]))
+            (0x45, 4) -> .duration(Duration(months: intOf(f[0]), days: intOf(f[1]), seconds: intOf(f[2]), nanos: intOf(f[3])))
+            (0x58, 3) -> .point(Point(srid: intOf(f[0]), x: doubleOf(f[1]), y: doubleOf(f[2])))
+            (0x59, 4) -> .point(Point(srid: intOf(f[0]), x: doubleOf(f[1]), y: doubleOf(f[2]), z: doubleOf(f[3]), is3d: true))
+            (0x56, 2) -> .vector(vectorOf(f)?)
+            (0x3F, 4) -> return err(.decode("a value of the type {f[0].toString()}, which needs a newer version of this package"))
+            _ -> return err(wrong)
+        })
+    }
+}
+
+internal fun intOf(v: Value) -> Int = when v {
+    .int(n) -> n
+    _ -> 0
+}
+
+fun doubleOf(v: Value) -> Double = when v {
+    .double(x) -> x
+    .int(n) -> Double(n)
+    _ -> 0.0
+}
+
+internal fun mapOf(v: Value) -> [String: Value] = when v {
+    .map(m) -> m
+    _ -> [:]
+}
+
+internal fun listOf(v: Value) -> [Value] = when v {
+    .list(l) -> l
+    _ -> []
+}
+
+internal fun texts(v: Value) -> [String] = listOf(v).map { it.toString() }
+
+/// The id as text, or on old servers the number.
+fun idOf(f: [Value], number: Int, name: Int) -> String = if name < f.count { f[name].toString() } else { f[number].toString() }
+
+fun pathOf(f: [Value]) -> Result[Value, Neo4jError] {
+    var nodes: [Node] = []
+    for v in listOf(f[0]) {
+        if let .node(n) = v {
+            nodes.append(n)
+        }
+    }
+    var ways: [Relationship] = []
+    for v in listOf(f[1]) {
+        if let .relationship(r) = v {
+            ways.append(r)
+        }
+    }
+    let steps = listOf(f[2]).map { intOf(it) }
+    if nodes.isEmpty || steps.count % 2 != 0 {
+        return err(.protocol("a path that makes no sense"))
+    }
+    var p = Path(nodes: [nodes[0]], relationships: [])
+    var here = nodes[0]
+    for i in 0..<steps.count / 2 {
+        let r = steps[2 * i]
+        let k = steps[2 * i + 1]
+        if r == 0 || r.abs() > ways.count || k < 0 || k >= nodes.count {
+            return err(.protocol("a path that makes no sense"))
+        }
+        var way = ways[r.abs() - 1]
+        way.from = if r > 0 { here.id } else { nodes[k].id }
+        way.to = if r > 0 { nodes[k].id } else { here.id }
+        here = nodes[k]
+        p.relationships.append(way)
+        p.nodes.append(here)
+    }
+    ok(.path(p))
+}
+
+fun vectorOf(f: [Value]) -> Result[Vector, Neo4jError] {
+    if f.count < 2 {
+        return err(.protocol("a vector without bytes"))
+    }
+    if let .bytes(mark) = f[0] {
+        if let .bytes(data) = f[1] {
+            let (kind, width) = when Int(mark.first() ?? 0) {
+                0xC8 -> (Numbers.int8, 1)
+                0xC9 -> (Numbers.int16, 2)
+                0xCA -> (Numbers.int32, 4)
+                0xCB -> (Numbers.int64, 8)
+                0xC6 -> (Numbers.float32, 4)
+                0xC1 -> (Numbers.float64, 8)
+                _ -> return err(.protocol("a vector of an unknown kind"))
+            }
+            var r = Unpacker(data: data)
+            var out: [Double] = []
+            for _ in 0..<data.count / width {
+                out.append(when kind {
+                    .float32 -> widened(r.number(4)?)
+                    .float64 -> Double.fromBits(r.number(8)?)
+                    _ -> Double(r.signed(width)?)
+                })
+            }
+            return ok(Vector(items: out, kind: kind))
+        }
+    }
+    err(.protocol("a vector without bytes"))
+}
+
+/// The number that 32 bits stand for.
+fun widened(b: Int) -> Double {
+    let exponent = (b >> 23) & 255
+    let rest = b & 0x7fffff
+    let x = if exponent == 0 {
+        // too small for the usual form
+        Double(rest) * Double.fromBits((1023 - 149) << 52)
+    } else {
+        Double.fromBits((if exponent == 255 { 2047 } else { exponent + 896 }) << 52 | rest << 29)
+    }
+    if (b >> 31) & 1 == 1 { -x } else { x }
+}
+
+/// The 32 bits of the nearest number that has a place there.
+fun singleBits(x: Double) -> Int {
+    let b = Double(Float(x)).toBits()
+    let sign = (b >> 63) & 1
+    let e = (b >> 52) & 2047
+    let m = (b >> 29) & 0x7fffff
+    if e == 2047 {
+        return sign << 31 | 255 << 23 | m
+    }
+    if e > 896 {
+        return sign << 31 | (e - 896) << 23 | m
+    }
+    if e == 0 {
+        return sign << 31
+    }
+    // too small for the usual form: the leading one moves into the digits
+    sign << 31 | (0x800000 | m) >> (897 - e)
+}
