@@ -33,7 +33,8 @@ the rest works.
 - **Knows the language**, through `suraes lsp`: errors while you type, completion, what a name is (rest the pointer on
   it), its definition (F12 or Command-click), its uses (Shift-F12), and a new name everywhere (F2).
 - **Runs the app where you choose**: beside the Run button is a list of this computer, simulators, emulators, phones and the
-  browser (Shift-Command-R). All but the browser show each save in the running app, with its state kept. The status bar says how
+  browser (Shift-Command-R). Each save shows in the running app, with its state kept; in the browser the page loads again, at
+  the screen it was on. The status bar says how
   it goes, and code that does not build leaves the app as it was
 - **Runs the project**: Command-R runs, Command-U tests, Shift-Command-B builds. The triangle in place of a line's number
   runs that one test, or `main` (Control-Option-R does it for the one the caret is in); it is green or red as the test went,

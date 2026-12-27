@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`app web dev`** builds the app again at each save, and the page loads itself again at the screen it was on.
 - **`app devices`** lists where the app can run from here: this computer, simulators, emulators, phones and the browser
   (`--json` for a program). `app dev`, `app ios dev`, `app android dev` and `app web run` take `--lines`: they say how it goes
   in lines that begin with `dev: `, and end the app when their stdin is closed. `app web run` takes the next free port when

@@ -15,7 +15,7 @@ it for the preview and for Run.
 | iOS simulator | `app ios run` | `app ios dev` | only simulators named `suraes-*` |
 | iPhone | `app ios --device` builds | not possible: iOS runs only signed code | install and launch |
 | Android, emulator or phone | `app android run` | `app android dev` | |
-| Web | `app web run` | **none** | build at a save, reload, keep the state |
+| Web | `app web run` | `app web dev`: the page loads again | keep the state |
 | Linux | `app linux` builds; `app run` on Linux | **none** | a host that loads the code |
 | Windows | `app windows` builds; `app run` on Windows | **none** | the same |
 
@@ -36,10 +36,11 @@ simulator, an emulator and a phone, and the time each takes to start.
 name. A save with a mistake leaves the app as it was. *Left:* "Reload" and "Start Again", and tests while the app runs (one tool
 runs at a time).
 
-**3. The web.** `app web dev`: builds the module at a save and tells the page, which loads the new module. The state is carried
-over as the native hosts do it: by the names of variables and the order of signals. The first step is a reload that comes back
-to the same screen; the second keeps the state. *Risk:* the whole module is built each time, as wasm has no library to load
-beside it. To be measured before the second step is promised.
+**3. The web.** The first step was written on 27 December 2026: `app web dev` builds the module at a save, and the page loads
+itself again at the screen it was on (its address says which). Tried in Chromium without a window. From a save to the new screen
+took 4 to 11 seconds for an app of one line, on a machine that was busy with other work: the whole module is built each time, as
+wasm has no library to load beside it. *Left:* that time, before anything else; then the state, carried over as the native hosts
+do it, by the names of variables and the order of signals.
 
 **4. Several at once.** One build of the code goes to each device that runs, so a phone, a tablet and the browser show the same
 save. *Done when* two devices take one save.
