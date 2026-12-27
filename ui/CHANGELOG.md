@@ -46,6 +46,9 @@
   `card.pressable(radius=12) { open(p) }` and `ListItem("Profile") { open() }` say it without a name. Give
   `onLongPress` and the others by name, as before.
 - **An empty box needs no list:** `Column(width=8, height=8, radius=4, bg="accent")`; also `Row` and `Stack`.
+- **Selecting by structure in a `CodeEditor`.** Control-Shift-Right (elsewhere than on a Mac, Alt-Shift-Right) selects more by a
+  step: the word, what is in the brackets, the argument, the call, the statement, the function with its comment. Control-Shift-Left goes
+  back. `code.selectMore()` and `code.selectLess()` do it from the app.
 - **A `CodeEditor` that types along.** A bracket or a quote brings the one that closes it: typing that one steps over it,
   deleting the first takes both, and with text selected they go round it (`code.closesPairs`). The other places of the
   word at the caret show (`code.showsTwins`), so do the steps of the indentation, and `code.setFound(code.find("word"))` shows

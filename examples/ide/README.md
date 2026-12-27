@@ -52,6 +52,8 @@ the rest works.
 - **Edits many places in one text**: *Edit All in One Text* above what was found (Control-Shift-E), or all problems or all changes
   (the *Go* and *Git* menus). Each place has two lines around it under the name of its file; what you write goes into the files, which
   save themselves, and what changes in a file comes here. Command-D and Option-click work across files. Command-click goes to the place in its file.
+- **Selects by structure**: Control-Shift-Right selects the word, then what is in the brackets, the argument, the call, the
+  statement, the function with its comment; Control-Shift-Left goes back.
 - **Part of a file** is staged from its changes: put the caret in one and press *Stage This Part* (Option-Command-Y); in what is
   staged, it takes that part out again. *Put Changes Aside* is a stash of Git, named by the commit message if there is one, and
   *Changes Put Aside…* brings one back or deletes it.

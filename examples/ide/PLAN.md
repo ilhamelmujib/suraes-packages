@@ -81,7 +81,8 @@ From a look at other editors in December 2026, by worth against work. Whose idea
 6. **An agent of the user's choice beside the text**, over the Agent Client Protocol: its changes are taken or refused one by one, and
    it works in a worktree of its own. It is given what the IDE knows: errors, uses, tests, a picture of the preview (Zed,
    Xcode). Off until it is turned on.
-7. **Selecting by structure** and a few refactorings, from the parser (Helix, IntelliJ).
+7. **Selecting by structure** (Helix, IntelliJ): written on 27 December 2026, from brackets, strings and lines, so in every
+   language. Left: a few refactorings, from the parser.
 8. **A debugger**: first points that write a value without stopping, then stepping.
 
 Not planned: a main window built around agents, extensions that run inside the IDE, the extension interface of VS Code, editing
