@@ -407,6 +407,35 @@ use belongs to neither. This is the layout of a suraes project
 ([project-layout.md](https://github.com/ilhamelmujib/suraes/blob/main/docs/project-layout.md)) for screens. The
 examples on this page are in one piece only so that they can be read in one go.
 
+### `store.sur` gives a `Store`, not a class around one
+
+The page is its store. `store.sur` names the type once and has the function that makes it:
+
+```suraes
+public type NewChat = Store[NewChatState, NewChatIntent, NewChatEffect]
+
+public fun newChat(chats: any ChatRepository, work: Work, toChat: (String) -> ()) -> NewChat {
+    let store = ui.store(NewChatState(), reduce, { e: NewChatEffect, to ->
+        when e {
+            .open(id) -> work.run({ chats.openWith(id) }) { r -> to.send(.opened(r)) }
+            .toChat(id) -> toChat(id)
+        }
+    })
+    store.send(.shown)
+    store
+}
+```
+
+The view takes a `NewChat` and says `p.now()` and `p.send(.typed(t))`; the route closes it with `p.close()`. A class
+with only a `store`, whose `now`, `send` and `close` pass the call on, adds nothing: leave it out.
+
+- **A value the view only reads belongs in the state,** set when the store is made: `AdListState(canAdvertise=true)`, not
+  a field beside the store.
+- **A class is right when the page holds something else that lives as long as it does** and must be paused or closed
+  with it, or that changes with every frame: a recorder, a player, a live line, a timer, a scroll position. Its `close`
+  then closes both. `ComposePage` (a recorder) and `PostPage` (a live line) in
+  [voice-feed](../examples/voice-feed) are such classes; its feed and its sign-in are plain stores.
+
 When `reduce` grows past what one can take in, each intent gets a function of its own and the `when` only
 says which.
 
@@ -433,6 +462,7 @@ Two apps to read: [helpdesk-mobile](../examples/helpdesk-mobile) is a small one 
 
 - [ ] It is written the simplest of the three ways that fits.
 - [ ] Nothing in its state can be worked out from the rest.
+- [ ] No class only passes calls on to the store.
 - [ ] What is fetched is a `Load`, and the view shows all four: nothing yet, loading, there, failed
       with a way to try again. An empty list says so.
 - [ ] A slow answer cannot land on a newer one (`latest`), and nothing is heard after `close`.
