@@ -78,7 +78,7 @@ the rest works.
 
 - **Debugs a program** (Shift-Command-D): press the number of a line, or F9, and the program stops there. *Debugger* in the lower
   panel shows the variables of each function in its list, whose parts open; F10 steps over a line, F11 into a function, Shift-F11 out
-  of it, F5 goes on, and F6 pauses. A line can stop only if something holds (Shift-F9), or only write something without stopping
+  of it, F5 goes on, and F6 pauses. While it stands still, the values stand beside the lines that name them. A line can stop only if something holds (Shift-F9), or only write something without stopping
   (Option-F9: `count is {count}`). A panic stops the program where it happened. It debugs the file in front if that has a `main`, else the project. The
   stops are kept with the project. It needs a suraes with `suraes dap`, and apps
   are debugged on this computer only.
