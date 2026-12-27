@@ -37,10 +37,10 @@ name. A save with a mistake leaves the app as it was. *Left:* "Reload" and "Star
 runs at a time).
 
 **3. The web.** The first step was written on 27 December 2026: `app web dev` builds the module at a save, and the page loads
-itself again at the screen it was on (its address says which). Tried in Chromium without a window. From a save to the new screen
-took 4 to 11 seconds for an app of one line, on a machine that was busy with other work: the whole module is built each time, as
-wasm has no library to load beside it. *Left:* that time, before anything else; then the state, carried over as the native hosts
-do it, by the names of variables and the order of signals.
+itself again at the screen it was on (its address says which). Tried in Chromium without a window. The module is made whole, as
+wasm has no library to load beside it, but the compiler keeps the code of what did not change: for an app of one line, a build
+after an edit went from 5.0 to 1.7 seconds. Most of what is left is reading and checking the program. *Left:* the
+state, carried over as the native hosts do it, by the names of variables and the order of signals.
 
 **4. Several at once.** One build of the code goes to each device that runs, so a phone, a tablet and the browser show the same
 save. *Done when* two devices take one save.

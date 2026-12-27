@@ -11,6 +11,8 @@
 - **Changed:** in English, a group of one is read as "1 person" (it was "1 people"), and so are one day, hour and minute.
   `Item.value` of the accessibility tree is in the app's language: ask `Item.checked` whether a box is ticked or a switch is on.
 - **`app web dev`** builds the app again at each save, and the page loads itself again at the screen it was on.
+  It asks the compiler to keep the code of what did not change: with a suraes that can, a build after an edit takes a third
+  of the time.
 - **`app devices`** lists where the app can run from here: this computer, simulators, emulators, phones and the browser
   (`--json` for a program). `app dev`, `app ios dev`, `app android dev` and `app web run` take `--lines`: they say how it goes
   in lines that begin with `dev: `, and end the app when their stdin is closed. `app web run` takes the next free port when
