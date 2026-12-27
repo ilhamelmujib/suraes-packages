@@ -78,9 +78,9 @@ From a look at other editors in December 2026, by worth against work. Whose idea
 4. **Many places in one text to edit** (Zed): written on 27 December 2026, for what was found, uses, problems and changes. Left: more
    lines around a place at a press, and what the language server offers while typing there.
 5. **Staging part of a file, stashes, several terminals**: written on 27 December 2026.
-6. **An agent of the user's choice beside the text**, over the Agent Client Protocol: its changes are taken or refused one by one, and
-   it works in a worktree of its own. It is given what the IDE knows: errors, uses, tests, a picture of the preview (Zed,
-   Xcode). Off until it is turned on.
+6. **An agent of the user's choice beside the text**, over the Agent Client Protocol (Zed, Xcode): written on 27 December 2026. Its
+   changes are taken or refused part by part, and it works in a worktree of its own. Off until it is turned on. Left: a first run with each
+   real agent, giving it what the IDE knows (errors, uses, tests, a picture of the preview), and going on with an old conversation.
 7. **Selecting by structure** (Helix, IntelliJ): written on 27 December 2026, from brackets, strings and lines, so in every
    language. Left: a few refactorings, from the parser.
 8. **A debugger**: first points that write a value without stopping, then stepping.

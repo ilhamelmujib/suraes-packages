@@ -1,0 +1,402 @@
+//! A coding agent beside the IDE: a program of the user's choice that speaks the Agent Client Protocol
+//! (agentclientprotocol.com, version 1), a line of JSON for each message. It works in a copy of the project of its
+//! own (`data.workroom`). The IDE offers it no files and no terminal: it has those by itself, and is not locked in.
+//!
+//! As with the language server, one task writes, one reads, and the UI thread hears of it between frames.
+import data.server.{at, jnum, jobj, jtext, listAt, numberAt, textAt}
+import data.shell
+import data.tool.{Lines}
+import domain.project.{Spot}
+import domain.talk
+import domain.talk.{ActNews, Choice, News, Option, Step}
+import pkg.ui
+import std.env
+import std.fs
+import std.json
+import std.process
+import std.process.{Process}
+import std.task
+import std.task.{Channel}
+import std.time
+
+/// How long after something was told to the agent it may still say something unasked.
+const HEARS_FOR = 20.0
+/// The error of an agent that wants the user to sign in.
+public const SIGN_IN = -32000
+
+enum Incoming {
+    message(json.Value)
+    /// It has ended; what it complained of last.
+    ended(String)
+}
+
+/// Why something was not done, with the number of the error.
+public struct Refusal {
+    public code: Int = 0
+    public why: String
+}
+
+typealias Answer = (Result[json.Value, Refusal]) -> ()
+
+public class Agent {
+    process: Process
+    /// Lines of JSON; an empty one ends the agent.
+    outbox: Channel[String]
+    inbox: Channel[Incoming]
+    public onNews: ((News) -> ())? = nil
+    /// It wants to do something: the number to answer with, what, and the answers there are.
+    public onAsk: ((Int, ActNews, [Option]) -> ())? = nil
+    /// Told when it ends without having been asked to, with what it said last.
+    public onEnd: ((String) -> ())? = nil
+    public session: String = ""
+    waiting: [Int: Answer] = [:]
+    lastId: Int = 0
+    /// The requests of the agent that wait for the user, by the number they were given here.
+    asked: [Int: json.Value] = [:]
+    lastAsk: Int = 0
+    toldAt: Double = 0.0
+    isListening: Bool = false
+    isOver: Bool = false
+
+    public fun ask(method: String, params: json.Value, done: (Result[json.Value, Refusal]) -> ()) {
+        if self.isOver {
+            done(err(Refusal(why: "the agent is not running")))
+            return
+        }
+        self.lastId += 1
+        self.waiting[self.lastId] = done
+        self.send(jobj([("jsonrpc", jtext("2.0")), ("id", jnum(self.lastId)), ("method", jtext(method)), ("params", params)]))
+    }
+
+    fun tell(method: String, params: json.Value) {
+        self.send(jobj([("jsonrpc", jtext("2.0")), ("method", jtext(method)), ("params", params)]))
+    }
+
+    /// Begins: `done` gets how to sign in, if the agent says so.
+    public fun greet(done: (Result[[Option], Refusal]) -> ()) {
+        // (the IDE says of itself only what it is: no capability is claimed)
+        let me = jobj([("name", jtext("suraes-ide")), ("title", jtext("suraes IDE")), ("version", jtext("0.1.0"))])
+        let can = jobj([("fs", jobj([("readTextFile", json.Value.bool(false)), ("writeTextFile", json.Value.bool(false))])), ("terminal", json.Value.bool(false))])
+        self.ask("initialize", jobj([("protocolVersion", jnum(1)), ("clientCapabilities", can), ("clientInfo", me)])) { r ->
+            when r {
+                .err(e) -> done(err(e))
+                .ok(v) -> if numberAt(v, "protocolVersion") != 1 {
+                    done(err(Refusal(why: "the agent speaks version {numberAt(v, "protocolVersion")} of the protocol, and the IDE version 1")))
+                } else {
+                    // (those of another type are not done over the protocol)
+                    done(ok(listAt(v, "authMethods").filter({ m -> textAt(m, "type") == "" || textAt(m, "type") == "agent" }).map { m -> Option(id: textAt(m, "id"), name: talk.plain(textAt(m, "name"))) }))
+                }
+            }
+        }
+    }
+
+    /// Begins a conversation in the folder `dir`.
+    public fun begin(dir: String, done: (Result[[Choice], Refusal]) -> ()) {
+        self.ask("session/new", jobj([("cwd", jtext(dir)), ("mcpServers", json.Value.arr([]))])) { r ->
+            done(r.map { v ->
+                self.session = textAt(v, "sessionId")
+                choicesIn(v)
+            })
+        }
+    }
+
+    public fun signIn(id: String, done: (Result[json.Value, Refusal]) -> ()) {
+        self.ask("authenticate", jobj([("methodId", jtext(id))]), done)
+    }
+
+    /// Tells it what to do; `done` gets why it stopped, once it has.
+    public fun prompt(blocks: [json.Value], done: (Result[String, Refusal]) -> ()) {
+        self.ask("session/prompt", jobj([("sessionId", jtext(self.session)), ("prompt", json.Value.arr(blocks))])) { r -> done(r.map { v -> textAt(v, "stopReason") }) }
+    }
+
+    /// Asks it to stop what it does: the prompt is answered then. What it asked for is not to be done.
+    public fun cancel() {
+        self.tell("session/cancel", jobj([("sessionId", jtext(self.session))]))
+        for (n, _) in self.asked {
+            self.answer(n, nil)
+        }
+    }
+
+    /// Answers a request with one of its options; nil: neither yes nor no, it was stopped.
+    public fun answer(number: Int, option: String?) {
+        let id = self.asked.get(number) else { return }
+        self.asked.remove(number)
+        let outcome = if let o = option { jobj([("outcome", jtext("selected")), ("optionId", jtext(o))]) } else { jobj([("outcome", jtext("cancelled"))]) }
+        self.send(jobj([("jsonrpc", jtext("2.0")), ("id", id), ("result", jobj([("outcome", outcome)]))]))
+    }
+
+    public fun choose(c: Choice, option: String, done: (Result[json.Value, Refusal]) -> ()) {
+        let to = ("sessionId", jtext(self.session))
+        if c.isMode {
+            self.ask("session/set_mode", jobj([to, ("modeId", jtext(option))]), done)
+        } else {
+            self.ask("session/set_config_option", jobj([to, ("configId", jtext(c.id)), ("value", jtext(option))]), done)
+        }
+    }
+
+    /// Ends it, and does not wait for that.
+    public fun stop() {
+        if self.isOver {
+            return
+        }
+        self.isOver = true
+        self.waiting = [:]
+        self.asked = [:]
+        self.onNews = nil
+        self.onAsk = nil
+        self.onEnd = nil
+        self.outbox.send("")
+    }
+
+    fun send(v: json.Value) {
+        if self.isOver {
+            return
+        }
+        self.toldAt = time.now()
+        self.outbox.send(v.toString())
+        self.listen()
+    }
+
+    /// Waits off the UI thread for the next thing it says, as long as something may come.
+    fun listen() {
+        if self.isListening || self.isOver {
+            return
+        }
+        self.isListening = true
+        let ch = self.inbox
+        ui.background({ ch.receive(timeout: 5.0) }) { m ->
+            self.isListening = false
+            if let x = m {
+                self.hear(x)
+            }
+            // (some of what else is there: one that writes without end does not stop the screen)
+            var left = 200
+            while left > 0 && !self.isOver {
+                if let x = ch.receive(timeout: 0.0) {
+                    self.hear(x)
+                    left -= 1
+                } else {
+                    left = 0
+                }
+            }
+            if !self.waiting.isEmpty || !self.asked.isEmpty || time.now() - self.toldAt < HEARS_FOR {
+                self.listen()
+            }
+        }
+    }
+
+    fun hear(m: Incoming) {
+        if self.isOver {
+            return
+        }
+        let v = when m {
+            .message(v) -> v
+            .ended(why) -> {
+                self.isOver = true
+                self.waiting = [:]
+                self.asked = [:]
+                if let f = self.onEnd {
+                    f(why)
+                }
+                return
+            }
+        }
+        let method = textAt(v, "method")
+        if method.isEmpty {
+            let id = numberAt(v, "id")
+            if let done = self.waiting.get(id) {
+                self.waiting.remove(id)
+                let why = talk.plain(textAt(v, "error.message"))
+                done(if at(v, "error").isNull() { ok(at(v, "result")) } else { err(Refusal(code: numberAt(v, "error.code"), why: if why.isEmpty { "the agent could not do it" } else { why })) })
+            }
+            return
+        }
+        if method == "session/update" {
+            if textAt(v, "params.sessionId") == self.session || self.session.isEmpty {
+                if let n = newsIn(at(v, "params.update")) {
+                    if let f = self.onNews {
+                        f(n)
+                    }
+                }
+            }
+            return
+        }
+        let id = at(v, "id")
+        if id.isNull() {
+            // (told of something the IDE does not know)
+            return
+        }
+        if method == "session/request_permission" {
+            if let f = self.onAsk {
+                self.lastAsk += 1
+                self.asked[self.lastAsk] = id
+                f(self.lastAsk, actIn(at(v, "params.toolCall")), listAt(v, "params.options").map { o -> Option(id: textAt(o, "optionId"), name: talk.plain(textAt(o, "name")), kind: textAt(o, "kind")) })
+                return
+            }
+        }
+        self.send(jobj([("jsonrpc", jtext("2.0")), ("id", id), ("error", jobj([("code", jnum(-32601)), ("message", jtext("the IDE does not do {method}"))]))]))
+    }
+}
+
+/// The text of a block of content; "" for one that is no text.
+fun textIn(content: json.Value) -> String = when textAt(content, "type") {
+    "text" -> textAt(content, "text")
+    "resource_link" -> textAt(content, "uri")
+    "resource" -> textAt(content, "resource.text")
+    "image" -> "(a picture)"
+    _ -> ""
+}
+
+fun given(v: json.Value, key: String) -> String? = at(v, key).asStr()
+
+/// What an act is about: the command in full, before what came of it.
+fun detailIn(v: json.Value) -> String? {
+    var out: [String] = []
+    let raw = at(v, "rawInput")
+    let command = textAt(raw, "command")
+    if !command.isEmpty {
+        out.push("$ {command}")
+    } else if let l = at(raw, "command").asList() {
+        out.push("$ " + l.map({ x -> x.asStr() ?? "" }).join(" "))
+    } else if !textAt(raw, "url").isEmpty {
+        out.push(textAt(raw, "url"))
+    }
+    for c in listAt(v, "content") {
+        when textAt(c, "type") {
+            "content" -> {
+                let t = textIn(at(c, "content"))
+                if !t.isEmpty {
+                    out.push(t)
+                }
+            }
+            "diff" -> out.push("changes {textAt(c, "path")}")
+            _ -> ()
+        }
+    }
+    if out.isEmpty { nil } else { some(out.join("\n")) }
+}
+
+public fun actIn(v: json.Value) -> ActNews = ActNews(
+    id: textAt(v, "toolCallId"),
+    title: given(v, "title"),
+    kind: given(v, "kind"),
+    status: given(v, "status"),
+    detail: detailIn(v),
+    // (lines are from 1; none is the first)
+    places: if let l = at(v, "locations").asList() { some(l.map { p -> Spot(path: textAt(p, "path"), line: (numberAt(p, "line") - 1).max(0)) }) } else { nil })
+
+/// What can be chosen: `configOptions`, or with none, the older `modes`.
+public fun choicesIn(v: json.Value) -> [Choice] {
+    var out: [Choice] = []
+    for c in listAt(v, "configOptions") {
+        if textAt(c, "type") != "select" {
+            continue
+        }
+        var l: [Option] = []
+        for o in listAt(c, "options") {
+            // (they may be in groups)
+            for x in if at(o, "options").isNull() { [o] } else { listAt(o, "options") } {
+                l.push(Option(id: textAt(x, "value"), name: talk.plain(textAt(x, "name"))))
+            }
+        }
+        out.push(Choice(id: textAt(c, "id"), name: talk.plain(textAt(c, "name")), now: textAt(c, "currentValue"), options: l))
+    }
+    let modes = listAt(v, "modes.availableModes")
+    if out.isEmpty && !modes.isEmpty {
+        out.push(Choice(id: "mode", name: "Mode", now: textAt(v, "modes.currentModeId"), options: modes.map { m -> Option(id: textAt(m, "id"), name: talk.plain(textAt(m, "name"))) }, isMode: true))
+    }
+    out
+}
+
+/// What an update says; nil for one the IDE has no use for.
+public fun newsIn(u: json.Value) -> News? = when textAt(u, "sessionUpdate") {
+    "agent_message_chunk" -> .answer(textIn(at(u, "content")))
+    "agent_thought_chunk" -> .thought(textIn(at(u, "content")))
+    "tool_call" | "tool_call_update" -> .act(actIn(u))
+    "plan" -> .plan(listAt(u, "entries").map { e -> Step(text: talk.plain(textAt(e, "content")), status: textAt(e, "status")) })
+    "config_option_update" -> .choices(choicesIn(u))
+    "current_mode_update" -> .mode(textAt(u, "currentModeId"))
+    _ -> nil
+}
+
+public fun textBlock(s: String) -> json.Value = jobj([("type", jtext("text")), ("text", jtext(s))])
+public fun linkBlock(uri: String, name: String) -> json.Value = jobj([("type", jtext("resource_link")), ("uri", jtext(uri)), ("name", jtext(name))])
+
+fun writeAll(p: Process, from: Channel[String]) {
+    while let s = from.receive() {
+        if s.isEmpty {
+            break
+        }
+        if p.input.writeText(s + "\n").isErr() {
+            return
+        }
+    }
+    // it ends once it hears nothing more, or is ended
+    p.input.close()
+    if p.wait(timeout: 2.0).isErr() {
+        p.stop()
+        if p.wait(timeout: 3.0).isErr() {
+            p.kill()
+            let _ = p.wait(timeout: 2.0)
+        }
+    }
+}
+
+fun readAll(p: Process, to: Channel[Incoming], moans: Channel[String]) {
+    let lines = Lines()
+    loop {
+        let bytes = p.out.read().ok() ?? []
+        if bytes.isEmpty {
+            break
+        }
+        for l in lines.feed(bytes) {
+            // (what is no message, such as a greeting of `npx`, is left out)
+            if let .ok(v) = json.decode[json.Value](l) {
+                to.send(.message(v))
+            }
+        }
+    }
+    to.send(.ended(moans.receive(timeout: 2.0) ?? ""))
+}
+
+fun readMoans(p: Process, to: Channel[String]) {
+    let lines = Lines()
+    var last: [String] = []
+    loop {
+        let bytes = p.errors.read().ok() ?? []
+        if bytes.isEmpty {
+            break
+        }
+        last += lines.feed(bytes).filter { l -> !l.trim().isEmpty }
+        last = last[(last.count - 8).max(0):]
+    }
+    to.send((last + lines.left()).join("\n"))
+}
+
+/// The PATH of the user's terminals: an app from the Finder has another, without what `nvm` or Homebrew add. It
+/// reads the files of the shell, so it may take a second.
+public fun pathOfUser() -> String {
+    let own = env.var("PATH") ?? "/usr/bin:/bin"
+    let o = process.output(shell.program(), ["-l", "-i", "-c", "echo; echo IDE_PATH; printenv PATH; echo IDE_END"], timeout: 8.0).ok() else { return own }
+    let l = o.text().split("\n")
+    let i = l.indexOf("IDE_PATH") else { return own }
+    if i + 2 < l.count && l[i + 2] == "IDE_END" { l[i + 1] } else { own }
+}
+
+/// Whether there is a program `name` in one of the folders of `path`.
+public fun hasProgram(name: String, path: String) -> Bool = path.split(":").any { d -> !d.isEmpty && fs.exists("{d}/{name}") }
+
+/// Starts `command` (as in a shell) in the folder `dir`.
+public fun start(command: String, dir: String, path: String) -> Result[Agent, String] {
+    let p = when process.start("/bin/sh", ["-c", "exec {command}"], env: ["PATH": path], dir: dir) {
+        .ok(p) -> p
+        .err(e) -> return err(e.message())
+    }
+    let outbox = Channel[String](1024)
+    let inbox = Channel[Incoming](4096)
+    let moans = Channel[String](1)
+    task.spawnDetached { writeAll(p, outbox) }
+    task.spawnDetached { readMoans(p, moans) }
+    task.spawnDetached { readAll(p, inbox, moans) }
+    ok(Agent(process: p, outbox: outbox, inbox: inbox))
+}

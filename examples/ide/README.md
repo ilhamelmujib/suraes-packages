@@ -52,6 +52,14 @@ the rest works.
 - **Edits many places in one text**: *Edit All in One Text* above what was found (Control-Shift-E), or all problems or all changes
   (the *Go* and *Git* menus). Each place has two lines around it under the name of its file; what you write goes into the files, which
   save themselves, and what changes in a file comes here. Command-D and Option-click work across files. Command-click goes to the place in its file.
+- **A coding agent beside the text** (Option-Command-A), one of your choice that speaks the
+  [Agent Client Protocol](https://agentclientprotocol.com): Claude Agent, Codex, Gemini CLI, GitHub Copilot, OpenCode and others that are
+  found on this computer, or any command. None runs until you choose one. It works in a copy of the project (a worktree of Git,
+  with what you have not committed), and hears of the file in front and what is selected in it, unless you say no. What it changed is
+  listed under the conversation: each file is shown as a comparison, and *Take This Part* and *Refuse This Part* go through it one by one. What
+  you write meanwhile stays yours, and goes into the copy before the next message. When it asks for leave, you see the whole command. The copy
+  is no wall: an agent is a program that runs as you, and sends what it reads to the service it uses. Files with secrets (`.env`, keys) are
+  not copied. The project has to be in a Git repository. The copies are in `~/Library/Application Support/suraes IDE/agents`.
 - **Selects by structure**: Control-Shift-Right selects the word, then what is in the brackets, the argument, the call, the
   statement, the function with its comment; Control-Shift-Left goes back.
 - **Part of a file** is staged from its changes: put the caret in one and press *Stage This Part* (Option-Command-Y); in what is
