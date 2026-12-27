@@ -65,8 +65,7 @@ not through the IDE.
 
 From a look at other editors in December 2026, by worth against work. Whose idea it is stands behind each.
 
-1. **History of a file without Git.** The IDE saves by itself, so there has to be a way back that is not a commit: a copy at
-   each pause, and before a rename or a revert (IntelliJ).
+1. **History of a file without Git** (IntelliJ): done on 27 December 2026. Left: a copy of every file before a rename, as one step to take back.
 2. **Run beside each `@test` and `main`**, with the line that failed marked, and the types the compiler found shown in the
    text (VS Code, Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter).

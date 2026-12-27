@@ -19,7 +19,7 @@ and its commands do not run. Read its scripts before you turn it on. A folder ma
 | `languages` | How files are coloured: `name`, `ends` (`[".py"]`), `words` (the keywords), `lineComment`, `commentStart` and `commentEnd`, `quotes` (each character is one), `longQuote`. It comes before the IDE's own for those files |
 | `themes` | `name` and `colors`: a colour, or one for light and one for dark (`"#ffffff\|#101010"`), for `background`, `bar` (behind the files, the tabs and the panels), `surface`, `text`, `muted`, `faint`, `border`, `divider`, `danger`, `success`, `warning`, `codeKeyword`, `codeType`, `codeFunction`, `codeString`, `codeNumber`, `codeComment`. What is left out stays as it is. A theme is chosen in the command palette (Shift-Command-P) |
 | `snippets` | `prefix` and Tab write `body`; the caret goes to its `$0`. `ends` says for which files; without it, all |
-| `commands` | A program to run from the command palette, or with `keys` (`"cmd+alt+s"`; the IDE's own keys come first) |
+| `commands` | A program to run from the command palette, or with `keys` (`"ctrl+alt+s"`; the IDE's own keys come first) |
 
 A command has:
 

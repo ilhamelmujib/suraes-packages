@@ -20,6 +20,10 @@ the rest works.
   file, run the project or quit. You are asked only when a file cannot be saved, or when another program
   changed it too: nothing of either is written over without your word. Command-S also tidies the file up
   (`suraes fmt`).
+- **Keeps versions of each file** (Shift-Command-H), as it saves by itself: one for each minute you worked on it, and what was
+  there before another program wrote it, or before changes were discarded. Pick one to see what changed since, and restore it.
+  They are in `~/Library/Application Support/suraes IDE/versions`, for this user only: the last 200 of a file, until 30
+  days after its last change. Files that hold secrets (`.env`, keys) and those over 2 MB are not copied.
 - **Shows the app beside its code** (Option-Command-P, for a project that uses [ui](../../ui)): it runs, on a phone's
   screen, a tablet's or all the room there is, light or dark, and can be clicked and typed into. What you type is
   saved after a third of a second then, and the app goes on with the new code from where it was. Code that does not build is
