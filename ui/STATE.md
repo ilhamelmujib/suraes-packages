@@ -122,7 +122,7 @@ fun cartScreen(cart: Cart) -> Component {
             Text("To pay: {due} cents", size: 22, bold: true)
             Field(cart.coupon, placeholder: "Coupon") { s -> cart.coupon = s }
             PlainButton(if isBusy { "Checking…" } else { "Apply" }) { apply() }
-            if problem != "" { Text(problem, color: "danger") }
+            if problem != "" { Text(problem, color: .danger) }
             Row(gap: 8) [
                 PlainButton("Add tea") {
                     cart.items = reduce(cart.items, .add(Item(name: "tea", cents: 450)))

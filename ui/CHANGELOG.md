@@ -15,6 +15,14 @@
   and used the same way: `Text("$9", .price)`; a style may also give the line height, italics and the most lines.
   `setTextStyle(.title, TextStyle(size=30))` changes a built-in one for the whole app; `textStyle(…)` is gone. To move: `style="x"` →
   `.x`, and each `textStyle("x", …)` of your own → a `static let x`. Needs a suraes with `static let` in types.
+- **Breaking: a colour is a value of `Color`, not a text in quotes.** `Text("Late", color: .danger)` for
+  `Text("Late", color: "danger")`, `Row(bg: .surface)`, `Image(…, bg: .black)`. The roles of the theme are its names, with
+  `.white`, `.black`, `.clear` and `.none` (what `""` was). An app names its own in an extension,
+  `extension Color { static let quiet = Color("#74716c|#a5a5a5") }`, and uses them the same way: `color: .quiet`; one that is
+  used once is `Color("#5a3e2b")`. A name that is not there is an error when the app is built; before, the text was drawn in
+  the usual colour and nobody was told. It holds everywhere a colour is given or taken: views, `Pen`, `TextStyle`, `Palette`,
+  gradients, charts, `ColorPicker`, `ColorMixer`, `Swatches`, `ui.accentColor`, `ui.roleColor`, `ui.mixColor`. Beware of a colour
+  put into a text, `"{shade}"`: that is `"{shade.code}"` now.
 - **A field of type `Load` starts as `.idle`** without `= .idle`.
 - **`Box` and `Circle`:** `Box(size=44, radius=12, bg="surface") [ Icon(.photo) ]` and `Circle(8, bg="danger")`, with what is
   in them in the middle, for what was a `Column` with a width, a height and half of it as its radius.
