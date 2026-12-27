@@ -38,7 +38,7 @@ the rest works.
   it goes, and code that does not build leaves the app as it was
 - **Runs the project**: Command-R runs, Command-U tests, Shift-Command-B builds. The triangle in place of a line's number
   runs that one test, or `main` (Control-Option-R does it for the one the caret is in); it is green or red as the test went,
-  until the file is changed. One test by itself needs a suraes with `test --only`; with an older one all of the file is run. A place named in the output is a link.
+  until the file is changed, and the line where it failed is marked, with the reason under the pointer. One test by itself needs a suraes with `test --only`; with an older one all of the file is run. A place named in the output is a link.
 - **Finds**: a file (Command-P), a command (Shift-Command-P), a function or a type of the file (Shift-Command-O) or of the
   project (Command-T), words in the file (Command-F) or in all of them (Shift-Command-F).
 - **Git**: a bar beside each line that is other than in the last commit (Option-F8 goes to the next, Option-Command-Z takes
