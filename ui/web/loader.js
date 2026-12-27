@@ -157,10 +157,65 @@ function lockRelease(path) {
   if (mine && --mine.n === 0) { held.delete(name); mine.free(); }
 }
 
+// ---------- a debugger (`suraes app web debug`, contract: Suraes' docs/web-host.md) ----------
+// A program built for one gives its lines to `debug_say`, which leaves it standing until the debugger says how
+// to go on; the page goes on living. The tool's server passes the lines on: `debug/open` and `debug/say` take
+// them, and `debug/hear` answers with what the debugger said. The key is in the page the server gave.
+const dbg = { key: window.suraesDebug, lines: [], mail: 0, isOpen: false, isGone: false, goes: false, free: null };
+const dbgAsk = (what, body = '', more = {}) => fetch('debug/' + what, { method: 'POST', headers: { 'X-Suraes-Debug': dbg.key }, body, cache: 'no-store', ...more });
+function dbgHeard(l) {
+  dbg.lines.push(l);
+  if (mem && dbg.mail) dv().setUint32(dbg.mail, 1, true);
+  if ('goiukq'.includes(l[0])) { dbg.goes = true; dbg.free?.(); }
+}
+async function dbgHear() {
+  while (!dbg.isGone) {
+    try {
+      const r = await dbgAsk('hear');
+      if (!r.ok) throw 0;
+      for (const l of (await r.text()).split('\n')) if (l) dbgHeard(l);
+    } catch (e) { dbg.isGone = true; dbgHeard('q'); }
+  }
+}
+async function dbgSay(p, n, mail) {
+  if (!dbg.key || dbg.isGone) return -1;
+  const said = u8().slice(p >>> 0, (p >>> 0) + n);
+  dbg.mail = mail >>> 0;
+  dbg.goes = false;
+  const stands = new Promise((ok) => { dbg.free = ok; });
+  let r = null;
+  try { r = await dbgAsk(dbg.isOpen ? 'say' : 'open', said); } catch (e) { /* the server is gone */ }
+  if (!r?.ok) { dbg.isGone = true; dbg.free = null; return -1; }
+  if (!dbg.isOpen) { dbg.isOpen = true; dbgHear(); }
+  // (a step is over before anyone could read this)
+  const told = setTimeout(() => { dbgSign.hidden = false; }, 200);
+  if (!dbg.goes) await stands;
+  clearTimeout(told);
+  dbgSign.hidden = true;
+  dbg.free = null;
+  return 0;
+}
+function dbgTake(p, cap) {
+  let s = '';
+  while (dbg.lines.length && s.length + dbg.lines[0].length < cap) s += dbg.lines.shift() + '\n';
+  u8().set(enc.encode(s), p >>> 0);
+  return s.length;
+}
+const dbgSign = document.createElement('div');
+if (dbg.key) {
+  dbgSign.hidden = true;
+  dbgSign.textContent = 'Paused in the debugger';
+  dbgSign.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);padding:6px 14px;border-radius:99px;background:#1c1c1e;color:#fff;font:13px system-ui,sans-serif;z-index:9;pointer-events:none';
+  document.body.appendChild(dbgSign);
+  addEventListener('pagehide', () => { if (dbg.isOpen && !dbg.isGone) dbgAsk('bye', '', { keepalive: true }).catch(() => {}); });
+}
+
 // ---------- events ----------
 const queue = [];
 let waiter = null;
 function push(type, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, str = '') {
+  // what is pressed or scrolled while the program stands still is not done later; letting go is told
+  if (dbg.free && ((type === 1 && a !== 2 && a !== 3) || type === 3 || (type === 4 && a))) return;
   const last = queue[queue.length - 1];
   const rec = [type, a, b, c, d, e, f, str];
   // a pointer move that nobody has read yet is replaced by the next one
@@ -1114,6 +1169,8 @@ async function start() {
     }),
     task_wait: new WebAssembly.Suspending(taskWait),
     task_wake: (s) => taskWaits.get(s >>> 0)?.(),
+    debug_say: new WebAssembly.Suspending(dbgSay),
+    debug_take: dbgTake,
     http_start: (m, ml, u, ul, hs, hl, b, bl, ms, flags) => httpStart(text(m, ml), text(u, ul), text(hs, hl), u8().slice(b >>> 0, (b >>> 0) + bl), ms, flags),
     http_status: (h) => { const r = reqs.get(h); return r ? (r.head ? r.head.status : r.err ? -1 : 0) : -1; },
     http_headers: (h, p, cap) => give(reqs.get(h)?.head?.lines ?? '', p, cap),

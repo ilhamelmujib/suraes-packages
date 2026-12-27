@@ -31,7 +31,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
     app ios dev --device [--serial UDID]        an iPhone: each save builds, installs and starts the app again
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
-    app ios debug [--device] | app android debug   for a debugger, which starts them (see "Debugger")
+    app ios debug [--device] | app android debug | app web debug   for a debugger, which starts them (see "Debugger")
     app dev                                     hot reload in a desktop window
     app devices [--json]                        where the app can run from here
     app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
@@ -143,7 +143,7 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
 
 ## Debugger
 
-`suraes dap` (the Debug Adapter Protocol) debugs an app on the iOS simulator, an iPhone, an Android emulator or an Android phone:
+`suraes dap` (the Debug Adapter Protocol) debugs an app on the iOS simulator, an iPhone, an Android emulator, an Android phone or in a browser:
 its `launch` takes a command as `runner`, such as `["suraes", "app", "android", "debug", "--project", "/path/to/app"]`,
 with `--sim-name`, `--device`, `--emulator`, `--port` or `--serial` as for `dev`. The app is built apart, in `build/app/debug-…`, with
 places to stop at. On Android the build also has the permission `INTERNET`, and reaches the debugger over the USB or
@@ -151,6 +151,10 @@ network connection of `adb`; what was set on the phone for it is taken back at t
 be on a cable: the app waits at an address of the phone itself, and `app ios debug --device` joins that to the debugger
 through macOS' `usbmuxd`, so that no value goes over the network. iOS ends an app that does not show its first screen within
 about 20 seconds: do not stand still for long in what runs before that, or try that part on the simulator.
+
+`app web debug` serves a build with places to stop at on `localhost` (`dev: at URL` says where) and joins the page that is
+opened there first to the debugger. While the program stands still the page says so and goes on living: only the app
+waits. To close or load the page again ends the debugging.
 
 ## Configuration: the `[app]` table of `suraes.toml`
 
