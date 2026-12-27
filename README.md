@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=31">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=31" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=32">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=32" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The forty-nine official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The fifty official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -531,7 +531,13 @@
       <br><br>
       <code>v0.1.0</code> · <a href="cassandra/#readme">guide</a> · <a href="cassandra/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-gemini.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="gemini/">gemini</a></h3>
+      Google's Gemini models: questions with pictures and documents, conversations, answers as your structs, functions as tools, streams, pictures, speech and embeddings.
+      <br><br>
+      <code>v0.1.0</code> · <a href="gemini/#readme">guide</a> · <a href="gemini/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
@@ -612,7 +618,7 @@ Apache 2.0 (`LICENSE`).
 <sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL of Oracle and/or its affiliates, Redis of Redis Ltd., SQLite of
 Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka and Apache Cassandra of the Apache Software Foundation, ScyllaDB of ScyllaDB, Inc., RabbitMQ of Broadcom Inc., NATS, gRPC and
 OpenTelemetry of the Linux Foundation, ClickHouse of ClickHouse, Inc., Elasticsearch of
-Elasticsearch B.V., SQL Server of Microsoft Corporation, OpenSearch of the Linux Foundation, Amazon S3 and DynamoDB of Amazon.com, Inc. or its affiliates, Stripe of Stripe, Inc., Telegram of Telegram FZ-LLC, Slack of Slack Technologies, LLC, OpenAI of OpenAI, Anthropic of
+Elasticsearch B.V., SQL Server of Microsoft Corporation, OpenSearch of the Linux Foundation, Amazon S3 and DynamoDB of Amazon.com, Inc. or its affiliates, Stripe of Stripe, Inc., Telegram of Telegram FZ-LLC, Slack of Slack Technologies, LLC, Gemini of Google LLC, OpenAI of OpenAI, Anthropic of
 Anthropic PBC, and Hugging Face of Hugging Face, Inc. All other names and logos belong to their owners. These packages are not made, endorsed or
 supported by them; the logos are shown only to say what each package talks to. The suraes logo belongs to the
 suraes project.</sub>
