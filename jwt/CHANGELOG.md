@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Reading a key set (JWKS) takes about a third of the cycles it did: the document is scanned once
+  and the keys are read where they stand in it, without a tree of JSON values.
+- Verifying a token takes fewer cycles: the scan of the claims works on local variables, 8
+  bytes of a text at a time, and no list of names is made for each token.
+- An RSA key whose exponent is empty is refused as an invalid key (it stopped the program, so
+  a key set could stop the program that read it).
+- A registered claim or header whose name is written with escapes (`"\u0065xp"`) is read as the
+  name it stands for: such an `exp` was taken as absent.
+
 ## 0.2.0
 
 - The fields and methods of `Alg`, `Key`, `KeySet` and `JwtError` that programs use are marked
