@@ -439,6 +439,46 @@ with only a `store`, whose `now`, `send` and `close` pass the call on, adds noth
 When `reduce` grows past what one can take in, each intent gets a function of its own and the `when` only
 says which.
 
+### `view.sur` is the page, `components/` its parts
+
+`view.sur` reads like the page: what stands on it, in which order, and what opens over it. Each part with a look of
+its own is a file in `components/`, named for what it is. A chat:
+
+```
+chat/conversation/
+  view.sur              the page: head, messages, foot, and what opens over them
+  components/
+    header.sur          who the chat is with
+    messages.sur        the list
+    writebox.sur        where a message is written
+    attachments.sur     the photos that go with it
+    messagemenu.sur     what can be done with a message
+```
+
+Past about 250 lines a view is usually several parts in one file. Parts may use each other, but only one way round, and
+none of them imports the view.
+
+### Name a measure for what it measures
+
+A size, a colour or a time that only one screen uses is written in `camelCase`, with a name that says what it is, so
+that no comment has to:
+
+```suraes
+const headerHeight = 72          // not HEAD
+const attachmentSize = 68        // not TILE
+const unreadColor = "#4c8dff"    // not NEWS
+```
+
+- **No second name for a constant of another file.** `const TALL = recording.TALL` sends the reader to look it up:
+  write `recording.controlHeight` where it is used.
+- **A number used once, whose place says what it is, needs no name:** `Row(gap=12, padX=16)`.
+- **`CAPITALS` are for what is not a matter of looks:** limits and rules (`MOST_PHOTOS`, `PAGE`), texts, and the
+  colours and sizes that the whole app shares in its design package.
+- **What a value is called for the reader belongs to the value.** "The nickname, or the username without one" is
+  `user.displayName()` in the model, not an `if` in every view.
+
+### A package for each layer
+
 An app with several products or people working on it makes each layer a package, so that the
 compiler refuses an import that goes the wrong way: `app → feature → domain ← data → core`. Then:
 
@@ -463,6 +503,8 @@ Two apps to read: [helpdesk-mobile](../examples/helpdesk-mobile) is a small one 
 - [ ] It is written the simplest of the three ways that fits.
 - [ ] Nothing in its state can be worked out from the rest.
 - [ ] No class only passes calls on to the store.
+- [ ] `view.sur` reads like the page; its parts are files in `components/`.
+- [ ] Measures and colours say what they are (`headerHeight`), and none is a second name for another.
 - [ ] What is fetched is a `Load`, and the view shows all four: nothing yet, loading, there, failed
       with a way to try again. An empty list says so.
 - [ ] A slow answer cannot land on a newer one (`latest`), and nothing is heard after `close`.
