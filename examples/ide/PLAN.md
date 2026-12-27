@@ -66,8 +66,8 @@ not through the IDE.
 From a look at other editors in December 2026, by worth against work. Whose idea it is stands behind each.
 
 1. **History of a file without Git** (IntelliJ): done on 27 December 2026. Left: a copy of every file before a rename, as one step to take back.
-2. **Run beside each `@test` and `main`**, with the line that failed marked, and the types the compiler found shown in the
-   text (VS Code, Zed).
+2. **Run beside each `@test` and `main`** (VS Code): done on 27 December 2026. Left: the line that failed marked in the text, and
+   the types the compiler found shown in it (Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter).
 4. **Many places in one text to edit**: uses, search results and changes, each with a few lines around it (Zed).
 5. **Staging part of a file, stashes, several terminals.**
