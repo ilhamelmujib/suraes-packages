@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `suraes app preview` answers what is at a place of the app: `look N X Y` gives the views there with their boxes and the places in the
+  app's code that make them. An editor goes from a press to the code with it (`examples/ide`). The places need a Suraes that knows
+  `SURAES_PLACES`; with an older one the lists are empty.
 - **Fixed:** a disabled or loading `Button` in a `Row` took all the room that was left, and squeezed the ones after it.
 - **`Pen.image`** draws a picture in a `Drawing`, `Pen.scale` says how many pixels a point is, and `Image.fromColors` makes a
   picture from the colours that a program computed: a 3D view, a heat map, a camera's frame.

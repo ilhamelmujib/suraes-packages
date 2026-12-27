@@ -30,6 +30,9 @@ the rest works.
   told under the picture, and the app stays; an app that crashes takes nothing with it, and its last words are
   shown. What it prints is under *Preview* in the lower panel. Macs only. The first time, what runs the app is built, which takes
   about 10 seconds.
+- **From the app to its code** (⇧⌘C, or the button above the preview): the pointer frames the views of the app, and a press goes to
+  the line that makes the one under it, instead of pressing it. A press again on the same view goes one further out: where the component
+  is used, then the row or column around it. Esc, or ⇧⌘C again, and presses are the app's again. Needs a Suraes newer than main-21c40380.
 - **Knows the language**, through `suraes lsp`: errors while you type, completion, what a name is (rest the pointer on
   it), its definition (F12 or Command-click), its uses (Shift-F12), and a new name everywhere (F2).
 - **Runs the app where you choose**: beside the Run button is a list of this computer, simulators, emulators, phones and the
