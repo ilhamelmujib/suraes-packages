@@ -1,0 +1,424 @@
+//! The connection to GitHub: who asks, how often, and one page after the other.
+
+import std.collections.{Deque}
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import pkg.jwt
+import errors
+import errors.{GitHubError}
+import objects
+import objects.{Issue, Repository, User, at, flagAt, intAt, issueOf, listAt, repositoryOf, textAt, userOf}
+
+/// The version of the API that this package was checked with.
+const VERSION = "2026-03-10"
+
+/// Answers that are larger are not remembered.
+const REMEMBERED = 1_000_000
+
+/// Who asks.
+internal enum Who {
+    nobody
+    token(String)
+    /// An app, on the accounts where it is installed.
+    installation(App, Int)
+}
+
+/// An answer from before, and its mark: GitHub does not count the question whether it is still the same.
+struct Old {
+    mark: String
+    body: String
+    next: String
+}
+
+struct Memory {
+    pages: [String: Old] = [:]
+    order: Deque[String] = Deque()
+}
+
+/// An answer: its text, and the address of the next page or "".
+internal struct Page {
+    body: String
+    next: String = ""
+}
+
+/// GitHub, for one token. Share one by all tasks of a program: it keeps its connections, and what it was told.
+///
+/// Nothing is sent yet. Without a token, only what is public can be read, 60 times an hour.
+///
+/// @param token a personal access token, or `GITHUB_TOKEN` in a workflow
+/// @param patience how many seconds, at most, a call waits when there were too many requests
+/// @param remember how many answers are kept: with a token, GitHub does not count the question whether they are still the same
+/// @param endpoint for GitHub Enterprise Server, `https://<host>/api/v3`
+public fun connect(token: String = "", timeout: Double = 60.0, patience: Double = 60.0, remember: Int = 500, endpoint: String = "https://api.github.com", roots: [x509.Cert] = []) fails GitHubError -> Client {
+    if token.bytes().any { it <= 32 || it >= 127 } {
+        return err(.invalid("this is no token"))
+    }
+    make(if token.isEmpty { Who.nobody } else { Who.token(token) }, timeout, patience, remember, endpoint, roots)
+}
+
+fun make(who: Who, timeout: Double, patience: Double, remember: Int, endpoint: String, roots: [x509.Cert]) fails GitHubError -> Client {
+    if !endpoint.startsWith("https://") && !endpoint.startsWith("http://") || endpoint.endsWith("/") {
+        return err(.invalid("an endpoint begins with https:// and does not end with a slash"))
+    }
+    Client(who: who, endpoint: endpoint, patience: patience, remember: remember, memory: Mutex(Memory()),
+        http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots))
+}
+
+public class Client {
+    let who: Who
+    internal let endpoint: String
+    let patience: Double
+    let remember: Int
+    let memory: Mutex[Memory]
+    internal let http: http.Client
+
+    /// Whose token this is. An app has none: this is for people.
+    public fun me() fails GitHubError -> User = userOf(self.get("/user")?)
+
+    public fun user(login: String) fails GitHubError -> User = userOf(self.get("/users/{escaped(login)}")?)
+
+    /// The repositories of a user or an organization, the newest change first; those of the token's owner, also private ones, without a name.
+    public fun repos(owner: String = "", limit: Int = 100) fails GitHubError -> [Repository] =
+        (self.list(if owner.isEmpty { "/user/repos?sort=pushed" } else { "/users/{escaped(owner)}/repos?sort=pushed" }, limit: limit)?).map { repositoryOf(it) }
+
+    /// Issues and pull requests anywhere, as in GitHub's search field: `is:open label:bug repo:owner/name`. At most 1000.
+    public fun search(query: String, limit: Int = 100) fails GitHubError -> [Issue] =
+        (self.list("/search/issues?q={escaped(query)}", limit: limit)?).map { issueOf(it) }
+
+    /// How many requests are left, and the seconds since 1970 when there are more again. Asking is free.
+    public fun left() fails GitHubError -> (Int, Double) {
+        let v = at(self.get("/rate_limit")?, "resources.core")
+        (intAt(v, "remaining"), Double(intAt(v, "reset")))
+    }
+
+    // ---------- anything ----------
+
+    /// Any request of the API that answers with JSON.
+    ///
+    /// @param path with its query: `/repos/owner/name/topics`
+    /// @param body as JSON
+    public fun call(method: String, path: String, body: String = "") fails GitHubError -> js.Value = parsed((self.ask(method, path, body)?).body)
+
+    /// What is at a path, as a struct of yours with `@derive(Json)`: name the fields as GitHub does, and leave out the others.
+    public fun read[T: Json](path: String) fails GitHubError -> T =
+        js.decode[T]((self.ask("GET", path)?).body).mapErr { e -> .answer("{path} is not of the struct asked for: {e.message()}") }
+
+    /// Any list, over as many pages as it takes.
+    public fun list(path: String, limit: Int = 100) fails GitHubError -> [js.Value] {
+        var out: [js.Value] = []
+        if limit > 0 {
+            self.each(path, page: limit) { v ->
+                out.append(v)
+                out.count < limit
+            }?
+        }
+        out
+    }
+
+    /// Goes through any list, without holding all of it, until `body` returns false.
+    ///
+    /// @param page how many are asked for at a time, up to 100
+    public fun each(path: String, page: Int = 100, body: (js.Value) -> Bool) fails GitHubError {
+        var next = "{path}{if path.contains("?") { "&" } else { "?" }}per_page={page.max(1).min(100)}"
+        while !next.isEmpty {
+            let p = self.ask("GET", next)?
+            let v = parsed(p.body)?
+            // some lists stand in an object, next to their length: `total_count` and `workflow_runs`
+            var found = v.asList()
+            if found == nil {
+                for (_, x) in v.asMap() ?? [:] {
+                    found = found ?? x.asList()
+                }
+            }
+            for x in found ?? [] {
+                if !body(x) {
+                    return ok(())
+                }
+            }
+            next = p.next
+        }
+        ok(())
+    }
+
+    /// Asks with GraphQL, which gets much at once: the fields of the query as a struct of yours.
+    ///
+    /// @param variables as JSON: `\{"owner": "octocat"\}`
+    public fun graphql[T: Json](query: String, variables: String = "\{\}") fails GitHubError -> T {
+        // GitHub Enterprise Server has it next to the REST API: /api/graphql
+        let address = if self.endpoint.endsWith("/api/v3") { "{self.endpoint[:self.endpoint.count - 3]}/graphql" } else { "{self.endpoint}/graphql" }
+        let p = self.ask("POST", address, "\{\"query\":{js.encode(query)},\"variables\":{variables}\}", repeats: !query.trim().startsWith("mutation"))?
+        let v = parsed(p.body)?
+        let wrong = listAt(v, "errors")
+        if !wrong.isEmpty {
+            return err(.server(status: if textAt(wrong[0], "type") == "NOT_FOUND" { 404 } else { 422 }, reason: wrong.map { textAt(it, "message") }.join("; ")))
+        }
+        js.decode[T](js.encode(at(v, "data"))).mapErr { e -> .answer("the answer is not of the struct asked for: {e.message()}") }
+    }
+
+    internal fun get(path: String) fails GitHubError -> js.Value = parsed((self.ask("GET", path)?).body)
+
+    /// @param repeats whether it may go out again when nobody knows if the first one arrived; what only reads, puts or deletes always may
+    internal fun ask(method: String, path: String, body: String = "", repeats: Bool = false) fails GitHubError -> Page {
+        let address = if path.startsWith("http") { path } else { "{self.endpoint}{path}" }
+        let old = if method == "GET" && self.remember > 0 { self.memory.with { inout m -> m.pages.get(address) } } else { nil }
+        let r = self.send(method, address, if body.isEmpty { http.Body() } else { http.jsonBody(body) }, repeats: repeats, mark: old?.mark ?? "")?
+        if r.status == 304 {
+            if let o = old {
+                return Page(body: o.body, next: o.next)
+            }
+        }
+        let text = r.text().mapErr { e -> GitHubError.answer("the answer is no text: {e.message()}") }?
+        let next = nextOf(r.headers.get("link") ?? "")
+        if !next.isEmpty && !self.isOwn(next) {
+            return err(.answer("the next page is not at GitHub: {next}"))
+        }
+        if let mark = r.headers.get("etag") {
+            if method == "GET" && self.remember > 0 && text.bytes().count <= REMEMBERED {
+                let o = Old(mark: mark, body: text, next: next)
+                self.memory.with { inout m ->
+                    if !m.pages.containsKey(address) {
+                        m.order.push_back(address)
+                        if m.order.len() > self.remember {
+                            if let first = m.order.pop_front() {
+                                m.pages.remove(first)
+                            }
+                        }
+                    }
+                    m.pages[address] = o
+                }
+            }
+        }
+        Page(body: text, next: next)
+    }
+
+    /// Whether the token may go to this address.
+    internal fun isOwn(address: String) -> Bool {
+        let (a, b) = (url.parse(address).ok() ?? return false, url.parse(self.endpoint).ok() ?? return false)
+        a.scheme() == b.scheme() && a.port() == b.port() && (a.host() == b.host() || b.host() == "api.github.com" && a.host() == "uploads.github.com")
+    }
+
+    /// Sends a request until it is answered for good; an answer that is an error becomes one.
+    ///
+    /// @param accept what the answer should be, when that is not JSON
+    /// @param toFile where a file goes
+    internal fun send(method: String, address: String, body: http.Body, repeats: Bool = false, mark: String = "", accept: String = "application/vnd.github+json", toFile: String = "") fails GitHubError -> http.Response {
+        // (a file written twice or a merge done twice would be told as an error)
+        let again = repeats || ["GET", "PUT", "DELETE"].contains(method) && !(method != "GET" && address.contains("/contents/")) && !address.endsWith("/merge")
+        var at = address
+        var chance = Rng()
+        var tried = 0
+        var hops = 0
+        var renewed = false
+        var waited = 0.0
+        loop {
+            var headers = ["Accept": accept, "User-Agent": "suraes-github", "X-GitHub-Api-Version": VERSION]
+            var token = ""
+            if self.isOwn(at) {
+                token = when self.who {
+                    .nobody -> ""
+                    .token(t) -> t
+                    .installation(app, id) -> app.tokenFor(id)?
+                }
+                if !token.isEmpty {
+                    headers["Authorization"] = "Bearer {token}"
+                }
+            }
+            if !mark.isEmpty {
+                headers["If-None-Match"] = mark
+            }
+            var wait = Double(1 << tried.min(6)) * (0.5 + 0.5 * chance.next())
+            var problem = GitHubError.answer("")
+            when self.http.send(method, at, body: body, headers: headers, toFile: toFile) {
+                ok(r) -> {
+                    if r.status < 300 || r.status == 304 {
+                        return r
+                    }
+                    if r.status < 400 {
+                        // a repository that has another name now, or a file that lies elsewhere: the token does not go along to other hosts
+                        let to = r.headers.get("location") ?? ""
+                        hops += 1
+                        if hops > 5 || !to.startsWith("http") || method != "GET" && !self.isOwn(to) || to.startsWith("http://") && at.startsWith("https://") {
+                            return err(.answer("GitHub sends the request on, to \"{to}\""))
+                        }
+                        at = to
+                        continue
+                    }
+                    if method == "DELETE" && r.status == 404 && tried > 0 {
+                        // the first try did it, and only its answer was lost
+                        return r
+                    }
+                    let text = r.text().ok() ?? ""
+                    problem = errors.refused(r.status, text)
+                    if r.status == 401 && !renewed {
+                        if let .installation(app, id) = self.who {
+                            // taken back before its time, as when permissions change
+                            app.forget(id, token)
+                            renewed = true
+                            continue
+                        }
+                    }
+                    if let s = limited(r, text) {
+                        // GitHub did nothing: any request may go out again
+                        wait = s.max(wait)
+                        if waited + wait > self.patience {
+                            return err(.busy(Int(wait) + 1))
+                        }
+                    } else if !(again && r.status >= 500) || tried >= 4 {
+                        return err(problem)
+                    }
+                }
+                err(e) -> {
+                    problem = .connect(e.message())
+                    if !again || tried >= 4 {
+                        return err(problem)
+                    }
+                }
+            }
+            if waited + wait > self.patience {
+                return err(problem)
+            }
+            time.sleep(wait)
+            waited += wait
+            tried += 1
+        }
+    }
+}
+
+/// How long to wait when there were too many requests, or nil when it is something else.
+fun limited(r: http.Response, body: String) -> Double? {
+    if r.status != 403 && r.status != 429 {
+        return nil
+    }
+    if let s = (r.headers.get("retry-after") ?? "").parseDouble().ok() {
+        return s
+    }
+    if r.headers.get("x-ratelimit-remaining") == "0" {
+        let reset = (r.headers.get("x-ratelimit-reset") ?? "").parseDouble().ok() ?? 0.0
+        // a second more, as clocks differ
+        return (reset - time.now() + 1.0).max(1.0)
+    }
+    // GitHub asks for a minute at least when it says nothing else
+    if r.status == 429 || body.contains("secondary rate limit") { 60.0 } else { nil }
+}
+
+/// The next page of `<https://…>; rel="next", <https://…>; rel="last"`, or "".
+internal fun nextOf(link: String) -> String {
+    for part in link.split(",") {
+        if let (address, rel) = part.splitOnce(";") {
+            if rel.contains("rel=\"next\"") {
+                let a = address.trim()
+                if a.startsWith("<") && a.endsWith(">") {
+                    return a[1:a.count - 1]
+                }
+            }
+        }
+    }
+    ""
+}
+
+internal fun parsed(text: String) fails GitHubError -> js.Value =
+    if text.trim().isEmpty { js.Value.null } else { js.decode[js.Value](text).mapErr { e -> GitHubError.answer("the answer is no JSON: {e.message()}") }? }
+
+/// For one part of a path or a query.
+internal fun escaped(s: String) -> String = url.percentEncode(s)
+
+/// The name of a repository, when it is one.
+internal fun checked(name: String) fails GitHubError -> String {
+    let parts = name.split("/")
+    if parts.count != 2 || parts.any { p -> p.isEmpty || p == "." || p == ".." || !p.bytes().all { isPlain(it) } } {
+        return err(.invalid("a repository is named owner/name, not \"{name}\""))
+    }
+    name
+}
+
+fun isPlain(b: UInt8) -> Bool = b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46 || b == 95
+
+// ---------- apps ----------
+
+struct Pass {
+    token: String
+    until: Double
+}
+
+/// A GitHub App, which acts as itself instead of as a person.
+///
+/// ```
+/// let app = github.app("123456", key: fs.readText("my-app.private-key.pem")?)?
+/// let repo = (app.on("owner/name")?).repo("owner/name")?
+/// ```
+///
+/// @param id the App ID, or the Client ID
+/// @param key the private key, as GitHub gave it
+public fun app(id: String, key: String, timeout: Double = 60.0, patience: Double = 60.0, endpoint: String = "https://api.github.com", roots: [x509.Cert] = []) fails GitHubError -> App {
+    if id.isEmpty {
+        return err(.invalid("an app has an id"))
+    }
+    let k = jwt.Key.fromPem(key).mapErr { e -> GitHubError.invalid("the key of the app: {e.message()}") }?
+    App(id: id, key: k, timeout: timeout, patience: patience, endpoint: endpoint, roots: roots, passes: Mutex([:]))
+}
+
+@derive(Json)
+struct Claims {
+    iat: Int
+    exp: Int
+    iss: String
+}
+
+public class App {
+    let id: String
+    let key: jwt.Key
+    let timeout: Double
+    let patience: Double
+    let endpoint: String
+    let roots: [x509.Cert]
+    let passes: Mutex[[Int: Pass]]
+
+    /// GitHub as the app itself: only for `/app` and what belongs to it, such as `/app/installations`. Lasts ten minutes.
+    public fun itself() fails GitHubError -> Client {
+        // a minute back, as clocks differ; ten minutes are the most
+        let now = Int(time.now())
+        let token = jwt.sign(Claims(iat: now - 60, exp: now + 540, iss: self.id), self.key, jwt.Alg.rs256).mapErr { e -> GitHubError.invalid("the key of the app: {e.message()}") }?
+        make(Who.token(token), self.timeout, self.patience, 0, self.endpoint, self.roots)
+    }
+
+    /// GitHub as the app where it is installed. Its token lasts an hour and is renewed by itself.
+    ///
+    /// @param installation the number that comes with every webhook: `Event.installation`
+    public fun at(installation: Int) fails GitHubError -> Client = make(Who.installation(self, installation), self.timeout, self.patience, 500, self.endpoint, self.roots)
+
+    /// The same for a repository, `owner/name`.
+    public fun on(name: String) fails GitHubError -> Client {
+        let me = self.itself()?
+        checked(name)?
+        self.at(intAt(me.get("/repos/{name}/installation")?, "id"))
+    }
+
+    internal fun tokenFor(installation: Int) fails GitHubError -> String {
+        // five minutes before the end, so that no request comes too late
+        if let p = self.passes.with({ inout m -> m.get(installation) }) {
+            if p.until - 300.0 > time.now() {
+                return p.token
+            }
+        }
+        let v = (self.itself()?).call("POST", "/app/installations/{installation}/access_tokens")?
+        let token = textAt(v, "token")
+        if token.isEmpty {
+            return err(.answer("GitHub gave no token for the installation {installation}"))
+        }
+        self.passes.with { inout m -> m[installation] = Pass(token: token, until: objects.seconds(textAt(v, "expires_at"))) }
+        token
+    }
+
+    internal fun forget(installation: Int, token: String) {
+        self.passes.with { inout m ->
+            if m.get(installation)?.token == token {
+                m.remove(installation)
+            }
+        }
+    }
+}
