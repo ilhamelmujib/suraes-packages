@@ -42,10 +42,14 @@ the rest works.
   (`src/app.sur:12:4`) is a link, Command-K clears it, and `vim`, `less` and `top` have the whole of it.
 - **Shows two files side by side** (Command-\\, or *Open at the Right* in the menu of a file): a tab goes to the half you are
   in, Command-1 and Command-2 go to the left and the right one, and the edge between them moves.
+- **Takes extensions** (Shift-Command-X): languages, themes, snippets, and commands that run a program on the text. See
+  [EXTENSIONS.md](EXTENSIONS.md).
 - Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
   always).
 - Is light or dark as the Mac is, or as you say (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it, each file at the line you were in.
+
+What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
 Not there: Git's stashes and staging part of a file, a debugger.
 
