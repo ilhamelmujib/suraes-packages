@@ -50,12 +50,12 @@
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-redis.svg?v=3" width="48" align="left" alt="">
       <h3><a href="redis/">redis</a></h3>
       Redis: every data type, pools, pipelines, transactions, publish/subscribe, Lua
-      scripts, scans, TLS and unix sockets.
+      scripts, scans, TLS and unix sockets; workers over streams.
       <br><br>
       <b>At least 1.3× faster than the clients of C, Rust and Go</b>, in every
       workload on Linux.
       <br><br>
-      <code>v0.3.3</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
+      <code>v0.4.0</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt="">

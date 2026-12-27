@@ -1,0 +1,429 @@
+// Streams, workers and listeners, against a running server (REDIS_ADDR, as live_test.sur; Redis 6.2
+// or later without a password), partly behind a proxy that this test cuts. Without REDIS_ADDR every
+// test here passes without doing anything.
+import std.crypto
+import std.env
+import std.net
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import lib.{Client, Entry, Message, Verdict, connect, listener, worker}
+
+fun addr() -> String = env.var("REDIS_ADDR") ?? ""
+
+fun hasServer() -> Bool = addr() != "" && (env.var("REDIS_PASSWORD") ?? "") == ""
+
+fun uniq(what: String) -> String = "suraesTest:{what}:{crypto.hex(crypto.randomBytes(6))}"
+
+/// Waits until `f` holds; false when it does not within `seconds`.
+fun until(seconds: Double, f: () -> Bool) -> Bool {
+    let end = time.now() + seconds
+    while time.now() < end {
+        if f() {
+            return true
+        }
+        time.sleep(0.005)
+    }
+    f()
+}
+
+struct Pair {
+    near: net.Conn
+    far: net.Conn
+}
+
+/// Passes bytes between a client and the broker, until it is told to cut.
+class Proxy {
+    let door: net.Listener
+    pairs: Mutex[[Pair]] = Mutex([])
+    tasks: Mutex[[Task[()]]] = Mutex([])
+    refuses: Atomic[Bool] = Atomic(false)
+    accepted: Atomic[Int] = Atomic(0)
+
+    fun url() -> String = "redis://{self.door.address}"
+
+    fun run() {
+        loop {
+            let ok(near) = self.door.accept() else { return }
+            if self.refuses.load() {
+                near.close()
+                continue
+            }
+            let ok(far) = net.connect(addr()) else { return }
+            let _ = self.accepted.add(1)
+            let p = Pair(near=near, far=far)
+            let a = task.spawnDetached { pass(p.near, p.far) }
+            let b = task.spawnDetached { pass(p.far, p.near) }
+            self.pairs.with { inout l -> l.append(p) }
+            self.tasks.with { inout l ->
+                l.append(a)
+                l.append(b)
+            }
+        }
+    }
+
+    fun cut() {
+        let all = self.pairs.with { inout l ->
+            let x = l
+            l = []
+            x
+        }
+        for p in all {
+            p.near.shutdown()
+            p.far.shutdown()
+        }
+    }
+
+    fun end() {
+        self.door.close()
+        self.cut()
+        let all = self.tasks.with { inout l ->
+            let x = l
+            l = []
+            x
+        }
+        for t in all {
+            t.join()
+        }
+    }
+}
+
+fun pass(from: net.Conn, to: net.Conn) {
+    loop {
+        let ok(b) = from.read() else { break }
+        if b.isEmpty || to.write(b).isErr() {
+            break
+        }
+    }
+    from.shutdown()
+    to.shutdown()
+}
+
+@test
+fun entriesOfAStream() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("stream")
+    defer { let _ = db.del([key]) }
+    let a = db.xAdd(key, ["kind": "login", "who": "ana"])?
+    let b = db.xAdd(key, ["kind": "logout"])?
+    assertEq(db.xLen(key)?, 2)
+    let all = db.xRange(key)?
+    assertEq(all.map { e -> e.id }, [a, b])
+    assertEq(all[0].get("who"), some("ana"))
+    assertEq(all[1].get("who"), nil)
+    assertEq(all[0].attempt, 0)
+    assertEq((db.xRevRange(key, count=1)?)[0].id, b)
+    assertEq((db.xRead(key, after=a)?).map { e -> e.id }, [b])
+    assertEq((db.xRead(key, after=b)?).count, 0)
+    let start = time.now()
+    assertEq((db.xRead(key, after="$", seconds=0.1)?).count, 0)
+    assert(time.now() - start >= 0.09, "it waited")
+    assertEq(db.xDel(key, [a])?, 1)
+    for i in 0..<10 {
+        let _ = db.xAdd(key, ["n": "{i}"])?
+    }
+    assertEq(db.xTrim(key, 3)?, 8)
+    assertEq((db.xRange(key)?).map { e -> e.get("n") ?? "" }, ["7", "8", "9"])
+    assertEq((db.xRange(uniq("none"))?).count, 0)
+    ok(())
+}
+
+@test
+fun bytesInAField() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("stream")
+    defer { let _ = db.del([key]) }
+    let _ = db.commandBytes(["XADD".bytes(), key.bytes(), "*".bytes(), "raw".bytes(), [255, 0, 13, 10]])?
+    let e = (db.xRange(key)?)[0]
+    assertEq(e.getBytes("raw"), some([255, 0, 13, 10]))
+    assertEq(e.get("raw"), nil)
+    ok(())
+}
+
+@test
+fun groupsPendingAndClaims() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("stream")
+    defer { let _ = db.del([key]) }
+    assert(db.xGroup(key, "g")?)
+    assert(!db.xGroup(key, "g")?, "it is there already")
+    let id = db.xAdd(key, ["a": "1"])?
+    let got = db.xReadGroup(key, "g", "one")?
+    assertEq(got.map { e -> e.id }, [id])
+    assertEq((db.xReadGroup(key, "g", "two")?).count, 0)
+    let p = db.xPending(key, "g")?
+    assertEq(p.count, 1)
+    assertEq(p[0].consumer, "one")
+    assertEq(p[0].deliveries, 1)
+    assertEq((db.xPending(key, "g", idle=60.0)?).count, 0)
+    assertEq((db.xClaim(key, "g", "two", [id], 60.0)?).count, 0)
+    assertEq((db.xClaim(key, "g", "two", [id], 0.0)?).count, 1)
+    assertEq((db.xPending(key, "g")?)[0].consumer, "two")
+    assertEq(db.xAck(key, "g", [id])?, 1)
+    assertEq((db.xPending(key, "g")?).count, 0)
+    ok(())
+}
+
+@test
+fun aListenerComesBack() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let ch = uniq("news")
+    let p = Proxy(door=net.listen("127.0.0.1:0")?)
+    let served = task.spawnDetached { p.run() }
+    let l = listener(p.url(), channels=[ch], patterns=["{ch}.*"])?
+    let heard: Mutex[[String]] = Mutex([])
+    let missed = Atomic(0)
+    let t = task.spawnDetached {
+        l.run(missed={ let _ = missed.add(1) }) { m -> heard.with { inout h -> h.append(m.text() ?? "?") } }
+    }
+    // (between listener and run nothing is lost)
+    assertEq(db.publish(ch, "one")?, 1)
+    assertEq(db.publish("{ch}.sub", "two")?, 1)
+    assert(until(3.0) { heard.with { h -> h.count } == 2 }, "both came")
+    assertEq(missed.load(), 0)
+    p.refuses.store(true)
+    p.cut()
+    assert(until(3.0) { !l.isOpen() }, "it saw the cut")
+    assertEq(db.publish(ch, "nobody")?, 0)
+    p.refuses.store(false)
+    assert(until(5.0) { missed.load() == 1 }, "it is back")
+    assertEq(db.publish(ch, "three")?, 1)
+    assert(until(3.0) { heard.with { h -> h.count } == 3 }, "it hears again")
+    assertEq(heard.with { h -> h }, ["one", "two", "three"])
+    assertEq(l.connections(), 2)
+    l.close()
+    t.join()
+    p.end()
+    served.join()
+    ok(())
+}
+
+@test
+fun workersShareAStream() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("work")
+    defer { let _ = db.del([key]) }
+    let w = worker("redis://{addr()}", key, "g", remove=true)?
+    let seen: Mutex[[String]] = Mutex([])
+    let tasks = (0..<4).map { _ ->
+        task.spawnDetached {
+            w.run { e ->
+                seen.with { inout s -> s.append(e.get("n") ?? "?") }
+                Verdict.done
+            }
+        }
+    }
+    for i in 0..<500 {
+        let _ = db.xAdd(key, ["n": "{i}"])?
+    }
+    assert(until(10.0) { seen.with { s -> s.count } >= 500 }, "all came")
+    w.close()
+    for t in tasks {
+        t.join()
+    }
+    assertEq(seen.with { s -> Set(s) }.count, 500)
+    assertEq(seen.with { s -> s.count }, 500)
+    assertEq(db.xLen(key)?, 0)
+    // the consumers are gone too
+    when db.command(["XINFO", "CONSUMERS", key, "g"])? {
+        .array(l) -> assertEq(l.count, 0)
+        else -> panic("no consumers' list")
+    }
+    ok(())
+}
+
+@test
+fun againThenDead() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("work")
+    defer { let _ = db.del([key, "{key}:dead"]) }
+    let w = worker("redis://{addr()}", key, "g", claimAfter=2.0, attempts=3)?
+    let tries: Mutex[[(Int, Double)]] = Mutex([])
+    let bad = db.xAdd(key, ["kind": "bad"])?
+    let _ = db.xAdd(key, ["kind": "refused"])?
+    let t = task.spawnDetached {
+        w.run { e ->
+            if e.get("kind") == some("refused") {
+                return .drop
+            }
+            tries.with { inout l -> l.append((e.attempt, time.now())) }
+            Verdict.again(0.1)
+        }
+    }
+    assert(until(10.0) { (db.xLen("{key}:dead")).unwrapOr(0) == 2 }, "both are dead")
+    w.close()
+    t.join()
+    let l = tries.with { x -> x }
+    assertEq(l.map { x -> x.0 }, [1, 2, 3])
+    assert(l[1].1 - l[0].1 < 1.5, "sooner than claimAfter")
+    assert(l[1].1 - l[0].1 >= 0.09, "not at once")
+    assertEq((db.xPending(key, "g")?).count, 0)
+    let d = (db.xRange("{key}:dead")?)
+    assertEq(d.map { e -> e.get("kind") ?? "" }, ["refused", "bad"])
+    assertEq(d[1].get("dead.id"), some(bad))
+    assertEq(d[1].get("dead.attempts"), some("3"))
+    ok(())
+}
+
+@test
+fun theEntriesOfADeadWorker() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("work")
+    defer { let _ = db.del([key]) }
+    let _ = db.xGroup(key, "g")?
+    let _ = db.xAdd(key, ["n": "1"])?
+    // a worker that took it and is not heard of again
+    assertEq((db.xReadGroup(key, "g", "gone")?).count, 1)
+    let w = worker("redis://{addr()}", key, "g", claimAfter=0.5)?
+    let attempt = Atomic(0)
+    let begin = time.now()
+    let t = task.spawnDetached {
+        w.run { e ->
+            attempt.store(e.attempt)
+            Verdict.done
+        }
+    }
+    assert(until(5.0) { attempt.load() != 0 }, "it was taken over")
+    assert(time.now() - begin >= 0.4, "not before its time")
+    assertEq(attempt.load(), 2)
+    w.close()
+    t.join()
+    assertEq((db.xPending(key, "g")?).count, 0)
+    ok(())
+}
+
+@test
+fun aSlowHandlerKeepsItsEntry() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("work")
+    defer { let _ = db.del([key]) }
+    let w = worker("redis://{addr()}", key, "g", claimAfter=0.4)?
+    let handled = Atomic(0)
+    let tasks = (0..<3).map { _ ->
+        task.spawnDetached {
+            w.run { e ->
+                time.sleep(2.0)
+                let _ = handled.add(1)
+                Verdict.done
+            }
+        }
+    }
+    let _ = db.xAdd(key, ["n": "1"])?
+    assert(until(5.0) { handled.load() > 0 }, "it was handled")
+    time.sleep(0.8)
+    assertEq(handled.load(), 1)
+    w.close()
+    for t in tasks {
+        t.join()
+    }
+    ok(())
+}
+
+@test
+fun whatWasFetchedAheadIsFreeAtClose() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("work")
+    defer { let _ = db.del([key]) }
+    let w = worker("redis://{addr()}", key, "g", claimAfter=30.0)?
+    for i in 0..<5 {
+        let _ = db.xAdd(key, ["n": "{i}"])?
+    }
+    let handled = Atomic(0)
+    let t = task.spawnDetached {
+        w.run { e ->
+            let _ = handled.add(1)
+            time.sleep(0.5)
+            Verdict.done
+        }
+    }
+    assert(until(5.0) { handled.load() == 1 }, "the first began")
+    w.close()
+    t.join()
+    assertEq(handled.load(), 1)
+    let p = db.xPending(key, "g", idle=30.0)?
+    assertEq(p.count, 4)
+    assertEq(p.map { x -> x.deliveries }, [0, 0, 0, 0])
+    ok(())
+}
+
+@test
+fun aWorkerWhoseConnectionIsCut() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("work")
+    defer { let _ = db.del([key]) }
+    let p = Proxy(door=net.listen("127.0.0.1:0")?)
+    let served = task.spawnDetached { p.run() }
+    let w = worker(p.url(), key, "g", claimAfter=1.0)?
+    let seen: Mutex[[String]] = Mutex([])
+    let t = task.spawnDetached {
+        w.run { e ->
+            seen.with { inout s -> s.append(e.get("n") ?? "?") }
+            time.sleep(0.002)
+            Verdict.done
+        }
+    }
+    for i in 0..<600 {
+        let _ = db.xAdd(key, ["n": "{i}"])?
+        if i % 200 == 100 {
+            p.cut()
+            time.sleep(0.2)
+        }
+    }
+    assert(until(20.0) { seen.with { s -> Set(s) }.count == 600 }, "none is lost")
+    // what was answered while the connection was gone is told on the next one
+    assert(until(5.0) { (db.xPending(key, "g")).map { l -> l.count }.unwrapOr(-1) == 0 }, "none is left")
+    w.close()
+    t.join()
+    p.end()
+    served.join()
+    assert(seen.with { s -> s.count } < 640, "few came twice")
+    ok(())
+}
+
+@test
+fun aGroupThatWentAwayIsMadeAgain() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("work")
+    defer { let _ = db.del([key]) }
+    let w = worker("redis://{addr()}", key, "g")?
+    let n = Atomic(0)
+    let t = task.spawnDetached {
+        w.run { e ->
+            let _ = n.add(1)
+            Verdict.done
+        }
+    }
+    let _ = db.xAdd(key, ["n": "1"])?
+    assert(until(5.0) { n.load() == 1 }, "the first came")
+    let _ = db.del([key])?
+    let _ = db.xAdd(key, ["n": "2"])?
+    assert(until(5.0) { n.load() == 2 }, "the second came")
+    w.close()
+    t.join()
+    ok(())
+}
+
+@test
+fun refusals() -> Result[(), Error] {
+    if !hasServer() { return ok(()) }
+    let db = connect(addr())?
+    let key = uniq("text")
+    defer { let _ = db.del([key]) }
+    let _ = db.set(key, "not a stream")?
+    assert(worker("redis://{addr()}", key, "g").isErr(), "not a stream")
+    assert(worker("redis://127.0.0.1:1", key, "g").isErr(), "nobody there")
+    assert(listener("redis://127.0.0.1:1", channels=["a"]).isErr(), "nobody there")
+    assert(listener("redis://{addr()}").isErr(), "no channel")
+    ok(())
+}

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+Needs suraes 0.6.
+
+- **`redis.listener(url, channels=, patterns=)`**: a subscription that is made again when the connection is
+  lost, and says so (`missed`), as messages published meanwhile are gone.
+- **Streams**: `xAdd`, `xLen`, `xRange`, `xRevRange`, `xRead`, `xDel`, `xTrim`, and for groups `xGroup`,
+  `xReadGroup`, `xAck`, `xPending`, `xClaim`.
+- **`redis.worker(url, stream=, group=)`**: works off a stream together with other processes. Entries
+  of a worker that died go to another, a slow handler keeps its entry, failed ones are tried again and end
+  in a stream of dead entries, and a lost connection is made again. Needs Redis 6.2.
+  Tried with three processes, one killed and Redis restarted while they worked: no entry was lost.
+
 ## 0.3.3
 
 - Runs on suraes 0.7 too.

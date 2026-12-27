@@ -25,8 +25,10 @@
 
 import std.crypto
 import std.fs
+import std.log
 import std.net
 import std.task
+import std.task.{Atomic, Mutex}
 import std.time
 import std.tls
 import std.url as urls
@@ -2104,6 +2106,158 @@ public class Client: Drop {
         ok(sha)
     }
 
+    // ---------- streams ----------
+
+    /// Adds an entry to the stream at `key` (made when there is none); returns its id.
+    ///
+    /// @param id the entry's id; `*`: the server gives one, larger than all before it.
+    /// @param maxLen let the server drop the oldest entries when the stream is longer than about this
+    ///   (a little more is kept, which costs it less); 0: keep all.
+    public fun xAdd(key: String, fields: [String: String], id: String = "*", maxLen: Int = 0) -> Result[String, RedisError] {
+        var words = ["XADD", key]
+        if maxLen > 0 {
+            words.addAll(["MAXLEN", "~", "{maxLen}"])
+        }
+        words.append(id)
+        for (k, v) in fields {
+            words.append(k)
+            words.append(v)
+        }
+        let given = textOf(self.command(words)?) else {
+            return err(RedisError.unexpected("XADD did not answer an id"))
+        }
+        ok(given)
+    }
+
+    /// How many entries the stream at `key` has.
+    public fun xLen(key: String) -> Result[Int, RedisError] = self.integer(["XLEN", key])
+
+    /// The entries with ids from `from` to `to`, both included, oldest first (`-`: the first there
+    /// is, `+`: the last), at most `count` of them (0: all).
+    public fun xRange(key: String, from: String = "-", to: String = "+", count: Int = 0) -> Result[[Entry], RedisError] =
+        self.entriesOf("XRANGE", key, from, to, count)
+
+    /// [xRange], newest first.
+    public fun xRevRange(key: String, from: String = "+", to: String = "-", count: Int = 0) -> Result[[Entry], RedisError] =
+        self.entriesOf("XREVRANGE", key, from, to, count)
+
+    fun entriesOf(name: String, key: String, from: String, to: String, count: Int) -> Result[[Entry], RedisError] {
+        var words = [name, key, from, to]
+        if count > 0 {
+            words.addAll(["COUNT", "{count}"])
+        }
+        readEntries(self.command(words)?)
+    }
+
+    /// Removes entries; returns how many there were.
+    public fun xDel(key: String, ids: [String]) -> Result[Int, RedisError] {
+        var words = ["XDEL", key]
+        words.addAll(ids)
+        self.integer(words)
+    }
+
+    /// Drops the oldest entries until `maxLen` are left; returns how many went.
+    public fun xTrim(key: String, maxLen: Int) -> Result[Int, RedisError] =
+        self.integer(["XTRIM", key, "MAXLEN", "{maxLen}"])
+
+    /// The entries of the stream at `key` that come after the id `after`, at most `count` of them.
+    /// Give the last id you got to go on from there.
+    ///
+    /// @param after an id; `0`: from the first entry; `$`: only what is added while this waits.
+    /// @param seconds how long to wait when there are none (0: without limit; negative: not at all).
+    /// @return no entries when none came in time.
+    public fun xRead(key: String, after: String, count: Int = 100, seconds: Double = -1.0) -> Result[[Entry], RedisError] {
+        var words = ["XREAD", "COUNT", "{count}"]
+        addBlock(&words, seconds)
+        words.addAll(["STREAMS", key, after])
+        readStreams(self.maybeBlocking(words, seconds)?)
+    }
+
+    /// Makes a consumer group of the stream at `key` (and the stream, when there is none); `false`
+    /// when the group is there already.
+    ///
+    /// @param from the id after which the group begins: `0` for all there is, `$` for what comes from now on.
+    public fun xGroup(key: String, group: String, from: String = "0") -> Result[Bool, RedisError] {
+        when self.command(["XGROUP", "CREATE", key, group, from, "MKSTREAM"]) {
+            ok(_) -> ok(true)
+            err(.server(m)) if m.startsWith("BUSYGROUP") -> ok(false)
+            err(e) -> err(e)
+        }
+    }
+
+    /// Entries that no consumer of `group` got yet, for `consumer`. They count as pending until
+    /// [xAck]. A [Worker] does this and what belongs to it.
+    ///
+    /// @param after `>`: new entries; an id: those pending for this consumer after it.
+    /// @param seconds how long to wait when there are none (0: without limit; negative: not at all).
+    public fun xReadGroup(key: String, group: String, consumer: String, count: Int = 10, seconds: Double = -1.0,
+        after: String = ">") -> Result[[Entry], RedisError] {
+        var words = ["XREADGROUP", "GROUP", group, consumer, "COUNT", "{count}"]
+        addBlock(&words, seconds)
+        words.addAll(["STREAMS", key, after])
+        readStreams(self.maybeBlocking(words, seconds)?)
+    }
+
+    /// Tells `group` that entries are done; returns how many were pending.
+    public fun xAck(key: String, group: String, ids: [String]) -> Result[Int, RedisError] {
+        var words = ["XACK", key, group]
+        words.addAll(ids)
+        self.integer(words)
+    }
+
+    /// Entries that a consumer of `group` got and has not acknowledged, oldest first.
+    ///
+    /// @param idle only those given out at least so many seconds ago (Redis 6.2 and later).
+    public fun xPending(key: String, group: String, count: Int = 100, idle: Double = 0.0) -> Result[[Pending], RedisError] {
+        var words = ["XPENDING", key, group]
+        if idle > 0.0 {
+            words.addAll(["IDLE", "{millis(idle)}"])
+        }
+        words.addAll(["-", "+", "{count}"])
+        let bad = RedisError.unexpected("XPENDING did not answer entries")
+        let .array(items) = self.command(words)? else { return err(bad) }
+        var out: [Pending] = []
+        for item in items {
+            let .array(p) = item else { return err(bad) }
+            if p.count != 4 {
+                return err(bad)
+            }
+            let .integer(ms) = p[2] else { return err(bad) }
+            let .integer(n) = p[3] else { return err(bad) }
+            out.append(Pending(id=textOf(p[0]) ?? "", consumer=textOf(p[1]) ?? "", idle=Double(ms) / 1000.0, deliveries=n))
+        }
+        ok(out)
+    }
+
+    /// Gives pending entries to `consumer`, those of `ids` that were given out at least `idle`
+    /// seconds ago: of several who ask, one gets an entry. Returns the entries it got.
+    public fun xClaim(key: String, group: String, consumer: String, ids: [String], idle: Double) -> Result[[Entry], RedisError] {
+        var words = ["XCLAIM", key, group, consumer, "{millis(idle)}"]
+        words.addAll(ids)
+        readEntries(self.command(words)?)
+    }
+
+    fun maybeBlocking(words: [String], seconds: Double) -> Result[Reply, RedisError] =
+        if seconds < 0.0 { self.command(words) } else { self.blocking(words, seconds) }
+
+    /// Asks the server of a subscribed client whether it is there.
+    fun pingSubscribed() -> Result[(), RedisError] {
+        self.pubsubCall = true
+        let sent = self.flushWords(["PING"])
+        self.pubsubCall = false
+        sent?
+        loop {
+            let r = self.readReply()?
+            if self.takeMessage(r) {
+                continue
+            }
+            if let .error(m) = r {
+                return err(RedisError.server(m))
+            }
+            return ok(())
+        }
+    }
+
     // ---------- publish and subscribe ----------
 
     /// Sends `message` to the clients subscribed to `channel`; returns how many got it.
@@ -2642,4 +2796,618 @@ fun parseNumber(buf: [UInt8], from: Int, to: Int) -> Int? {
         i += 1
     }
     some(if negative { 0 - n } else { n })
+}
+
+// ---------- streams ----------
+
+/// An entry of a stream.
+public struct Entry {
+    /// its id, `milliseconds-number`: a later entry has a larger one
+    public id: String
+    /// its fields, in the order they were given
+    public fields: [(String, [UInt8])]
+    /// which time a [Worker] gives it out: 1 the first; 0 for an entry read in another way
+    public attempt: Int = 0
+
+    /// The field `name` as text; `nil` when there is none, or it is not UTF-8.
+    public fun get(name: String) -> String? {
+        let b = self.getBytes(name) else { return nil }
+        net.text(b)
+    }
+
+    /// The bytes of the field `name`, or `nil` when there is none.
+    public fun getBytes(name: String) -> [UInt8]? {
+        for (k, v) in self.fields {
+            if k == name {
+                return some(v)
+            }
+        }
+        nil
+    }
+}
+
+/// An entry that was given to a consumer and is not acknowledged ([Client.xPending]).
+public struct Pending {
+    public id: String
+    public consumer: String
+    /// seconds since it was given out
+    public idle: Double
+    /// how many times it was given out
+    public deliveries: Int
+}
+
+fun millis(seconds: Double) -> Int = Int((seconds * 1000.0).max(0.0))
+
+fun addBlock(inout words: [String], seconds: Double) {
+    if seconds >= 0.0 {
+        // (0 is without limit: a very short wait must not become one)
+        words.append("BLOCK")
+        words.append(if seconds == 0.0 { "0" } else { "{millis(seconds).max(1)}" })
+    }
+}
+
+/// `[[id, [field, value, …]], …]`. An entry that was deleted while it was pending has no fields
+/// (or is `nil` itself): it is left out.
+fun readEntries(r: Reply) -> Result[[Entry], RedisError] {
+    let bad = RedisError.unexpected("the server did not answer stream entries")
+    let items = when r {
+        .array(l) -> l
+        .none -> return ok([])
+        else -> return err(bad)
+    }
+    var out: [Entry] = []
+    out.reserveCapacity(items.count)
+    for item in items {
+        let parts = when item {
+            .array(l) -> l
+            .none -> continue
+            else -> return err(bad)
+        }
+        if parts.count != 2 {
+            return err(bad)
+        }
+        let id = textOf(parts[0]) else { return err(bad) }
+        let flat = when parts[1] {
+            .array(l) -> l
+            .none -> continue
+            else -> return err(bad)
+        }
+        var fields: [(String, [UInt8])] = []
+        var i = 0
+        while i + 1 < flat.count {
+            let name = textOf(flat[i]) else {
+                return err(RedisError.unexpected("a field's name is not UTF-8 text"))
+            }
+            let .bulk(value) = flat[i + 1] else { return err(bad) }
+            fields.append((name, value))
+            i += 2
+        }
+        out.append(Entry(id=id, fields=fields))
+    }
+    ok(out)
+}
+
+/// `[[stream, entries]]`, the reply of a read of one stream.
+fun readStreams(r: Reply) -> Result[[Entry], RedisError] {
+    let bad = RedisError.unexpected("the server did not answer streams")
+    let streams = when r {
+        .array(l) -> l
+        .none -> return ok([])
+        else -> return err(bad)
+    }
+    if streams.count != 1 {
+        return err(bad)
+    }
+    let .array(parts) = streams[0] else { return err(bad) }
+    if parts.count != 2 {
+        return err(bad)
+    }
+    readEntries(parts[1])
+}
+
+// ---------- connections that come back ----------
+
+/// How long to wait before the next try to connect: a tenth of a second at first, later up to five.
+struct Backoff {
+    pause: Double = 0.1
+
+    /// The next wait, by chance a little more or less, so that a thousand clients do not come at once.
+    mut fun next() -> Double {
+        let now = self.pause * (0.75 + Double(crypto.randomBytes(1)[0]) / 512.0)
+        self.pause = (self.pause * 2.0).min(5.0)
+        now
+    }
+}
+
+/// Waits, but not longer than until `stopped`.
+fun rest(seconds: Double, stopped: Atomic[Bool]) {
+    let end = time.now() + seconds
+    while !stopped.load() && time.now() < end {
+        time.sleep((end - time.now()).max(0.0).min(0.02))
+    }
+}
+
+/// How long a listener's connection is quiet before the server is asked whether it is there.
+const ASK_AFTER = 15.0
+
+/// A subscription that is made again when the connection is lost. Made by [listener].
+public class Listener {
+    let settings: Settings
+    let channels: [String]
+    let patterns: [String]
+    first: Mutex[Client?] = Mutex(nil)
+    stopped: Atomic[Bool] = Atomic(false)
+    running: Atomic[Int] = Atomic(0)
+    open: Atomic[Bool] = Atomic(true)
+    made: Atomic[Int] = Atomic(1)
+
+    /// Whether the subscription stands now.
+    public fun isOpen() -> Bool = self.open.load()
+
+    /// How many connections were made so far: 1 until the first is lost.
+    public fun connections() -> Int = self.made.load()
+
+    /// Gives each message to `got`, until [close]; start it in a task of its own.
+    ///
+    /// Redis keeps no message for a subscriber that is away. `missed` runs each time the
+    /// subscription stands again after it was lost, before the next message: read again there what
+    /// the messages would have told.
+    public fun run(missed: () -> () = { () }, got: (Message) -> ()) {
+        let _ = self.running.add(1)
+        defer { let _ = self.running.add(-1) }
+        self.first.with { inout f -> self.stay(&f, missed, got) }
+    }
+
+    fun stay(inout next: Client?, missed: () -> (), got: (Message) -> ()) {
+        var wait = Backoff()
+        var isAgain = next == nil
+        while !self.stopped.load() {
+            let c = when next {
+                some(x) -> x
+                nil -> when subscribed(self.settings, self.channels, self.patterns) {
+                    ok(x) -> {
+                        let _ = self.made.add(1)
+                        log.info().msg("redis: listening again")
+                        x
+                    }
+                    err(_) -> {
+                        rest(wait.next(), self.stopped)
+                        continue
+                    }
+                }
+            }
+            next = nil
+            self.open.store(true)
+            if isAgain {
+                missed()
+            }
+            isAgain = true
+            wait = Backoff()
+            let r = self.hear(c, got)
+            self.open.store(false)
+            c.close()
+            if let err(e) = r {
+                if !self.stopped.load() {
+                    log.warn().str("why", e.message()).msg("redis: the subscription was lost")
+                    rest(wait.next(), self.stopped)
+                }
+            }
+        }
+    }
+
+    fun hear(c: Client, got: (Message) -> ()) -> Result[(), RedisError] {
+        var quiet = time.now()
+        while !self.stopped.load() {
+            if let some(m) = c.nextMessage(seconds=0.25)? {
+                got(m)
+                quiet = time.now()
+            } else if time.now() - quiet > ASK_AFTER {
+                // a connection that is lost without a word would be waited on for ever
+                c.pingSubscribed()?
+                quiet = time.now()
+            }
+        }
+        ok(())
+    }
+
+    /// Ends the subscription, and waits (at most `grace` seconds) until [run] has returned.
+    public fun close(grace: Double = 10.0) {
+        self.stopped.store(true)
+        let end = time.now() + grace
+        while self.running.load() > 0 && time.now() < end {
+            time.sleep(0.005)
+        }
+        if self.running.load() == 0 {
+            self.first.with { inout f ->
+                if let some(c) = f {
+                    c.close()
+                }
+                f = nil
+            }
+        }
+        self.open.store(false)
+    }
+}
+
+fun subscribed(s: Settings, channels: [String], patterns: [String]) -> Result[Client, RedisError] {
+    let c = open(s)?
+    if !channels.isEmpty {
+        c.subscribe(channels)?
+    }
+    if !patterns.isEmpty {
+        c.pSubscribe(patterns)?
+    }
+    ok(c)
+}
+
+/// Subscribes to `channels` and to the channels that match `patterns`, and stays subscribed: a
+/// lost connection is made again, at first after a tenth of a second, later after up to five.
+///
+/// ```
+/// let news = redis.listener(url, channels=["news"])?
+/// news.run(missed={ reload() }) { m -> print(m.text() ?? "") }
+/// ```
+///
+/// @param url as [connectUrl]'s.
+/// @return an error when the first subscription cannot be made.
+public fun listener(url: String, channels: [String] = [], patterns: [String] = [], timeout: Double = 10.0) -> Result[Listener, RedisError] {
+    if channels.isEmpty && patterns.isEmpty {
+        return err(RedisError.unexpected("a listener needs a channel or a pattern"))
+    }
+    let s = parseUrl(url, timeout)?
+    let c = subscribed(s, channels, patterns)?
+    let l = Listener(settings=s, channels=channels, patterns=patterns)
+    l.first.with { inout f -> f = some(c) }
+    ok(l)
+}
+
+// ---------- workers ----------
+
+/// What becomes of an entry that [Worker.run] gave to its handler.
+public enum Verdict {
+    /// It is done.
+    done
+    /// It is given out again, here or to another worker, after so many seconds (at most the
+    /// worker's `claimAfter`).
+    again(Double)
+    /// It is refused for good: it goes to the stream of dead entries.
+    drop
+}
+
+/// Puts back an entry that is ours, as if it had been given out ARGV[4] ms ago. ARGV[5]: how many
+/// times it counts as given out, or empty.
+const PUT_BACK = """
+local p = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if not p[1] or p[1][2] ~= ARGV[2] then return 0 end
+if ARGV[5] == '' then
+  redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'IDLE', ARGV[4], 'JUSTID')
+else
+  redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'IDLE', ARGV[4], 'RETRYCOUNT', ARGV[5], 'JUSTID')
+end
+return 1
+"""
+
+/// Says that we still work on the entries ARGV[3], …; answers those that are not ours any more.
+const HOLD = """
+local lost = {{}}
+for i = 3, #ARGV do
+  local p = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[i], ARGV[i], 1)
+  if p[1] and p[1][2] == ARGV[2] then
+    redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[i], 'JUSTID')
+  else
+    lost[#lost + 1] = ARGV[i]
+  end
+end
+return lost
+"""
+
+/// Moves an entry to the stream of dead ones: one that is ours (ARGV[2]), or, without a name, one
+/// that was given out at least ARGV[4] ms ago.
+const BURY = """
+local p = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if not p[1] then return 0 end
+if ARGV[2] ~= '' and p[1][2] ~= ARGV[2] then return 0 end
+if ARGV[2] == '' and p[1][3] < tonumber(ARGV[4]) then return 0 end
+local e = redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3])
+if e[1] then
+  local words = {{'XADD', KEYS[2], '*'}}
+  for _, w in ipairs(e[1][2]) do words[#words + 1] = w end
+  for _, w in ipairs({{'dead.id', ARGV[3], 'dead.group', ARGV[1], 'dead.attempts', tostring(p[1][4])}}) do words[#words + 1] = w end
+  redis.call(unpack(words))
+end
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
+if ARGV[5] == '1' then redis.call('XDEL', KEYS[1], ARGV[3]) end
+return 1
+"""
+
+/// Forgets the consumers that have nothing pending: the one named ARGV[2], and those not seen for
+/// ARGV[3] ms.
+const TIDY = """
+for _, c in ipairs(redis.call('XINFO', 'CONSUMERS', KEYS[1], ARGV[1])) do
+  local v = {{}}
+  for i = 1, #c, 2 do v[c[i]] = c[i + 1] end
+  if v.pending == 0 and (v.name == ARGV[2] or v.idle > tonumber(ARGV[3])) then
+    redis.call('XGROUP', 'DELCONSUMER', KEYS[1], ARGV[1], v.name)
+  end
+end
+return 0
+"""
+
+/// The entries a run has and is not done with.
+struct Held {
+    ids: [String] = []
+}
+
+/// Works off a stream together with the other workers of its group. Made by [worker].
+public class Worker {
+    let settings: Settings
+    let stream: String
+    let group: String
+    let from: String
+    let name: String
+    let claimAfter: Double
+    let attempts: Int
+    let dead: String
+    let isRemoving: Bool
+    let putBack: Script = script(PUT_BACK)
+    let hold: Script = script(HOLD)
+    let burial: Script = script(BURY)
+    let tidy: Script = script(TIDY)
+    stopped: Atomic[Bool] = Atomic(false)
+    running: Atomic[Int] = Atomic(0)
+
+    /// Gives entries to `handler`, one after the other, and does what it says, until [close]. Start
+    /// it in a task of its own, and more than once for several entries at the same time.
+    ///
+    /// Each entry is handled **at least once**: when a worker dies, or loses Redis just after the
+    /// handler ended, another gets its entry. Make the handler such that twice does no harm
+    /// (`entry.id` stays the same).
+    ///
+    /// @param batch how many new entries are fetched at a time.
+    public fun run(batch: Int = 10, handler: (Entry) -> Verdict) {
+        let _ = self.running.add(1)
+        defer { let _ = self.running.add(-1) }
+        let me = "{self.name}-{crypto.hex(crypto.randomBytes(6))}"
+        let held = Mutex(Held())
+        let isOver = Atomic(false)
+        let keeper = task.spawnDetached { self.keep(me, held, isOver) }
+        defer {
+            isOver.store(true)
+            let _ = keeper.joinResult()
+        }
+        var wait = Backoff()
+        // what the handler said of entries while Redis was away
+        var owed: [(Entry, Verdict)] = []
+        var wasLost = false
+        while !self.stopped.load() || !owed.isEmpty {
+            when self.work(me, batch, held, &owed, &wasLost, &wait, handler) {
+                ok(_) -> break
+                err(e) -> {
+                    if !wasLost {
+                        log.warn().str("stream", self.stream).str("why", e.message()).msg("redis: a worker lost its connection")
+                    }
+                    wasLost = true
+                    if self.stopped.load() {
+                        // (one try more for what is owed was made by then)
+                        break
+                    }
+                    rest(wait.next(), self.stopped)
+                }
+            }
+        }
+    }
+
+    /// Works on one connection, until it is lost or the worker is closed.
+    fun work(me: String, batch: Int, held: Mutex[Held], inout owed: [(Entry, Verdict)], inout wasLost: Bool, inout wait: Backoff,
+        handler: (Entry) -> Verdict) -> Result[(), RedisError] {
+        let c = open(self.settings)?
+        defer { c.close() }
+        let before = owed
+        owed = []
+        var failed: RedisError? = nil
+        for (e, v) in before {
+            if failed == nil {
+                failed = self.settle(c, me, e, v).err()
+            }
+            if failed != nil {
+                owed.append((e, v))
+            }
+        }
+        if let some(why) = failed {
+            return err(why)
+        }
+        let _ = c.xGroup(self.stream, self.group, from=self.from)?
+        let _ = c.run(self.tidy, keys=[self.stream], args=[self.group, "", "{millis((self.claimAfter * 10.0).max(3600.0))}"])?
+        if wasLost {
+            log.info().str("stream", self.stream).msg("redis: a worker is connected again")
+        }
+        wasLost = false
+        wait = Backoff()
+        var look = 0.0
+        while !self.stopped.load() {
+            var entries: [Entry] = []
+            if time.now() >= look {
+                // One at a time: an entry that brings its worker down takes no others with it then.
+                entries = self.abandoned(c, me)?
+                if entries.isEmpty {
+                    look = time.now() + (self.claimAfter / 4.0).min(1.0)
+                }
+            }
+            if entries.isEmpty {
+                entries = c.xReadGroup(self.stream, self.group, me, count=batch, seconds=(look - time.now()).max(0.01).min(0.25))?
+                for i in 0..<entries.count {
+                    entries[i].attempt = 1
+                }
+            }
+            if entries.isEmpty {
+                continue
+            }
+            held.with { inout h -> h.ids = entries.map { e -> e.id } }
+            for e in entries {
+                if self.stopped.load() {
+                    self.release(held, e.id)
+                    // not looked at: at once for another worker, and this time does not count
+                    let _ = c.run(self.putBack, keys=[self.stream],
+                        args=[self.group, me, e.id, "{millis(self.claimAfter)}", "{e.attempt - 1}"])
+                    continue
+                }
+                if !held.with { h -> h.ids.contains(e.id) } {
+                    // another worker has it by now
+                    continue
+                }
+                let v = handler(e)
+                self.release(held, e.id)
+                if failed == nil {
+                    if let err(why) = self.settle(c, me, e, v) {
+                        failed = some(why)
+                        owed.append((e, v))
+                    }
+                } else {
+                    owed.append((e, v))
+                }
+            }
+            if let some(why) = failed {
+                return err(why)
+            }
+        }
+        let _ = c.run(self.tidy, keys=[self.stream], args=[self.group, me, "{millis((self.claimAfter * 10.0).max(3600.0))}"])
+        ok(())
+    }
+
+    fun release(held: Mutex[Held], id: String) {
+        held.with { inout h -> h.ids = h.ids.filter { x -> x != id } }
+    }
+
+    /// The oldest entry whose worker is not heard of any more, or that is to be tried again.
+    fun abandoned(c: Client, me: String) -> Result[[Entry], RedisError] {
+        for p in c.xPending(self.stream, self.group, count=10, idle=self.claimAfter)? {
+            if p.deliveries >= self.attempts {
+                if self.bury(c, "", p.id)? {
+                    log.warn().str("stream", self.stream).str("id", p.id).int("attempts", p.deliveries).msg("redis: an entry was given up")
+                }
+                continue
+            }
+            var got = c.xClaim(self.stream, self.group, me, [p.id], self.claimAfter)?
+            if !got.isEmpty {
+                got[0].attempt = p.deliveries + 1
+                return ok(got)
+            }
+        }
+        ok([])
+    }
+
+    fun bury(c: Client, me: String, id: String) -> Result[Bool, RedisError] {
+        let r = c.run(self.burial, keys=[self.stream, self.dead],
+            args=[self.group, me, id, "{millis(self.claimAfter)}", if self.isRemoving { "1" } else { "0" }])?
+        ok(r == Reply.integer(1))
+    }
+
+    fun settle(c: Client, me: String, e: Entry, v: Verdict) -> Result[(), RedisError] {
+        when v {
+            .done -> {
+                var words = [["XACK", self.stream, self.group, e.id]]
+                if self.isRemoving {
+                    words.append(["XDEL", self.stream, e.id])
+                }
+                for r in c.pipeline(words)? {
+                    if let .error(m) = r {
+                        return err(RedisError.server(m))
+                    }
+                }
+            }
+            .again(delay) -> {
+                let idle = self.claimAfter - delay.max(0.0).min(self.claimAfter)
+                let _ = c.run(self.putBack, keys=[self.stream], args=[self.group, me, e.id, "{millis(idle)}", ""])?
+            }
+            .drop -> { let _ = self.bury(c, me, e.id)? }
+        }
+        ok(())
+    }
+
+    /// Tells Redis now and then that the entries at hand are still worked on, however long the
+    /// handler takes. On a connection of its own: the other may be waiting for an answer.
+    fun keep(me: String, held: Mutex[Held], isOver: Atomic[Bool]) {
+        var c: Client? = nil
+        var next = time.now() + self.claimAfter / 3.0
+        while !isOver.load() {
+            time.sleep((next - time.now()).max(0.001).min(0.02))
+            if time.now() < next {
+                continue
+            }
+            next = time.now() + self.claimAfter / 3.0
+            // (the lock is kept meanwhile: an entry the run gives back must not be held after it)
+            held.with { inout h ->
+                if h.ids.isEmpty {
+                    return
+                }
+                if c == nil {
+                    c = open(self.settings).ok()
+                }
+                let some(db) = c else { return }
+                var args = [self.group, me]
+                args.addAll(h.ids)
+                when db.run(self.hold, keys=[self.stream], args=args) {
+                    ok(.array(lost)) -> {
+                        for r in lost {
+                            let id = textOf(r) ?? ""
+                            h.ids = h.ids.filter { x -> x != id }
+                        }
+                    }
+                    ok(_) -> {}
+                    err(_) -> {
+                        db.close()
+                        c = nil
+                    }
+                }
+            }
+        }
+        if let some(db) = c {
+            db.close()
+        }
+    }
+
+    /// Ends the worker: the handlers finish the entry they are at (for at most `grace` seconds), and
+    /// what was fetched ahead is free for others at once.
+    public fun close(grace: Double = 10.0) {
+        self.stopped.store(true)
+        let end = time.now() + grace
+        while self.running.load() > 0 && time.now() < end {
+            time.sleep(0.005)
+        }
+    }
+}
+
+/// A worker of the consumer group `group` of `stream`; both are made when they are not there. The
+/// workers of a group, in one program or in many, share the entries: each goes to one of them. Needs
+/// Redis 6.2 or later.
+///
+/// ```
+/// let mails = redis.worker(url, stream="mails", group="senders")?
+/// mails.run { e ->
+///     if send(e.get("to") ?? "") { .done } else { .again(30.0) }
+/// }
+/// ```
+///
+/// @param url as [connectUrl]'s.
+/// @param from where a new group begins: `0` with the first entry there is, `$` with the next one added.
+/// @param claimAfter after how many seconds without a word from its worker an entry goes to another. A
+///   handler may take longer: the worker says meanwhile that it is at it.
+/// @param attempts how many times an entry is given out before it goes to the dead ones.
+/// @param dead the stream for dead entries; empty: `stream` with `:dead` after it. An entry there has
+///   its own fields, and `dead.id`, `dead.group` and `dead.attempts`.
+/// @param remove delete an entry from the stream when it is done. Only for a stream with one group:
+///   another would not see it. Without it the stream grows: give [Client.xAdd] a `maxLen`.
+/// @param name a name for the consumers, shown by `XINFO CONSUMERS`.
+/// @return an error when the server cannot be reached, or `stream` is not a stream.
+public fun worker(url: String, stream: String, group: String, from: String = "0", claimAfter: Double = 60.0,
+    attempts: Int = 5, dead: String = "", remove: Bool = false, name: String = "worker", timeout: Double = 10.0) -> Result[Worker, RedisError] {
+    if claimAfter <= 0.0 || attempts < 1 {
+        return err(RedisError.unexpected("a worker needs a claimAfter above 0 and at least one attempt"))
+    }
+    let s = parseUrl(url, timeout)?
+    let c = open(s)?
+    defer { c.close() }
+    let _ = c.xGroup(stream, group, from=from)?
+    ok(Worker(settings=s, stream=stream, group=group, from=from, name=name, claimAfter=claimAfter, attempts=attempts,
+        dead=if dead == "" { "{stream}:dead" } else { dead }, isRemoving=remove))
 }

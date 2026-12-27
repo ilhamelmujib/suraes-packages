@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.3.3" src="https://img.shields.io/badge/redis-v0.3.3-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.4.0" src="https://img.shields.io/badge/redis-v0.4.0-c9a45c?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3%20%C2%B7%201.2-0e1512?style=flat-square">
@@ -92,11 +92,10 @@ auto-pipelining), redis-py 8.2 with hiredis 3.5.
 ## Install
 
 ```sh
-suraes add redis               # or redis@0.3.3
+suraes add redis               # or redis@0.4.0
 ```
 
-redis 0.3 needs suraes 0.4. With suraes 0.3, use redis 0.2.1:
-`suraes add redis --git https://github.com/ilhamelmujib/suraes-packages.git --tag redis-v0.2.1 --dir redis`.
+redis 0.4 needs suraes 0.6. With suraes 0.4 or 0.5, use redis 0.3.3 (`suraes add redis@0.3.3`).
 
 ## Quick start
 
@@ -117,7 +116,7 @@ fun main() -> Result[(), Error] {
 A Redis client in suraes. It speaks RESP2 over TCP, TLS (`std.tls`, TLS 1.3 and 1.2 written in
 suraes) or a unix socket, and needs no C library (no hiredis, no OpenSSL). It works with
 Redis 2.6 and later, Valkey, KeyDB, Dragonfly, and other servers that speak RESP2;
-`getDel`, `getEx`, `lMove` and `bLMove` need Redis 6.2, and ACL users and `scan(ofType=)`
+`getDel`, `getEx`, `lMove`, `bLMove` and workers need Redis 6.2, streams Redis 5, and ACL users and `scan(ofType=)`
 Redis 6. It is tested against Redis 7.0 and 8.
 
 <table>
@@ -127,8 +126,8 @@ Redis 6. It is tested against Redis 7.0 and 8.
     <td width="33%" valign="top"><b>Pipelines and transactions</b><br>10,000 commands in one round trip; MULTI/EXEC with <code>watch</code>.</td>
   </tr>
   <tr>
-    <td width="33%" valign="top"><b>Publish/subscribe</b><br>Channels and patterns, with <code>nextMessage(seconds=)</code>.</td>
-    <td width="33%" valign="top"><b>Lua scripts</b><br><code>redis.script</code> sends the SHA-1 and the source only when needed.</td>
+    <td width="33%" valign="top"><b>Subscriptions that come back</b><br><code>redis.listener</code> subscribes again after a lost connection and tells you that messages may be missing.</td>
+    <td width="33%" valign="top"><b>Workers over streams</b><br><code>redis.worker</code> shares a stream between processes; when one dies, another takes over its entries.</td>
     <td width="33%" valign="top"><b>Every command</b><br>Typed methods for strings, hashes, lists, sets and sorted sets; <code>command</code> for the rest.</td>
   </tr>
 </table>
@@ -150,10 +149,11 @@ Redis 6. It is tested against Redis 7.0 and 8.
 | Blocking pops | `bLPop(keys, seconds=)` `bRPop` `bLMove` |
 | Pipelines | `pipelined { p -> p.incr("n") }`, `pipeline([["SET", "a", "1"], ["INCR", "n"]])`: many commands, one round trip |
 | Transactions | `transaction { tx -> … }`: MULTI … EXEC in one round trip; `watch` `unwatch` |
-| Publish/subscribe | `publish`; `subscribe` `pSubscribe` `unsubscribe` `pUnsubscribe`, `nextMessage(seconds=)` → `Message` |
+| Publish/subscribe | `publish`; `subscribe` `pSubscribe` `unsubscribe` `pUnsubscribe`, `nextMessage(seconds=)` → `Message`; `redis.listener(url, channels=, patterns=)`: stays subscribed |
+| Streams | `xAdd` `xLen` `xRange` `xRevRange` `xRead` `xDel` `xTrim`; groups: `xGroup` `xReadGroup` `xAck` `xPending` `xClaim`; `redis.worker(url, stream=, group=)` does the whole of it |
 | Lua scripts | `eval` `evalSha` `scriptLoad`; `redis.script(source)` and `db.run(script, keys=, args=)` |
 | Server | `ping` `dbSize` `flushDb` `info` `selectDb` `serverTime` |
-| Anything else | `command(["XADD", "events", "*", "kind", "login"])` → a `Reply` (`import pkg.redis.resp.{Reply}`); `commandBytes` for bytes |
+| Anything else | `command(["PFADD", "visitors", "ana"])` → a `Reply` (`import pkg.redis.resp.{Reply}`); `commandBytes` for bytes |
 
 ## Guides
 
@@ -262,6 +262,63 @@ while let some(m) = sub.nextMessage(seconds=30.0)? {
   returns `.unexpected` without being sent. It is a client again once it has
   unsubscribed from every channel and pattern. Publish with another client.
 
+#### A subscription that comes back
+
+A plain client's subscription ends with its connection. A listener makes both again:
+
+```suraes
+let news = redis.listener(url, channels=["prices"], patterns=["alerts.*"])?
+let t = task.spawnDetached {
+    news.run(missed={ reloadPrices() }) { m -> print(m.text() ?? "") }
+}
+// … at the end:
+news.close()
+t.join()
+```
+
+- The first subscription is made by `listener`, so a wrong address is an error there. Later ones
+  are tried again after a tenth of a second at first, and up to five.
+- **Redis keeps nothing for a subscriber that is away.** `missed` runs each time the subscription
+  stands again, before the next message: read there what the messages would have told. If no message may be
+  lost, use a stream.
+- A connection that is quiet for 15 s is asked whether it is still there.
+- What happens to the connection is told through `std.log`.
+
+### Streams and workers
+
+A stream keeps its entries until they are removed, and a group of workers shares them:
+
+```suraes
+let _ = db.xAdd("mails", ["to": "ana@example.com"], maxLen=100000)?
+
+let mails = redis.worker(url, stream="mails", group="senders")?
+let t = task.spawnDetached {
+    mails.run { e ->
+        if send(e.get("to") ?? "") { .done } else { .again(30.0) }
+    }
+}
+// … at the end: finishes the entry at hand, gives back what was fetched ahead
+mails.close()
+t.join()
+```
+
+- **At least once.** Each entry goes to one worker of the group, in this program or another. If
+  that worker dies, another takes its entry after `claimAfter` seconds (60). An entry can then be handled
+  twice: make the handler such that this does no harm (`e.id` stays the same).
+- A handler may take longer than `claimAfter`: the worker tells Redis meanwhile that it is at it.
+- `.again(seconds)` tries the entry again later (at most `claimAfter` later), `.drop` refuses it.
+  After `attempts` tries (5), also when each brought its worker down, it goes to the stream
+  `mails:dead` (`dead=`) with its fields and `dead.id`, `dead.group`, `dead.attempts`.
+- When Redis goes away, the worker connects again, and then tells it what was done meanwhile.
+- Start `run` in several tasks to handle several entries at the same time.
+- `remove=true` deletes an entry when it is done: for a stream with a single group. Without it, give `xAdd`
+  a `maxLen`, but one that is larger than any backlog: Redis drops the oldest, done or not.
+- An entry whose worker returned is safe only as far as Redis keeps its data: see `appendonly` in its
+  configuration.
+
+[examples/worker.sur](examples/worker.sur) is a worker to try this with. For jobs that belong to a
+transaction in PostgreSQL there is [jobs](../jobs).
+
 ### Lua scripts
 
 ```suraes
@@ -319,8 +376,8 @@ Not yet:
   connection as commands).
 - No client certificates (`tls-auth-clients yes`). TLS 1.2 servers work with suraes
   0.3.0 or later (TLS 1.3 is used when the server has it).
-- Streams, geo, HyperLogLog, bitmaps and JSON have no methods of their own: use
-  `command(["XADD", …])`.
+- Geo, HyperLogLog, bitmaps and JSON have no methods of their own: use
+  `command(["GEOADD", …])`.
 
 ## Tests
 
