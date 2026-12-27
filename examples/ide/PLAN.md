@@ -77,8 +77,7 @@ From a look at other editors in December 2026, by worth against work. Whose idea
 2. **Run beside each `@test` and `main`** (VS Code): done on 27 December 2026. The line where
    a test failed is marked in the text. Left: the types the compiler found shown in it (Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter): written for the preview on
-   27 December 2026. Left: the same in an app that runs in a window, a browser or on a phone, and the other way round, from the caret to
-   the view.
+   27 December 2026. The caret in code frames its view in the preview. Left: both in an app that runs in a window, a browser or on a phone.
 4. **Many places in one text to edit** (Zed): written on 27 December 2026, for what was found, uses, problems and changes. Left: more
    lines around a place at a press, and what the language server offers while typing there.
 5. **Staging part of a file, stashes, several terminals**: written on 27 December 2026.
