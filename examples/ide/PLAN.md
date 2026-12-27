@@ -84,7 +84,7 @@ From a look at other editors in December 2026, by worth against work. Whose idea
 7. **Selecting by structure** (Helix, IntelliJ): written on 27 December 2026, from brackets, strings and lines, so in every
    language. Left: a few refactorings, from the parser.
 8. **A debugger**: written on 27 December 2026, over the Debug Adapter Protocol (`suraes dap`): stops, conditions, points that write, steps,
-   variables, panics. Left: the variables of the outer functions, values in the text beside their names, tests, and apps on phones.
+   variables, panics. Left: values in the text beside their names, tests, and apps on phones.
 
 Not planned: a main window built around agents, extensions that run inside the IDE, the extension interface of VS Code, editing
 together over the network.
