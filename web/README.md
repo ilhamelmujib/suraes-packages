@@ -81,7 +81,7 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 ## Install
 
 ```sh
-suraes add web               # or web@0.6.0
+suraes add web               # or web@0.6.1
 ```
 
 web 0.5 needs suraes 0.6. With suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.

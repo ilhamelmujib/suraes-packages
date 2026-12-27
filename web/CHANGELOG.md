@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1
+
+- **Memory no longer grows on a connection that stays open.** Values that were overwritten while a
+  request was answered (the read buffers of `redis` and `postgres`, for example) were freed only
+  when the client closed the connection. A server under load behind a proxy, or with clients that
+  keep connections open, could reach its memory limit within seconds. Update from any version.
+
 ## 0.6.0
 
 - **`web.compressed()`**: a middleware that compresses responses for clients that read it, with gzip
