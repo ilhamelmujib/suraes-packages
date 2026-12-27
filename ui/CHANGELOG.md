@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Fixed:** a disabled or loading `Button` in a `Row` took all the room that was left, and squeezed the ones after it.
 - **The components speak the app's language.** "Cancel", "Choose…", "Next page", the edit menu, the words of `SignIn`,
   `ErrorPage` and the other blocks, and what a screen reader says ("selected", "Step 2 of 5") are in English, Indonesian,
   Malay, Arabic, Spanish, French, German, Portuguese, Japanese, Chinese (simplified) and Korean. They follow the language of
