@@ -1,0 +1,648 @@
+//! The client.
+
+import std.base64
+import std.crypto
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.random.{Rng}
+import std.time
+import std.uuid
+import std.x509
+import attr
+import attr.{Attr, Names}
+import change
+import change.{Change}
+import cond.{Cond}
+import errors.{DynamoError}
+import identity
+import identity.{Identity, Keys}
+import pieces
+import sigv4
+
+/// Some of the items a query finds.
+public struct Page[T] {
+    public items: [T]
+    /// For the `after` of the next call; "" when these were the last ones. It fits into a URL.
+    public next: String
+    /// How many items the server read for them, which is what it charges for.
+    public read: Int
+}
+
+/// An index of a table beside its own key.
+public struct Index {
+    public name: String
+    public key: String
+    public sort: String = ""
+}
+
+/// Connects to DynamoDB. No request is sent yet.
+///
+/// @param region such as `eu-central-1`; empty: as `AWS_REGION` or `~/.aws/config` say.
+/// @param keys the keys of the account. Without them they are looked for as the tools of AWS do: in the environment, in
+///   `~/.aws/credentials`, and in what a container or machine of AWS gives its programs. Those are fetched again before they end.
+/// @param endpoint another server, such as `http://localhost:8000` of DynamoDB Local.
+/// @param retries how often a request is sent again when the server is busy.
+public fun connect(region: String = "", keys: Keys? = nil, endpoint: String = "", timeout: Double = 30.0, retries: Int = 6,
+    roots: [x509.Cert] = []) -> Result[Client, DynamoError] {
+    let place = if region.isEmpty { identity.region() } else { region }
+    var url = if endpoint.isEmpty { env.var("AWS_ENDPOINT_URL_DYNAMODB") ?? env.var("AWS_ENDPOINT_URL") ?? "" } else { endpoint }
+    if place.isEmpty && url.isEmpty {
+        return err(.invalid("no region: connect(region: \"eu-central-1\"), or AWS_REGION"))
+    }
+    if url.isEmpty {
+        url = "https://dynamodb.{place}.amazonaws.com{if place.startsWith("cn-") { ".cn" } else { "" }}"
+    }
+    while url.endsWith("/") {
+        url = url[:url.count - 1]
+    }
+    let host = if url.startsWith("https://") { url[8:] } else if url.startsWith("http://") { url[7:] } else {
+        return err(.invalid("an endpoint begins with http:// or https://, not {url}"))
+    }
+    ok(Client(url: url, host: host, region: if place.isEmpty { "us-east-1" } else { place }, who: identity.identity(keys), retries: retries.max(0),
+        http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 32, roots: roots)))
+}
+
+/// What the server calls "too much at once", and did nothing about.
+const BUSY = ["ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded", "LimitExceededException"]
+
+/// Waits before another try: 50 ms, 100 ms, 200 ms…, not all clients at the same moment.
+internal fun pause(tried: Int) {
+    var chance = Rng()
+    time.sleep(0.05 * Double(1 << tried.min(8)) * (0.5 + chance.next()))
+}
+
+/// The members of a request.
+fun object(parts: [String]) -> String = "\{{parts.join(",")}\}"
+
+fun named(name: String, value: String) -> String = "\"{name}\":{js.encode(value)}"
+
+/// An item for the request, from a struct or map.
+internal fun itemOf[T: Json](x: T, sets: [String], bytes: [String]) -> Result[String, DynamoError] =
+    pieces.toItem(js.encode(x), sets, bytes).orErr(.invalid("an item is a struct or a map"))
+
+/// The item at `at` as a `T`.
+fun read[T: Json](b: [UInt8], at: Int) -> Result[T, DynamoError] {
+    var plain: [UInt8] = []
+    pieces.plainItem(b, at, &plain)
+    let text = net.text(plain) ?? ""
+    js.decode[T](text).mapErr { e -> DynamoError.answer("an item does not fit: {e.message()}: {text[:text.count.min(200)]}") }
+}
+
+/// A client for one account and region. Share one by all tasks of a program: it keeps its connections.
+public class Client {
+    let url: String
+    let host: String
+    let region: String
+    let who: Identity
+    let retries: Int
+    let http: http.Client
+
+    /// Any request of the API, for what has no function here: the body of the answer.
+    ///
+    /// @param operation such as `DescribeTable`
+    /// @param body its JSON
+    /// @param repeats whether it may be sent again when nobody knows if the first one arrived
+    public fun request(operation: String, body: String, repeats: Bool = false) -> Result[String, DynamoError] {
+        var tried = 0
+        var renewed = false
+        loop {
+            let keys = self.who.keys()?
+            let problem = when self.http.send("POST", self.url + "/", body: http.textBody(body, contentType: KIND), headers: self.signed(operation, body, keys)) {
+                ok(r) -> {
+                    let text = r.text().mapErr { e -> DynamoError.answer("the answer is no text: {e.message()}") }?
+                    if r.status == 200 {
+                        return ok(text)
+                    }
+                    let e = refusal(r.status, text)
+                    if (e.kind() == "ExpiredTokenException" || e.kind() == "UnrecognizedClientException") && !renewed {
+                        // the keys of a machine are renewed: once more with the new ones
+                        renewed = true
+                        self.who.forget()
+                        continue
+                    }
+                    if !BUSY.contains(e.kind()) && !(repeats && r.status >= 500) {
+                        return err(e)
+                    }
+                    e
+                }
+                err(e) -> {
+                    let e = DynamoError.connect("{self.url}: {e.message()}")
+                    if !repeats {
+                        return err(e)
+                    }
+                    e
+                }
+            }
+            if tried >= self.retries {
+                return err(problem)
+            }
+            pause(tried)
+            tried += 1
+        }
+    }
+
+    fun signed(operation: String, body: String, keys: Keys) -> [String: String] {
+        let stamp = sigv4.amzDate(time.now())
+        let target = "DynamoDB_20120810.{operation}"
+        // in the order of their names
+        var signed = [("content-type", KIND), ("host", self.host), ("x-amz-date", stamp)]
+        var out = ["X-Amz-Date": stamp, "X-Amz-Target": target]
+        if !keys.sessionToken.isEmpty {
+            signed.append(("x-amz-security-token", keys.sessionToken))
+            out["X-Amz-Security-Token"] = keys.sessionToken
+        }
+        signed.append(("x-amz-target", target))
+        out["Authorization"] = sigv4.authorization(keys.secretKey, keys.accessKey, self.region, "dynamodb", stamp, "POST", "/", "", signed, crypto.hex(crypto.sha256(body.bytes())))
+        out
+    }
+
+    // ---------- one item ----------
+
+    /// Writes an item, over the one with the same key.
+    ///
+    /// @param item a struct with `@derive(Json)`, or a map. A field that is nil is left out.
+    /// @param only write it only when this holds for the item that is there; otherwise the error `isRefused()`.
+    /// @param sets the fields whose list is a set for the server.
+    /// @param bytes the fields whose text is base64, to be stored as bytes.
+    public fun put[T: Json](table: String, item: T, only: Cond? = nil, sets: [String] = [], bytes: [String] = []) -> Result[(), DynamoError] {
+        self.request("PutItem", putBody(table, itemOf(item, sets, bytes)?, only), repeats: only == nil)?
+        ok(())
+    }
+
+    /// Writes an item only if there is none with its key; false when there is one.
+    ///
+    /// @param key the field that is the table's key.
+    public fun create[T: Json](table: String, item: T, key: String, sets: [String] = [], bytes: [String] = []) -> Result[Bool, DynamoError] {
+        let free = Cond(write: { n -> "attribute_not_exists({n.path(key)})" })
+        when self.put(table, item, only: some(free), sets: sets, bytes: bytes) {
+            ok(_) -> ok(true)
+            err(e) -> if e.isRefused() { ok(false) } else { err(e) }
+        }
+    }
+
+    /// The item with this key, or `nil`.
+    ///
+    /// @param key `["id": .text("42")]`, with both fields when the table has a sort key.
+    /// @param latest what was written a moment ago is seen for certain, for twice the price.
+    public fun get[T: Json](table: String, key: [String: Attr], latest: Bool = false) -> Result[T?, DynamoError] {
+        let text = self.request("GetItem", object([named("TableName", table), "\"Key\":{attr.object(key)}", "\"ConsistentRead\":{latest}"]), repeats: true)?
+        let b = text.bytes()
+        when pieces.member(b, 0, "Item") {
+            some((at, _)) -> ok(some(read[T](b, at)?))
+            nil -> ok(nil)
+        }
+    }
+
+    /// Deletes an item; false when there was none.
+    public fun delete(table: String, key: [String: Attr], only: Cond? = nil) -> Result[Bool, DynamoError] {
+        let text = self.request("DeleteItem", deleteBody(table, key, only, ["\"ReturnValues\":\"ALL_OLD\""]), repeats: only == nil)?
+        ok(pieces.member(text.bytes(), 0, "Attributes") != nil)
+    }
+
+    /// Changes fields of an item. Without one, it is made.
+    ///
+    /// @param changes made with `pkg.dynamodb.change`
+    /// @param only change it only when this holds; otherwise the error `isRefused()`.
+    public fun update(table: String, key: [String: Attr], changes: [Change], only: Cond? = nil) -> Result[(), DynamoError] {
+        self.request("UpdateItem", updateBody(table, key, changes, only, [])?)?
+        ok(())
+    }
+
+    /// `update`, and the item as it is afterwards.
+    public fun updated[T: Json](table: String, key: [String: Attr], changes: [Change], only: Cond? = nil) -> Result[T, DynamoError] {
+        let text = self.request("UpdateItem", updateBody(table, key, changes, only, ["\"ReturnValues\":\"ALL_NEW\""])?)?
+        let b = text.bytes()
+        let (at, _) = pieces.member(b, 0, "Attributes") ?? return err(.answer("the server gave no item"))
+        read[T](b, at)
+    }
+
+    // ---------- many items ----------
+
+    /// The items with these keys, however many, in no order. Those that are not there are left out.
+    public fun getMany[T: Json](table: String, keys: [[String: Attr]], latest: Bool = false) -> Result[[T], DynamoError] {
+        var out: [T] = []
+        var waiting = keys.map { attr.object(it) }
+        var tried = 0
+        while !waiting.isEmpty {
+            let part = waiting[:waiting.count.min(100)]
+            waiting = waiting[part.count:]
+            let text = self.request("BatchGetItem", "\{\"RequestItems\":\{{js.encode(table)}:\{\"ConsistentRead\":{latest},\"Keys\":[{part.join(",")}]\}\}\}", repeats: true)?
+            let b = text.bytes()
+            if let some((at, _)) = pieces.member(b, 0, "Responses") {
+                for (_, from, _) in pieces.members(b, at) {
+                    for (s, _) in pieces.elements(b, from) {
+                        out.append(read[T](b, s)?)
+                    }
+                }
+            }
+            // what did not fit into the answer
+            var left: [String] = []
+            if let some((at, _)) = pieces.member(b, 0, "UnprocessedKeys") {
+                for (_, from, _) in pieces.members(b, at) {
+                    if let some((list, _)) = pieces.member(b, from, "Keys") {
+                        for (s, e) in pieces.elements(b, list) {
+                            left.append(pieces.cut(b, s, e))
+                        }
+                    }
+                }
+            }
+            if left.count == part.count {
+                if tried >= self.retries {
+                    return err(.server(status: 400, kind: BUSY[0], reason: "{left.count} items could not be read"))
+                }
+                pause(tried)
+                tried += 1
+            } else {
+                tried = 0
+            }
+            waiting += left
+        }
+        ok(out)
+    }
+
+    /// Writes many items in few requests: see `Writer`.
+    public fun writer(table: String) -> Writer = Writer(db: self, table: table)
+
+    /// Several writes that all happen, or none: see `Transaction`.
+    public fun transaction() -> Transaction = Transaction(db: self)
+
+    // ---------- queries ----------
+
+    /// The items with one key, in the order of the sort key.
+    ///
+    /// ```
+    /// let p: Page[Order] = db.query("order", c.all([c.equals("customer", .text("ada")), c.begins("at", "2026-")]))?
+    /// ```
+    ///
+    /// @param key `equals` for the key, and at most one condition for the sort key, joined with `all`.
+    /// @param index an index of the table instead of its own key.
+    /// @param filter which of the items come back. The others are read, and paid for, too.
+    /// @param newest from the end of the sort key.
+    /// @param size how many items are read at most; 0: as many as fit into an answer (1 MB).
+    /// @param after `next` of the page before.
+    public fun query[T: Json](table: String, key: Cond, index: String = "", filter: Cond? = nil, newest: Bool = false, size: Int = 0,
+        after: String = "", latest: Bool = false) -> Result[Page[T], DynamoError] {
+        let names = Names()
+        var parts = ["\"KeyConditionExpression\":{js.encode((key.write)(names))}", "\"ScanIndexForward\":{!newest}"]
+        self.page("Query", table, parts, names, index, filter, size, after, latest)
+    }
+
+    /// The items of a whole table or index, in no order. It reads everything, and everything is paid for.
+    public fun scan[T: Json](table: String, index: String = "", filter: Cond? = nil, size: Int = 0, after: String = "", latest: Bool = false) -> Result[Page[T], DynamoError] =
+        self.page("Scan", table, [], Names(), index, filter, size, after, latest)
+
+    fun page[T: Json](operation: String, table: String, more: [String], names: Names, index: String, filter: Cond?, size: Int, after: String, latest: Bool) -> Result[Page[T], DynamoError] {
+        let b = self.pageOf(operation, table, more, names, index, filter, size, after, latest)?
+        var items: [T] = []
+        if let some((at, _)) = pieces.member(b, 0, "Items") {
+            for (s, _) in pieces.elements(b, at) {
+                items.append(read[T](b, s)?)
+            }
+        }
+        ok(Page(items: items, next: nextOf(b), read: pieces.intOf(b, 0, "ScannedCount") ?? items.count))
+    }
+
+    fun pageOf(operation: String, table: String, more: [String], names: Names, index: String, filter: Cond?, size: Int, after: String, latest: Bool) -> Result[[UInt8], DynamoError] {
+        var parts = [named("TableName", table)] + more
+        if !index.isEmpty {
+            parts.append(named("IndexName", index))
+        }
+        if let some(f) = filter {
+            parts.append("\"FilterExpression\":{js.encode((f.write)(names))}")
+        }
+        if size > 0 {
+            parts.append("\"Limit\":{size}")
+        }
+        if latest {
+            parts.append("\"ConsistentRead\":true")
+        }
+        if !after.isEmpty {
+            parts.append("\"ExclusiveStartKey\":{keyOf(after)?}")
+        }
+        ok((self.request(operation, object(parts + names.members()), repeats: true)?).bytes())
+    }
+
+    /// Calls `body` with every item of a query, page after page.
+    ///
+    /// @return how many. When `body` returns an error, that is the end, and the error comes back.
+    public fun each[T: Json](table: String, key: Cond, index: String = "", filter: Cond? = nil, newest: Bool = false, latest: Bool = false,
+        body: (T) -> Result[(), Error]) -> Result[Int, Error] {
+        var after = ""
+        var n = 0
+        loop {
+            let p: Page[T] = self.query(table, key, index: index, filter: filter, newest: newest, after: after, latest: latest)?
+            for x in p.items {
+                body(x)?
+                n += 1
+            }
+            after = p.next
+            if after.isEmpty {
+                break
+            }
+        }
+        ok(n)
+    }
+
+    /// Calls `body` with every item of a table or index.
+    public fun eachOfAll[T: Json](table: String, index: String = "", filter: Cond? = nil, latest: Bool = false, body: (T) -> Result[(), Error]) -> Result[Int, Error] {
+        var after = ""
+        var n = 0
+        loop {
+            let p: Page[T] = self.scan(table, index: index, filter: filter, after: after, latest: latest)?
+            for x in p.items {
+                body(x)?
+                n += 1
+            }
+            after = p.next
+            if after.isEmpty {
+                break
+            }
+        }
+        ok(n)
+    }
+
+    /// How many items a query finds. They are read for it, but do not travel.
+    public fun count(table: String, key: Cond, index: String = "", filter: Cond? = nil) -> Result[Int, DynamoError] {
+        var after = ""
+        var n = 0
+        loop {
+            let names = Names()
+            let parts = ["\"KeyConditionExpression\":{js.encode((key.write)(names))}", "\"Select\":\"COUNT\""]
+            let b = self.pageOf("Query", table, parts, names, index, filter, 0, after, false)?
+            n += pieces.intOf(b, 0, "Count") ?? 0
+            after = nextOf(b)
+            if after.isEmpty {
+                break
+            }
+        }
+        ok(n)
+    }
+
+    // ---------- tables ----------
+
+    /// Makes a table that is paid for by request, and waits until it can be used.
+    ///
+    /// @param key the field items are found by.
+    /// @param sort the field that orders the items with one key, if there is one.
+    /// @param numbers which of all these fields are numbers; the others are texts.
+    /// @param indexes other fields to find items by.
+    /// @return false when there is a table of this name.
+    public fun createTable(name: String, key: String, sort: String = "", numbers: [String] = [], indexes: [Index] = []) -> Result[Bool, DynamoError] {
+        let fields = Set(([key, sort] + indexes.map { it.key } + indexes.map { it.sort }).filter { !it.isEmpty }).toList().sorted()
+        var parts = [named("TableName", name), "\"BillingMode\":\"PAY_PER_REQUEST\"", schema(key, sort),
+            "\"AttributeDefinitions\":[{fields.map { f -> "\{{named("AttributeName", f)},\"AttributeType\":\"{if numbers.contains(f) { "N" } else { "S" }}\"\}" }.join(",")}]"]
+        if !indexes.isEmpty {
+            parts.append("\"GlobalSecondaryIndexes\":[{indexes.map { i -> "\{{named("IndexName", i.name)},{schema(i.key, i.sort)},\"Projection\":\{\"ProjectionType\":\"ALL\"\}\}" }.join(",")}]")
+        }
+        if let err(e) = self.request("CreateTable", object(parts)) {
+            return if e.kind() == "ResourceInUseException" { ok(false) } else { err(e) }
+        }
+        let until = time.now() + 120.0
+        while self.state(name)? != "ACTIVE" {
+            if time.now() > until {
+                return err(.answer("the table {name} is not ready after two minutes"))
+            }
+            time.sleep(0.5)
+        }
+        ok(true)
+    }
+
+    /// The state of a table (`ACTIVE`, `CREATING`, `DELETING`, …), or "" without one.
+    public fun state(table: String) -> Result[String, DynamoError] {
+        when self.request("DescribeTable", object([named("TableName", table)]), repeats: true) {
+            ok(text) -> {
+                let b = text.bytes()
+                let (at, _) = pieces.member(b, 0, "Table") ?? (0, 0)
+                ok(pieces.textOf(b, at, "TableStatus") ?? "")
+            }
+            err(e) -> if e.isMissing() { ok("") } else { err(e) }
+        }
+    }
+
+    /// Deletes a table with everything in it, and waits until it is gone; false when there is none.
+    public fun deleteTable(name: String) -> Result[Bool, DynamoError] {
+        if let err(e) = self.request("DeleteTable", object([named("TableName", name)])) {
+            return if e.isMissing() { ok(false) } else { err(e) }
+        }
+        let until = time.now() + 120.0
+        while !(self.state(name)?).isEmpty && time.now() < until {
+            time.sleep(0.5)
+        }
+        ok(true)
+    }
+
+    /// The names of all tables.
+    public fun tables() -> Result[[String], DynamoError] {
+        var out: [String] = []
+        var after = ""
+        loop {
+            let b = (self.request("ListTables", object(if after.isEmpty { [] } else { [named("ExclusiveStartTableName", after)] }), repeats: true)?).bytes()
+            if let some((from, to)) = pieces.member(b, 0, "TableNames") {
+                out += js.decode[[String]](pieces.cut(b, from, to)).ok() ?? []
+            }
+            after = pieces.textOf(b, 0, "LastEvaluatedTableName") ?? ""
+            if after.isEmpty {
+                break
+            }
+        }
+        ok(out)
+    }
+
+    /// Lets the server delete items some time after the moment in `field`, a number of seconds since 1970. It takes up to a few days.
+    public fun expireBy(table: String, field: String) -> Result[(), DynamoError] {
+        self.request("UpdateTimeToLive", object([named("TableName", table), "\"TimeToLiveSpecification\":\{{named("AttributeName", field)},\"Enabled\":true\}"]))?
+        ok(())
+    }
+}
+
+const KIND = "application/x-amz-json-1.0"
+
+fun schema(key: String, sort: String) -> String {
+    let second = if sort.isEmpty { "" } else { ",\{{named("AttributeName", sort)},\"KeyType\":\"RANGE\"\}" }
+    "\"KeySchema\":[\{{named("AttributeName", key)},\"KeyType\":\"HASH\"\}{second}]"
+}
+
+/// The end of a page as a word that fits into a URL.
+fun nextOf(b: [UInt8]) -> String = pieces.member(b, 0, "LastEvaluatedKey").map { base64.encode(b[it.0:it.1], url: true, pad: false) } ?? ""
+
+fun keyOf(after: String) -> Result[String, DynamoError] {
+    let bad = DynamoError.invalid("`after` is not the `next` of a page")
+    let b = base64.decode(after, url: true) ?? return err(bad)
+    // it may come from a stranger: only a key goes into the request
+    let v = js.decode[js.Value](net.text(b) ?? "").mapErr { _ -> bad }?
+    if v.asMap() == nil {
+        return err(bad)
+    }
+    ok(v.toString())
+}
+
+/// The error in an answer.
+fun refusal(status: Int, text: String) -> DynamoError {
+    let b = text.bytes()
+    let kind = (pieces.textOf(b, 0, "__type") ?? "").split("#").last() ?? ""
+    let reason = pieces.textOf(b, 0, "message") ?? pieces.textOf(b, 0, "Message") ?? text[:text.count.min(300)]
+    if kind == "ConditionalCheckFailedException" {
+        return .refused
+    }
+    if kind == "TransactionCanceledException" {
+        if let some((at, _)) = pieces.member(b, 0, "CancellationReasons") {
+            return .canceled(pieces.elements(b, at).map { r ->
+                let code = pieces.textOf(b, r.0, "Code") ?? "None"
+                let why = pieces.textOf(b, r.0, "Message") ?? ""
+                if code == "None" { "" } else if why.isEmpty { code } else { "{code}: {why}" }
+            })
+        }
+    }
+    DynamoError.server(status: status, kind: kind, reason: reason)
+}
+
+// ---------- the bodies of writes, alone and in transactions ----------
+
+fun condition(only: Cond?, names: Names) -> [String] = when only {
+    some(c) -> ["\"ConditionExpression\":{js.encode((c.write)(names))}"]
+    nil -> []
+}
+
+fun putBody(table: String, item: String, only: Cond?) -> String {
+    let names = Names()
+    let parts = [named("TableName", table), "\"Item\":{item}"] + condition(only, names)
+    object(parts + names.members())
+}
+
+fun deleteBody(table: String, key: [String: Attr], only: Cond?, more: [String]) -> String {
+    let names = Names()
+    let parts = [named("TableName", table), "\"Key\":{attr.object(key)}"] + condition(only, names) + more
+    object(parts + names.members())
+}
+
+fun updateBody(table: String, key: [String: Attr], changes: [Change], only: Cond?, more: [String]) -> Result[String, DynamoError] {
+    if changes.isEmpty {
+        return err(.invalid("an update without changes"))
+    }
+    let names = Names()
+    let parts = [named("TableName", table), "\"Key\":{attr.object(key)}", "\"UpdateExpression\":{js.encode(change.written(changes, names))}"] + condition(only, names) + more
+    ok(object(parts + names.members()))
+}
+
+/// Writes that all happen, or none; up to 100.
+///
+/// ```
+/// let t = db.transaction()
+/// t.update("account", ["id": .text("a")], [change.add("amount", -10)], only: some(c.atLeast("amount", .int(10))))?
+/// t.update("account", ["id": .text("b")], [change.add("amount", 10)])?
+/// t.run()?
+/// ```
+public class Transaction {
+    db: Client
+    steps: [String] = []
+    /// The same for every try, so that the server does it once.
+    token: String = uuid.v4().toString()
+
+    public fun put[T: Json](table: String, item: T, only: Cond? = nil, sets: [String] = [], bytes: [String] = []) -> Result[(), DynamoError] {
+        self.steps.append("\{\"Put\":{putBody(table, itemOf(item, sets, bytes)?, only)}\}")
+        ok(())
+    }
+
+    public fun update(table: String, key: [String: Attr], changes: [Change], only: Cond? = nil) -> Result[(), DynamoError] {
+        self.steps.append("\{\"Update\":{updateBody(table, key, changes, only, [])?}\}")
+        ok(())
+    }
+
+    public fun delete(table: String, key: [String: Attr], only: Cond? = nil) {
+        self.steps.append("\{\"Delete\":{deleteBody(table, key, only, [])}\}")
+    }
+
+    /// Nothing is written unless this holds for an item that is not written here.
+    public fun check(table: String, key: [String: Attr], only: Cond) {
+        self.steps.append("\{\"ConditionCheck\":{deleteBody(table, key, some(only), [])}\}")
+    }
+
+    /// Does it. When something did not hold, the error `canceled` says for which step.
+    public fun run() -> Result[(), DynamoError] {
+        if self.steps.isEmpty {
+            return ok(())
+        }
+        self.db.request("TransactWriteItems", "\{{named("ClientRequestToken", self.token)},\"TransactItems\":[{self.steps.join(",")}]\}", repeats: true)?
+        ok(())
+    }
+}
+
+/// Collects writes and sends them 25 at a time; what the server has no room for goes again.
+///
+/// ```
+/// let w = db.writer("order")
+/// for o in orders {
+///     w.put(o)?
+/// }
+/// w.finish()?
+/// ```
+///
+/// It is not a transaction: after an error some are written. For two writes of the same key the later one counts only
+/// when `finish`, or 25 others, came between them; the server refuses both in one request.
+public class Writer {
+    db: Client
+    table: String
+    waiting: [String] = []
+    /// How many are written.
+    public written: Int = 0
+
+    public fun put[T: Json](item: T, sets: [String] = [], bytes: [String] = []) -> Result[(), DynamoError] {
+        self.waiting.append("\{\"PutRequest\":\{\"Item\":{itemOf(item, sets, bytes)?}\}\}")
+        self.sendFull()
+    }
+
+    public fun delete(key: [String: Attr]) -> Result[(), DynamoError] {
+        self.waiting.append("\{\"DeleteRequest\":\{\"Key\":{attr.object(key)}\}\}")
+        self.sendFull()
+    }
+
+    fun sendFull() -> Result[(), DynamoError] = if self.waiting.count < 25 { ok(()) } else { self.send() }
+
+    fun send() -> Result[(), DynamoError] {
+        var tried = 0
+        let part = self.waiting[:self.waiting.count.min(25)]
+        let text = self.db.request("BatchWriteItem", "\{\"RequestItems\":\{{js.encode(self.table)}:[{part.join(",")}]\}\}", repeats: true)?
+        var left = unwritten(text)
+        self.waiting = self.waiting[part.count:]
+        self.written += part.count - left.count
+        while !left.isEmpty {
+            if tried >= self.db.retries {
+                self.waiting = left + self.waiting
+                return err(.server(status: 400, kind: BUSY[0], reason: "{left.count} items could not be written"))
+            }
+            pause(tried)
+            tried += 1
+            let again = unwritten(self.db.request("BatchWriteItem", "\{\"RequestItems\":\{{js.encode(self.table)}:[{left.join(",")}]\}\}", repeats: true)?)
+            self.written += left.count - again.count
+            if again.count < left.count {
+                tried = 0
+            }
+            left = again
+        }
+        ok(())
+    }
+
+    /// Sends the rest, and tells how many were written in all.
+    public fun finish() -> Result[Int, DynamoError] {
+        while !self.waiting.isEmpty {
+            self.send()?
+        }
+        ok(self.written)
+    }
+}
+
+/// The writes that the server did not do.
+fun unwritten(text: String) -> [String] {
+    let b = text.bytes()
+    var out: [String] = []
+    if let some((at, _)) = pieces.member(b, 0, "UnprocessedItems") {
+        for (_, from, _) in pieces.members(b, at) {
+            for (s, e) in pieces.elements(b, from) {
+                out.append(pieces.cut(b, s, e))
+            }
+        }
+    }
+    out
+}

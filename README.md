@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=26">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=26" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=27">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=27" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The forty-four official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The forty-five official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -481,6 +481,18 @@
       <code>v0.1.0</code> · <a href="sqlserver/#readme">guide</a> · <a href="sqlserver/CHANGELOG.md">changes</a>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-dynamodb.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="dynamodb/">dynamodb</a></h3>
+      Amazon DynamoDB: your structs are the items, with conditions, updates, transactions and batches that need no JSON. No other package.
+      <br><br>
+      <b>What the server has no room for goes again by itself</b>, and nothing that could count twice. Speed not measured yet.
+      <br><br>
+      <code>v0.1.0</code> · <a href="dynamodb/#readme">guide</a> · <a href="dynamodb/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
 </table>
 
 ## Install
@@ -560,7 +572,7 @@ Apache 2.0 (`LICENSE`).
 <sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL of Oracle and/or its affiliates, Redis of Redis Ltd., SQLite of
 Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka of the Apache Software Foundation, RabbitMQ of Broadcom Inc., NATS, gRPC and
 OpenTelemetry of the Linux Foundation, ClickHouse of ClickHouse, Inc., Elasticsearch of
-Elasticsearch B.V., SQL Server of Microsoft Corporation, OpenSearch of the Linux Foundation, Amazon S3 of Amazon.com, Inc. or its affiliates, OpenAI of OpenAI, Anthropic of
+Elasticsearch B.V., SQL Server of Microsoft Corporation, OpenSearch of the Linux Foundation, Amazon S3 and DynamoDB of Amazon.com, Inc. or its affiliates, OpenAI of OpenAI, Anthropic of
 Anthropic PBC, and Hugging Face of Hugging Face, Inc. All other names and logos belong to their owners. These packages are not made, endorsed or
 supported by them; the logos are shown only to say what each package talks to. The suraes logo belongs to the
 suraes project.</sub>
