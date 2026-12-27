@@ -29,6 +29,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app web dev [--port N]                      the same, and the page loads again at each save, at the screen it was on
     app run | app build                         the normal desktop `suraes run` / `suraes build`
     app ios dev [--sim-name suraes-app]         hot reload on the simulator
+    app ios dev --device [--serial UDID]        an iPhone: each save builds, installs and starts the app again
     app android dev [--emulator suraes-NAME] [--port 5590] [--serial ID]   hot reload on Android
     app dev                                     hot reload in a desktop window
     app devices [--json]                        where the app can run from here
@@ -113,8 +114,8 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   `security find-identity -v -p codesigning` (or `app.ios.identity` / `SURAES_IOS_IDENTITY`) and
   the provisioning profile in `app.ios.profile` (or `SURAES_IOS_PROFILE`). It checks the
   profile matches the bundle id and fails with a clear message when there is no identity or
-  profile. **Not tested on a real device** (it needs an Apple account). `app ios run --device`
-  prints the `devicectl` commands instead of running them.
+  profile. `app ios run --device` installs it with `devicectl` and starts it; `app ios dev --device` does so at each
+  save, from the app's beginning, as iOS loads no unsigned code. **Not tested on a real device** (it needs an Apple account).
 * **Android**: one `libsuraesui.so` per ABI (`suraes build --lib --target ...-android`),
   stripped with the NDK's `llvm-strip`; a generated manifest (NativeActivity,
   `hasCode=false`); `aapt2 link`; the libraries added uncompressed; `zipalign -P 16`;

@@ -49,7 +49,13 @@ the rest works.
   first; a new file goes to the Trash), a message and Command-Return to commit. With nothing staged, Commit takes
   everything, and its button says so. The branch is at the bottom left: press it to go to another or make one. Pull and
   Push run `git` in the *Output* panel; it cannot ask for a password there, so the remote needs a key or a credential helper.
-- **Has a terminal** (Control-backtick) under the editor: your own shell, in the project's folder. A place named in it
+- **Edits many places in one text**: *Edit All in One Text* above what was found (Control-Shift-E), or all problems or all changes
+  (the *Go* and *Git* menus). Each place has two lines around it under the name of its file; what you write goes into the files, which
+  save themselves, and what changes in a file comes here. Command-D and Option-click work across files. Command-click goes to the place in its file.
+- **Part of a file** is staged from its changes: put the caret in one and press *Stage This Part* (Option-Command-Y); in what is
+  staged, it takes that part out again. *Put Changes Aside* is a stash of Git, named by the commit message if there is one, and
+  *Changes Put Aside…* brings one back or deletes it.
+- **Has terminals** (Control-backtick; Control-Shift-backtick for one more) under the editor: your own shell, in the project's folder. A place named in it
   (`src/app.sur:12:4`) is a link, Command-K clears it, and `vim`, `less` and `top` have the whole of it.
 - **Shows two files side by side** (Command-\\, or *Open at the Right* in the menu of a file): a tab goes to the half you are
   in, Command-1 and Command-2 go to the left and the right one, and the edge between them moves.
@@ -62,7 +68,7 @@ the rest works.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
-Not there: Git's stashes and staging part of a file, a debugger.
+Not there: a debugger.
 
 ## How it is made
 

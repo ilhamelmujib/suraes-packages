@@ -13,7 +13,7 @@ it for the preview and for Run.
 | Preview in the IDE | yes, on a Mac | yes, state kept | Linux, Windows |
 | macOS window | `app run` | `app dev` | |
 | iOS simulator | `app ios run` | `app ios dev` | only simulators named `suraes-*` |
-| iPhone | `app ios --device` builds | not possible: iOS runs only signed code | install and launch |
+| iPhone | `app ios run --device` | not possible: iOS runs only signed code; `app ios dev --device` starts it again at a save | keep the state |
 | Android, emulator or phone | `app android run` | `app android dev` | |
 | Web | `app web run` | `app web dev`: the page loads again | keep the state |
 | Linux | `app linux` builds; `app run` on Linux | **none** | a host that loads the code |
@@ -34,21 +34,24 @@ simulator, an emulator and a phone, and the time each takes to start.
 **2. Reload that says how it goes.** Written on 27 December 2026. With `--lines` the tool says `starting`, `building`,
 `ready MS`, `broken "WHY"` and `at URL`, and ends the app when its stdin is closed. The status bar shows this by the device's
 name. A save with a mistake leaves the app as it was. The tests of the project can
-run while the app does. *Left:* "Reload" and "Start Again".
+run while the app does. "Start Again" ends the app where
+it runs and starts it with nothing kept.
 
 **3. The web.** The first step was written on 27 December 2026: `app web dev` builds the module at a save, and the page loads
 itself again at the screen it was on (its address says which). Tried in Chromium without a window. The module is made whole, as
 wasm has no library to load beside it, but the compiler keeps the code of what did not change: for an app of one line, a build
 after an edit went from 5.0 to 1.7 seconds. Most of what is left is reading and checking the program. *Left:* the
-state, carried over as the native hosts do it, by the names of variables and the order of signals.
+state, carried over as text by the names of variables and the order of signals: written, it waits for a build of suraes.
 
 **4. Several at once.** Written on 27 December 2026. A button at the end of a device's row adds it to those that Run uses, and
 while the app runs, adding or taking away a device starts or ends it there. Each save goes to all of them. The *App* panel
 has what each says. Every device builds for itself, as most are different targets; two of one target share the kept code, if not the
 build. *Left:* a run on real devices: so far a script stood in for them in the tests.
 
-**5. An iPhone.** Install and launch with `devicectl`, and at a save build, install and start again on the screen it was on.
-This is not hot reload, and the IDE says so. It needs an Apple signing identity on the machine.
+**5. An iPhone.** Written on 27 December 2026, and not yet run on one. iPhones paired with the Mac are in the list of devices,
+with what is missing when one cannot be used. At a save `app ios dev --device` builds, signs, installs and starts the app again
+from its beginning. This is not hot reload, and the list says so. It needs an Apple signing identity and a profile on the machine.
+*Left:* the first run on a real one, and the state.
 
 **6. Linux and Windows.** The dev host for both, on their own machines, and the IDE itself checked there by hand. *Needs* a
 Linux and a Windows machine.
@@ -72,8 +75,9 @@ From a look at other editors in December 2026, by worth against work. Whose idea
 2. **Run beside each `@test` and `main`** (VS Code): done on 27 December 2026. The line where
    a test failed is marked in the text. Left: the types the compiler found shown in it (Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter).
-4. **Many places in one text to edit**: uses, search results and changes, each with a few lines around it (Zed).
-5. **Staging part of a file, stashes, several terminals.**
+4. **Many places in one text to edit** (Zed): written on 27 December 2026, for what was found, uses, problems and changes. Left: more
+   lines around a place at a press, and what the language server offers while typing there.
+5. **Staging part of a file, stashes, several terminals**: written on 27 December 2026.
 6. **An agent of the user's choice beside the text**, over the Agent Client Protocol: its changes are taken or refused one by one, and
    it works in a worktree of its own. It is given what the IDE knows: errors, uses, tests, a picture of the preview (Zed,
    Xcode). Off until it is turned on.

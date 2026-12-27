@@ -29,6 +29,8 @@
 - **`app web dev`** builds the app again at each save, and the page loads itself again at the screen it was on.
   It asks the compiler to keep the code of what did not change: with a suraes that can, a build after an edit takes a third
   of the time.
+- **`app ios run --device` and `app ios dev --device`** install and start the app on an iPhone, the latter at each save.
+  `app devices` lists the iPhones paired with this Mac. Not tried on a real one yet.
 - **`app devices`** lists where the app can run from here: this computer, simulators, emulators, phones and the browser
   (`--json` for a program). `app dev`, `app ios dev`, `app android dev` and `app web run` take `--lines`: they say how it goes
   in lines that begin with `dev: `, and end the app when their stdin is closed. `app web run` takes the next free port when
