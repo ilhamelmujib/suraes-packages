@@ -62,7 +62,9 @@ the rest works.
   listed under the conversation: each file is shown as a comparison, and *Take This Part* and *Refuse This Part* go through it one by one. What
   you write meanwhile stays yours, and goes into the copy before the next message. When it asks for leave, you see the whole command. The copy
   is no wall: an agent is a program that runs as you, and sends what it reads to the service it uses. Files with secrets (`.env`, keys) are
-  not copied. The project has to be in a Git repository. The copies are in `~/Library/Application Support/suraes IDE/agents`.
+  not copied. The project has to be in a Git repository. The copies are in `~/Library/Application Support/suraes IDE/agents`. With your words go the file in front,
+  what is selected in it, and what is wrong in the project (errors, and tests that failed), each only while its switch under the message is on;
+  *Have the Agent Fix What Is Wrong* in the Run menu writes the message for you and leaves the sending to you.
 - **Selects by structure**: Control-Shift-Right selects the word, then what is in the brackets, the argument, the call, the
   statement, the function with its comment; Control-Shift-Left goes back.
 - **Part of a file** is staged from its changes: put the caret in one and press *Stage This Part* (Option-Command-Y); in what is
