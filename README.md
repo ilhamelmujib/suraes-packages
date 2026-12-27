@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=20">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=20" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=21">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=21" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The thirty-nine official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The forty official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -431,7 +431,15 @@
       <br><br>
       <code>v0.1.0</code> · <a href="pdf/#readme">guide</a> · <a href="pdf/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-xlsx.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="xlsx/">xlsx</a></h3>
+      Excel workbooks: exports from your structs with formats, totals and filters, and uploads read back into them. No Excel and no other package.
+      <br><br>
+      <b>What does not fit in an upload is told for each row, with its cell.</b> New workbooks only: it does not change one that exists. Not yet tried in Excel itself.
+      <br><br>
+      <code>v0.1.0</code> · <a href="xlsx/#readme">guide</a> · <a href="xlsx/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 

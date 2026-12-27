@@ -1,0 +1,286 @@
+//! The file around the parts: a ZIP archive, written in one pass and read from its directory.
+
+import std.compress
+import std.file
+import std.net
+import errors.{XlsxError}
+
+fun put16(inout b: [UInt8], v: Int) {
+    b.append(UInt8(v & 255))
+    b.append(UInt8((v >> 8) & 255))
+}
+
+fun put32(inout b: [UInt8], v: Int) {
+    put16(&b, v & 0xffff)
+    put16(&b, (v >> 16) & 0xffff)
+}
+
+/// Where the bytes go: a file, or memory.
+internal class Out {
+    internal to: file.File? = nil
+    internal bytes: [UInt8] = []
+    internal at: Int = 0
+
+    fun add(b: [UInt8]) -> Result[(), XlsxError] {
+        if let f = to {
+            f.writeAt(at, b).mapErr { e -> XlsxError.file(e.message()) }?
+        } else {
+            bytes.addAll(b)
+        }
+        at += b.count
+    }
+
+    fun patch(place: Int, b: [UInt8]) -> Result[(), XlsxError] {
+        if let f = to {
+            f.writeAt(place, b).mapErr { e -> XlsxError.file(e.message()) }?
+        } else {
+            for (i, x) in b.enumerate() {
+                bytes[place + i] = x
+            }
+        }
+    }
+}
+
+struct Entry {
+    name: String
+    crc: Int
+    packed: Int
+    size: Int
+    at: Int
+}
+
+// so many pieces are packed at the same time
+const AT_ONCE = 8
+
+const LARGEST = 0xfffffffe
+
+/// Writes an archive, one part after the other.
+internal class ZipWriter {
+    internal let out: Out
+    internal let level: Int
+    entries: [Entry] = []
+    name: String = ""
+    start: Int = 0
+    crc: Int = 0
+    size: Int = 0
+    waiting: [[UInt8]] = []
+
+    internal fun begin(name: String) -> Result[(), XlsxError] {
+        self.name = name
+        start = out.at
+        crc = 0
+        size = 0
+        out.add(self.head(0, 0, 0))
+    }
+
+    /// The header of the part; its sums are filled in when they are known, so every reader finds them where it looks first.
+    fun head(crc: Int, packed: Int, size: Int) -> [UInt8] {
+        var h: [UInt8] = []
+        put32(&h, 0x04034b50)
+        put16(&h, 20)
+        put16(&h, 0)
+        put16(&h, 8)
+        put16(&h, 0)
+        put16(&h, 33)
+        put32(&h, crc)
+        put32(&h, packed)
+        put32(&h, size)
+        put16(&h, name.bytes().count)
+        put16(&h, 0)
+        h.addAll(name.bytes())
+        h
+    }
+
+    internal fun write(b: [UInt8]) -> Result[(), XlsxError] {
+        crc = compress.crc32(b, crc)
+        size += b.count
+        waiting.append(b)
+        if waiting.count >= AT_ONCE { self.pack() } else { ok(()) }
+    }
+
+    /// Packs the pieces that wait, on as many cores as there are.
+    fun pack() -> Result[(), XlsxError] {
+        let hard = level
+        let pieces = waiting
+        waiting = []
+        if pieces.count == 1 {
+            return out.add(compress.deflate(pieces[0], hard, last=false))
+        }
+        for p in pieces.parMap({ b -> compress.deflate(b, hard, last=false) }) {
+            out.add(p)?
+        }
+    }
+
+    internal fun end() -> Result[(), XlsxError] {
+        self.pack()?
+        out.add(compress.deflate([], level))?
+        let packed = out.at - start - 30 - name.bytes().count
+        if size > LARGEST || out.at > LARGEST {
+            return err(.limit("{name} would be larger than 4 GB"))
+        }
+        out.patch(start, self.head(crc, packed, size))?
+        entries.append(Entry(name=name, crc=crc, packed=packed, size=size, at=start))
+    }
+
+    /// A whole part.
+    internal fun part(name: String, text: String) -> Result[(), XlsxError] {
+        self.begin(name)?
+        self.write(text.bytes())?
+        self.end()
+    }
+
+    internal fun finish() -> Result[(), XlsxError] {
+        var d: [UInt8] = []
+        for e in entries {
+            put32(&d, 0x02014b50)
+            put16(&d, 20)
+            put16(&d, 20)
+            put16(&d, 0)
+            put16(&d, 8)
+            put16(&d, 0)
+            put16(&d, 33)
+            put32(&d, e.crc)
+            put32(&d, e.packed)
+            put32(&d, e.size)
+            put16(&d, e.name.bytes().count)
+            put16(&d, 0)
+            put16(&d, 0)
+            put16(&d, 0)
+            put16(&d, 0)
+            put32(&d, 0)
+            put32(&d, e.at)
+            d.addAll(e.name.bytes())
+        }
+        let size = d.count
+        put32(&d, 0x06054b50)
+        put16(&d, 0)
+        put16(&d, 0)
+        put16(&d, entries.count)
+        put16(&d, entries.count)
+        put32(&d, size)
+        put32(&d, out.at)
+        put16(&d, 0)
+        out.add(d)
+    }
+}
+
+/// The parts of an archive that was read.
+internal struct Archive {
+    data: [UInt8]
+    // by the name in small letters: the names of these parts do not differ by capitals
+    entries: [String: Entry]
+    methods: [String: Int]
+
+    internal fun has(name: String) -> Bool = entries.containsKey(name.lowercased())
+
+    /// A part, unpacked; at most `most` bytes.
+    internal fun part(name: String, most: Int) -> Result[[UInt8], XlsxError] {
+        let k = name.lowercased()
+        let e = entries.get(k) else { return err(.format("{name} is not in the file")) }
+        if e.size > most {
+            return err(.limit("{name} has {e.size} bytes, more than `maxSize` allows ({most})"))
+        }
+        let at = e.at
+        if at < 0 || at + 30 > data.count || get32(data, at) != 0x04034b50 {
+            return err(.format("the file is damaged ({name})"))
+        }
+        let from = at + 30 + get16(data, at + 26) + get16(data, at + 28)
+        if from + e.packed > data.count {
+            return err(.format("the file ends too early ({name})"))
+        }
+        let body = data[from:from + e.packed]
+        let out = when methods.get(k) ?? 8 {
+            0 -> body
+            8 -> compress.inflate(body, most).mapErr { x -> XlsxError.format("{name}: {x.message()}") }?
+            else -> return err(.format("{name} is packed in a way that Excel does not use"))
+        }
+        if out.count != e.size || compress.crc32(out) != e.crc {
+            return err(.format("the file is damaged ({name}: its checksum is wrong)"))
+        }
+        ok(out)
+    }
+}
+
+fun get16(b: [UInt8], at: Int) -> Int = Int(b[at]) | (Int(b[at + 1]) << 8)
+
+fun get32(b: [UInt8], at: Int) -> Int = get16(b, at) | (get16(b, at + 2) << 16)
+
+fun get64(b: [UInt8], at: Int) -> Int = get32(b, at) | ((get32(b, at + 4) & 0x7fffffff) << 32)
+
+/// Reads the directory of an archive.
+internal fun archive(data: [UInt8]) -> Result[Archive, XlsxError] {
+    let n = data.count
+    if n >= 8 && get32(data, 0) == 0xe011cfd0 {
+        return err(.format("this is a workbook with a password, or an old one (.xls): save it as .xlsx without a password"))
+    }
+    if n < 22 || get16(data, 0) != 0x4b50 {
+        return err(.format("this is not an Excel workbook (.xlsx)"))
+    }
+    var end = n - 22
+    while end >= 0 && get32(data, end) != 0x06054b50 {
+        end = if n - end > 66000 { -1 } else { end - 1 }
+    }
+    if end < 0 {
+        return err(.format("the file is damaged: its end is missing"))
+    }
+    var count = get16(data, end + 10)
+    var at = get32(data, end + 16)
+    // more than 4 GB, or a writer that always says it this way
+    if end >= 20 && get32(data, end - 20) == 0x07064b50 {
+        let e = get64(data, end - 12)
+        if e >= 0 && e + 56 <= n && get32(data, e) == 0x06064b50 {
+            count = get64(data, e + 32)
+            at = get64(data, e + 48)
+        }
+    }
+    var entries: [String: Entry] = [:]
+    var methods: [String: Int] = [:]
+    var i = 0
+    while i < count {
+        i += 1
+        if at < 0 || at + 46 > n || get32(data, at) != 0x02014b50 {
+            return err(.format("the file is damaged: its directory is broken"))
+        }
+        let names = get16(data, at + 28)
+        let more = get16(data, at + 30)
+        let next = at + 46 + names + more + get16(data, at + 32)
+        if next > n {
+            return err(.format("the file is damaged: its directory is broken"))
+        }
+        if get16(data, at + 8) & 1 == 1 {
+            return err(.format("the file has a password"))
+        }
+        var size = get32(data, at + 24)
+        var packed = get32(data, at + 20)
+        var start = get32(data, at + 42)
+        var x = at + 46 + names
+        let last = x + more
+        while x + 4 <= last {
+            let len = get16(data, x + 2)
+            if get16(data, x) == 1 && x + 4 + len <= last {
+                var p = x + 4
+                let stop = p + len
+                if size == 0xffffffff && p + 8 <= stop {
+                    size = get64(data, p)
+                    p += 8
+                }
+                if packed == 0xffffffff && p + 8 <= stop {
+                    packed = get64(data, p)
+                    p += 8
+                }
+                if start == 0xffffffff && p + 8 <= stop {
+                    start = get64(data, p)
+                }
+            }
+            x += 4 + len
+        }
+        var name = (net.text(data, at + 46, at + 46 + names) ?? "").replace("\\", "/").lowercased()
+        if name.startsWith("/") {
+            name = name[1:]
+        }
+        entries[name] = Entry(name=name, crc=get32(data, at + 16), packed=packed, size=size, at=start)
+        methods[name] = get16(data, at + 10)
+        at = next
+    }
+    ok(Archive(data=data, entries=entries, methods=methods))
+}
