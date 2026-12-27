@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=24">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=24" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=25">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=25" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The forty-two official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The forty-three official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -461,6 +461,18 @@
       <code>v0.1.0</code> · <a href="session/#readme">guide</a> · <a href="session/CHANGELOG.md">changes</a>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-elasticsearch.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="elasticsearch/">elasticsearch</a></h3>
+      Elasticsearch and OpenSearch: your structs in, your structs back, with queries, groups and highlights that need no JSON. No other package.
+      <br><br>
+      <b>One program for both servers</b>: the same tests pass on Elasticsearch 9 and OpenSearch 3. Speed not measured yet.
+      <br><br>
+      <code>v0.1.0</code> · <a href="elasticsearch/#readme">guide</a> · <a href="elasticsearch/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
 </table>
 
 ## Install
@@ -539,7 +551,8 @@ Apache 2.0 (`LICENSE`).
 
 <sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL of Oracle and/or its affiliates, Redis of Redis Ltd., SQLite of
 Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka of the Apache Software Foundation, RabbitMQ of Broadcom Inc., NATS, gRPC and
-OpenTelemetry of the Linux Foundation, ClickHouse of ClickHouse, Inc., Amazon S3 of Amazon.com, Inc. or its affiliates, OpenAI of OpenAI, Anthropic of
+OpenTelemetry of the Linux Foundation, ClickHouse of ClickHouse, Inc., Elasticsearch of
+Elasticsearch B.V., OpenSearch of the Linux Foundation, Amazon S3 of Amazon.com, Inc. or its affiliates, OpenAI of OpenAI, Anthropic of
 Anthropic PBC, and Hugging Face of Hugging Face, Inc. All other names and logos belong to their owners. These packages are not made, endorsed or
 supported by them; the logos are shown only to say what each package talks to. The suraes logo belongs to the
 suraes project.</sub>

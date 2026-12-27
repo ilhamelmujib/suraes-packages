@@ -42,6 +42,7 @@ BRANDS = {
     "yaml": ("#CB171E", "#ee5359", None),
     "markdown": ("#101010", "#f2f3ee", None),
     "grpc": ("#244C5A", "#74cbca", None),
+    "elasticsearch": ("#005571", "#2fb6c4", None),
 }
 
 # (the strokes of drawn icons, on light and on dark)
@@ -176,15 +177,13 @@ def package_banner(pkg, product, lines, sub, dark):
     write(f"banner-{pkg}-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
 
-# the packages on the front banner, in rows of seven
-ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb",
-                 "nats", "mqtt", "amqp", "kafka", "grpc",
-                 "web", "websocket", "s3", "smtp", "mcp",
-                 "openai", "hf", "jwt", "image", "yaml",
-                 "oauth", "otel", "clickhouse", "anthropic", "jobs",
-                 "pgvector", "cache", "templates", "markdown", "ui",
-                 "zstd", "push", "ratelimit", "live", "embed",
-                 "lease", "passkeys", "webhooks", "pdf", "xlsx", "auth", "session"]
+# the packages on the front banner, in rows of eight: the products first
+ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb", "elasticsearch", "clickhouse", "kafka",
+                 "amqp", "nats", "mqtt", "s3", "openai", "anthropic", "hf", "mcp",
+                 "otel", "grpc", "jwt", "yaml", "markdown",
+                 "web", "websocket", "session", "auth", "passkeys", "oauth", "webhooks", "live", "ratelimit",
+                 "templates", "ui", "smtp", "push", "jobs", "lease", "cache", "pgvector", "embed",
+                 "pdf", "xlsx", "image", "zstd"]
 
 
 def package_glyph(pkg, x, y, size, t):
@@ -209,16 +208,16 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Forty-two packages,", "written in suraes."], t, size=60)
+    words, y = headline(76, 234, ["Forty-three packages,", "written in suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
-    s, gap, x0, y0 = 54, 8, 786, 66
+    s, gap, x0, y0 = 47, 7, 786, 54
     for i, pkg in enumerate(ROOT_PACKAGES):
-        x = x0 + (i % 7) * (s + gap)
-        yy = y0 + (i // 7) * (s + gap)
+        x = x0 + (i % 8) * (s + gap)
+        yy = y0 + (i // 8) * (s + gap)
         out.append(tile(x, yy, s, t))
-        out.append(package_glyph(pkg, x + 7, yy + 7, s - 14, t))
+        out.append(package_glyph(pkg, x + 5, yy + 5, s - 10, t))
     out.append('</svg>')
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 

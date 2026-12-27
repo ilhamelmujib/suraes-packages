@@ -1,0 +1,316 @@
+//! The client.
+
+import std.base64
+import std.httpclient as http
+import std.json as js
+import std.task.{Atomic, Mutex}
+import std.x509
+import answers.{Doc, Found, Groups, Hit, Info, RawDoc, RawFound}
+import bulk
+import bulk.{Writer}
+import errors
+import errors.{EsError}
+import group
+import group.{Group}
+import query.{Query}
+import wire.{part, pause}
+
+/// A client for one cluster. Share one by all tasks of a program: it keeps its connections.
+public class Client {
+    let nodes: [String]
+    let headers: [String: String]
+    let http: http.Client
+    let retries: Int
+    let turn: Atomic[Int] = Atomic(0)
+    let known: Mutex[Info?] = Mutex(nil)
+
+    /// Any request of the API, for what has no function here: the body of the answer.
+    ///
+    /// @param path with its query, such as `/_cat/indices?format=json`
+    /// @param repeats whether it may be sent again when nobody knows if the first one arrived
+    public fun request(method: String, path: String, body: String = "", repeats: Bool = false) -> Result[String, EsError] = self.send(method, path, body, "application/json", repeats)
+
+    /// (429 means that nothing was done; after the others, and a connection that broke, nobody knows)
+    fun send(method: String, path: String, body: String, kind: String, repeats: Bool) -> Result[String, EsError] {
+        var tried = 0
+        loop {
+            let node = self.nodes[self.turn.add(1) % self.nodes.count]
+            let sent = if body.isEmpty { http.Body() } else { http.textBody(body, contentType=kind) }
+            let problem = when self.http.send(method, node + path, body=sent, headers=self.headers) {
+                ok(r) -> {
+                    let text = r.text().mapErr { e -> EsError.answer("the answer is no text: {e.message()}") }?
+                    if r.status < 300 {
+                        return ok(text)
+                    }
+                    let e = errors.refused(r.status, text)
+                    if !(r.status == 429 || (repeats && r.status >= 502 && r.status <= 504)) {
+                        return err(e)
+                    }
+                    e
+                }
+                err(e) -> {
+                    let e = EsError.connect("{node}: {e.message()}")
+                    if !repeats {
+                        return err(e)
+                    }
+                    e
+                }
+            }
+            if tried >= self.retries {
+                return err(problem)
+            }
+            pause(tried)
+            tried += 1
+        }
+    }
+
+    /// Which server it is.
+    public fun info() -> Result[Info, EsError] {
+        if let some(i) = self.known.get() {
+            return ok(i)
+        }
+        let v = parsed(self.request("GET", "/", repeats=true)?)?
+        let version = v.get("version") ?? return err(.answer("this is neither Elasticsearch nor OpenSearch"))
+        let i = Info(version=version.get("number")?.asStr() ?? "", isOpenSearch=version.get("distribution")?.asStr() == "opensearch", cluster=v.get("cluster_name")?.asStr() ?? "")
+        self.known.with { inout k -> k = i }
+        ok(i)
+    }
+
+    // ---------- indexes ----------
+
+    /// Makes an index. Without `fields` the server finds out the type of each field from the first document that has it.
+    ///
+    /// @param fields the name and type of each field: `keyword` (exact, for filters, groups and sorting), `text` (words to search), `long`,
+    ///   `double`, `date`, `boolean`, `geo_point`, …
+    /// @param strict refuse documents with other fields
+    /// @param settings such as `["number_of_replicas": "1"]`
+    public fun createIndex(name: String, fields: [String: String] = [:], strict: Bool = false, settings: [String: String] = [:]) -> Result[(), EsError] {
+        var parts: [String] = []
+        for (f, t) in fields {
+            parts.append("{js.encode(f)}:\{\"type\":{js.encode(t)}\}")
+        }
+        let dynamic = if strict { "\"dynamic\":\"strict\"," } else { "" }
+        self.request("PUT", "/" + part(name)?, body="\{\"settings\":{js.encode(settings)},\"mappings\":\{{dynamic}\"properties\":\{{parts.join(",")}\}\}\}")?
+        ok(())
+    }
+
+    public fun hasIndex(name: String) -> Result[Bool, EsError] = self.isThere("/" + part(name)?)
+
+    /// Deletes an index with everything in it; false when there is none.
+    public fun deleteIndex(name: String) -> Result[Bool, EsError] = self.unlessMissing(self.request("DELETE", "/" + part(name)?, repeats=true))
+
+    /// Lets the name `alias` stand for `index` from now on, and for no other, in one step: to fill a new index and then change over.
+    public fun point(alias: String, index: String) -> Result[(), EsError] {
+        let (a, i) = (js.encode(alias), js.encode(index))
+        // (`must_exist`: false, for the first time)
+        self.request("POST", "/_aliases", body="\{\"actions\":[\{\"remove\":\{\"index\":\"*\",\"alias\":{a},\"must_exist\":false\}\},\{\"add\":\{\"index\":{i},\"alias\":{a}\}\}]\}", repeats=true)?
+        ok(())
+    }
+
+    /// Makes everything written so far findable. It happens by itself every second; this is for tests.
+    public fun refresh(index: String) -> Result[(), EsError] {
+        self.request("POST", "/{part(index)?}/_refresh", repeats=true)?
+        ok(())
+    }
+
+    // ---------- documents ----------
+
+    /// Writes a document under an id, over the one that is there.
+    ///
+    /// @param over what [Client.get] gave: the document is only written if nobody changed it since; otherwise the error is a conflict
+    /// @param refresh wait until searches find it (at most a second)
+    public fun put[T: Json](index: String, id: String, doc: T, over: Doc[T]? = nil, refresh: Bool = false) -> Result[(), EsError] {
+        var args = waiting(refresh)
+        if let some(o) = over {
+            args.append("if_seq_no={o.seq}")
+            args.append("if_primary_term={o.term}")
+        }
+        self.request("PUT", "/{part(index)?}/_doc/{part(id)?}" + after(args), body=js.encode(doc), repeats=over == nil)?
+        ok(())
+    }
+
+    /// Writes a document under a new id, which comes back.
+    public fun add[T: Json](index: String, doc: T, refresh: Bool = false) -> Result[String, EsError] {
+        let v = parsed(self.request("POST", "/{part(index)?}/_doc" + after(waiting(refresh)), body=js.encode(doc))?)?
+        v.get("_id")?.asStr().orErr(.answer("the server gave no id"))
+    }
+
+    /// Writes a document only if there is none with this id; false when there is one.
+    public fun create[T: Json](index: String, id: String, doc: T, refresh: Bool = false) -> Result[Bool, EsError] {
+        when self.request("PUT", "/{part(index)?}/_create/{part(id)?}" + after(waiting(refresh)), body=js.encode(doc)) {
+            ok(_) -> ok(true)
+            err(e) -> if e.isConflict() { ok(false) } else { err(e) }
+        }
+    }
+
+    /// Changes some fields: `changes` is a struct, or a map, with only those. False when there is no such document.
+    public fun change[C: Json](index: String, id: String, changes: C, refresh: Bool = false) -> Result[Bool, EsError] {
+        let args = waiting(refresh) + ["retry_on_conflict=3"]
+        self.unlessMissing(self.request("POST", "/{part(index)?}/_update/{part(id)?}" + after(args), body="\{\"doc\":{js.encode(changes)}\}"))
+    }
+
+    /// The document with this id, or `nil`.
+    public fun get[T: Json](index: String, id: String) -> Result[Doc[T]?, EsError] {
+        let text = when self.request("GET", "/{part(index)?}/_doc/{part(id)?}", repeats=true) {
+            ok(t) -> t
+            err(e) -> {
+                // (without a kind: the document is missing, not the index)
+                if let .server(404, "", _) = e {
+                    return ok(nil)
+                }
+                return err(e)
+            }
+        }
+        let r = js.decode[RawDoc[T]](text).mapErr { e -> EsError.answer("{index}/{id}: {e.message()}") }?
+        let doc = r._source ?? return ok(nil)
+        ok(Doc(id=r._id, doc=doc, seq=r._seq_no, term=r._primary_term))
+    }
+
+    public fun has(index: String, id: String) -> Result[Bool, EsError] = self.isThere("/{part(index)?}/_doc/{part(id)?}")
+
+    /// False when there is no such document.
+    public fun delete(index: String, id: String, refresh: Bool = false) -> Result[Bool, EsError] =
+        self.unlessMissing(self.request("DELETE", "/{part(index)?}/_doc/{part(id)?}" + after(waiting(refresh)), repeats=true))
+
+    /// Deletes everything that a query finds. Tells how many.
+    public fun deleteWhere(index: String, query: Query, refresh: Bool = false) -> Result[Int, EsError] {
+        let args = if refresh { ["refresh=true"] } else { [] }
+        let v = parsed(self.request("POST", "/{part(index)?}/_delete_by_query" + after(args), body="\{\"query\":{query.json}\}")?)?
+        ok(v.get("deleted")?.asInt() ?? 0)
+    }
+
+    /// Many documents at once: see [Writer].
+    ///
+    /// @param docs how many are sent together at most
+    /// @param bytes how large a request gets, about
+    public fun writer(index: String, docs: Int = 1000, bytes: Int = 5_000_000) -> Writer = bulk.over(post={ path, body -> self.send("POST", path, body, "application/x-ndjson", false) }, index=index, docs=docs.max(1), bytes=bytes, retries=self.retries.max(3))
+
+    // ---------- searching ----------
+
+    /// How many documents a query finds.
+    public fun count(index: String, query: Query) -> Result[Int, EsError] {
+        let v = parsed(self.request("POST", "/{part(index)?}/_count", body="\{\"query\":{query.json}\}", repeats=true)?)?
+        v.get("count")?.asInt().orErr(.answer("the server gave no count"))
+    }
+
+    /// Searches an index, or several (`logs-*`, `books,films`).
+    ///
+    /// @param size how many hits come back at most
+    /// @param from how many are left out before them. Up to 10,000 with `size`; for all of them there is [Client.each]
+    /// @param sort fields to sort by, with a `-` for the largest first; without any, the best hits come first
+    /// @param highlight fields to give pieces of, with the words marked ([Hit.pieces])
+    /// @param groups what to count over all that was found: see `pkg.elasticsearch.group`
+    /// @param countAll count exactly, however many there are; otherwise the server stops at 10,000
+    public fun search[T: Json](index: String, query: Query, size: Int = 10, from: Int = 0, sort: [String] = [], highlight: [String] = [], groups: [String: Group] = [:], countAll: Bool = false) -> Result[Found[T], EsError] {
+        var body = "\{\"query\":{query.json},\"size\":{size},\"from\":{from}"
+        if !sort.isEmpty {
+            body += ",\"sort\":[{sort.map { s -> order(s) }.join(",")}]"
+        }
+        if !highlight.isEmpty {
+            body += ",\"highlight\":\{\"encoder\":\"html\",\"fields\":\{{highlight.map { f -> js.encode(f) + ":\{\}" }.join(",")}\}\}"
+        }
+        if !groups.isEmpty {
+            body += ",\"aggs\":" + group.written(groups)
+        }
+        if countAll {
+            body += ",\"track_total_hits\":true"
+        }
+        let r = found[T](self.request("POST", "/{part(index)?}/_search", body=body + "\}", repeats=true)?)?
+        ok(Found(total=r.hits.total.value, isExact=r.hits.total.relation == "eq", hits=hitsOf(r)?, groups=Groups(json=r.aggregations), failedShards=r._shards.failed))
+    }
+
+    /// Goes through everything that a query finds, however much, as it was at the beginning: what others write meanwhile does not change
+    /// it. In no particular order.
+    ///
+    /// @param page how many are fetched at once
+    /// @return how many there were
+    public fun each[T: Json](index: String, query: Query, page: Int = 1000, body: (Hit[T]) -> Result[(), EsError]) -> Result[Int, EsError] {
+        let other = (self.info()?).isOpenSearch
+        let path = if other { "/_search/point_in_time" } else { "/_pit" }
+        let opened = parsed(self.request("POST", "/{part(index)?}{path}?keep_alive=2m")?)?
+        var pit = opened.get(if other { "pit_id" } else { "id" })?.asStr().orErr(.answer("the server gave no point in time"))?
+        defer {
+            // (it ends by itself too)
+            let text = if other { "\{\"pit_id\":[{js.encode(pit)}]\}" } else { "\{\"id\":{js.encode(pit)}\}" }
+            let _ = self.request("DELETE", path, body=text)
+        }
+        var n = 0
+        var last = ""
+        // (OpenSearch knows no `_shard_doc` before version 3.3)
+        let by = if other { "\"_id\"" } else { "\"_shard_doc\"" }
+        loop {
+            let next = if last.isEmpty { "" } else { ",\"search_after\":" + last }
+            let text = "\{\"query\":{query.json},\"size\":{page},\"track_total_hits\":false,\"pit\":\{\"id\":{js.encode(pit)},\"keep_alive\":\"2m\"\},\"sort\":[{by}]{next}\}"
+            let r = found[T](self.request("POST", "/_search", body=text, repeats=true)?)?
+            if r._shards.failed > 0 {
+                return err(.answer("{r._shards.failed} parts of {index} did not answer"))
+            }
+            if !r.pit_id.isEmpty {
+                pit = r.pit_id
+            }
+            for h in hitsOf(r)? {
+                body(h)?
+                n += 1
+            }
+            if r.hits.hits.count < page {
+                return ok(n)
+            }
+            last = js.encode(r.hits.hits[r.hits.hits.count - 1].sort)
+        }
+    }
+
+    fun isThere(path: String) -> Result[Bool, EsError] = self.unlessMissing(self.request("HEAD", path, repeats=true))
+
+    fun unlessMissing(r: Result[String, EsError]) -> Result[Bool, EsError] = when r {
+        ok(_) -> ok(true)
+        err(e) -> if e.isMissing() { ok(false) } else { err(e) }
+    }
+}
+
+fun found[T: Json](text: String) -> Result[RawFound[T], EsError] = js.decode[RawFound[T]](text).mapErr { e -> EsError.answer("a hit is not of the struct asked for: {e.message()}") }
+
+fun hitsOf[T](r: RawFound[T]) -> Result[[Hit[T]], EsError] {
+    var out: [Hit[T]] = []
+    for h in r.hits.hits {
+        let doc = h._source ?? return err(.answer("{h._index}/{h._id} has no source"))
+        out.append(Hit(index=h._index, id=h._id, score=h._score ?? 0.0, doc=doc, pieces=h.highlight))
+    }
+    ok(out)
+}
+
+fun order(s: String) -> String = if s.startsWith("-") { "\{{js.encode(s[1:])}:\"desc\"\}" } else { "\{{js.encode(s)}:\"asc\"\}" }
+
+fun parsed(text: String) -> Result[js.Value, EsError] = js.decode[js.Value](text).mapErr { e -> EsError.answer("the answer is no JSON: {e.message()}") }
+
+fun waiting(refresh: Bool) -> [String] = if refresh { ["refresh=wait_for"] } else { [] }
+
+fun after(args: [String]) -> String = if args.isEmpty { "" } else { "?" + args.join("&") }
+
+/// A client for the server at `address`. Nothing is sent yet: [Client.info] tells whether it is there.
+///
+/// @param address `https://search.example.com:9200`; several nodes of one cluster with commas between them, which take turns
+/// @param apiKey the encoded form of an API key; otherwise `user` and `password`
+/// @param roots certificates to trust instead of the system's: `x509.parsePem` of the `http_ca.crt` that Elasticsearch makes
+/// @param timeout seconds for connecting, and for each read and write
+/// @param retries how often a request is sent again when the server is busy or away, if that can do no harm
+public fun connect(address: String, user: String = "", password: String = "", apiKey: String = "", roots: [x509.Cert] = [], timeout: Double = 30.0, retries: Int = 3) -> Result[Client, EsError] {
+    var nodes: [String] = []
+    for a in address.split(",") {
+        var n = a.trim()
+        while n.endsWith("/") {
+            n = n[:n.count - 1]
+        }
+        if !n.startsWith("http://") && !n.startsWith("https://") {
+            return err(.invalid("an address begins with http:// or https://, not {n}"))
+        }
+        nodes.append(n)
+    }
+    var headers = ["Accept": "application/json"]
+    if !apiKey.isEmpty {
+        headers["Authorization"] = "ApiKey " + apiKey
+    } else if !user.isEmpty {
+        headers["Authorization"] = "Basic " + base64.encode("{user}:{password}".bytes())
+    }
+    // (no redirects: they would take the password along)
+    ok(Client(nodes=nodes, headers=headers, http=http.Client(timeout=timeout, maxRedirects=0, maxIdlePerHost=16, roots=roots), retries=retries.max(0)))
+}
