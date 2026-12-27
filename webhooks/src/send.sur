@@ -1,0 +1,229 @@
+//! Signing webhooks and sending them, by the Standard Webhooks specification.
+
+import std.base64
+import std.crypto
+import std.net
+import std.time
+import std.tls
+import std.url
+import std.uuid
+import std.x509.{Cert}
+import address
+import errors.{WebhookError}
+import keys
+
+/// A new `whsec_…` secret for one endpoint: 32 random bytes.
+public fun newSecret() -> String = "whsec_{base64.encode(crypto.randomBytes(32))}"
+
+/// A new id for a message. Keep it with the message: it stays the same when it is sent again.
+public fun newId() -> String = "msg_{uuid.v7().simple()}"
+
+/// The three headers that sign `body`.
+///
+/// - `secrets`: `whsec_…` or `whsk_…`; two while a secret is changed, so that both are right.
+/// - `endpoint`: the id of the receiver's address, needed for `whsk_…`.
+/// - `at`: when, in seconds since 1970; now if negative.
+public fun sign(body: String, id: String, secrets: [String], endpoint: String = "", at: Int = -1) -> Result[[(String, String)], WebhookError] {
+    if secrets.isEmpty {
+        return err(.secret("there is none"))
+    }
+    // (a dot in it would let one message look like another; the rest would break the header)
+    if id.isEmpty || id.bytes().any { c -> c <= 32 || c > 126 || c == 46 } {
+        return err(.malformed("webhook-id"))
+    }
+    let t = "{if at < 0 { Int(time.now()) } else { at }}"
+    var all: [String] = []
+    for s in secrets {
+        let k = keys.keyOf(s)?
+        if let .signing(_) = k {
+            if endpoint.isEmpty || endpoint.contains(".") {
+                return err(.secret("a `whsk_` key needs the endpoint's id"))
+            }
+        }
+        all.append(k.sign(endpoint, id, t, body) ?? return err(.secret("a `whpk_` key only checks")))
+    }
+    ok([("webhook-id", id), ("webhook-timestamp", t), ("webhook-signature", all.join(" "))])
+}
+
+/// Where a webhook goes: an address that somebody gave you.
+public struct Endpoint {
+    public url: String
+    /// `whsec_…` or `whsk_…`; two while a secret is changed.
+    public secrets: [String]
+    /// Its id, needed for `whsk_…`.
+    public id: String = ""
+}
+
+/// What came of sending a webhook once.
+@derive(Eq)
+public enum Outcome {
+    /// It was taken (a status from 200 to 299).
+    delivered(status: Int)
+    /// It was not, and may be later. `wait`: for how many seconds the receiver asked, if it did.
+    failed(why: String, wait: Double?)
+    /// The receiver wants no more (410): turn the endpoint off.
+    gone
+    /// It is not sent there: the address is no `https` one, or it is inside your own network.
+    /// Trying again helps only when the address is changed.
+    refused(why: String)
+}
+
+/// Sends webhooks.
+public struct Sender {
+    /// How many seconds one try may take in all.
+    public timeout: Double = 20.0
+    /// Also sends to `http://`, for tests.
+    public allowHttp: Bool = false
+    /// Also sends to addresses of the own machine and network, for tests or a program where only
+    /// you choose the addresses.
+    public allowPrivate: Bool = false
+    /// Certificates to trust instead of those of the system.
+    public roots: [Cert] = []
+}
+
+extension Sender {
+    /// Sends `body` (JSON) to `endpoint` once, signed now. Redirects are not followed.
+    public fun send(endpoint: Endpoint, id: String, body: String) -> Result[Outcome, WebhookError] {
+        let headers = sign(body, id, endpoint.secrets, endpoint=endpoint.id)?
+        let u = when url.parse(endpoint.url) {
+            ok(x) -> x
+            err(e) -> return ok(.refused(why="the address: {e}"))
+        }
+        let isTls = u.scheme() == "https"
+        if !isTls && !(self.allowHttp && u.scheme() == "http") {
+            return ok(.refused(why="the address is not https"))
+        }
+        let host = u.host()
+        if host.isEmpty || host.bytes().any { c -> c <= 32 || c >= 127 } || u.user() != nil {
+            return ok(.refused(why="the address has no plain host name"))
+        }
+        let path = u.escapedPath()
+        let query = u.query()
+        let target = (if path.startsWith("/") { path } else { "/{path}" }) + (if query.isEmpty { "" } else { "?{query}" })
+        if target.bytes().any { c -> c <= 32 || c >= 127 } {
+            return ok(.refused(why="the address has characters that must be escaped"))
+        }
+        let name = if host.contains(":") { "[{host}]" } else { host }
+        let port = u.port() ?? if isTls { 443 } else { 80 }
+        let end = time.now() + self.timeout
+        let conn = when net.connect("{name}:{port}", timeout=self.timeout) {
+            ok(c) -> c
+            err(e) -> return ok(failed(e))
+        }
+        // The address that is really on the other end, not what its name says now: a name can
+        // be changed between looking and connecting. Nothing has been sent yet.
+        if !self.allowPrivate && !address.isPublic(conn.peerAddress()) {
+            return ok(.refused(why="the address is not on the open internet"))
+        }
+        conn.setTimeout((end - time.now()).max(0.1))
+        var head = "POST {target} HTTP/1.1\r\nhost: {if u.port() == nil { name } else { "{name}:{port}" }}\r\n"
+        head += "content-type: application/json\r\ncontent-length: {body.bytes().count}\r\nuser-agent: suraes-webhooks\r\nconnection: close\r\n"
+        for (k, v) in headers {
+            head += "{k}: {v}\r\n"
+        }
+        let request = "{head}\r\n{body}".bytes()
+        let answer = if isTls {
+            when tls.client(conn, tls.Config(serverName=host, roots=self.roots)) {
+                ok(t) -> exchange(request, end, { b -> t.write(b) }, { left ->
+                    t.setTimeout(left)
+                    t.read()
+                })
+                err(e) -> err(e)
+            }
+        } else {
+            exchange(request, end, { b -> conn.write(b) }, { left ->
+                conn.setTimeout(left)
+                conn.read()
+            })
+        }
+        ok(when answer {
+            ok(a) -> outcome(a)
+            err(e) -> failed(e)
+        })
+    }
+}
+
+fun failed(e: Error) -> Outcome = .failed(why=e.message(), wait=nil)
+
+// (more is no head of an answer)
+const HEAD = 32768
+
+/// Sends the request and reads the head of the answer; its body says nothing we need.
+fun exchange(request: [UInt8], end: Double, write: ([UInt8]) -> Result[(), Error], read: (Double) -> Result[[UInt8], Error]) -> Result[String, Error] {
+    write(request)?
+    var got: [UInt8] = []
+    while got.count < HEAD {
+        // (all of it together, or one that sends a byte now and then would hold us for ever)
+        let left = end - time.now()
+        if left <= 0.0 {
+            return err(Error.msg("no answer in time"))
+        }
+        let more = read(left)?
+        if more.isEmpty {
+            return err(Error.msg("the connection ended before an answer"))
+        }
+        got += more
+        while let some(n) = headEnd(got) {
+            let head = net.text(got[:n]) ?? return err(Error.msg("no HTTP answer"))
+            // (100 to 199 only say that the answer is still to come)
+            if !head.startsWith("HTTP/1.1 1") {
+                return ok(head)
+            }
+            got = got[n + 4:]
+        }
+    }
+    err(Error.msg("the head of the answer is too long"))
+}
+
+fun headEnd(b: [UInt8]) -> Int? {
+    for i in 0..<(b.count - 3).max(0) {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return some(i)
+        }
+    }
+    nil
+}
+
+public fun outcome(head: String) -> Outcome {
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    let status = if lines[0].startsWith("HTTP/1.") && first.count > 1 { first[1].parseInt().ok() ?? 0 } else { 0 }
+    if status < 100 || status > 999 {
+        return .failed(why="no HTTP answer", wait=nil)
+    }
+    if status >= 200 && status < 300 {
+        return .delivered(status=status)
+    }
+    if status == 410 {
+        return .gone
+    }
+    var wait: Double? = nil
+    for l in lines[1:] {
+        if let some((k, v)) = l.splitOnce(":") {
+            if k.lowercased() == "retry-after" {
+                // (the other form, a date, is as good as none: the plan says when)
+                if let ok(n) = v.trim().parseInt() {
+                    if n >= 0 {
+                        wait = some(Double(n.min(86400)))
+                    }
+                }
+            }
+        }
+    }
+    Outcome.failed(why="status {status}", wait=wait)
+}
+
+// after how many seconds from the first try the next ones come
+const PLAN: [Double] = [0.0, 5.0, 300.0, 1800.0, 7200.0, 18000.0, 36000.0, 50400.0, 72000.0, 86400.0]
+
+/// How many seconds to wait after try number `tries` (1 is the first) failed: 5 seconds, then
+/// longer each time, ten tries in a day, each a little later by chance so that they do not
+/// all come together. `nil` after the last one. `asked`: what the receiver asked for
+/// ([Outcome.failed]), waited for if it is longer.
+public fun waitAfter(tries: Int, asked: Double? = nil) -> Double? {
+    if tries < 1 || tries >= PLAN.count {
+        return nil
+    }
+    let plain = PLAN[tries] - PLAN[tries - 1]
+    some(plain.max(asked ?? 0.0) * (1.0 + Double(crypto.randomBytes(1)[0]) / 2560.0))
+}
