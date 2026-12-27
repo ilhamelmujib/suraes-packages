@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=22">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=22" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=23">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=23" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The forty-one official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
+  The forty-two official packages of <a href="https://github.com/ilhamelmujib/suraes">suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -451,7 +451,15 @@
       <br><br>
       <code>v0.1.0</code> · <a href="auth/#readme">guide</a> · <a href="auth/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-session.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="session/">session</a></h3>
+      Who is signed in, on which devices: the cookie of a web app, the token of a phone, and signing out everywhere. In memory, Redis or PostgreSQL.
+      <br><br>
+      <b>An ended session is over with the next request</b>, on every server. What another site makes a browser send is refused.
+      <br><br>
+      <code>v0.1.0</code> · <a href="session/#readme">guide</a> · <a href="session/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 

@@ -1,0 +1,171 @@
+//! Sessions in Redis (5 or later; one server and its replicas, not a cluster). They end there by themselves.
+//!
+//! ```suraes
+//! import pkg.redis
+//! import pkg.session
+//! import pkg.session.inredis
+//!
+//! let sessions = session.sessions(inredis.store(redis.pool("127.0.0.1:6379")?))
+//! ```
+//!
+//! A Redis that may throw keys away when its memory is full (`maxmemory-policy allkeys-…`) signs people out.
+
+import std.net
+import pkg.redis
+import pkg.redis.{Pool, RedisError}
+import store.{Kept, Session, Store}
+
+// A session is a hash; the sessions of an account are a sorted set, by when they end, which lasts as long as the last of them.
+
+const SHELF = """
+    local function shelf(all)
+      local last = redis.call('ZRANGE', all, -1, -1, 'WITHSCORES')[2]
+      if last then redis.call('EXPIREAT', all, last) end
+    end
+
+    """
+
+/// KEYS: the session, those of the account. ARGV: its name in the set, ends, now, and the fields.
+const PUT = SHELF + """
+    redis.call('HSET', KEYS[1], unpack(ARGV, 4))
+    redis.call('EXPIREAT', KEYS[1], ARGV[2])
+    redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[3])
+    redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+    shelf(KEYS[2])
+    return 1
+    """
+
+/// ARGV: its name in the set, ends, seen.
+const TOUCH = SHELF + """
+    if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+    redis.call('HSET', KEYS[1], 'seen', ARGV[3], 'ends', ARGV[2])
+    redis.call('EXPIREAT', KEYS[1], ARGV[2])
+    redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+    shelf(KEYS[2])
+    return 1
+    """
+
+const WRITE = """
+    if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+    redis.call('HSET', KEYS[1], 'data', ARGV[1])
+    return 1
+    """
+
+/// ARGV: what the keys of accounts begin with, the old name, the new one.
+const MOVE = """
+    local user = redis.call('HGET', KEYS[1], 'user')
+    if not user then return 0 end
+    redis.call('RENAME', KEYS[1], KEYS[2])
+    redis.call('ZREM', ARGV[1] .. user, ARGV[2])
+    redis.call('ZADD', ARGV[1] .. user, redis.call('HGET', KEYS[2], 'ends'), ARGV[3])
+    return 1
+    """
+
+/// ARGV: what the keys of accounts begin with, its name in the set.
+const REMOVE = """
+    local user = redis.call('HGET', KEYS[1], 'user')
+    if not user then return 0 end
+    redis.call('ZREM', ARGV[1] .. user, ARGV[2])
+    return redis.call('DEL', KEYS[1])
+    """
+
+/// ARGV: what the keys of sessions begin with. Answers the name, the field and the value of every field.
+const LIST = """
+    local out = \{\}
+    for _, k in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+      local s = redis.call('HGETALL', ARGV[1] .. k)
+      for i = 1, #s, 2 do
+        out[#out + 1] = k
+        out[#out + 1] = s[i]
+        out[#out + 1] = s[i + 1]
+      end
+    end
+    return out
+    """
+
+/// ARGV: what the keys of sessions begin with, the name of the one that stays.
+const CLEAR = """
+    local n = 0
+    for _, k in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+      if k ~= ARGV[2] then
+        n = n + redis.call('DEL', ARGV[1] .. k)
+        redis.call('ZREM', KEYS[1], k)
+      end
+    end
+    return n
+    """
+
+/// Made by [store].
+public class InRedis: Store {
+    let db: Pool
+    /// what the keys of sessions, and those of accounts, begin with
+    let one: String
+    let all: String
+    let puts: redis.Script = redis.script(PUT)
+    let touches: redis.Script = redis.script(TOUCH)
+    let writes: redis.Script = redis.script(WRITE)
+    let moves: redis.Script = redis.script(MOVE)
+    let removes: redis.Script = redis.script(REMOVE)
+    let lists: redis.Script = redis.script(LIST)
+    let clears: redis.Script = redis.script(CLEAR)
+
+    fun number(script: redis.Script, keys: [String], args: [String]) -> Result[Int, Error] {
+        when self.db.with { c -> c.run(script, keys=keys, args=args) }.mapErr(said)? {
+            .integer(n) -> ok(n)
+            _ -> odd()
+        }
+    }
+
+    fun put(key: String, s: Session) -> Result[(), Error] {
+        let fields = ["id", s.id, "user", s.user, "about", s.about, "data", s.data, "began", "{s.began}", "seen", "{s.seen}", "ends", "{s.ends}"]
+        let _ = self.number(self.puts, [self.one + key, self.all + s.user], [key, "{s.ends}", "{s.began}"] + fields)?
+    }
+
+    fun find(key: String) -> Result[Session?, Error] {
+        let fields = self.db.with { c -> c.hGetAll(self.one + key) }.mapErr(said)?
+        ok(if fields.isEmpty { nil } else { read(fields)? })
+    }
+
+    fun touch(key: String, s: Session) -> Result[(), Error] {
+        let _ = self.number(self.touches, [self.one + key, self.all + s.user], [key, "{s.ends}", "{s.seen}"])?
+    }
+
+    fun write(key: String, data: String) -> Result[Bool, Error] = ok(self.number(self.writes, [self.one + key], [data])? == 1)
+
+    fun move(old: String, new: String) -> Result[Bool, Error] = ok(self.number(self.moves, [self.one + old, self.one + new], [self.all, old, new])? == 1)
+
+    fun remove(key: String) -> Result[Bool, Error] = ok(self.number(self.removes, [self.one + key], [self.all, key])? == 1)
+
+    fun ofUser(user: String) -> Result[[Kept], Error] {
+        let r = self.db.with { c -> c.run(self.lists, keys=[self.all + user], args=[self.one]) }.mapErr(said)?
+        let .array(items) = r else { return odd() }
+        let words = items.map { i -> if let .bulk(b) = i { net.text(b) ?? "" } else { "" } }
+        var all: [String: [String: String]] = [:]
+        for i in 0..<words.count / 3 {
+            var fields = all.get(words[i * 3]) ?? [:]
+            fields[words[i * 3 + 1]] = words[i * 3 + 2]
+            all[words[i * 3]] = fields
+        }
+        var out: [Kept] = []
+        for (key, fields) in all {
+            out.append(Kept(key=key, session=read(fields)?))
+        }
+        ok(out)
+    }
+
+    fun removeUser(user: String, keep: String) -> Result[Int, Error] = self.number(self.clears, [self.all + user], [self.one, keep])
+}
+
+fun read(f: [String: String]) -> Result[Session, Error] =
+    ok(Session(id=text(f, "id")?, user=text(f, "user")?, about=text(f, "about")?, data=text(f, "data")?, began=whole(f, "began")?, seen=whole(f, "seen")?, ends=whole(f, "ends")?))
+
+fun text(f: [String: String], name: String) -> Result[String, Error] = ok(f.get(name) ?? return odd())
+
+fun whole(f: [String: String], name: String) -> Result[Int, Error] = (text(f, name)?).parseInt().ok().orErr(Error.msg("a session in Redis has no `{name}`"))
+
+fun said(e: RedisError) -> Error = Error.msg(e.message())
+
+fun odd[T]() -> Result[T, Error] = err(Error.msg("Redis answered something that is no session"))
+
+/// Sessions in the Redis of `db`, under keys that begin with `prefix`.
+public fun store(db: Pool, prefix: String = "session") -> InRedis = InRedis(db=db, one=prefix + ":one:", all=prefix + ":user:")

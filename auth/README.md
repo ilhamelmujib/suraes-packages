@@ -14,7 +14,7 @@ phone is gone. No service, no C library, no other package.
 suraes add auth         # or auth@0.1.0
 ```
 
-Needs suraes 0.7. For signing in without a password see [passkeys](../passkeys), with Google or GitHub [oauth](../oauth), and for tokens [jwt](../jwt).
+Needs suraes 0.7. For signing in without a password see [passkeys](../passkeys), with Google or GitHub [oauth](../oauth), and for tokens [jwt](../jwt); [session](../session) remembers who is signed in.
 
 ## Passwords
 
