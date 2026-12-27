@@ -115,4 +115,3 @@ if __name__ == "__main__":
     for dark in (False, True):
         banner(dark)
         chart(table, dark)
-    icon()

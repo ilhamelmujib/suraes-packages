@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=23">
-  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=23" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=24">
+  <img alt="suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=24" width="100%">
 </picture>
 </p>
 
@@ -72,7 +72,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mcp.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mcp.svg?v=4" width="48" align="left" alt="">
       <h3><a href="mcp/">mcp</a></h3>
       The Model Context Protocol: a server (stdio and HTTP) and a client, for both eras
       of the protocol, tools, resources, prompts, progress, cancellation.
@@ -107,7 +107,7 @@
       <code>v0.4.0</code> · <a href="websocket/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=4" width="48" align="left" alt="">
       <h3><a href="mongodb/">mongodb</a></h3>
       MongoDB: BSON, typed documents, cursors, bulk writes, aggregation, indexes, sessions and
       transactions, retryable writes, pools, SCRAM logins, TLS.
@@ -121,7 +121,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-yaml.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-yaml.svg?v=4" width="48" align="left" alt="">
       <h3><a href="yaml/">yaml</a></h3>
       YAML 1.2: documents as values or as your <code>@derive(Json)</code> structs, every scalar
       style, anchors and aliases, tags, several documents in one text, and an emitter.
@@ -132,7 +132,7 @@
       <code>v0.1.0</code> · <a href="yaml/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=4" width="48" align="left" alt="">
       <h3><a href="nats/">nats</a></h3>
       NATS, with JetStream and key-value: wildcards, queue groups, headers; request/reply that knows when no one answers; JetStream streams, pull consumers, key-value buckets.
       <br><br>
@@ -143,7 +143,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mqtt.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mqtt.svg?v=4" width="48" align="left" alt="">
       <h3><a href="mqtt/">mqtt</a></h3>
       MQTT 3.1.1 and 5.0, over TCP, TLS and WebSocket: retained messages and last will; shared subscriptions, request/response, topic aliases; backoff on reconnect, and an offline buffer.
       <br><br>
@@ -152,7 +152,7 @@
       <code>v0.2.3</code> · <a href="mqtt/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=4" width="48" align="left" alt="">
       <h3><a href="amqp/">amqp</a></h3>
       RabbitMQ, AMQP 0-9-1, over TCP or TLS: publisher confirms and returned messages; consumers with prefetch and acknowledgements; exchanges, queues, bindings, transactions.
       <br><br>
@@ -163,7 +163,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grpc.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grpc.svg?v=4" width="48" align="left" alt="">
       <h3><a href="grpc/">grpc</a></h3>
       gRPC over HTTP/2, with code from <code>.proto</code> files: unary and streaming calls, deadlines, metadata; status codes and gzip, checked against grpc-go; HTTP/2 flow control and HPACK, no C library.
       <br><br>
@@ -172,7 +172,7 @@
       <code>v0.2.0</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=4" width="48" align="left" alt="">
       <h3><a href="s3/">s3</a></h3>
       AWS S3, MinIO, R2, B2, Ceph: objects, buckets, listings, conditional requests; multipart uploads and downloads in parallel parts; presigned URLs, retries, a keep-alive pool.
       <br><br>
@@ -192,7 +192,7 @@
       <code>v0.2.3</code> · <a href="smtp/#benchmarks">benchmarks</a> · <a href="smtp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jwt.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jwt.svg?v=4" width="48" align="left" alt="">
       <h3><a href="jwt/">jwt</a></h3>
       JSON Web Tokens, HS, RS, PS256/384/512 and ES256/384: an allow-list of algorithms per verifier; <code>none</code> refused; <code>exp</code>, <code>nbf</code>, <code>iss</code>, <code>aud</code> and more checked by default; keys from PEM, DER and JWK; a JWKS client that caches.
       <br><br>
@@ -212,7 +212,7 @@
       <code>v0.1.4</code> · <a href="image/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=4" width="48" align="left" alt="">
       <h3><a href="openai/">openai</a></h3>
       OpenAI and compatible servers (vLLM, llama.cpp, Ollama): streaming that can be cancelled; a tool-calling loop; <code>chatJson[T]</code> into your structs; retries that follow <code>Retry-After</code>, a keep-alive pool.
       <br><br>
@@ -223,7 +223,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-hf.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-hf.svg?v=4" width="48" align="left" alt="">
       <h3><a href="hf/">hf</a></h3>
       The Hugging Face Hub, in Python’s own cache: resumable downloads, parallel parts for big files; SHA-256 checks of every large file; snapshots with allow and ignore patterns.
       <br><br>
@@ -232,7 +232,7 @@
       <code>v0.2.3</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=4" width="48" align="left" alt="">
       <h3><a href="kafka/">kafka</a></h3>
       Apache Kafka: a batching producer with acks, idempotence and gzip/snappy/lz4/zstd; consumers alone or in a group with commits; topic admin; TLS, SASL PLAIN and SCRAM.
       <br><br>
@@ -252,7 +252,7 @@
       <code>v0.2.0</code> · <a href="oauth/#benchmarks">benchmarks</a> · <a href="oauth/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-otel.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-otel.svg?v=4" width="48" align="left" alt="">
       <h3><a href="otel/">otel</a></h3>
       OpenTelemetry: traces and metrics, W3C trace context, samplers, a batch processor that never blocks; OTLP over HTTP in protobuf with retries, Prometheus text, log correlation, and a server span per request.
       <br><br>
@@ -263,7 +263,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-clickhouse.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-clickhouse.svg?v=4" width="48" align="left" alt="">
       <h3><a href="clickhouse/">clickhouse</a></h3>
       ClickHouse over the native TCP protocol: columnar blocks in and out, every common type from <code>Int256</code> to nested <code>Map</code> and <code>Tuple</code>, LZ4 and ZSTD with CityHash checksums, query parameters, a pool for tasks, TLS.
       <br><br>
@@ -272,7 +272,7 @@
       <code>v0.2.1</code> · <a href="clickhouse/#benchmarks">benchmarks</a> · <a href="clickhouse/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-anthropic.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-anthropic.svg?v=4" width="48" align="left" alt="">
       <h3><a href="anthropic/">anthropic</a></h3>
       The Claude API: messages with streaming, tools and a tool loop, <code>messageJson[T]</code> into your structs, adaptive thinking, prompt caching, citations, server-side fallbacks; token counting, models and message batches; retries that follow <code>x-should-retry</code>.
       <br><br>
@@ -323,7 +323,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-markdown.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-markdown.svg?v=4" width="48" align="left" alt="">
       <h3><a href="markdown/">markdown</a></h3>
       Markdown to HTML: every example of the CommonMark spec and GitHub's tables, strikethrough, task lists and bare links, footnotes, alerts, heading ids and front matter, a safe mode for text from users, no quadratic inputs.
       <br><br>
@@ -537,8 +537,9 @@ add` line, and every example built from a new project that adds the package.
 
 Apache 2.0 (`LICENSE`).
 
-<sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL a trademark
-of Oracle and/or its affiliates, Redis a trademark of Redis Ltd., SQLite a trademark of Hipp, Wyrick & Company, Inc., and
-MongoDB a trademark of MongoDB, Inc. These packages are not made, endorsed or supported by them; the
-logos are shown only to say what each package talks to. The suraes logo belongs to the
+<sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL of Oracle and/or its affiliates, Redis of Redis Ltd., SQLite of
+Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka of the Apache Software Foundation, RabbitMQ of Broadcom Inc., NATS, gRPC and
+OpenTelemetry of the Linux Foundation, ClickHouse of ClickHouse, Inc., Amazon S3 of Amazon.com, Inc. or its affiliates, OpenAI of OpenAI, Anthropic of
+Anthropic PBC, and Hugging Face of Hugging Face, Inc. All other names and logos belong to their owners. These packages are not made, endorsed or
+supported by them; the logos are shown only to say what each package talks to. The suraes logo belongs to the
 suraes project.</sub>

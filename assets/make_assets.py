@@ -5,10 +5,12 @@ follows the suraes website: ink, a brass glow, a fading dot grid, large type.
     python3 assets/make_assets.py
 
 The suraes mark is suraes's own (docs/design/logo.md in the suraes repository). The
-PostgreSQL, MySQL and Redis icons are from Simple Icons (CC0); the names and logos are
-trademarks of their owners, used here only to say what each package talks to.
+logos of products (BRANDS) are from Simple Icons (CC0), that of gRPC from the artwork of the
+CNCF; the names and logos are trademarks of their owners, used here only to say what each
+package talks to.
 """
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -24,7 +26,26 @@ BRANDS = {
     "postgres": ("#4169E1", "#7f9cf5", None),
     "redis": ("#FF4438", "#ff6a5f", None),
     "mysql": ("#4479A1", "#6fa3c7", None),
+    "mongodb": ("#47A248", "#5cbf5d", None),
+    "kafka": ("#231F20", "#f2f3ee", None),
+    "amqp": ("#FF6600", "#ff7f2a", None),
+    "nats": ("#27AAE1", "#4dbdeb", None),
+    "mqtt": ("#660066", "#c07ac0", None),
+    "clickhouse": ("#161616", "#FFCC01", None),
+    "openai": ("#101010", "#f2f3ee", None),
+    "anthropic": ("#191919", "#f2f3ee", None),
+    "hf": ("#FF9D00", "#FFD21E", None),
+    "mcp": ("#101010", "#f2f3ee", None),
+    "otel": ("#425CC7", "#8397ea", None),
+    "s3": ("#569A31", "#74bd4d", None),
+    "jwt": ("#101010", "#f2f3ee", None),
+    "yaml": ("#CB171E", "#ee5359", None),
+    "markdown": ("#101010", "#f2f3ee", None),
+    "grpc": ("#244C5A", "#74cbca", None),
 }
+
+# (the strokes of drawn icons, on light and on dark)
+STROKES = {DARK_BRASS: BRASS, "#2f7a55": "#63b98c", "#24544a": "#74b8a8", "#8a4b2a": "#d9966e"}
 
 # the version each package's banner shows
 VERSIONS = {"postgres": "0.2.0", "redis": "0.2.0", "mysql": "0.2.0"}
@@ -65,6 +86,11 @@ def mark(x, y, h, t):
 
 def brand(name, x, y, size, t):
     color = BRANDS[name][1] if t["dark"] else BRANDS[name][0]
+    if name == "grpc":
+        # (a wide logo of many pieces)
+        body = open(os.path.join(HERE, "grpc-logo.part.svg")).read().strip()
+        return (f'<svg x="{x - 3}" y="{y - 3}" width="{size + 6}" height="{size + 6}" viewBox="-3 103 366 157">'
+                f'<g fill="{color}">{body}</g></svg>')
     return (f'<svg x="{x}" y="{y}" width="{size}" height="{size}" viewBox="0 0 24 24">'
             f'<path fill="{color}" d="{brand_path(name)}"/></svg>')
 
@@ -161,12 +187,16 @@ ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "mongodb",
                  "lease", "passkeys", "webhooks", "pdf", "xlsx", "auth", "session"]
 
 
-def package_glyph(pkg, x, y, size):
+def package_glyph(pkg, x, y, size, t):
     """The inside of a package's icon (icon-<pkg>.svg, from make_glyph_icons.py and
     icon()), without its own tile."""
     src = open(os.path.join(HERE, f"icon-{pkg}.svg")).read()
     body = src.split(">", 1)[1].rsplit("</svg>", 1)[0]
     lines = [l for l in body.strip().splitlines() if not l.startswith("<rect")]
+    if t["dark"]:
+        light, dark, _ = BRANDS.get(pkg, ("", "", None))
+        swaps = {light: dark} if light else STROKES
+        lines = [re.sub("#[0-9a-zA-Z]{6}", lambda m: swaps.get(m.group(), m.group()), l) for l in lines]
     return (f'<svg x="{x}" y="{y}" width="{size}" height="{size}" viewBox="0 0 64 64">'
             + "".join(lines) + "</svg>")
 
@@ -188,7 +218,7 @@ def root_banner(dark):
         x = x0 + (i % 7) * (s + gap)
         yy = y0 + (i // 7) * (s + gap)
         out.append(tile(x, yy, s, t))
-        out.append(package_glyph(pkg, x + 7, yy + 7, s - 14))
+        out.append(package_glyph(pkg, x + 7, yy + 7, s - 14, t))
     out.append('</svg>')
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
@@ -235,7 +265,7 @@ def examples_banner(dark):
                    f'fill="{t["muted"]}">{esc(what)}</text>')
         g = 30
         for k, pkg in enumerate(reversed(pkgs)):
-            out.append(package_glyph(pkg, x0 + rw - 14 - (k + 1) * (g + 2), yy + (rh - 9 - g) / 2, g))
+            out.append(package_glyph(pkg, x0 + rw - 14 - (k + 1) * (g + 2), yy + (rh - 9 - g) / 2, g, t))
     out.append('</svg>')
     write(f"banner-examples-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
@@ -328,8 +358,11 @@ MYSQL_LINUX = [
 ]
 
 if __name__ == "__main__":
+    for name in BRANDS:
+        icon(name)
     for dark in (False, True):
         root_banner(dark)
+        examples_banner(dark)
         package_banner("postgres", "PostgreSQL", ["PostgreSQL,", "in pure suraes."],
                        "No libpq, no OpenSSL. TLS 1.3, pools, migrations, COPY.", dark)
         package_banner("redis", "Redis", ["Redis,", "in pure suraes."],
@@ -342,6 +375,3 @@ if __name__ == "__main__":
               "Each row: suraes against the fastest of hiredis, redis-rs, go-redis, ioredis and redis-py.", REDIS_LINUX, dark)
         chart("postgres", "benchmark · linux · postgresql 17 · median of 3", ("The ", "fastest", " in every workload"),
               "Each row: suraes against the fastest of libpq, tokio-postgres, pgx, node-postgres and psycopg.", PG_LINUX, dark)
-    icon("postgres")
-    icon("mysql")
-    icon("redis")
