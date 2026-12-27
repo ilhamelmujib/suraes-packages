@@ -335,17 +335,12 @@ import pkg.ui
 
 const BASE = "http://127.0.0.1:8080"
 
-@export("suraes_ui_main")
-public unsafe fun uiMain() {{
+fun main() {{
     ui.window("Large", 420, 760)
     let nav = ui.emptyNavigator()
 {routes}
     let _ = nav.go("s0")
     ui.runNavigator(nav)
-}}
-
-fun main() {{
-    unsafe {{ uiMain() }}
 }}
 """)
     print(f"{count} screens, {lines} lines")

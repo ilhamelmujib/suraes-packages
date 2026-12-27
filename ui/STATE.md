@@ -65,7 +65,8 @@ value it is given and calls back with the next one; none keeps a state of its ow
 
 | Word | What it is | In code |
 |---|---|---|
-| **screen** | A function that returns a render function. One per file once they grow | `fun cartScreen(cart: Cart) -> () -> Node` |
+| **component** | A function that sets up its state and returns the closure that draws it (`Component` is that closure's type, `() -> Node`) | `fun counter() -> Component` |
+| **screen** | The component that fills the window. One per file once they grow | `fun cartScreen(cart: Cart) -> Component` |
 | **state** | A value that the screen shows and the user can change | `var isBusy = false` |
 | **shared object** | The values that more than one screen reads, in one class, made once and named for what it holds | `class Cart { items: [Item] … }` |
 | **signal** | One value that is handed on by itself, to a function that shows it and changes it | `signal(false)`, `Signal[Bool]` |
@@ -85,10 +86,10 @@ values, and a class to pass around.
 
 ```suraes
 import pkg.ui
-import pkg.ui.{Node, Column, Row, Text, PlainButton, Field}
+import pkg.ui.{Component, Column, Row, Text, PlainButton, Field}
 import rules.{Item, total, reduce}
 
-/// What more than one screen reads: made once in `uiMain`, handed to each screen.
+/// What more than one screen reads: made once in `main`, handed to each screen.
 class Cart {
     public items: [Item] = []
     public coupon: String = ""
@@ -99,7 +100,7 @@ fun couponValue(code: String) -> Result[Int, String] {
     if code == "WELCOME" { ok(500) } else { err("no such coupon") }
 }
 
-fun cartScreen(cart: Cart) -> () -> Node {
+fun cartScreen(cart: Cart) -> Component {
     var discount = 0
     var isBusy = false
     var problem = ""
@@ -132,14 +133,9 @@ fun cartScreen(cart: Cart) -> () -> Node {
     }
 }
 
-@export("suraes_ui_main")
-public unsafe fun uiMain() {
+fun main() {
     let cart = ui.kept(Cart(items=[Item(name="mug", cents=1200)]))
     ui.run(cartScreen(cart))
-}
-
-fun main() {
-    unsafe { uiMain() }
 }
 ```
 
@@ -265,7 +261,7 @@ fun reduce(s: SearchState, i: SearchIntent) -> (SearchState, [SearchEffect]) {
 }
 
 /// The screen. `find` waits for its answer, so it runs off the UI thread.
-fun searchScreen(work: Work, take find: (String) -> Result[[String], String]) -> () -> Node {
+fun searchScreen(work: Work, take find: (String) -> Result[[String], String]) -> Component {
     let store = ui.store(SearchState(), reduce, { e: SearchEffect, to ->
         when e {
             .waitForPause -> to.after("search", 0.4, .typingPaused)

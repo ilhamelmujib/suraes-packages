@@ -12,23 +12,23 @@ fields, lists, charts); the components give them a design.
 
 ```suraes
 import pkg.ui
-import pkg.ui.{Node, signal, Column, Button, Input, chooseTheme, currentTheme}
+import pkg.ui.{Component, Column, Button, Input, chooseTheme, currentTheme}
 
-fun app() -> () -> Node {
-    let email = signal("")
+fun app() -> Component {
+    var email = ""
     chooseTheme("harbor")
     return {
-        Column([
-            Input(email.get(), label="Email", hint="We never share it", keyboard=.email) { s -> email.set(s) },
-            Button("Create account", size=.lg, block=true) { create(email.get()) },
-            Button("Not now", style=.ghost, tone=.neutral, block=true) { skip() },
-        ], gap=16, padding=24, bg=currentTheme().page)
+        Column(gap=16, padding=24, bg=currentTheme().page) [
+            Input(email, label="Email", hint="We never share it", keyboard=.email) { s -> email = s }
+            Button("Create account", size=.lg, block=true) { create(email) }
+            Button("Not now", style=.ghost, tone=.neutral, block=true) { skip() }
+        ]
     }
 }
 ```
 
 Every part is a plain function that returns a `ui` Node. It keeps no state: the screen keeps
-values in signals, as in [ui/STATE.md](STATE.md), and a part shows the value it is given
+the values in variables, as in [ui/STATE.md](STATE.md), and a part shows the value it is given
 and calls back with the next one.
 
 **One module, and names like types.** `import pkg.ui.{Button, Alert}` (or `pkg.ui.*` for all of

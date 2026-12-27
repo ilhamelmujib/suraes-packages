@@ -45,9 +45,9 @@ notifications and Windows Hello answer "not available". See
 
 ```suraes
 import pkg.ui
-import pkg.ui.{Node, Button, Column, Row, Text, Field, ListView}
+import pkg.ui.{Component, Button, Column, Row, Text, Field, ListView}
 
-fun app() -> () -> Node {
+fun app() -> Component {
     var count = 0
     var draft = ""
     return {
@@ -63,16 +63,13 @@ fun app() -> () -> Node {
     }
 }
 
-// On iOS and Android an app is built as a library and the platform layer calls this;
-// on macOS `main` does.
-@export("suraes_ui_main")
-public unsafe fun uiMain() { ui.run(app()) }
-
-fun main() { unsafe { uiMain() } }
+fun main() {
+    ui.run(app())
+}
 ```
 
-A component sets up its state once (a `var` for each value) and returns a render function. After a tap, an
-edit or a scroll, the render function runs again; the tree is laid out, and only the parts
+A component sets up its state once (a `var` for each value) and returns the closure that draws it. After a tap, an
+edit or a scroll, that closure runs again; the tree is laid out, and only the parts
 that changed are painted.
 
 What a view is given after it is made is written after it, one step a line, in the order it
@@ -87,7 +84,7 @@ Icon(.heart, size=28)
 Column([photo, caption])
     .flex()
     .clip(radius=12)
-    .pressable(onTap=some({ open(p) }), shade=false)
+    .pressable(shade=false) { open(p) }
     .appear(from=.up, to=.fade)
 ```
 

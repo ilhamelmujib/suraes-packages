@@ -1,7 +1,7 @@
 # app: build and run a suraes UI app
 
 One command that turns a suraes UI project (a project that depends on the `ui` package and
-exports `suraes_ui_main`) into an iOS `.app`, an Android APK, a macOS `.app` or a desktop run. It is written
+has a `fun main()` that calls `ui.run`) into an iOS `.app`, an Android APK, a macOS `.app` or a desktop run. It is written
 in suraes and calls the platform's command-line tools (`xcrun`, `codesign`, `aapt2`,
 `zipalign`, `apksigner`, `adb`). It is meant to become a `suraes app` subcommand.
 

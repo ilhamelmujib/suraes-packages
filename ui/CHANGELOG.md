@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **An app needs only `fun main()`.** `fun main() { ui.run(counter()) }` starts it on every platform. The exported
+  `suraes_ui_main`, its `unsafe` and the second `main` that called it can go; an app that has them still works.
+  Phones need a suraes with `build --lib --entry`.
+- **`Component`** is the type of a part of the screen with a state of its own: `fun counter() -> Component {` for what was
+  `fun counter() -> () -> Node {`.
+- **A tap goes after the call.** `onTap` is the last parameter of `Pressable`, `.pressable` and `PlainChip` too, so
+  `card.pressable(radius=12) { open(p) }` and `ListItem("Profile") { open() }` say it without a name. Give
+  `onLongPress` and the others by name, as before.
+- **An empty box needs no list:** `Column(width=8, height=8, radius=4, bg="accent")`; also `Row` and `Stack`.
 - **A `CodeEditor` that types along.** A bracket or a quote brings the one that closes it: typing that one steps over it,
   deleting the first takes both, and with text selected they go round it (`code.closesPairs`). The other places of the
   word at the caret show (`code.showsTwins`), so do the steps of the indentation, and `code.setFound(code.find("word"))` shows
