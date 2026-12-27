@@ -17,6 +17,8 @@
   (`--json` for a program). `app dev`, `app ios dev`, `app android dev` and `app web run` take `--lines`: they say how it goes
   in lines that begin with `dev: `, and end the app when their stdin is closed. `app web run` takes the next free port when
   8080 is taken.
+- **The app runs on several devices at once.** `app dev`, `app ios dev` and `app android dev` work in a folder of their own for each
+  device, and `app devices` gives each emulator that is off a port of its own.
 - **An app needs only `fun main()`.** `fun main() { ui.run(counter()) }` starts it on every platform. The exported
   `suraes_ui_main`, its `unsafe` and the second `main` that called it can go; an app that has them still works.
   Phones need a suraes with `build --lib --entry`.

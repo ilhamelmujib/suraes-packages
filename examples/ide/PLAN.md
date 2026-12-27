@@ -33,8 +33,8 @@ simulator, an emulator and a phone, and the time each takes to start.
 
 **2. Reload that says how it goes.** Written on 27 December 2026. With `--lines` the tool says `starting`, `building`,
 `ready MS`, `broken "WHY"` and `at URL`, and ends the app when its stdin is closed. The status bar shows this by the device's
-name. A save with a mistake leaves the app as it was. *Left:* "Reload" and "Start Again", and tests while the app runs (one tool
-runs at a time).
+name. A save with a mistake leaves the app as it was. The tests of the project can
+run while the app does. *Left:* "Reload" and "Start Again".
 
 **3. The web.** The first step was written on 27 December 2026: `app web dev` builds the module at a save, and the page loads
 itself again at the screen it was on (its address says which). Tried in Chromium without a window. The module is made whole, as
@@ -42,8 +42,10 @@ wasm has no library to load beside it, but the compiler keeps the code of what d
 after an edit went from 5.0 to 1.7 seconds. Most of what is left is reading and checking the program. *Left:* the
 state, carried over as the native hosts do it, by the names of variables and the order of signals.
 
-**4. Several at once.** One build of the code goes to each device that runs, so a phone, a tablet and the browser show the same
-save. *Done when* two devices take one save.
+**4. Several at once.** Written on 27 December 2026. A button at the end of a device's row adds it to those that Run uses, and
+while the app runs, adding or taking away a device starts or ends it there. Each save goes to all of them. The *App* panel
+has what each says. Every device builds for itself, as most are different targets; two of one target share the kept code, if not the
+build. *Left:* a run on real devices: so far a script stood in for them in the tests.
 
 **5. An iPhone.** Install and launch with `devicectl`, and at a save build, install and start again on the screen it was on.
 This is not hot reload, and the IDE says so. It needs an Apple signing identity on the machine.
