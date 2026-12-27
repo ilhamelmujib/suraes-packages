@@ -1,0 +1,356 @@
+//! The client.
+
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.time
+import std.url
+import std.x509
+import answers.{Group, Hit, Info, Raw, RawFound, RawGroups, RawHit, Tally, either, groupsOf, hitsOf, numberId, pageOf, pagesOf, plain, textId}
+import errors
+import errors.{QdrantError}
+import filter.{Filter}
+import query
+import query.{Query}
+import values.{Distance, Field, Id, Point, Space}
+
+/// The most bytes of a request that `putAll` makes; a server takes 32 MB unless told otherwise.
+const LARGEST = 16_000_000
+
+/// A client for one server or cluster. Share one by all tasks of a program: it keeps its connections.
+public class Client {
+    let address: String
+    let headers: [String: String]
+    let http: http.Client
+    let retries: Int
+
+    /// Any request of the API, for what has no function here: the body of the answer.
+    ///
+    /// @param path with its query, such as `/collections/notes/snapshots?wait=true`
+    /// @param repeats whether it may be sent again when nobody knows if the first one arrived
+    public fun request(method: String, path: String, body: String = "", repeats: Bool = false) -> Result[String, QdrantError] {
+        var tried = 0
+        var chance = Rng()
+        loop {
+            let sent = if body.isEmpty { http.Body() } else { http.textBody(body, contentType: "application/json") }
+            var wait = 0.1 * Double(1 << tried.min(6)) * (0.5 + chance.next())
+            let problem = when self.http.send(method, self.address + path, body: sent, headers: self.headers) {
+                ok(r) -> {
+                    let text = r.text().mapErr { e -> QdrantError.answer("the answer is no text: {e.message()}") }?
+                    if r.status < 300 {
+                        return ok(text)
+                    }
+                    let e = errors.refused(r.status, text)
+                    // (429 means that nothing was done; after the others nobody knows)
+                    if !(r.status == 429 || repeats && r.status >= 502 && r.status <= 504) {
+                        return err(e)
+                    }
+                    if let some(s) = r.headers.get("retry-after") {
+                        wait = (s.parseDouble().ok() ?? wait).max(wait).min(60.0)
+                    }
+                    e
+                }
+                err(e) -> {
+                    let e = QdrantError.connect("{self.address}: {e.message()}")
+                    if !repeats {
+                        return err(e)
+                    }
+                    e
+                }
+            }
+            if tried >= self.retries {
+                return err(problem)
+            }
+            time.sleep(wait)
+            tried += 1
+        }
+    }
+
+    /// The version of the server.
+    public fun version() -> Result[String, QdrantError] {
+        let v = parsed(self.request("GET", "/", repeats: true)?)?
+        if v.get("title")?.asStr()?.contains("qdrant") != true {
+            return err(.answer("this is not Qdrant"))
+        }
+        v.get("version")?.asStr().orErr(.answer("the server gave no version"))
+    }
+
+    // ---------- collections ----------
+
+    /// Makes a collection for points with vectors of so many numbers, unless it is there already: right at the start of every program.
+    ///
+    /// @param size how many numbers the model gives. 0 with `spaces`
+    /// @param spaces several kinds of vectors for each point, by name: `["meaning": .dense(384), "words": .words]`
+    /// @param fields the fields to filter by, and their types: with an index, filters are fast
+    /// @param compact keep a quarter of the vectors' size in memory and the exact ones on disk: hardly less precise
+    /// @return whether it was made now; an error when the one that is there has vectors of another size
+    public fun create(collection: String, size: Int = 0, distance: Distance = .cosine, spaces: [String: Space] = [:], fields: [String: Field] = [:], compact: Bool = false) -> Result[Bool, QdrantError] {
+        if (size > 0) == !spaces.isEmpty {
+            return err(.invalid("a collection needs either a size or spaces"))
+        }
+        let disk = if compact { ",\"on_disk\":true" } else { "" }
+        let dense = { n: Int, d: Distance, more: String -> "\{\"size\":{n},\"distance\":\"{d.name()}\"{disk}{more}\}" }
+        var wanted: [String: Int] = [:]
+        var body = ""
+        if size > 0 {
+            wanted[""] = size
+            body = "\"vectors\":{dense(size, distance, "")}"
+        } else {
+            var full: [String] = []
+            var thin: [String] = []
+            for (name, s) in spaces {
+                let k = js.encode(name)
+                when s {
+                    .dense(n) -> {
+                        wanted[name] = n
+                        full.append("{k}:{dense(n, Distance.cosine, "")}")
+                    }
+                    .measured(n, d) -> {
+                        wanted[name] = n
+                        full.append("{k}:{dense(n, d, "")}")
+                    }
+                    .many(n) -> {
+                        wanted[name] = n
+                        full.append("{k}:{dense(n, Distance.cosine, ",\"multivector_config\":\{\"comparator\":\"max_sim\"\}")}")
+                    }
+                    .sparse -> thin.append("{k}:\{\}")
+                    .words -> thin.append("{k}:\{\"modifier\":\"idf\"\}")
+                }
+            }
+            body = "\"vectors\":\{{full.join(",")}\},\"sparse_vectors\":\{{thin.join(",")}\}"
+        }
+        if compact {
+            body += ",\"quantization_config\":\{\"scalar\":\{\"type\":\"int8\",\"quantile\":0.99,\"always_ram\":true\}\}"
+        }
+        let made = when self.request("PUT", at(collection)?, body: "\{{body}\}") {
+            ok(_) -> true
+            err(.server(409, _)) -> false
+            err(e) -> return err(e)
+        }
+        if !made {
+            let there = (self.info(collection)?).sizes
+            for (k, n) in wanted {
+                let m = there.get(k) ?? 0
+                if m != n {
+                    return err(.invalid("{collection} is there already, {if m == 0 { "without" } else { "with {m} numbers in" }} {if k.isEmpty { "its vectors" } else { k }}, not {n}"))
+                }
+            }
+        }
+        for (f, t) in fields {
+            self.index(collection, f, t)?
+        }
+        ok(made)
+    }
+
+    /// Makes an index for a field, so that filters by it are fast.
+    public fun index(collection: String, field: String, type: Field) -> Result[(), QdrantError] {
+        self.request("PUT", "{at(collection)?}/index?wait=true", body: "\{\"field_name\":{js.encode(field)},\"field_schema\":{type.json()}\}", repeats: true)?
+        ok(())
+    }
+
+    public fun has(collection: String) -> Result[Bool, QdrantError] =
+        ok((parsed(self.request("GET", "{at(collection)?}/exists", repeats: true)?)?).get("result")?.get("exists")?.asBool() ?? false)
+
+    /// The names of all collections.
+    public fun collections() -> Result[[String], QdrantError] {
+        let v = parsed(self.request("GET", "/collections", repeats: true)?)?
+        ok((v.get("result")?.get("collections")?.asList() ?? []).map { it.get("name")?.asStr() ?? "" })
+    }
+
+    public fun info(collection: String) -> Result[Info, QdrantError] {
+        let r = (parsed(self.request("GET", at(collection)?, repeats: true)?)?).get("result") ?? return err(.answer("the server told nothing about {collection}"))
+        var sizes: [String: Int] = [:]
+        let vectors = r.get("config")?.get("params")?.get("vectors") ?? js.Value.null
+        if let some(n) = vectors.get("size")?.asInt() {
+            sizes[""] = n
+        } else {
+            for (k, v) in vectors.asMap() ?? [:] {
+                sizes[k] = v.get("size")?.asInt() ?? 0
+            }
+        }
+        var fields: [String] = []
+        for (k, _) in r.get("payload_schema")?.asMap() ?? [:] {
+            fields.append(k)
+        }
+        ok(Info(points: r.get("points_count")?.asInt() ?? 0, isReady: r.get("status")?.asStr() == "green", sizes: sizes, fields: fields))
+    }
+
+    /// Deletes a collection with everything in it; false when there is none.
+    public fun drop(collection: String) -> Result[Bool, QdrantError] =
+        ok((parsed(self.request("DELETE", at(collection)?, repeats: true)?)?).get("result")?.asBool() ?? false)
+
+    /// Lets the name `alias` stand for `collection` from now on, and for no other, in one step: to fill a new collection and then change over.
+    public fun point(alias: String, collection: String) -> Result[(), QdrantError] {
+        let (a, c) = (js.encode(alias), js.encode(collection))
+        self.request("POST", "/collections/aliases", body: "\{\"actions\":[\{\"delete_alias\":\{\"alias_name\":{a}\}\},\{\"create_alias\":\{\"collection_name\":{c},\"alias_name\":{a}\}\}]\}", repeats: true)?
+        ok(())
+    }
+
+    // ---------- points ----------
+
+    /// Stores a point, over the one with the same id. Searches find it when this returns.
+    public fun put[T: Json](collection: String, point: Point[T]) -> Result[(), QdrantError] = self.putAll(collection, [point])
+
+    /// Stores many points, in requests of a size that the server likes. After an error some may be stored; all of it can be done again
+    /// without harm.
+    public fun putAll[T: Json](collection: String, points: [Point[T]]) -> Result[(), QdrantError] {
+        var waiting: [String] = []
+        var bytes = 0
+        for p in points {
+            let text = "\{\"id\":{p.id.json()},\"vector\":{p.vector.json()},\"payload\":{js.encode(p.doc)}\}"
+            let n = text.byteCount()
+            if !waiting.isEmpty && (waiting.count >= 1000 || bytes + n > LARGEST) {
+                self.store(collection, waiting)?
+                waiting = []
+                bytes = 0
+            }
+            waiting.append(text)
+            bytes += n
+        }
+        if waiting.isEmpty { ok(()) } else { self.store(collection, waiting) }
+    }
+
+    fun store(collection: String, points: [String]) -> Result[(), QdrantError] =
+        self.change_("PUT", "{at(collection)?}/points", "\"points\":[{points.join(",")}]")
+
+    /// (all of these may be done twice without harm)
+    fun change_(method: String, path: String, body: String) -> Result[(), QdrantError] {
+        let v = parsed(self.request(method, path + "?wait=true", body: "\{{body}\}", repeats: true)?)?
+        let state = v.get("result")?.get("status")?.asStr() ?? ""
+        if state == "completed" { ok(()) } else { err(.answer("the server took the change, but was not done with it in time ({state})")) }
+    }
+
+    /// What is stored under some ids, in no particular order. Those that are not there are left out.
+    public fun get[T: Json](collection: String, ids: [Id]) -> Result[[Hit[T]], QdrantError] {
+        let text = self.request("POST", "{at(collection)?}/points", body: "\{\"ids\":[{ids.map { it.json() }.join(",")}],\"with_payload\":true\}", repeats: true)?
+        either(text, 3, { r: Raw[[RawHit[T, Int]]] -> hitsOf(r.result, numberId) }, { r: Raw[[RawHit[T, String]]] -> hitsOf(r.result, textId) })
+    }
+
+    /// Deletes points; those that are not there do not matter.
+    public fun delete(collection: String, ids: [Id]) -> Result[(), QdrantError] =
+        self.change_("POST", "{at(collection)?}/points/delete", "\"points\":[{ids.map { it.json() }.join(",")}]")
+
+    /// Deletes all points that fit.
+    public fun deleteWhere(collection: String, filter: Filter) -> Result[(), QdrantError] =
+        self.change_("POST", "{at(collection)?}/points/delete", "\"filter\":\{\"must\":[{filter.json}]\}")
+
+    /// Changes some fields of what is stored: `changes` is a struct, or a map, with only those.
+    public fun change[C: Json](collection: String, ids: [Id], changes: C) -> Result[(), QdrantError] =
+        self.change_("POST", "{at(collection)?}/points/payload", "\"payload\":{js.encode(changes)},\"points\":[{ids.map { it.json() }.join(",")}]")
+
+    /// `change` for all points that fit.
+    public fun changeWhere[C: Json](collection: String, filter: Filter, changes: C) -> Result[(), QdrantError] =
+        self.change_("POST", "{at(collection)?}/points/payload", "\"payload\":{js.encode(changes)},\"filter\":\{\"must\":[{filter.json}]\}")
+
+    // ---------- searching ----------
+
+    /// Searches a collection.
+    ///
+    /// @param filter only points that fit
+    /// @param limit how many come back at most
+    /// @param offset how many are left out before them
+    /// @param least leave out what has a lower score (with `.euclid` and `.manhattan`: a higher one)
+    /// @param effort how many points the server keeps in view, 0: as it likes; more is slower and more exact
+    /// @param exact look at every point: slow, and never wrong
+    public fun search[T: Json](collection: String, query: Query, filter: Filter? = nil, limit: Int = 10, offset: Int = 0, least: Double? = nil, effort: Int = 0, exact: Bool = false) -> Result[[Hit[T]], QdrantError] {
+        let text = self.request("POST", "{at(collection)?}/points/query", body: asked(query, filter, limit, offset, least, effort, exact), repeats: true)?
+        either(text, 4, { r: Raw[RawFound[T, Int]] -> hitsOf(r.result.points, numberId) }, { r: Raw[RawFound[T, String]] -> hitsOf(r.result.points, textId) })
+    }
+
+    /// Several searches in one request; the answers come in the same order.
+    public fun searchAll[T: Json](collection: String, queries: [Query], filter: Filter? = nil, limit: Int = 10, least: Double? = nil, effort: Int = 0, exact: Bool = false) -> Result[[[Hit[T]]], QdrantError] {
+        let bodies = queries.map { asked(it, filter, limit, 0, least, effort, exact) }
+        let text = self.request("POST", "{at(collection)?}/points/query/batch", body: "\{\"searches\":[{bodies.join(",")}]\}", repeats: true)?
+        let out: [[Hit[T]]] = either(text, 5, { r: Raw[[RawFound[T, Int]]] -> pagesOf(r.result, numberId) }, { r: Raw[[RawFound[T, String]]] -> pagesOf(r.result, textId) })?
+        if out.count != queries.count {
+            return err(.answer("{queries.count} searches were asked, and {out.count} answered"))
+        }
+        ok(out)
+    }
+
+    /// Searches, and gives the best few for each value of a field: the best passages of each document, not ten of the same.
+    ///
+    /// @param by the field, a text or a whole number
+    /// @param limit how many groups
+    /// @param each how many hits in each
+    public fun searchGroups[T: Json](collection: String, query: Query, by: String, filter: Filter? = nil, limit: Int = 10, each: Int = 3, least: Double? = nil, effort: Int = 0, exact: Bool = false) -> Result[[Group[T]], QdrantError] {
+        let body = asked(query, filter, limit, 0, least, effort, exact)
+        let text = self.request("POST", "{at(collection)?}/points/query/groups", body: "\{\"group_by\":{js.encode(by)},\"group_size\":{each},{body[1:]}", repeats: true)?
+        either(text, 6, { r: Raw[RawGroups[T, Int]] -> groupsOf(r.result, numberId) }, { r: Raw[RawGroups[T, String]] -> groupsOf(r.result, textId) })
+    }
+
+    /// How many points there are, or how many fit.
+    public fun count(collection: String, filter: Filter? = nil) -> Result[Int, QdrantError] {
+        let v = parsed(self.request("POST", "{at(collection)?}/points/count", body: "\{\"exact\":true{only(filter)}\}", repeats: true)?)?
+        v.get("result")?.get("count")?.asInt().orErr(.answer("the server gave no count"))
+    }
+
+    /// The values of a field and how many points have each, the most frequent first. The field needs an index.
+    public fun tally(collection: String, field: String, filter: Filter? = nil, limit: Int = 10) -> Result[[Tally], QdrantError] {
+        let v = parsed(self.request("POST", "{at(collection)?}/facet", body: "\{\"key\":{js.encode(field)},\"limit\":{limit},\"exact\":true{only(filter)}\}", repeats: true)?)?
+        ok((v.get("result")?.get("hits")?.asList() ?? []).map { h -> Tally(value: plain(h.get("value") ?? js.Value.null), count: h.get("count")?.asInt() ?? 0) })
+    }
+
+    /// Goes through all points, or all that fit, in the order of their ids. Their scores are 0.
+    ///
+    /// @param page how many are fetched at once
+    /// @return how many there were
+    public fun each[T: Json](collection: String, filter: Filter? = nil, page: Int = 1000, body: (Hit[T]) -> Result[(), Error]) -> Result[Int, Error] {
+        var n = 0
+        var from = ""
+        loop {
+            let text = self.request("POST", "{at(collection)?}/points/scroll", body: "\{\"limit\":{page.max(1)},\"with_payload\":true{from}{only(filter)}\}", repeats: true)?
+            let (hits, after): ([Hit[T]], Id?) = either(text, 4, { r: Raw[RawFound[T, Int]] -> pageOf(r.result, numberId) }, { r: Raw[RawFound[T, String]] -> pageOf(r.result, textId) })?
+            for h in hits {
+                body(h)?
+                n += 1
+            }
+            let next = after ?? return ok(n)
+            from = ",\"offset\":{next.json()}"
+        }
+    }
+}
+
+fun at(collection: String) -> Result[String, QdrantError] =
+    if collection.isEmpty { err(.invalid("the name of a collection is not empty")) } else { ok("/collections/" + url.percentEncode(collection)) }
+
+fun only(filter: Filter?) -> String = filter.map { f -> ",\"filter\":\{\"must\":[{f.json}]\}" } ?? ""
+
+fun asked(q: Query, filter: Filter?, limit: Int, offset: Int, least: Double?, effort: Int, exact: Bool) -> String {
+    var s = "\{{query.written(q, filter)},\"limit\":{limit},\"with_payload\":true"
+    if offset > 0 {
+        s += ",\"offset\":{offset}"
+    }
+    if let some(x) = least {
+        s += ",\"score_threshold\":{js.encode(x)}"
+    }
+    if effort > 0 || exact {
+        s += ",\"params\":\{\"exact\":{exact}{if effort > 0 { ",\"hnsw_ef\":{effort}" } else { "" }}\}"
+    }
+    s + "\}"
+}
+
+fun parsed(text: String) -> Result[js.Value, QdrantError] = js.decode[js.Value](text).mapErr { e -> QdrantError.answer("the answer is no JSON: {e.message()}") }
+
+/// A client for the server at `address`. Nothing is sent yet: [Client.version] tells whether it is there.
+///
+/// @param address `http://localhost:6333`, or that of a cluster in Qdrant Cloud (`https://….cloud.qdrant.io:6333`)
+/// @param apiKey goes over the network readable with `http://`
+/// @param roots certificates to trust instead of the system's (`x509.parsePem`)
+/// @param timeout seconds for connecting, and for each read and write
+/// @param retries how often a request is sent again when the server is busy or away, if that can do no harm
+public fun connect(address: String = "http://localhost:6333", apiKey: String = "", roots: [x509.Cert] = [], timeout: Double = 60.0, retries: Int = 3) -> Result[Client, QdrantError] {
+    var a = address.trim()
+    while a.endsWith("/") {
+        a = a[:a.count - 1]
+    }
+    if !a.startsWith("http://") && !a.startsWith("https://") {
+        return err(.invalid("an address begins with http:// or https://, not {a}"))
+    }
+    var headers = ["Accept": "application/json"]
+    if !apiKey.isEmpty {
+        headers["api-key"] = apiKey
+    }
+    // (no redirects: they would take the key along)
+    ok(Client(address: a, headers: headers, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots), retries: retries.max(0)))
+}
