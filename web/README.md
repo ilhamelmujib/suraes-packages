@@ -81,7 +81,7 @@ The gaps in p99 and CPU are being worked on; these numbers will change with them
 ## Install
 
 ```sh
-suraes add web               # or web@0.6.1
+suraes add web               # or web@0.7.0
 ```
 
 web 0.5 needs Suraes 0.6. With Suraes 0.5, use web 0.3.0: `suraes add web@0.3.0`.
@@ -311,6 +311,20 @@ A unix socket path (`/run/app.sock`) is an address too, for a proxy in front. Se
 `app.maxBody` (10 MB; `413` when more is read), `app.maxHead` (64 KB; `431`), `app.idleTimeout`
 (60 s a connection may wait for its next request).
 
+### HTTPS
+
+```suraes
+import pkg.web.secure
+import std.tls
+
+app.over = secure.tls(tls.identity(fs.readText("server.pem")?)?)
+app.listen("0.0.0.0:443")
+```
+
+`server.pem` holds the certificates, the server's own first, and its P-256 key. On a local network, where
+no authority vouches for a device, `tls.selfSigned("printer")` makes both, and clients compare
+`identity.fingerprint()`. It speaks TLS 1.3 and needs suraes 0.7.
+
 ### Behind a proxy
 
 `req.ip()` is the address of the connection, which a client cannot fake. Behind a
@@ -349,8 +363,8 @@ Requests that arrive together on a connection (pipelining) are answered together
 - Tests without a socket: `app.handle(web.request("GET", "/notes?page=2"))` returns the
   response, through the middleware and the router.
 
-Not in yet: TLS (put the app behind a proxy such as Caddy or nginx, or a load
-balancer), HTTP/2. WebSocket is in
+Not in yet: HTTP/2, and TLS 1.2 and WebSockets over TLS (put the app behind a proxy such as Caddy or
+nginx, or a load balancer). WebSocket is in
 [websocket](../websocket/).
 
 ## Requirements

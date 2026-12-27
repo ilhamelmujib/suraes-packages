@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- **HTTPS without a proxy** (needs suraes 0.7): `app.over = secure.tls(identity)` with `import pkg.web.secure`. TLS 1.3, with a
+  certificate from a PEM file or one made on the spot for a local network. A server that does not import it stays as small
+  as it was.
+
 ## 0.6.1
 
 - **Memory no longer grows on a connection that stays open.** Values that were overwritten while a
