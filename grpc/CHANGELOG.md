@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+- `connect(tlsConfig:)` keeps all of what it is given: the client's certificate (`identity`) and the `fingerprint` were
+  left out, so a server that asks for a certificate refused the connection.
+- The name in the certificate is checked right for an IPv6 address.
+
 ## 0.2.1
 
 - `connect(maxMessage:)` and `clientOn(maxMessage:)`: the largest message that a client accepts, for servers that answer
