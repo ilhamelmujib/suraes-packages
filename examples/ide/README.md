@@ -164,6 +164,17 @@ the rest works.
   beside each line stand the values it gave (`sum = 2, 6, 12 … 72`), what a function was given, how often a line ran, and where it
   panicked. It is for programs with a `main` that end soon: a run is ended after 10,000 lines or 5 seconds. It is off until
   it is turned on for a file, as the program really runs, with all that it does.
+- **Shows the colours in the text**: a thin bar of its colour stands under every `#rgb`, `#rrggbb` or `#rrggbbaa`, in the strings of `.sur`
+  files and anywhere in CSS, SVG, JSON, TOML, Markdown and HTML. A press on it opens a card with a square of saturation and brightness, strips of hue
+  and opacity, the hex, and the colours the project already uses. It writes into the text as you move, as one step to undo; Escape
+  brings the old colour back.
+- **Has a page of packages** (Control-Shift-I): what suraes.toml depends on, and whether a newer version is released; and all packages there
+  are, to add with a press. It reads the same list as `suraes add`. A package shows its README when its source is on the computer.
+- **Shows GitHub** (Option-Shift-Command-G), through your own `gh`: the open pull requests with their checks and files, the last 30 runs with
+  the failed part of the log, whose places can be pressed, and the open issues. It only reads; *Check Out* takes the branch of a pull request when
+  nothing is uncommitted. The status bar has the newest run of the branch, asked for at most once a minute while the window is in front.
+- **Shows data as tables**: a CSV or TSV file beside its text (Shift-Command-V), sorted by a press on a column and narrowed by words, without a change
+  to the file; and SQLite files with their tables, 200 rows at a time and more as you scroll, and a `SELECT` of your own. They are only read.
 - **Themes to choose from** (Option-Command-T): its own, six more that come with it, by day and by night, and those of extensions. The whole
   IDE wears each as you move through the list; Return keeps it, and Escape brings back the one before.
 - **Draws the map of the project** (Control-Shift-K): every module as a card with its lines, coloured by folder, from `main` at the top down to
