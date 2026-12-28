@@ -23,7 +23,8 @@ the rest works.
   changed it too: nothing of either is written over without your word. Command-S also tidies the file up
   (`suraes fmt`).
 - **Keeps versions of each file** (Shift-Command-H), as it saves by itself: one for each minute you worked on it, and what was
-  there before another program wrote it, or before changes were discarded. Pick one to see what changed since, and restore it.
+  there before another program wrote it, or before changes were discarded. Pick one to see what changed since, and restore
+  all of it or only the part the caret is in. *Deleted Files…* in the File menu brings back a file that is gone, also one of a deleted folder.
   They are in `~/Library/Application Support/Surinity/versions`, for this user only: the last 200 of a file, until 30
   days after its last change. Files that hold secrets (`.env`, keys) and those over 2 MB are not copied.
 - **Shows the app beside its code** (Option-Command-P, for a project that uses [ui](../../ui)): it runs, on a phone's
