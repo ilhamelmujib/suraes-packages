@@ -1,0 +1,1082 @@
+//! Files that are written: pages, row groups and the footer.
+
+import bits
+import chunk.{bitsFor}
+import errors.{ParquetError}
+import lz4
+import raw
+import raw.{bytesAt, grow, ld8, ld32, ld64, st8, st32, st64}
+import schema.{Kind, Unit, Store, INT32, INT64, FLOAT, DOUBLE, BYTES, FIXED, BOOLEAN}
+import shred.{Sink, Spec, Filled, Field, Form, Planner, Shredder}
+import snappy
+import thrift
+import std.compress
+import std.file as files
+import std.fs
+import std.json
+import pkg.zstd
+
+/// How the pages of a file are compressed.
+@derive(Eq)
+public enum Compression {
+    /// Small files that are read fast. Every current reader knows it.
+    zstd
+    /// What the oldest readers know too.
+    snappy
+    gzip
+    lz4
+    none
+
+    internal fun code() -> Int = when self {
+        .none -> 0
+        .snappy -> 1
+        .gzip -> 2
+        .zstd -> 6
+        .lz4 -> 7
+    }
+}
+
+/// How a file is written.
+public struct Options {
+    public compression: Compression = .zstd
+    /// How hard Zstandard and gzip try.
+    public level: Int = 1
+    /// Rows are kept together in groups of this many; a reader leaves out whole groups.
+    public rowsPerGroup: Int = 122880
+    /// What a column is, where the type of the field does not say it: `["at": .timestamp(.micros, utc: true)]`.
+    public kinds: [String: Kind] = [:]
+    /// Notes for whoever reads the file.
+    public notes: [String: String] = [:]
+    /// Whole numbers that a dictionary does not help are written as differences: much smaller
+    /// when they grow evenly, but readers from before 2023 may not know it.
+    public differences: Bool = false
+}
+
+/// Pages hold about this many bytes, and no more values than this.
+const PAGE = 1 << 20
+const PAGE_VALUES = 1 << 17
+/// A dictionary that grows beyond this is not worth it.
+const DICT_BYTES = 1 << 20
+const DICT_ENTRIES = 1 << 16
+/// Longer texts are not written down as the least or the greatest.
+const BOUND = 128
+
+/// A column of a row group, ready for the file.
+internal struct Packed {
+    bytes: [UInt8]
+    dictAt: Int = -1
+    dataAt: Int = 0
+    rawSize: Int = 0
+    values: Int
+    nulls: Int
+    encodings: [Int]
+    least: [UInt8]? = nil
+    most: [UInt8]? = nil
+    size: Int = 0
+}
+
+class Packer {
+    let s: Filled
+    let o: Options
+    out: [UInt8] = []
+    rawSize: Int = 0
+    page: [UInt8] = []
+    squeezed: [UInt8] = []
+    zstandard: zstd.Compressor
+    table: lz4.Table = lz4.Table()
+
+    static fun pack(s: Filled, o: Options) -> Packed {
+        let p = Packer(s: s, o: o, zstandard: zstd.Compressor(level: o.level))
+        p.go()
+    }
+
+    fun go() -> Packed {
+        let n = if s.maxDef > 0 { s.defs.count } else { s.values }
+        let dict = Dictionary.of(s)
+        var dictAt = -1
+        let encoding = if dict != nil { 8 } else if o.differences && s.store == .ints && s.type != BOOLEAN { 5 } else { 0 }
+        if let some(d) = dict {
+            dictAt = 0
+            page.truncate(0)
+            plain(d.values, 0, d.values.values)
+            let h = thrift.Writer()
+            compressPage()
+            h.begin()
+            h.int(1, 2)
+            h.int(2, page.count)
+            h.int(3, squeezed.count)
+            h.open(7)
+            h.int(1, d.values.values)
+            h.int(2, 0)
+            h.finish()
+            h.finish()
+            emit(h.b)
+        }
+        let dataAt = out.count
+        var i = 0
+        var v = 0
+        // (a column without any row is not written at all)
+        while i < n {
+            let (to, vTo) = pageEnd(i, v, n, dict != nil)
+            dataPage(i, to, v, vTo, dict, encoding)
+            i = to
+            v = vTo
+        }
+        let (least, most) = bounds()
+        Packed(bytes: out, dictAt: dictAt, dataAt: dataAt, rawSize: rawSize, values: n, nulls: n - s.values, encodings: if dict != nil { [0, 3, 8] } else { [encoding, 3] }, least: least, most: most)
+    }
+
+    /// Where the page that starts at entry `i` and value `v` ends: at the start of a row.
+    fun pageEnd(i: Int, v: Int, n: Int, small: Bool) -> (Int, Int) {
+        var to = i
+        var vTo = v
+        let texts = s.store == .texts || s.store == .blobs
+        var size = 0
+        while to < n {
+            if to > i && (to - i >= PAGE_VALUES || size >= PAGE) && (s.maxRep == 0 || s.reps[to] == 0) {
+                break
+            }
+            if s.maxDef == 0 || Int(s.defs[to]) == s.maxDef {
+                if !small {
+                    size += if texts { s.ends[vTo] - (if vTo == 0 { 0 } else { s.ends[vTo - 1] }) + 4 } else { 8 }
+                }
+                vTo += 1
+            }
+            to += 1
+        }
+        (to, vTo)
+    }
+
+    fun dataPage(i: Int, to: Int, v: Int, vTo: Int, dict: Dictionary?, encoding: Int) {
+        page.truncate(0)
+        if s.maxRep > 0 {
+            levels(s.reps, i, to, s.maxRep)
+        }
+        if s.maxDef > 0 {
+            levels(s.defs, i, to, s.maxDef)
+        }
+        if let some(d) = dict {
+            let width = bitsFor(d.values.values - 1).max(1)
+            page.append(UInt8(width))
+            bits.pack(&page, d.codes, v, vTo, width)
+        } else if encoding == 5 {
+            bits.putDeltas(&page, s.ints, v, vTo, s.type == INT32)
+        } else {
+            plain(s, v, vTo)
+        }
+        compressPage()
+        let h = thrift.Writer()
+        h.begin()
+        h.int(1, 0)
+        h.int(2, page.count)
+        h.int(3, squeezed.count)
+        h.open(5)
+        h.int(1, to - i)
+        h.int(2, encoding)
+        h.int(3, 3)
+        h.int(4, 3)
+        h.finish()
+        h.finish()
+        emit(h.b)
+    }
+
+    fun levels(l: [UInt8], from: Int, to: Int, top: Int) {
+        let at = page.count
+        page.addAll([0, 0, 0, 0])
+        let words = l[from:to].map { Int(it) }
+        bits.pack(&page, words, 0, words.count, bitsFor(top))
+        let n = page.count - at - 4
+        for k in 0..<4 {
+            page[at + k] = UInt8((n >> (8 * k)) & 255)
+        }
+    }
+
+    fun emit(header: [UInt8]) {
+        out.addAll(header)
+        out.addAll(squeezed)
+        rawSize += header.count + page.count
+    }
+
+    fun compressPage() {
+        squeezed.truncate(0)
+        when o.compression {
+            .none -> squeezed.addAll(page)
+            .snappy -> snappy.compress(page, &squeezed)
+            .gzip -> {
+                squeezed = compress.gzip(page, level: o.level)
+            }
+            .zstd -> zstandard.compressTo(page, 0, page.count, &squeezed)
+            .lz4 -> {
+                lz4.compress(page, 0, page.count, &squeezed, &table)
+            }
+        }
+    }
+
+    /// Values `from..<to` of `s`, one after another.
+    fun plain(s: Filled, from: Int, to: Int) {
+        let n = to - from
+        if n == 0 {
+            return
+        }
+        let base = page.count
+        when s.store {
+            .ints -> {
+                if s.type == BOOLEAN {
+                    let d = grow(&page, (n + 7) >> 3) + base
+                    unsafe {
+                        for i in 0..<n {
+                            if s.ints[from + i] != 0 {
+                                st8(d + (i >> 3), ld8(d + (i >> 3)) | (1 << (i & 7)))
+                            }
+                        }
+                    }
+                } else if s.type == INT32 {
+                    let d = grow(&page, 4 * n) + base
+                    unsafe {
+                        let a = raw.wordsAt(s.ints) + 8 * from
+                        for i in 0..<n {
+                            st32(d + 4 * i, ld64(a + 8 * i))
+                        }
+                    }
+                } else {
+                    let d = grow(&page, 8 * n) + base
+                    unsafe { raw.copy(d, raw.wordsAt(s.ints) + 8 * from, 8 * n) }
+                }
+            }
+            .doubles -> {
+                if s.type == FLOAT {
+                    let d = grow(&page, 4 * n) + base
+                    unsafe {
+                        for i in 0..<n {
+                            raw.stf32(d + 4 * i, s.doubles[from + i])
+                        }
+                    }
+                } else {
+                    let d = grow(&page, 8 * n) + base
+                    unsafe { raw.copy(d, raw.doublesAt(s.doubles) + 8 * from, 8 * n) }
+                }
+            }
+            else -> {
+                let start = if from == 0 { 0 } else { s.ends[from - 1] }
+                let size = s.ends[to - 1] - start
+                if s.type == FIXED {
+                    page.addAll(s.data[start:start + size])
+                    return
+                }
+                let d0 = grow(&page, size + 4 * n + 32) + base
+                let a = unsafe { bytesAt(s.data) }
+                var d = d0
+                var p = start
+                unsafe {
+                    for i in from..<to {
+                        let k = s.ends[i] - p
+                        st32(d, k)
+                        raw.copy(d + 4, a + p, k)
+                        d += 4 + k
+                        p += k
+                    }
+                }
+                page.truncate(base + d - d0)
+            }
+        }
+    }
+
+    /// The least and the greatest value, as a reader compares them.
+    fun bounds() -> ([UInt8]?, [UInt8]?) {
+        let n = s.values
+        if n == 0 || s.kind == .uuid || s.kind == .bytes {
+            return (nil, nil)
+        }
+        when s.store {
+            .ints -> {
+                var lo = s.ints[0]
+                var hi = lo
+                if let .int(bits, signed) = s.kind {
+                    if bits == 64 && !signed {
+                        return (nil, nil)
+                    }
+                }
+                for x in s.ints {
+                    lo = lo.min(x)
+                    hi = hi.max(x)
+                }
+                let w = if s.type == BOOLEAN { 1 } else if s.type == INT32 { 4 } else { 8 }
+                (little(lo, w), little(hi, w))
+            }
+            .doubles -> {
+                var lo = 1.0 / 0.0
+                var hi = -1.0 / 0.0
+                for x in s.doubles {
+                    // what is not a number is not said to be the least; as the format asks
+                    if x < lo {
+                        lo = x
+                    }
+                    if x > hi {
+                        hi = x
+                    }
+                }
+                if lo > hi {
+                    return (nil, nil)
+                }
+                // zero has two forms, and a reader may tell them apart
+                lo = if lo == 0.0 { -0.0 } else { lo }
+                hi = if hi == 0.0 { 0.0 } else { hi }
+                if s.type == FLOAT { (little(Float(lo).toBits(), 4), little(Float(hi).toBits(), 4)) } else { (little(lo.toBits(), 8), little(hi.toBits(), 8)) }
+            }
+            else -> {
+                let a = unsafe { bytesAt(s.data) }
+                var lo = (0, s.ends[0])
+                var hi = lo
+                var p = s.ends[0]
+                if a != 0 {
+                    for i in 1..<n {
+                        let e = s.ends[i]
+                        unsafe {
+                            if order(a + p, e - p, a + lo.0, lo.1 - lo.0) < 0 {
+                                lo = (p, e)
+                            } else if order(a + p, e - p, a + hi.0, hi.1 - hi.0) > 0 {
+                                hi = (p, e)
+                            }
+                        }
+                        p = e
+                    }
+                }
+                if lo.1 - lo.0 > BOUND || hi.1 - hi.0 > BOUND {
+                    return (nil, nil)
+                }
+                (s.data[lo.0:lo.1], s.data[hi.0:hi.1])
+            }
+        }
+    }
+}
+
+unsafe fun order(a: Int, n: Int, b: Int, m: Int) -> Int {
+    let k = n.min(m)
+    for i in 0..<k {
+        let x = ld8(a + i) - ld8(b + i)
+        if x != 0 {
+            return x
+        }
+    }
+    n - m
+}
+
+fun little(v: Int, w: Int) -> [UInt8] = [UInt8((v >> (8 * k)) & 255) for k in 0..<w]
+
+/// The values of a column that differ, and which of them each value is.
+class Dictionary {
+    let values: Filled
+    codes: [Int]
+
+    /// Nil when there are too many.
+    static fun of(s: Filled) -> Dictionary? {
+        let n = s.values
+        if n < 2 || s.type == BOOLEAN {
+            return nil
+        }
+        // a dictionary must save more than it takes
+        let most = (n / 2).min(DICT_ENTRIES)
+        var size = 64
+        while size < 2 * most + 2 {
+            size *= 2
+        }
+        let table = List.filled(size, -1)
+        let codes = List.filled(n, 0)
+        let d = Sink(spec: s.spec)
+        let tb = unsafe { raw.wordsAt(table) }
+        let cb = unsafe { raw.wordsAt(codes) }
+        let done = if s.store == .texts || s.store == .blobs { Dictionary.ofBytes(s, d, tb, size - 1, cb, most) } else { Dictionary.ofWords(s, d, tb, size - 1, cb, most) }
+        // the addresses are used up to here
+        if !done || table.count == 0 {
+            return nil
+        }
+        Dictionary(values: d.filled(), codes: codes)
+    }
+
+    static fun ofWords(s: Filled, d: Sink, tb: Int, mask: Int, cb: Int, most: Int) -> Bool {
+        let isInt = s.store == .ints
+        let n = s.values
+        let a = unsafe { if isInt { raw.wordsAt(s.ints) } else { raw.doublesAt(s.doubles) } }
+        let seen = List.filled(most + 1, 0)
+        let sb = unsafe { raw.wordsAt(seen) }
+        var count = 0
+        unsafe {
+            for i in 0..<n {
+                let x = ld64(a + 8 * i)
+                var h = x.wrappingMul(-7046029254386353131).shr_u(32) & mask
+                loop {
+                    let c = ld64(tb + 8 * h)
+                    if c < 0 {
+                        if count >= most {
+                            return false
+                        }
+                        st64(tb + 8 * h, count)
+                        st64(sb + 8 * count, x)
+                        st64(cb + 8 * i, count)
+                        count += 1
+                        break
+                    }
+                    if ld64(sb + 8 * c) == x {
+                        st64(cb + 8 * i, c)
+                        break
+                    }
+                    h = (h + 1) & mask
+                }
+            }
+        }
+        if isInt {
+            d.ints = seen[0:count]
+        } else {
+            let to = raw.growDoubles(&d.doubles, count)
+            unsafe { raw.copy(to, sb, 8 * count) }
+        }
+        seen.count > 0
+    }
+
+    static fun ofBytes(s: Filled, d: Sink, tb: Int, mask: Int, cb: Int, most: Int) -> Bool {
+        let n = s.values
+        // an empty text has no bytes to take an address of
+        let a = unsafe { bytesAt(s.data) }
+        let starts = List.filled(most + 1, 0)
+        let lens = List.filled(most + 1, 0)
+        var count = 0
+        var size = 0
+        var p = 0
+        unsafe {
+            let eb = raw.wordsAt(s.ends)
+            let sb = raw.wordsAt(starts)
+            let lb = raw.wordsAt(lens)
+            for i in 0..<n {
+                let e = ld64(eb + 8 * i)
+                let k = e - p
+                var h = hashOf(a + p, k) & mask
+                loop {
+                    let c = ld64(tb + 8 * h)
+                    if c < 0 {
+                        size += k
+                        if count >= most || size > DICT_BYTES {
+                            return false
+                        }
+                        st64(tb + 8 * h, count)
+                        st64(sb + 8 * count, p)
+                        st64(lb + 8 * count, k)
+                        st64(cb + 8 * i, count)
+                        count += 1
+                        break
+                    }
+                    if ld64(lb + 8 * c) == k && equal(a + ld64(sb + 8 * c), a + p, k) {
+                        st64(cb + 8 * i, c)
+                        break
+                    }
+                    h = (h + 1) & mask
+                }
+                p = e
+            }
+        }
+        for c in 0..<count {
+            d.data.addAll(s.data[starts[c]:starts[c] + lens[c]])
+            d.ends.append(d.data.count)
+        }
+        true
+    }
+}
+
+unsafe fun hashOf(a: Int, n: Int) -> Int {
+    var h = n.wrappingMul(-7046029254386353131)
+    var i = 0
+    while i + 8 <= n {
+        h = (h ^ ld64(a + i)).wrappingMul(-7046029254386353131)
+        h = h ^ h.shr_u(32)
+        i += 8
+    }
+    if i < n {
+        var w = 0
+        while i < n {
+            w = (w << 8) | ld8(a + i)
+            i += 1
+        }
+        h = (h ^ w).wrappingMul(-7046029254386353131)
+    }
+    // the highest bits know of every byte: bring them down, and mix once more
+    h = (h ^ h.shr_u(32)).wrappingMul(-7046029254386353131)
+    h ^ h.shr_u(32)
+}
+
+unsafe fun equal(a: Int, b: Int, n: Int) -> Bool {
+    var i = 0
+    while i + 8 <= n {
+        if ld64(a + i) != ld64(b + i) {
+            return false
+        }
+        i += 8
+    }
+    while i < n {
+        if ld8(a + i) != ld8(b + i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// What the footer says about a row group.
+struct Written {
+    rows: Int
+    start: Int
+    columns: [Packed]
+}
+
+/// Puts row groups into a file, or into memory.
+internal class Output {
+    root: Field
+    internal specs: [Spec]
+    let options: Options
+    file: files.File? = nil
+    path: String = ""
+    part: String = ""
+    bytes: [UInt8] = []
+    at: Int = 0
+    groups: [Written] = []
+
+    /// Starts a file; it has its name only when it is complete.
+    internal static fun open(path: String, root: Field, specs: [Spec], options: Options) fails ParquetError -> Output {
+        let o = Output(root: root, specs: specs, options: options)
+        if path != "" {
+            o.path = path
+            o.part = path + ".part"
+            fs.remove(o.part).unwrapOr(())
+            let f = files.File.open(o.part, create: true) else { e ->
+                return err(.io("{path}: {e.message()}"))
+            }
+            o.file = f
+        }
+        o.put([80, 65, 82, 49])?
+        ok(o)
+    }
+
+    fun put(b: [UInt8]) fails ParquetError {
+        if let some(f) = file {
+            f.writeAt(at, b).mapErr { e -> ParquetError.io("{path}: {e.message()}") }?
+        } else {
+            bytes.addAll(b)
+        }
+        at += b.count
+        ok(())
+    }
+
+    /// Writes a row group: its columns, in their order.
+    internal fun group(packed: [Packed], rows: Int) fails ParquetError {
+        let start = at
+        var columns: [Packed] = []
+        for p in packed {
+            var c = p
+            c.dataAt += at
+            if c.dictAt >= 0 {
+                c.dictAt = at
+            }
+            c.size = p.bytes.count
+            c.bytes = []
+            put(p.bytes)?
+            columns.append(c)
+        }
+        groups.append(Written(rows: rows, start: start, columns: columns))
+        ok(())
+    }
+
+    /// Writes the footer, and gives the file its name.
+    internal fun finish() fails ParquetError -> [UInt8] {
+        let f = footer()
+        put(f)?
+        put([UInt8((f.count >> (8 * k)) & 255) for k in 0..<4] + [80, 65, 82, 49])?
+        if let some(f) = file {
+            f.sync().mapErr { e -> ParquetError.io("{path}: {e.message()}") }?
+            f.close()
+            file = nil
+            fs.rename(part, path).mapErr { e -> ParquetError.io("{path}: {e.message()}") }?
+        }
+        ok(bytes)
+    }
+
+    /// Leaves nothing behind of a file that is not complete.
+    internal fun giveUp() {
+        if let some(f) = file {
+            f.close()
+            file = nil
+            fs.remove(part).unwrapOr(())
+        }
+    }
+
+    fun footer() -> [UInt8] {
+        let w = thrift.Writer()
+        var lines = thrift.Writer()
+        var count = 1
+        lines.begin()
+        lines.text(4, "schema")
+        if let .group(kids) = root.form {
+            lines.int(5, kids.count)
+            lines.finish()
+            for k in kids {
+                count += line(lines, k, 0)
+            }
+        }
+        w.begin()
+        w.int(1, 2)
+        w.list(2, count, 12)
+        w.b.addAll(lines.b)
+        w.int(3, groups.map { it.rows }.sum(), wide: true)
+        w.list(4, groups.count, 12)
+        for g in groups {
+            groupLines(w, g)
+        }
+        if options.notes.count > 0 {
+            w.list(5, options.notes.count, 12)
+            for (k, v) in options.notes {
+                w.begin()
+                w.text(1, k)
+                w.text(2, v)
+                w.finish()
+            }
+        }
+        w.text(6, "parquet for Suraes version 0.1.0")
+        // the least and the greatest are by the order of the type
+        w.list(7, specs.count, 12)
+        for _ in specs {
+            w.begin()
+            w.open(1)
+            w.finish()
+            w.finish()
+        }
+        w.finish()
+        w.b
+    }
+
+    fun groupLines(w: thrift.Writer, g: Written) {
+        w.begin()
+        w.list(1, g.columns.count, 12)
+        var size = 0
+        for i in 0..<g.columns.count {
+            let c = g.columns[i]
+            let s = specs[i]
+            size += c.rawSize
+            w.begin()
+            w.int(2, 0, wide: true)
+            w.open(3)
+            w.int(1, s.type)
+            w.list(2, c.encodings.count, 5)
+            for e in c.encodings {
+                w.item(e)
+            }
+            w.list(3, s.path.count, 8)
+            for p in s.path {
+                w.textItem(p)
+            }
+            w.int(4, options.compression.code())
+            w.int(5, c.values, wide: true)
+            w.int(6, c.rawSize, wide: true)
+            w.int(7, c.size, wide: true)
+            w.int(9, c.dataAt, wide: true)
+            if c.dictAt >= 0 {
+                w.int(11, c.dictAt, wide: true)
+            }
+            w.open(12)
+            w.int(3, c.nulls, wide: true)
+            if let some(b) = c.most {
+                w.bytes(5, b)
+            }
+            if let some(b) = c.least {
+                w.bytes(6, b)
+            }
+            w.finish()
+            w.finish()
+            w.finish()
+        }
+        w.int(2, size, wide: true)
+        w.int(3, g.rows, wide: true)
+        w.finish()
+    }
+
+    /// The lines of a field and what is in it; returns how many.
+    fun line(w: thrift.Writer, f: Field, repeat0: Int) -> Int {
+        let repetition = if repeat0 == 2 { 2 } else if f.optional { 1 } else { 0 }
+        when f.form {
+            .leaf(k) -> {
+                let s = specs[k]
+                w.begin()
+                w.int(1, s.type)
+                if s.width > 0 {
+                    w.int(2, s.width)
+                }
+                w.int(3, repetition)
+                w.text(4, f.name)
+                kindLines(w, s.kind, s.isJson)
+                w.finish()
+                1
+            }
+            .group(kids) -> {
+                w.begin()
+                w.int(3, repetition)
+                w.text(4, f.name)
+                w.int(5, kids.count)
+                w.finish()
+                var n = 1
+                for k in kids {
+                    n += line(w, k, 0)
+                }
+                n
+            }
+            .list(item) -> {
+                nest(w, f.name, repetition, 3, 3, "list", 1)
+                2 + line(w, item, 0)
+            }
+            .map(key, item) -> {
+                nest(w, f.name, repetition, 1, 2, "key_value", 2)
+                let n = line(w, key, 0)
+                2 + n + line(w, item, 0)
+            }
+        }
+    }
+
+    fun nest(w: thrift.Writer, name: String, repetition: Int, converted: Int, logical: Int, inner: String, kids: Int) {
+        w.begin()
+        w.int(3, repetition)
+        w.text(4, name)
+        w.int(5, 1)
+        w.int(6, converted)
+        w.open(10)
+        w.open(logical)
+        w.finish()
+        w.finish()
+        w.finish()
+        w.begin()
+        w.int(3, 2)
+        w.text(4, inner)
+        w.int(5, kids)
+        w.finish()
+    }
+
+    /// What the values are: in the old words and in the new ones.
+    fun kindLines(w: thrift.Writer, kind: Kind, isJson: Bool) {
+        when kind {
+            .text -> {
+                w.int(6, if isJson { 19 } else { 0 })
+                w.open(10)
+                w.open(if isJson { 12 } else { 1 })
+                w.finish()
+                w.finish()
+            }
+            .date -> {
+                w.int(6, 6)
+                w.open(10)
+                w.open(6)
+                w.finish()
+                w.finish()
+            }
+            .uuid -> {
+                w.open(10)
+                w.open(14)
+                w.finish()
+                w.finish()
+            }
+            .decimal(precision, scale) -> {
+                w.int(6, 5)
+                w.int(7, scale)
+                w.int(8, precision)
+                w.open(10)
+                w.open(5)
+                w.int(1, scale)
+                w.int(2, precision)
+                w.finish()
+                w.finish()
+            }
+            .time(unit) -> {
+                if unit != .nanos {
+                    w.int(6, if unit == .millis { 7 } else { 8 })
+                }
+                clock(w, 7, unit, true)
+            }
+            .timestamp(unit, utc) -> {
+                if unit != .nanos && utc {
+                    w.int(6, if unit == .millis { 9 } else { 10 })
+                }
+                clock(w, 8, unit, utc)
+            }
+            .int(bits, signed) -> {
+                if bits < 32 || !signed {
+                    let place = if bits == 8 { 0 } else if bits == 16 { 1 } else if bits == 32 { 2 } else { 3 }
+                    w.int(6, if signed { 15 } else { 11 } + place)
+                    w.open(10)
+                    w.open(10)
+                    w.byte(1, bits)
+                    w.flag(2, signed)
+                    w.finish()
+                    w.finish()
+                }
+            }
+            else -> ()
+        }
+    }
+
+    fun clock(w: thrift.Writer, id: Int, unit: Unit, utc: Bool) {
+        w.open(10)
+        w.open(id)
+        w.flag(1, utc)
+        w.open(2)
+        w.open(when unit {
+            .millis -> 1
+            .micros -> 2
+            .nanos -> 3
+        })
+        w.finish()
+        w.finish()
+        w.finish()
+        w.finish()
+    }
+}
+
+/// Writes rows into a file, a row group at a time, for more rows than fit into memory.
+/// The file has its name only after [finish], so nobody ever reads half of one.
+public class Writer[T: Json]: Drop {
+    out: Output
+    waiting: [T] = []
+    ended: Bool = false
+    /// How many rows were added.
+    public count: Int = 0
+
+    internal static fun start(path: String, options: Options) fails ParquetError -> Writer[T] {
+        if options.rowsPerGroup < 1 {
+            return err(.value("rowsPerGroup must be at least 1"))
+        }
+        let (root, specs) = Planner.plan(json.schema[T](), options.kinds)?
+        ok(Writer(out: Output.open(path, root, specs, options)?))
+    }
+
+    /// Adds rows.
+    public fun add(rows: [T]) fails ParquetError {
+        if ended {
+            return err(.value("the file is finished already"))
+        }
+        count += rows.count
+        let most = out.options.rowsPerGroup
+        if waiting.isEmpty() {
+            waiting = rows
+        } else {
+            waiting.addAll(rows)
+        }
+        let full = waiting.count / most
+        var k = 0
+        while k < full {
+            let m = (full - k).min(AT_ONCE)
+            flush([((k + j) * most, (k + j + 1) * most) for j in 0..<m])?
+            k += m
+        }
+        if full > 0 {
+            waiting = waiting[full * most:]
+        }
+        ok(())
+    }
+
+    /// Writes some of the waiting rows, each range as a row group.
+    fun flush(groups: [(Int, Int)]) fails ParquetError {
+        // the rows of all groups in small parts, each by itself, on all cores
+        var cuts: [(Int, Int)] = []
+        var firsts: [Int] = []
+        for (from, to) in groups {
+            firsts.append(cuts.count)
+            var a = from
+            while a < to {
+                let e = (a + PART).min(to)
+                cuts.append((a, e))
+                a = e
+            }
+        }
+        firsts.append(cuts.count)
+        let rows = waiting
+        let root = out.root
+        let specs = out.specs
+        let options = out.options
+        var parts: [[Filled]] = []
+        for p in cuts.parMap({ (a, e) -> shredded(json.encode(rows[a:e]), root, specs) }) {
+            parts.append(p?)
+        }
+        // then each column of each group
+        var jobs: [(Int, Int)] = []
+        for g in 0..<groups.count {
+            for k in 0..<specs.count {
+                jobs.append((g, k))
+            }
+        }
+        let packed = jobs.parMap { (g, k) -> joinedAndPacked(parts, firsts[g], firsts[g + 1], specs[k], k, options) }
+        for g in 0..<groups.count {
+            out.group(packed[g * specs.count:(g + 1) * specs.count], groups[g].1 - groups[g].0)?
+        }
+        ok(())
+    }
+
+    /// Writes what is left and the footer.
+    public fun finish() fails ParquetError {
+        end()?
+        ok(())
+    }
+
+    internal fun end() fails ParquetError -> [UInt8] {
+        if ended {
+            return ok([])
+        }
+        if !waiting.isEmpty() {
+            flush([(0, waiting.count)])?
+            waiting = []
+        }
+        ended = true
+        out.finish()
+    }
+
+    fun drop() {
+        out.giveUp()
+    }
+}
+
+/// So many row groups are made at the same time, in parts of so many rows.
+const AT_ONCE = 4
+const PART = 8192
+
+fun joinedAndPacked(parts: [[Filled]], from: Int, to: Int, spec: Spec, k: Int, options: Options) -> Packed {
+    if to - from == 1 {
+        return Packer.pack(parts[from][k], options)
+    }
+    let s = Sink(spec: spec)
+    for i in from..<to {
+        s.add(parts[i][k])
+    }
+    Packer.pack(s.filled(), options)
+}
+
+fun shredded(text: String, root: Field, specs: [Spec]) fails ParquetError -> [Filled] {
+    let s = Shredder(root: root, sinks: specs.map { Sink(spec: it) })
+    s.rows(text)?
+    ok(s.sinks.map { it.filled() })
+}
+
+/// A column that is there as a list.
+public enum Values {
+    ints([Int])
+    doubles([Double])
+    texts([String])
+    bools([Bool])
+
+    fun count() -> Int = when self {
+        .ints(l) -> l.count
+        .doubles(l) -> l.count
+        .texts(l) -> l.count
+        .bools(l) -> l.count
+    }
+}
+
+internal fun columns(path: String, table: [String: Values], options: Options) fails ParquetError -> [UInt8] {
+    var props: [String] = []
+    var rows = -1
+    for (name, v) in table {
+        let n = v.count()
+        if rows >= 0 && n != rows {
+            return err(.value("the column {name} has {n} values, and the one before it {rows}"))
+        }
+        rows = n
+        let type = when v {
+            .ints(_) -> "integer"
+            .doubles(_) -> "number"
+            .texts(_) -> "string"
+            .bools(_) -> "boolean"
+        }
+        props.append("{json.encode(name)}:\{\"type\":\"{type}\"\}")
+    }
+    if options.rowsPerGroup < 1 {
+        return err(.value("rowsPerGroup must be at least 1"))
+    }
+    let (root, specs) = Planner.plan("\{\"properties\":\{{props.join(",")}\},\"type\":\"object\"\}", options.kinds)?
+    let out = Output.open(path, root, specs, options)?
+    let done = groupsOf(out, specs, table, rows, options)
+    if done.isErr() {
+        out.giveUp()
+    }
+    done
+}
+
+fun groupsOf(out: Output, specs: [Spec], table: [String: Values], rows: Int, options: Options) fails ParquetError -> [UInt8] {
+    let all = table.values()
+    let most = options.rowsPerGroup
+    let groups = if rows > 0 { (rows + most - 1) / most } else { 0 }
+    var first = 0
+    while first < groups {
+        let m = (groups - first).min(2 * AT_ONCE)
+        var jobs: [(Int, Int)] = []
+        for g in first..<first + m {
+            for k in 0..<specs.count {
+                jobs.append((g, k))
+            }
+        }
+        let packed = jobs.parMap { (g, k) -> filledAndPacked(specs[k], all[k], g * most, ((g + 1) * most).min(rows), options) }
+        for g in 0..<m {
+            var columns: [Packed] = []
+            for k in 0..<specs.count {
+                columns.append(packed[g * specs.count + k]?)
+            }
+            out.group(columns, most.min(rows - (first + g) * most))?
+        }
+        first += m
+    }
+    out.finish()
+}
+
+fun filledAndPacked(spec: Spec, v: Values, from: Int, to: Int, options: Options) fails ParquetError -> Packed {
+    let s = Sink(spec: spec)
+    fill(s, v, from, to)?
+    ok(Packer.pack(s.filled(), options))
+}
+
+fun fill(s: Sink, v: Values, from: Int, to: Int) fails ParquetError {
+    let wrong: ParquetError = .column("the column {s.path[0]} cannot be written as {s.kind.toString()} from a list")
+    when v {
+        .ints(l) -> {
+            when s.kind {
+                .int(bits, signed) -> {
+                    s.ints = l[from:to]
+                    if bits < 64 {
+                        let low = if signed { -(1 << (bits - 1)) } else { 0 }
+                        let top = if signed { (1 << (bits - 1)) - 1 } else { (1 << bits) - 1 }
+                        if s.ints.any { it < low || it > top } {
+                            return err(.value("a number in the column {s.path[0]} does not fit into {s.kind.toString()}"))
+                        }
+                    }
+                }
+                .date | .time(_) | .timestamp(_, _) -> s.ints = l[from:to]
+                .double | .float -> s.doubles = l[from:to].map { Double(it) }
+                else -> return err(wrong)
+            }
+        }
+        .doubles(l) -> {
+            when s.kind {
+                .double | .float -> s.doubles = l[from:to]
+                .time(unit) | .timestamp(unit, _) -> {
+                    for x in l[from:to] {
+                        let u = x * Double(unit.perSecond())
+                        if !(u.abs() < 9.0e18) {
+                            return err(.value("{x} in the column {s.path[0]} is no moment"))
+                        }
+                        s.ints.append(Int(u.round()))
+                    }
+                }
+                else -> return err(wrong)
+            }
+        }
+        .texts(l) -> {
+            if s.kind != .text {
+                return err(wrong)
+            }
+            for t in l[from:to] {
+                s.data.addAll(t.bytes())
+                s.ends.append(s.data.count)
+            }
+        }
+        .bools(l) -> s.ints = l[from:to].map { if it { 1 } else { 0 } }
+    }
+    ok(())
+}

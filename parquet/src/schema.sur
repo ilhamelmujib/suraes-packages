@@ -1,0 +1,505 @@
+//! The columns of a file: a tree, whose leaves hold the values.
+
+import errors.{ParquetError}
+import thrift
+import std.date
+
+/// How finely a time is kept.
+@derive(Eq)
+public enum Unit {
+    millis
+    micros
+    nanos
+
+    internal fun perSecond() -> Int = when self {
+        .millis -> 1000
+        .micros -> 1000000
+        .nanos -> 1000000000
+    }
+
+    internal fun digits() -> Int = when self {
+        .millis -> 3
+        .micros -> 6
+        .nanos -> 9
+    }
+}
+
+/// What the values of a column are.
+@derive(Eq)
+public enum Kind {
+    bool
+    /// A whole number of 8, 16, 32 or 64 bits.
+    int(bits: Int, signed: Bool)
+    /// 16 bits, 32 bits and 64 bits.
+    half
+    float
+    double
+    text
+    /// Bytes that are no text.
+    bytes
+    /// An exact number with so many digits, `scale` of them behind the point.
+    decimal(precision: Int, scale: Int)
+    /// A day, counted from 1970-01-01.
+    date
+    /// A time of the day.
+    time(Unit)
+    /// A moment; with `utc: false`, what a clock on some wall showed.
+    timestamp(Unit, utc: Bool)
+    uuid
+
+    public fun toString() -> String = when self {
+        .bool -> "bool"
+        .int(bits, signed) -> "{if signed { "int" } else { "uint" }}{bits}"
+        .half -> "float16"
+        .float -> "float"
+        .double -> "double"
+        .text -> "text"
+        .bytes -> "bytes"
+        .decimal(precision, scale) -> "decimal({precision}, {scale})"
+        .date -> "date"
+        .time(_) -> "time"
+        .timestamp(_, utc) -> if utc { "timestamp" } else { "timestamp without a zone" }
+        .uuid -> "uuid"
+    }
+}
+
+// the physical types
+internal const BOOLEAN = 0
+internal const INT32 = 1
+internal const INT64 = 2
+internal const INT96 = 3
+internal const FLOAT = 4
+internal const DOUBLE = 5
+internal const BYTES = 6
+internal const FIXED = 7
+
+/// How the values of a leaf are kept in memory.
+@derive(Eq)
+internal enum Store {
+    ints
+    doubles
+    texts
+    blobs
+}
+
+/// A column with values.
+internal class Leaf {
+    /// Its place among the leaves, which is its place in each row group.
+    internal let index: Int
+    internal let path: [String]
+    internal let type: Int
+    internal let width: Int
+    internal let kind: Kind
+    internal let store: Store
+    /// The levels of a value that is there, and of the innermost list around it.
+    internal let maxDef: Int
+    internal let maxRep: Int
+    internal let slotDef: Int
+
+    internal var name: String { path.join(".") }
+}
+
+internal enum Shape {
+    leaf(Leaf)
+    group([Node])
+    /// A list, whose items are the node; an item is there from this level on.
+    list(Node, itemDef: Int)
+}
+
+/// A column, or a group of columns, or a list.
+internal class Node {
+    internal let name: String
+    internal let shape: Shape
+    /// It is there (not null) from this level on, and may be null.
+    internal let def: Int
+    internal let optional: Bool
+    /// How many lists are around it.
+    internal let rep: Int
+    /// A list that was written as a map.
+    internal let isMap: Bool = false
+
+    /// A leaf below it: it carries the levels of everything above.
+    internal fun anyLeaf() -> Leaf = when shape {
+        .leaf(l) -> l
+        .group(kids) -> kids[0].anyLeaf()
+        .list(item, _) -> item.anyLeaf()
+    }
+
+    /// The column of a field: of the same name, or else the one whose name differs only in
+    /// case and underscores (`startedAt` and `started_at`).
+    internal fun named(name: String) -> Node? {
+        if let .group(kids) = shape {
+            for k in kids {
+                if k.name == name {
+                    return k
+                }
+            }
+            let plain = folded(name)
+            let like = kids.filter { folded(it.name) == plain }
+            if like.count == 1 {
+                return like[0]
+            }
+        }
+        nil
+    }
+
+    internal fun childNames() -> String = if let .group(kids) = shape { kids.map { it.name }.join(", ") } else { "none" }
+
+    internal fun leaves(inout out: [Leaf]) {
+        when shape {
+            .leaf(l) -> out.append(l)
+            .group(kids) -> {
+                for k in kids {
+                    k.leaves(&out)
+                }
+            }
+            .list(item, _) -> item.leaves(&out)
+        }
+    }
+
+    internal fun text() -> String {
+        let t = when shape {
+            .leaf(l) -> l.kind.toString()
+            .group(kids) -> "\{{kids.map { "{it.name}: {it.text()}" }.join(", ")}\}"
+            .list(item, _) -> "[{item.text()}]"
+        }
+        if optional { t + "?" } else { t }
+    }
+}
+
+/// One line of the schema as it stands in the file.
+class Line {
+    type: Int = -1
+    width: Int = 0
+    repetition: Int = 0
+    name: String = ""
+    kids: Int = 0
+    converted: Int = -1
+    scale: Int = 0
+    precision: Int = 0
+    logical: Int = 0
+    bits: Int = 0
+    signed: Bool = true
+    unit: Unit = .micros
+    utc: Bool = true
+}
+
+internal class Builder {
+    lines: [Line] = []
+    at: Int = 0
+    internal leaves: [Leaf] = []
+
+    /// Reads the schema (a list of its lines) and builds the tree.
+    internal fun build(r: thrift.Reader) fails ParquetError -> Node {
+        let n = r.list()
+        for _ in 0..<n {
+            lines.append(line(r))
+            if r.bad {
+                break
+            }
+        }
+        if r.bad || n == 0 {
+            return err(.broken("its schema cannot be read"))
+        }
+        at = 1
+        let kids = group(lines[0].kids, [], 0, 0, 0, 0)?
+        if at != lines.count {
+            return err(.broken("its schema does not fit together"))
+        }
+        Node(name: "", shape: .group(kids), def: 0, optional: false, rep: 0)
+    }
+
+    fun line(r: thrift.Reader) -> Line {
+        let l = Line()
+        var last = 0
+        while r.next(last) {
+            last = r.id
+            when r.id {
+                1 -> l.type = r.number()
+                2 -> l.width = r.number()
+                3 -> l.repetition = r.number()
+                4 -> l.name = r.text()
+                5 -> l.kids = r.number()
+                6 -> l.converted = r.number()
+                7 -> l.scale = r.number()
+                8 -> l.precision = r.number()
+                10 -> logical(r, l)
+                else -> r.skip()
+            }
+        }
+        l
+    }
+
+    fun logical(r: thrift.Reader, l: Line) {
+        var last = 0
+        while r.next(last) {
+            last = r.id
+            l.logical = r.id
+            let which = r.id
+            var inner = 0
+            while r.next(inner) {
+                inner = r.id
+                if which == 5 && r.id == 1 {
+                    l.scale = r.number()
+                } else if which == 5 && r.id == 2 {
+                    l.precision = r.number()
+                } else if (which == 7 || which == 8) && r.id == 1 {
+                    l.utc = r.flag()
+                } else if (which == 7 || which == 8) && r.id == 2 {
+                    var u = 0
+                    while r.next(u) {
+                        u = r.id
+                        l.unit = if u == 1 { .millis } else if u == 2 { .micros } else { .nanos }
+                        r.skip()
+                    }
+                } else if which == 10 && r.id == 1 {
+                    l.bits = r.byte()
+                } else if which == 10 && r.id == 2 {
+                    l.signed = r.flag()
+                } else {
+                    r.skip()
+                }
+            }
+        }
+    }
+
+    fun group(n: Int, path: [String], def: Int, rep: Int, slot: Int, deep: Int) fails ParquetError -> [Node] {
+        if n < 0 || n > lines.count - at || deep > 60 {
+            return err(.broken("its schema does not fit together"))
+        }
+        var out: [Node] = []
+        for _ in 0..<n {
+            out.append(node(path, def, rep, slot, deep)?)
+        }
+        ok(out)
+    }
+
+    fun node(path: [String], def: Int, rep: Int, slot: Int, deep: Int) fails ParquetError -> Node {
+        if at >= lines.count {
+            return err(.broken("its schema does not fit together"))
+        }
+        let l = lines[at]
+        let here = path + [l.name]
+        if l.repetition == 2 {
+            // a repeated field on its own is a list of itself
+            let item = content(l, here, def + 1, rep + 1, def + 1, false, deep)?
+            return ok(Node(name: l.name, shape: .list(item, itemDef: def + 1), def: def, optional: false, rep: rep))
+        }
+        let optional = l.repetition == 1
+        content(l, here, if optional { def + 1 } else { def }, rep, slot, optional, deep)
+    }
+
+    /// A list or a map, if the line at [at] says that it is one, or else what it holds.
+    fun content(l: Line, path: [String], d: Int, rep: Int, slot: Int, optional: Bool, deep: Int) fails ParquetError -> Node {
+        let isList = l.logical == 3 || l.converted == 3
+        let isMap = l.logical == 2 || l.converted == 1 || l.converted == 2
+        if (isList || isMap) && l.kids == 1 && at + 1 < lines.count && lines[at + 1].repetition == 2 {
+            at += 1
+            let m = lines[at]
+            let inner = path + [m.name]
+            // the usual three levels, or an old file, whose repeated field is the item itself
+            let isInner = m.logical == 3 || m.converted == 3
+            let wraps = isList && m.kids == 1 && !isInner && m.name != "array" && m.name != l.name + "_tuple"
+            let item = if wraps {
+                at += 1
+                node(inner, d + 1, rep + 1, d + 1, deep + 2)?
+            } else {
+                content(m, inner, d + 1, rep + 1, d + 1, false, deep + 1)?
+            }
+            return ok(Node(name: l.name, shape: .list(item, itemDef: d + 1), def: d, optional: optional, rep: rep, isMap: isMap))
+        }
+        body(l, path, d, rep, slot, optional, deep)
+    }
+
+    /// The node of the line at [at], whose own levels are counted already.
+    fun body(l: Line, path: [String], def: Int, rep: Int, slot: Int, optional: Bool, deep: Int) fails ParquetError -> Node {
+        at += 1
+        if l.type < 0 || l.kids > 0 {
+            if l.kids == 0 {
+                return err(.unsupported("the group {path.join(".")} has no columns"))
+            }
+            let kids = group(l.kids, path, def, rep, slot, deep + 1)?
+            return ok(Node(name: l.name, shape: .group(kids), def: def, optional: optional, rep: rep))
+        }
+        if def > 255 || rep > 255 {
+            return err(.unsupported("{path.join(".")} is nested too deeply"))
+        }
+        if l.type > 7 || (l.type == FIXED && (l.width < 0 || l.width > 1 << 24)) {
+            return err(.broken("the type of {path.join(".")} is unknown"))
+        }
+        let kind = kindOf(l)
+        let leaf = Leaf(index: leaves.count, path: path, type: l.type, width: l.width, kind: kind, store: storeOf(kind), maxDef: def, maxRep: rep, slotDef: slot)
+        leaves.append(leaf)
+        ok(Node(name: l.name, shape: .leaf(leaf), def: def, optional: optional, rep: rep))
+    }
+}
+
+fun folded(name: String) -> String = name.replace("_", "").replace(" ", "").lowercased()
+
+internal fun storeOf(kind: Kind) -> Store = when kind {
+    .half | .float | .double -> .doubles
+    .text | .uuid -> .texts
+    .bytes -> .blobs
+    .decimal(precision, _) -> if precision > 18 { .texts } else { .ints }
+    else -> .ints
+}
+
+fun kindOf(l: Line) -> Kind {
+    let isBytes = l.type == BYTES || l.type == FIXED
+    // a note that does not fit the type is not believed
+    if l.logical == 5 || l.converted == 5 {
+        if l.type != BOOLEAN && l.type != FLOAT && l.type != DOUBLE && l.type != INT96 && l.scale >= 0 && l.precision > 0 && l.precision <= 76 && l.scale <= l.precision {
+            return .decimal(precision: l.precision, scale: l.scale)
+        }
+    }
+    if l.type == BOOLEAN {
+        return .bool
+    }
+    if l.type == FLOAT {
+        return .float
+    }
+    if l.type == DOUBLE {
+        return .double
+    }
+    if l.type == INT96 {
+        return .timestamp(.nanos, utc: true)
+    }
+    if isBytes {
+        if l.logical == 14 && l.width == 16 {
+            return .uuid
+        }
+        if l.logical == 15 && l.width == 2 {
+            return .half
+        }
+        if l.type == BYTES && (l.logical == 1 || l.logical == 4 || l.logical == 12 || l.converted == 0 || l.converted == 4 || l.converted == 19) {
+            return .text
+        }
+        return .bytes
+    }
+    let whole = if l.type == INT32 { 32 } else { 64 }
+    if (l.logical == 6 || l.converted == 6) && whole == 32 {
+        return .date
+    }
+    if l.logical == 7 {
+        return .time(l.unit)
+    }
+    if l.logical == 8 && whole == 64 {
+        return .timestamp(l.unit, utc: l.utc)
+    }
+    if l.logical == 10 && (l.bits == 8 || l.bits == 16 || l.bits == 32 || l.bits == 64) && l.bits <= whole {
+        return .int(bits: l.bits, signed: l.signed)
+    }
+    when l.converted {
+        7 -> .time(.millis)
+        8 -> .time(.micros)
+        9 -> .timestamp(.millis, utc: true)
+        10 -> .timestamp(.micros, utc: true)
+        11 -> .int(bits: 8, signed: false)
+        12 -> .int(bits: 16, signed: false)
+        13 -> .int(bits: 32, signed: false)
+        14 -> .int(bits: 64, signed: false)
+        15 -> .int(bits: 8, signed: true)
+        16 -> .int(bits: 16, signed: true)
+        else -> .int(bits: whole, signed: true)
+    }
+}
+
+/// `v / 10^scale`, written out.
+internal fun decimalText(v: Int, scale: Int) -> String {
+    let s = "{v}"
+    pointed(if v < 0 { s[1:] } else { s }, scale, v < 0)
+}
+
+internal fun pointed(digits0: String, scale: Int, minus: Bool) -> String {
+    var digits = digits0
+    let sign = if minus { "-" } else { "" }
+    if scale == 0 {
+        return sign + digits
+    }
+    if digits.byteCount() <= scale {
+        digits = "0".repeat(scale + 1 - digits.byteCount()) + digits
+    }
+    let b = digits.byteCount() - scale
+    sign + digits[0:b] + "." + digits[b:]
+}
+
+/// The whole number in signed big-endian bytes, as its digits; and whether it is below zero.
+internal fun bigDigits(b: [UInt8]) -> (String, Bool) {
+    let minus = b.count > 0 && b[0] > 127
+    // the bytes, the highest first, divided by 10^9 again and again
+    var bits: [Int] = []
+    var carry = if minus { 1 } else { 0 }
+    var bytes = List.filled(b.count, 0)
+    for k in 0..<b.count {
+        let i = b.count - 1 - k
+        var v = Int(b[i])
+        if minus {
+            v = (255 - v) + carry
+            carry = v >> 8
+            v = v & 255
+        }
+        bytes[i] = v
+    }
+    if carry == 1 && minus {
+        bits.append(1)
+    }
+    bits.addAll(bytes)
+    var parts: [Int] = []
+    loop {
+        var rest = 0
+        var some = false
+        for i in 0..<bits.count {
+            let v = (rest << 8) | bits[i]
+            bits[i] = v / 1000000000
+            rest = v % 1000000000
+            some = some || bits[i] != 0
+        }
+        parts.append(rest)
+        if !some {
+            break
+        }
+    }
+    var out = "{parts[parts.count - 1]}"
+    for k in 1..<parts.count {
+        let part = parts[parts.count - 1 - k]
+        out += "{part:09}"
+    }
+    (out, minus)
+}
+
+/// `v` units since the start of a day.
+internal fun clockText(v: Int, unit: Unit) -> String {
+    let per = unit.perSecond()
+    let s = v / per
+    let rest = v % per
+    let base = "{s / 3600:02}:{s / 60 % 60:02}:{s % 60:02}"
+    if rest == 0 {
+        return base
+    }
+    base + "." + trimmed(rest, unit.digits())
+}
+
+fun trimmed(rest: Int, digits: Int) -> String {
+    var t = "{rest}"
+    t = "0".repeat(digits - t.byteCount()) + t
+    while t.endsWith("0") {
+        t = t[0:t.byteCount() - 1]
+    }
+    t
+}
+
+internal fun floorDiv(a: Int, b: Int) -> Int {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+internal fun dayText(days: Int) -> String {
+    let (y, m, d) = date.civilFromDays(days)
+    "{y:04}-{m:02}-{d:02}"
+}
+
+internal fun momentText(v: Int, unit: Unit, utc: Bool) -> String {
+    let day = unit.perSecond() * 86400
+    let days = floorDiv(v, day)
+    "{dayText(days)}T{clockText(v - days * day, unit)}{if utc { "Z" } else { "" }}"
+}

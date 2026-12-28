@@ -1,0 +1,389 @@
+//! Rows as values of the program's own types: `@derive(Record)` asks for one field after
+//! another, and each is answered from the list of its column.
+
+import chunk.{Chunk}
+import errors.{ParquetError}
+import schema.{Node, Shape, Leaf, Store, Kind, decimalText, dayText, clockText, momentText}
+import filter.{tens}
+import std.base64
+import std.json
+import std.net
+import std.record
+
+/// Gives the values of a leaf in the row group that is read.
+internal protocol Columns {
+    fun column(leaf: Leaf) -> Result[Chunk, ParquetError]
+
+    /// The error of a file whose columns do not fit together.
+    fun misfit(name: String) -> ParquetError
+}
+
+/// A column, a group or a list in one row group, as far as it was asked for. (A tree, as the
+/// schema is: no place refers back to one above it.)
+@allow(cycle)
+internal class Place {
+    internal let node: Node
+    internal let view: any Columns
+    /// How many of it there are: rows, or items of all lists around it.
+    internal let size: Int
+    /// The places of the fields of the struct that is read, by their position.
+    fields: [Place?] = []
+    chunk: Chunk? = nil
+    item: Place? = nil
+    /// Where the items of each list start, and the end of the last.
+    starts: [Int] = []
+    /// Whether each group or list is there at all; empty when all are.
+    gone: [Bool] = []
+    loaded: Bool = false
+
+    fun load() fails ParquetError {
+        if loaded {
+            return ok(())
+        }
+        loaded = true
+        when node.shape {
+            .leaf(l) -> {
+                let c = view.column(l)?
+                if c.slots != size {
+                    return err(view.misfit(l.name))
+                }
+                chunk = c
+            }
+            .group(_) -> if node.optional {
+                marks(view.column(node.anyLeaf())?, 0)?
+            }
+            .list(item, itemDef) -> {
+                marks(view.column(node.anyLeaf())?, itemDef)?
+                self.item = Place(node: item, view: view, size: starts[size], outer: itemDef)
+            }
+        }
+        ok(())
+    }
+
+    /// Goes through the levels of a column below: which of these are there, and with
+    /// `itemDef`, where the items of each start.
+    fun marks(c: Chunk, itemDef: Int) fails ParquetError {
+        let leaf = c.leaf
+        let depth = node.rep
+        // from this level on there is something around it that holds it
+        let isNested = leaf.maxRep > 0
+        let n = if isNested { c.entryDefs.count } else { c.slots }
+        let need = if depth == 0 { 0 } else { outer }
+        var items = 0
+        var anyGone = false
+        for i in 0..<n {
+            let def = if isNested { Int(c.entryDefs[i]) } else if c.defs.count > 0 { Int(c.defs[i]) } else { leaf.maxDef }
+            let rep = if isNested { Int(c.entryReps[i]) } else { 0 }
+            if rep <= depth && def >= need {
+                if itemDef > 0 {
+                    starts.append(items)
+                }
+                gone.append(def < node.def)
+                anyGone = anyGone || def < node.def
+            }
+            if itemDef > 0 && rep <= depth + 1 && def >= itemDef {
+                items += 1
+            }
+        }
+        if itemDef > 0 {
+            starts.append(items)
+        }
+        if gone.count != size {
+            return err(view.misfit(leaf.name))
+        }
+        if !anyGone {
+            gone = []
+        }
+        ok(())
+    }
+
+    /// The level from which on the innermost list around this has an item.
+    internal outer: Int = 0
+
+    internal fun isGone(i: Int) -> Bool = if let some(c) = chunk { c.isNull(i) } else { gone.count > 0 && gone[i] }
+}
+
+/// Writes rows as JSON, whatever the columns are.
+internal class JsonWriter {
+    internal let place: Place
+    out: String = ""
+
+    internal fun row(i: Int) fails ParquetError -> String {
+        out = ""
+        put(place, i)?
+        ok(out)
+    }
+
+    fun put(p: Place, i: Int) fails ParquetError {
+        p.load()?
+        if p.isGone(i) {
+            out += "null"
+            return ok(())
+        }
+        when p.node.shape {
+            .leaf(_) -> if let some(c) = p.chunk {
+                value(c, i)
+            }
+            .group(kids) -> {
+                for k in 0..<kids.count {
+                    if p.fields.count <= k {
+                        p.fields.append(Place(node: kids[k], view: p.view, size: p.size, outer: p.outer))
+                    }
+                    out += if k == 0 { "\{" } else { "," }
+                    out += json.encode(kids[k].name)
+                    out += ":"
+                    if let some(f) = p.fields[k] {
+                        put(f, i)?
+                    }
+                }
+                out += "\}"
+            }
+            .list(_, _) -> {
+                out += "["
+                if let some(item) = p.item {
+                    let from = p.starts[i]
+                    for j in from..<p.starts[i + 1] {
+                        if j > from {
+                            out += ","
+                        }
+                        put(item, j)?
+                    }
+                }
+                out += "]"
+            }
+        }
+        ok(())
+    }
+
+    fun value(c: Chunk, i: Int) {
+        when c.leaf.kind {
+            .bool | .int(_, _) -> out += asText(c, i) ?? "null"
+            .half | .float | .double -> out += json.encode(c.doubles[i])
+            .bytes -> out += json.encode(base64.encode(c.blobs[i]))
+            else -> out += json.encode(asText(c, i) ?? "")
+        }
+    }
+}
+
+/// The struct number `i` of a place; or the items of a list, `count` from number `i` on; or
+/// the bytes of a value.
+internal struct Row: record.RecordReader {
+    internal place: Place
+    internal i: Int
+    internal count: Int = -1
+    bytes: [UInt8]? = nil
+
+    fun at(k: Int, name: String) -> Result[Place, Error] {
+        if count >= 0 {
+            let p = place.item.okOr(Error.msg("a list without items"))?
+            p.load()?
+            return ok(p)
+        }
+        if k < place.fields.count {
+            if let some(p) = place.fields[k] {
+                return ok(p)
+            }
+        }
+        let node = place.node.named(name) else {
+            return err(Error.msg("there is no column {name}; the file has {place.node.childNames()}"))
+        }
+        let p = Place(node: node, view: place.view, size: place.size, outer: place.outer)
+        p.load()?
+        while place.fields.count <= k {
+            place.fields.append(nil)
+        }
+        place.fields[k] = p
+        ok(p)
+    }
+
+    fun index(k: Int) -> Int = if count >= 0 { i + k } else { i }
+
+    fun leaf(p: Place, k: Int, name: String) -> Result[Chunk, Error] {
+        let c = p.chunk else {
+            return err(Error.msg("{label(name)} holds {p.node.text()}, not one value"))
+        }
+        if c.isNull(index(k)) {
+            return err(Error.msg("{label(name)} has no value in some row; make the field optional"))
+        }
+        ok(c)
+    }
+
+    fun label(name: String) -> String = if name == "" { "an item of {place.node.name}" } else { "the column {name}" }
+
+    fun other(c: Chunk, name: String, what: String) -> Error =
+        Error.msg("{label(name)} holds {c.leaf.kind.toString()}, not {what}")
+
+    fun fieldInt(at: Int, name: String) -> Result[Int, Error] {
+        if let some(b) = bytes {
+            return ok(Int(b[at]))
+        }
+        let p = self.at(at, name)?
+        let c = leaf(p, at, name)?
+        let i = index(at)
+        when c.leaf.store {
+            .ints -> {
+                let v = c.ints[i]
+                when c.leaf.kind {
+                    .int(bits, signed) -> if bits == 64 && !signed && v < 0 {
+                        return err(Error.msg("{label(name)} has a number that is too big for Int"))
+                    }
+                    .decimal(_, scale) -> if scale > 0 {
+                        return err(other(c, name, "a whole number"))
+                    }
+                    .bool -> return err(other(c, name, "a whole number"))
+                    else -> ()
+                }
+                ok(v)
+            }
+            .doubles -> {
+                let v = c.doubles[i]
+                if v.floor() == v && v.abs() < 9.0e15 { ok(Int(v)) } else { err(other(c, name, "a whole number")) }
+            }
+            else -> err(other(c, name, "a whole number"))
+        }
+    }
+
+    fun fieldDouble(at: Int, name: String) -> Result[Double, Error] {
+        let p = self.at(at, name)?
+        let c = leaf(p, at, name)?
+        let i = index(at)
+        when c.leaf.store {
+            .doubles -> ok(c.doubles[i])
+            .ints -> asDouble(c.ints[i], c.leaf.kind).okOr(other(c, name, "a number"))
+            .texts -> if let .decimal(_, _) = c.leaf.kind { c.texts[i].parseDouble() } else { err(other(c, name, "a number")) }
+            .blobs -> err(other(c, name, "a number"))
+        }
+    }
+
+    fun fieldBool(at: Int, name: String) -> Result[Bool, Error] {
+        let p = self.at(at, name)?
+        let c = leaf(p, at, name)?
+        if c.leaf.kind != .bool {
+            return err(other(c, name, "true or false"))
+        }
+        ok(c.ints[index(at)] == 1)
+    }
+
+    fun fieldText(at: Int, name: String) -> Result[String, Error] {
+        let p = self.at(at, name)?
+        let c = leaf(p, at, name)?
+        let i = index(at)
+        asText(c, i).okOr(other(c, name, "text"))
+    }
+
+    fun fieldIsNull(at: Int, name: String) -> Result[Bool, Error] {
+        let p = self.at(at, name)?
+        ok(p.isGone(index(at)))
+    }
+
+    fun fieldRecord(at: Int, name: String) -> Result[Row, Error] {
+        let p = self.at(at, name)?
+        let i = index(at)
+        if let .group(_) = p.node.shape {
+            if p.isGone(i) {
+                return err(Error.msg("{label(name)} has no value in some row; make the field optional"))
+            }
+            return ok(Row(place: p, i: i))
+        }
+        err(Error.msg("{label(name)} holds {p.node.text()}, not a struct"))
+    }
+
+    fun fieldList(at: Int, name: String) -> Result[Row, Error] {
+        let p = self.at(at, name)?
+        let i = index(at)
+        if p.isGone(i) {
+            return err(Error.msg("{label(name)} has no value in some row; make the field optional"))
+        }
+        if let .list(_, _) = p.node.shape {
+            return ok(Row(place: p, i: p.starts[i], count: p.starts[i + 1] - p.starts[i]))
+        }
+        if let some(c) = p.chunk {
+            if c.leaf.store == .blobs {
+                let b = c.blobs[i]
+                return ok(Row(place: p, i: 0, count: b.count, bytes: b))
+            }
+        }
+        err(Error.msg("{label(name)} holds {p.node.text()}, not a list"))
+    }
+
+    fun itemCount() -> Int = count
+
+    fun hasField(at: Int, name: String) -> Bool = count >= 0 || place.node.named(name) != nil
+}
+
+/// Stands for a row before one is read: it notes which columns a struct asks for.
+internal class Wanted {
+    internal leaves: [Leaf] = []
+}
+
+internal struct Probe: record.RecordReader {
+    internal node: Node
+    internal wanted: Wanted
+    internal isList: Bool = false
+
+    fun note(name: String) -> Result[Node, Error] {
+        let n = if isList { node } else { node.named(name).okOr(Error.msg(""))? }
+        if let .leaf(l) = n.shape {
+            wanted.leaves.append(l)
+        }
+        ok(n)
+    }
+
+    fun fieldInt(at: Int, name: String) -> Result[Int, Error] = note(name).map { _ -> 0 }
+
+    fun fieldDouble(at: Int, name: String) -> Result[Double, Error] = note(name).map { _ -> 0.0 }
+
+    fun fieldBool(at: Int, name: String) -> Result[Bool, Error] = note(name).map { _ -> false }
+
+    fun fieldText(at: Int, name: String) -> Result[String, Error] = note(name).map { _ -> "" }
+
+    fun fieldIsNull(at: Int, name: String) -> Result[Bool, Error] = note(name).map { _ -> false }
+
+    fun fieldRecord(at: Int, name: String) -> Result[Probe, Error] = ok(Probe(node: note(name)?, wanted: wanted))
+
+    fun fieldList(at: Int, name: String) -> Result[Probe, Error] {
+        let n = note(name)?
+        if let .list(item, _) = n.shape {
+            return ok(Probe(node: item, wanted: wanted, isList: true))
+        }
+        ok(Probe(node: n, wanted: wanted, isList: true))
+    }
+
+    fun itemCount() -> Int = 1
+
+    fun hasField(at: Int, name: String) -> Bool = isList || node.named(name) != nil
+}
+
+/// A value kept as a whole number, as a number of what it means: seconds for times.
+internal fun asDouble(v: Int, kind: Kind) -> Double? = when kind {
+    .int(bits, signed) -> if v < 0 && !signed && bits == 64 { Double(v) + 18446744073709551616.0 } else { Double(v) }
+    .decimal(_, scale) -> Double(v) / Double(tens(scale))
+    .date -> Double(v) * 86400.0
+    .time(unit) -> Double(v) / Double(unit.perSecond())
+    .timestamp(unit, _) -> Double(v) / Double(unit.perSecond())
+    else -> nil
+}
+
+/// Value `i` as text: days and times as ISO 8601 writes them.
+internal fun asText(c: Chunk, i: Int) -> String? = when c.leaf.store {
+    .texts -> c.texts[i]
+    .doubles -> "{c.doubles[i]}"
+    .blobs -> net.text(c.blobs[i])
+    .ints -> {
+        let v = c.ints[i]
+        when c.leaf.kind {
+            .bool -> if v == 1 { "true" } else { "false" }
+            .int(bits, signed) -> if v < 0 && !signed && bits == 64 { unsignedText(v) } else { "{v}" }
+            .decimal(_, scale) -> decimalText(v, scale)
+            .date -> dayText(v)
+            .time(unit) -> clockText(v, unit)
+            .timestamp(unit, utc) -> momentText(v, unit, utc)
+            else -> nil
+        }
+    }
+}
+
+fun unsignedText(v: Int) -> String {
+    let q = v.shr_u(1) / 5
+    "{q}{v.wrappingSub(q.wrappingMul(10))}"
+}

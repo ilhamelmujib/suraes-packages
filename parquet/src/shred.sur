@@ -1,0 +1,800 @@
+//! Rows to columns: a struct with `@derive(Json)` says with its JSON Schema what its columns
+//! are, and with its JSON what stands in them. (There is no other way yet to go through the
+//! fields of a struct one does not know.)
+
+import errors.{ParquetError}
+import raw
+import raw.{bytesAt, ld8, ld64}
+import schema.{Kind, Unit, Store, storeOf, INT32, INT64, FLOAT, DOUBLE, BYTES, FIXED, BOOLEAN}
+import std.date
+import std.json
+import std.uuid
+
+/// A column to be written.
+internal class Spec {
+    internal let path: [String]
+    internal let kind: Kind
+    internal let type: Int
+    internal let width: Int
+    internal let store: Store
+    /// Text that is JSON: something without a form of its own.
+    internal let isJson: Bool
+    internal let maxDef: Int
+    internal let maxRep: Int
+}
+
+/// The values of a column that wait to be written.
+internal struct Filled {
+    internal spec: Spec
+    internal ints: [Int]
+    internal doubles: [Double]
+    internal data: [UInt8]
+    internal ends: [Int]
+    internal defs: [UInt8]
+    internal reps: [UInt8]
+
+    internal var path: [String] { spec.path }
+    internal var kind: Kind { spec.kind }
+    internal var type: Int { spec.type }
+    internal var store: Store { spec.store }
+    internal var maxDef: Int { spec.maxDef }
+    internal var maxRep: Int { spec.maxRep }
+
+    internal var values: Int {
+        when spec.store {
+            .ints -> ints.count
+            .doubles -> doubles.count
+            else -> ends.count
+        }
+    }
+}
+
+/// The same while they are collected.
+internal class Sink {
+    internal let spec: Spec
+    internal ints: [Int] = []
+    internal doubles: [Double] = []
+    /// Texts and bytes, one after another, and where each ends.
+    internal data: [UInt8] = []
+    internal ends: [Int] = []
+    internal defs: [UInt8] = []
+    internal reps: [UInt8] = []
+
+    internal fun filled() -> Filled = Filled(spec: spec, ints: ints, doubles: doubles, data: data, ends: ends, defs: defs, reps: reps)
+
+    internal var path: [String] { spec.path }
+    internal var kind: Kind { spec.kind }
+    internal var store: Store { spec.store }
+    internal var maxDef: Int { spec.maxDef }
+    internal var maxRep: Int { spec.maxRep }
+
+    internal fun add(o: Filled) {
+        let base = data.count
+        ints.addAll(o.ints)
+        doubles.addAll(o.doubles)
+        data.addAll(o.data)
+        if base == 0 {
+            ends.addAll(o.ends)
+        } else {
+            for e in o.ends {
+                ends.append(base + e)
+            }
+        }
+        defs.addAll(o.defs)
+        reps.addAll(o.reps)
+    }
+}
+
+internal enum Form {
+    leaf(Int)
+    group([Field])
+    list(Field)
+    /// Keys and values.
+    map(Field, Field)
+}
+
+/// A field to be written.
+internal class Field {
+    internal let name: String
+    /// The name as JSON has it, with the colon.
+    let key: [UInt8]
+    internal let form: Form
+    internal let optional: Bool
+    /// Its level when it is there.
+    internal let def: Int
+    internal let rep: Int
+}
+
+/// Builds the fields from a JSON Schema.
+internal class Planner {
+    kinds: [String: Kind]
+    internal specs: [Spec] = []
+
+    internal static fun plan(schema: String, kinds: [String: Kind]) fails ParquetError -> (Field, [Spec]) {
+        let v = json.decode[json.Value](schema) else { e ->
+            return err(.value(e.message()))
+        }
+        let p = Planner(kinds: kinds)
+        if v.get("properties") == nil {
+            return err(.value("a row must be a struct"))
+        }
+        let root = p.field("", v, [], 0, 0, "")?
+        for name in kinds.keys() {
+            if !p.specs.any { shown(it.path) == name } {
+                return err(.column("there is no column {name}, so it cannot have a kind; there are {p.specs.map { shown(it.path) }.join(", ")}"))
+            }
+        }
+        ok((root, p.specs))
+    }
+
+    /// `path` is the one in the file, `place` the one that people write.
+    fun field(name: String, v0: json.Value, path: [String], def0: Int, rep: Int, place: String) fails ParquetError -> Field {
+        var v = v0
+        var optional = false
+        if let some(any) = v.get("anyOf") {
+            let all = any.asList() ?? []
+            let real = all.filter { !isNull(it) }
+            optional = real.count < all.count
+            if real.count == 1 {
+                v = real[0]
+            }
+        } else if isAny(v) {
+            optional = false
+        }
+        let def = if optional { def0 + 1 } else { def0 }
+        let form = formOf(name, v, path, def, rep, place)?
+        ok(Field(name: name, key: (json.encode(name) + ":").bytes(), form: form, optional: optional, def: def, rep: rep))
+    }
+
+    fun formOf(name: String, v: json.Value, path: [String], def: Int, rep: Int, place: String) fails ParquetError -> Form {
+        if v.get("$ref") != nil {
+            return err(.value("{place} is a type that contains itself, and a table has no place for that"))
+        }
+        let type = v.get("type").andThen { it.asStr() } ?? ""
+        when type {
+            "integer" -> return leaf(whole(v), path, def, rep, false)
+            "number" -> return leaf(.double, path, def, rep, false)
+            "boolean" -> return leaf(.bool, path, def, rep, false)
+            "string" -> return leaf(.text, path, def, rep, false)
+            "object" -> {
+                if let some(props) = v.get("properties").andThen({ it.asMap() }) {
+                    if props.count == 0 {
+                        return err(.value("{if place == "" { "a row" } else { place }} has no fields"))
+                    }
+                    var kids: [Field] = []
+                    for (k, x) in props {
+                        kids.append(field(k, x, path + [k], def, rep, if place == "" { k } else { place + "." + k })?)
+                    }
+                    return ok(.group(kids))
+                }
+                if let some(value) = v.get("additionalProperties") {
+                    let numbers = v.get("propertyNames") != nil
+                    let inner = path + ["key_value"]
+                    let key = Field(name: "key", key: [], form: leaf(if numbers { .int(bits: 64, signed: true) } else { .text }, inner + ["key"], def + 1, rep + 1, false)?, optional: false, def: def + 1, rep: rep + 1)
+                    return ok(.map(key, field("value", value, inner + ["value"], def + 1, rep + 1, place + ".value")?))
+                }
+            }
+            "array" -> {
+                if let some(items) = v.get("items") {
+                    if items.get("maximum").andThen({ it.asInt() }) == 255 && items.get("minimum").andThen({ it.asInt() }) == 0 {
+                        return leaf(.bytes, path, def, rep, false)
+                    }
+                    return ok(.list(field("element", items, path + ["list", "element"], def + 1, rep + 1, place)?))
+                }
+            }
+            else -> {
+                // an enum by its raw values
+                if let some(cases) = v.get("enum").andThen({ it.asList() }) {
+                    if cases.all { it.asInt() != nil } {
+                        return leaf(.int(bits: 64, signed: true), path, def, rep, false)
+                    }
+                    if cases.all { it.asStr() != nil } {
+                        return leaf(.text, path, def, rep, false)
+                    }
+                }
+            }
+        }
+        leaf(.text, path, def, rep, true)
+    }
+
+    fun leaf(kind0: Kind, path: [String], def: Int, rep: Int, isJson: Bool) fails ParquetError -> Form {
+        let name = shown(path)
+        let kind = kinds.get(name) ?? kind0
+        if isJson && kind != .text {
+            return err(.column("the column {name} cannot be {kind.toString()}"))
+        }
+        if kind != kind0 && !becomes(kind0, kind) {
+            return err(.column("the column {name} is {kind0.toString()} in the struct, which cannot be written as {kind.toString()}"))
+        }
+        var width = 0
+        let type = when kind {
+            .bool -> BOOLEAN
+            .int(bits, _) -> if bits > 32 { INT64 } else { INT32 }
+            .half | .float -> FLOAT
+            .double -> DOUBLE
+            .text | .bytes -> BYTES
+            .decimal(precision, scale) -> {
+                if precision < 1 || precision > 18 || scale < 0 || scale > precision {
+                    return err(.column("the column {name}: a decimal has 1 to 18 digits here"))
+                }
+                if precision > 9 { INT64 } else { INT32 }
+            }
+            .date -> INT32
+            .time(unit) -> if unit == .millis { INT32 } else { INT64 }
+            .timestamp(_, _) -> INT64
+            .uuid -> {
+                width = 16
+                FIXED
+            }
+        }
+        if def > 255 || rep > 255 {
+            return err(.value("{name} is nested too deeply"))
+        }
+        let store = if kind == .uuid { Store.blobs } else { storeOf(kind) }
+        specs.append(Spec(path: path, kind: kind, type: type, width: width, store: store, isJson: isJson, maxDef: def, maxRep: rep))
+        ok(.leaf(specs.count - 1))
+    }
+}
+
+fun becomes(from: Kind, to: Kind) -> Bool = when from {
+    .int(_, _) -> when to {
+        .int(_, _) | .date | .time(_) | .timestamp(_, _) | .decimal(_, _) | .double | .float -> true
+        else -> false
+    }
+    .double -> when to {
+        .float | .time(_) | .timestamp(_, _) | .decimal(_, _) -> true
+        else -> false
+    }
+    .text -> when to {
+        .date | .timestamp(_, _) | .decimal(_, _) | .uuid -> true
+        else -> false
+    }
+    else -> false
+}
+
+/// A path without the names that only the file has.
+internal fun shown(path: [String]) -> String = path.filter { it != "list" && it != "element" && it != "key_value" }.join(".")
+
+fun isNull(v: json.Value) -> Bool = v.get("type").andThen { it.asStr() } == "null"
+
+fun isAny(v: json.Value) -> Bool = v.asMap()?.count == 0
+
+fun whole(v: json.Value) -> Kind {
+    let top = v.get("maximum").andThen { it.asDouble() } ?? 0.0
+    let low = v.get("minimum").andThen { it.asDouble() } ?? -1.0
+    let signed = low < 0.0
+    let bits = if top == 127.0 || top == 255.0 { 8 } else if top == 32767.0 || top == 65535.0 { 16 } else if top == 2147483647.0 || top == 4294967295.0 { 32 } else { 64 }
+    .int(bits: bits, signed: signed)
+}
+
+/// Puts rows, as JSON, into sinks.
+internal class Shredder {
+    internal let root: Field
+    internal sinks: [Sink]
+    text: [UInt8] = []
+    base: Int = 0
+    end: Int = 0
+    at: Int = 0
+    scratch: [UInt8] = []
+
+    /// `text` is a list of rows.
+    internal fun rows(text: String) fails ParquetError {
+        self.text = raw.solid(text.bytes())
+        end = self.text.count
+        // the words that are read at a time may reach over the end
+        self.text.addAll(List.filled(16, UInt8(0)))
+        base = unsafe { bytesAt(self.text) }
+        at = 1
+        if byte() == 93 {
+            return ok(())
+        }
+        loop {
+            put(root, 0)?
+            let c = byte()
+            at += 1
+            if c == 93 {
+                return ok(())
+            }
+        }
+    }
+
+    fun byte() -> Int = unsafe { ld8(base + at) }
+
+    fun odd() -> ParquetError = .value("the JSON of a row is not as its schema says, at byte {at}")
+
+    fun put(f: Field, rep: Int) fails ParquetError {
+        let c = byte()
+        if c == 110 {
+            // null: nothing there, or a number that JSON does not have
+            at += 4
+            if f.optional {
+                nothing(f, rep, f.def - 1)
+                return ok(())
+            }
+            if let .leaf(k) = f.form {
+                let s = sinks[k]
+                if s.store == .doubles {
+                    note(s, rep, f.def)
+                    s.doubles.append(0.0 / 0.0)
+                    return ok(())
+                }
+                if s.spec.isJson {
+                    note(s, rep, f.def)
+                    s.data.addAll([110, 117, 108, 108])
+                    s.ends.append(s.data.count)
+                    return ok(())
+                }
+            }
+            return err(odd())
+        }
+        when f.form {
+            .leaf(k) -> {
+                let s = sinks[k]
+                note(s, rep, f.def)
+                value(s, c)
+            }
+            .group(kids) -> {
+                at += 1
+                for kid in kids {
+                    let n = kid.key.count
+                    if at + n > end || !same(kid.key, n) {
+                        return err(odd())
+                    }
+                    at += n
+                    put(kid, rep)?
+                    // the comma, or the end
+                    at += 1
+                }
+                ok(())
+            }
+            .list(item) -> {
+                at += 1
+                if byte() == 93 {
+                    at += 1
+                    nothing(f, rep, f.def)
+                    return ok(())
+                }
+                var r = rep
+                loop {
+                    put(item, r)?
+                    r = item.rep
+                    let d = byte()
+                    at += 1
+                    if d == 93 {
+                        return ok(())
+                    }
+                    if d != 44 {
+                        return err(odd())
+                    }
+                }
+            }
+            .map(key, item) -> {
+                at += 1
+                if byte() == 125 {
+                    at += 1
+                    nothing(f, rep, f.def)
+                    return ok(())
+                }
+                var r = rep
+                loop {
+                    if let .leaf(k) = key.form {
+                        let s = sinks[k]
+                        note(s, r, key.def)
+                        if s.store == .ints {
+                            // a number as a name
+                            at += 1
+                            s.ints.append(number()?)
+                            at += 1
+                        } else {
+                            value(s, byte())?
+                        }
+                    }
+                    at += 1
+                    put(item, r)?
+                    r = key.rep
+                    let d = byte()
+                    at += 1
+                    if d == 125 {
+                        return ok(())
+                    }
+                    if d != 44 {
+                        return err(odd())
+                    }
+                }
+            }
+        }
+    }
+
+    fun same(key: [UInt8], n: Int) -> Bool {
+        for i in 0..<n {
+            if text[at + i] != key[i] {
+                return false
+            }
+        }
+        true
+    }
+
+    fun note(s: Sink, rep: Int, def: Int) {
+        if s.maxDef > 0 {
+            s.defs.append(UInt8(def))
+        }
+        if s.maxRep > 0 {
+            s.reps.append(UInt8(rep))
+        }
+    }
+
+    /// Every column below says that there is nothing from level `def` on.
+    fun nothing(f: Field, rep: Int, def: Int) {
+        when f.form {
+            .leaf(k) -> note(sinks[k], rep, def)
+            .group(kids) -> {
+                for kid in kids {
+                    nothing(kid, rep, def)
+                }
+            }
+            .list(item) -> nothing(item, rep, def)
+            .map(key, item) -> {
+                nothing(key, rep, def)
+                nothing(item, rep, def)
+            }
+        }
+    }
+
+    fun value(s: Sink, c: Int) fails ParquetError {
+        if s.spec.isJson {
+            let from = at
+            pass()?
+            s.data.addAll(text[from:at])
+            s.ends.append(s.data.count)
+            return ok(())
+        }
+        when s.kind {
+            .bool -> {
+                s.ints.append(if c == 116 { 1 } else { 0 })
+                at += if c == 116 { 4 } else { 5 }
+            }
+            .int(bits, signed) -> {
+                let v = number()?
+                if bits < 64 {
+                    let low = if signed { -(1 << (bits - 1)) } else { 0 }
+                    let top = if signed { (1 << (bits - 1)) - 1 } else { (1 << bits) - 1 }
+                    if v < low || v > top {
+                        return err(.value("{v} in the column {shown(s.path)} does not fit into {s.kind.toString()}"))
+                    }
+                }
+                s.ints.append(v)
+            }
+            .half | .float | .double -> s.doubles.append(double()?)
+            .text -> {
+                string(s)?
+                s.ends.append(s.data.count)
+            }
+            .bytes -> {
+                at += 1
+                if byte() == 93 {
+                    at += 1
+                } else {
+                    loop {
+                        s.data.append(UInt8(number()? & 255))
+                        at += 1
+                        if text[at - 1] == 93 {
+                            break
+                        }
+                    }
+                }
+                s.ends.append(s.data.count)
+            }
+            .date -> {
+                if c != 34 {
+                    s.ints.append(number()?)
+                } else {
+                    let t = plain()?
+                    let (y, m, d) = date.parseDay(t) else {
+                        return err(.value("\"{t}\" in the column {shown(s.path)} is no day (2026-12-28 is one)"))
+                    }
+                    s.ints.append(date.daysFromCivil(y, m, d))
+                }
+            }
+            .time(unit) -> moment(s, c, unit)?
+            .timestamp(unit, _) -> moment(s, c, unit)?
+            .decimal(_, scale) -> {
+                let from = if c == 34 { at + 1 } else { at }
+                pass()?
+                let to = if c == 34 { at - 1 } else { at }
+                s.ints.append(exact(from, to, scale, s)?)
+            }
+            .uuid -> {
+                let t = plain()?
+                let u = uuid.parse(t) else {
+                    return err(.value("\"{t}\" in the column {shown(s.path)} is no UUID"))
+                }
+                s.data.addAll(u.bytes())
+                s.ends.append(s.data.count)
+            }
+        }
+        ok(())
+    }
+
+    /// Seconds with a point, text with a day and a time, or a whole number of units.
+    fun moment(s: Sink, c: Int, unit: Unit) fails ParquetError {
+        if c == 34 {
+            let t = plain()?
+            let x = date.parse(t) else {
+                return err(.value("\"{t}\" in the column {shown(s.path)} is no moment (2026-12-28T10:30:00Z is one)"))
+            }
+            // whole seconds apart from the rest, which a Double would round
+            let whole = x.floor()
+            s.ints.append(Int(whole) * unit.perSecond() + Int(((x - whole) * Double(unit.perSecond())).round()))
+            return ok(())
+        }
+        let from = at
+        pass()?
+        var pointed = false
+        for i in from..<at {
+            pointed = pointed || text[i] == 46 || text[i] == 101
+        }
+        let to = at
+        at = from
+        if pointed {
+            let x = double()? * Double(unit.perSecond())
+            if x.abs() > 9.0e18 {
+                return err(.value("a moment in the column {shown(s.path)} is too far away"))
+            }
+            s.ints.append(Int(x.round()))
+        } else {
+            s.ints.append(number()?)
+        }
+        at = to
+        ok(())
+    }
+
+    /// The decimal number in `text[from..<to]` in units of its last digit.
+    fun exact(from: Int, to: Int, scale: Int, s: Sink) fails ParquetError -> Int {
+        var i = from
+        let minus = i < to && text[i] == 45
+        i += if minus { 1 } else { 0 }
+        var v = 0
+        var behind = -1
+        var digits = 0
+        while i < to {
+            let c = Int(text[i])
+            if c == 46 && behind < 0 {
+                behind = 0
+            } else if c >= 48 && c <= 57 {
+                if behind == scale {
+                    // more digits than the column has: only zeros may be left out
+                    if c != 48 {
+                        return err(uneven(from, to, s))
+                    }
+                } else {
+                    v = v * 10 + c - 48
+                    digits += if v > 0 { 1 } else { 0 }
+                    behind += if behind >= 0 { 1 } else { 0 }
+                }
+            } else {
+                return err(uneven(from, to, s))
+            }
+            i += 1
+            if digits > 18 {
+                return err(uneven(from, to, s))
+            }
+        }
+        var left = scale - behind.max(0)
+        while left > 0 {
+            v = v * 10
+            digits += if v > 0 { 1 } else { 0 }
+            left -= 1
+            if digits > 18 {
+                return err(uneven(from, to, s))
+            }
+        }
+        if let .decimal(precision, _) = s.kind {
+            if digits > precision {
+                return err(uneven(from, to, s))
+            }
+        }
+        ok(if minus { -v } else { v })
+    }
+
+    fun uneven(from: Int, to: Int, s: Sink) -> ParquetError =
+        .value("{unsafe { raw.textAt(base + from, to - from) } ?? "a number"} in the column {shown(s.path)} is not exactly a {s.kind.toString()}")
+
+    fun number() fails ParquetError -> Int {
+        let minus = byte() == 45
+        at += if minus { 1 } else { 0 }
+        let from = at
+        var v = 0
+        loop {
+            let c = byte() - 48
+            if c < 0 || c > 9 {
+                break
+            }
+            // (one above Int.MAX is a UInt64, which is kept in the same 64 bits)
+            v = v.wrappingMul(10).wrappingAdd(c)
+            at += 1
+        }
+        if at == from {
+            return err(odd())
+        }
+        ok(if minus { 0.wrappingSub(v) } else { v })
+    }
+
+    fun double() fails ParquetError -> Double {
+        let from = at
+        let minus = byte() == 45
+        at += if minus { 1 } else { 0 }
+        var v = 0
+        var digits = 0
+        var behind = 0
+        var point = false
+        loop {
+            let c = byte()
+            if c >= 48 && c <= 57 {
+                if digits < 18 {
+                    v = v * 10 + c - 48
+                }
+                digits += if v > 0 { 1 } else { 0 }
+                behind += if point { 1 } else { 0 }
+            } else if c == 46 && !point {
+                point = true
+            } else {
+                break
+            }
+            at += 1
+        }
+        let c = byte()
+        if digits <= 15 && behind <= 22 && c != 101 && c != 69 {
+            // both are exact as they are, so the quotient is rounded once
+            let x = Double(v) / TENS[behind]
+            return ok(if minus { -x } else { x })
+        }
+        while isNumeral(byte()) {
+            at += 1
+        }
+        let t = unsafe { raw.textAt(base + from, at - from) } else {
+            return err(odd())
+        }
+        let x = t.parseDouble() else { _ ->
+            return err(odd())
+        }
+        ok(x)
+    }
+
+    /// The text that starts here, without its quotes, into the bytes of `s`.
+    fun string(s: Sink) fails ParquetError {
+        if byte() != 34 {
+            return err(odd())
+        }
+        at += 1
+        var from = at
+        loop {
+            // eight at a time until a quote or a backslash is among them
+            loop {
+                let w = unsafe { ld64(base + at) }
+                let q = w ^ 0x2222222222222222
+                let b = w ^ 0x5c5c5c5c5c5c5c5c
+                let hit = (q.wrappingSub(0x0101010101010101) & (q ^ -1) | b.wrappingSub(0x0101010101010101) & (b ^ -1)) & (0x0101010101010101 << 7)
+                if hit != 0 {
+                    at += hit.trailingZeros() >> 3
+                    break
+                }
+                at += 8
+                if at >= end {
+                    return err(odd())
+                }
+            }
+            copy(s, from, at)
+            let c = byte()
+            at += 1
+            if c == 34 {
+                return ok(())
+            }
+            let e = byte()
+            at += 1
+            when e {
+                110 -> s.data.append(10)
+                116 -> s.data.append(9)
+                114 -> s.data.append(13)
+                98 -> s.data.append(8)
+                102 -> s.data.append(12)
+                117 -> {
+                    var v = hex()?
+                    if v >= 0xD800 && v < 0xDC00 && byte() == 92 {
+                        at += 2
+                        v = 0x10000 + ((v - 0xD800) << 10) + hex()? - 0xDC00
+                    }
+                    if v < 128 {
+                        s.data.append(UInt8(v))
+                    } else if v < 0x800 {
+                        s.data.append(UInt8(0xC0 | (v >> 6)))
+                        s.data.append(UInt8(0x80 | (v & 63)))
+                    } else if v < 0x10000 {
+                        s.data.append(UInt8(0xE0 | (v >> 12)))
+                        s.data.append(UInt8(0x80 | ((v >> 6) & 63)))
+                        s.data.append(UInt8(0x80 | (v & 63)))
+                    } else {
+                        s.data.append(UInt8(0xF0 | ((v >> 18) & 7)))
+                        s.data.append(UInt8(0x80 | ((v >> 12) & 63)))
+                        s.data.append(UInt8(0x80 | ((v >> 6) & 63)))
+                        s.data.append(UInt8(0x80 | (v & 63)))
+                    }
+                }
+                else -> s.data.append(UInt8(e))
+            }
+            from = at
+        }
+    }
+
+    fun copy(s: Sink, from: Int, to: Int) {
+        let n = to - from
+        if n > 24 {
+            s.data.addAll(text[from:to])
+        } else {
+            for i in from..<to {
+                s.data.append(text[i])
+            }
+        }
+    }
+
+    fun hex() fails ParquetError -> Int {
+        var v = 0
+        for _ in 0..<4 {
+            let c = byte()
+            let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { -1 }
+            if d < 0 {
+                return err(odd())
+            }
+            v = v * 16 + d
+            at += 1
+        }
+        ok(v)
+    }
+
+    /// A text that has nothing to be unescaped, or whatever it is.
+    fun plain() fails ParquetError -> String {
+        let from = at + 1
+        pass()?
+        ok(unsafe { raw.textAt(base + from, at - 1 - from) } ?? "")
+    }
+
+    /// Goes past one value of any kind.
+    fun pass() fails ParquetError {
+        let c = byte()
+        if c == 34 {
+            at += 1
+            while byte() != 34 {
+                at += if byte() == 92 { 2 } else { 1 }
+                if at >= end {
+                    return err(odd())
+                }
+            }
+            at += 1
+        } else if c == 91 || c == 123 {
+            var deep = 0
+            loop {
+                let d = byte()
+                if d == 34 {
+                    pass()?
+                    continue
+                }
+                deep += if d == 91 || d == 123 { 1 } else if d == 93 || d == 125 { -1 } else { 0 }
+                at += 1
+                if deep == 0 {
+                    break
+                }
+                if at >= end {
+                    return err(odd())
+                }
+            }
+        } else {
+            while isNumeral(byte()) || (byte() >= 97 && byte() <= 122) {
+                at += 1
+            }
+        }
+        ok(())
+    }
+}
+
+fun isNumeral(c: Int) -> Bool = (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46 || c == 69 || c == 101
+
+static let TENS: [Double] = [1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22]

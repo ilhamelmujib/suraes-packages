@@ -1,0 +1,803 @@
+//! The values of one column in one row group: its pages, read and put into lists.
+
+import bits
+import errors.{ParquetError}
+import lz4
+import raw
+import raw.{bytesAt, ld8, ld16, ld32, ld64, lds32, ldf32, st8, st64}
+import schema.{Leaf, Store, Kind, BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE, BYTES, FIXED, bigDigits, pointed}
+import snappy
+import thrift
+import std.compress
+import std.uuid
+import pkg.zstd
+
+/// More bytes or values than this are in no page.
+const MAX_PAGE = 1 << 30
+/// The bytes to read behind the data of a page.
+internal const PAD = 40
+
+/// What the footer says about a column in a row group.
+internal struct Meta {
+    internal codec: Int = 0
+    internal values: Int = 0
+    internal size: Int = 0
+    /// Bytes to read behind it.
+    internal spare: Int = 0
+    internal rawSize: Int = 0
+    internal dataAt: Int = 0
+    internal dictAt: Int = 0
+    internal type: Int = -1
+    internal elsewhere: Bool = false
+    /// The least and the greatest value, as they are written; nil when nobody knows.
+    internal least: [UInt8]? = nil
+    internal most: [UInt8]? = nil
+    internal nulls: Int = -1
+
+    internal fun start() -> Int = if dictAt > 0 && dictAt < dataAt { dictAt } else { dataAt }
+}
+
+/// The values, one for each slot: for each row, or for each item of the innermost list
+/// around the column. A slot without a value holds a zero or an empty text.
+internal class Chunk {
+    internal let leaf: Leaf
+    internal ints: [Int] = []
+    internal doubles: [Double] = []
+    internal texts: [String] = []
+    internal blobs: [[UInt8]] = []
+    internal slots: Int = 0
+    /// The level of each slot; empty while every one has a value.
+    internal defs: [UInt8] = []
+    /// The levels as they are in the file, for a column in lists.
+    internal entryDefs: [UInt8] = []
+    internal entryReps: [UInt8] = []
+
+    internal fun isNull(i: Int) -> Bool = defs.count > 0 && Int(defs[i]) < leaf.maxDef
+}
+
+/// Where the bytes of values stand: `n` starts and lengths, from the address `base` on.
+class Spans {
+    at: [Int]
+    len: [Int]
+}
+
+internal class Decoder {
+    internal let leaf: Leaf
+    internal let meta: Meta
+    internal out: Chunk
+    dict: Chunk? = nil
+    /// The page, decompressed.
+    page: [UInt8] = []
+    /// The bytes of texts put together again (DELTA_BYTE_ARRAY).
+    joined: [UInt8] = []
+    levelDefs: [UInt8] = []
+    zstandard: zstd.Decompressor? = nil
+
+    fun broken(what: String) -> ParquetError = .broken("{what} in the column {leaf.name}")
+
+    /// Decodes all pages in `data`, which has [PAD] more bytes at its end.
+    internal fun decode(data: [UInt8]) fails ParquetError -> Chunk {
+        let end = data.count - PAD
+        var at = 0
+        var seen = 0
+        while seen < meta.values {
+            if at >= end {
+                return err(broken("pages are missing"))
+            }
+            let r = thrift.Reader(b: data, at: at, end: end)
+            let h = PageHeader.read(r)
+            if !r.bad && (h.rawSize > MAX_PAGE || h.count > MAX_PAGE) {
+                return err(.unsupported("a page of the column {leaf.name} is bigger than 1 GB, which is not read"))
+            }
+            if r.bad || h.size < 0 || h.size > end - r.at || h.rawSize < 0 || h.count < 0 {
+                return err(broken("a page has no proper header"))
+            }
+            at = r.at + h.size
+            when h.type {
+                0 -> {
+                    dataPage(data, r.at, h)?
+                    seen += h.count
+                }
+                3 -> {
+                    dataPage2(data, r.at, h)?
+                    seen += h.count
+                }
+                2 -> {
+                    let p = open(data, r.at, h.size, h.rawSize)?
+                    let d = Chunk(leaf: leaf)
+                    let keep = out
+                    out = d
+                    let e = p + h.rawSize
+                    let done = values(0, p, e, h.count, h.count, 0)
+                    out = keep
+                    done?
+                    dict = d
+                }
+                else -> ()
+            }
+        }
+        if seen != meta.values {
+            return err(broken("there are more values than the file says"))
+        }
+        ok(out)
+    }
+
+    /// The address of the page's bytes, decompressed.
+    fun open(data: [UInt8], from: Int, size: Int, rawSize: Int) fails ParquetError -> Int {
+        if meta.codec == 0 {
+            if size != rawSize {
+                return err(broken("a page has a wrong size"))
+            }
+            return ok(unsafe { bytesAt(data) } + from)
+        }
+        page.truncate(0)
+        when meta.codec {
+            1 -> {
+                let d = raw.grow(&page, rawSize + PAD)
+                if !unsafe { snappy.decompressAt(bytesAt(data) + from, size, d, rawSize) } {
+                    return err(broken("a page cannot be decompressed"))
+                }
+            }
+            7 -> lz4Block(data, from, size, rawSize)?
+            5 -> {
+                // the older LZ4 has blocks as Hadoop writes them, or none around it
+                if !hadoop(data, from, size, rawSize) {
+                    page.truncate(0)
+                    lz4Block(data, from, size, rawSize)?
+                }
+            }
+            6 -> {
+                let z = zstandard ?? zstd.Decompressor()
+                zstandard = z
+                let n = z.decompressTo(data, from, from + size, &page, maxSize: rawSize) else { e ->
+                    return err(broken("a page cannot be decompressed ({e.message()})"))
+                }
+                if n != rawSize {
+                    return err(broken("a page has a wrong size"))
+                }
+                raw.grow(&page, PAD)
+            }
+            2 -> {
+                let plain = compress.gunzip(data[from:from + size], maxSize: rawSize) else { e ->
+                    return err(broken("a page cannot be decompressed ({e.message()})"))
+                }
+                page = plain
+                if page.count != rawSize {
+                    return err(broken("a page has a wrong size"))
+                }
+                raw.grow(&page, PAD)
+            }
+            else -> return err(.unsupported("the column {leaf.name} is compressed with {codecName(meta.codec)}, which is not read"))
+        }
+        ok(unsafe { bytesAt(page) })
+    }
+
+    fun lz4Block(data: [UInt8], from: Int, size: Int, rawSize: Int) fails ParquetError {
+        let d = raw.grow(&page, rawSize + PAD)
+        if rawSize > 0 && !unsafe { lz4.decompressAt(bytesAt(data) + from, size, d, rawSize) } {
+            return err(broken("a page cannot be decompressed"))
+        }
+        ok(())
+    }
+
+    fun hadoop(data: [UInt8], from: Int, size: Int, rawSize: Int) -> Bool {
+        let d = raw.grow(&page, rawSize + PAD)
+        let s = unsafe { bytesAt(data) }
+        var at = from
+        let end = from + size
+        var done = 0
+        while at + 8 <= end {
+            let n = data.int32BE(at)
+            let packed = data.int32BE(at + 4)
+            at += 8
+            if n < 0 || packed < 0 || packed > end - at || n > rawSize - done {
+                return false
+            }
+            if !unsafe { lz4.decompressAt(s + at, packed, d + done, n) } {
+                return false
+            }
+            at += packed
+            done += n
+        }
+        at == end && done == rawSize
+    }
+
+    fun dataPage(data: [UInt8], from: Int, h: PageHeader) fails ParquetError {
+        let p = open(data, from, h.size, h.rawSize)?
+        let e = p + h.rawSize
+        var at = p
+        var reps = 0
+        if leaf.maxRep > 0 {
+            if h.repEncoding != 3 {
+                return err(.unsupported("the levels of {leaf.name} are packed in a way of long ago"))
+            }
+            let n = if at + 4 <= e { unsafe { ld32(at) } } else { -1 }
+            if n < 0 || n > e - at - 4 {
+                return err(broken("the levels are broken"))
+            }
+            reps = at + 4
+            at += 4 + n
+        }
+        let repEnd = at
+        var defs = 0
+        if leaf.maxDef > 0 {
+            if h.defEncoding != 3 {
+                return err(.unsupported("the levels of {leaf.name} are packed in a way of long ago"))
+            }
+            let n = if at + 4 <= e { unsafe { ld32(at) } } else { -1 }
+            if n < 0 || n > e - at - 4 {
+                return err(broken("the levels are broken"))
+            }
+            defs = at + 4
+            at += 4 + n
+        }
+        body(h, reps, repEnd, defs, at, at, e)
+    }
+
+    fun dataPage2(data: [UInt8], from: Int, h: PageHeader) fails ParquetError {
+        let lv = h.repSize + h.defSize
+        if h.repSize < 0 || h.defSize < 0 || lv > h.size || lv > h.rawSize {
+            return err(broken("the levels are broken"))
+        }
+        let s = unsafe { bytesAt(data) } + from
+        let size = h.rawSize - lv
+        let p = if h.compressed && meta.codec != 0 && h.size > lv { open(data, from + lv, h.size - lv, size)? } else { s + lv }
+        if p == s + lv && size > h.size - lv {
+            return err(broken("a page has a wrong size"))
+        }
+        body(h, s, s + h.repSize, s + h.repSize, s + lv, p, p + size)
+    }
+
+    /// The levels, then the values.
+    fun body(h: PageHeader, reps: Int, repEnd: Int, defs: Int, defEnd: Int, s: Int, e: Int) fails ParquetError {
+        let n = h.count
+        var there = n
+        var slots = n
+        var lv = 0
+        if leaf.maxDef > 0 {
+            levelDefs.truncate(0)
+            lv = raw.grow(&levelDefs, n)
+            there = if n == 0 { 0 } else { unsafe { bits.levels(defs, defEnd, bitsFor(leaf.maxDef), n, leaf.maxDef, lv) } }
+            if there < 0 {
+                return err(broken("the levels are broken"))
+            }
+        }
+        if leaf.maxRep > 0 {
+            let base = out.entryReps.count
+            let d = raw.grow(&out.entryReps, n) + base
+            if n > 0 && unsafe { bits.levels(reps, repEnd, bitsFor(leaf.maxRep), n, 0, d) } < 0 {
+                return err(broken("the levels are broken"))
+            }
+            out.entryDefs.addAll(levelDefs)
+            // an empty list has levels, but no slot
+            slots = 0
+            unsafe {
+                for i in 0..<n {
+                    let v = ld8(lv + i)
+                    if v >= leaf.slotDef {
+                        st8(lv + slots, v)
+                        slots += 1
+                    }
+                }
+            }
+        }
+        if there < slots || out.defs.count > 0 {
+            if out.defs.count == 0 && out.slots > 0 {
+                out.defs = List.filled(out.slots, UInt8(leaf.maxDef))
+            }
+            let base = out.defs.count
+            let d = raw.grow(&out.defs, slots) + base
+            unsafe { raw.copy(d, lv, slots) }
+        }
+        values(h.encoding, s, e, there, slots, if there < slots { lv } else { 0 })
+    }
+
+    /// Adds `slots` values, `n` of them from the data, the others (whose level at `lv` is
+    /// lower) empty.
+    fun values(encoding: Int, s: Int, e: Int, n: Int, slots: Int, lv: Int) fails ParquetError {
+        if e < s {
+            return err(broken("a page ends too early"))
+        }
+        if encoding == 4 || encoding > 9 {
+            return err(strange(encoding))
+        }
+        out.slots += slots
+        if n == 0 {
+            when leaf.store {
+                .ints -> raw.growInts(&out.ints, slots)
+                .doubles -> raw.growDoubles(&out.doubles, slots)
+                .texts -> {
+                    for _ in 0..<slots {
+                        out.texts.append("")
+                    }
+                }
+                .blobs -> {
+                    for _ in 0..<slots {
+                        out.blobs.append([])
+                    }
+                }
+            }
+            return ok(())
+        }
+        if encoding == 2 || encoding == 8 {
+            return fromDict(s, e, n, slots, lv)
+        }
+        if leaf.type == BYTES || leaf.type == FIXED {
+            let sp = spans(encoding, s, e, n)?
+            let from = if joined.count > 0 { unsafe { bytesAt(joined) } } else { s }
+            let r = put(from, sp, slots, lv)
+            joined.truncate(0)
+            return r
+        }
+        if leaf.store == .doubles {
+            let d = raw.growDoubles(&out.doubles, slots)
+            if !unsafe { floats(encoding, s, e, n, d) }? {
+                return err(broken("a page ends too early"))
+            }
+            unsafe { spread(d, n, slots, lv, leaf.maxDef) }
+        } else {
+            let d = raw.growInts(&out.ints, slots)
+            if !unsafe { whole(encoding, s, e, n, d) }? {
+                return err(broken("a page ends too early"))
+            }
+            unsafe { spread(d, n, slots, lv, leaf.maxDef) }
+        }
+        ok(())
+    }
+
+    fun strange(encoding: Int) -> ParquetError = .unsupported("the column {leaf.name} has values in the encoding {encoding}, which is not read")
+
+    unsafe fun floats(encoding: Int, s: Int, e: Int, n: Int, d: Int) fails ParquetError -> Bool {
+        let w = if leaf.type == FLOAT { 4 } else { 8 }
+        if n * w > e - s {
+            return ok(false)
+        }
+        when encoding {
+            0 -> {
+                if w == 8 {
+                    raw.copy(d, s, 8 * n)
+                } else {
+                    for i in 0..<n {
+                        raw.stf64(d + 8 * i, ldf32(s + 4 * i))
+                    }
+                }
+            }
+            9 -> {
+                for i in 0..<n {
+                    st64(d + 8 * i, split(s, n, w, i))
+                }
+                if w == 4 {
+                    for i in 0..<n {
+                        raw.stf64(d + 8 * i, ldf32(d + 8 * i))
+                    }
+                }
+            }
+            else -> return err(strange(encoding))
+        }
+        ok(true)
+    }
+
+    unsafe fun whole(encoding: Int, s: Int, e: Int, n: Int, d: Int) fails ParquetError -> Bool {
+        if leaf.type == BOOLEAN {
+            if encoding == 3 {
+                let size = if s + 4 <= e { ld32(s) } else { -1 }
+                if size < 0 || size > e - s - 4 {
+                    return ok(false)
+                }
+                return ok(bits.runs(s + 4, s + 4 + size, 1, n, d))
+            }
+            if encoding != 0 {
+                return err(strange(encoding))
+            }
+            if (n + 7) >> 3 > e - s {
+                return ok(false)
+            }
+            bits.unpack(s, n, 1, d)
+            return ok(true)
+        }
+        if leaf.type == INT96 {
+            if encoding != 0 {
+                return err(strange(encoding))
+            }
+            if 12 * n > e - s {
+                return ok(false)
+            }
+            for i in 0..<n {
+                // nanoseconds of the day, then the day, counted as astronomers do
+                let day = ld32(s + 12 * i + 8) - 2440588
+                st64(d + 8 * i, day.wrappingMul(86400000000000).wrappingAdd(ld64(s + 12 * i)))
+            }
+            return ok(true)
+        }
+        let w = if leaf.type == INT32 { 4 } else { 8 }
+        when encoding {
+            0 -> {
+                if n * w > e - s {
+                    return ok(false)
+                }
+                if w == 8 {
+                    raw.copy(d, s, 8 * n)
+                    return ok(true)
+                }
+                for i in 0..<n {
+                    st64(d + 8 * i, lds32(s + 4 * i))
+                }
+            }
+            5 -> {
+                if bits.deltas(s, e, n, d) < 0 {
+                    return ok(false)
+                }
+                if w == 4 {
+                    for i in 0..<n {
+                        st64(d + 8 * i, lds32(d + 8 * i))
+                    }
+                }
+            }
+            9 -> {
+                if n * w > e - s {
+                    return ok(false)
+                }
+                for i in 0..<n {
+                    st64(d + 8 * i, split(s, n, w, i))
+                }
+                if w == 4 {
+                    for i in 0..<n {
+                        st64(d + 8 * i, lds32(d + 8 * i))
+                    }
+                }
+            }
+            else -> return err(strange(encoding))
+        }
+        if w == 4 {
+            if let .int(bits, signed) = leaf.kind {
+                if !signed && bits == 32 {
+                    for i in 0..<n {
+                        st64(d + 8 * i, ld32(d + 8 * i))
+                    }
+                }
+            }
+        }
+        ok(true)
+    }
+
+    /// Where the `n` values of bytes are.
+    fun spans(encoding: Int, s: Int, e: Int, n: Int) fails ParquetError -> Spans {
+        let sp = Spans(at: List.filled(n, 0), len: List.filled(n, 0))
+        let at = unsafe { raw.wordsAt(sp.at) }
+        let len = unsafe { raw.wordsAt(sp.len) }
+        let early = broken("a page ends too early")
+        when encoding {
+            0 -> {
+                if leaf.type == FIXED {
+                    if n * leaf.width > e - s {
+                        return err(early)
+                    }
+                    for i in 0..<n {
+                        sp.at[i] = i * leaf.width
+                        sp.len[i] = leaf.width
+                    }
+                } else {
+                    var p = s
+                    unsafe {
+                        for i in 0..<n {
+                            if p + 4 > e {
+                                return err(early)
+                            }
+                            let k = ld32(p)
+                            p += 4
+                            if k > e - p {
+                                return err(early)
+                            }
+                            st64(at + 8 * i, p - s)
+                            st64(len + 8 * i, k)
+                            p += k
+                        }
+                    }
+                }
+            }
+            6 -> {
+                let p = unsafe { bits.deltas(s, e, n, len) }
+                if p < 0 {
+                    return err(early)
+                }
+                var q = p
+                for i in 0..<n {
+                    let k = sp.len[i]
+                    if k < 0 || k > e - q {
+                        return err(early)
+                    }
+                    sp.at[i] = q - s
+                    q += k
+                }
+            }
+            7 -> {
+                // how much each shares with the one before, then the rest of each
+                let p = unsafe { bits.deltas(s, e, n, at) }
+                let q0 = if p < 0 { -1 } else { unsafe { bits.deltas(p, e, n, len) } }
+                if q0 < 0 {
+                    return err(early)
+                }
+                var total = 0
+                var q = q0
+                var before = 0
+                for i in 0..<n {
+                    let same = sp.at[i]
+                    let k = sp.len[i]
+                    if same < 0 || same > before || k < 0 || k > e - q || total > MAX_PAGE {
+                        return err(early)
+                    }
+                    before = same + k
+                    q += k
+                    total += before
+                }
+                joined.truncate(0)
+                let d = raw.grow(&joined, total + PAD)
+                q = q0
+                var o = 0
+                var last = 0
+                for i in 0..<n {
+                    let same = sp.at[i]
+                    let k = sp.len[i]
+                    unsafe {
+                        raw.copy(d + o, d + last, same)
+                        raw.copy(d + o + same, q, k)
+                    }
+                    q += k
+                    sp.at[i] = o
+                    sp.len[i] = same + k
+                    last = o
+                    o += same + k
+                }
+                if leaf.type == FIXED {
+                    for i in 0..<n {
+                        if sp.len[i] != leaf.width {
+                            return err(broken("a value has a wrong size"))
+                        }
+                    }
+                }
+            }
+            9 -> {
+                if leaf.type != FIXED {
+                    return err(strange(encoding))
+                }
+                let w = leaf.width
+                if n * w > e - s {
+                    return err(early)
+                }
+                joined.truncate(0)
+                let d = raw.grow(&joined, n * w + PAD)
+                unsafe {
+                    for i in 0..<n {
+                        for k in 0..<w {
+                            st8(d + i * w + k, ld8(s + k * n + i))
+                        }
+                    }
+                }
+                for i in 0..<n {
+                    sp.at[i] = i * w
+                    sp.len[i] = w
+                }
+            }
+            else -> return err(strange(encoding))
+        }
+        ok(sp)
+    }
+
+    /// Adds the values that stand at `sp`, in the form the column has.
+    fun put(base: Int, sp: Spans, slots: Int, lv: Int) fails ParquetError {
+        var k = 0
+        let top = leaf.maxDef
+        for i in 0..<slots {
+            let isThere = lv == 0 || unsafe { ld8(lv + i) } == top
+            let a = if isThere { base + sp.at[k] } else { 0 }
+            let n = if isThere { sp.len[k] } else { 0 }
+            k += if isThere { 1 } else { 0 }
+            when leaf.kind {
+                .text -> {
+                    if !isThere {
+                        out.texts.append("")
+                        continue
+                    }
+                    let t = unsafe { raw.textAt(a, n) } else {
+                        return err(broken("a text is not UTF-8"))
+                    }
+                    out.texts.append(t)
+                }
+                .uuid -> out.texts.append(if isThere { (uuid.fromBytes(copied(a, n))?.toString()) ?? "" } else { "" })
+                .decimal(precision, scale) -> {
+                    if precision > 18 {
+                        if !isThere {
+                            out.texts.append("")
+                            continue
+                        }
+                        let (digits, minus) = bigDigits(copied(a, n))
+                        out.texts.append(pointed(digits, scale, minus))
+                    } else {
+                        var v = if n > 0 && unsafe { ld8(a) } > 127 { -1 } else { 0 }
+                        for j in (n - 8).max(0)..<n {
+                            v = (v << 8) | unsafe { ld8(a + j) }
+                        }
+                        out.ints.append(v)
+                    }
+                }
+                .half -> out.doubles.append(if isThere { halfFloat(unsafe { ld16(a) }) } else { 0.0 })
+                else -> out.blobs.append(copied(a, n))
+            }
+        }
+        ok(())
+    }
+
+    fun copied(a: Int, n: Int) -> [UInt8] {
+        var b: [UInt8] = []
+        let d = raw.grow(&b, n)
+        unsafe { raw.copy(d, a, n) }
+        b
+    }
+
+    fun fromDict(s: Int, e: Int, n: Int, slots: Int, lv: Int) fails ParquetError {
+        let d = dict else {
+            return err(broken("the dictionary is missing"))
+        }
+        if s >= e {
+            return err(broken("a page ends too early"))
+        }
+        let size = d.slots
+        let width = unsafe { ld8(s) }
+        let top = leaf.maxDef
+        if leaf.store == .ints || leaf.store == .doubles {
+            // the places first, where the values will be
+            let isInt = leaf.store == .ints
+            let to = if isInt { raw.growInts(&out.ints, slots) } else { raw.growDoubles(&out.doubles, slots) }
+            let from = unsafe { if isInt { raw.wordsAt(d.ints) } else { raw.doublesAt(d.doubles) } }
+            if !unsafe { bits.runs(s + 1, e, width, n, to) } {
+                return err(broken("the places in the dictionary are broken"))
+            }
+            unsafe {
+                for i in 0..<n {
+                    let k = ld64(to + 8 * i)
+                    if k >= size {
+                        return err(broken("the places in the dictionary are broken"))
+                    }
+                    st64(to + 8 * i, ld64(from + 8 * k))
+                }
+                spread(to, n, slots, lv, top)
+            }
+            return ok(())
+        }
+        let codes = List.filled(n, 0)
+        if !unsafe { bits.runs(s + 1, e, width, n, raw.wordsAt(codes)) } {
+            return err(broken("the places in the dictionary are broken"))
+        }
+        var k = 0
+        let isText = leaf.store == .texts
+        for i in 0..<slots {
+            if lv != 0 && unsafe { ld8(lv + i) } != top {
+                if isText {
+                    out.texts.append("")
+                } else {
+                    out.blobs.append([])
+                }
+                continue
+            }
+            let c = codes[k]
+            k += 1
+            if c >= size {
+                return err(broken("the places in the dictionary are broken"))
+            }
+            if isText {
+                out.texts.append(d.texts[c])
+            } else {
+                out.blobs.append(d.blobs[c])
+            }
+        }
+        ok(())
+    }
+}
+
+/// Moves the `n` words at `d` to the slots that have a value, and puts zeros into the others.
+unsafe fun spread(d: Int, n: Int, slots: Int, lv: Int, top: Int) {
+    if n == slots {
+        return
+    }
+    var k = n - 1
+    var i = slots - 1
+    while i >= 0 {
+        if ld8(lv + i) == top {
+            st64(d + 8 * i, ld64(d + 8 * k))
+            k -= 1
+        } else {
+            st64(d + 8 * i, 0)
+        }
+        i -= 1
+    }
+}
+
+/// Value `i` of `n`, whose bytes stand in `w` streams (BYTE_STREAM_SPLIT).
+unsafe fun split(s: Int, n: Int, w: Int, i: Int) -> Int {
+    var v = 0
+    var k = w - 1
+    while k >= 0 {
+        v = (v << 8) | ld8(s + k * n + i)
+        k -= 1
+    }
+    v
+}
+
+fun halfFloat(h: Int) -> Double {
+    let e = (h >> 10) & 31
+    let m = Double(h & 1023)
+    let v = if e == 0 {
+        m / 16777216.0
+    } else if e == 31 {
+        if h & 1023 == 0 { 1.0 / 0.0 } else { 0.0 / 0.0 }
+    } else {
+        (1.0 + m / 1024.0) * (if e >= 15 { Double(1 << (e - 15)) } else { 1.0 / Double(1 << (15 - e)) })
+    }
+    if h > 32767 { -v } else { v }
+}
+
+internal fun bitsFor(top: Int) -> Int = 64 - top.leadingZeros()
+
+internal fun codecName(codec: Int) -> String = when codec {
+    0 -> "nothing"
+    1 -> "Snappy"
+    2 -> "gzip"
+    3 -> "LZO"
+    4 -> "Brotli"
+    5 -> "LZ4"
+    6 -> "Zstandard"
+    7 -> "LZ4"
+    else -> "something unknown ({codec})"
+}
+
+class PageHeader {
+    type: Int = -1
+    rawSize: Int = -1
+    size: Int = -1
+    count: Int = 0
+    encoding: Int = 0
+    defEncoding: Int = 3
+    repEncoding: Int = 3
+    defSize: Int = 0
+    repSize: Int = 0
+    compressed: Bool = true
+
+    static fun read(r: thrift.Reader) -> PageHeader {
+        let h = PageHeader()
+        var last = 0
+        while r.next(last) {
+            last = r.id
+            let part = r.id
+            when part {
+                1 -> h.type = r.number()
+                2 -> h.rawSize = r.number()
+                3 -> h.size = r.number()
+                5 | 7 | 8 -> {
+                    var f = 0
+                    while r.next(f) {
+                        f = r.id
+                        if f == 1 {
+                            h.count = r.number()
+                        } else if f == (if part == 8 { 4 } else { 2 }) {
+                            h.encoding = r.number()
+                        } else if part == 5 && f == 3 {
+                            h.defEncoding = r.number()
+                        } else if part == 5 && f == 4 {
+                            h.repEncoding = r.number()
+                        } else if part == 8 && f == 5 {
+                            h.defSize = r.number()
+                        } else if part == 8 && f == 6 {
+                            h.repSize = r.number()
+                        } else if part == 8 && f == 7 {
+                            h.compressed = r.flag()
+                        } else {
+                            r.skip()
+                        }
+                    }
+                }
+                else -> r.skip()
+            }
+        }
+        h
+    }
+}

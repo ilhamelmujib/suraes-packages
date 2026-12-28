@@ -1,0 +1,556 @@
+//! Files that are read: the footer, and the columns of the row groups that are needed.
+
+import chunk.{Chunk, Decoder, Meta, PAD}
+import errors.{ParquetError}
+import filter.{Test, Check}
+import raw
+import rows.{Columns, Place, Row, Probe, Wanted, JsonWriter}
+import schema.{Node, Leaf, Kind, Builder, Store}
+import thrift
+import std.file as files
+import std.record.{Record}
+
+/// So much of the end of a file is read at once: most footers fit in.
+const TAIL = 65536
+
+internal class Group {
+    internal let rows: Int
+    internal let columns: [Meta]
+}
+
+/// A column of a file.
+public struct Column {
+    /// Its name; for one inside others, all names with points between them.
+    public name: String
+    public kind: Kind
+    /// Whether values may be missing.
+    public optional: Bool
+    /// Whether it is inside a list, so that a row may have many values.
+    public inList: Bool
+}
+
+/// Where the bytes of a file come from.
+internal enum Source {
+    disk(files.File)
+    memory([UInt8])
+    ranges((Int, Int) -> Result[[UInt8], Error])
+
+    /// `count` bytes from `offset` on, and [PAD] zeros.
+    internal fun read(offset: Int, count: Int) fails ParquetError -> [UInt8] {
+        var b: [UInt8] = []
+        when self {
+            .disk(f) -> {
+                b.reserveCapacity(count + PAD)
+                while b.count < count {
+                    let n = f.readInto(&b, offset + b.count, count - b.count) else { e ->
+                        return err(.io(e.message()))
+                    }
+                    if n == 0 {
+                        break
+                    }
+                }
+            }
+            .memory(all) -> {
+                if offset + count <= all.count {
+                    b = all[offset:offset + count]
+                }
+            }
+            .ranges(ask) -> {
+                let got = ask(offset, count) else { e ->
+                    return err(.io(e.message()))
+                }
+                b = raw.solid(got)
+            }
+        }
+        if b.count != count {
+            return err(.io("{count} bytes from {offset} on were asked for, and {b.count} came"))
+        }
+        b.addAll(List.filled(PAD, UInt8(0)))
+        ok(b)
+    }
+}
+
+/// A Parquet file that is open for reading. What it holds is known at once; columns are read
+/// when they are asked for, and only those.
+public class File {
+    source: Source
+    tree: Node
+    leaves: [Leaf]
+    groups: [Group]
+    /// How many rows it has.
+    public let rowCount: Int
+    /// What the program that wrote it noted down.
+    public let notes: [String: String]
+    /// The name of the program that wrote it.
+    public let writtenBy: String
+
+    internal static fun open(source: Source, size: Int) fails ParquetError -> File {
+        if size < 12 {
+            return err(.broken("it is too short"))
+        }
+        let n = TAIL.min(size)
+        var tail = source.read(size - n, n)?
+        let mark = tail[n - 4:n]
+        if mark == [80, 65, 82, 69] {
+            return err(.unsupported("the file is encrypted, which is not read"))
+        }
+        if mark != [80, 65, 82, 49] {
+            return err(.broken("it does not end as a Parquet file does"))
+        }
+        let length = Int(tail[n - 8]) | (Int(tail[n - 7]) << 8) | (Int(tail[n - 6]) << 16) | (Int(tail[n - 5]) << 24)
+        if length > size - 12 {
+            return err(.broken("its footer has a wrong size"))
+        }
+        var from = n - 8 - length
+        if from < 0 {
+            tail = source.read(size - 8 - length, length)?
+            from = 0
+        }
+        File.footer(source, size, thrift.Reader(b: tail, at: from, end: from + length))
+    }
+
+    static fun footer(source: Source, size: Int, r: thrift.Reader) fails ParquetError -> File {
+        let builder = Builder()
+        var tree: Node? = nil
+        var groups: [Group] = []
+        var notes: [String: String] = [:]
+        var by = ""
+        var last = 0
+        while r.next(last) {
+            last = r.id
+            when r.id {
+                2 -> tree = builder.build(r)?
+                4 -> {
+                    for _ in 0..<r.list() {
+                        groups.append(File.group(r, size - 12))
+                        if r.bad {
+                            break
+                        }
+                    }
+                }
+                5 -> {
+                    for _ in 0..<r.list() {
+                        var f = 0
+                        var key = ""
+                        var value = ""
+                        while r.next(f) {
+                            f = r.id
+                            when f {
+                                1 -> key = r.text()
+                                2 -> value = r.text()
+                                else -> r.skip()
+                            }
+                        }
+                        notes[key] = value
+                    }
+                }
+                6 -> by = r.text()
+                else -> r.skip()
+            }
+        }
+        let root = tree else {
+            return err(.broken("its footer cannot be read"))
+        }
+        if r.bad {
+            return err(.broken("its footer cannot be read"))
+        }
+        var total = 0
+        for g in groups {
+            total += g.rows
+            if g.columns.count != builder.leaves.count {
+                return err(.broken("a row group has not all columns"))
+            }
+            for i in 0..<g.columns.count {
+                let m = g.columns[i]
+                if m.elsewhere {
+                    return err(.unsupported("the columns are in other files, which is not read"))
+                }
+                if m.type != builder.leaves[i].type || m.values > 0 && (m.start() < 4 || m.size > size - m.start()) {
+                    return err(.broken("the place of the column {builder.leaves[i].name} is wrong"))
+                }
+                if builder.leaves[i].maxRep == 0 && m.values != g.rows {
+                    return err(.broken("the column {builder.leaves[i].name} has not as many values as there are rows"))
+                }
+            }
+        }
+        ok(File(source: source, tree: root, leaves: builder.leaves, groups: groups, rowCount: total, notes: notes, writtenBy: by))
+    }
+
+    static fun group(r: thrift.Reader, end: Int) -> Group {
+        var columns: [Meta] = []
+        var rows = 0
+        var last = 0
+        while r.next(last) {
+            last = r.id
+            when r.id {
+                1 -> {
+                    for _ in 0..<r.list() {
+                        columns.append(File.meta(r))
+                        if r.bad {
+                            break
+                        }
+                    }
+                }
+                3 -> rows = r.size()
+                else -> r.skip()
+            }
+        }
+        // old writers forgot the header of the dictionary in the size, so a little more is read
+        for i in 0..<columns.count {
+            let m = columns[i]
+            columns[i].spare = (end - m.start() - m.size).min(100).max(0)
+        }
+        Group(rows: rows, columns: columns)
+    }
+
+    static fun meta(r: thrift.Reader) -> Meta {
+        var m = Meta()
+        var last = 0
+        while r.next(last) {
+            last = r.id
+            when r.id {
+                1 -> {
+                    m.elsewhere = true
+                    r.skip()
+                }
+                3 -> {
+                    var f = 0
+                    while r.next(f) {
+                        f = r.id
+                        when f {
+                            1 -> m.type = r.number()
+                            4 -> m.codec = r.number()
+                            5 -> m.values = r.size()
+                            6 -> m.rawSize = r.size()
+                            7 -> m.size = r.size()
+                            9 -> m.dataAt = r.size()
+                            11 -> m.dictAt = r.size()
+                            12 -> File.bounds(r, &m)
+                            else -> r.skip()
+                        }
+                    }
+                }
+                else -> r.skip()
+            }
+        }
+        m
+    }
+
+    static fun bounds(r: thrift.Reader, inout m: Meta) {
+        var f = 0
+        while r.next(f) {
+            f = r.id
+            when f {
+                3 -> m.nulls = r.size()
+                5 -> m.most = r.bytes()
+                6 -> m.least = r.bytes()
+                else -> r.skip()
+            }
+        }
+    }
+
+    /// The columns, those inside others too, in the order of the file.
+    public var columns: [Column] {
+        self.leaves.map { Column(name: it.name, kind: it.kind, optional: it.maxDef > it.maxRep, inList: it.maxRep > 0) }
+    }
+
+    /// How many row groups it has: parts that are read one at a time.
+    public var groupCount: Int { groups.count }
+
+    /// How many rows a row group has.
+    public fun rowsIn(group: Int) -> Int = groups[group].rows
+
+    /// The columns with their types, a line for each.
+    public fun toString() -> String {
+        if let .group(kids) = tree.shape {
+            return "{rowCount} rows\n" + kids.map { "{it.name}: {it.text()}" }.join("\n")
+        }
+        ""
+    }
+
+    /// The rows as values of `T`, a struct with `@derive(Record)`. Only the columns that `T`
+    /// has are read; `matching` leaves out rows, and row groups that cannot have any are not
+    /// read at all.
+    ///
+    /// @param group read this row group only.
+    public fun rows[T: Record](matching: [Test] = [], group: Int = -1) fails ParquetError -> [T] {
+        var out: [T] = []
+        if group < 0 && matching.isEmpty() {
+            out.reserveCapacity(rowCount)
+        }
+        walk[T](matching, group) { x ->
+            out.append(x)
+            ok(true)
+        }?
+        ok(out)
+    }
+
+    /// Hands over one row after another, with no more than one row group in memory.
+    public fun forEach[T: Record](matching: [Test] = [], body: (T) -> Result[(), Error]) fails ParquetError {
+        walk[T](matching, -1) { x -> body(x).map { _ -> true } }
+    }
+
+    /// The first row that passes, or nil.
+    public fun first[T: Record](matching: [Test] = []) fails ParquetError -> T? {
+        var found: T? = nil
+        walk[T](matching, -1) { x ->
+            found = x
+            ok(false)
+        }?
+        ok(found)
+    }
+
+    /// How many rows pass.
+    public fun count(matching: [Test]) fails ParquetError -> Int {
+        let checks = checksOf(matching)?
+        var n = 0
+        for g in groups {
+            if checks.all { it.possible(g.columns[it.leaf.index], g.rows) } {
+                n += (kept(View(file: self, group: g), checks)?).filter { it }.count
+            }
+        }
+        ok(n)
+    }
+
+    /// The rows as JSON, for a table whose columns the program does not know: each row an
+    /// object in a line of its own.
+    public fun json(matching: [Test] = [], group: Int = -1) fails ParquetError -> [String] {
+        var out: [String] = []
+        let checks = checksOf(matching)?
+        for k in 0..<groups.count {
+            let g = groups[k]
+            if group >= 0 && k != group || !checks.all { it.possible(g.columns[it.leaf.index], g.rows) } {
+                continue
+            }
+            let view = View(file: self, group: g)
+            let keep = kept(view, checks)?
+            view.load(leaves)?
+            let writer = JsonWriter(place: Place(node: tree, view: view, size: g.rows))
+            for i in 0..<g.rows {
+                if keep[i] {
+                    out.append(writer.row(i)?)
+                }
+            }
+        }
+        ok(out)
+    }
+
+    fun checksOf(matching: [Test]) fails ParquetError -> [Check] {
+        var out: [Check] = []
+        for t in matching {
+            out.append(Check.of(t, leafNamed(t.column)?)?)
+        }
+        ok(out)
+    }
+
+    fun kept(view: View, checks: [Check]) fails ParquetError -> [Bool] {
+        var keep = List.filled(view.group.rows, true)
+        view.load(checks.map { it.leaf })?
+        for c in checks {
+            c.apply(view.column(c.leaf)?, &keep)
+        }
+        ok(keep)
+    }
+
+    fun walk[T: Record](matching: [Test], only: Int, body: (T) -> Result[Bool, Error]) fails ParquetError {
+        let checks = checksOf(matching)?
+        let wanted = Wanted()
+        let _ = T.fromRecord(Probe(node: tree, wanted: wanted))
+        for k in 0..<groups.count {
+            let g = groups[k]
+            if only >= 0 && k != only || g.rows == 0 || !checks.all { it.possible(g.columns[it.leaf.index], g.rows) } {
+                continue
+            }
+            let view = View(file: self, group: g)
+            var keep: [Bool] = []
+            if !checks.isEmpty() {
+                keep = kept(view, checks)?
+                if !keep.any { it } {
+                    continue
+                }
+            }
+            view.load(wanted.leaves)?
+            let place = Place(node: tree, view: view, size: g.rows)
+            for i in 0..<g.rows {
+                if keep.count > 0 && !keep[i] {
+                    continue
+                }
+                let x = T.fromRecord(Row(place: place, i: i)) else { e ->
+                    return err(view.failure ?? .column(e.message()))
+                }
+                let more = body(x) else { e ->
+                    return err(.io(e.message()))
+                }
+                if !more {
+                    return ok(())
+                }
+            }
+            wanted.leaves = view.asked()
+        }
+        ok(())
+    }
+
+    internal fun leafNamed(name: String) fails ParquetError -> Leaf {
+        for l in leaves {
+            if l.name == name {
+                return ok(l)
+            }
+        }
+        var node = tree
+        for part in name.split(".") {
+            let next = node.named(part) else {
+                return err(.column("there is no column {name}; the file has {tree.childNames()}"))
+            }
+            node = next
+        }
+        if let .leaf(l) = node.shape {
+            return ok(l)
+        }
+        err(.column("the column {name} holds {node.text()}, not one value"))
+    }
+
+    /// The parts of a column, one for each row group.
+    fun parts(name: String, what: Store, kinds: String, missing: Bool) fails ParquetError -> [Chunk] {
+        let l = leafNamed(name)?
+        if l.maxRep > 0 {
+            return err(.column("the column {name} is in a list; read it with rows"))
+        }
+        if l.store != what {
+            return err(.column("the column {name} holds {l.kind.toString()}, not {kinds}"))
+        }
+        let source = self.source
+        let all = groups.parMap { g -> decode(source, l, g.columns[l.index]) }
+        var out: [Chunk] = []
+        for c in all {
+            let c = c?
+            if !missing && c.defs.any { Int(it) < l.maxDef } {
+                return err(.column("the column {name} has no value in some row; say with `or:` what stands for it"))
+            }
+            out.append(c)
+        }
+        ok(out)
+    }
+
+    /// The numbers of a column, one for each row; `or` stands for those that are missing. Days are counted from
+    /// 1970-01-01, and moments in the unit of the column.
+    public fun ints(name: String, or: Int? = nil) fails ParquetError -> [Int] {
+        var out: [Int] = []
+        for c in parts(name, .ints, "whole numbers", or != nil)? {
+            var xs = c.ints
+            if let some(v) = or {
+                if c.defs.count > 0 {
+                    for i in 0..<xs.count {
+                        if c.isNull(i) {
+                            xs[i] = v
+                        }
+                    }
+                }
+            }
+            if out.isEmpty() {
+                out = xs
+            } else {
+                out.addAll(xs)
+            }
+        }
+        ok(out)
+    }
+
+    /// The numbers of a column, one for each row; one that is missing is NaN.
+    public fun doubles(name: String) fails ParquetError -> [Double] {
+        var out: [Double] = []
+        let nan = 0.0 / 0.0
+        for c in parts(name, .doubles, "numbers with a point", true)? {
+            var xs = c.doubles
+            if c.defs.count > 0 {
+                for i in 0..<xs.count {
+                    if c.isNull(i) {
+                        xs[i] = nan
+                    }
+                }
+            }
+            if out.isEmpty() {
+                out = xs
+            } else {
+                out.addAll(xs)
+            }
+        }
+        ok(out)
+    }
+
+    /// The texts of a column, one for each row; `or` stands for those that are missing.
+    public fun texts(name: String, or: String? = nil) fails ParquetError -> [String] {
+        var out: [String] = []
+        for c in parts(name, .texts, "text", or != nil)? {
+            var xs = c.texts
+            if let some(v) = or {
+                if c.defs.count > 0 {
+                    for i in 0..<xs.count {
+                        if c.isNull(i) {
+                            xs[i] = v
+                        }
+                    }
+                }
+            }
+            if out.isEmpty() {
+                out = xs
+            } else {
+                out.addAll(xs)
+            }
+        }
+        ok(out)
+    }
+}
+
+/// Reads and decodes a column of a row group.
+fun decode(source: Source, leaf: Leaf, meta: Meta) fails ParquetError -> Chunk {
+    if meta.values == 0 {
+        return ok(Chunk(leaf: leaf))
+    }
+    let data = source.read(meta.start(), meta.size + meta.spare)?
+    Decoder(leaf: leaf, meta: meta, out: Chunk(leaf: leaf)).decode(data)
+}
+
+/// The columns of a row group that were read.
+class View: Columns {
+    let file: File
+    let group: Group
+    chunks: [Int: Chunk] = [:]
+    failure: ParquetError? = nil
+
+    fun asked() -> [Leaf] = chunks.keys().sorted().map { file.leaves[it] }
+
+    fun misfit(name: String) -> ParquetError {
+        let e = ParquetError.broken("the column {name} has not as many values as there are rows")
+        failure = e
+        e
+    }
+
+    fun column(leaf: Leaf) -> Result[Chunk, ParquetError] {
+        if let c = chunks.get(leaf.index) {
+            return ok(c)
+        }
+        let c = decode(file.source, leaf, group.columns[leaf.index]) else { e ->
+            failure = e
+            return err(e)
+        }
+        chunks[leaf.index] = c
+        ok(c)
+    }
+
+    /// Reads columns at the same time, on all cores.
+    fun load(leaves: [Leaf]) fails ParquetError {
+        var need: [Leaf] = []
+        for l in leaves {
+            if chunks.get(l.index) == nil && !need.any { it.index == l.index } {
+                need.append(l)
+            }
+        }
+        let source = file.source
+        let metas = group.columns
+        let got = need.parMap { l -> decode(source, l, metas[l.index]) }
+        for i in 0..<need.count {
+            chunks[need[i].index] = got[i]?
+        }
+        ok(())
+    }
+}
