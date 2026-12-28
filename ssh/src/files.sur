@@ -1,0 +1,676 @@
+//! Files of the server, over SFTP.
+
+import std.bytes.{Reader}
+import std.crypto
+import std.file.{File}
+import std.fs
+import std.net
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import buf
+import errors.{SshError}
+import line.{Pipe}
+
+/// A file or folder of the server.
+public struct Entry {
+    public name: String
+    /// Where it is.
+    public path: String
+    /// In bytes.
+    public size: Int
+    public isFolder: Bool
+    /// Whether it is a link to something else.
+    public isLink: Bool
+    /// Who may do what, such as `0o644`.
+    public mode: Int
+    /// When it was changed, in seconds since 1970.
+    public changed: Double
+}
+
+struct Reply {
+    kind: Int
+    /// Where the reply goes on, after its number.
+    body: [UInt8]
+}
+
+/// Who waits for which answer.
+class Desk {
+    let waiting: Mutex[[Int: Channel[(Int, Reply)]]] = Mutex([:])
+    let isOver: Atomic[Bool] = Atomic(false)
+
+    fun answer(id: Int, r: Reply) {
+        let c: Channel[(Int, Reply)]? = self.waiting.with { inout w ->
+            let c = w.get(id)
+            let _ = w.remove(id)
+            c
+        }
+        if let c = c {
+            let _ = c.trySend((id, r))
+        }
+    }
+
+    fun end() {
+        self.isOver.store(true)
+        let all = self.waiting.with { inout w ->
+            let l = w.keys().toList()
+            w = [:]
+            l
+        }
+        let _ = all
+    }
+}
+
+/// How many pieces are on their way at the same time.
+const AHEAD = 64
+
+/// The files of a server. Tasks may use it at the same time.
+public class Files {
+    let pipe: Pipe
+    let desk: Desk
+    let last: Atomic[Int]
+    /// One task writes at a time.
+    let turn: Mutex[Int]
+    let piece: Atomic[Int]
+    let canReplace: Atomic[Bool]
+    let limit: Double
+
+    // ---------- talking ----------
+
+    fun begin(kind: Int, more: [UInt8], c: Channel[(Int, Reply)]) fails SshError -> Int {
+        let id = self.last.add(1) & 0x7fffffff
+        self.desk.waiting.with { inout w -> w[id] = c }
+        var w = buf.writer()
+        w.reserve(more.count + 9)
+        w.uint32(more.count + 5)
+        w.uint8(kind)
+        w.uint32(id)
+        w.bytes(more)
+        self.turn.with { inout _ -> self.pipe.write(w.data) }.mapErr { _ -> SshError.closed(self.pipe.line.reason()) }?
+        id
+    }
+
+    fun got(c: Channel[(Int, Reply)]) fails SshError -> (Int, Reply) {
+        var waited = 0.0
+        loop {
+            if let r = c.receive(timeout: 1.0) {
+                return r
+            }
+            waited += 1.0
+            if self.desk.isOver.load() {
+                return err(.closed(self.pipe.line.reason()))
+            }
+            if waited > self.limit {
+                return err(.late("no answer about a file in {self.limit:.0} s"))
+            }
+        }
+    }
+
+    fun ask(kind: Int, more: [UInt8]) fails SshError -> Reply {
+        let c = Channel[(Int, Reply)](capacity: 1)
+        self.begin(kind, more, c)?
+        (self.got(c)?).1
+    }
+
+    /// Asks for something that is only done.
+    fun does(what: String, kind: Int, more: [UInt8]) fails SshError {
+        let r = self.ask(kind, more)?
+        if let e = wrong(r, what) {
+            return err(e)
+        }
+    }
+
+    fun about(kind: Int, path: String) fails SshError -> Entry? {
+        var w = buf.writer()
+        w.words(path)
+        let r = self.ask(kind, w.data)?
+        if r.kind != 105 {
+            return when wrong(r, path) {
+                some(.missing(_)) -> nil
+                some(e) -> err(e)
+                nil -> err(.refused("{path}: the server gave no answer that fits"))
+            }
+        }
+        var b = buf.reader(r.body)
+        entry(&b, path.split("/").last ?? path, path).mapErr { e -> SshError.refused("{path}: {e.message()}") }?
+    }
+
+    // ---------- looking ----------
+
+    /// What is there, or nil when nothing is. Links are followed.
+    public fun info(path: String) fails SshError -> Entry? = self.about(17, path)
+
+    public fun exists(path: String) fails SshError -> Bool = self.info(path)? != nil
+
+    /// The whole path of one that begins where you are, or has `..` in it. `.` is where you are.
+    public fun fullPath(path: String) fails SshError -> String {
+        var w = buf.writer()
+        w.words(path)
+        let r = self.ask(16, w.data)?
+        if r.kind != 104 {
+            return err(wrong(r, path) ?? .refused("{path}: the server gave no answer that fits"))
+        }
+        var b = buf.reader(r.body, 4)
+        b.words().mapErr { e -> SshError.refused("{path}: {e.message()}") }
+    }
+
+    /// What is in a folder, sorted by name.
+    public fun list(folder: String) fails SshError -> [Entry] {
+        let h = self.opened(folder, 11, [])?
+        var out: [Entry] = []
+        var bad: SshError? = nil
+        loop {
+            let r = when self.ask(12, h) {
+                ok(r) -> r
+                err(e) -> {
+                    bad = e
+                    break
+                }
+            }
+            if r.kind != 104 {
+                bad = if codeOf(r) == 1 { nil } else { wrong(r, folder) }
+                break
+            }
+            if let err(e) = entries(r.body, folder, &out) {
+                bad = .refused("{folder}: {e.message()}")
+                break
+            }
+        }
+        self.shut(h)
+        if let e = bad {
+            return err(e)
+        }
+        out.sortedBy { it.name }.toList()
+    }
+
+    // ---------- reading ----------
+
+    fun opened(path: String, kind: Int, more: [UInt8]) fails SshError -> [UInt8] {
+        var w = buf.writer()
+        w.words(path)
+        w.bytes(more)
+        let r = self.ask(kind, w.data)?
+        if r.kind != 102 {
+            return err(wrong(r, path) ?? .refused("{path}: the server gave no answer that fits"))
+        }
+        // (the handle with its length in front, as it is sent back)
+        r.body
+    }
+
+    fun shut(h: [UInt8]) {
+        let _ = self.ask(4, h)
+    }
+
+    fun request(h: [UInt8], at: Int, count: Int, c: Channel[(Int, Reply)]) fails SshError -> Int {
+        var w = buf.writer()
+        w.bytes(h)
+        w.int64(at)
+        w.uint32(count)
+        self.begin(5, w.data, c)
+    }
+
+    /// Reads a file, many pieces at a time, and gives them to `sink` one after the other.
+    fun fetched(path: String, sink: ([UInt8], Int) fails SshError -> ()) fails SshError {
+        let h = self.opened(path, 3, [0, 0, 0, 1, 0, 0, 0, 0])?
+        let r = self.fetch(h, path, sink)
+        self.shut(h)
+        r
+    }
+
+    fun fetch(h: [UInt8], path: String, sink: ([UInt8], Int) fails SshError -> ()) fails SshError {
+        let s = self.ask(8, h)?
+        var b = buf.reader(s.body)
+        let size = if s.kind == 105 { (entry(&b, "", "").ok())?.size ?? 0 } else { 0 }
+        let c = Channel[(Int, Reply)](capacity: AHEAD + 1)
+        let piece = self.piece.load()
+        var early: [Int: Reply] = [:]
+        // what was asked for: the number, where, and how much
+        var asked: [(Int, Int, Int)] = []
+        var first = 0
+        var next = 0
+        var at = 0
+        loop {
+            while next < size && asked.count - first < AHEAD {
+                let n = piece.min(size - next)
+                asked.append((self.request(h, next, n, c)?, next, n))
+                next += n
+            }
+            if first == asked.count {
+                if size > 0 && at >= size {
+                    return ok(())
+                }
+                // (files of the system say that they are empty, and grow while they are read)
+                asked.append((self.request(h, at, piece, c)?, at, piece))
+            }
+            let (id, from, count) = asked[first]
+            first += 1
+            if first > 1024 {
+                asked = asked[first:].toList()
+                first = 0
+            }
+            var r = early.remove(id)
+            while r == nil {
+                let (i, x) = self.got(c)?
+                if i == id {
+                    r = x
+                } else {
+                    early[i] = x
+                }
+            }
+            let x = r ?? continue
+            if x.kind != 103 {
+                if codeOf(x) == 1 {
+                    if at < size {
+                        return err(.refused("{path} became shorter while it was read"))
+                    }
+                    return ok(())
+                }
+                return err(wrong(x, path) ?? .refused("{path}: the server gave no answer that fits"))
+            }
+            var d = x.body[4:].toList()
+            sink(d, size)?
+            at += d.count
+            // (a piece that came shorter: the rest of it, before those that follow)
+            while size > 0 && at < from + count {
+                let one = Channel[(Int, Reply)](capacity: 1)
+                self.request(h, at, from + count - at, one)?
+                let y = (self.got(one)?).1
+                if y.kind != 103 {
+                    return err(wrong(y, path) ?? .refused("{path} became shorter while it was read"))
+                }
+                d = y.body[4:].toList()
+                sink(d, size)?
+                at += d.count
+            }
+        }
+    }
+
+    /// All of a file.
+    public fun read(path: String) fails SshError -> [UInt8] {
+        var out: [UInt8] = []
+        self.fetched(path) { d, _ ->
+            out.addAll(d)
+            ok(())
+        }?
+        out
+    }
+
+    public fun readText(path: String) fails SshError -> String {
+        let b = self.read(path)?
+        net.text(b) ?? return err(.invalid("{path} is no text in UTF-8"))
+    }
+
+    /// Gets a file, or a folder with everything in it. A file is written beside its place and put there when all of it has come.
+    ///
+    /// @param onProgress hears how many bytes have come, and of how many, for each file
+    public fun download(path: String, to: String, onProgress: (Int, Int) -> () = { _, _ -> () }) fails SshError {
+        let e = self.info(path)? ?? return err(.missing(path))
+        if e.isFolder {
+            if !fs.exists(to) {
+                fs.mkdir(to).mapErr { e -> SshError.invalid("{to}: {e.message()}") }?
+            }
+            for x in self.list(path)? {
+                // (a server that means harm could name a file `../../.bashrc`)
+                if x.name.contains("/") || x.name.contains("\\") {
+                    return err(.refused("the server names a file \"{x.name}\""))
+                }
+                if x.isLink && ((self.info(x.path)?)?.isFolder ?? true) {
+                    continue
+                }
+                self.download(x.path, "{to}/{x.name}", onProgress)?
+            }
+            return ok(())
+        }
+        let part = "{to}.{crypto.hex(crypto.randomBytes(4))}.part"
+        let bad = { e: Error -> SshError.invalid("{to}: {e.message()}") }
+        let f = File.open(part, mode: if e.mode & 0o077 == 0 { 0o600 } else if e.mode & 0o100 != 0 { 0o755 } else { 0o644 }).mapErr(bad)?
+        var at = 0
+        let r = self.fetched(path) { d, size ->
+            f.writeAt(at, d).mapErr(bad)?
+            at += d.count
+            onProgress(at, size.max(at))
+            ok(())
+        }
+        f.close()
+        if let err(x) = r {
+            let _ = fs.remove(part)
+            return err(x)
+        }
+        fs.rename(part, to).mapErr(bad)
+    }
+
+    // ---------- writing ----------
+
+    /// Writes many pieces at a time; `next` gives them, and an empty one at the end.
+    fun sent(path: String, mode: Int, isNew: Bool, next: (Int) fails SshError -> [UInt8]) fails SshError {
+        var w = buf.writer()
+        // write, create, and empty it or be the first
+        w.uint32(2 | 8 | (if isNew { 0x20 } else { 0x10 }))
+        if mode > 0 {
+            w.uint32(4)
+            w.uint32(mode)
+        } else {
+            w.uint32(0)
+        }
+        let h = self.opened(path, 3, w.data)?
+        let r = self.send(h, path, next)
+        let c = self.ask(4, h)
+        r?
+        if let e = wrong(c?, path) {
+            return err(e)
+        }
+    }
+
+    fun send(h: [UInt8], path: String, next: (Int) fails SshError -> [UInt8]) fails SshError {
+        let c = Channel[(Int, Reply)](capacity: AHEAD + 1)
+        var open = 0
+        var at = 0
+        var isMore = true
+        while isMore || open > 0 {
+            if isMore && open < AHEAD {
+                let d = next(self.piece.load())?
+                if d.isEmpty {
+                    isMore = false
+                } else {
+                    var w = buf.writer()
+                    w.reserve(d.count + h.count + 12)
+                    w.bytes(h)
+                    w.int64(at)
+                    w.piece(d)
+                    self.begin(6, w.data, c)?
+                    at += d.count
+                    open += 1
+                }
+                continue
+            }
+            let (_, r) = self.got(c)?
+            open -= 1
+            if let e = wrong(r, path) {
+                return err(e)
+            }
+        }
+    }
+
+    /// Writes beside the place, and puts it there in one step.
+    fun placed(path: String, mode: Int, next: (Int) fails SshError -> [UInt8]) fails SshError {
+        // (what a link points to is written, and the link stays)
+        let there = self.info(path)?
+        if there?.isFolder == true {
+            return err(.invalid("{path} is a folder"))
+        }
+        let place = if there != nil { self.fullPath(path)? } else { path }
+        let part = "{place}.{crypto.hex(crypto.randomBytes(4))}.part"
+        let m = if mode > 0 { mode } else { there?.mode ?? 0 }
+        let r = self.sent(part, m, true, next)
+        if let err(e) = r {
+            let _ = self.does(part, 13, named(part))
+            return err(e)
+        }
+        // (what the server's umask took away)
+        if m > 0 {
+            self.setMode(part, m)?
+        }
+        if let err(e) = self.rename(part, place, isReplacing: true) {
+            let _ = self.does(part, 13, named(part))
+            return err(e)
+        }
+    }
+
+    /// Writes a file. Whoever reads it meanwhile sees the old one or the new one, never a half: also when the connection breaks.
+    ///
+    /// @param mode who may do what, such as `0o600`. Without it, a file that was there keeps its own
+    public fun write(path: String, data: [UInt8], mode: Int = 0) fails SshError {
+        var at = 0
+        self.placed(path, mode) { n ->
+            let d = data[at:(at + n).min(data.count)].toList()
+            at += d.count
+            ok(d)
+        }
+    }
+
+    public fun writeText(path: String, text: String, mode: Int = 0) fails SshError = self.write(path, text.bytes().toList(), mode)
+
+    /// Puts a file of this computer there, or a folder with everything in it, as [write] does.
+    ///
+    /// @param onProgress hears how many bytes have gone, and of how many, for each file
+    public fun upload(path: String, to: String, mode: Int = 0, onProgress: (Int, Int) -> () = { _, _ -> () }) fails SshError = self.carried(path, to, mode, onProgress, 0)
+
+    fun carried(path: String, to: String, mode: Int, onProgress: (Int, Int) -> (), depth: Int) fails SshError {
+        if !fs.exists(path) {
+            return err(.invalid("there is no {path} on this computer"))
+        }
+        if let ok(names) = fs.listDir(path) {
+            if depth > 64 {
+                return err(.invalid("{path}: too many folders within each other, or a link that leads back"))
+            }
+            self.makeFolder(to)?
+            for n in names.sorted() {
+                self.carried("{path}/{n}", "{to}/{n}", mode, onProgress, depth + 1)?
+            }
+            return ok(())
+        }
+        let bad = { e: Error -> SshError.invalid("{path}: {e.message()}") }
+        let f = File.open(path, readOnly: true).mapErr(bad)?
+        defer { f.close() }
+        let size = f.size().mapErr(bad)?
+        var at = 0
+        self.placed(to, mode) { n ->
+            let d = f.readAt(at, n).mapErr(bad)?
+            at += d.count
+            onProgress(at, size.max(at))
+            ok(d)
+        }
+    }
+
+    // ---------- changing ----------
+
+    /// Makes a folder, and those that it is in. One that is there is fine.
+    public fun makeFolder(path: String) fails SshError {
+        var so = if path.startsWith("/") { "/" } else { "" }
+        for p in path.split("/") {
+            if p.isEmpty {
+                continue
+            }
+            so = if so.isEmpty || so.endsWith("/") { "{so}{p}" } else { "{so}/{p}" }
+            let there = self.info(so)?
+            if there == nil {
+                var w = buf.writer()
+                w.words(so)
+                w.uint32(0)
+                let r = self.does(so, 14, w.data)
+                // (somebody else may have been faster)
+                if r.isErr() && (self.info(so)?)?.isFolder != true {
+                    return r
+                }
+            } else if there?.isFolder != true {
+                return err(.refused("{so} is a file"))
+            }
+        }
+    }
+
+    /// Removes a file, or a link and not what it points to.
+    public fun remove(path: String) fails SshError = self.does(path, 13, named(path))
+
+    /// Removes a folder. One with something in it only with `hasAll`.
+    ///
+    /// @param hasAll removes everything in it, too. Links are removed, and what they point to stays
+    public fun removeFolder(path: String, hasAll: Bool = false) fails SshError {
+        if hasAll {
+            for e in self.list(path)? {
+                if e.isFolder && !e.isLink {
+                    self.removeFolder(e.path, hasAll: true)?
+                } else {
+                    self.remove(e.path)?
+                }
+            }
+        }
+        self.does(path, 15, named(path))
+    }
+
+    /// Gives it another name or place.
+    ///
+    /// @param isReplacing takes the place of what is there. Without it, that is an error
+    public fun rename(path: String, to: String, isReplacing: Bool = false) fails SshError {
+        var w = buf.writer()
+        if isReplacing && self.canReplace.load() {
+            w.words("posix-rename@openssh.com")
+            w.words(path)
+            w.words(to)
+            return self.does(path, 200, w.data)
+        }
+        if self.info(to)? != nil {
+            if !isReplacing {
+                return err(.refused("{to} is there already"))
+            }
+            // (an old server cannot do both in one step)
+            self.remove(to)?
+        }
+        w.words(path)
+        w.words(to)
+        self.does(path, 18, w.data)
+    }
+
+    /// Says who may do what: `0o755`.
+    public fun setMode(path: String, mode: Int) fails SshError {
+        var w = buf.writer()
+        w.words(path)
+        w.uint32(4)
+        w.uint32(mode & 0o7777)
+        self.does(path, 9, w.data)
+    }
+
+    /// Makes a link at `path` that points to `to`.
+    public fun link(path: String, to: String) fails SshError {
+        var w = buf.writer()
+        // (OpenSSH has them the wrong way round, and everybody follows it)
+        w.words(to)
+        w.words(path)
+        self.does(path, 20, w.data)
+    }
+
+    /// Ends it. The connection stays.
+    public fun close() {
+        self.pipe.close()
+    }
+}
+
+fun named(path: String) -> [UInt8] {
+    var w = buf.writer()
+    w.words(path)
+    w.data
+}
+
+fun codeOf(r: Reply) -> Int = if r.kind == 101 && r.body.count >= 4 { r.body.int32BE(0) & 0xffffffff } else { -1 }
+
+/// The error in an answer; nil when it is a yes.
+fun wrong(r: Reply, path: String) -> SshError? {
+    if r.kind != 101 {
+        return nil
+    }
+    var b = buf.reader(r.body, 4)
+    let said = b.words().ok() ?? ""
+    when codeOf(r) {
+        0 -> nil
+        2 -> SshError.missing(path)
+        3 -> SshError.denied(path)
+        8 -> SshError.refused("{path}: the server cannot do this")
+        _ -> SshError.refused("{path}: {if said.isEmpty { "failed" } else { said.lowercased() }}")
+    }
+}
+
+fun entry(inout b: Reader, name: String, path: String) fails -> Entry {
+    let flags = b.uint32()?
+    let size = if flags & 1 != 0 { b.int64()? } else { 0 }
+    if flags & 2 != 0 {
+        b.skip(8)?
+    }
+    let mode = if flags & 4 != 0 { b.uint32()? } else { 0 }
+    var changed = 0
+    if flags & 8 != 0 {
+        b.skip(4)?
+        changed = b.uint32()?
+    }
+    if flags & 0x80000000 != 0 {
+        for _ in 0..<b.uint32()? {
+            let _ = b.piece()?
+            let _ = b.piece()?
+        }
+    }
+    ok(Entry(name: name, path: path, size: size, isFolder: mode & 0o170000 == 0o040000, isLink: mode & 0o170000 == 0o120000, mode: mode & 0o7777, changed: Double(changed)))
+}
+
+fun entries(body: [UInt8], folder: String, inout out: [Entry]) fails {
+    var b = buf.reader(body)
+    for _ in 0..<b.uint32()? {
+        let name = b.words()?
+        let _ = b.piece()?
+        let e = entry(&b, name, "{folder.removeSuffix("/")}/{name}")?
+        if name != "." && name != ".." {
+            out.append(e)
+        }
+    }
+}
+
+/// Begins to work with the files of a server.
+internal fun begin(pipe: Pipe, limit: Double) fails SshError -> Files {
+    pipe.ask("subsystem", named("sftp"), limit).mapErr { _ -> SshError.refused("the server has no SFTP") }?
+    pipe.write([0, 0, 0, 5, 1, 0, 0, 0, 3])?
+    let desk = Desk()
+    let hello = Channel[Reply](capacity: 1)
+    task.spawnDetached {
+        var b: [UInt8] = []
+        var at = 0
+        loop {
+            while b.count - at >= 4 {
+                let n = b.int32BE(at) & 0xffffffff
+                if n < 1 || n > 1 << 24 {
+                    pipe.close()
+                    desk.end()
+                    return
+                }
+                if b.count - at < 4 + n {
+                    break
+                }
+                let kind = Int(b[at + 4])
+                if kind == 2 {
+                    let _ = hello.trySend(Reply(kind: kind, body: b[at + 5:at + 4 + n].toList()))
+                } else if n >= 5 {
+                    desk.answer(b.int32BE(at + 5) & 0xffffffff, Reply(kind: kind, body: b[at + 9:at + 4 + n].toList()))
+                }
+                at += 4 + n
+            }
+            if at > 0 {
+                b = b[at:].toList()
+                at = 0
+            }
+            if pipe.readInto(&b) == 0 {
+                break
+            }
+        }
+        desk.end()
+    }
+    let h = hello.receive(timeout: limit) ?? return err(.refused("the server has no SFTP"))
+    let f = Files(pipe: pipe, desk: desk, last: Atomic(1), turn: Mutex(0), piece: Atomic(32768), canReplace: Atomic(false), limit: limit)
+    var r = buf.reader(h.body, 4)
+    var hasLimits = false
+    while !r.isAtEnd {
+        let name = r.words().ok() ?? break
+        let _ = r.piece()
+        if name == "posix-rename@openssh.com" {
+            f.canReplace.store(true)
+        } else if name == "limits@openssh.com" {
+            hasLimits = true
+        }
+    }
+    if hasLimits {
+        let a = f.ask(200, named("limits@openssh.com"))?
+        if a.kind == 201 {
+            var l = buf.reader(a.body, 8)
+            let read = l.int64().ok() ?? 0
+            let write = l.int64().ok() ?? 0
+            if read > 0 && write > 0 {
+                f.piece.store(read.min(write).min(65536).max(4096))
+            }
+        }
+    }
+    f
+}

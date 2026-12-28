@@ -1,0 +1,702 @@
+//! A server: logging in, commands, tunnels.
+
+import std.base64
+import std.bytes.{Writer}
+import std.env
+import std.fs
+import std.net
+import std.process
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import agent
+import buf
+import config
+import errors.{SshError}
+import files
+import files.{Files}
+import hosts
+import hosts.{Trust}
+import keys
+import keys.{Key}
+import line
+import line.{Line, Pipe, Wanted, Way}
+
+/// What a command has given.
+public struct Output {
+    /// 0 when all went well; -1 when a signal ended it.
+    public code: Int
+    public out: [UInt8]
+    public errors: [UInt8]
+
+    /// What it wrote, as a text.
+    public fun text() -> String = net.text(self.out) ?? ""
+
+    /// What it wrote to its errors, as a text.
+    public fun errorText() -> String = net.text(self.errors) ?? ""
+}
+
+/// A server that somebody is logged in to. Tasks may use it at the same time: commands, files and tunnels go side by side over one connection.
+///
+/// It ends with [close], or when nobody has it any more.
+public class Server: Drop {
+    internal let line: Line
+    let through: Server?
+    let limit: Double
+    let held: Mutex[Files?] = Mutex(nil)
+    /// Who is logged in, and where: `deploy@web1.example.com`.
+    public let name: String
+
+    /// Runs a command with the shell of the server and gives what it wrote, without the last line break.
+    ///
+    /// ```
+    /// server.run("df -h / | tail -1")?
+    /// server.run("tar -xzf", [file, "-C", folder])?
+    /// ```
+    ///
+    /// @param args are put behind the command, each as one word whatever is in it: a name with spaces, quotes or `; rm -rf /` harms nothing
+    /// @param input what the command reads
+    /// @param env variables for it
+    /// @param timeout the most seconds it may take; 0 for no limit. Then it is ended
+    /// @return an error with what it wrote to its errors, when it does not end with 0
+    public fun run(command: String, args: [String] = [], input: String = "", env: [String: String] = [:], timeout: Double = 0.0) fails SshError -> String {
+        let o = self.output(command, args, input.bytes().toList(), env, timeout)?
+        if o.code != 0 {
+            return err(.failed(command: whole(command, args), code: o.code, errors: o.errorText()))
+        }
+        let t = net.text(o.out) ?? return err(.invalid("what `{command}` wrote is no text; output() gives it as bytes"))
+        t.removeSuffix("\n").removeSuffix("\r")
+    }
+
+    /// Runs a command as [run] does, and gives everything, also when it failed.
+    public fun output(command: String, args: [String] = [], input: [UInt8] = [], env: [String: String] = [:], timeout: Double = 0.0) fails SshError -> Output {
+        let r = self.start(command, args, env)?
+        let end = time.now() + timeout
+        var out: [UInt8] = []
+        var errors: [UInt8] = []
+        var isLate = false
+        scope {
+            // (a command may write before it has read everything)
+            spawn {
+                let _ = r.pipe.write(input)
+                r.pipe.finish()
+            }
+            var isOver = false
+            while !isOver {
+                let bits = r.pipe.next(if timeout > 0.0 { (end - time.now()).max(0.0) } else { -1.0 })
+                if bits.isEmpty {
+                    isLate = true
+                    break
+                }
+                for b in bits {
+                    when b {
+                        .out(d) -> out.addAll(d)
+                        .errors(d) -> errors.addAll(d)
+                        .eof -> {}
+                        .end -> isOver = true
+                    }
+                }
+            }
+            if isLate {
+                r.stop("KILL")
+                r.pipe.close()
+                // (so that nobody waits to write any more)
+                let _ = r.pipe.wake.trySend(true)
+            }
+        }
+        if isLate {
+            return err(.late("`{whole(command, args)}` was not done in {timeout} s"))
+        }
+        Output(code: r.code()?, out: out, errors: errors)
+    }
+
+    /// Starts a command and goes on, to read what it writes while it runs, or to write to it.
+    ///
+    /// ```
+    /// let log = server.start("journalctl -f -u shop")?
+    /// while let line = log.line() { print(line) }
+    /// ```
+    ///
+    /// @param hasTerminal gives it a terminal, for programs that ask for one
+    public fun start(command: String, args: [String] = [], env: [String: String] = [:], hasTerminal: Bool = false) fails SshError -> Running {
+        var c = whole(command, args)
+        for (k, v) in env {
+            if k.isEmpty || k.bytes().any { !(it == 95 || it >= 65 && it <= 90 || it >= 97 && it <= 122 || it >= 48 && it <= 57) } {
+                return err(.invalid("\"{k}\" is no name for a variable"))
+            }
+            c = "export {k}={quoted(v)}; {c}"
+        }
+        if c.contains("\0") {
+            return err(.invalid("a command cannot hold the character 0"))
+        }
+        let p = self.line.open("session", [], 1 << 21, self.limit)?
+        if hasTerminal {
+            var t = buf.writer()
+            t.words(env.get("TERM") ?? "xterm-256color")
+            for n in [80, 24, 0, 0] {
+                t.uint32(n)
+            }
+            t.words("\0")
+            p.ask("pty-req", t.data, self.limit)?
+        }
+        var w = buf.writer()
+        w.words(c)
+        if let err(e) = p.ask("exec", w.data, self.limit) {
+            p.close()
+            return err(e)
+        }
+        Running(command: whole(command, args), pipe: p)
+    }
+
+    /// The files of the server. It is asked for once, and kept.
+    public fun files() fails SshError -> Files {
+        if let f = self.held.with({ it }) {
+            return f
+        }
+        let f = files.begin(self.line.open("session", [], 1 << 23, self.limit)?, self.limit.max(60.0))?
+        self.held.with { inout h -> h = f }
+        f
+    }
+
+    /// Opens a door on this computer that leads to `to`, as the server sees it: a database that only the server reaches.
+    ///
+    /// ```
+    /// let db = server.tunnel("localhost:5432")?
+    /// postgres.connect("postgres://app@{db.address}/shop")?
+    /// ```
+    ///
+    /// @param at where the door is. Without it, at a free port that only this computer can use
+    public fun tunnel(to: String, at: String = "127.0.0.1:0") fails SshError -> Tunnel {
+        let (host, port) = place(to)?
+        let l = net.listen(at).mapErr { e -> SshError.invalid("{at}: {e.message()}") }?
+        let isOver = Atomic(false)
+        let line = self.line
+        let limit = self.limit
+        task.spawnDetached {
+            while let ok(c) = l.accept() {
+                if isOver.load() || !line.isOpen() {
+                    c.close()
+                    break
+                }
+                task.spawnDetached {
+                    when line.open("direct-tcpip", way(host, port), 1 << 21, limit) {
+                        ok(p) -> line.pump(c, p)
+                        err(_) -> c.close()
+                    }
+                }
+            }
+            l.close()
+        }
+        Tunnel(address: l.address, isOver: isOver, line: nil, port: 0)
+    }
+
+    /// The other way round: a port of the server leads to `to`, as this computer sees it.
+    ///
+    /// @param port 0 for a free one. Without a word in the settings of the server, only programs on it reach the port
+    public fun expose(to: String, port: Int = 0, host: String = "localhost") fails SshError -> Tunnel {
+        let _ = place(to)?
+        var w = buf.writer()
+        w.words(host)
+        w.uint32(port)
+        if port > 0 {
+            self.line.serve(port, to)
+        }
+        let r = self.line.ask("tcpip-forward", w.data, self.limit)
+        let b = when r {
+            ok(b) -> b
+            err(_) -> {
+                self.line.serve(port, "")
+                return err(.denied("port {port} of the server"))
+            }
+        }
+        let got = if port == 0 && b.count >= 4 { b.int32BE(0) & 0xffff } else { port }
+        self.line.serve(got, to)
+        Tunnel(address: "{host}:{got}", isOver: Atomic(false), line: self.line, port: got)
+    }
+
+    /// The key that the server has shown, as `SHA256:…`.
+    public fun fingerprint() -> String = keys.fingerprintOf(self.line.shown.with { it })
+
+    /// What was agreed on: how keys are exchanged, and the cipher.
+    public fun agreed() -> (String, String) = self.line.how.with { it }
+
+    /// Whether the connection still stands. One that breaks without a word is noticed after about a minute.
+    public fun isOpen() -> Bool = self.line.isOpen()
+
+    /// Ends the connection, and with it all that goes over it.
+    public fun close() {
+        self.held.with { inout h -> h = nil }
+        self.line.close()
+        if let t = self.through {
+            t.close()
+        }
+    }
+
+    fun drop() {
+        self.close()
+    }
+}
+
+/// A command that runs.
+public class Running {
+    let command: String
+    internal let pipe: Pipe
+    /// What was read and not yet given.
+    let rest: Mutex[[UInt8]] = Mutex([])
+    let said: Mutex[[UInt8]] = Mutex([])
+    let isRead: Atomic[Bool] = Atomic(false)
+
+    /// What it has written since the last time; it waits until there is something. An empty list is the end.
+    public fun read() -> [UInt8] {
+        let r = self.rest.with { inout r ->
+            let x = r
+            r = []
+            x
+        }
+        if !r.isEmpty {
+            return r
+        }
+        while !self.isRead.load() {
+            var out: [UInt8] = []
+            for b in self.pipe.next() {
+                when b {
+                    .out(d) -> out.addAll(d)
+                    // (its last words, for an error; more than that nobody reads)
+                    .errors(d) -> self.said.with { inout s ->
+                        s.addAll(d)
+                        if s.count > 65536 {
+                            s = s[s.count - 32768:].toList()
+                        }
+                    }
+                    .eof -> {}
+                    .end -> self.isRead.store(true)
+                }
+            }
+            if !out.isEmpty {
+                return out
+            }
+        }
+        []
+    }
+
+    /// The next line that it writes, without its end; nil when there are no more.
+    public fun line() -> String? {
+        var b: [UInt8] = []
+        loop {
+            let d = self.read()
+            if d.isEmpty {
+                return if b.isEmpty { nil } else { shown(b) }
+            }
+            let from = b.count
+            b.addAll(d)
+            for i in from..<b.count {
+                if b[i] == 10 {
+                    self.rest.with { inout r -> r = b[i + 1:].toList() }
+                    return shown(b[:i].toList()).removeSuffix("\r")
+                }
+            }
+        }
+    }
+
+    /// What it wrote to its errors so far, at least the end of it. It is complete after [wait].
+    public fun errorText() -> String = shown(self.said.with { it })
+
+    /// Gives it something to read.
+    public fun write(text: String) fails SshError = self.pipe.write(text.bytes().toList())
+
+    public fun writeBytes(data: [UInt8]) fails SshError = self.pipe.write(data)
+
+    /// Says that it gets nothing more to read.
+    public fun finish() {
+        self.pipe.finish()
+    }
+
+    /// Sends it a signal, such as `TERM`, `INT` or `HUP`. Servers older than OpenSSH 8 do not know this; [close] works with all.
+    public fun stop(signal: String = "TERM") {
+        var w = buf.writer()
+        w.words(signal)
+        self.pipe.tell("signal", w.data)
+    }
+
+    /// Waits until it has ended, and gives its code: -1 when a signal ended it. What it still writes is thrown away.
+    public fun wait() fails SshError -> Int {
+        self.pipe.finish()
+        while !self.read().isEmpty {}
+        self.code()
+    }
+
+    /// Lets go of it. Most commands end when they write the next time.
+    public fun close() {
+        self.pipe.close()
+    }
+
+    internal fun code() fails SshError -> Int {
+        let c = self.pipe.code.load()
+        if c == -2 {
+            return err(.closed(if self.pipe.line.isOpen() { "the server did not say how `{self.command}` ended" } else { self.pipe.line.reason() }))
+        }
+        c
+    }
+}
+
+/// A way to a port, until [close].
+public class Tunnel {
+    /// Where the door is: `127.0.0.1:50123`.
+    public let address: String
+    let isOver: Atomic[Bool]
+    let line: Line?
+    let port: Int
+
+    /// Closes the door. What goes through it already goes on.
+    public fun close() {
+        if self.isOver.load() {
+            return
+        }
+        self.isOver.store(true)
+        if let l = self.line {
+            l.serve(self.port, "")
+            var w = buf.writer()
+            w.words(self.address.split(":").toList()[0])
+            w.uint32(self.port)
+            let _ = l.ask("cancel-tcpip-forward", w.data, 10.0)
+        } else if let ok(c) = net.connect(self.address, timeout: 2.0) {
+            // (whoever waits at the door is woken by one more guest)
+            c.close()
+        }
+    }
+}
+
+fun shown(b: [UInt8]) -> String {
+    var isBad = false
+    net.textOr(b, 0, b.count, &isBad)
+}
+
+/// A text as one word for the shell of the server, whatever is in it.
+public fun quoted(text: String) -> String = "'{text.replace("'", "'\\''")}'"
+
+fun whole(command: String, args: [String]) -> String = if args.isEmpty { command } else { "{command} {args.map { quoted(it) }.toList().join(" ")}" }
+
+fun way(host: String, port: Int) -> [UInt8] {
+    var w = buf.writer()
+    w.words(host)
+    w.uint32(port)
+    w.words("127.0.0.1")
+    w.uint32(0)
+    w.data
+}
+
+/// `host:port`, `[::1]:22`.
+fun place(text: String) fails SshError -> (String, Int) {
+    let i = text.split(":").toList()
+    let port = (i.last ?? "").parseInt().ok() ?? 0
+    if i.count < 2 || port < 1 || port > 65535 {
+        return err(.invalid("\"{text}\" needs a host and a port: localhost:5432"))
+    }
+    (i[:-1].join(":").removePrefix("[").removeSuffix("]"), port)
+}
+
+// ---------- connecting ----------
+
+internal struct How {
+    internal key: Key?
+    internal password: String
+    internal passphrase: String
+    internal trust: Trust
+    internal answer: ((String) -> String)? = nil
+    internal timeout: Double
+    internal config: String
+    internal known: String
+    internal fresh: Int
+}
+
+/// Connects to a server and logs in.
+///
+/// It reads `~/.ssh/config` as `ssh` does: names, ports, users, keys, `ProxyJump` and `ProxyCommand`. Without a key or a password it tries the keys of the agent, those of the file, and `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`.
+///
+/// @param to `deploy@web1.example.com`, `web1:2222`, or a name of `~/.ssh/config`
+/// @param key to log in with, and no other: [keyFile], [readKey]
+/// @param password to log in with, also where the server asks for it in a dialog
+/// @param passphrase of the key files
+/// @param answer what else the server asks for, such as a code of an app: it gets the question
+/// @param trust how to be sure that it is the right server
+/// @param timeout the most seconds until somebody is logged in
+/// @param config another file than `~/.ssh/config`; "" for none
+/// @param knownHosts another file than `~/.ssh/known_hosts`
+/// @param through a server that the connection goes over
+public fun connect(to: String, key: Key? = nil, password: String = "", passphrase: String = "", answer: ((String) -> String)? = nil, trust: Trust = .known, timeout: Double = 20.0, config: String = "~/.ssh/config", knownHosts: String = "", through: Server? = nil) fails SshError -> Server =
+    reached(to, How(key: key, password: password, passphrase: passphrase, answer: answer, trust: trust, timeout: timeout, config: config, known: knownHosts, fresh: line.FRESH), through, 0)
+
+internal fun reached(to: String, how: How, through: Server?, depth: Int) fails SshError -> Server {
+    var t = to.trim().removePrefix("ssh://").removeSuffix("/")
+    var user = ""
+    let at = t.split("@").toList()
+    if at.count > 1 {
+        user = at[:-1].join("@")
+        t = at[at.count - 1]
+    }
+    var port = 0
+    if t.startsWith("[") || t.split(":").toList().count == 2 {
+        let (h, p) = place(if t.endsWith("]") { "{t}:22" } else { t })?
+        t = h
+        port = p
+    }
+    if t.isEmpty || t.startsWith("-") {
+        return err(.invalid("\"{to}\" is no server"))
+    }
+    let s = config.settings(how.config, t)?
+    user = if !user.isEmpty { user } else if !s.user.isEmpty { s.user } else { env.var("USER") ?? env.var("LOGNAME") ?? "root" }
+    port = if port > 0 { port } else if s.port > 0 { s.port } else { 22 }
+    let end = time.now() + how.timeout
+    // the way there
+    var via = through
+    if via == nil && !s.jump.isEmpty && s.jump != "none" {
+        if depth > 7 {
+            return err(.invalid("the way to {to} leads in a circle"))
+        }
+        for j in s.jump.split(",") {
+            // (a password is only for the server at the end)
+            let h = How(key: how.key, password: "", passphrase: how.passphrase, answer: how.answer, trust: if let .key(_) = how.trust { .known } else { how.trust }, timeout: how.timeout, config: how.config, known: how.known, fresh: how.fresh)
+            via = reached(j, h, via, depth + 1)?
+        }
+    }
+    let address = if s.host.contains(":") { "[{s.host}]:{port}" } else { "{s.host}:{port}" }
+    let w: Way = if let v = via {
+        .over(v.line.open("direct-tcpip", way(s.host, port), 1 << 21, how.timeout).mapErr { e -> SshError.unreachable("{address} through {v.name}: {e.message().removePrefix("ssh: ")}") }?)
+    } else if !s.command.isEmpty && s.command != "none" {
+        .program(process.start("/bin/sh", ["-c", "exec {config.filled(s.command, s.host, port, user)}"]).mapErr { e -> SshError.unreachable("{s.command}: {e.message()}") }?)
+    } else {
+        .tcp(net.connect(address, timeout: how.timeout).mapErr { e -> SshError.unreachable("{address}: {e.message()}") }?)
+    }
+    let known = keys.full(if !how.known.isEmpty { how.known } else if !s.known.isEmpty { s.known } else { "~/.ssh/known_hosts" })
+    let host = s.host
+    let trust = how.trust
+    let kinds = when trust {
+        .key(k) -> k.split(" ").filter { it.startsWith("ssh-") || it.startsWith("ecdsa-") }.toList()
+        .anyone -> []
+        _ -> hosts.kindsKnown(known, host, port)
+    }
+    let l = Line(way: w, wanted: Wanted(kinds: kinds, check: { blob -> hosts.check(trust, known, host, port, blob) }), fresh: how.fresh)
+    let server = Server(line: l, through: via, limit: how.timeout, name: "{user}@{s.host}")
+    l.begin((end - time.now()).max(0.1)).mapErr { e ->
+        when e {
+            .unreachable(m) -> .unreachable("{address}: {m}")
+            .closed(m) -> .unreachable("{address}: {m}")
+            .late(m) -> .late("{address}: {m}")
+            _ -> e
+        }
+    }?
+    if let err(e) = login(l, user, s, how, end) {
+        server.close()
+        return err(when e {
+            .login(m) -> .login("{server.name}: {m}")
+            .closed(m) -> .login("{server.name}: {m}")
+            .late(m) -> .late("{server.name}: {m}")
+            _ -> e
+        })
+    }
+    server
+}
+
+/// The next message about logging in.
+fun heard(l: Line, end: Double) fails SshError -> [UInt8] {
+    loop {
+        let m = l.login.receive(timeout: (end - time.now()).max(0.05)) ?? return err(.late("nobody was logged in in time"))
+        if m[0] == 1 {
+            return err(.closed(l.reason()))
+        }
+        // (53: a greeting for people)
+        if m[0] != 53 {
+            return m
+        }
+    }
+}
+
+struct Door {
+    line: Line
+    user: String
+    end: Double
+    /// What the server would still take.
+    takes: [String]
+    tried: [String]
+
+    fun request(way: String) -> Writer {
+        var w = buf.message(50)
+        w.words(self.user)
+        w.words("ssh-connection")
+        w.words(way)
+        w
+    }
+
+    /// Whether that was it.
+    mutating fun isIn(m: [UInt8]) fails SshError -> Bool {
+        if m[0] == 52 {
+            return true
+        }
+        if m[0] == 51 {
+            var r = buf.reader(m, 1)
+            self.takes = r.names().ok() ?? []
+        }
+        false
+    }
+
+    /// Tries a key; `sign` gives nil when the one who holds it does not want to.
+    mutating fun byKey(name: String, blob: [UInt8], isAsked: Bool, sign: (String, [UInt8]) fails SshError -> [UInt8]?) fails SshError -> Bool {
+        let kind = keys.kindOf(blob)
+        let known = self.line.takes.with { it }
+        let all = keys.algorithmsOf(kind)
+        let algorithm = all.filter { known.contains(it) }.first ?? all[0]
+        self.tried.append(name)
+        if isAsked {
+            var q = self.request("publickey")
+            q.flag(false)
+            q.words(algorithm)
+            q.piece(blob)
+            self.line.send(q.data)?
+            let m = heard(self.line, self.end)?
+            if m[0] != 60 {
+                return self.isIn(m)
+            }
+        }
+        var w = self.request("publickey")
+        w.flag(true)
+        w.words(algorithm)
+        w.piece(blob)
+        var data = buf.writer()
+        data.piece(self.line.session.with { it })
+        data.bytes(w.data)
+        w.piece(sign(algorithm, data.data)? ?? return false)
+        self.line.send(w.data)?
+        self.isIn(heard(self.line, self.end)?)
+    }
+
+    mutating fun byPassword(password: String) fails SshError -> Bool {
+        self.tried.append("the password")
+        var w = self.request("password")
+        w.flag(false)
+        w.words(password)
+        self.line.send(w.data)?
+        let m = heard(self.line, self.end)?
+        if m[0] == 60 {
+            return err(.login("the password has to be changed first; log in once with `ssh`"))
+        }
+        if self.isIn(m)? {
+            return true
+        }
+        self.takes.contains("keyboard-interactive") && self.byDialog(password, nil)?
+    }
+
+    /// The server asks, and the password or `answer` answers.
+    mutating fun byDialog(password: String, answer: ((String) -> String)?) fails SshError -> Bool {
+        var w = self.request("keyboard-interactive")
+        w.words("")
+        w.words("")
+        self.line.send(w.data)?
+        var isSaid = password.isEmpty
+        loop {
+            let q = heard(self.line, self.end)?
+            if q[0] != 60 {
+                return self.isIn(q)
+            }
+            var r = buf.reader(q, 1)
+            let _ = r.words()
+            let _ = r.words()
+            let _ = r.words()
+            let n = r.uint32().ok() ?? 0
+            var a = buf.message(61)
+            a.uint32(n)
+            for _ in 0..<n {
+                let asked = r.words().ok() ?? return err(.login("the server asked in a wrong way"))
+                let _ = r.flag()
+                if !isSaid && (answer == nil || asked.lowercased().contains("password")) {
+                    a.words(password)
+                    isSaid = true
+                } else if let f = answer {
+                    a.words(f(asked))
+                } else {
+                    return err(.login("the server asks for more than a password: \"{asked.trim()}\"; answer: takes a function for that"))
+                }
+            }
+            self.line.send(a.data)?
+        }
+    }
+}
+
+fun login(l: Line, user: String, s: config.Settings, how: How, end: Double) fails SshError {
+    var w = buf.message(5)
+    w.words("ssh-userauth")
+    l.send(w.data)?
+    if (heard(l, end)?)[0] != 6 {
+        return err(.login("the server lets nobody in"))
+    }
+    var d = Door(line: l, user: user, end: end, takes: [], tried: [])
+    var notes: [String] = []
+    if let k = how.key {
+        if d.byKey("the key {k.fingerprint()}", k.blob, false, { a, data -> ok(some(k.sign(a, data)?)) })? {
+            return ok(())
+        }
+    }
+    if !how.password.isEmpty && (how.key == nil || d.takes.contains("password") || d.takes.contains("keyboard-interactive")) {
+        if how.answer == nil && d.byPassword(how.password)? || how.answer != nil && d.byDialog(how.password, how.answer)? {
+            return ok(())
+        }
+    }
+    if how.key == nil && how.password.isEmpty {
+        let place = agent.place(keys.full(s.agent))
+        var files = s.files.map { config.filled(it, s.host, 22, user) }.toList()
+        let isNamed = !files.isEmpty
+        if !isNamed {
+            files = ["id_ed25519", "id_ecdsa", "id_rsa"].map { keys.full("~/.ssh/{it}") }.toList()
+        }
+        // those that the file names come first
+        let wanted = files.map { publicOf(it) }.toList()
+        let inAgent = agent.keysIn(place)
+        let first = inAgent.filter { wanted.contains(it.blob) }.toList()
+        let others = if s.isOnlyThese { [] } else { inAgent.filter { !wanted.contains(it.blob) }.toList() }
+        for h in first + others {
+            if d.byKey("{if h.comment.isEmpty { keys.fingerprintOf(h.blob) } else { h.comment }} of the agent", h.blob, true, { a, data -> ok(agent.signed(place, h.blob, a, data)) })? {
+                return ok(())
+            }
+        }
+        for f in files {
+            if !fs.exists(f) {
+                if isNamed {
+                    notes.append("{f} is not there")
+                }
+                continue
+            }
+            if first.any { it.blob == publicOf(f) } {
+                continue
+            }
+            when keys.keyFile(f, how.passphrase) {
+                err(e) -> notes.append(e.message().removePrefix("ssh: "))
+                ok(k) -> {
+                    if d.byKey(f, k.blob, false, { a, data -> ok(some(k.sign(a, data)?)) })? {
+                        return ok(())
+                    }
+                }
+            }
+        }
+        if d.tried.isEmpty {
+            // (a server may let somebody in for nothing, and else says what it takes)
+            let q = d.request("none")
+            l.send(q.data)?
+            if d.isIn(heard(l, end)?)? {
+                return ok(())
+            }
+        }
+    }
+    // (a key was right, and a code is wanted as well)
+    if how.password.isEmpty && how.answer != nil && d.takes.contains("keyboard-interactive") && d.byDialog("", how.answer)? {
+        return ok(())
+    }
+    let t = if d.tried.isEmpty { "there was nothing to try" } else { "the server did not take {d.tried.join(", ")}" }
+    err(.login("{t}{if notes.isEmpty { "" } else { "; {notes.join("; ")}" }}; it takes {if d.takes.isEmpty { "nothing more" } else { d.takes.join(", ") }}"))
+}
+
+/// The public half that lies beside a key file.
+fun publicOf(path: String) -> [UInt8] {
+    let p = (fs.readText("{path}.pub").ok() ?? "").split(" ").toList()
+    if p.count > 1 { base64Of(p[1]) } else { [] }
+}
+
+fun base64Of(t: String) -> [UInt8] = base64.decode(t.trim()) ?? []

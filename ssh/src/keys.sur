@@ -1,0 +1,384 @@
+//! Keys: files of `ssh-keygen` and OpenSSL, signatures, fingerprints.
+
+import std.base64
+import std.crypto
+import std.crypto.ec
+import std.crypto.ed25519
+import std.crypto.rsa
+import std.crypto.rsa.{RsaKey, RsaPrivateKey}
+import std.crypto.{Digest}
+import std.env
+import std.fs
+import std.x509
+import std.x509.{Der}
+import bcrypt
+import buf
+import errors.{SshError}
+
+enum Secret {
+    edwards([UInt8])
+    curve(String, [UInt8])
+    rsa(RsaPrivateKey)
+}
+
+/// A private key, to log in with.
+public struct Key {
+    secret: Secret
+    internal blob: [UInt8]
+    /// What stands behind the key in its file, such as `ann@laptop`.
+    public comment: String = ""
+
+    /// The line for `~/.ssh/authorized_keys` on a server.
+    public fun publicLine() -> String = "{kindOf(self.blob)} {base64.encode(self.blob)}{if self.comment.isEmpty { "" } else { " {self.comment}" }}"
+
+    /// `SHA256:…`, as `ssh-keygen -l` shows it.
+    public fun fingerprint() -> String = fingerprintOf(self.blob)
+
+    /// What [readKey] reads, and `ssh` too. It has no passphrase, so keep it where nobody else looks. Only for keys of [newKey].
+    public fun file() -> String {
+        let .edwards(k) = self.secret else { return "" }
+        let public_ = k[32:].toList()
+        var inner = buf.writer()
+        let check = crypto.randomBytes(4)
+        inner.bytes(check)
+        inner.bytes(check)
+        inner.words("ssh-ed25519")
+        inner.piece(public_)
+        inner.piece(k)
+        inner.words(self.comment)
+        var i = 1
+        while inner.data.count % 8 != 0 {
+            inner.uint8(i)
+            i += 1
+        }
+        var w = buf.writer()
+        w.text("openssh-key-v1\0")
+        w.words("none")
+        w.words("none")
+        w.words("")
+        w.uint32(1)
+        w.piece(self.blob)
+        w.piece(inner.data)
+        let t = base64.encode(w.data)
+        var lines: [String] = []
+        var at = 0
+        while at < t.count {
+            lines.append(t[at:(at + 70).min(t.count)])
+            at += 70
+        }
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{lines.join("\n")}\n-----END OPENSSH PRIVATE KEY-----\n"
+    }
+
+    /// What it can sign with, the best first.
+    internal fun algorithms() -> [String] = algorithmsOf(kindOf(self.blob))
+
+    internal fun sign(algorithm: String, data: [UInt8]) fails SshError -> [UInt8] {
+        var w = buf.writer()
+        w.words(algorithm)
+        when self.secret {
+            .edwards(k) -> w.piece(ed25519.sign(k, data))
+            .curve(name, d) -> {
+                let (c, h) = curveOf(name) ?? return err(.invalid("{name} is not possible"))
+                let s = ec.sign(c, d, crypto.hashOf(h, data), h)
+                var two = buf.writer()
+                two.big(s[:s.count / 2].toList())
+                two.big(s[s.count / 2:].toList())
+                w.piece(two.data)
+            }
+            .rsa(k) -> {
+                let h: Digest = if algorithm == "rsa-sha2-512" { .sha512 } else { .sha256 }
+                w.piece(rsa.signPkcs1(k, h, crypto.hashOf(h, data)) ?? return err(.invalid("the RSA key is damaged")))
+            }
+        }
+        w.data
+    }
+}
+
+internal fun curveOf(name: String) -> (ec.Curve, Digest)? = when name {
+    "nistp256" -> (ec.p256(), Digest.sha256)
+    "nistp384" -> (ec.p384(), Digest.sha384)
+    _ -> nil
+}
+
+internal fun algorithmsOf(kind: String) -> [String] = if kind == "ssh-rsa" { ["rsa-sha2-512", "rsa-sha2-256"] } else { [kind] }
+
+internal fun kindOf(blob: [UInt8]) -> String {
+    var r = buf.reader(blob)
+    r.words().ok() ?? ""
+}
+
+internal fun fingerprintOf(blob: [UInt8]) -> String = "SHA256:{base64.encode(crypto.sha256(blob), pad: false)}"
+
+/// Whether `signature` is one of `blob`'s key for `data`, by just this algorithm.
+internal fun isSigned(blob: [UInt8], algorithm: String, signature: [UInt8], data: [UInt8]) -> Bool = checked(blob, algorithm, signature, data).ok() ?? false
+
+fun checked(blob: [UInt8], algorithm: String, signature: [UInt8], data: [UInt8]) fails -> Bool {
+    var s = buf.reader(signature)
+    var k = buf.reader(blob)
+    let kind = k.words()?
+    if s.words()? != algorithm || !algorithmsOf(kind).contains(algorithm) {
+        return ok(false)
+    }
+    let sig = s.piece()?
+    if kind == "ssh-ed25519" {
+        let p = k.piece()?
+        return ok(p.count == 32 && sig.count == 64 && ed25519.verify(p, data, sig))
+    }
+    if kind == "ssh-rsa" {
+        let e = k.piece()?
+        let n = k.piece()?
+        let h: Digest = if algorithm == "rsa-sha2-512" { .sha512 } else { .sha256 }
+        let size = buf.trimmed(n).count
+        if size < 256 || sig.count > size {
+            return ok(false)
+        }
+        return ok(rsa.verifyPkcs1(RsaKey(n: buf.trimmed(n), e: buf.trimmed(e)), h, crypto.hashOf(h, data), buf.padded(sig, size)))
+    }
+    if kind.startsWith("ecdsa-sha2-") {
+        let name = k.words()?
+        let (c, h) = curveOf(name) ?? return ok(false)
+        let p = k.piece()?
+        var two = buf.reader(sig)
+        let size = (p.count - 1) / 2
+        let a = two.piece()?
+        let b = two.piece()?
+        if kind != "ecdsa-sha2-{name}" || buf.trimmed(a).count > size || buf.trimmed(b).count > size {
+            return ok(false)
+        }
+        return ok(ec.verify(c, p, crypto.hashOf(h, data), buf.padded(a, size), buf.padded(b, size)))
+    }
+    ok(false)
+}
+
+// ---------- making and reading ----------
+
+/// A new key (Ed25519).
+public fun newKey(comment: String = "") -> Key = edwards(ed25519.generateKey(), comment)
+
+fun edwards(k: [UInt8], comment: String) -> Key {
+    var w = buf.writer()
+    w.words("ssh-ed25519")
+    w.piece(k[32:].toList())
+    Key(secret: .edwards(k), blob: w.data, comment: comment)
+}
+
+fun curved(name: String, d: [UInt8], comment: String) fails SshError -> Key {
+    let (c, _) = curveOf(name) ?? return err(.invalid("keys of the curve {name} are not possible"))
+    let size = if name == "nistp256" { 32 } else { 48 }
+    let k = buf.padded(d, size)
+    var w = buf.writer()
+    w.words("ecdsa-sha2-{name}")
+    w.words(name)
+    w.piece(ec.publicKey(c, k))
+    Key(secret: .curve(name, k), blob: w.data, comment: comment)
+}
+
+fun ofRsa(k: RsaPrivateKey, comment: String) -> Key {
+    var w = buf.writer()
+    w.words("ssh-rsa")
+    w.big(k.e)
+    w.big(k.n)
+    Key(secret: .rsa(k), blob: w.data, comment: comment)
+}
+
+/// `a` mod `m - 1`, for the short exponents that OpenSSH leaves out.
+fun rest(a: [UInt8], m: [UInt8]) -> [UInt8] {
+    let n = m.count + 1
+    var by = ([UInt8(0)] + m).map { Int(it) }.toList()
+    // (m is odd)
+    by[n - 1] -= 1
+    var r = List.filled(n, 0)
+    for x in a {
+        for bit in 0..<8 {
+            var carry = (Int(x) >> (7 - bit)) & 1
+            var i = n - 1
+            while i >= 0 {
+                let v = r[i] * 2 + carry
+                r[i] = v & 255
+                carry = v >> 8
+                i -= 1
+            }
+            var less = List.filled(n, 0)
+            var borrow = 0
+            i = n - 1
+            while i >= 0 {
+                let v = r[i] - by[i] - borrow
+                less[i] = v & 255
+                borrow = if v < 0 { 1 } else { 0 }
+                i -= 1
+            }
+            if borrow == 0 {
+                r = less
+            }
+        }
+    }
+    buf.trimmed(r.map { UInt8(it) }.toList())
+}
+
+/// Reads a private key out of a text: what `ssh-keygen` writes, and RSA, EC and Ed25519 keys of OpenSSL.
+///
+/// @param passphrase of a key that has one
+public fun readKey(text: String, passphrase: String = "") fails SshError -> Key {
+    let lines = text.replace("\r", "").split("\n").map { it.trim() }.toList()
+    let from = lines.firstIndex { it.startsWith("-----BEGIN ") } ?? return err(.invalid("this is no private key"))
+    let kind = lines[from].removePrefix("-----BEGIN ").removeSuffix("-----")
+    var inside = ""
+    for l in lines[from + 1:] {
+        if l.startsWith("-----END") {
+            break
+        }
+        if l.contains(":") {
+            return err(.invalid("this key has a passphrase in the old form; `ssh-keygen -p -f <file>` writes it anew"))
+        }
+        inside += l
+    }
+    let b = base64.decode(inside) ?? return err(.invalid("the key is damaged"))
+    if kind == "OPENSSH PRIVATE KEY" {
+        return when opened(b, passphrase) {
+            ok(k) -> k
+            err(e) -> err(e)
+        }
+    }
+    if kind == "ENCRYPTED PRIVATE KEY" {
+        return err(.invalid("this key has a passphrase in a form that is not possible; `ssh-keygen -p -f <file>` writes it anew"))
+    }
+    der(b, kind)
+}
+
+/// Reads the private key in a file.
+public fun keyFile(path: String, passphrase: String = "") fails SshError -> Key {
+    let p = full(path)
+    let text = fs.readText(p).mapErr { e -> SshError.invalid("{p}: {e.message()}") }?
+    readKey(text, passphrase).mapErr { e -> SshError.invalid("{p}: {e.message().removePrefix("ssh: ")}") }
+}
+
+internal fun full(path: String) -> String = if path == "~" || path.startsWith("~/") { "{env.var("HOME") ?? ""}{path[1:]}" } else { path }
+
+fun opened(b: [UInt8], passphrase: String) fails SshError -> Key {
+    let bad = { _: Error -> SshError.invalid("the key is damaged") }
+    var r = buf.reader(b)
+    if (r.text(15).ok() ?? "") != "openssh-key-v1\0" {
+        return err(.invalid("the key is damaged"))
+    }
+    let cipher = r.words().mapErr(bad)?
+    let how = r.words().mapErr(bad)?
+    let options = r.piece().mapErr(bad)?
+    if r.uint32().mapErr(bad)? != 1 {
+        return err(.invalid("the file holds several keys"))
+    }
+    let _ = r.piece().mapErr(bad)?
+    var inner = r.piece().mapErr(bad)?
+    if cipher != "none" {
+        if passphrase.isEmpty {
+            return err(.invalid("the key has a passphrase, and none was given"))
+        }
+        let size = when cipher {
+            "aes256-ctr" -> 32
+            "aes192-ctr" -> 24
+            "aes128-ctr" -> 16
+            _ -> return err(.invalid("the key is written with {cipher}, which is not possible; `ssh-keygen -p -Z aes256-ctr -f <file>` writes it anew"))
+        }
+        if how != "bcrypt" {
+            return err(.invalid("the key is written with {how}, which is not possible"))
+        }
+        var o = buf.reader(options)
+        let salt = o.piece().mapErr(bad)?
+        let rounds = o.uint32().mapErr(bad)?
+        if rounds < 1 || rounds > 10000 {
+            return err(.invalid("the key is damaged"))
+        }
+        let k = bcrypt.stretched(passphrase.bytes().toList(), salt, rounds, size + 16)
+        inner = bcrypt.counted(k[:size].toList(), k[size:].toList(), inner)
+    }
+    var i = buf.reader(inner)
+    let one = i.uint32().mapErr(bad)?
+    if i.uint32().mapErr(bad)? != one {
+        return err(.invalid(if cipher == "none" { "the key is damaged" } else { "the passphrase is wrong" }))
+    }
+    let kind = i.words().mapErr(bad)?
+    if kind == "ssh-ed25519" {
+        let _ = i.piece().mapErr(bad)?
+        let k = i.piece().mapErr(bad)?
+        if k.count != 64 {
+            return err(.invalid("the key is damaged"))
+        }
+        return edwards(k, i.words().ok() ?? "")
+    }
+    if kind.startsWith("ecdsa-sha2-") {
+        let name = i.words().mapErr(bad)?
+        let _ = i.piece().mapErr(bad)?
+        let d = i.piece().mapErr(bad)?
+        return curved(name, d, i.words().ok() ?? "")
+    }
+    if kind == "ssh-rsa" {
+        let n = buf.trimmed(i.piece().mapErr(bad)?)
+        let e = buf.trimmed(i.piece().mapErr(bad)?)
+        let d = buf.trimmed(i.piece().mapErr(bad)?)
+        let q = buf.trimmed(i.piece().mapErr(bad)?)
+        let p1 = buf.trimmed(i.piece().mapErr(bad)?)
+        let p2 = buf.trimmed(i.piece().mapErr(bad)?)
+        return ofRsa(RsaPrivateKey(n: n, e: e, d: d, p: p1, q: p2, dp: rest(d, p1), dq: rest(d, p2), qinv: q), i.words().ok() ?? "")
+    }
+    err(.invalid("keys of the kind {kind} are not possible here, but through an agent (`ssh-add`)"))
+}
+
+const EDWARDS: [UInt8] = [0x2b, 0x65, 0x70]
+const CURVE: [UInt8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+const P256: [UInt8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+const P384: [UInt8] = [0x2b, 0x81, 0x04, 0x00, 0x22]
+
+fun parts(b: [UInt8], from: Int = 0) -> [Der] {
+    let whole = x509.derAt(b, from, b.count) ?? return []
+    x509.children(b, whole) ?? []
+}
+
+fun of(b: [UInt8], d: Der) -> [UInt8] = b[d.start:d.end].toList()
+
+fun der(b: [UInt8], kind: String) fails SshError -> Key {
+    let l = parts(b)
+    if kind == "RSA PRIVATE KEY" && l.count >= 9 {
+        let v = l.map { buf.trimmed(of(b, it)) }.toList()
+        return ofRsa(RsaPrivateKey(n: v[1], e: v[2], d: v[3], p: v[4], q: v[5], dp: v[6], dq: v[7], qinv: v[8]), "")
+    }
+    if kind == "EC PRIVATE KEY" && l.count >= 3 {
+        let c = x509.children(b, l[2]) ?? []
+        return ofCurve(if c.isEmpty { [] } else { of(b, c[0]) }, of(b, l[1]), if l.count > 3 { of(b, l[3]) } else { [] })
+    }
+    if kind == "PRIVATE KEY" && l.count >= 3 {
+        let id = (x509.children(b, l[1]) ?? []).map { of(b, it) }.toList()
+        let inner = of(b, l[2])
+        if !id.isEmpty && id[0] == EDWARDS && inner.count == 34 {
+            return edwards(ed25519.privateKey(inner[2:].toList()), "")
+        }
+        if id.count > 1 && id[0] == CURVE {
+            let c = parts(inner)
+            if c.count >= 2 {
+                return ofCurve(id[1], of(inner, c[1]), if c.count > 2 { of(inner, c[c.count - 1]) } else { [] })
+            }
+        }
+        if !id.isEmpty && id[0].count == 9 {
+            return der(inner, "RSA PRIVATE KEY")
+        }
+    }
+    err(.invalid("a \"{kind}\" of this form is not possible"))
+}
+
+/// `open` is the public half, where the file has it.
+fun ofCurve(id: [UInt8], d: [UInt8], open: [UInt8]) fails SshError -> Key {
+    if id == P256 {
+        return curved("nistp256", d, "")
+    }
+    if id == P384 {
+        return curved("nistp384", d, "")
+    }
+    // (some write all the numbers of the curve in place of its name: it is the one that leads to the same public half)
+    for (name, size) in [("nistp256", 32), ("nistp384", 48)] {
+        if d.count == size && open.count > 2 * size {
+            let k = curved(name, d, "")?
+            if k.blob[k.blob.count - 2 * size:].toList() == open[open.count - 2 * size:].toList() {
+                return k
+            }
+        }
+    }
+    err(.invalid("keys of this curve are not possible"))
+}

@@ -1,0 +1,1009 @@
+//! The connection: keys are agreed on, and what many commands, files and tunnels say goes through it side by side.
+
+import std.bytes.{Reader}
+import std.crypto
+import std.crypto.ec
+import std.crypto.x25519
+import std.net
+import std.process.{Process}
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import buf
+import cipher
+import cipher.{Cipher}
+import errors.{SshError}
+import keys
+import mlkem
+
+/// What carries the bytes.
+internal enum Way {
+    tcp(net.Conn)
+    program(Process)
+    over(Pipe)
+}
+
+fun more(way: Way, inout b: [UInt8]) -> Int = when way {
+    .tcp(c) -> c.readInto(&b, max: 262144).ok() ?? 0
+    .program(p) -> p.out.readInto(&b, max: 262144).ok() ?? 0
+    .over(p) -> p.readInto(&b)
+}
+
+fun written(way: Way, b: [UInt8]) -> Bool = when way {
+    .tcp(c) -> c.write(b).isOk()
+    .program(p) -> p.input.write(b).isOk()
+    .over(p) -> p.write(b).isOk()
+}
+
+/// Ends it, so that whoever reads hears of it.
+fun shut(way: Way) {
+    when way {
+        .tcp(c) -> c.shutdown()
+        .program(p) -> {
+            p.input.close()
+            p.stop()
+        }
+        .over(p) -> p.close()
+    }
+}
+
+/// Something that came for a command, a tunnel or the files.
+internal enum Bit {
+    out([UInt8])
+    errors([UInt8])
+    /// Nothing more is written there.
+    eof
+    end
+}
+
+internal enum Said {
+    yes([UInt8])
+    no(String)
+}
+
+/// One of the things that go through the line side by side.
+@allow(cycle)
+internal class Pipe {
+    internal let line: Line
+    let id: Int
+    let window: Int
+    let peer: Atomic[Int] = Atomic(0)
+    /// How much may still be sent, and at most how much at once.
+    let left: Atomic[Int] = Atomic(0)
+    let most: Atomic[Int] = Atomic(32768)
+    internal let wake: Channel[Bool] = Channel(capacity: 1)
+    /// How much may still come.
+    let room: Atomic[Int]
+    let eaten: Atomic[Int] = Atomic(0)
+    let came: Mutex[[Bit]] = Mutex([])
+    let bell: Channel[Bool] = Channel(capacity: 1)
+    let answers: Channel[Said] = Channel(capacity: 8)
+    let isShut: Atomic[Int] = Atomic(0)
+    let isDone: Atomic[Bool] = Atomic(false)
+    let isLast: Atomic[Int] = Atomic(0)
+    /// The code of a command, -1 for a signal, -2 while there is none.
+    internal let code: Atomic[Int] = Atomic(-2)
+
+    fun put(b: Bit) {
+        self.came.with { inout c -> c.append(b) }
+        let _ = self.bell.trySend(true)
+    }
+
+    /// What has come since the last time; it waits until there is something. Nothing at all when `timeout` was too short.
+    internal fun next(timeout: Double = -1.0) -> [Bit] {
+        let end = time.now() + timeout
+        loop {
+            let got = self.came.with { inout c ->
+                let all = c
+                c = []
+                all
+            }
+            if !got.isEmpty {
+                self.eat(got)
+                return got
+            }
+            if self.isDone.load() {
+                return [.end]
+            }
+            if timeout < 0.0 {
+                let _ = self.bell.receive()
+            } else if time.now() >= end || self.bell.receive(timeout: end - time.now()) == nil {
+                return []
+            }
+        }
+    }
+
+    /// Says that there is room again.
+    fun eat(bits: [Bit]) {
+        var n = 0
+        for b in bits {
+            n += when b {
+                .out(d) -> d.count
+                .errors(d) -> d.count
+                _ -> 0
+            }
+        }
+        let e = self.eaten.add(n) + n
+        if e >= self.window / 2 {
+            self.eaten.add(-e)
+            self.room.add(e)
+            var w = buf.message(93)
+            w.uint32(self.peer.load())
+            w.uint32(e)
+            let _ = self.line.send(w.data, pipe: self)
+        }
+    }
+
+    /// Adds what comes to `b`, and gives how much; 0 at the end.
+    internal fun readInto(inout b: [UInt8]) -> Int {
+        loop {
+            var n = 0
+            for x in self.next() {
+                when x {
+                    .out(d) -> {
+                        b.addAll(d)
+                        n += d.count
+                    }
+                    .errors(_) -> {}
+                    _ -> {
+                        // (whoever asks again hears of the end again)
+                        self.put(.eof)
+                        return n
+                    }
+                }
+            }
+            if n > 0 {
+                return n
+            }
+        }
+    }
+
+    internal fun write(b: [UInt8], from: Int = 0) fails SshError {
+        var at = from
+        while at < b.count {
+            let room = self.left.load()
+            if self.isDone.load() || self.isShut.load() > 0 || self.isLast.load() > 0 {
+                return err(.closed("nobody reads any more"))
+            }
+            if room <= 0 {
+                let _ = self.wake.receive(timeout: 1.0)
+                continue
+            }
+            let n = room.min(self.most.load()).min(b.count - at)
+            self.left.add(-n)
+            var w = buf.message(94)
+            w.reserve(n + 8)
+            w.uint32(self.peer.load())
+            w.uint32(n)
+            w.bytes(b[at:at + n].toList())
+            self.line.send(w.data, isPatient: true, pipe: self)?
+            at += n
+        }
+    }
+
+    /// Says that nothing more will be written.
+    internal fun finish() {
+        if self.isLast.add(1) == 0 && !self.isDone.load() && self.isShut.load() == 0 {
+            self.say(96)
+        }
+    }
+
+    internal fun close() {
+        var w = buf.message(97)
+        w.uint32(self.peer.load())
+        let _ = self.line.send(w.data, pipe: self, isEnd: true)
+    }
+
+    fun say(kind: Int) {
+        var w = buf.message(kind)
+        w.uint32(self.peer.load())
+        let _ = self.line.send(w.data, pipe: self)
+    }
+
+    /// Asks for something about this pipe, and waits for the yes.
+    internal fun ask(what: String, more: [UInt8] = [], timeout: Double) fails SshError {
+        var w = buf.message(98)
+        w.uint32(self.peer.load())
+        w.words(what)
+        w.flag(true)
+        w.bytes(more)
+        self.line.send(w.data, pipe: self)?
+        when self.answers.receive(timeout: timeout) {
+            .yes(_) -> {}
+            .no(m) -> return err(.refused(if m.isEmpty { "the server does not do \"{what}\"" } else { m }))
+            nil -> return err(.late("no answer to \"{what}\" in {timeout:.0} s"))
+        }
+    }
+
+    /// Asks without wanting to know.
+    internal fun tell(what: String, more: [UInt8]) {
+        var w = buf.message(98)
+        w.uint32(self.peer.load())
+        w.words(what)
+        w.flag(false)
+        w.bytes(more)
+        let _ = self.line.send(w.data, pipe: self)
+    }
+}
+
+struct Side {
+    cipher: Cipher = Cipher()
+    /// What waits until new keys are there.
+    later: [[UInt8]] = []
+    isBusy: Bool = false
+    /// The beginning of an exchange of keys that was sent.
+    mine: [UInt8] = []
+    count: Int = 0
+}
+
+struct In {
+    b: [UInt8] = []
+    at: Int = 0
+    cipher: Cipher = Cipher()
+    isStrict: Bool = false
+}
+
+/// How a server is to show who it is.
+internal struct Wanted {
+    /// The kinds of keys that are known of it.
+    internal kinds: [String]
+    internal check: ([UInt8]) fails SshError -> ()
+}
+
+const KEYS = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "rsa-sha2-512", "rsa-sha2-256"]
+const WAYS = ["mlkem768x25519-sha256", "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384"]
+const HELLO = "SSH-2.0-Suraes_0.1"
+
+/// After how many bytes in one direction new keys are made.
+internal const FRESH = 1 << 30
+
+internal class Line {
+    internal let way: Way
+    internal let wanted: Wanted
+    internal let fresh: Int
+    let out: Mutex[Side] = Mutex(Side())
+    let pipes: Mutex[[Int: Pipe]] = Mutex([:])
+    let last: Atomic[Int] = Atomic(0)
+    let asks: Mutex[[Channel[Said]]] = Mutex([])
+    let why: Mutex[String] = Mutex("")
+    let isOver: Atomic[Bool] = Atomic(false)
+    let isClosed: Atomic[Int] = Atomic(0)
+    let heard: Atomic[Int] = Atomic(0)
+    let stop: Channel[Bool] = Channel(capacity: 1)
+    let ends: Channel[Bool] = Channel(capacity: 2)
+    let isReady: Channel[SshError?] = Channel(capacity: 1)
+    /// What is said while somebody logs in.
+    internal let login: Channel[[UInt8]] = Channel(capacity: 32)
+    /// What names this connection in signatures.
+    internal let session: Mutex[[UInt8]] = Mutex([])
+    /// The key that the server has shown.
+    internal let shown: Mutex[[UInt8]] = Mutex([])
+    /// The kinds of signatures that it takes.
+    internal let takes: Mutex[[String]] = Mutex([])
+    /// What was agreed on.
+    internal let how: Mutex[(String, String)] = Mutex(("", ""))
+    internal let greeting: Mutex[String] = Mutex("")
+    /// How often keys were made.
+    internal let rounds: Atomic[Int] = Atomic(0)
+    /// Where to go with what comes for a port of the server.
+    let served: Mutex[[Int: String]] = Mutex([:])
+
+    // ---------- sending ----------
+
+    /// Sends a message. While keys are made it is kept for later, or waited with when `isPatient`.
+    ///
+    /// What belongs to a pipe is left out once the end of that pipe was sent: a server ends the whole connection over it.
+    internal fun send(message: [UInt8], isPatient: Bool = false, pipe: Pipe? = nil, isEnd: Bool = false) fails SshError {
+        loop {
+            // 0: sent, 1: lost, 2: again
+            let r = self.out.with { inout s ->
+                if s.isBusy && isPatient {
+                    return 2
+                }
+                if let p = pipe {
+                    if p.isShut.load() > 0 {
+                        return 0
+                    }
+                    if isEnd {
+                        p.isShut.store(1)
+                    }
+                }
+                if s.isBusy {
+                    s.later.append(message)
+                    return 0
+                }
+                let isSent = written(self.way, s.cipher.seal(message))
+                s.count += message.count
+                if s.count > self.fresh && self.rounds.load() > 0 {
+                    s.mine = self.offer(false)
+                    s.isBusy = true
+                    let _ = written(self.way, s.cipher.seal(s.mine))
+                }
+                if isSent { 0 } else { 1 }
+            }
+            if self.isOver.load() || r == 1 {
+                return err(.closed(self.reason()))
+            }
+            if r == 0 {
+                return ok(())
+            }
+            time.sleep(0.001)
+        }
+    }
+
+    internal fun reason() -> String {
+        let w = self.why.with { it }
+        if w.isEmpty { "the connection is over" } else { w }
+    }
+
+    // ---------- asking ----------
+
+    internal fun open(kind: String, more: [UInt8], window: Int, timeout: Double) fails SshError -> Pipe {
+        let id = self.last.add(1)
+        let p = Pipe(line: self, id: id, window: window, room: Atomic(window))
+        self.pipes.with { inout m -> m[id] = p }
+        var w = buf.message(90)
+        w.words(kind)
+        w.uint32(id)
+        w.uint32(window)
+        w.uint32(32768)
+        w.bytes(more)
+        if let err(e) = self.send(w.data) {
+            self.forget(id)
+            return err(e)
+        }
+        if self.isOver.load() {
+            self.forget(id)
+            return err(.closed(self.reason()))
+        }
+        when p.answers.receive(timeout: timeout) {
+            .yes(_) -> p
+            .no(m) -> {
+                self.forget(id)
+                if self.isOver.load() {
+                    return err(.closed(self.reason()))
+                }
+                err(.refused(m))
+            }
+            nil -> {
+                self.forget(id)
+                err(.late("no answer from the server in {timeout:.0} s"))
+            }
+        }
+    }
+
+    fun forget(id: Int) {
+        self.pipes.with { inout m ->
+            let _ = m.remove(id)
+        }
+    }
+
+    /// Asks for something about the whole connection.
+    internal fun ask(what: String, more: [UInt8], timeout: Double) fails SshError -> [UInt8] {
+        let c = Channel[Said](capacity: 1)
+        self.asked(what, more, c)?
+        when c.receive(timeout: timeout) {
+            .yes(b) -> b
+            .no(_) -> err(.refused("the server does not do \"{what}\""))
+            nil -> err(.late("no answer from the server in {timeout:.0} s"))
+        }
+    }
+
+    fun asked(what: String, more: [UInt8], c: Channel[Said]) fails SshError {
+        var w = buf.message(80)
+        w.words(what)
+        w.flag(true)
+        w.bytes(more)
+        // (answers come in the order of the questions)
+        self.asks.with { inout a ->
+            a.append(c)
+            self.send(w.data)
+        }
+    }
+
+    /// What comes for `port` of the server goes to `to` from here.
+    internal fun serve(port: Int, to: String) {
+        self.served.with { inout s ->
+            if to.isEmpty {
+                let _ = s.remove(port)
+            } else {
+                s[port] = to
+            }
+        }
+    }
+
+    // ---------- the task that reads ----------
+
+    /// Agrees on keys, and reads until the end, in tasks of their own.
+    internal fun begin(timeout: Double) fails SshError {
+        let me = self
+        task.spawnDetached {
+            let r = me.life()
+            let m = if let err(e) = r { e.message().removePrefix("ssh: ") } else { "" }
+            me.end(m)
+            if let err(e) = r {
+                let _ = me.isReady.trySend(e)
+            }
+            let _ = me.ends.trySend(true)
+        }
+        task.spawnDetached {
+            me.watch()
+            let _ = me.ends.trySend(true)
+        }
+        let r = me.isReady.receive(timeout: timeout)
+        when r {
+            some(nil) -> ok(())
+            some(some(e)) -> {
+                self.close()
+                err(e)
+            }
+            nil -> {
+                self.close()
+                err(.late("the server did not agree on keys in {timeout:.0} s"))
+            }
+        }
+    }
+
+    /// Asks a server that says nothing whether it is still there.
+    fun watch() {
+        var before = -1
+        var missed = 0
+        loop {
+            if self.stop.receive(timeout: 15.0) != nil || self.isOver.load() {
+                return
+            }
+            let h = self.heard.load()
+            missed = if h == before { missed + 1 } else { 0 }
+            before = h
+            if missed > 3 {
+                self.why.with { inout w -> w = "the server has said nothing for a minute" }
+                shut(self.way)
+                return
+            }
+            if missed > 0 {
+                let _ = self.asked("keepalive@openssh.com", [], Channel[Said](capacity: 1))
+            }
+        }
+    }
+
+    fun end(why: String) {
+        self.why.with { inout w ->
+            if w.isEmpty {
+                w = why
+            }
+        }
+        self.isOver.store(true)
+        let all: [Pipe] = self.pipes.with { inout m ->
+            let l = m.values().toList()
+            m = [:]
+            l
+        }
+        for p in all {
+            self.over(p)
+        }
+        let waiting = self.asks.with { inout a ->
+            let l = a
+            a = []
+            l
+        }
+        for c in waiting {
+            let _ = c.trySend(.no(""))
+        }
+        let _ = self.login.trySend([1])
+        let _ = self.stop.trySend(true)
+        shut(self.way)
+    }
+
+    fun over(p: Pipe) {
+        p.isDone.store(true)
+        p.put(.end)
+        let _ = p.answers.trySend(.no("the connection is over"))
+        let _ = p.wake.trySend(true)
+    }
+
+    /// Ends it, and waits until its tasks have ended.
+    internal fun close() {
+        if self.isClosed.add(1) > 0 {
+            return
+        }
+        if !self.isOver.load() {
+            self.why.with { inout w ->
+                if w.isEmpty {
+                    w = "the connection was closed"
+                }
+            }
+            var w = buf.message(1)
+            w.uint32(11)
+            w.words("")
+            w.words("")
+            let _ = self.send(w.data)
+        }
+        let _ = self.stop.trySend(true)
+        shut(self.way)
+        let _ = self.ends.receive(timeout: 3.0)
+        let _ = self.ends.receive(timeout: 3.0)
+        when self.way {
+            .tcp(c) -> c.close()
+            .program(p) -> {
+                if p.wait(timeout: 2.0).isErr() {
+                    p.kill()
+                    let _ = p.wait(timeout: 2.0)
+                }
+            }
+            .over(_) -> {}
+        }
+    }
+
+    internal fun isOpen() -> Bool = !self.isOver.load()
+
+    fun life() fails SshError {
+        var i = In()
+        if !written(self.way, "{HELLO}\r\n".bytes().toList()) {
+            return err(.unreachable("the server went away at once"))
+        }
+        let theirs = self.greeted(&i)?
+        self.greeting.with { inout g -> g = theirs }
+        let first = self.packet(&i)?
+        if first.isEmpty || first[0] != 20 {
+            return err(.unreachable("the server began in a wrong way"))
+        }
+        self.exchange(&i, first, theirs)?
+        let _ = self.isReady.trySend(nil)
+        loop {
+            let m = self.packet(&i)?
+            self.heard.add(1)
+            if m[0] == 20 {
+                self.exchange(&i, m, theirs)?
+            } else if m[0] == 1 {
+                var r = buf.reader(m, 5)
+                let words = r.words().ok() ?? ""
+                return err(.closed("the server ended the connection{if words.isEmpty { "" } else { ": {words}" }}"))
+            } else {
+                self.take(m).mapErr { e -> SshError.closed("the server sent something wrong: {e.message()}") }?
+            }
+        }
+    }
+
+    /// The first line of the server. Some say more before it.
+    fun greeted(inout i: In) fails SshError -> String {
+        var seen = 0
+        loop {
+            while seen < i.b.count {
+                if i.b[seen] == 10 {
+                    let line = (net.text(i.b[i.at:seen].toList()) ?? "").trimEnd()
+                    i.at = seen + 1
+                    seen += 1
+                    if line.startsWith("SSH-") {
+                        if !line.startsWith("SSH-2.0-") && !line.startsWith("SSH-1.99-") {
+                            return err(.unreachable("the server speaks only an old SSH: {line}"))
+                        }
+                        return line
+                    }
+                } else {
+                    seen += 1
+                }
+            }
+            if i.b.count > 65536 {
+                return err(.unreachable("this is no SSH server"))
+            }
+            if more(self.way, &i.b) == 0 {
+                return err(.unreachable(if i.b.isEmpty { "the server ended the connection before it said anything" } else { "this is no SSH server" }))
+            }
+        }
+    }
+
+    /// The next message.
+    fun packet(inout i: In) fails SshError -> [UInt8] {
+        loop {
+            while i.b.count - i.at < 4 {
+                self.fill(&i)?
+            }
+            let size = i.cipher.size(i.b, i.at) ?? return err(.closed("the server sent a packet that cannot be"))
+            while i.b.count - i.at < size {
+                self.fill(&i)?
+            }
+            let m = i.cipher.open(i.b, i.at, size) ?? return err(.closed("a packet was changed on its way"))
+            i.at += size
+            if m.isEmpty {
+                return err(.closed("the server sent an empty packet"))
+            }
+            // (words that mean nothing; before there are keys, somebody else could have put them there)
+            if !((m[0] == 2 || m[0] == 4) && !(i.isStrict && self.rounds.load() == 0)) {
+                return m
+            }
+        }
+    }
+
+    fun fill(inout i: In) fails SshError {
+        if i.at == i.b.count {
+            i.b = []
+            i.at = 0
+        } else if i.at > 262144 {
+            i.b = i.b[i.at:].toList()
+            i.at = 0
+        }
+        if more(self.way, &i.b) == 0 {
+            return err(.closed("the server ended the connection"))
+        }
+    }
+
+    // ---------- keys ----------
+
+    fun offer(isFirst: Bool) -> [UInt8] {
+        var w = buf.message(20)
+        w.bytes(crypto.randomBytes(16))
+        w.words((WAYS + (if isFirst { ["ext-info-c", "kex-strict-c-v00@openssh.com"] } else { [] })).join(","))
+        w.words(self.signatures().join(","))
+        let c = cipher.ciphers().join(",")
+        w.words(c)
+        w.words(c)
+        // (never used: these ciphers need none)
+        w.words("hmac-sha2-256")
+        w.words("hmac-sha2-256")
+        w.words("none")
+        w.words("none")
+        w.words("")
+        w.words("")
+        w.flag(false)
+        w.uint32(0)
+        w.data
+    }
+
+    /// The kinds of signatures, those of keys that are known first.
+    @allow(slow)
+    fun signatures() -> [String] {
+        var out: [String] = []
+        for k in self.wanted.kinds {
+            for a in keys.algorithmsOf(k) {
+                if KEYS.contains(a) && !out.contains(a) {
+                    out.append(a)
+                }
+            }
+        }
+        for a in KEYS {
+            if !out.contains(a) {
+                out.append(a)
+            }
+        }
+        out
+    }
+
+    fun agreed(what: String, mine: [String], theirs: [String]) fails SshError -> String {
+        for m in mine {
+            if theirs.contains(m) {
+                return m
+            }
+        }
+        err(.unreachable("no {what} in common; the server has {if theirs.isEmpty { "none" } else { theirs.join(", ") }}"))
+    }
+
+    fun exchange(inout i: In, theirs: [UInt8], hello: String) fails SshError {
+        let bad = { e: Error -> SshError.unreachable("the server sent something wrong: {e.message()}") }
+        let isFirst = self.rounds.load() == 0
+        let mine = self.out.with { inout s ->
+            if !s.isBusy {
+                s.mine = self.offer(isFirst)
+                s.isBusy = true
+                let _ = written(self.way, s.cipher.seal(s.mine))
+            }
+            s.mine
+        }
+        var r = buf.reader(theirs, 17)
+        let ways = r.names().mapErr(bad)?
+        let kinds = r.names().mapErr(bad)?
+        let up = r.names().mapErr(bad)?
+        let down = r.names().mapErr(bad)?
+        for _ in 0..<6 {
+            let _ = r.names().mapErr(bad)?
+        }
+        let isGuessed = r.flag().mapErr(bad)?
+        if isFirst && ways.contains("kex-strict-s-v00@openssh.com") {
+            i.isStrict = true
+            if i.cipher.seq != 1 {
+                return err(.unreachable("somebody has put something in front of the first packet"))
+            }
+        }
+        let way = self.agreed("exchange of keys", WAYS, ways)?
+        let kind = self.agreed("host key", self.signatures(), kinds)?
+        let mineC = self.agreed("cipher", cipher.ciphers(), up)?
+        let theirC = self.agreed("cipher", cipher.ciphers(), down)?
+        if isGuessed && (ways.first != WAYS.first || kinds.first != self.signatures().first) {
+            // (its first try was for something else)
+            let _ = self.packet(&i)?
+        }
+        // our half
+        let x = crypto.randomBytes(32)
+        var hidden: [UInt8] = []
+        let ours = when way {
+            "mlkem768x25519-sha256" -> {
+                let (secret, open) = mlkem.keys(crypto.randomBytes(64))
+                hidden = secret
+                open + x25519.x25519Base(x)
+            }
+            "ecdh-sha2-nistp256" -> {
+                hidden = ec.newPrivate(ec.p256())
+                ec.publicKey(ec.p256(), hidden)
+            }
+            "ecdh-sha2-nistp384" -> {
+                hidden = ec.newPrivate(ec.p384())
+                ec.publicKey(ec.p384(), hidden)
+            }
+            _ -> x25519.x25519Base(x)
+        }
+        var w = buf.message(30)
+        w.piece(ours)
+        self.post(w.data)
+        let a = self.packet(&i)?
+        if a[0] != 31 {
+            return err(.unreachable(if a[0] == 1 { "the server ended the connection" } else { "the server did not go on with the keys" }))
+        }
+        r = buf.reader(a, 1)
+        let blob = r.piece().mapErr(bad)?
+        let half = r.piece().mapErr(bad)?
+        let signature = r.piece().mapErr(bad)?
+        // the secret, as it goes into the hash
+        var k = buf.writer()
+        when way {
+            "mlkem768x25519-sha256" -> {
+                if half.count != mlkem.SEALED + 32 {
+                    return err(.unreachable("the server sent keys that cannot be"))
+                }
+                let one = mlkem.open(hidden, half[:mlkem.SEALED].toList())
+                k.piece(crypto.sha256(one + shared(x, half[mlkem.SEALED:].toList())?))
+            }
+            "ecdh-sha2-nistp256" -> k.big(ec.ecdh(ec.p256(), hidden, half) ?? return err(.unreachable("the server sent keys that cannot be")))
+            "ecdh-sha2-nistp384" -> k.big(ec.ecdh(ec.p384(), hidden, half) ?? return err(.unreachable("the server sent keys that cannot be")))
+            _ -> k.big(shared(x, half)?)
+        }
+        let hash = { b: [UInt8] -> if way == "ecdh-sha2-nistp384" { crypto.sha384(b) } else { crypto.sha256(b) } }
+        var all = buf.writer()
+        all.words(HELLO)
+        all.words(hello)
+        all.piece(mine)
+        all.piece(theirs)
+        all.piece(blob)
+        all.piece(ours)
+        all.piece(half)
+        all.bytes(k.data)
+        let h = hash(all.data)
+        if keys.algorithmsOf(keys.kindOf(blob)).contains(kind) == false || !keys.isSigned(blob, kind, signature, h) {
+            return err(.stranger("the server could not prove that its key is its own"))
+        }
+        if isFirst {
+            (self.wanted.check)(blob)?
+            self.shown.with { inout s -> s = blob }
+            self.session.with { inout s -> s = h }
+        } else if self.shown.with({ it }) != blob {
+            return err(.stranger("the server has another key all of a sudden"))
+        }
+        let id = self.session.with { it }
+        let shared_ = k.data
+        let key = { letter: String, n: Int ->
+            var out = hash(shared_ + h + letter.bytes().toList() + id)
+            while out.count < n {
+                out = out + hash(shared_ + h + out)
+            }
+            out[:n].toList()
+        }
+        let next = cipher.made(mineC, true, key)
+        let isStrict = i.isStrict
+        self.out.with { inout s ->
+            let _ = written(self.way, s.cipher.seal([21]))
+            let seq = s.cipher.seq
+            s.cipher = next
+            s.cipher.seq = if isStrict { 0 } else { seq }
+        }
+        if (self.packet(&i)?)[0] != 21 {
+            return err(.unreachable("the server did not go on with the keys"))
+        }
+        let seq = i.cipher.seq
+        i.cipher = cipher.made(theirC, false, key)
+        i.cipher.seq = if isStrict { 0 } else { seq }
+        self.how.with { inout o -> o = (way, theirC) }
+        self.rounds.add(1)
+        self.out.with { inout s ->
+            for m in s.later {
+                let _ = written(self.way, s.cipher.seal(m))
+            }
+            s.later = []
+            s.count = 0
+            s.isBusy = false
+        }
+    }
+
+    /// Sends a message that belongs to an exchange of keys.
+    fun post(message: [UInt8]) {
+        self.out.with { inout s ->
+            let _ = written(self.way, s.cipher.seal(message))
+        }
+    }
+
+    // ---------- what comes ----------
+
+    @allow(slow)
+    fun take(m: [UInt8]) fails {
+        let kind = Int(m[0])
+        if kind < 80 {
+            if kind == 7 {
+                var r = buf.reader(m, 1)
+                for _ in 0..<r.uint32()? {
+                    let name = r.words()?
+                    let value = r.piece()?
+                    if name == "server-sig-algs" {
+                        self.takes.with { inout t -> t = (net.text(value) ?? "").split(",").toList() }
+                    }
+                }
+            } else if kind == 6 || kind >= 50 {
+                let _ = self.login.trySend(m)
+            }
+            return ok(())
+        }
+        var r = buf.reader(m, 1)
+        if kind == 80 {
+            let _ = r.words()?
+            if r.flag()? {
+                let _ = self.send([82])
+            }
+            return ok(())
+        }
+        if kind == 81 || kind == 82 {
+            let c = self.asks.with { inout a -> if a.isEmpty { nil } else { some(a.removeAt(0)) } }
+            if let c = c {
+                let _ = c.trySend(if kind == 81 { .yes(r.rest()) } else { .no("") })
+            }
+            return ok(())
+        }
+        if kind == 90 {
+            return self.comes(r)
+        }
+        let id = r.uint32()?
+        let found: Pipe? = self.pipes.with { it.get(id) }
+        let p = found ?? return ok(())
+        when kind {
+            91 -> {
+                p.peer.store(r.uint32()?)
+                p.left.store(r.uint32()?)
+                p.most.store((r.uint32()?).min(32768).max(1))
+                let _ = p.answers.trySend(.yes([]))
+            }
+            92 -> {
+                let code = r.uint32()?
+                let words = r.words()?
+                let _ = p.answers.trySend(.no(if words.isEmpty { "the server said no ({code})" } else { words }))
+            }
+            93 -> {
+                p.left.add(r.uint32()?)
+                let _ = p.wake.trySend(true)
+            }
+            94 -> {
+                let d = r.piece()?
+                if p.room.add(-d.count) < d.count {
+                    return err(Error.msg("more than there is room for"))
+                }
+                p.put(.out(d))
+            }
+            95 -> {
+                let _ = r.uint32()?
+                let d = r.piece()?
+                if p.room.add(-d.count) < d.count {
+                    return err(Error.msg("more than there is room for"))
+                }
+                p.put(.errors(d))
+            }
+            96 -> p.put(.eof)
+            97 -> {
+                p.close()
+                self.forget(id)
+                p.isDone.store(true)
+                p.put(.end)
+                let _ = p.wake.trySend(true)
+                let _ = p.answers.trySend(.no("the server has closed it"))
+            }
+            98 -> {
+                let what = r.words()?
+                let wants = r.flag()?
+                if what == "exit-status" {
+                    p.code.store(r.uint32()?)
+                } else if what == "exit-signal" {
+                    p.code.store(-1)
+                }
+                if wants {
+                    p.say(100)
+                }
+            }
+            99 -> {
+                let _ = p.answers.trySend(.yes([]))
+            }
+            100 -> {
+                let _ = p.answers.trySend(.no(""))
+            }
+            _ -> {}
+        }
+    }
+
+    /// The server opens something: only for a port that was asked for.
+    fun comes(from: Reader) fails {
+        var r = from
+        let kind = r.words()?
+        let peer = r.uint32()?
+        let left = r.uint32()?
+        let most = r.uint32()?
+        var to = ""
+        if kind == "forwarded-tcpip" {
+            let _ = r.words()?
+            let port = r.uint32()?
+            to = self.served.with { it.get(port) } ?? ""
+        }
+        if to.isEmpty {
+            var w = buf.message(92)
+            w.uint32(peer)
+            w.uint32(1)
+            w.words("not wanted")
+            w.words("")
+            let _ = self.send(w.data)
+            return ok(())
+        }
+        let me = self
+        let id = self.last.add(1)
+        let p = Pipe(line: self, id: id, window: 1 << 21, room: Atomic(1 << 21))
+        p.peer.store(peer)
+        p.left.store(left)
+        p.most.store(most.min(32768).max(1))
+        self.pipes.with { inout m -> m[id] = p }
+        task.spawnDetached {
+            when net.connect(to, timeout: 10.0) {
+                ok(c) -> {
+                    var w = buf.message(91)
+                    w.uint32(peer)
+                    w.uint32(id)
+                    w.uint32(1 << 21)
+                    w.uint32(32768)
+                    let _ = me.send(w.data)
+                    pump(c, p)
+                }
+                err(e) -> {
+                    me.forget(id)
+                    var w = buf.message(92)
+                    w.uint32(peer)
+                    w.uint32(2)
+                    w.words(e.message())
+                    w.words("")
+                    let _ = me.send(w.data)
+                }
+            }
+        }
+    }
+}
+
+fun shared(x: [UInt8], half: [UInt8]) fails SshError -> [UInt8] {
+    let s = if half.count == 32 { x25519.x25519(x, half) } else { [] }
+    if s.all { it == 0 } {
+        return err(.unreachable("the server sent keys that cannot be"))
+    }
+    s
+}
+
+/// Carries bytes both ways until one side has ended.
+internal fun pump(c: net.Conn, p: Pipe) {
+    scope {
+        spawn {
+            loop {
+                let d = c.read(65536).ok() ?? []
+                if d.isEmpty || p.write(d).isErr() {
+                    break
+                }
+            }
+            p.finish()
+        }
+        var b: [UInt8] = []
+        loop {
+            b = []
+            if p.readInto(&b) == 0 || c.write(b).isErr() {
+                break
+            }
+        }
+        c.shutdown()
+    }
+    p.close()
+    c.close()
+}
