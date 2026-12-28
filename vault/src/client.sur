@@ -1,0 +1,728 @@
+//! The client.
+
+import std.base64
+import std.date
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.tls
+import std.url
+import std.x509
+import access
+import access.{Login}
+import errors
+import errors.{VaultError}
+
+/// The token that is in use.
+struct Pass {
+    token: String = ""
+    /// When it ends; 0 for never.
+    until: Double = 0.0
+    /// When to see to it.
+    due: Double = 0.0
+    /// How long it was good for when it was given.
+    span: Double = 0.0
+    isRenewable: Bool = false
+    /// Counts the tokens. What was given out with an earlier one ends with that one.
+    number: Int = 0
+}
+
+/// A secret with what is known about it.
+public struct Secret[T] {
+    public value: T
+    /// 1, 2, …; 0 for a store that keeps no versions
+    public version: Int
+    /// When it was written, as `2026-12-28T04:00:00.123Z`
+    public time: String
+}
+
+/// One of the versions of a secret.
+public struct Version {
+    public number: Int
+    public time: String
+    /// Whether it was deleted, and can come back
+    public isDeleted: Bool
+    /// Whether it is gone for good
+    public isDestroyed: Bool
+}
+
+/// A certificate that Vault has made.
+public struct Certificate {
+    /// The certificate, then those that lead to the root.
+    public pem: String
+    public key: String
+    /// Of those that signed it.
+    public authority: String
+    public serial: String
+    /// When it ends, in seconds since 1970.
+    public until: Double
+
+    /// For a TLS server, or a client that shows it.
+    public fun identity() fails VaultError -> tls.Identity = tls.identity(self.pem + "\n" + self.key).mapErr { e -> .invalid(e.message()) }
+}
+
+/// Something that was lent, and ends.
+struct Lent {
+    text: String
+    id: String
+    until: Double
+    due: Double
+    span: Double
+    isRenewable: Bool
+    pass: Int
+}
+
+/// Connects to a server of Vault or OpenBao.
+///
+/// What is not given comes from the variables that the command `vault` reads: `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_CACERT`, `VAULT_CLIENT_CERT`,
+/// `VAULT_CLIENT_KEY`; with `BAO_` before them, those of OpenBao.
+///
+/// @param login who asks. The token that it gives is renewed as long as the program uses it, and when that is no longer possible, the program logs in again
+/// @param loginAt the path where this way to log in is mounted, when it is not the usual one
+/// @param timeout the most seconds in which nothing comes
+/// @param roots trusted roots in place of the system's
+public fun connect(address: String = "", login: Login = .auto, loginAt: String = "", namespace: String = "", timeout: Double = 30.0, roots: [x509.Cert] = [], identity: tls.Identity? = nil) fails VaultError -> Vault {
+    var a = if address.isEmpty { access.variable("ADDR") } else { address }
+    if a.isEmpty {
+        return err(.invalid("no server is named: set VAULT_ADDR, or give `address:`"))
+    }
+    if !a.startsWith("http://") && !a.startsWith("https://") {
+        return err(.invalid("an address begins with http:// or https://: {a}"))
+    }
+    while a.endsWith("/") {
+        a = a[:a.count - 1]
+    }
+    let trusts = if roots.isEmpty { access.trusted()? } else { roots }
+    let own = if identity == nil { access.ownCertificate()? } else { identity }
+    let checks = !["1", "true"].contains(access.variable("SKIP_VERIFY").lowercased())
+    let space = if namespace.isEmpty { access.variable("NAMESPACE") } else { namespace }
+    let v = Vault(address: a, login: login, loginAt: loginAt, space: space, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: trusts, verify: checks, identity: own))
+    // a wrong password is told here, and not somewhere later
+    v.pass()?
+    v
+}
+
+/// A server of Vault. Share one by all tasks of a program.
+///
+/// A path is what the command `vault` takes: `secret/shop/mail`, without the `data/` that the second version of the store has inside.
+public class Vault {
+    let address: String
+    let login: Login
+    let loginAt: String
+    let space: String
+    let http: http.Client
+    let held: Mutex[Pass] = Mutex(Pass())
+    let isBusy: Atomic[Bool] = Atomic(false)
+    /// Who logs in goes through here, one at a time.
+    let door: Mutex[Int] = Mutex(0)
+    /// Where stores are mounted, and whether they keep versions.
+    let mounts: Mutex[[String: Bool]] = Mutex([:])
+
+    // ---------- the token ----------
+
+    /// A token that is good now, and its number.
+    internal fun pass() fails VaultError -> (String, Int) {
+        let p = self.held.get()
+        let now = time.now()
+        if !p.token.isEmpty && (p.until == 0.0 || now < p.due) {
+            return (p.token, p.number)
+        }
+        if !p.token.isEmpty && now < p.until {
+            // it is time to see to it, but it is good for a while yet: one task does that, and nobody waits
+            if self.isBusy.compareSwap(false, true) {
+                let r = self.prolonged(p, now)
+                self.isBusy.store(false)
+                let q = r?
+                return (q.token, q.number)
+            }
+            return (p.token, p.number)
+        }
+        self.door.with { inout _ ->
+            // somebody else may have been here meanwhile
+            let q = self.held.get()
+            if !q.token.isEmpty && (q.until == 0.0 || time.now() < q.until) {
+                return (q.token, q.number)
+            }
+            let n = self.enter(q.number + 1)?
+            self.held.with { inout h -> h = n }
+            (n.token, n.number)
+        }
+    }
+
+    /// The token renewed, or another one.
+    fun prolonged(old: Pass, now: Double) fails VaultError -> Pass {
+        var p = old
+        // it is good for a while yet, should this fail: later again
+        p.due = now + ((p.until - now) / 4.0).max(0.5)
+        var isAtItsEnd = !p.isRenewable
+        if p.isRenewable {
+            when self.raw("POST", "auth/token/renew-self", "\{\}", p.token, true, tries: 0) {
+                ok(v) -> {
+                    let left = number(v.get("auth")?.get("lease_duration"))
+                    // near its last end a token gets less and less
+                    isAtItsEnd = left <= p.span / 3.0
+                    p.until = now + left
+                    p.due = now + (left * 2.0 / 3.0).max(1.0)
+                }
+                err(e) -> isAtItsEnd = e.has(400) || e.has(403) || e.has(404)
+            }
+        }
+        if isAtItsEnd && !self.login.isGiven() {
+            if let ok(n) = self.enter(p.number + 1) {
+                p = n
+            }
+        }
+        self.held.with { inout h ->
+            // (unless it was forgotten meanwhile)
+            if h.token == old.token {
+                h = p
+            }
+        }
+        p
+    }
+
+    fun enter(n: Int) fails VaultError -> Pass {
+        let now = time.now()
+        if let (path, body) = self.login.request(self.loginAt)? {
+            let a = (self.raw("POST", path, body, "", true)?).get("auth") ?? js.Value.null
+            let t = a.get("client_token")?.asStr() ?? ""
+            if t.isEmpty {
+                return err(.answer("{path} gave no token"))
+            }
+            return self.made(t, number(a.get("lease_duration")), a.get("renewable")?.asBool() ?? false, now, n)
+        }
+        let t = self.login.given()?
+        if t.isEmpty {
+            return err(.invalid("the token is empty"))
+        }
+        when self.raw("GET", "auth/token/lookup-self", "", t, true) {
+            ok(v) -> {
+                let d = v.get("data") ?? js.Value.null
+                self.made(t, number(d.get("ttl")), d.get("renewable")?.asBool() ?? false, now, n)
+            }
+            // a policy may forbid to look; whether the token is good shows with the first request
+            err(e) -> if e.has(403) && !e.message().contains("invalid token") { ok(self.made(t, 0.0, false, now, n)) } else { err(e) }
+        }
+    }
+
+    fun made(t: String, span: Double, isRenewable: Bool, now: Double, n: Int) -> Pass {
+        if let .tokenFile(_) = self.login {
+            // another one renews it, and puts a new one there
+            return Pass(token: t, until: now + 5.0, due: now + 5.0, number: n)
+        }
+        if span <= 0.0 {
+            return Pass(token: t, number: n)
+        }
+        Pass(token: t, until: now + span, due: now + span * 2.0 / 3.0, span: span, isRenewable: isRenewable, number: n)
+    }
+
+    /// Forgets a token that the server does not take any more.
+    fun forget(token: String) {
+        self.held.with { inout p ->
+            if p.token == token {
+                p.token = ""
+            }
+        }
+    }
+
+    // ---------- requests ----------
+
+    /// @param repeats whether it does no harm to send it twice
+    internal fun raw(method: String, path: String, body: String, token: String, repeats: Bool, wrapFor: String = "", kind: String = "application/json", tries: Int = 4) fails VaultError -> js.Value {
+        var heads: [String: String] = ["X-Vault-Request": "true"]
+        if !token.isEmpty {
+            heads["X-Vault-Token"] = token
+        }
+        if !self.space.isEmpty {
+            heads["X-Vault-Namespace"] = self.space
+        }
+        if !wrapFor.isEmpty {
+            heads["X-Vault-Wrap-TTL"] = wrapFor
+        }
+        var target = "{self.address}/v1/{path}"
+        var chance = Rng()
+        var tried = 0
+        var led = 0
+        loop {
+            let b = if body.isEmpty { http.Body() } else { http.textBody(body, contentType: kind) }
+            let e = when self.http.send(method, target, body: b, headers: heads) {
+                ok(r) -> {
+                    if r.isSuccess() {
+                        return if r.body.isEmpty { ok(js.Value.null) } else { js.decode[js.Value](r.text().ok() ?? "").mapErr { x -> .answer("{path}: {x.message()}") } }
+                    }
+                    if [301, 302, 307, 308].contains(r.status) && led < 3 {
+                        // to the server that leads the others; never from https to http, as the token goes along
+                        let to = r.headers.get("location") ?? ""
+                        if to.startsWith("https://") || (to.startsWith("http://") && target.startsWith("http://")) {
+                            target = to
+                            led += 1
+                            continue
+                        }
+                    }
+                    errors.refusal(r.status, r.text().ok() ?? "", path)
+                }
+                err(x) -> VaultError.connect(x.message())
+            }
+            tried += 1
+            // these did nothing: too much to do, another server leads, behind the one that leads, locked for the moment
+            let isNothing = e.has(412) || e.has(429) || e.has(472) || e.has(473) || isSealed(e)
+            let isPassing = isNothing || (repeats && (e.has(500) || e.has(502) || e.has(503) || e.has(504) || isLost(e)))
+            if !isPassing || tried > tries {
+                return err(e)
+            }
+            time.sleep(0.2 * Double(1 << tried) * (0.75 + chance.next() / 2.0))
+        }
+    }
+
+    internal fun send(method: String, path: String, body: String = "", repeats: Bool = false, wrapFor: String = "", kind: String = "application/json") fails VaultError -> js.Value {
+        let (t, _) = self.pass()?
+        when self.raw(method, path, body, t, repeats, wrapFor, kind) {
+            ok(v) -> v
+            // it was taken back before its time
+            err(e) -> {
+                if !e.has(403) || !self.isOver(t, e) {
+                    return err(e)
+                }
+                self.forget(t)
+                self.raw(method, path, body, (self.pass()?).0, repeats, wrapFor, kind)?
+            }
+        }
+    }
+
+    /// Whether something was refused because the token is not good any more, and another one can be had.
+    fun isOver(token: String, e: VaultError) -> Bool {
+        when self.login {
+            .auto | .token(_) -> return false
+            _ -> ()
+        }
+        // OpenBao does not say which of the two it was
+        e.message().contains("invalid token") || (when self.raw("GET", "auth/token/lookup-self", "", token, true) { ok(_) -> false; err(x) -> x.has(403) })
+    }
+
+    /// Any other request of the API: `call("GET", "sys/mounts")`.
+    ///
+    /// @param body JSON, or ""
+    /// @return the whole answer; what was asked for is mostly in its `data`
+    public fun call(method: String, path: String, body: String = "") fails VaultError -> js.Value = self.send(method, trimmed(path), body, method == "GET" || method == "LIST")
+
+    // ---------- secrets ----------
+
+    /// The mount of a path, whether it keeps versions, and the rest of the path.
+    fun place(path: String) fails VaultError -> (String, Bool, String) {
+        let p = trimmed(path)
+        if p.isEmpty {
+            return err(.invalid("the path is empty"))
+        }
+        let known = self.mounts.with { inout m ->
+            var out: (String, Bool, String)? = nil
+            for (at, keeps) in m {
+                if (p + "/").startsWith(at) {
+                    out = some((at, keeps, p[at.count.min(p.count):]))
+                }
+            }
+            out
+        }
+        if let k = known {
+            return k
+        }
+        let d = (self.send("GET", "sys/internal/ui/mounts/{escaped(p)}", repeats: true)?).get("data") ?? js.Value.null
+        let at = d.get("path")?.asStr() ?? ""
+        if at.isEmpty || !(p + "/").startsWith(at) {
+            return err(.answer("{p}: the server does not say where this is mounted"))
+        }
+        let keeps = d.get("options")?.get("version")?.asStr() == "2"
+        self.mounts.with { inout m -> m[at] = keeps }
+        (at, keeps, p[at.count.min(p.count):])
+    }
+
+    /// A secret as a struct, or nil when it is not there or was deleted.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Mail {
+    ///     user: String
+    ///     password: String
+    /// }
+    ///
+    /// let mail: Mail? = v.get("secret/shop/mail")?
+    /// ```
+    public fun get[T: Json](path: String) fails VaultError -> T? {
+        let s: Secret[T]? = self.look(path)?
+        s?.value
+    }
+
+    /// A secret with its version, or nil when it is not there or was deleted.
+    ///
+    /// @param version an older one; 0 for the newest
+    public fun look[T: Json](path: String, version: Int = 0) fails VaultError -> Secret[T]? {
+        let (at, keeps, rest) = self.place(path)?
+        let full = if keeps { "{at}data/{escaped(rest)}{if version > 0 { "?version={version}" } else { "" }}" } else { at + escaped(rest) }
+        let v = when self.send("GET", full, repeats: true) {
+            ok(v) -> v
+            err(e) -> return if e.isMissing() { ok(nil) } else { err(e) }
+        }
+        let d = v.get("data") ?? js.Value.null
+        let inner = if keeps { d.get("data") ?? js.Value.null } else { d }
+        if inner.isNull() {
+            return nil
+        }
+        let about = if keeps { d.get("metadata") ?? js.Value.null } else { js.Value.null }
+        some(Secret(value: shaped[T](path, inner)?, version: about.get("version")?.asInt() ?? 0, time: about.get("created_time")?.asStr() ?? ""))
+    }
+
+    /// Writes a secret, as a new version.
+    ///
+    /// @param ifVersion only when this is still the newest version, and 0 only when there is none; else the error is a conflict (`isConflict`)
+    /// @return the number of the version, 0 for a store that keeps none
+    public fun put[T: Json](path: String, value: T, ifVersion: Int? = nil) fails VaultError -> Int {
+        let (at, keeps, rest) = self.place(path)?
+        let text = js.encode(value)
+        if !keeps {
+            if ifVersion != nil {
+                return err(.invalid("{at} keeps no versions"))
+            }
+            self.send("POST", at + escaped(rest), text, repeats: true)?
+            return 0
+        }
+        let only = if let n = ifVersion { "\"options\":\{\"cas\":{n}\}," } else { "" }
+        // twice would be two versions
+        let v = self.send("POST", "{at}data/{escaped(rest)}", "\{{only}\"data\":{text}\}")?
+        v.get("data")?.get("version")?.asInt() ?? 0
+    }
+
+    /// Reads a secret, and writes what `f` makes of it; again from the beginning when somebody else was faster.
+    ///
+    /// ```
+    /// v.edit("secret/shop/mail") { m: Mail -> m.with(password: new) }?
+    /// ```
+    public fun edit[T: Json](path: String, f: (T) -> T) fails VaultError -> Int {
+        var tried = 0
+        loop {
+            let s: Secret[T] = self.look(path)? ?? return err(.server(status: 404, message: "{path}: there is nothing"))
+            when self.put(path, f(s.value), ifVersion: if s.version == 0 { nil } else { some(s.version) }) {
+                ok(n) -> return ok(n)
+                err(e) -> {
+                    tried += 1
+                    if !e.isConflict() || tried == 20 {
+                        return err(e)
+                    }
+                    time.sleep(0.01 * Double(tried))
+                }
+            }
+        }
+    }
+
+    /// The names below a path; those with `/` at the end have others below them.
+    public fun list(path: String) fails VaultError -> [String] {
+        let (at, keeps, rest) = self.place(path)?
+        let full = "{if keeps { at + "metadata/" } else { at }}{escaped(rest)}"
+        when self.send("GET", "{full}{if full.endsWith("/") { "" } else { "/" }}?list=true", repeats: true) {
+            ok(v) -> (v.get("data")?.get("keys")?.asList() ?? []).map { it.asStr() ?? "" }.toList()
+            err(e) -> if e.isMissing() { [] } else { err(e)? }
+        }
+    }
+
+    /// The versions of a secret, the oldest first; none when it is not there.
+    public fun versions(path: String) fails VaultError -> [Version] {
+        let full = self.kept(path, "metadata")?
+        let v = when self.send("GET", full, repeats: true) {
+            ok(v) -> v
+            err(e) -> return if e.isMissing() { ok([]) } else { err(e) }
+        }
+        let all = v.get("data")?.get("versions")?.asMap() ?? [:]
+        var out: [Version] = []
+        for (n, x) in all {
+            out.append(Version(number: n.parseInt().ok() ?? 0, time: x.get("created_time")?.asStr() ?? "", isDeleted: isBefore(x.get("deletion_time")?.asStr() ?? ""), isDestroyed: x.get("destroyed")?.asBool() ?? false))
+        }
+        out.sortedBy { it.number }
+    }
+
+    /// Deletes the newest version; `restore` brings it back. In a store that keeps no versions it is gone.
+    public fun delete(path: String) fails VaultError {
+        let (at, keeps, rest) = self.place(path)?
+        self.send("DELETE", if keeps { "{at}data/{escaped(rest)}" } else { at + escaped(rest) }, repeats: true)?
+    }
+
+    public fun restore(path: String, version: Int) fails VaultError {
+        self.send("POST", self.kept(path, "undelete")?, "\{\"versions\":[{version}]\}", repeats: true)?
+    }
+
+    /// Takes versions away for good.
+    public fun destroy(path: String, versions: [Int]) fails VaultError {
+        self.send("POST", self.kept(path, "destroy")?, "\{\"versions\":[{versions.map { "{it}" }.toList().join(",")}]\}", repeats: true)?
+    }
+
+    /// Takes a secret with all its versions away for good.
+    public fun erase(path: String) fails VaultError {
+        self.send("DELETE", self.kept(path, "metadata")?, repeats: true)?
+    }
+
+    fun kept(path: String, part: String) fails VaultError -> String {
+        let (at, keeps, rest) = self.place(path)?
+        if keeps { "{at}{part}/{escaped(rest)}" } else { err(.invalid("{at} keeps no versions"))? }
+    }
+
+    // ---------- what is lent ----------
+
+    /// Gets something that Vault makes for this program and that ends, as an account of a database, and keeps it good: it is renewed, and replaced by a new one before it ends.
+    ///
+    /// ```
+    /// let db: Kept[User] = v.keep("database/creds/shop")?
+    /// // whenever a connection is opened
+    /// let u = db.value()?
+    /// ```
+    ///
+    /// @param body what the request has to say, as JSON; "" when it says nothing
+    public fun keep[T: Json](path: String, body: String = "") fails VaultError -> Kept[T] {
+        let first = self.lend(path, body)?
+        // what does not fit is told now
+        if let err(e) = shaped[T](path, js.decode[js.Value](first.text).ok() ?? js.Value.null) {
+            if !first.id.isEmpty {
+                self.giveBack(first.id)?
+            }
+            return err(e)
+        }
+        let shelf = Shelf(vault: self, path: path, body: body, now: Mutex(first))
+        task.spawnDetached { shelf.mind() }
+        Kept(shelf: shelf)
+    }
+
+    internal fun lend(path: String, body: String) fails VaultError -> Lent {
+        let (_, n) = self.pass()?
+        let v = self.send(if body.isEmpty { "GET" } else { "POST" }, trimmed(path), body)?
+        let now = time.now()
+        let d = v.get("data") ?? js.Value.null
+        var span = number(v.get("lease_duration"))
+        if (v.get("lease_id")?.asStr() ?? "").isEmpty {
+            // a password that Vault changes at fixed times says when
+            span = number(d.get("ttl"))
+        }
+        Lent(text: js.encode(d), id: v.get("lease_id")?.asStr() ?? "", until: if span <= 0.0 { 0.0 } else { now + span }, due: now + span * 2.0 / 3.0, span: span, isRenewable: v.get("renewable")?.asBool() ?? false, pass: n)
+    }
+
+    /// Gives something back that was lent.
+    internal fun giveBack(id: String) fails VaultError {
+        self.send("POST", "sys/leases/revoke", js.encode(js.Value.obj(["lease_id": .str(id)])), repeats: true)?
+    }
+
+    // ---------- keys that stay in Vault ----------
+
+    /// Encrypts with a key that never leaves the server.
+    ///
+    /// @param key the name of a key of the engine `transit`; with its mount before it when that is another one: `keys/orders`
+    /// @return `vault:v1:…`, which says the version of the key
+    public fun encrypt(key: String, data: [UInt8], context: String = "") fails VaultError -> String = self.crypt("encrypt", key, "plaintext", base64.encode(data), "ciphertext", context)
+
+    public fun decrypt(key: String, text: String, context: String = "") fails VaultError -> [UInt8] {
+        let t = self.crypt("decrypt", key, "ciphertext", text, "plaintext", context)?
+        base64.decode(t).orErr(.answer("{key}: the plaintext is no base64"))
+    }
+
+    /// Encrypts with the newest version of the key what an older one has encrypted, without showing it.
+    public fun rewrap(key: String, text: String, context: String = "") fails VaultError -> String = self.crypt("rewrap", key, "ciphertext", text, "ciphertext", context)
+
+    public fun sign(key: String, data: [UInt8]) fails VaultError -> String = self.crypt("sign", key, "input", base64.encode(data), "signature", "")
+
+    public fun verify(key: String, data: [UInt8], signature: String) fails VaultError -> Bool {
+        let v = self.send("POST", keyPath("verify", key), js.encode(js.Value.obj(["input": .str(base64.encode(data)), "signature": .str(signature)])), repeats: true)?
+        v.get("data")?.get("valid")?.asBool() ?? false
+    }
+
+    fun crypt(what: String, key: String, name: String, value: String, out: String, context: String) fails VaultError -> String {
+        var fields: [String: js.Value] = [name: .str(value)]
+        if !context.isEmpty {
+            fields["context"] = .str(base64.encode(context.bytes()))
+        }
+        let v = self.send("POST", keyPath(what, key), js.encode(js.Value.obj(fields)), repeats: true)?
+        v.get("data")?.get(out)?.asStr().orErr(.answer("{key}: no {out} came"))
+    }
+
+    // ---------- certificates ----------
+
+    /// A certificate with its key.
+    ///
+    /// @param role `pki/web`: the mount, and the role
+    /// @param names more names, or addresses, for which it is good
+    /// @param hours how long; 0 for as long as the role says
+    public fun certificate(role: String, name: String, names: [String] = [], hours: Double = 0.0) fails VaultError -> Certificate {
+        let (at, r) = lastPart(trimmed(role))
+        if at.isEmpty {
+            return err(.invalid("a role has its mount before it, as pki/web: {role}"))
+        }
+        let isIp = { s: String -> s.contains(":") || s.split(".").all { it.parseInt().isOk() } }
+        var fields: [String: js.Value] = ["common_name": .str(name), "alt_names": .str(names.filter { !isIp(it) }.toList().join(",")), "ip_sans": .str(names.filter { isIp(it) }.toList().join(","))]
+        if hours > 0.0 {
+            fields["ttl"] = .str("{Int(hours * 3600.0)}s")
+        }
+        let d = (self.send("POST", "{at}/issue/{escaped(r)}", js.encode(js.Value.obj(fields)))?).get("data") ?? js.Value.null
+        let text = { n: String -> d.get(n)?.asStr() ?? "" }
+        if text("certificate").isEmpty || text("private_key").isEmpty {
+            return err(.answer("{role}: no certificate came"))
+        }
+        let chain = (d.get("ca_chain")?.asList() ?? []).map { it.asStr() ?? "" }.toList()
+        let authority = if chain.isEmpty { text("issuing_ca") } else { chain.join("\n") }
+        Certificate(pem: "{text("certificate")}\n{authority}\n", key: text("private_key"), authority: authority, serial: text("serial_number"), until: number(d.get("expiration")))
+    }
+
+    // ---------- handing over ----------
+
+    /// Puts a secret where one can take it out once, for `seconds`: hand over the token that comes, and who gets it knows that nobody else has read it.
+    public fun wrap[T: Json](value: T, seconds: Int = 300) fails VaultError -> String {
+        let v = self.send("POST", "sys/wrapping/wrap", js.encode(value), wrapFor: "{seconds}s")?
+        v.get("wrap_info")?.get("token")?.asStr().orErr(.answer("no token came"))
+    }
+
+    /// Takes out what [wrap] has put away. The second time it is an error.
+    public fun unwrap[T: Json](token: String) fails VaultError -> T {
+        let v = self.raw("POST", "sys/wrapping/unwrap", "", token, false)?
+        shaped[T]("what was wrapped", v.get("data") ?? js.Value.null)
+    }
+}
+
+/// What [Vault.keep] holds, for as long as somebody has it.
+class Shelf {
+    let vault: Vault
+    let path: String
+    let body: String
+    let now: Mutex[Lent]
+    let work: Mutex[Int] = Mutex(0)
+    let isOver: Atomic[Bool] = Atomic(false)
+    let changes: Atomic[Int] = Atomic(0)
+
+    /// Sees to it until nobody has it any more, and then gives it back.
+    fun mind() {
+        while !self.isOver.load() {
+            time.sleep(0.25)
+            let l = self.now.get()
+            if self.isOver.load() {
+                break
+            }
+            // the token as well: what was lent ends with it
+            let number = when self.vault.pass() {
+                ok(p) -> p.1
+                err(_) -> l.pass
+            }
+            if number != l.pass || (l.until > 0.0 && time.now() >= l.due) {
+                let _ = self.renew()
+            }
+        }
+        let last = self.now.get()
+        if !last.id.isEmpty {
+            let _ = self.vault.giveBack(last.id)
+        }
+    }
+
+    /// Renews what is there, or gets another one.
+    fun renew() fails VaultError {
+        let (_, turn) = self.vault.pass()?
+        // one at a time; who only wants the value does not wait
+        self.work.with { inout _ ->
+            var l = self.now.get()
+            let now = time.now()
+            if l.pass == turn && (l.until == 0.0 || now < l.due) {
+                return ok(())
+            }
+            let later = now + ((l.until - now) / 4.0).max(0.5).min(30.0)
+            if l.pass == turn && l.isRenewable && now < l.until {
+                let (token, _) = self.vault.pass()?
+                when self.vault.raw("POST", "sys/leases/renew", js.encode(js.Value.obj(["lease_id": .str(l.id), "increment": .num(l.span.floor())])), token, true, tries: 0) {
+                    ok(v) -> {
+                        let left = number(v.get("lease_duration"))
+                        // near its last end it gets less and less
+                        if left > l.span / 3.0 {
+                            l.until = now + left
+                            l.due = now + left * 2.0 / 3.0
+                            self.now.with { inout x -> x = l }
+                            return ok(())
+                        }
+                    }
+                    err(e) -> if !e.has(400) && !e.has(403) && !e.has(404) {
+                        self.now.with { inout x -> x.due = later }
+                        return err(e)
+                    }
+                }
+            }
+            when self.vault.lend(self.path, self.body) {
+                ok(n) -> {
+                    // the one before stays good until it ends by itself: connections may be using it
+                    if n.text != l.text {
+                        self.changes.add(1)
+                    }
+                    self.now.with { inout x -> x = n }
+                    ok(())
+                }
+                err(e) -> {
+                    self.now.with { inout x -> x.due = later }
+                    err(e)
+                }
+            }
+        }
+    }
+}
+
+/// Something that Vault lends, always good. It is given back when nobody has it any more.
+public class Kept[T: Json]: Drop {
+    let shelf: Shelf
+
+    /// What is good now. Ask again each time that you need it, as it changes.
+    public fun value() fails VaultError -> T {
+        let l = self.shelf.now.get()
+        if l.until > 0.0 && time.now() >= l.until {
+            // the server was away for long
+            self.shelf.renew()?
+        }
+        shaped[T](self.shelf.path, js.decode[js.Value](self.shelf.now.get().text).ok() ?? js.Value.null)
+    }
+
+    /// How often it was replaced by another one.
+    public fun changes() -> Int = self.shelf.changes.load()
+
+    fun drop() {
+        self.shelf.isOver.store(true)
+    }
+}
+
+fun isLost(e: VaultError) -> Bool = when e {
+    .connect(_) -> true
+    _ -> false
+}
+
+fun isSealed(e: VaultError) -> Bool = when e {
+    .sealed -> true
+    _ -> false
+}
+
+fun number(v: js.Value?) -> Double = v?.asDouble() ?? 0.0
+
+/// Whether a time, as `2026-12-28T04:00:00.5Z`, has come. (A version can have one at which it will be deleted.)
+fun isBefore(t: String) -> Bool = t.count >= 19 && t[:19] <= date.utc(time.now()).iso()[:19]
+
+fun shaped[T: Json](path: String, v: js.Value) fails VaultError -> T = js.decode[T](js.encode(v)).mapErr { e -> .shape(path, e.message()) }
+
+fun trimmed(path: String) -> String {
+    var p = path
+    while p.startsWith("/") {
+        p = p[1:]
+    }
+    while p.endsWith("/") {
+        p = p[:p.count - 1]
+    }
+    p
+}
+
+/// A path whose parts may have any letters.
+fun escaped(path: String) -> String = path.split("/").map { url.percentEncode(it) }.toList().join("/")
+
+/// `a/b/c` as `a/b` and `c`.
+fun lastPart(path: String) -> (String, String) {
+    let parts = path.split("/")
+    (parts[:parts.count - 1].join("/"), parts[parts.count - 1])
+}
+
+fun keyPath(what: String, key: String) -> String {
+    let (at, name) = lastPart(trimmed(key))
+    "{if at.isEmpty { "transit" } else { at }}/{what}/{escaped(name)}"
+}

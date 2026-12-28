@@ -1,0 +1,224 @@
+//! Without Vault: a server of our own that fails in the ways a real one does now and then.
+
+import std.crypto
+import std.env
+import std.fs
+import std.json as js
+import std.net
+import std.task.{Atomic, Mutex}
+import std.time
+import access.{Login}
+import client
+import client.{Kept, Vault}
+import errors
+import errors.{VaultError}
+
+@derive(Json, Eq, Debug)
+struct Count {
+    n: Int
+}
+
+struct Asked {
+    method: String
+    path: String
+    token: String
+    body: String
+}
+
+/// Answers every request by `f`, until the test ends it.
+fun serve(l: net.Listener, isOver: Atomic[Bool], f: (Asked) -> (Int, String)) {
+    while let ok(c) = l.accept() {
+        if isOver.load() {
+            c.close()
+            return
+        }
+        c.setTimeout(10.0)
+        var got: [UInt8] = []
+        var end = -1
+        while end < 0 && c.readInto(&got).unwrapOr(0) > 0 {
+            end = (net.text(got) ?? "").find("\r\n\r\n") ?? -1
+        }
+        if end >= 0 {
+            let head = (net.text(got, 0, end) ?? "").split("\r\n")
+            var length = 0
+            var token = ""
+            for h in head {
+                if h.lowercased().startsWith("content-length:") {
+                    length = h[15:].trim().parseInt().unwrapOr(0)
+                }
+                if h.lowercased().startsWith("x-vault-token: ") {
+                    token = h[15:]
+                }
+            }
+            while got.count < end + 4 + length && c.readInto(&got).unwrapOr(0) > 0 {}
+            let first = head[0].split(" ")
+            let (status, body) = f(Asked(method: first[0], path: first[1][4:], token: token, body: net.text(got[end + 4:].toList()) ?? ""))
+            // (for a redirect, the body is the place)
+            let more = if status == 307 { "Location: {body}\r\n" } else { "" }
+            let _ = c.write("HTTP/1.1 {status} X\r\n{more}Content-Type: application/json\r\nContent-Length: {body.bytes().count}\r\nConnection: close\r\n\r\n{body}".bytes())
+        }
+        c.close()
+    }
+}
+
+const KV = "\{\"data\":\{\"path\":\"secret/\",\"options\":\{\"version\":\"2\"\}\}\}"
+
+fun one(n: Int) -> String = "\{\"data\":\{\"data\":\{\"n\":{n}\},\"metadata\":\{\"version\":1\}\}\}"
+
+/// What a login gives: a token that lasts `seconds`.
+fun token(name: String, seconds: Int) -> String = "\{\"auth\":\{\"client_token\":\"{name}\",\"lease_duration\":{seconds},\"renewable\":true\}\}"
+
+const FOREVER = "\{\"data\":\{\"ttl\":0,\"renewable\":false\}\}"
+
+/// Runs `test` with the address of a server that answers by `f`.
+fun with(f: (Asked) -> (Int, String), test: (String) -> ()) {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let isOver: Atomic[Bool] = Atomic(false)
+    scope {
+        spawn serve(l, isOver, { a -> if a.path.startsWith("sys/internal/ui/mounts/") { (200, KV) } else if a.path == "auth/token/lookup-self" { (200, FOREVER) } else { f(a) } })
+        test("http://{l.address}")
+        isOver.store(true)
+        let _ = net.connect(l.address)
+    }
+}
+
+fun refused[T](r: Result[T, VaultError]) -> VaultError = when r {
+    ok(_) -> panic("it worked")
+    err(e) -> e
+}
+
+@test
+fun badAddress() {
+    assert(refused(client.connect(address: "vault.home:8200", login: .token("t"))).message().contains("http://"))
+    assert(refused(client.connect(address: "http://127.0.0.1:1", login: .token(""))).message().contains("empty"))
+    assert(refused(client.connect(address: "http://127.0.0.1:1", login: .tokenFile("/no/such"))).message().contains("/no/such"))
+}
+
+@test
+fun words() {
+    assert(errors.refusal(503, "\{\"errors\":[\"Vault is sealed\"]\}", "a").message().contains("sealed"))
+    assertEq(errors.refusal(403, "\{\"errors\":[\"1 error occurred:\\n\\t* permission denied\\n\\n\"]\}", "secret/a").message(), "vault: secret/a: 1 error occurred:\n\t* permission denied")
+    assertEq(errors.refusal(404, "\{\"errors\":[]\}", "a").message(), "vault: a: there is nothing")
+    assertEq(errors.refusal(502, "<html>", "a").message(), "vault: a: the server answered 502")
+}
+
+@test
+fun waysIn() {
+    let seen: Mutex[[(String, String)]] = Mutex([])
+    with({ a ->
+        seen.with { inout l -> l.append((a.path, a.body)) }
+        (200, token("t", 60))
+    }, { at ->
+        for l in [Login.appRole(role: "r", secret: "s"), Login.jwt(role: "ci", token: "a.b.c"), Login.certificate("web")] {
+            client.connect(address: at, login: l).unwrap()
+        }
+        client.connect(address: at + "/", login: Login.password(user: "ani", password: "p\""), loginAt: "ldap").unwrap()
+    })
+    let all = seen.get()
+    assertEq(all.map { it.0 }.toList(), ["auth/approle/login", "auth/jwt/login", "auth/cert/login", "auth/ldap/login/ani"])
+    assertEq(js.decode[js.Value](all[0].1).unwrap().get("secret_id")?.asStr(), some("s"))
+    assertEq(js.decode[js.Value](all[3].1).unwrap().get("password")?.asStr(), some("p\""))
+}
+
+@test
+fun aFileWithAToken() {
+    let file = "{env.var("TMPDIR") ?? "/tmp"}/suraes-vault-{crypto.hex(crypto.randomBytes(6))}"
+    fs.writeText(file, "one\n").unwrap()
+    defer { let _ = fs.remove(file) }
+    with({ a -> if a.token == "two" { (200, one(2)) } else { (403, "\{\"errors\":[\"2 errors occurred:\\n\\t* permission denied\\n\\t* invalid token\\n\\n\"]\}") } }, { at ->
+        let v = client.connect(address: at, login: .tokenFile(file)).unwrap()
+        assert(refused(v.get[Count]("secret/a")).isForbidden())
+        // another one has put a new token there: it is taken at once
+        fs.writeText(file, "two\n").unwrap()
+        assertEq(v.get[Count]("secret/a").unwrap(), some(Count(n: 2)))
+    })
+}
+
+@test
+fun triesAgain() {
+    let n = Atomic(0)
+    with({ a -> when n.add(1) { 0 -> (503, "\{\"errors\":[\"Vault is sealed\"]\}"); 1 -> (412, "\{\"errors\":[\"required index state not present\"]\}"); _ -> (200, one(n.load())) } }, { at ->
+        let v = client.connect(address: at, login: .token("t")).unwrap()
+        assertEq(v.get[Count]("secret/a").unwrap(), some(Count(n: 3)))
+    })
+    // a write that may have been done is not sent again
+    let m = Atomic(0)
+    with({ a ->
+        m.add(1)
+        (500, "\{\"errors\":[\"internal error\"]\}")
+    }, { at ->
+        let v = client.connect(address: at, login: .token("t")).unwrap()
+        assert(refused(v.put("secret/a", Count(n: 1))).has(500))
+        assertEq(m.load(), 1)
+    })
+}
+
+@test
+fun toTheOneThatLeads() {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let isOver: Atomic[Bool] = Atomic(false)
+    let seen: Mutex[String] = Mutex("")
+    scope {
+        spawn serve(l, isOver, { a ->
+            seen.with { inout s -> s = "{a.method} {a.token} {a.body}" }
+            (200, "\{\"data\":\{\"version\":4\}\}")
+        })
+        with({ a -> (307, "http://{l.address}/v1/{a.path}") }, { at ->
+            let v = client.connect(address: at, login: .token("t")).unwrap()
+            assertEq(v.put("secret/a", Count(n: 1)).unwrap(), 4)
+        })
+        isOver.store(true)
+        let _ = net.connect(l.address)
+    }
+    assertEq(seen.get(), "POST t \{\"data\":\{\"n\":1\}\}")
+}
+
+@test
+fun awayForAWhile() {
+    // the server fails while a token and what is lent have to be renewed: both stay in use until they end
+    let isAway: Atomic[Bool] = Atomic(false)
+    let logins = Atomic(0)
+    let lent = Atomic(0)
+    with({ a ->
+        if isAway.load() {
+            (500, "\{\"errors\":[\"no storage\"]\}")
+        } else if a.path == "auth/approle/login" {
+            (200, token("t{logins.add(1)}", 60))
+        } else if a.path == "db/creds/x" {
+            (200, "\{\"lease_id\":\"l\",\"lease_duration\":3,\"renewable\":true,\"data\":\{\"n\":{lent.add(1)}\}\}")
+        } else if a.path == "sys/leases/renew" {
+            (200, "\{\"lease_id\":\"l\",\"lease_duration\":3,\"renewable\":true\}")
+        } else {
+            (204, "")
+        }
+    }, { at ->
+        let v = client.connect(address: at, login: .appRole(role: "r", secret: "s")).unwrap()
+        do {
+            let k: Kept[Count] = v.keep("db/creds/x").unwrap()
+            time.sleep(1.5)
+            isAway.store(true)
+            time.sleep(1.0)
+            assertEq(k.value().unwrap().n, 0)
+            isAway.store(false)
+            time.sleep(3.0)
+            // renewed after all, and never replaced
+            assertEq(k.value().unwrap().n, 0)
+            assertEq(k.changes(), 0)
+            assertEq(lent.load(), 1)
+        }
+        // (until the task behind it has given it back)
+        time.sleep(0.8)
+    })
+}
+
+@test
+fun whatDoesNotFit() {
+    let back = Atomic(0)
+    with({ a -> if a.path == "sys/leases/revoke" { back.add(1); (204, "") } else { (200, "\{\"lease_id\":\"l\",\"lease_duration\":3,\"data\":\{\"password\":\"hidden\"\}\}") } }, { at ->
+        let v = client.connect(address: at, login: .token("t")).unwrap()
+        let e = refused(v.keep[Count]("db/creds/x")).message()
+        assert(e.contains("db/creds/x") && !e.contains("hidden"), e)
+        // it is not left lent
+        assertEq(back.load(), 1)
+    })
+}
