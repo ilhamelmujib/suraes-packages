@@ -1,0 +1,521 @@
+//! The client.
+
+import std.compress
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.task
+import std.task.{Atomic, Channel, Mutex, Task}
+import std.time
+import std.url
+import std.x509
+import errors.{InfluxError, Refused}
+import lines
+import lines.{Kind}
+
+/// What takes the place of `$name` in a query.
+public enum Value {
+    text(String)
+    int(Int)
+    number(Double)
+    flag(Bool)
+
+    fun json() -> String = when self {
+        .text(s) -> js.encode(s)
+        .int(n) -> "{n}"
+        .number(d) -> js.encode(d)
+        .flag(b) -> "{b}"
+    }
+}
+
+/// The language of a query.
+public enum Language {
+    sql, influxql
+}
+
+/// A client for one database. No request is sent yet.
+///
+/// @param db the database; the first write makes it
+/// @param address without it, `INFLUXDB3_HOST_URL` or `http://127.0.0.1:8181`
+/// @param token without it, `INFLUXDB3_AUTH_TOKEN`
+/// @param timeout the most seconds in which nothing comes
+/// @param tries how often a request is sent when InfluxDB is busy or cannot be reached
+public fun connect(db: String, address: String = "", token: String = "", timeout: Double = 60.0, tries: Int = 4, roots: [x509.Cert] = []) fails InfluxError -> Influx {
+    var a = if address.isEmpty { env.var("INFLUXDB3_HOST_URL") ?? "http://127.0.0.1:8181" } else { address }
+    while a.endsWith("/") {
+        a = a[:a.count - 1]
+    }
+    if !(a.startsWith("http://") || a.startsWith("https://")) || !a.bytes().all { it > 32 && it < 127 } {
+        return err(.invalid("an address begins with http:// or https://: {a}"))
+    }
+    if db.isEmpty {
+        return err(.invalid("no name for a database"))
+    }
+    let t = if token.isEmpty { env.var("INFLUXDB3_AUTH_TOKEN") ?? "" } else { token }
+    if !t.bytes().all { it > 32 && it < 127 } {
+        return err(.invalid("this is no token"))
+    }
+    Influx(db: db, address: a, tries: tries.max(1), headers: if t.isEmpty { [:] } else { ["Authorization": "Bearer {t}"] },
+        http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 32, roots: roots))
+}
+
+/// A client. Share one by all tasks of a program: it keeps its connections.
+public class Influx {
+    public let db: String
+    let address: String
+    let tries: Int
+    let headers: [String: String]
+    let http: http.Client
+
+    /// The same for another database.
+    public fun on(db: String) -> Influx = Influx(db: db, address: self.address, tries: self.tries, headers: self.headers, http: self.http)
+
+    // ---------- writing ----------
+
+    /// Stores rows. The first ones make the table, and fix the kinds of its fields.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Climate {
+    ///     time: Double          // seconds since 1970, as from time.now()
+    ///     room: String
+    ///     celsius: Double
+    /// }
+    ///
+    /// db.write("climate", [Climate(time: time.now(), room: "kitchen", celsius: 21.5)], tags: ["room"])?
+    /// ```
+    ///
+    /// `time` is a `Double` in seconds, an `Int` in nanoseconds, or a `String` such as `2026-12-27T10:00:00Z`; without one it is now. A row with the time and the tags
+    /// of another takes its place.
+    ///
+    /// @param tags the fields that say where a row comes from. They are texts in InfluxDB, and with the time they are what makes a row another row
+    /// @param partly whether the good rows are stored when others are refused. Either way it is an error, `.rows`. Without it, a request is stored whole or not at all;
+    ///   rows of more than some megabytes go out in several requests
+    /// @param quick whether to come back before the rows are safe on the disk
+    public fun write[T: Json](table: String, rows: [T], tags: [String] = [], partly: Bool = false, quick: Bool = false) fails InfluxError {
+        let name = lines.marked(table, isTable: true)?
+        let k = known[T](tags)?
+        let now = clock()
+        var l: [String] = []
+        for i in 0..<rows.count {
+            // rows without a time must not take each other's place
+            l.append(lines.line(name, rows[i], tags, k, now + i).mapErr { e -> at(e, i) }?)
+        }
+        self.sendLines(l, partly, quick)
+    }
+
+    /// Stores lines that are already in InfluxDB's line protocol, with times in nanoseconds.
+    public fun writeLines(lines: [String], partly: Bool = false, quick: Bool = false) fails InfluxError {
+        self.sendLines(lines, partly, quick)
+    }
+
+    internal fun sendLines(all: [String], partly: Bool, quick: Bool) fails InfluxError {
+        var refused: [Refused] = []
+        var from = 0
+        while from < all.count {
+            var to = from
+            var size = 0
+            while to < all.count && to - from < 50_000 && (to == from || size + all[to].byteCount() < 5_000_000) {
+                size += all[to].byteCount() + 1
+                to += 1
+            }
+            when self.put(all[from:to].join("\n"), partly, quick) {
+                ok(_) -> {}
+                err(.rows(l)) -> {
+                    let l = l.map { r -> Refused(row: from + r.row, reason: r.reason) }
+                    if !partly {
+                        return err(.rows(l))
+                    }
+                    refused.addAll(l)
+                }
+                err(e) -> return err(e)
+            }
+            from = to
+        }
+        if !refused.isEmpty {
+            return err(.rows(refused))
+        }
+    }
+
+    fun put(text: String, partly: Bool, quick: Bool) fails InfluxError {
+        let path = "/api/v3/write_lp?db={url.percentEncode(self.db)}&precision=nanosecond&accept_partial={partly}&no_sync={quick}"
+        // small ones are not worth the work
+        let b = text.bytes()
+        let zip = b.count > 4000
+        when self.exchange("POST", path, if zip { http.body(compress.gzip(b, level: 1), contentType: "text/plain") } else { http.body(b, contentType: "text/plain") },
+            if zip { ["Content-Encoding": "gzip"] } else { [:] }) {
+            ok(_) -> {}
+            err(.server(400, m)) -> return err(refusedOf(m))
+            err(e) -> return err(e)
+        }
+    }
+
+    /// Something that stores rows in the background, many at a time: for measurements that come one by one.
+    ///
+    /// @param every the most seconds that a row waits
+    /// @param most how many rows go out together
+    /// @param keep how many rows are kept while InfluxDB is away; after that the oldest are lost
+    /// @param failed hears of every error: rows that were refused, and that InfluxDB is away
+    public fun writer[T: Json](table: String, tags: [String] = [], every: Double = 1.0, most: Int = 5000, keep: Int = 100_000, failed: (InfluxError) -> () = { _ -> () }) fails InfluxError -> Writer[T] {
+        let w = Writer[T](db: self, table: lines.marked(table, isTable: true)?, tags: tags, kinds: known[T](tags)?, most: most.max(1), keep: keep.max(most), failed: failed)
+        w.turn.send(true)
+        let t = task.spawnDetached { w.run(every.max(0.01)) }
+        w.runner.with { inout r -> r = t }
+        w
+    }
+
+    // ---------- queries ----------
+
+    /// Asks, and gives the rows as structs.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Hour {
+    ///     hour: String
+    ///     warmest: Double
+    /// }
+    ///
+    /// let l: [Hour] = db.query("SELECT date_bin(INTERVAL '1 hour', time) AS hour, max(celsius) AS warmest FROM climate WHERE room = $room GROUP BY hour ORDER BY hour",
+    ///     ["room": .text(room)])?
+    /// ```
+    ///
+    /// A time fills a `String` (UTC), a `Double` (seconds) or an `Int` (nanoseconds). A field that a row does not have needs `?` or a default.
+    ///
+    /// @param values what takes the place of `$name`. Put nothing into the text of a query that somebody typed
+    public fun query[T: Json](text: String, values: [String: Value] = [:], language: Language = .sql) fails InfluxError -> [T] {
+        var out: [T] = []
+        self.each[T](text, values, language: language) { row ->
+            out.append(row)
+            true
+        }?
+        out
+    }
+
+    /// The same for more rows than the memory holds: `body` gets one after the other, and ends it with `false`.
+    public fun each[T: Json](text: String, values: [String: Value] = [:], language: Language = .sql, body: (T) -> Bool) fails InfluxError {
+        let k = lines.kinds[T]()?
+        let v = if values.isEmpty { "" } else { ",\"params\":\{{values.map { (n, v) -> "{js.encode(n)}:{v.json()}" }.join(",")}\}" }
+        let ask = "\{\"db\":{js.encode(self.db)},\"q\":{js.encode(text)},\"format\":\"jsonl\"{v}\}"
+        let path = "/api/v3/{if language == .sql { "query_sql" } else { "query_influxql" }}"
+        var tried = 0
+        loop {
+            let call = http.Call()
+            var rest: [UInt8] = []
+            var broken: InfluxError? = nil
+            var begun = false
+            var over = false
+            let one = { line: [UInt8] ->
+                if !over && broken == nil && !line.isEmpty {
+                    when lines.read[T](net.text(line) ?? "", k) {
+                        ok(row) -> over = !body(row)
+                        err(e) -> broken = e
+                    }
+                    if over || broken != nil {
+                        call.cancel()
+                    }
+                }
+            }
+            let r = self.http.send("POST", "{self.address}{path}", body: http.jsonBody(ask), headers: self.headers, call: call, onData: { d ->
+                begun = true
+                rest.addAll(d)
+                var from = 0
+                for i in 0..<rest.count {
+                    if rest[i] == 10 {
+                        one(rest[from:i].toList())
+                        from = i + 1
+                    }
+                }
+                rest = rest[from:].toList()
+            })
+            if r.isOk() {
+                one(if r.map { it.isSuccess() }.ok() ?? false { rest } else { [] })
+            }
+            if let e = broken {
+                return err(e)
+            }
+            if over {
+                return
+            }
+            let e = when r {
+                ok(a) -> {
+                    if a.isSuccess() {
+                        return
+                    }
+                    refusal(a.status, a.text().ok() ?? "")
+                }
+                err(e) -> {
+                    if begun {
+                        // rows that were given cannot be taken back
+                        return err(.connect("the connection broke in the middle of the answer: {e.message()}"))
+                    }
+                    InfluxError.connect(e.message())
+                }
+            }
+            tried += 1
+            self.pause(e, tried)?
+        }
+    }
+
+    // ---------- databases and tables ----------
+
+    /// Makes the database, unless it is there: right at the start of every program.
+    ///
+    /// @param keep how long rows are kept: `30d`, `1y`; "" is for ever. It counts only for a new database
+    public fun create(keep: String = "") fails InfluxError {
+        let k = if keep.isEmpty { "" } else { ",\"retention_period\":{js.encode(keep)}" }
+        when self.exchange("POST", "/api/v3/configure/database", http.jsonBody("\{\"db\":{js.encode(self.db)}{k}\}")) {
+            ok(_) -> {}
+            err(.server(409, _)) -> {}
+            err(e) -> return err(e)
+        }
+    }
+
+    /// Deletes the database with all that is in it. That it was not there is no error.
+    public fun drop() fails InfluxError {
+        self.gone("/api/v3/configure/database?db={url.percentEncode(self.db)}")
+    }
+
+    /// Deletes a table with its rows. That it was not there is no error.
+    public fun dropTable(table: String) fails InfluxError {
+        self.gone("/api/v3/configure/table?db={url.percentEncode(self.db)}&table={url.percentEncode(table)}")
+    }
+
+    fun gone(path: String) fails InfluxError {
+        when self.exchange("DELETE", path, http.Body()) {
+            ok(_) -> {}
+            err(.server(404, _)) -> {}
+            err(e) -> return err(e)
+        }
+    }
+
+    /// The databases of the server.
+    public fun databases() fails InfluxError -> [String] {
+        let v = js.decode[js.Value](self.exchange("GET", "/api/v3/configure/database?format=json", http.Body())?).mapErr { e -> InfluxError.answer("no JSON: {e.message()}") }?
+        (v.asList() ?? []).map { it.get("iox::database")?.asStr() ?? "" }
+    }
+
+    /// The tables of the database.
+    public fun tables() fails InfluxError -> [String] {
+        let l: [Named] = self.query("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'iox' ORDER BY name")?
+        l.map { it.name }
+    }
+
+    /// The version of the server.
+    public fun version() fails InfluxError -> String {
+        let v = js.decode[js.Value](self.exchange("GET", "/ping", http.Body())?).ok()
+        v?.get("version")?.asStr().orErr(.answer("this is not InfluxDB 3"))
+    }
+
+    /// Any other request of the API.
+    ///
+    /// @param body JSON, or ""
+    public fun call(method: String, path: String, body: String = "") fails InfluxError -> String {
+        if !path.startsWith("/") {
+            return err(.invalid("a path begins with /"))
+        }
+        self.exchange(method, path, if body.isEmpty { http.Body() } else { http.jsonBody(body) })
+    }
+
+    fun exchange(method: String, path: String, body: http.Body, more: [String: String] = [:]) fails InfluxError -> String {
+        var h = self.headers
+        for (k, v) in more {
+            h[k] = v
+        }
+        var tried = 0
+        loop {
+            let e = when self.http.send(method, "{self.address}{path}", body: body, headers: h) {
+                ok(r) -> {
+                    let text = r.text().ok() ?? ""
+                    if r.isSuccess() {
+                        return text
+                    }
+                    refusal(r.status, text)
+                }
+                err(e) -> InfluxError.connect(e.message())
+            }
+            tried += 1
+            self.pause(e, tried)?
+        }
+    }
+
+    /// Waits before the next try, or returns the failure when another try makes no sense. Rows have their time before they are sent, so that sending them again
+    /// stores nothing twice.
+    fun pause(e: InfluxError, tried: Int) fails InfluxError {
+        let again = when e {
+            .connect(_) -> true
+            .server(status, _) -> [429, 502, 503, 504].contains(status)
+            _ -> false
+        }
+        if !again || tried >= self.tries {
+            return err(e)
+        }
+        time.sleep(0.25 * Double(1 << (tried - 1).min(5)))
+    }
+}
+
+@derive(Json)
+struct Named {
+    name: String
+}
+
+/// Stores rows in the background. One serves all tasks.
+public class Writer[T: Json] {
+    let db: Influx
+    let table: String
+    let tags: [String]
+    let kinds: [String: Kind]
+    let most: Int
+    let keep: Int
+    let failed: (InfluxError) -> ()
+    let waiting: Mutex[[String]] = Mutex([])
+    /// Who has what is in it may send.
+    internal let turn: Channel[Bool] = Channel()
+    let stop: Channel[Bool] = Channel()
+    let closed: Mutex[Bool] = Mutex(false)
+    let lostRows: Atomic[Int] = Atomic(0)
+    let last: Mutex[Int] = Mutex(0)
+    internal let runner: Mutex[Task[()]?] = Mutex(nil)
+
+    /// Adds a row; without a time, it is now. It waits only when so many came that they have to go out first.
+    public fun add(row: T) fails InfluxError {
+        if self.closed.get() {
+            return err(.invalid("the writer is closed"))
+        }
+        // two rows at the same moment must not take each other's place
+        let now = self.moment()
+        let l = lines.line(self.table, row, self.tags, self.kinds, now)?
+        let n = self.waiting.with { inout w ->
+            w.append(l)
+            w.count
+        }
+        if n >= self.most && n % self.most == 0 {
+            self.sendAll()
+        }
+    }
+
+    fun moment() -> Int = self.last.with { inout l ->
+        l = clock().max(l + 1)
+        l
+    }
+
+    /// Stores all that waits, now. The error is the last one there was.
+    public fun flush() fails InfluxError {
+        if let e = self.sendAll() {
+            return err(e)
+        }
+    }
+
+    /// Stores what waits, and ends. What could not be stored is lost.
+    public fun close() fails InfluxError {
+        let was = self.closed.with { inout c ->
+            let was = c
+            c = true
+            was
+        }
+        if was {
+            return
+        }
+        self.stop.send(true)
+        let t = self.runner.with { inout r ->
+            let t = r
+            r = nil
+            t
+        }
+        t?.join()
+        self.flush()
+    }
+
+    /// How many rows were lost: refused, or too many while InfluxDB was away.
+    public fun lost() -> Int = self.lostRows.load()
+
+    internal fun run(every: Double) {
+        while self.stop.receive(timeout: every) == nil {
+            self.sendAll()
+        }
+    }
+
+    fun sendAll() -> InfluxError? {
+        self.turn.receive()
+        var last: InfluxError? = nil
+        loop {
+            let part = self.waiting.with { inout w ->
+                let n = w.count.min(self.most)
+                let p = w[:n].toList()
+                w = w[n:].toList()
+                p
+            }
+            if part.isEmpty {
+                break
+            }
+            when self.db.sendLines(part, true, false) {
+                ok(_) -> continue
+                err(e) -> {
+                    last = e
+                    if let .rows(l) = e {
+                        self.lostRows.add(l.count)
+                        self.failed(e)
+                        continue
+                    }
+                    let again = when e {
+                        .connect(_) -> true
+                        .server(status, _) -> status >= 500 || status == 429 || status == 401 || status == 403
+                        _ -> false
+                    }
+                    if again {
+                        // they wait for the next time
+                        let gone = self.waiting.with { inout w ->
+                            var all = part
+                            all.addAll(w)
+                            let gone = (all.count - self.keep).max(0)
+                            w = all[gone:].toList()
+                            gone
+                        }
+                        self.lostRows.add(gone)
+                    } else {
+                        self.lostRows.add(part.count)
+                    }
+                    self.failed(e)
+                    break
+                }
+            }
+        }
+        self.turn.send(true)
+        last
+    }
+}
+
+fun clock() -> Int = Int(time.now() * 1_000_000.0) * 1000
+
+/// The kinds of the fields of a row. A tag that is no field is a mistake in the spelling.
+fun known[T: Json](tags: [String]) fails InfluxError -> [String: Kind] {
+    let k = lines.kinds[T]()?
+    for t in tags {
+        if !k.containsKey(t) {
+            return err(.invalid("the row has no field {t} for a tag"))
+        }
+    }
+    k
+}
+
+fun at(e: InfluxError, row: Int) -> InfluxError = when e {
+    .invalid(m) -> .invalid("row {row}: {m}")
+    _ -> e
+}
+
+fun refusal(status: Int, text: String) -> InfluxError {
+    // the details of refused rows are in the text
+    if status == 400 && text.contains("\"line_number\"") {
+        return .server(status: status, message: text)
+    }
+    let v = js.decode[js.Value](text).ok()
+    let m = v?.get("error")?.asStr() ?? text.trim()
+    InfluxError.server(status: status, message: if m.isEmpty { "no reason given" } else { m[:m.count.min(500)] })
+}
+
+/// What was wrong with a write.
+fun refusedOf(m: String) -> InfluxError {
+    let data = js.decode[js.Value](m).ok()?.get("data") ?? return .server(status: 400, message: m)
+    let l = data.asList() ?? [data]
+    .rows(l.map { Refused(row: (it.get("line_number")?.asInt() ?? 1) - 1, reason: it.get("error_message")?.asStr() ?? "no reason given") })
+}

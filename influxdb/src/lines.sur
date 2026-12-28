@@ -1,0 +1,270 @@
+//! Structs as lines of InfluxDB's line protocol, and the way back.
+
+import std.date
+import std.json as js
+import std.net
+import errors.{InfluxError}
+
+/// The nanoseconds since 1970 of a time as InfluxDB writes it: `2026-12-27T10:00:00.123456789`, also with `Z` or `+07:00`.
+public fun nanos(time: String) -> Int? {
+    let b = time.bytes()
+    if b.count < 19 || (b[10] != 84 && b[10] != 32) || b[13] != 58 || b[16] != 58 {
+        return nil
+    }
+    let two = { i: Int -> if i + 1 < b.count && isDigit(b[i]) && isDigit(b[i + 1]) { Int(b[i] - 48) * 10 + Int(b[i + 1] - 48) } else { -1 } }
+    let (y, m, d) = date.parseDay(time[:10]) ?? return nil
+    let (hour, minute, second) = (two(11), two(14), two(17))
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 {
+        return nil
+    }
+    var part = 0
+    var i = 19
+    if i < b.count && b[i] == 46 {
+        i += 1
+        var digits = 0
+        while i < b.count && isDigit(b[i]) {
+            if digits < 9 {
+                part = part * 10 + Int(b[i] - 48)
+                digits += 1
+            }
+            i += 1
+        }
+        if digits == 0 {
+            return nil
+        }
+        for _ in digits..<9 {
+            part *= 10
+        }
+    }
+    var away = 0
+    if i < b.count {
+        if b[i] == 90 && i + 1 == b.count {
+            // UTC
+        } else if (b[i] == 43 || b[i] == 45) && i + 6 == b.count && b[i + 3] == 58 && two(i + 1) >= 0 && two(i + 4) >= 0 {
+            away = (two(i + 1) * 60 + two(i + 4)) * 60 * (if b[i] == 45 { -1 } else { 1 })
+        } else {
+            return nil
+        }
+    }
+    (date.daysFromCivil(y, m, d) * 86400 + hour * 3600 + minute * 60 + second - away) * 1_000_000_000 + part
+}
+
+fun isDigit(b: UInt8) -> Bool = b >= 48 && b <= 57
+
+/// What the fields of a struct are, as far as it matters here.
+internal enum Kind {
+    whole, natural, number, other
+}
+
+/// The kinds of the fields of `T`.
+internal fun kinds[T: Json]() fails InfluxError -> [String: Kind] {
+    let v = js.decode[js.Value](js.schema[T]()).ok() ?? js.Value.null
+    let fields = v.get("properties")?.asMap() ?? return err(.invalid("a row is a struct"))
+    var out: [String: Kind] = [:]
+    for (name, f) in fields {
+        var one = f
+        for o in f.get("anyOf")?.asList() ?? [] {
+            if o.get("type")?.asStr() != "null" {
+                one = o
+            }
+        }
+        out[name] = when one.get("type")?.asStr() ?? "" {
+            "integer" -> if one.get("minimum") != nil { .natural } else { .whole }
+            "number" -> .number
+            _ -> .other
+        }
+    }
+    out
+}
+
+/// A field of a JSON object: its name, and where its value stands in the text.
+struct Part {
+    name: String
+    from: Int
+    to: Int
+}
+
+/// The fields of a JSON object as they stand there, so that no number loses a digit.
+fun parts(text: String, b: [UInt8]) fails InfluxError -> [Part] {
+    var out: [Part] = []
+    var i = 0
+    let bad = InfluxError.answer("a row is no JSON object")
+    let skip = { from: Int ->
+        // the end of the string that begins at `from`
+        var k = from + 1
+        while k < b.count && b[k] != 34 {
+            k += if b[k] == 92 { 2 } else { 1 }
+        }
+        k + 1
+    }
+    while i < b.count && b[i] <= 32 {
+        i += 1
+    }
+    if i >= b.count || b[i] != 123 {
+        return err(bad)
+    }
+    i += 1
+    loop {
+        while i < b.count && (b[i] <= 32 || b[i] == 44) {
+            i += 1
+        }
+        if i >= b.count {
+            return err(bad)
+        }
+        if b[i] == 125 {
+            return out
+        }
+        if b[i] != 34 {
+            return err(bad)
+        }
+        let end = skip(i)
+        if end > b.count {
+            return err(bad)
+        }
+        let name = js.decode[String](piece(b, i, end)).mapErr { _ -> bad }?
+        i = end
+        while i < b.count && (b[i] <= 32 || b[i] == 58) {
+            i += 1
+        }
+        let from = i
+        var depth = 0
+        while i < b.count {
+            let c = b[i]
+            if c == 34 {
+                i = skip(i)
+                continue
+            }
+            if c == 123 || c == 91 {
+                depth += 1
+            } else if c == 125 || c == 93 {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            } else if c == 44 && depth == 0 {
+                break
+            }
+            i += 1
+        }
+        if i > b.count {
+            return err(bad)
+        }
+        var to = i
+        while to > from && b[to - 1] <= 32 {
+            to -= 1
+        }
+        out.append(Part(name: name, from: from, to: to))
+    }
+}
+
+fun piece(b: [UInt8], from: Int, to: Int) -> String = net.text(b[from:to].toList()) ?? ""
+
+/// A row of an answer as a `T`: times become numbers and tags become what they were, where the struct wants that.
+internal fun read[T: Json](line: String, kinds: [String: Kind]) fails InfluxError -> T {
+    let b = line.bytes()
+    var fixed = ""
+    var last = 0
+    if line.contains(":\"") {
+        for p in parts(line, b)? {
+            if b[p.from] != 34 {
+                continue
+            }
+            let k = kinds.get(p.name) ?? .other
+            if k == .other {
+                continue
+            }
+            let s = js.decode[String](piece(b, p.from, p.to)).ok() ?? ""
+            let n = if let t = nanos(s) {
+                if k == .number { seconds(t) } else { "{t}" }
+            } else if isNumber(s) {
+                s
+            } else {
+                continue
+            }
+            fixed += piece(b, last, p.from) + n
+            last = p.to
+        }
+    }
+    js.decode[T](if last == 0 { line } else { fixed + piece(b, last, b.count) }).mapErr { e -> .answer("a row does not fit the struct: {e.message()}: {line[:line.count.min(200)]}") }
+}
+
+/// Nanoseconds as seconds. As a division this would miss the nearest `Double`.
+fun seconds(t: Int) -> String {
+    let n = t.abs()
+    "{if t < 0 { "-" }}{n / 1_000_000_000}.{n % 1_000_000_000:09}"
+}
+
+fun isNumber(s: String) -> Bool = !s.isEmpty && s.bytes().all { isDigit(it) || it == 45 || it == 43 || it == 46 || it == 101 || it == 69 } && s.parseDouble().isOk()
+
+/// A name or the value of a tag in a line.
+internal fun marked(s: String, isTable: Bool = false) fails InfluxError -> String {
+    if s.contains("\n") || s.contains("\r") {
+        return err(.invalid("a name or a tag cannot have a new line: {js.encode(s)}"))
+    }
+    if s.endsWith("\\") {
+        return err(.invalid("a name or a tag cannot end with a backslash: {s}"))
+    }
+    if isTable && (s.isEmpty || s.startsWith("#") || s.startsWith("_")) {
+        return err(.invalid("no name for a table: \"{s}\""))
+    }
+    let t = s.replace("\\", "\\\\").replace(",", "\\,").replace(" ", "\\ ")
+    if isTable { t } else { t.replace("=", "\\=") }
+}
+
+/// A row as a line. A row without a time gets `now`.
+internal fun line[T: Json](table: String, row: T, tags: [String], kinds: [String: Kind], now: Int) fails InfluxError -> String {
+    let text = js.encode(row)
+    let b = text.bytes()
+    var labels: [String] = []
+    var fields: [String] = []
+    var at = now
+    for p in parts(text, b)? {
+        let raw = piece(b, p.from, p.to)
+        if raw == "null" {
+            continue
+        }
+        let isText = b[p.from] == 34
+        let isTag = tags.contains(p.name)
+        if p.name == "time" && !isTag {
+            at = timeOf(raw, isText, kinds.get("time") ?? .other)?
+            continue
+        }
+        if b[p.from] == 123 || b[p.from] == 91 {
+            return err(.invalid("the field {p.name} is a list or a struct, which InfluxDB does not store"))
+        }
+        let name = marked(p.name)?
+        let s = if isText { js.decode[String](raw).ok() ?? "" } else { raw }
+        if isTag {
+            // InfluxDB has no empty tag: it is as if it were not there
+            if !s.isEmpty {
+                labels.append(",{name}={marked(s)?}")
+            }
+        } else if isText {
+            fields.append("{name}=\"{s.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        } else {
+            let mark = when kinds.get(p.name) ?? .other {
+                .whole -> "i"
+                .natural -> "u"
+                _ -> ""
+            }
+            fields.append("{name}={raw}{mark}")
+        }
+    }
+    if fields.isEmpty {
+        return err(.invalid("a row needs a field that is not empty and no tag"))
+    }
+    // in their order InfluxDB takes them faster
+    "{table}{labels.sorted().join("")} {fields.join(",")} {at}"
+}
+
+fun timeOf(raw: String, isText: Bool, kind: Kind) fails InfluxError -> Int {
+    if isText {
+        return nanos(js.decode[String](raw).ok() ?? "").orErr(.invalid("this is no time: {raw}"))
+    }
+    if kind == .number {
+        let d = raw.parseDouble().ok() ?? 0.0
+        // a time in milliseconds would lie thousands of years ahead
+        return if d.abs() < 9.2e9 { Int((d * 1_000_000.0).round()) * 1000 } else { err(.invalid("a time as a Double is in seconds: {raw}")) }
+    }
+    raw.parseInt().mapErr { _ -> .invalid("this is no time: {raw}") }
+}
