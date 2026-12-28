@@ -458,6 +458,9 @@ const KEPT = 'suraes:kept:' + location.pathname;
 let keptNow = null;
 // Its press-to-find (`find on` for the tool): the app is told, and says where its code makes what was pressed (op 39).
 window.suraesFind = (on) => push(13, on ? 1 : 0);
+// What an editor's caret is at is framed for a moment.
+let unmark = 0;
+window.suraesMark = (place) => { clearTimeout(unmark); push(14, 0, 0, 0, 0, 0, 0, place); unmark = setTimeout(() => push(14), 2000); };
 window.suraesKeep = () => new Promise((ok) => { keptNow = ok; push(12); setTimeout(ok, 1500); });
 function call(op, p, n) {
   const s = text(p, n);

@@ -35,7 +35,8 @@ the rest works.
   is used, then the row or column around it. Esc, or ⇧⌘C again, and presses are the app's again. The other way
   round needs no key: when the caret comes to code that makes a view, that view is framed in the preview for two seconds. Needs a Suraes newer than main-21c40380.
   It works for the app that Run started too, in a window, in the browser, on a simulator or on a phone: the next press there goes to
-  the code, and the IDE comes to the front. (Not yet tried on a phone or a simulator.)
+  the code, and the IDE comes to the front. The view at the caret is framed there too, once the caret rests. (Not yet tried on a
+  phone or a simulator.)
 - **Knows the language**, through `suraes lsp`: errors while you type, completion, what a name is (rest the pointer on
   it), its definition (F12 or Command-click), its uses (Shift-F12), and a new name everywhere (F2).
 - **Runs the app where you choose**: beside the Run button is a list of this computer, simulators, emulators, phones and the

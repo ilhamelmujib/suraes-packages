@@ -8,6 +8,8 @@
 - An app that runs with `--lines` after `suraes app dev`, `app web dev`, `app ios dev` or `app android dev` finds code too: after a line `find on` on
   stdin the next press in it does nothing in the app and is told as `dev: pressed ["src/main.sur:12:5", …]`, innermost first (on an
   iPhone the app writes it itself, as `ui dev: pressed […]`). Tried in a Mac window and in Chromium; on phones and simulators not yet.
+- And the other way round: after a line `mark FROM LINE COLUMN "PATH"` such an app frames, for two seconds, the views that the code
+  there makes (`Ui.markCode`). Tried in Chromium.
 - `ui.toFront()` brings the app's window before those of other apps on a Mac.
 - **Fixed:** a disabled or loading `Button` in a `Row` took all the room that was left, and squeezed the ones after it.
 - **`Pen.image`** draws a picture in a `Drawing`, `Pen.scale` says how many pixels a point is, and `Image.fromColors` makes a
