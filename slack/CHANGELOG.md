@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Compiles beside other packages that have an enum with a case named `other`.
+
 ## 0.1.0
 
 The first version.

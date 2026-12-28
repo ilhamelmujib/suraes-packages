@@ -518,7 +518,7 @@
       <br><br>
       <b>No gap when Slack replaces a connection</b>: the next one is open before the last is gone. A message is not sent twice.
       <br><br>
-      <code>v0.1.0</code> · <a href="slack/#readme">guide</a> · <a href="slack/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="slack/#readme">guide</a> · <a href="slack/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
