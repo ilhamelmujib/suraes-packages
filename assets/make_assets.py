@@ -44,6 +44,7 @@ BRANDS = {
     "grpc": ("#244C5A", "#74cbca", None),
     "elasticsearch": ("#005571", "#2fb6c4", None),
     "sqlserver": ("#CC2927", "#ee5a55", None),
+    "kubernetes": ("#326ce5", "#7aa5f5", None),
     "docker": ("#2496ED", "#4fb0f5", None),
     "firestore": ("#DD2C00", "#ff7a52", None),
     "notion": ("#000000", "#ffffff", None),
@@ -199,7 +200,7 @@ def package_banner(pkg, product, lines, sub, dark):
 
 # the packages on the front banner, in rows of eight: the products first
 ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "sqlserver", "mongodb", "dynamodb", "firestore", "elasticsearch", "meilisearch", "clickhouse", "influxdb", "kafka",
-                 "amqp", "nats", "mqtt", "s3", "stripe", "telegram", "slack", "sheets", "notion", "discord", "github", "docker", "whatsapp", "cassandra", "neo4j", "qdrant", "openai", "ollama", "gemini", "anthropic", "hf", "mcp",
+                 "amqp", "nats", "mqtt", "s3", "stripe", "telegram", "slack", "sheets", "notion", "discord", "github", "docker", "kubernetes", "whatsapp", "cassandra", "neo4j", "qdrant", "openai", "ollama", "gemini", "anthropic", "hf", "mcp",
                  "otel", "sentry", "grpc", "jwt", "yaml", "markdown",
                  "web", "websocket", "session", "auth", "passkeys", "oauth", "webhooks", "live", "ratelimit",
                  "templates", "ui", "smtp", "push", "jobs", "lease", "cache", "pgvector", "embed",
@@ -228,12 +229,12 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">Suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Sixty-three packages,", "written in Suraes."], t, size=60)
+    words, y = headline(76, 234, ["Sixty-four packages,", "written in Suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
-    # nine in a row, in the middle of the height
-    n, s, gap, x0 = 9, 41, 7, 786
+    # ten in a row, in the middle of the height
+    n, s, gap, x0 = 10, 41, 7, 750
     rows = (len(ROOT_PACKAGES) + n - 1) // n
     y0 = (H - rows * (s + gap) + gap) // 2
     for i, pkg in enumerate(ROOT_PACKAGES):

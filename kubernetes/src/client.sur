@@ -1,0 +1,891 @@
+//! The client.
+
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.random.{Rng}
+import std.task.{Atomic, Mutex}
+import std.time
+import std.tls
+import std.url
+import pkg.websocket
+import pkg.yaml
+import access
+import access.{Access, Kept}
+import errors
+import errors.{KubernetesError}
+
+const PAGE = 500
+
+/// A year.
+const FOREVER = 31536000.0
+
+/// What every object has: for a field `metadata` of a struct.
+@derive(Json, Eq, Debug)
+public struct Meta {
+    public name: String = ""
+    public namespace: String = ""
+    public uid: String = ""
+    public resourceVersion: String = ""
+    public creationTimestamp: String = ""
+    public labels: [String: String] = [:]
+    public annotations: [String: String] = [:]
+}
+
+/// What happened to the objects that are watched.
+public enum Change[T] {
+    /// It was there at the beginning, or is new.
+    added(T)
+    changed(T)
+    /// Its name; with its namespace before it, `shop/web-1`, when all of them are watched.
+    gone(String)
+    /// All that was there has been told. Comes once.
+    settled
+}
+
+/// What a command in a container gave.
+public struct Done {
+    public code: Int
+    public out: [UInt8]
+    public errors: [UInt8]
+
+    public fun isSuccess() -> Bool = self.code == 0
+
+    public fun text() -> String = net.text(self.out) ?? ""
+
+    public fun errorText() -> String = net.text(self.errors) ?? ""
+}
+
+/// A kind of object, as the cluster names it.
+internal struct Kind {
+    internal group: String
+    internal version: String
+    /// `deployments`
+    internal plural: String
+    internal singular: String
+    /// `Deployment`
+    internal kind: String
+    internal short: [String]
+    internal isInSpace: Bool
+
+    internal fun api() -> String = if self.group.isEmpty { self.version } else { "{self.group}/{self.version}" }
+
+    internal fun path(space: String, name: String) -> String {
+        let base = if self.group.isEmpty { "/api/v1" } else { "/apis/{self.api()}" }
+        let place = if self.isInSpace && space != "*" { "/namespaces/{space}" } else { "" }
+        "{base}{place}/{self.plural}{if name.isEmpty { "" } else { "/{url.percentEncode(name)}" }}"
+    }
+}
+
+/// Connects to the cluster that `kubectl` uses: the files of `KUBECONFIG` or `~/.kube/config`, or in a pod its own account.
+///
+/// @param context another than the one that is chosen
+/// @param config the path or the text of a kubeconfig, instead of finding one
+/// @param namespace instead of that of the context
+/// @param timeout the most seconds in which nothing comes
+public fun connect(context: String = "", config: String = "", namespace: String = "", timeout: Double = 30.0) fails KubernetesError -> Cluster {
+    var a = access.find(config, context)?
+    if !namespace.isEmpty {
+        a.space = namespace
+    }
+    let make = { seconds: Double -> http.Client(timeout: seconds, maxRedirects: 0, maxIdlePerHost: 16, roots: a.roots, verify: a.verify, identity: a.identity) }
+    // a watch is silent for up to a minute between two signs of life
+    Cluster(access: a, http: make(timeout), slow: make(150.0))
+}
+
+/// A cluster. Share one by all tasks of a program.
+///
+/// An object is named by its kind and its name, as `deployments/shop`; a kind as with `kubectl`: `pods`, `pod`, `po`, `deployments.apps`, and the same for kinds that
+/// were added to the cluster.
+///
+/// `space` is the namespace, `"*"` for all of them; without it, that of the context.
+public class Cluster {
+    let access: Access
+    let http: http.Client
+    let slow: http.Client
+    let kept: Mutex[Kept] = Mutex(Kept())
+    let kinds: Mutex[[Kind]] = Mutex([])
+
+    /// The namespace that is meant when none is said.
+    public fun space() -> String = self.access.space
+
+    // ---------- requests ----------
+
+    fun heads() fails KubernetesError -> [String: String] {
+        let t = access.token(self.access.pass, self.kept)?
+        if t.isEmpty { ["Accept": "application/json"] } else { ["Accept": "application/json", "Authorization": "Bearer {t}"] }
+    }
+
+    /// @param repeats whether it does no harm to send it twice
+    internal fun send(method: String, path: String, body: String, kind: String, repeats: Bool) fails KubernetesError -> String {
+        var chance = Rng()
+        var tried = 0
+        var isRenewed = false
+        loop {
+            let b = if body.isEmpty { http.Body() } else { http.textBody(body, contentType: kind) }
+            var wait = 0.2 * Double(1 << tried)
+            let e = when self.http.send(method, self.access.server + path, body: b, headers: self.heads()?) {
+                ok(r) -> {
+                    let t = r.text().ok() ?? ""
+                    if r.isSuccess() {
+                        return t
+                    }
+                    if r.status == 401 && !isRenewed {
+                        // the pass ended early
+                        isRenewed = true
+                        self.kept.with { inout k -> k = Kept() }
+                        continue
+                    }
+                    wait = (r.headers.get("retry-after") ?? "").parseDouble().ok() ?? wait
+                    errors.refusal(r.status, t)
+                }
+                err(x) -> KubernetesError.connect(x.message())
+            }
+            tried += 1
+            // 429: nothing was done
+            let isPassing = e.has(429) || (repeats && (e.has(500) || e.has(502) || e.has(503) || e.has(504) || isLost(e)))
+            if !isPassing || tried > 5 {
+                return err(e)
+            }
+            time.sleep(wait.min(10.0) * (0.75 + chance.next() / 2.0))
+        }
+    }
+
+    internal fun value(method: String, path: String, body: String = "", kind: String = "application/json", repeats: Bool = false) fails KubernetesError -> js.Value =
+        js.decode[js.Value](self.send(method, path, body, kind, repeats)?).mapErr { e -> .answer("{path}: {e.message()}") }
+
+    /// Any other request of the API.
+    ///
+    /// @param path `/version`, `/api/v1/namespaces/default/pods/web/status`
+    /// @param body JSON, or ""
+    public fun call(method: String, path: String, body: String = "", contentType: String = "application/json") fails KubernetesError -> js.Value =
+        self.value(method, path, body, contentType, method == "GET")
+
+    // ---------- kinds ----------
+
+    fun look() fails KubernetesError -> [Kind] {
+        var out: [Kind] = []
+        collect(&out, "", "v1", self.value("GET", "/api/v1", repeats: true)?)
+        let groups = self.value("GET", "/apis", repeats: true)?
+        for g in groups.get("groups")?.asList() ?? [] {
+            let name = textOf(g, "name")
+            let best = g.get("preferredVersion")?.get("version")?.asStr() ?? ""
+            for v in g.get("versions")?.asList() ?? [] {
+                let version = textOf(v, "version")
+                // a part of the cluster that is broken does not break the rest
+                if let ok(l) = self.value("GET", "/apis/{name}/{version}", repeats: true) {
+                    var more: [Kind] = []
+                    collect(&more, name, version, l)
+                    // the best version first
+                    out = if version == best { more + out } else { out + more }
+                }
+            }
+        }
+        self.kinds.with { inout k -> k = out }
+        out
+    }
+
+    /// The kind with this name. Looks at the cluster again when it is not known: it may be new.
+    ///
+    /// @param api `apps/v1`, or "" for whatever fits
+    internal fun kind(name: String, api: String) fails KubernetesError -> Kind {
+        for isFresh in [false, true] {
+            var all = self.kinds.get()
+            if all.isEmpty || isFresh {
+                all = self.look()?
+            }
+            if let k = fitting(all, name, api) {
+                return k
+            }
+        }
+        err(.server(status: 404, reason: "NotFound", message: "the cluster has no kind {name}{if api.isEmpty { "" } else { " in {api}" }}"))
+    }
+
+    /// The kind and the name of `deployments/shop`.
+    fun parts(what: String) fails KubernetesError -> (Kind, String) {
+        let (k, name) = what.splitOnce("/") ?? return err(.invalid("this names no object, as deployments/shop: {what}"))
+        if name.isEmpty || name.contains("/") {
+            return err(.invalid("this names no object, as deployments/shop: {what}"))
+        }
+        (self.kind(k, "")?, name)
+    }
+
+    fun place(space: String) -> String = if space.isEmpty { self.access.space } else { space }
+
+    // ---------- reading ----------
+
+    /// An object as a struct, or nil when it is not there.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Deployment {
+    ///     metadata: kubernetes.Meta
+    ///     spec: Spec
+    /// }
+    ///
+    /// let d: Deployment? = k.get("deployments/shop")?
+    /// ```
+    public fun get[T: Json](what: String, space: String = "") fails KubernetesError -> T? {
+        let (k, name) = self.parts(what)?
+        when self.send("GET", k.path(self.place(space), name), "", "", true) {
+            ok(t) -> some(js.decode[T](t).mapErr { e -> KubernetesError.shape(what, e.message()) }?)
+            err(e) -> if e.isMissing() { nil } else { err(e)? }
+        }
+    }
+
+    /// All objects of a kind as structs, however many there are.
+    ///
+    /// @param label `app=shop`, `tier in (web, api)`
+    /// @param field `status.phase=Running`, `spec.nodeName=node-1`
+    public fun list[T: Json](kind: String, space: String = "", label: String = "", field: String = "") fails KubernetesError -> [T] {
+        let k = self.kind(kind, "")?
+        let (all, _) = self.items(k, self.place(space), label, field)?
+        var out: [T] = []
+        for v in all {
+            out.append(shaped[T](k, v)?)
+        }
+        out
+    }
+
+    /// All objects, and the version of the cluster at which they were so.
+    internal fun items(k: Kind, space: String, label: String, field: String) fails KubernetesError -> ([js.Value], String) {
+        var out: [js.Value] = []
+        var next = ""
+        var tried = 0
+        loop {
+            let q = "?limit={PAGE}{asked(label, field)}{if next.isEmpty { "" } else { "&continue={url.percentEncode(next)}" }}"
+            let v = when self.value("GET", k.path(space, "") + q, repeats: true) {
+                ok(v) -> v
+                err(e) -> {
+                    // the cluster forgot the beginning: from the start
+                    if !e.has(410) || tried == 3 {
+                        return err(e)
+                    }
+                    tried += 1
+                    next = ""
+                    out = []
+                    continue
+                }
+            }
+            out.addAll(v.get("items")?.asList() ?? [])
+            next = v.get("metadata")?.get("continue")?.asStr() ?? ""
+            if next.isEmpty {
+                return (out, v.get("metadata")?.get("resourceVersion")?.asStr() ?? "")
+            }
+        }
+    }
+
+    // ---------- writing ----------
+
+    /// Makes what a manifest says so, as `kubectl apply --server-side`: what is not there is made, and what is there gets the fields that the manifest names. What others
+    /// have set stays.
+    ///
+    /// @param manifest YAML with one object or many, or JSON
+    /// @param space for objects that name none
+    /// @param force also take fields that belong to another program; without it, that is an error (`isConflict`)
+    /// @param isTrial only ask whether it would do
+    /// @param owner the name under which the cluster notes who set a field
+    /// @return what was applied, as `deployments/shop`
+    public fun apply(manifest: String, space: String = "", force: Bool = false, isTrial: Bool = false, owner: String = "suraes") fails KubernetesError -> [String] {
+        var all: [js.Value] = []
+        for d in yaml.parseAll(manifest).mapErr { e -> KubernetesError.invalid("the manifest: {e.message()}") }? {
+            if d.isNull() {
+                continue
+            }
+            let t = yaml.toJson(d).mapErr { e -> KubernetesError.invalid("the manifest: {e.message()}") }?
+            let v = js.decode[js.Value](t).mapErr { e -> KubernetesError.invalid("the manifest: {e.message()}") }?
+            if textOf(v, "kind").endsWith("List") && v.get("items") != nil {
+                all.addAll(v.get("items")?.asList() ?? [])
+            } else {
+                all.append(v)
+            }
+        }
+        for v in all {
+            if nameOf(v).isEmpty || textOf(v, "kind").isEmpty || textOf(v, "apiVersion").isEmpty {
+                return err(.invalid("an object in the manifest has no apiVersion, kind or metadata.name"))
+            }
+        }
+        // what others need comes first
+        let early = ["Namespace", "CustomResourceDefinition"]
+        var out: [String] = []
+        for v in all.filter { early.contains(textOf(it, "kind")) }.toList() + all.filter { !early.contains(textOf(it, "kind")) }.toList() {
+            out.append(self.put(v, space, force, isTrial, owner)?)
+        }
+        out
+    }
+
+    fun put(v: js.Value, space: String, force: Bool, isTrial: Bool, owner: String) fails KubernetesError -> String {
+        let k = self.kindOf(v)?
+        let own = v.get("metadata")?.get("namespace")?.asStr() ?? ""
+        let q = "?fieldManager={url.percentEncode(owner)}{if force { "&force=true" } else { "" }}{if isTrial { "&dryRun=All" } else { "" }}"
+        // applying the same twice is the same
+        self.value("PATCH", k.path(if own.isEmpty { self.place(space) } else { own }, nameOf(v)) + q, js.encode(v), "application/apply-patch+yaml", true)?
+        "{k.plural}/{nameOf(v)}"
+    }
+
+    /// The kind of an object. One whose definition was made just now takes a moment to be there.
+    fun kindOf(v: js.Value) fails KubernetesError -> Kind {
+        for i in 0..<10 {
+            when self.kind(textOf(v, "kind"), textOf(v, "apiVersion")) {
+                ok(k) -> return k
+                err(e) -> if !e.isMissing() || i == 9 {
+                    return err(e)
+                }
+            }
+            time.sleep(0.3)
+        }
+        err(.answer("no kind"))
+    }
+
+    /// Changes the fields that `change` has, in JSON; `null` takes one away.
+    ///
+    /// ```
+    /// k.patch("deployments/shop", "\{\"spec\": \{\"paused\": true\}\}")?
+    /// ```
+    public fun patch(what: String, change: String, space: String = "") fails KubernetesError {
+        let (k, name) = self.parts(what)?
+        self.value("PATCH", k.path(self.place(space), name), change, "application/merge-patch+json", true)?
+    }
+
+    /// How many copies shall run.
+    public fun scale(what: String, copies: Int, space: String = "") fails KubernetesError {
+        let (k, name) = self.parts(what)?
+        self.value("PATCH", k.path(self.place(space), name) + "/scale", "\{\"spec\":\{\"replicas\":{copies}\}\}", "application/merge-patch+json", true)?
+    }
+
+    /// Replaces all pods of a deployment, a stateful set or a daemon set, a few at a time.
+    public fun restart(what: String, space: String = "") fails KubernetesError {
+        self.patch(what, "\{\"spec\":\{\"template\":\{\"metadata\":\{\"annotations\":\{\"kubectl.kubernetes.io/restartedAt\":\"{Int(time.now() * 1000.0)}\"\}\}\}\}\}", space)?
+    }
+
+    /// Deletes an object, and what belongs to it. That it was not there is no error.
+    ///
+    /// @param patience wait up to so many seconds until it is gone
+    public fun delete(what: String, space: String = "", patience: Double = 0.0) fails KubernetesError {
+        let (k, name) = self.parts(what)?
+        let path = k.path(self.place(space), name)
+        let v = when self.value("DELETE", path, "\{\"propagationPolicy\":\"Background\"\}", repeats: true) {
+            ok(v) -> v
+            err(e) -> return if e.isMissing() { ok(()) } else { err(e) }
+        }
+        let id = v.get("metadata")?.get("uid")?.asStr() ?? v.get("details")?.get("uid")?.asStr() ?? ""
+        let end = time.now() + patience
+        while patience > 0.0 {
+            when self.value("GET", path, repeats: true) {
+                // another one with the same name is not the one that goes
+                ok(x) -> if !id.isEmpty && x.get("metadata")?.get("uid")?.asStr() != id {
+                    return
+                }
+                err(e) -> return if e.isMissing() { ok(()) } else { err(e) }
+            }
+            if time.now() > end {
+                return err(.notReady(what: what, why: "it is still there after {patience} s"))
+            }
+            time.sleep(0.2)
+        }
+    }
+
+    // ---------- being ready ----------
+
+    /// Waits until a deployment, a stateful set or a daemon set runs in its newest form with all its copies, a job is done, or anything else says `Ready`.
+    ///
+    /// When it cannot, the error says why: `ImagePullBackOff`, the exit of a container and its last lines, or that no node has room.
+    ///
+    /// @param patience the most seconds
+    /// @param steady so many seconds it has to stay ready: a container that ends right after its start looks ready for a moment
+    public fun ready(what: String, space: String = "", patience: Double = 120.0, steady: Double = 2.0) fails KubernetesError {
+        let (k, name) = self.parts(what)?
+        let at = self.place(space)
+        let end = time.now() + patience
+        var pause = 0.1
+        var bad = 0
+        var since = 0.0
+        loop {
+            let v = self.value("GET", k.path(at, name), repeats: true)?
+            when stateOf(k.kind, v) {
+                .ready -> {
+                    since = if since == 0.0 { time.now() } else { since }
+                    if !["Deployment", "StatefulSet", "DaemonSet", "Pod"].contains(k.kind) || time.now() - since >= steady {
+                        return
+                    }
+                    time.sleep((since + steady - time.now()).max(0.0).min(0.25))
+                    continue
+                }
+                .failed(why) -> return err(.notReady(what: what, why: (self.whyNot(k, v, at) ?? (why, true)).0))
+                .waits(how) -> {
+                    since = 0.0
+                    // what does not get better by waiting ends it early, when it is seen for a while
+                    let (why, isHopeless) = self.whyNot(k, v, at) ?? (how, false)
+                    bad = if isHopeless { bad + 1 } else { 0 }
+                    if bad >= 5 || time.now() > end {
+                        return err(.notReady(what: what, why: why))
+                    }
+                }
+            }
+            time.sleep(pause)
+            pause = (pause * 1.4).min(1.0)
+        }
+    }
+
+    /// Why the pods of an object do not run, as far as the cluster tells, and whether waiting does not help.
+    internal fun whyNot(k: Kind, v: js.Value, space: String) -> (String, Bool)? {
+        var pods: [js.Value] = []
+        if k.kind == "Pod" {
+            pods = [v]
+        } else {
+            let labels = v.get("spec")?.get("selector")?.get("matchLabels")?.asMap() ?? return nil
+            let l = labels.map { "{it.0}={it.1.asStr() ?? ""}" }.toList().join(",")
+            let pod = Kind(group: "", version: "v1", plural: "pods", singular: "pod", kind: "Pod", short: [], isInSpace: true)
+            let (all, _) = self.items(pod, space, l, "").ok() ?? return nil
+            pods = all
+        }
+        // the newest first: older ones may belong to the form before
+        for p in pods.sortedBy({ p -> p.get("metadata")?.get("creationTimestamp")?.asStr() ?? "" }).reversed() {
+            let s = p.get("status") ?? js.Value.null
+            for c in (s.get("initContainerStatuses")?.asList() ?? []) + (s.get("containerStatuses")?.asList() ?? []) {
+                let w = c.get("state")?.get("waiting") ?? js.Value.null
+                let reason = textOf(w, "reason")
+                let isBad = !reason.isEmpty && reason != "ContainerCreating" && reason != "PodInitializing"
+                // it ended just now, or before it was started again
+                let now = c.get("state")?.get("terminated")
+                let code = (now ?? c.get("lastState")?.get("terminated"))?.get("exitCode")?.asInt() ?? 0
+                if !isBad && (code == 0 || (c.get("ready")?.asBool() ?? false)) {
+                    continue
+                }
+                let starts = (c.get("restartCount")?.asInt() ?? 0) + 1
+                let lines = if code == 0 { "" } else { self.log(nameOf(p), space: space, container: textOf(c, "name"), tail: 10, isBefore: now == nil).ok() ?? "" }
+                var parts: [String] = []
+                if isBad {
+                    parts.append(reason)
+                }
+                if code != 0 {
+                    parts.append("it ended with {code}{if starts > 1 { " and was started {starts} times" } else { "" }}")
+                } else if !textOf(w, "message").isEmpty {
+                    parts.append(textOf(w, "message"))
+                }
+                let isHopeless = starts > 3 || (isBad && reason != "CrashLoopBackOff" && reason != "RunContainerError")
+                return some(("{nameOf(p)}: {parts.join(": ")}{if lines.trim().isEmpty { "" } else { ". It wrote:\n{lines.trimEnd()}" }}", isHopeless))
+            }
+            for c in s.get("conditions")?.asList() ?? [] {
+                if textOf(c, "type") == "PodScheduled" && textOf(c, "status") == "False" {
+                    // (room may come)
+                    return some(("{nameOf(p)}: {textOf(c, "reason")}: {textOf(c, "message")}", false))
+                }
+            }
+        }
+        nil
+    }
+
+    // ---------- pods ----------
+
+    /// The name of a pod: itself, or a running one of `deployments/shop`.
+    internal fun podOf(what: String, space: String) fails KubernetesError -> String {
+        if !what.contains("/") {
+            return what
+        }
+        let (k, name) = self.parts(what)?
+        if k.kind == "Pod" {
+            return name
+        }
+        let v = self.value("GET", k.path(space, name), repeats: true)?
+        let labels = v.get("spec")?.get("selector")?.get("matchLabels")?.asMap() ?? [:]
+        let l = labels.map { "{it.0}={it.1.asStr() ?? ""}" }.toList().join(",")
+        let (pods, _) = self.items(self.kind("pods", "v1")?, space, l, "")?
+        let running = pods.filter { it.get("status")?.get("phase")?.asStr() == "Running" && it.get("metadata")?.get("deletionTimestamp") == nil }.toList()
+        nameOf(running.first() ?? return err(.notReady(what: what, why: "none of its pods runs")))
+    }
+
+    /// What a pod wrote.
+    ///
+    /// @param pod its name, or `deployments/shop` for one of its pods
+    /// @param tail only so many of the last lines
+    /// @param isBefore that of the container before the last start
+    public fun log(pod: String, space: String = "", container: String = "", tail: Int = 0, isBefore: Bool = false) fails KubernetesError -> String {
+        let at = self.place(space)
+        self.send("GET", "/api/v1/namespaces/{at}/pods/{self.podOf(pod, at)?}/log?{logged(container, tail)}{if isBefore { "&previous=true" } else { "" }}", "", "", true)
+    }
+
+    /// Gives each line that a pod writes, until `f` gives false or the container ends.
+    ///
+    /// @param tail begin with so many of the last lines; -1 for all of them
+    public fun follow(pod: String, space: String = "", container: String = "", tail: Int = -1, f: (String) -> Bool) fails KubernetesError {
+        let at = self.place(space)
+        let path = "/api/v1/namespaces/{at}/pods/{self.podOf(pod, at)?}/log?follow=true{if container.isEmpty { "" } else { "&container={url.percentEncode(container)}" }}{if tail < 0 { "" } else { "&tailLines={tail}" }}"
+        self.stream(path, 0.0, f)?
+    }
+
+    /// Gives each line of an answer as it comes, until `f` gives false.
+    fun stream(path: String, silence: Double, f: (String) -> Bool) fails KubernetesError {
+        let call = http.Call()
+        let rest: Mutex[[UInt8]] = Mutex([])
+        let isEnough: Atomic[Bool] = Atomic(false)
+        let client = if silence > 0.0 { self.slow } else { http.Client(timeout: FOREVER, maxRedirects: 0, roots: self.access.roots, verify: self.access.verify, identity: self.access.identity) }
+        let r = client.send("GET", self.access.server + path, headers: self.heads()?, call: call, onData: { b ->
+            var lines: [String] = []
+            rest.with { inout l ->
+                l.addAll(b)
+                var from = 0
+                var isBad = false
+                for i in (l.count - b.count)..<l.count {
+                    if l[i] == 10 {
+                        lines.append(net.textOr(l, from, i, &isBad))
+                        from = i + 1
+                    }
+                }
+                l = l[from:].toList()
+            }
+            for t in lines {
+                if !isEnough.load() && !f(t) {
+                    isEnough.store(true)
+                    call.cancel()
+                }
+            }
+        })
+        if isEnough.load() {
+            return
+        }
+        let a = r.mapErr { e -> KubernetesError.connect(e.message()) }?
+        if !a.isSuccess() {
+            return err(errors.refusal(a.status, a.text().ok() ?? ""))
+        }
+        var isBad = false
+        let left = rest.get()
+        if !left.isEmpty {
+            f(net.textOr(left, 0, left.count, &isBad))
+        }
+    }
+
+    /// Runs a command in a container of a pod. A code other than 0 is no error: see `code`.
+    ///
+    /// Give `input` only to a command that reads it to the end: when it stops before, the cluster now and then breaks the call off before it tells the code.
+    ///
+    /// @param pod its name, or `deployments/shop` for one of its pods
+    /// @param input what the command reads
+    /// @param patience the most seconds that it takes
+    public fun exec(pod: String, command: [String], space: String = "", container: String = "", input: String = "", patience: Double = 600.0) fails KubernetesError -> Done {
+        if command.isEmpty {
+            return err(.invalid("no command"))
+        }
+        let at = self.place(space)
+        let q = command.map { "&command={url.percentEncode(it)}" }.toList().join("")
+        let about = "/api/v1/namespaces/{at}/pods/{self.podOf(pod, at)?}"
+        let path = "{about}/exec?stdout=true&stderr=true{if input.isEmpty { "" } else { "&stdin=true" }}{if container.isEmpty { "" } else { "&container={url.percentEncode(container)}" }}{q}"
+        let ws = self.socket(path, about)?
+        defer { ws.abort() }
+        scope {
+            if !input.isEmpty {
+                // on its own, as the command may write before it has read all
+                spawn feed(ws, input.bytes())
+            }
+            let r = heard(ws, command.join(" "), patience)
+            // (a command that ended without reading everything)
+            ws.abort()
+            r
+        }
+    }
+
+    /// A WebSocket to `path`, which belongs to the object at `about`.
+    fun socket(path: String, about: String) fails KubernetesError -> websocket.WebSocket {
+        let at = if self.access.server.startsWith("https://") { "wss://{self.access.server[8:]}" } else { "ws://{self.access.server[7:]}" }
+        var isRenewed = false
+        loop {
+            let all = self.heads()?
+            // (`Accept` would be about the frames, for which there is no name)
+            let heads = all.filter { it.0 != "Accept" }.map { (it.0, it.1) }.toList()
+            when websocket.connect(at + path, headers: heads, protocols: ["v5.channel.k8s.io"], tlsInsecure: !self.access.verify, tlsRoots: self.access.roots, tlsIdentity: self.access.identity) {
+                ok(ws) -> return ok(ws)
+                err(e) -> {
+                    // `… the server answered HTTP/1.1 404 Not Found`
+                    let (_, status) = e.message().splitOnce("the server answered HTTP/1.1 ") ?? return err(.connect(e.message()))
+                    let code = status.split(" ")[0].parseInt().ok() ?? 0
+                    if code == 401 && !isRenewed {
+                        isRenewed = true
+                        self.kept.with { inout k -> k = Kept() }
+                        continue
+                    }
+                    if code == 404 {
+                        // the object itself says it better
+                        self.value("GET", about, repeats: true)?
+                    }
+                    return err(.server(status: code, reason: "", message: "the server refused the call: {status}"))
+                }
+            }
+        }
+    }
+
+    // ---------- watching ----------
+
+    /// Tells what happens to the objects of a kind, until `f` gives false. First comes all that is there, then `.settled`, then each change.
+    ///
+    /// ```
+    /// k.watch("pods", label: "app=shop") { c: Change[Pod] ->
+    ///     when c {
+    ///         .added(p) | .changed(p) -> print("{p.metadata.name}: {p.status.phase}")
+    ///         .gone(name) -> print("{name} is gone")
+    ///         .settled -> print("---")
+    ///     }
+    ///     true
+    /// }?
+    /// ```
+    ///
+    /// Goes on by itself when the connection breaks or the cluster has forgotten where it was, and tells what happened meanwhile.
+    public fun watch[T: Json](kind: String, space: String = "", label: String = "", field: String = "", f: (Change[T]) -> Bool) fails KubernetesError {
+        let k = self.kind(kind, "")?
+        let at = self.place(space)
+        /// The versions of the objects that were told.
+        var known: [String: String] = [:]
+        var version = ""
+        var wasSettled = false
+        var tried = 0
+        let key = { v: js.Value -> if at == "*" && k.isInSpace { "{v.get("metadata")?.get("namespace")?.asStr() ?? ""}/{nameOf(v)}" } else { nameOf(v) } }
+        loop {
+            if version.isEmpty {
+                let (all, now) = when self.items(k, at, label, field) {
+                    ok(x) -> x
+                    err(e) -> {
+                        if !wasSettled || !(isLost(e) || e.has(429) || e.has(500) || e.has(503)) {
+                            return err(e)
+                        }
+                        time.sleep(2.0)
+                        continue
+                    }
+                }
+                var there: Set[String] = Set()
+                for v in all {
+                    let n = key(v)
+                    there.insert(n)
+                    if !told(k, n, v, &known, f)? {
+                        return
+                    }
+                }
+                for n in known.keys().toList() {
+                    if !there.contains(n) {
+                        known.remove(n)
+                        if !f(.gone(n)) {
+                            return
+                        }
+                    }
+                }
+                version = now
+                if !wasSettled {
+                    wasSettled = true
+                    if !f(.settled) {
+                        return
+                    }
+                }
+            }
+            let q = "?watch=true&allowWatchBookmarks=true&timeoutSeconds=290&resourceVersion={url.percentEncode(version)}{asked(label, field)}"
+            var isEnough = false
+            var isForgotten = false
+            var broken: KubernetesError? = nil
+            let r = self.stream(k.path(at, "") + q, 150.0, { line ->
+                if line.trim().isEmpty {
+                    return true
+                }
+                let e = when js.decode[js.Value](line) {
+                    ok(e) -> e
+                    // cut off by the end of the connection
+                    err(_) -> return false
+                }
+                let v = e.get("object") ?? js.Value.null
+                let kind = textOf(e, "type")
+                if kind == "ERROR" {
+                    isForgotten = v.get("code")?.asInt() == 410
+                    return false
+                }
+                version = v.get("metadata")?.get("resourceVersion")?.asStr() ?? version
+                tried = 0
+                if kind == "DELETED" {
+                    let n = key(v)
+                    if known.remove(n) != nil && !f(.gone(n)) {
+                        isEnough = true
+                        return false
+                    }
+                } else if kind != "BOOKMARK" {
+                    when told(k, key(v), v, &known, f) {
+                        ok(goesOn) -> if !goesOn {
+                            isEnough = true
+                            return false
+                        }
+                        err(x) -> {
+                            broken = x
+                            return false
+                        }
+                    }
+                }
+                true
+            })
+            if isEnough {
+                return
+            }
+            if let x = broken {
+                return err(x)
+            }
+            if let err(e) = r {
+                if e.has(410) {
+                    isForgotten = true
+                } else if e.has(401) && tried == 0 {
+                    self.kept.with { inout t -> t = Kept() }
+                } else if !isLost(e) && !e.has(429) && !e.has(500) && !e.has(503) {
+                    return err(e)
+                }
+                tried += 1
+                time.sleep((0.2 * Double(1 << tried.min(6))).min(10.0))
+            }
+            if isForgotten {
+                version = ""
+            }
+        }
+    }
+}
+
+/// Gives a command what it reads, and the end of it. That it reads no more is no error.
+fun feed(ws: websocket.WebSocket, input: [UInt8]) {
+    for part in input.chunks(32768) {
+        if ws.sendBytes([0] + part.toList()).isErr() {
+            return
+        }
+    }
+    let _ = ws.sendBytes([255, 0])
+}
+
+/// What a command wrote, and how it ended.
+fun heard(ws: websocket.WebSocket, command: String, patience: Double) fails KubernetesError -> Done {
+    var out: [UInt8] = []
+    var errors: [UInt8] = []
+    let end = time.now() + patience
+    loop {
+        let left = end - time.now()
+        let m = if left <= 0.0 { err(websocket.WebSocketError.timeout) } else { ws.receive(timeout: left) }
+        when m {
+            ok(some(.binary(b))) -> if !b.isEmpty {
+                when b[0] {
+                    1 -> out.addAll(b[1:])
+                    2 -> errors.addAll(b[1:])
+                    3 -> return Done(code: codeOf(net.text(b, from: 1) ?? "")?, out: out, errors: errors)
+                    _ -> ()
+                }
+            }
+            ok(some(_)) -> ()
+            ok(nil) -> return err(.connect("the server ended the call without an exit code"))
+            err(.timeout) -> return err(.notReady(what: "`{command}`", why: "it still runs after {patience} s"))
+            err(e) -> return err(.connect(e.message()))
+        }
+    }
+}
+
+fun isLost(e: KubernetesError) -> Bool = when e {
+    .connect(_) -> true
+    _ -> false
+}
+
+/// Tells of an object, unless it is as it was. Gives whether to go on.
+fun told[T: Json](k: Kind, n: String, v: js.Value, inout known: [String: String], f: (Change[T]) -> Bool) fails KubernetesError -> Bool {
+    let version = v.get("metadata")?.get("resourceVersion")?.asStr() ?? ""
+    let before = known.get(n)
+    if before == version {
+        return true
+    }
+    known[n] = version
+    let x = shaped[T](k, v)?
+    f(if before == nil { .added(x) } else { .changed(x) })
+}
+
+fun shaped[T: Json](k: Kind, v: js.Value) fails KubernetesError -> T = js.decode[T](js.encode(v)).mapErr { e -> .shape("{k.plural}/{nameOf(v)}", e.message()) }
+
+fun textOf(v: js.Value, name: String) -> String = v.get(name)?.asStr() ?? ""
+
+fun nameOf(v: js.Value) -> String = v.get("metadata")?.get("name")?.asStr() ?? ""
+
+fun asked(label: String, field: String) -> String = (if label.isEmpty { "" } else { "&labelSelector={url.percentEncode(label)}" }) + (if field.isEmpty { "" } else { "&fieldSelector={url.percentEncode(field)}" })
+
+fun logged(container: String, tail: Int) -> String = (if container.isEmpty { "" } else { "&container={url.percentEncode(container)}" }) + (if tail > 0 { "&tailLines={tail}" } else { "" })
+
+fun collect(inout out: [Kind], group: String, version: String, l: js.Value) {
+    for r in l.get("resources")?.asList() ?? [] {
+        let n = textOf(r, "name")
+        if !n.contains("/") {
+            out.append(Kind(group: group, version: version, plural: n, singular: textOf(r, "singularName"), kind: textOf(r, "kind"), short: (r.get("shortNames")?.asList() ?? []).map { it.asStr() ?? "" }.toList(), isInSpace: r.get("namespaced")?.asBool() ?? false))
+        }
+    }
+}
+
+internal fun fitting(all: [Kind], name: String, api: String) -> Kind? {
+    if !api.isEmpty {
+        return all.filter { it.api() == api && (it.kind == name || it.plural == name) }.first()
+    }
+    // deployments.apps
+    let (n, group) = name.lowercased().splitOnce(".") ?? (name.lowercased(), "")
+    let some = all.filter { (group.isEmpty || it.group == group) && (it.plural == n || it.singular == n || it.kind.lowercased() == n || it.short.contains(n)) }.toList()
+    // those that everybody has win over the others with the same name
+    some.filter { it.group.isEmpty }.first() ?? some.filter { it.group == "apps" }.first() ?? some.first()
+}
+
+internal enum State {
+    ready
+    waits(String)
+    failed(String)
+}
+
+/// How far an object is.
+internal fun stateOf(kind: String, v: js.Value) -> State {
+    let s = v.get("status") ?? js.Value.null
+    let n = { name: String -> s.get(name)?.asInt() ?? 0 }
+    let condition = { name: String ->
+        var out: js.Value? = nil
+        for c in s.get("conditions")?.asList() ?? [] {
+            if textOf(c, "type") == name {
+                out = c
+            }
+        }
+        out
+    }
+    let is = { name: String, status: String -> condition(name)?.get("status")?.asStr() == status }
+    if n("observedGeneration") < (v.get("metadata")?.get("generation")?.asInt() ?? 0) && ["Deployment", "StatefulSet", "DaemonSet"].contains(kind) {
+        return .waits("the cluster has not looked at it yet")
+    }
+    let wanted = v.get("spec")?.get("replicas")?.asInt() ?? 1
+    when kind {
+        "Deployment" -> {
+            if condition("Progressing")?.get("reason")?.asStr() == "ProgressDeadlineExceeded" {
+                return .failed(condition("Progressing")?.get("message")?.asStr() ?? "it makes no progress")
+            }
+            if n("updatedReplicas") < wanted || n("replicas") > n("updatedReplicas") || n("availableReplicas") < wanted {
+                return .waits("{n("availableReplicas").min(n("updatedReplicas"))} of {wanted} copies run in the newest form")
+            }
+            .ready
+        }
+        "StatefulSet" -> {
+            if n("readyReplicas") < wanted || n("updatedReplicas") < wanted || textOf(s, "updateRevision") != textOf(s, "currentRevision") {
+                return .waits("{n("readyReplicas")} of {wanted} copies run")
+            }
+            .ready
+        }
+        "DaemonSet" -> if n("updatedNumberScheduled") < n("desiredNumberScheduled") || n("numberAvailable") < n("desiredNumberScheduled") { .waits("{n("numberAvailable")} of {n("desiredNumberScheduled")} copies run") } else { .ready }
+        "Job" -> if is("Complete", "True") { .ready } else if is("Failed", "True") { .failed(condition("Failed")?.get("message")?.asStr() ?? "it failed") } else { .waits("it still runs") }
+        "Pod" -> if is("Ready", "True") || textOf(s, "phase") == "Succeeded" { .ready } else if textOf(s, "phase") == "Failed" { .failed("it failed {textOf(s, "message")}".trim()) } else { .waits("it is {textOf(s, "phase")}") }
+        "Namespace" | "PersistentVolumeClaim" -> if ["Active", "Bound"].contains(textOf(s, "phase")) { .ready } else { .waits("it is {textOf(s, "phase")}") }
+        _ -> {
+            for c in ["Ready", "Available", "Established"] {
+                if let x = condition(c) {
+                    return if is(c, "True") { .ready } else { .waits(x.get("message")?.asStr() ?? "it is not {c}") }
+                }
+            }
+            if s.get("conditions") == nil && (s.isNull() || (s.asMap() ?? [:]).isEmpty) && !["CustomResourceDefinition"].contains(kind) { .ready } else { .waits("it does not say that it is ready") }
+        }
+    }
+}
+
+/// The exit code in the `Status` that ends a command.
+internal fun codeOf(text: String) fails KubernetesError -> Int {
+    let v = js.decode[js.Value](text).ok() ?? js.Value.null
+    if textOf(v, "status") == "Success" {
+        return 0
+    }
+    for c in v.get("details")?.get("causes")?.asList() ?? [] {
+        if textOf(c, "reason") == "ExitCode" {
+            return textOf(c, "message").parseInt().mapErr { _ -> .answer(text) }
+        }
+    }
+    err(errors.refusal(v.get("code")?.asInt() ?? 500, text))
+}

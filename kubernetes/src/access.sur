@@ -1,0 +1,217 @@
+//! Which cluster, and who asks: kubeconfig files, and the account of a pod.
+
+import std.base64
+import std.env
+import std.fs
+import std.json as js
+import std.net
+import std.process
+import std.task.{Mutex}
+import std.time
+import std.tls
+import std.x509
+import pkg.yaml
+import errors.{KubernetesError}
+
+const POD = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+/// Where a pass comes from.
+internal enum Pass {
+    none
+    fixed(String)
+    /// A file whose content changes now and then.
+    file(String)
+    /// A program that gives one: its name, arguments, variables, and what it is told.
+    program(String, [String], [String: String], String)
+}
+
+internal struct Kept {
+    internal token: String = ""
+    internal until: Double = 0.0
+}
+
+internal struct Access {
+    internal server: String
+    internal space: String = "default"
+    internal roots: [x509.Cert] = []
+    internal verify: Bool = true
+    internal identity: tls.Identity? = nil
+    internal pass: Pass = .none
+}
+
+fun text(v: js.Value?, name: String) -> String = v?.get(name)?.asStr() ?? ""
+
+/// A field that is there as text in base64 (`…-data`), or as the name of a file.
+fun material(v: js.Value, name: String, folder: String) fails KubernetesError -> String {
+    let data = text(v, name + "-data")
+    if !data.isEmpty {
+        let b = base64.decode(data).orErr(KubernetesError.invalid("{name}-data is no base64"))?
+        return net.text(b) ?? ""
+    }
+    let path = text(v, name)
+    if path.isEmpty {
+        return ""
+    }
+    let whole = if path.startsWith("/") || path.contains(":\\") { path } else { "{folder}/{path}" }
+    fs.readText(whole).mapErr { e -> .invalid("{whole}: {e.message()}") }
+}
+
+fun named(v: js.Value, list: String, name: String) -> js.Value? {
+    for x in v.get(list)?.asList() ?? [] {
+        if text(x, "name") == name {
+            return x
+        }
+    }
+    nil
+}
+
+/// Reads settings as `kubectl` does: the text of a file, the files of `KUBECONFIG`, the account of the pod, or `~/.kube/config`.
+internal fun find(config: String, context: String) fails KubernetesError -> Access {
+    if config.contains("\n") {
+        return chosen([(config, ".")], context)
+    }
+    var paths: [String] = []
+    if !config.isEmpty {
+        paths = [config]
+    } else {
+        let given = env.var("KUBECONFIG") ?? ""
+        // a drive on Windows has a colon as well
+        let mark = if given.contains(";") || given.contains(":\\") { ";" } else { ":" }
+        paths = given.split(mark).filter { !it.isEmpty }.toList()
+        if paths.isEmpty {
+            let own = "{env.var("HOME") ?? env.var("USERPROFILE") ?? ""}/.kube/config"
+            if context.isEmpty && fs.exists("{POD}/token") && !fs.exists(own) {
+                return inPod()
+            }
+            paths = [own]
+        }
+    }
+    var files: [(String, String)] = []
+    for p in paths {
+        if let ok(t) = fs.readText(p) {
+            let i = p.count - (p.split("/").last() ?? "").count
+            files.append((t, if i == 0 { "." } else { p[:i - 1] }))
+        }
+    }
+    if files.isEmpty {
+        return err(.invalid("no cluster is named: there is no file {paths.join(", ")}. Set KUBECONFIG, or give `config:`"))
+    }
+    chosen(files, context)
+}
+
+fun inPod() fails KubernetesError -> Access {
+    let host = env.var("KUBERNETES_SERVICE_HOST") ?? "kubernetes.default.svc"
+    let port = env.var("KUBERNETES_SERVICE_PORT") ?? "443"
+    let ca = fs.readText("{POD}/ca.crt").mapErr { e -> KubernetesError.invalid("{POD}/ca.crt: {e.message()}") }?
+    let space = fs.readText("{POD}/namespace").ok() ?? "default"
+    Access(server: "https://{if host.contains(":") { "[{host}]" } else { host }}:{port}", space: space.trim(), roots: x509.parsePem(ca), pass: .file("{POD}/token"))
+}
+
+/// The first file that has something wins, as with `kubectl`.
+fun chosen(files: [(String, String)], context: String) fails KubernetesError -> Access {
+    var all: [(js.Value, String)] = []
+    var name = context
+    for (t, folder) in files {
+        let v = yaml.decode[js.Value](t).mapErr { e -> KubernetesError.invalid("the settings are no YAML: {e.message()}") }?
+        if name.isEmpty {
+            name = text(v, "current-context")
+        }
+        all.append((v, folder))
+    }
+    let find = { list: String, n: String ->
+        var out: (js.Value, String)? = nil
+        for (v, folder) in all {
+            if out == nil {
+                if let x = named(v, list, n) {
+                    out = (x, folder)
+                }
+            }
+        }
+        out
+    }
+    let (c, _) = find("contexts", name) ?? return err(.invalid(if name.isEmpty { "no context is chosen" } else { "there is no context {name}" }))
+    let chosen = c.get("context") ?? js.Value.null
+    let (k, home) = find("clusters", text(chosen, "cluster")) ?? return err(.invalid("there is no cluster {text(chosen, "cluster")}"))
+    let cluster = k.get("cluster") ?? js.Value.null
+    var a = Access(server: text(cluster, "server"))
+    while a.server.endsWith("/") {
+        a.server = a.server[:a.server.count - 1]
+    }
+    if a.server.isEmpty {
+        return err(.invalid("the cluster {text(chosen, "cluster")} has no server"))
+    }
+    if !text(chosen, "namespace").isEmpty {
+        a.space = text(chosen, "namespace")
+    }
+    a.verify = !(cluster.get("insecure-skip-tls-verify")?.asBool() ?? false)
+    a.roots = x509.parsePem(material(cluster, "certificate-authority", home)?)
+    let (u, near) = find("users", text(chosen, "user")) ?? return a
+    let user = u.get("user") ?? js.Value.null
+    let cert = material(user, "client-certificate", near)?
+    if !cert.isEmpty {
+        a.identity = tls.identity(cert + "\n" + material(user, "client-key", near)?).mapErr { e -> KubernetesError.invalid("the certificate of {text(chosen, "user")}: {e.message()}") }?
+    }
+    if let x = user.get("exec") {
+        var vars: [String: String] = [:]
+        for e in x.get("env")?.asList() ?? [] {
+            vars[text(e, "name")] = text(e, "value")
+        }
+        let info: js.Value = .obj(["apiVersion": .str(text(x, "apiVersion")), "kind": .str("ExecCredential"), "spec": .obj(["interactive": .bool(false)])])
+        let command = text(x, "command")
+        a.pass = .program(if command.contains("/") && !command.startsWith("/") { "{near}/{command}" } else { command }, (x.get("args")?.asList() ?? []).map { it.asStr() ?? "" }.toList(), vars, js.encode(info))
+    } else if !text(user, "tokenFile").isEmpty {
+        a.pass = .file(text(user, "tokenFile"))
+    } else if !text(user, "token").isEmpty {
+        a.pass = .fixed(text(user, "token"))
+    }
+    a
+}
+
+/// The pass for a request, "" for none.
+internal fun token(p: Pass, kept: Mutex[Kept]) fails KubernetesError -> String = when p {
+    .none -> ""
+    .fixed(t) -> t
+    .file(path) -> kept.with { inout k ->
+        // the cluster puts a new one there long before the old one ends
+        if k.until < time.now() {
+            let t = fs.readText(path).mapErr { e -> KubernetesError.invalid("{path}: {e.message()}") }?
+            k = Kept(token: t.trim(), until: time.now() + 60.0)
+        }
+        k.token
+    }
+    .program(name, args, vars, info) -> kept.with { inout k ->
+        if k.until < time.now() {
+            var all = vars
+            all["KUBERNETES_EXEC_INFO"] = info
+            let r = process.output(name, args, env: all, timeout: 60.0).mapErr { e -> KubernetesError.invalid("{name}, which gives the pass: {e.message()}") }?
+            if r.code != 0 {
+                return err(.invalid("{name}, which gives the pass, ended with {r.code}: {r.errorText().trim()}"))
+            }
+            let s = js.decode[js.Value](r.text()).ok()?.get("status")
+            let t = text(s, "token")
+            if t.isEmpty {
+                return err(.invalid("{name} gave no token; certificates from it are not possible"))
+            }
+            let end = seconds(text(s, "expirationTimestamp"))
+            k = Kept(token: t, until: if end > 0.0 { end - 60.0 } else { time.now() + 600.0 })
+        }
+        k.token
+    }
+}
+
+/// `2026-12-28T10:00:00Z` as seconds since 1970, or 0.
+internal fun seconds(s: String) -> Double {
+    if s.count < 20 || !s.endsWith("Z") {
+        return 0.0
+    }
+    let n = { i: Int, k: Int -> s[i:k].parseInt().ok() ?? 0 }
+    Double(daysOf(n(0, 4), n(5, 7), n(8, 10)) * 86400 + n(11, 13) * 3600 + n(14, 16) * 60 + n(17, 19))
+}
+
+fun daysOf(y: Int, m: Int, d: Int) -> Int {
+    let a = if m <= 2 { y - 1 } else { y }
+    let e = a / 400
+    let o = a - e * 400
+    let n = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    e * 146097 + o * 365 + o / 4 - o / 100 + n - 719468
+}

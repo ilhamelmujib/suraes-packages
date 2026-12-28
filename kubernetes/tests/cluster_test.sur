@@ -1,0 +1,257 @@
+//! Against a real cluster: the one whose kubeconfig SURAES_K8S_CONFIG names. Without it, these tests do nothing.
+
+import std.env
+import std.task.{Atomic, Mutex}
+import std.time
+import client
+import client.{Change, Cluster, Meta}
+import errors.{KubernetesError}
+
+@derive(Json, Debug)
+struct Copies {
+    replicas: Int = 0
+    readyReplicas: Int = 0
+}
+
+@derive(Json, Debug)
+struct Deployment {
+    metadata: Meta
+    spec: Copies = Copies()
+    status: Copies = Copies()
+}
+
+@derive(Json, Debug)
+struct Phase {
+    phase: String = ""
+}
+
+@derive(Json, Debug)
+struct Pod {
+    metadata: Meta
+    status: Phase = Phase()
+}
+
+@derive(Json, Debug)
+struct Settings {
+    metadata: Meta
+    data: [String: String] = [:]
+}
+
+/// Does `f` in a new namespace that is deleted afterwards.
+fun inSpace(name: String, f: (Cluster) fails -> ()) {
+    let config = env.var("SURAES_K8S_CONFIG") ?? ""
+    if config.isEmpty {
+        return
+    }
+    let space = "{name}-{Int(time.now() * 1000.0)}"
+    let k = client.connect(config: config, namespace: space).unwrap()
+    k.apply("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: {space}\n").unwrap()
+    let r = f(k)
+    k.delete("namespaces/{space}").unwrap()
+    if let err(e) = r {
+        assertEq(e.message(), "")
+    }
+}
+
+fun refused[T](r: Result[T, KubernetesError]) -> KubernetesError = when r {
+    ok(_) -> panic("it worked")
+    err(e) -> e
+}
+
+fun web(copies: Int, command: String, image: String = "busybox:1.37") -> String = """
+apiVersion: v1
+kind: ConfigMap
+metadata: \{name: shop\}
+data:
+  greeting: hello
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: \{name: shop\}
+spec:
+  replicas: {copies}
+  selector: \{matchLabels: \{app: shop\}\}
+  template:
+    metadata: \{labels: \{app: shop\}\}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: web
+          image: {image}
+          command: [sh, -c, "{command}"]
+"""
+
+@test
+fun rollOut() {
+    inSpace("rollout") { k ->
+        assertEq(k.apply(web(2, "echo up; sleep 1000"))?, ["configmaps/shop", "deployments/shop"])
+        k.ready("deployments/shop", patience: 60.0)?
+        let d: Deployment = (k.get("deployments/shop")?).unwrap()
+        assertEq(d.status.readyReplicas, 2)
+        assertEq(d.metadata.namespace, k.space())
+        let pods: [Pod] = k.list("po", label: "app=shop")?
+        assertEq(pods.count, 2)
+        assertEq(k.log("deployments/shop")?, "up\n")
+        k.scale("deploy/shop", 1)?
+        k.ready("deployment/shop", patience: 60.0)?
+        let one: Deployment = (k.get("deployments.apps/shop")?).unwrap()
+        assertEq(one.spec.replicas, 1)
+        let before = one.metadata.resourceVersion
+        k.restart("deployments/shop")?
+        k.ready("deployments/shop", patience: 60.0)?
+        let after: Deployment = (k.get("deployments/shop")?).unwrap()
+        assert(after.metadata.resourceVersion != before)
+        k.delete("deployments/shop", patience: 30.0)?
+        let none: Deployment? = k.get("deployments/shop")?
+        assert(none == nil)
+        k.delete("deployments/shop")?
+        ok(())
+    }
+}
+
+@test
+fun whyItIsNotReady() {
+    inSpace("why") { k ->
+        k.apply(web(1, "echo no database; exit 3"))?
+        let e = refused(k.ready("deployments/shop", patience: 60.0)).message()
+        assert(e.contains("it ended with 3") && e.contains("no database"), e)
+        k.delete("deployments/shop", patience: 30.0)?
+        k.apply(web(1, "true", image: "localhost:1/none:1"))?
+        let i = refused(k.ready("deployments/shop", patience: 60.0)).message()
+        assert(i.contains("ImagePull") || i.contains("ErrImagePull"), i)
+        ok(())
+    }
+}
+
+@test
+fun commands() {
+    inSpace("exec") { k ->
+        k.apply(web(1, "sleep 1000"))?
+        k.ready("deployments/shop", patience: 60.0)?
+        let r = k.exec("deployments/shop", ["sh", "-c", "cat; echo bad >&2; exit 4"], input: "in")?
+        assertEq((r.code, r.text(), r.errorText()), (4, "in", "bad\n"))
+        assert(!r.isSuccess())
+        // more than all the buffers on the way hold, in both directions at once
+        let big = "0123456789abcde\n".repeat(400_000)
+        let b = k.exec("deployments/shop", ["cat"], input: big)?
+        assertEq((b.code, b.out.count), (0, big.count))
+        assert(b.text() == big)
+        // one that does not read it: the cluster breaks some of these off
+        when k.exec("deployments/shop", ["true"], input: big) {
+            ok(r) -> assertEq(r.code, 0)
+            err(e) -> assert(e.message().contains("closed") || e.message().contains("reset"), e.message())
+        }
+        let slow = refused(k.exec("deployments/shop", ["sleep", "30"], patience: 1.0)).message()
+        assert(slow.contains("still runs after"), slow)
+        let gone = refused(k.exec("nobody", ["true"]))
+        assert(gone.isMissing(), gone.message())
+        assert(refused(k.exec("deployments/shop", ["/no/such"])).message().contains("no such file"))
+        ok(())
+    }
+}
+
+@test
+fun follows() {
+    inSpace("follow") { k ->
+        k.apply(web(1, "i=0; while true; do echo line $i; i=$((i+1)); sleep 0.1; done"))?
+        k.ready("deployments/shop", patience: 60.0)?
+        let lines: Mutex[[String]] = Mutex([])
+        k.follow("deployments/shop") { l ->
+            lines.with { inout a -> a.append(l) }
+            lines.with { inout a -> a.count < 12 }
+        }?
+        assertEq(lines.get()[:3], ["line 0", "line 1", "line 2"])
+        assertEq(lines.get().count, 12)
+        ok(())
+    }
+}
+
+@test
+fun changes() {
+    inSpace("watch") { k ->
+        k.apply("apiVersion: v1\nkind: ConfigMap\nmetadata: \{name: a, labels: \{t: x\}\}\ndata: \{n: \"1\"\}\n")?
+        let seen: Mutex[[String]] = Mutex([])
+        scope {
+            let w = spawn k.watch("configmaps", label: "t=x") { c: Change[Settings] ->
+                let t = when c {
+                    .added(x) -> "+{x.metadata.name}{x.data["n"]}"
+                    .changed(x) -> "~{x.metadata.name}{x.data["n"]}"
+                    .gone(n) -> "-{n}"
+                    .settled -> "settled"
+                }
+                seen.with { inout s -> s.append(t) }
+                t != "-a"
+            }
+            while !seen.get().contains("settled") {
+                time.sleep(0.02)
+            }
+            k.apply("apiVersion: v1\nkind: ConfigMap\nmetadata: \{name: b, labels: \{t: x\}\}\ndata: \{n: \"1\"\}\n")?
+            k.patch("cm/a", "\{\"data\":\{\"n\":\"2\"\}\}")?
+            k.delete("cm/a")?
+            w.join()?
+        }
+        assertEq(seen.get(), ["+a1", "settled", "+b1", "~a2", "-a"])
+        ok(())
+    }
+}
+
+@test
+fun whoOwnsAField() {
+    inSpace("owner") { k ->
+        let m = { v: String -> "apiVersion: v1\nkind: ConfigMap\nmetadata: \{name: a\}\ndata: \{n: \"{v}\"\}\n" }
+        k.apply(m("1"), owner: "one")?
+        let e = refused(k.apply(m("2"), owner: "two"))
+        assert(e.isConflict(), e.message())
+        k.apply(m("3"), owner: "two", isTrial: true, force: true)?
+        let still: Settings = (k.get("cm/a")?).unwrap()
+        assertEq(still.data["n"], "1")
+        k.apply(m("2"), owner: "two", force: true)?
+        let now: Settings = (k.get("cm/a")?).unwrap()
+        assertEq(now.data["n"], "2")
+        let wrong = refused(k.apply("apiVersion: v1\nkind: Service\nmetadata: \{name: a\}\nspec: \{ports: [\{port: 99999\}]\}\n"))
+        assert(wrong.isRejected(), wrong.message())
+        assert(refused(k.list[Settings]("nonsense")).isMissing())
+        ok(())
+    }
+}
+
+@test
+fun manyAndNewKinds() {
+    inSpace("many") { k ->
+        // more than a page
+        scope {
+            for part in 0..<6 {
+                spawn {
+                    for i in 0..<100 {
+                        k.apply("apiVersion: v1\nkind: ConfigMap\nmetadata: \{name: m{part}-{i}, labels: \{t: many\}\}\n").unwrap()
+                    }
+                }
+            }
+        }
+        let all: [Settings] = k.list("cm", label: "t=many")?
+        assertEq(all.count, 600)
+        let group = "{k.space()}.example.com"
+        let done = k.apply("""
+apiVersion: {group}/v1
+kind: Lamp
+metadata: \{name: desk\}
+spec: \{isOn: true\}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: \{name: lamps.{group}\}
+spec:
+  group: {group}
+  scope: Namespaced
+  names: \{plural: lamps, singular: lamp, kind: Lamp\}
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema: \{openAPIV3Schema: \{type: object, x-kubernetes-preserve-unknown-fields: true\}\}
+""")
+        k.delete("crd/lamps.{group}")?
+        assertEq(done?, ["customresourcedefinitions/lamps.{group}", "lamps/desk"])
+        ok(())
+    }
+}
