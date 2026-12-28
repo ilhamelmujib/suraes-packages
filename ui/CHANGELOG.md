@@ -10,6 +10,7 @@
   2560 × 1640 full of pictures takes 3.7 ms where it took 7.
 - **Fixed:** `themeFromAccent` keeps a quiet accent quiet. It raised the vividness of a muted colour, so a greyish green came out mint and a
   near white came out blue.
+- `Dialog(width: 640)`: a dialog that holds a form or a table is wider than 340 points where there is room.
 - For editors with modes, as with Vim keys: `CodeBuffer.hearsText` gives `onKey` what is typed before it reaches the text, `blockCaret` draws
   the caret as a block, and `holdStep(true)` makes all that follows one step of undo, until `holdStep(false)`.
 - `CodeBuffer.setFocusBlock(true)` draws the lines outside the block at the caret fainter (a block is what lies between blank lines, with the body of a function whole); `blockAtCaret()` says where the block is. For reading or writing one thing at a time (the focus mode of `examples/ide`).
