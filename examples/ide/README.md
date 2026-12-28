@@ -195,6 +195,9 @@ the rest works.
 - **Shows only the text** (Control-Option-Z), in the middle, with the block of the caret bright and the rest dim.
 - **Works on whole lines**: move, duplicate (Option-Shift-Down), delete, join (Control-J), sort, drop doubles, reverse, trim; and writes names
   in upper, lower, camel or snake case.
+- **Hears Vim keys** (off until turned on: *Vim Keys* in the View menu, or Settings): normal, insert and visual modes, with the mode in the status
+  bar; counts, motions, operators (`d c y > < =`) with text objects (`iw a" i( a{ ip`), `.`, `/ n N * #`, and `:w :q :wq :12`. Each command
+  is one step of undo, and so is what is typed in insert mode. Keys with Command stay as they are.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 

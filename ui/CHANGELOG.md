@@ -10,6 +10,8 @@
   2560 × 1640 full of pictures takes 3.7 ms where it took 7.
 - **Fixed:** `themeFromAccent` keeps a quiet accent quiet. It raised the vividness of a muted colour, so a greyish green came out mint and a
   near white came out blue.
+- For editors with modes, as with Vim keys: `CodeBuffer.hearsText` gives `onKey` what is typed before it reaches the text, `blockCaret` draws
+  the caret as a block, and `holdStep(true)` makes all that follows one step of undo, until `holdStep(false)`.
 - `CodeBuffer.setFocusBlock(true)` draws the lines outside the block at the caret fainter (a block is what lies between blank lines, with the body of a function whole); `blockAtCaret()` says where the block is. For reading or writing one thing at a time (the focus mode of `examples/ide`).
 - `CodeBuffer.setSwatches` puts a thin bar of a colour under stretches of text (a colour written in the text, say), without changing the text or its columns; they move with it, and a press on one (the lower part of its line) goes to `onSwatch`.
 - `suraes app preview` answers what is at a place of the app: `look N X Y` gives the views there with their boxes and the places in the
