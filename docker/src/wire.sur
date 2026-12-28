@@ -1,0 +1,297 @@
+//! Where the engine is, and HTTP with it over a unix socket, TCP or TLS.
+
+import std.base64
+import std.crypto
+import std.env
+import std.fs
+import std.json as js
+import std.net
+import std.process
+import std.time
+import std.tls
+import std.x509
+import errors.{DockerError}
+
+/// Where the engine is.
+internal struct Engine {
+    /// The path of a socket, or `host:port`.
+    internal address: String
+    /// The name that its ports are at.
+    internal host: String
+    internal isLocal: Bool = true
+    internal tls: tls.Config? = nil
+}
+
+fun home() -> String = env.var("HOME") ?? env.var("USERPROFILE") ?? ""
+
+internal fun settingsFolder() -> String = env.var("DOCKER_CONFIG") ?? "{home()}/.docker"
+
+internal fun settings() -> js.Value = js.decode[js.Value](fs.readText("{settingsFolder()}/config.json").ok() ?? "").ok() ?? js.Value.null
+
+/// Finds the engine as the command `docker` does: `DOCKER_HOST`, then the context that is chosen, then the usual places.
+internal fun find(host: String) fails DockerError -> Engine {
+    if !host.isEmpty {
+        return engineAt(host, "")
+    }
+    let named = env.var("DOCKER_CONTEXT") ?? ""
+    let given = env.var("DOCKER_HOST") ?? ""
+    if named.isEmpty && !given.isEmpty {
+        let certs = if (env.var("DOCKER_TLS_VERIFY") ?? "").isEmpty { "" } else { env.var("DOCKER_CERT_PATH") ?? settingsFolder() }
+        return engineAt(given, certs)
+    }
+    let context = if named.isEmpty { settings().get("currentContext")?.asStr() ?? "" } else { named }
+    if !context.isEmpty && context != "default" {
+        let id = crypto.hex(crypto.sha256(context.bytes()))
+        let path = "{settingsFolder()}/contexts/meta/{id}/meta.json"
+        let text = fs.readText(path).mapErr { _ -> DockerError.invalid("there is no context {context}") }?
+        let at = js.decode[js.Value](text).ok()?.get("Endpoints")?.get("docker")?.get("Host")?.asStr() ?? ""
+        let certs = "{settingsFolder()}/contexts/tls/{id}/docker"
+        return engineAt(at, if fs.exists("{certs}/ca.pem") { certs } else { "" })
+    }
+    for p in ["/var/run/docker.sock", "{home()}/.docker/run/docker.sock", "{home()}/.colima/default/docker.sock", "{env.var("XDG_RUNTIME_DIR") ?? "/nowhere"}/docker.sock", "{env.var("XDG_RUNTIME_DIR") ?? "/nowhere"}/podman/podman.sock"] {
+        if fs.exists(p) {
+            return Engine(address: p, host: "127.0.0.1")
+        }
+    }
+    err(.connect("no Docker here: start it, or say in DOCKER_HOST where it is"))
+}
+
+fun engineAt(host: String, certs: String) fails DockerError -> Engine {
+    if host.startsWith("unix://") {
+        return Engine(address: host[7:], host: "127.0.0.1")
+    }
+    if !host.startsWith("tcp://") {
+        return err(.invalid("only unix:// and tcp:// are possible, not {host}"))
+    }
+    let at = host[6:].split("/")[0]
+    let port = at.split(":").last() ?? ""
+    let name = at[:at.count - port.count].trimEnd()
+    if name.count < 2 {
+        return err(.invalid("{host} has no port"))
+    }
+    let bare = name[:name.count - 1]
+    var t: tls.Config? = nil
+    if !certs.isEmpty {
+        let read = { f: String -> fs.readText("{certs}/{f}").mapErr { e -> DockerError.invalid("{certs}/{f}: {e.message()}") } }
+        let roots = x509.parsePem(read("ca.pem")?)
+        let who = tls.identity((read("cert.pem")?) + "\n" + read("key.pem")?).mapErr { e -> DockerError.invalid("{certs}/key.pem: {e.message()}") }?
+        t = tls.Config(serverName: bare, roots: roots, identity: who)
+    }
+    Engine(address: at, host: bare, isLocal: ["localhost", "127.0.0.1", "[::1]"].contains(bare), tls: t)
+}
+
+/// An answer, whose body is read bit by bit.
+internal class Answer {
+    let conn: net.Conn
+    let secret: tls.TlsConn?
+    internal status: Int = 0
+    internal heads: [String: String] = [:]
+    buf: [UInt8] = []
+    at: Int = 0
+    /// What is left of the body, or of its present chunk; -1: up to the end of the connection.
+    left: Int = 0
+    isChunked: Bool = false
+    isDone: Bool = false
+
+    fun more() fails DockerError -> Bool {
+        if self.at > 0 && self.at == self.buf.count {
+            self.buf = []
+            self.at = 0
+        }
+        let b = (if let s = self.secret { s.read() } else { self.conn.read() }).mapErr { e -> DockerError.connect(e.message()) }?
+        self.buf.addAll(b)
+        !b.isEmpty
+    }
+
+    fun line() fails DockerError -> String {
+        var from = self.at
+        loop {
+            while from < self.buf.count {
+                if self.buf[from] == 10 {
+                    let s = net.text(self.buf, from: self.at, to: from) ?? ""
+                    self.at = from + 1
+                    return s.trimEnd()
+                }
+                from += 1
+            }
+            let seen = from - self.at
+            if seen > 65536 || !self.more()? {
+                return err(.connect("the engine closed the connection"))
+            }
+            from = self.at + seen
+        }
+    }
+
+    fun start() fails DockerError {
+        let first = self.line()?
+        self.status = (first.split(" ").toList().get(1) ?? "").parseInt().mapErr { _ -> DockerError.answer("no HTTP: {first}") }?
+        loop {
+            let l = self.line()?
+            if l.isEmpty {
+                break
+            }
+            if let (n, v) = l.splitOnce(":") {
+                self.heads[n.lowercased()] = v.trim()
+            }
+        }
+        self.isChunked = (self.heads.get("transfer-encoding") ?? "").contains("chunked")
+        self.left = if self.isChunked { 0 } else { (self.heads.get("content-length") ?? "-1").parseInt().ok() ?? -1 }
+        self.isDone = self.status == 204 || self.status == 304 || (!self.isChunked && self.left == 0)
+    }
+
+    /// The next bytes of the body, or none at its end.
+    internal fun read() fails DockerError -> [UInt8] {
+        if self.isDone {
+            return []
+        }
+        if self.isChunked && self.left == 0 {
+            let l = self.line()?
+            let size = hex(l.split(";")[0].trim())
+            if size < 0 {
+                return err(.answer("no chunk: {l}"))
+            }
+            if size == 0 {
+                self.isDone = true
+                return []
+            }
+            self.left = size
+        }
+        if self.at == self.buf.count && !self.more()? {
+            self.isDone = true
+            if self.left > 0 {
+                return err(.connect("the engine closed the connection"))
+            }
+            return []
+        }
+        let n = if self.left < 0 { self.buf.count - self.at } else { self.left.min(self.buf.count - self.at) }
+        let out = self.buf[self.at:self.at + n].toList()
+        self.at += n
+        if self.left > 0 {
+            self.left -= n
+            if self.left == 0 {
+                if self.isChunked { self.line()? } else { self.isDone = true }
+            }
+        }
+        out
+    }
+
+    internal fun all() fails DockerError -> [UInt8] {
+        var out: [UInt8] = []
+        loop {
+            let b = self.read()?
+            if b.isEmpty {
+                return out
+            }
+            out.addAll(b)
+        }
+    }
+
+    /// How long to wait at most for the next bytes; 0 for ever.
+    internal fun wait(seconds: Double) {
+        if let s = self.secret { s.setTimeout(seconds) } else { self.conn.setTimeout(seconds) }
+    }
+
+    internal fun close() {
+        self.secret?.close()
+        self.conn.close()
+    }
+}
+
+fun hex(s: String) -> Int {
+    var v = 0
+    for c in s.bytes() {
+        let d = if c >= 48 && c <= 57 { Int(c) - 48 } else if c >= 97 && c <= 102 { Int(c) - 87 } else if c >= 65 && c <= 70 { Int(c) - 55 } else { return -1 }
+        v = v * 16 + d
+    }
+    if s.isEmpty { -1 } else { v }
+}
+
+/// Sends a request, and reads the head of the answer.
+///
+/// @param parts gives the body bit by bit until it gives nothing, instead of `body`
+internal fun ask(e: Engine, method: String, path: String, body: [UInt8], kind: String, heads: [(String, String)], timeout: Double, parts: (() fails DockerError -> [UInt8])? = nil) fails DockerError -> Answer {
+    let conn = net.connect(e.address, timeout: 10.0).mapErr { x -> DockerError.connect("the engine at {e.address} does not answer: {x.message()}. Is Docker running?") }?
+    conn.setTimeout(timeout)
+    var secret: tls.TlsConn? = nil
+    if let t = e.tls {
+        secret = tls.client(conn, t).mapErr { x -> DockerError.connect("{e.address}: {x.message()}") }?
+    }
+    let send = { b: [UInt8] -> (if let s = secret { s.write(b) } else { conn.write(b) }).mapErr { x -> DockerError.connect(x.message()) } }
+    var h = "{method} {path} HTTP/1.1\r\nHost: {if e.address.startsWith("/") { "docker" } else { e.address }}\r\nConnection: close\r\n"
+    for (n, v) in heads {
+        h += "{n}: {v}\r\n"
+    }
+    if !kind.isEmpty {
+        h += "Content-Type: {kind}\r\n"
+    }
+    let a = Answer(conn: conn, secret: secret)
+    if let f = parts {
+        send((h + "Transfer-Encoding: chunked\r\n\r\n").bytes())?
+        loop {
+            let b = f()?
+            if b.isEmpty {
+                break
+            }
+            var c = "{b.count:x}\r\n".bytes()
+            c.addAll(b)
+            c.addAll([13, 10])
+            if send(c).isErr() {
+                // it has said why already
+                break
+            }
+        }
+        let _ = send("0\r\n\r\n".bytes())
+    } else {
+        var b = (h + "Content-Length: {body.count}\r\n\r\n").bytes()
+        b.addAll(body)
+        let sent = send(b)
+        if let err(x) = sent {
+            if body.count < 65536 {
+                return err(x)
+            }
+        }
+    }
+    a.start()?
+    if a.status >= 400 {
+        let t = net.text(a.all().ok() ?? []) ?? ""
+        let m = js.decode[js.Value](t).ok()?.get("message")?.asStr() ?? t
+        return err(.server(status: a.status, message: if m.trim().isEmpty { "{method} {path}: {a.status}" } else { m.trim() }))
+    }
+    a
+}
+
+// ---------- registries ----------
+
+/// The registry of an image, as the settings of Docker name it.
+internal fun registryOf(image: String) -> String {
+    let first = image.split("/")[0]
+    if image.contains("/") && (first.contains(".") || first.contains(":") || first == "localhost") { first } else { "https://index.docker.io/v1/" }
+}
+
+/// The account for an image, as `docker login` left it, for the head `X-Registry-Auth`; "" for none.
+internal fun account(image: String) -> String {
+    let at = registryOf(image)
+    let s = settings()
+    var name = ""
+    var secret = ""
+    let helper = s.get("credHelpers")?.get(at)?.asStr() ?? s.get("credsStore")?.asStr() ?? ""
+    if !helper.isEmpty {
+        // no account there is an exit code of 1: many images need none
+        let r = process.output("docker-credential-{helper}", ["get"], input: at.bytes(), timeout: 20.0).ok() ?? return ""
+        let v = js.decode[js.Value](r.text()).ok() ?? return ""
+        name = v.get("Username")?.asStr() ?? ""
+        secret = v.get("Secret")?.asStr() ?? ""
+    } else {
+        let v = s.get("auths")?.get(at) ?? return ""
+        let both = net.text(base64.decode(v.get("auth")?.asStr() ?? "") ?? []) ?? ""
+        if let (n, p) = both.splitOnce(":") {
+            name = n
+            secret = p
+        }
+    }
+    if secret.isEmpty {
+        return ""
+    }
+    let v: js.Value = if name == "<token>" { .obj(["identitytoken": .str(secret), "serveraddress": .str(at)]) } else { .obj(["username": .str(name), "password": .str(secret), "serveraddress": .str(at)]) }
+    base64.encode(js.encode(v).bytes(), url: true)
+}
