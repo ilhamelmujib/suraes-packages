@@ -86,6 +86,8 @@ the rest works.
   too when you turn that on. The clock above the conversation goes on with an earlier one, for agents that keep them.
 - **Says where you are**: above the text stand the folders, the file, and the type and the function that the caret is in. A press on one
   of these goes to its first line, and on the file to a list of what it has.
+- **Goes back and forward** through the places you jumped from (Control-minus, Control-Shift-minus), to the file before this one
+  (Control-Tab) or any of the last ones, also closed (Command-E), and opens again what was closed last (Shift-Command-T).
 - **Selects by structure**: Control-Shift-Right selects the word, then what is in the brackets, the argument, the call, the
   statement, the function with its comment; Control-Shift-Left goes back.
 - **Changes code by its shape**: Option-Command-V gives the selected value a name on a line before (`let area = one.area()`), with

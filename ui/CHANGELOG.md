@@ -16,6 +16,7 @@
   there makes (`Ui.markCode`). Tried in Chromium.
 - `MarkdownView(…, picture: { at -> … })` shows the pictures that stand on a line of their own, from the source given for their
   address. Without it they are their descriptions in brackets, as before.
+- **Fixed:** a command of the Mac menu bar with the Tab key (`ctrl+tab`) can be called by it.
 - **Fixed:** the lines of a code block in a `MarkdownView` stand under each other wherever the app runs.
 - `ui.toFront()` brings the app's window before those of other apps on a Mac.
 - **Fixed:** a view with `flex` that is pressable or draggable, or has an effect such as `clip`, keeps its share of the room:
