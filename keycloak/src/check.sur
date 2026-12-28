@@ -1,0 +1,245 @@
+//! Who sends a request: tokens, checked here, without asking Keycloak each time.
+
+import std.httpclient as http
+import std.json as js
+import std.time
+import std.url
+import pkg.jwt
+import pkg.oauth
+import client.{Keys, Realm, parsed}
+import errors.{KeycloakError}
+import paths.{at, flagAt, intAt, listAt, textAt, textsAt}
+
+/// The ways to sign that a realm can be set to and that prove something: HMAC would not, as only Keycloak has that key.
+const SIGNED: [jwt.Alg] = [.rs256, .rs384, .rs512, .ps256, .ps384, .ps512, .es256, .es384]
+
+/// The logout event that a notice is about.
+const GOODBYE: String = "http://schemas.openid.net/event/backchannel-logout"
+
+/// Somebody whose token is good.
+public struct Person {
+    /// The id, which stays when the name or the address changes.
+    public id: String
+    public username: String = ""
+    /// The full name.
+    public name: String = ""
+    public email: String = ""
+    /// Whether the address is known to be this person's.
+    public isEmailVerified: Bool = false
+    /// Roles of the realm.
+    public roles: [String] = []
+    /// Roles of apps, by the id of the app.
+    public appRoles: [String: [String]] = [:]
+    /// Paths of groups, such as `/staff/berlin`; only if the app that asked tells them (`App.tellsGroups`).
+    public groups: [String] = []
+    public scopes: [String] = []
+    /// The app that got the token.
+    public app: String = ""
+    /// The session, which a [Goodbye] names.
+    public session: String = ""
+    /// When the token ends, in seconds since 1970.
+    public expires: Int = 0
+    /// Everything in the token.
+    public claims: js.Value = js.Value.null
+
+    /// Whether the person has a role of the realm, or, with `of`, of that app.
+    public fun has(role: String, of: String = "") -> Bool = if of.isEmpty { self.roles.contains(role) } else { (self.appRoles.get(of) ?? []).contains(role) }
+
+    /// Whether the person is in a group, or in one below it.
+    public fun isIn(group: String) -> Bool = self.groups.any { it == group || it.startsWith("{group.removeSuffix("/")}/") }
+
+    /// Whether the token was given for a scope.
+    public fun may(what: String) -> Bool = self.scopes.contains(what)
+
+    /// Whether this is no person but an app with its service account.
+    public fun isService() -> Bool = self.username.startsWith("service-account-")
+}
+
+/// Somebody signed out, or was signed out by an administrator.
+public struct Goodbye {
+    /// The id of the person; "" if only the session is named.
+    public user: String
+    /// The session that ended; "" for all of the person's.
+    public session: String
+}
+
+extension Realm {
+    /// Who sends this: checks the signature, the time, the realm, the kind of the token and whom it is for.
+    /// The keys are fetched once and kept, so this asks nobody.
+    ///
+    /// A token stays good until it ends, a few minutes, even if the person is signed out meanwhile: see `isActive` and `goodbye`.
+    ///
+    /// @param credential the header `Authorization`, or the token alone
+    public fun check(credential: String?) fails KeycloakError -> Person {
+        let raw = (credential ?? "").trim()
+        let v = self.verified(bare(raw)?)?
+        let kind = textAt(v, "typ")
+        if kind != "Bearer" {
+            let what = when kind {
+                "ID" -> "an ID token, which is for the app that signed the person in, not for a server: send the access token"
+                "Refresh" -> "a refresh token: send the access token"
+                "Offline" -> "an offline token: send an access token"
+                "DPoP" -> "bound to a key (DPoP), whose proof is not checked here"
+                _ -> "no access token but \"{kind}\""
+            }
+            return err(.token("this is {what}"))
+        }
+        for name in ["jkt", "x5t#S256"] {
+            if at(v, "cnf").get(name) != nil {
+                return err(.token("the token is bound to a key or a certificate, whose proof is not checked here"))
+            }
+        }
+        let aud = audienceOf(v)
+        let app = textAt(v, "azp")
+        let isFine = if self.audience.isEmpty { aud.contains(self.clientId) || app == self.clientId } else { aud.contains(self.audience) }
+        if !isFine {
+            let want = if self.audience.isEmpty { self.clientId } else { self.audience }
+            return err(.token("the token is not for \"{want}\": \"{app}\" got it, for {if aud.isEmpty { "nobody" } else { aud.join(", ") }}; an app names whom its tokens are for with an audience (App.audiences)"))
+        }
+        personOf(v)
+    }
+
+    /// Whether Keycloak still stands by a token: false when the person was signed out or blocked.
+    /// This asks Keycloak each time. It needs the secret of the app.
+    public fun isActive(credential: String) fails KeycloakError -> Bool {
+        if self.secret.isEmpty {
+            return err(.invalid("isActive needs the secret of the client \"{self.clientId}\""))
+        }
+        let token = bare(credential.trim())?
+        let v = self.post(self.inner + "/protocol/openid-connect/token/introspect", [("token", token), ("client_id", self.clientId), ("client_secret", self.secret)])?
+        if flagAt(v, "active") {
+            return true
+        }
+        // Newer versions also say no when the one who asks is not in the audience, which means something else.
+        if let ok(claims) = self.verified(token) {
+            if textAt(claims, "typ") == "Bearer" && !audienceOf(claims).contains(self.clientId) {
+                return err(.invalid("Keycloak only tells \"{self.clientId}\" about tokens that name it as an audience, and this one does not: give the app \"{textAt(claims, "azp")}\" that audience (App.audiences)"))
+            }
+        }
+        false
+    }
+
+    /// Reads the notice that Keycloak posts to `App.goodbye` when somebody signs out: end that session of yours, and answer 200.
+    ///
+    /// @param token the field `logout_token` of the form
+    public fun goodbye(token: String) fails KeycloakError -> Goodbye {
+        let v = self.verified(bare(token.trim())?)?
+        let isNotice = at(v, "events").get(GOODBYE) != nil
+        if !isNotice || v.get("nonce") != nil {
+            return err(.token("this is no notice of a logout"))
+        }
+        if !audienceOf(v).contains(self.clientId) {
+            return err(.token("the notice is for {audienceOf(v).join(", ")}"))
+        }
+        let g = Goodbye(user: textAt(v, "sub"), session: textAt(v, "sid"))
+        if g.user.isEmpty && g.session.isEmpty {
+            return err(.token("the notice names nobody"))
+        }
+        g
+    }
+
+    /// Signing in with a browser, by the package `oauth`: `authRequest`, `finishLogin`, `refresh`, `logoutUrl`.
+    ///
+    /// Its requests go to `through` only if that is https; otherwise to the address that browsers use.
+    ///
+    /// @param redirectUri where Keycloak sends the browser back to
+    /// @param scopes add `offline_access` for a token that outlives the session
+    public fun login(redirectUri: String, scopes: [String] = ["openid"]) fails KeycloakError -> oauth.Client {
+        let outer = self.issuer + "/protocol/openid-connect"
+        // (the codes and tokens of people never go over plain http to another machine)
+        let isSafe = self.inner.startsWith("https://") || self.inner.startsWith("http://localhost") || self.inner.startsWith("http://127.0.0.1")
+        let inner = if isSafe { self.inner + "/protocol/openid-connect" } else { outer }
+        let places = oauth.Endpoints(issuer: self.issuer, authorization: outer + "/auth", token: inner + "/token", userinfo: inner + "/userinfo", jwks: inner + "/certs", revocation: inner + "/revoke", introspection: inner + "/token/introspect", deviceAuthorization: inner + "/auth/device", endSession: outer + "/logout")
+        oauth.newClient(oauth.Config(clientId: self.clientId, clientSecret: self.secret, redirectUri: redirectUri, scopes: scopes, endpoints: places, idTokenAlgs: SIGNED), requireIss: true).mapErr { e -> .invalid(e.message()) }
+    }
+
+    /// The claims of a token of this realm.
+    fun verified(token: String) fails KeycloakError -> js.Value {
+        let seen = jwt.peek(token).mapErr { e -> KeycloakError.token(e.message()) }?
+        var v = jwt.Verifier(algs: SIGNED, keys: self.keysFor(seen.header.kid)?)
+        v.issuers = [self.issuer]
+        v.ignoreAudience = true
+        v.leeway = 10
+        let from = textAt(js.decode[js.Value](seen.payload).ok() ?? js.Value.null, "iss")
+        if from != self.issuer {
+            return err(.token("the token is of \"{from}\", not of \"{self.issuer}\""))
+        }
+        (v.verify[js.Value](token).mapErr { e -> KeycloakError.token(e.message()) }?).claims
+    }
+
+    /// The keys, fetched again when they are old, or when a token names one that is not among them; the latter at most every ten seconds,
+    /// so that invented names do not make this program knock at Keycloak all the time.
+    fun keysFor(kid: String) fails KeycloakError -> [jwt.Key] {
+        let have = self.keys.get()
+        let now = time.now()
+        let isKnown = have.list.any { it.kid == kid }
+        let isFresh = now - have.fetched < 300.0
+        if (isKnown && isFresh) || (!have.list.isEmpty && now - have.tried < 10.0) {
+            return have.list
+        }
+        self.keys.with { inout k -> k.tried = now }
+        when self.fetchKeys() {
+            ok(l) -> {
+                self.keys.with { inout k -> k = Keys(list: l, fetched: now, tried: now) }
+                l
+            }
+            err(e) -> {
+                // (Keycloak may be down for a while; its keys are still good)
+                if have.list.isEmpty { err(e) } else { have.list }
+            }
+        }
+    }
+
+    fun fetchKeys() fails KeycloakError -> [jwt.Key] {
+        let r = self.deliver("GET", self.inner + "/protocol/openid-connect/certs", http.Body(), [:], .always)?
+        let text = r.text().mapErr { e -> KeycloakError.answer("the keys are no text: {e.message()}") }?
+        let l = (jwt.KeySet.parse(text).mapErr { e -> KeycloakError.answer("the keys cannot be read: {e.message()}") }?).keys
+        if l.isEmpty {
+            return err(.answer("the realm has no key that can be used here"))
+        }
+        l
+    }
+}
+
+/// The token in a header `Authorization`.
+fun bare(s: String) fails KeycloakError -> String {
+    if s.isEmpty {
+        return err(.token("there is no token"))
+    }
+    let (kind, rest) = s.splitOnce(" ") ?? return s
+    if kind.lowercased() != "bearer" {
+        return err(.token("this is no Bearer token but \"{kind}\""))
+    }
+    rest.trim()
+}
+
+fun audienceOf(v: js.Value) -> [String] {
+    let a = textAt(v, "aud")
+    if a.isEmpty { textsAt(v, "aud") } else { [a] }
+}
+
+fun personOf(v: js.Value) fails KeycloakError -> Person {
+    let id = textAt(v, "sub")
+    if id.isEmpty {
+        return err(.token("the token does not say whose it is: the app needs the client scope basic"))
+    }
+    var per: [String: [String]] = [:]
+    for (app, x) in at(v, "resource_access").asMap() ?? [:] {
+        per[app] = textsAt(x, "roles")
+    }
+    Person(
+        id: id,
+        username: textAt(v, "preferred_username"),
+        name: textAt(v, "name"),
+        email: textAt(v, "email"),
+        isEmailVerified: flagAt(v, "email_verified"),
+        roles: textsAt(v, "realm_access.roles"),
+        appRoles: per,
+        groups: textsAt(v, "groups"),
+        scopes: textAt(v, "scope").split(" ").filter { !it.isEmpty }.toList(),
+        app: textAt(v, "azp"),
+        session: textAt(v, "sid"),
+        expires: intAt(v, "exp"),
+        claims: v
+    )
+}

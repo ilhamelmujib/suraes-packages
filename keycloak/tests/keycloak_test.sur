@@ -1,0 +1,477 @@
+//! Without Keycloak: a server of our own holds keys, signs tokens, loses answers and refuses.
+//! With `KEYCLOAK_TEST=http://127.0.0.1:8960` also a real one, whose administrator is admin with the password secret: see server.sh.
+
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.task.{Atomic, Mutex}
+import std.time
+import std.url
+import pkg.jwt
+import apps.{App}
+import check
+import check.{Person}
+import client
+import client.{Realm}
+import errors.{KeycloakError}
+import groups
+import lib
+import paths.{at, intAt, listAt, textAt}
+import users.{User}
+
+struct Got {
+    method: String
+    path: String
+    query: String
+    auth: String
+    type: String
+    text: String
+}
+
+fun heard(c: net.Conn) -> Got? {
+    var got: [UInt8] = []
+    var head = -1
+    var need = 0
+    loop {
+        if head < 0 {
+            if let i = endOfHead(got) {
+                head = i
+                need = i + (valueOf(net.text(got[0:i]) ?? "", "content-length").parseInt().ok() ?? 0)
+            }
+        }
+        if (head >= 0 && got.count >= need) || (c.readInto(&got).ok() ?? 0) == 0 {
+            break
+        }
+    }
+    if head < 0 {
+        return nil
+    }
+    let top = net.text(got[0:head]) ?? ""
+    let line = top.split("\r\n")[0].split(" ")
+    let (path, query) = line[1].splitOnce("?") ?? (line[1], "")
+    Got(method: line[0], path: path, query: query, auth: valueOf(top, "authorization"), type: valueOf(top, "content-type"), text: net.text(got[head:]) ?? "")
+}
+
+fun valueOf(top: String, name: String) -> String {
+    for l in top.split("\r\n") {
+        if let some((k, v)) = l.splitOnce(":") {
+            if k.lowercased() == name {
+                return v.trim()
+            }
+        }
+    }
+    ""
+}
+
+fun endOfHead(b: [UInt8]) -> Int? {
+    for i in 0..<(b.count - 3).max(0) {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return i + 4
+        }
+    }
+    nil
+}
+
+/// Answers each request with what `f` makes of it and of its number; a status of 0 closes the connection without a word.
+fun served(f: (Int, Got) -> (Int, String, String), use: (String) -> ()) -> [Got] {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let isOver = Atomic(false)
+    let all: Mutex[[Got]] = Mutex([])
+    scope {
+        spawn {
+            var n = 0
+            while let ok(c) = l.accept() {
+                if isOver.load() {
+                    c.close()
+                    break
+                }
+                if let some(g) = heard(c) {
+                    all.with { inout h -> h.append(g) }
+                    let (status, more, body) = f(n, g)
+                    n += 1
+                    if status > 0 {
+                        let _ = c.write("HTTP/1.1 {status} X\r\n{more}Content-Length: {body.byteCount()}\r\nConnection: close\r\n\r\n{body}".bytes())
+                        c.shutdown()
+                    }
+                }
+                c.close()
+            }
+        }
+        use("http://{l.address}")
+        isOver.store(true)
+        if let ok(x) = net.connect(l.address) {
+            x.close()
+        }
+    }
+    l.close()
+    all.get()
+}
+
+fun why[T](r: Result[T, KeycloakError]) -> String = when r {
+    ok(_) -> "nothing went wrong"
+    err(e) -> e.message()
+}
+
+fun now() -> Int = Int(time.now())
+
+/// The claims of an access token as Keycloak makes them.
+fun claims(issuer: String, kind: String = "Bearer", azp: String = "web", aud: String = "\"account\"", ends: Int = 60, more: String = "") -> String =
+    "\{\"exp\":{now() + ends},\"iat\":{now() - 5},\"iss\":\"{issuer}\",\"aud\":{aud},\"sub\":\"u-1\",\"typ\":\"{kind}\",\"azp\":\"{azp}\",\"sid\":\"s-1\",\"scope\":\"openid email\",\"preferred_username\":\"ann\",\"name\":\"Ann A\",\"email\":\"ann@example.com\",\"email_verified\":true,\"realm_access\":\{\"roles\":[\"seller\"]\},\"resource_access\":\{\"web\":\{\"roles\":[\"edit\"]\}\},\"groups\":[\"/staff/berlin\"]{more}\}"
+
+fun signed(text: String, key: jwt.Key, alg: jwt.Alg = .es256) -> String = jwt.sign(js.decode[js.Value](text).unwrap(), key, alg).unwrap()
+
+fun jwks(keys: [jwt.Key]) -> String = "\{\"keys\":[{keys.map { it.toJwk().unwrap() }.join(",")}]\}"
+
+@test fun tokensAreCheckedHere() {
+    let key = jwt.generateEc("P-256", kid: "one").unwrap()
+    let next = jwt.generateEc("P-256", kid: "two").unwrap()
+    let foreign = jwt.generateEc("P-256", kid: "one").unwrap()
+    let isDown = Atomic(false)
+    let asked = served({ n, g -> if isDown.load() { (404, "", "\{\}") } else { (200, "", jwks([key])) } }) { there ->
+        let web = client.connect(there, "shop", "web").unwrap()
+        let me = "{there}/realms/shop"
+        let p = web.check("Bearer " + signed(claims(me), key)).unwrap()
+        assert(p.id == "u-1" && p.username == "ann" && p.name == "Ann A" && p.isEmailVerified && p.session == "s-1" && p.app == "web")
+        assert(p.has("seller") && !p.has("edit") && p.has("edit", of: "web") && !p.has("seller", of: "web") && !p.has("edit", of: "x"))
+        assert(p.isIn("/staff") && p.isIn("/staff/berlin") && !p.isIn("/sta") && !p.isIn("/staff/berlin/x") && p.may("email") && !p.may("mail") && !p.isService())
+        assert(web.check(some(signed(claims(me), key))).isOk())
+        // whom it is for
+        let api = client.connect(there, "shop", "api").unwrap()
+        assert(why(api.check(signed(claims(me), key))).contains("\"web\" got it, for account"))
+        assert(api.check(signed(claims(me, aud: "[\"account\",\"api\"]"), key)).isOk())
+        assert(api.check(signed(claims(me, aud: "\"api\""), key)).isOk())
+        let strict = client.connect(there, "shop", "web", audience: "orders").unwrap()
+        assert(why(strict.check(signed(claims(me), key))).contains("not for \"orders\""))
+        // what it is
+        assert(why(web.check(signed(claims(me, kind: "ID", aud: "\"web\""), key))).contains("ID token"))
+        assert(why(web.check(signed(claims(me, kind: "Refresh"), key))).contains("refresh token"))
+        assert(why(web.check(signed(claims(me, kind: "DPoP"), key))).contains("DPoP"))
+        assert(why(web.check(signed(claims(me, more: ",\"cnf\":\{\"jkt\":\"x\"\}"), key))).contains("bound"))
+        assert(why(web.check(signed(claims(me, ends: -60), key))).contains("expired"))
+        assert(why(web.check(signed(claims("{there}/realms/other"), key))).contains("/realms/other"))
+        assert(!web.check(signed(claims(me), foreign)).isOk())
+        // nothing, another scheme, no token at all
+        for (t, say) in [("", "no token"), ("Basic YTpi", "\"Basic\""), ("DPoP a.b.c", "\"DPoP\"")] {
+            let r = web.check(t)
+            assert(why(r).contains(say))
+            if let err(e) = r {
+                assert(e.isToken())
+            }
+        }
+        assert(web.check(nil).isErr() && web.check("Bearer a.b.c").isErr() && web.check("Bearer").isErr())
+        // unsigned, or signed with the public key as if it were a secret
+        let body = signed(claims(me), key).split(".").toList()[1]
+        assert(!web.check("eyJhbGciOiJub25lIn0.{body}.").isOk())
+        let secret = jwt.Key.hmac(key.toJwk().unwrap().bytes(), kid: "one")
+        assert(!web.check(signed(claims(me), secret, alg: .hs256)).isOk())
+        // names of keys that nobody has do not send this program to Keycloak each time
+        for _ in 0..<20 {
+            assert(!web.check(signed(claims(me), next)).isOk())
+        }
+        // Keycloak is away, and what was good stays good
+        isDown.store(true)
+        assert(web.check(signed(claims(me), key)).isOk())
+    }
+    // (four apps: web, api, strict; each fetched the keys once)
+    assert(asked.count == 3, "{asked.count}")
+}
+
+@test fun noticesOfALogout() {
+    let key = jwt.generateEc("P-256", kid: "one").unwrap()
+    let _ = served({ n, g -> (200, "", jwks([key])) }) { there ->
+        let web = client.connect(there, "shop", "web").unwrap()
+        let me = "{there}/realms/shop"
+        let event = ",\"events\":\{\"http://schemas.openid.net/event/backchannel-logout\":\{\}\}"
+        let g = web.goodbye(signed(claims(me, kind: "Logout", aud: "\"web\"", more: event), key)).unwrap()
+        assert(g.user == "u-1" && g.session == "s-1")
+        assert(why(web.goodbye(signed(claims(me, kind: "Logout", aud: "\"api\"", more: event), key))).contains("for api"))
+        assert(why(web.goodbye(signed(claims(me, kind: "ID", aud: "\"web\""), key))).contains("no notice"))
+        assert(why(web.goodbye(signed(claims(me, kind: "ID", aud: "\"web\"", more: event + ",\"nonce\":\"n\""), key))).contains("no notice"))
+        assert(why(web.check(signed(claims(me, kind: "Logout", aud: "\"web\"", more: event), key))).contains("Logout"))
+    }
+}
+
+@test fun settingsThatAreWrong() {
+    assert(why(client.connect("http://id.example.com", "shop", "web")).contains("use https"))
+    assert(client.connect("http://id.example.com", "shop", "web", isPlain: true).isOk())
+    assert(why(client.connect("https://id.example.com", "shop", "web", through: "http://keycloak:8080")).contains("use https"))
+    assert(why(client.connect("id.example.com", "shop", "web")).contains("address") || why(client.connect("id.example.com", "shop", "web")).contains("https://"))
+    assert(client.connect("https://id.example.com", "", "web").isErr())
+    let r = client.connect("https://id.example.com/", "my shop", "web").unwrap()
+    assert(r.issuer == "https://id.example.com/realms/my%20shop")
+    assert(why(r.user("ann")).contains("give the secret"))
+    assert(why(r.isActive("x")).contains("needs the secret"))
+    let inner = client.connect("https://id.example.com", "shop", "web", secret: "s", through: "http://keycloak:8080", isPlain: true).unwrap()
+    let go = inner.login("https://shop.example.com/back").unwrap().authRequest().unwrap()
+    assert(go.url.startsWith("https://id.example.com/realms/shop/protocol/openid-connect/auth?"), go.url)
+}
+
+/// A Keycloak of few words: one user, whom it makes once.
+@test fun lostAnswersMakeOneUser() {
+    let isMade = Atomic(false)
+    let last: Mutex[String] = Mutex("")
+    let asked = served({ n, g ->
+        if g.path.endsWith("/token") {
+            // the first token is one that ends at once
+            (200, "", "\{\"access_token\":\"t{n}\",\"expires_in\":300\}")
+        } else if g.auth == "Bearer t0" || g.auth == "Bearer t1" {
+            (401, "", "\{\"error\":\"HTTP 401 Unauthorized\"\}")
+        } else if g.method == "POST" {
+            if isMade.load() {
+                (409, "", "\{\"errorMessage\":\"User exists with same username\"\}")
+            } else {
+                isMade.store(true)
+                last.with { inout l -> l = g.text }
+                (0, "", "")
+            }
+        } else if g.method == "PUT" {
+            last.with { inout l -> l = g.text }
+            (204, "", "")
+        } else if g.path.endsWith("/users") {
+            (200, "", if isMade.load() { "[\{\"id\":\"u-1\",\"username\":\"ann\",\"enabled\":true\}]" } else { "[]" })
+        } else {
+            (200, "", "\{\"id\":\"u-1\",\"username\":\"ann\",\"email\":\"ann@example.com\",\"enabled\":true,\"federationLink\":\"x\",\"access\":\{\"manage\":true\}\}")
+        }
+    }) { there ->
+        let shop = client.connect(there, "shop", "robot", secret: "s").unwrap()
+        let u = shop.save(User(username: "ann", firstName: "Ann")).unwrap()
+        assert(u.id == "u-1")
+    }
+    let made = asked.filter { it.method == "POST" && it.path.endsWith("/users") }.toList()
+    assert(made.count == 2, "{made.count}")
+    // the whole user is written, with what this package does not know, and nothing is emptied
+    let v = js.decode[js.Value](last.get()).unwrap()
+    assert(textAt(v, "email") == "ann@example.com" && textAt(v, "firstName") == "Ann" && textAt(v, "federationLink") == "x" && v.get("access") == nil)
+}
+
+@test fun aMailIsSentOnce() {
+    for status in [0, 500] {
+        let asked = served({ n, g -> if g.path.endsWith("/token") { (200, "", "\{\"access_token\":\"t\",\"expires_in\":300\}") } else { (status, "", "\{\"errorMessage\":\"no mail server\"\}") } }) { there ->
+            let shop = client.connect(there, "shop", "robot", secret: "s").unwrap()
+            assert(shop.mail("u-1", ["VERIFY_EMAIL"], seconds: 600, redirectUri: "https://a.example/").isErr())
+        }
+        assert(asked.filter { it.method == "PUT" }.count() == 1)
+    }
+}
+
+@test fun noTokenForTheAdminApi() {
+    let _ = served({ n, g -> if g.path.endsWith("/token") { (200, "", "\{\"access_token\":\"t\",\"expires_in\":300\}") } else { (401, "", "\{\"error\":\"HTTP 401 Unauthorized\"\}") } }) { there ->
+        assert(why(client.connect(there, "shop", "robot", secret: "s").unwrap().user("ann")).contains("kc-admin-api"))
+    }
+    let _ = served({ n, g -> if g.path.endsWith("/token") { (200, "", "\{\"access_token\":\"t\",\"expires_in\":300\}") } else { (403, "", "") } }) { there ->
+        assert(why(client.connect(there, "shop", "robot", secret: "s").unwrap().user("ann")).contains("manage-users"))
+    }
+}
+
+// ---------- a real one ----------
+
+/// An empty realm on the real server, seen by its administrator.
+fun realm(name: String) -> Realm? {
+    let there = env.var("KEYCLOAK_TEST") ?? return nil
+    let r = client.connect(there, name, "admin-cli", username: "admin", password: "secret").unwrap()
+    let _ = r.call("DELETE", "")
+    assert(r.make().unwrap() && !r.make().unwrap())
+    r
+}
+
+@test fun usersOfARealOne() {
+    let r = realm("s-users") ?? return
+    let ann = r.save(User(username: "Ann", email: "ann@example.com", firstName: "Ann", lastName: "A")).unwrap()
+    assert(ann.username == "ann" && ann.isEnabled && !ann.id.isEmpty && ann.created > 0)
+    // again: the same one, and nothing is lost
+    let same = r.save(User(username: "ann", firstName: "Anna")).unwrap()
+    assert(same.id == ann.id && same.email == "ann@example.com" && same.firstName == "Anna" && same.lastName == "A")
+    // an attribute that the realm does not know
+    assert(why(r.save(User(username: "ann", attributes: ["team": ["red"]]))).contains("dropped team"))
+    assert(r.user("ann").unwrap()?.email == some("ann@example.com"))
+    r.declare(["team", "floor"]).unwrap()
+    r.declare(["team"]).unwrap()
+    let red = r.save(User(username: "ann", attributes: ["team": ["red", "blue"]])).unwrap()
+    assert(red.attributes.get("team") == some(["red", "blue"]) && red.email == "ann@example.com")
+    let both = r.save(User(username: "ann", attributes: ["floor": ["3"]])).unwrap()
+    assert(both.attributes.count == 2)
+    // one that was read is written as it is
+    var u = both
+    u.attributes = ["team": ["red"]]
+    u.lastName = ""
+    u.isEnabled = false
+    let less = r.save(u).unwrap()
+    assert(less.attributes.count == 1 && less.lastName == "" && !less.isEnabled && less.email == "ann@example.com")
+    // nobody is let in again by the way
+    assert(!r.save(User(username: "ann", firstName: "A")).unwrap().isEnabled)
+    u = less
+    u.isEnabled = true
+    assert(r.save(u).unwrap().isEnabled)
+    assert(r.userByEmail("ANN@example.com").unwrap()?.id == some(ann.id) && r.userById(ann.id).unwrap() != nil)
+    assert(r.user("an").unwrap() == nil && r.user("nobody & co").unwrap() == nil && r.userById("nobody").unwrap() == nil)
+    // another one with the same address
+    let taken = r.save(User(username: "bob", email: "ann@example.com"))
+    assert(why(taken).contains("409") && r.user("bob").unwrap() == nil, why(taken))
+    // more than two pages
+    scope {
+        for t in 0..<8 {
+            spawn {
+                for i in 0..<30 {
+                    r.save(User(username: "u{t * 100 + i + 1000}", attributes: if i == 0 { ["team": ["green one"]] } else { [:] })).unwrap()
+                }
+            }
+        }
+    }
+    var names: Set[String] = Set()
+    r.eachUser {
+        names.insert(it.username)
+        true
+    }.unwrap()
+    assert(names.count == 241, "{names.count}")
+    var green = 0
+    r.eachUser(attributes: ["team": "green one"]) {
+        assert(it.attributes.get("team") == some(["green one"]))
+        green += 1
+        true
+    }.unwrap()
+    assert(green == 8, "{green}")
+    var some = 0
+    r.eachUser(search: "u10") { _ ->
+        some += 1
+        some < 5
+    }.unwrap()
+    assert(some == 5)
+    assert(r.deleteUser(ann.id).unwrap() && !r.deleteUser(ann.id).unwrap())
+    assert(r.call("DELETE", "").isOk())
+    r.close()
+}
+
+@test fun rolesAndGroupsOfARealOne() {
+    let r = realm("s-roles") ?? return
+    let ann = r.save(User(username: "ann")).unwrap().id
+    for n in ["seller", "buyer", "a/b c"] {
+        r.makeRole(n).unwrap()
+        r.makeRole(n).unwrap()
+    }
+    r.saveApp(App(id: "shop")).unwrap()
+    r.makeRole("edit", of: "shop").unwrap()
+    r.grant(ann, ["seller", "a/b c"]).unwrap()
+    r.grant(ann, ["seller"]).unwrap()
+    r.grant(ann, ["edit"], of: "shop").unwrap()
+    assert(r.roles(ann).unwrap().contains("a/b c") && r.roles(ann, of: "shop").unwrap() == ["edit"])
+    r.setRoles(ann, ["buyer"]).unwrap()
+    let have = r.roles(ann).unwrap()
+    assert(have.contains("buyer") && !have.contains("seller") && have.contains("default-roles-s-roles"), "{have}")
+    let no = why(r.setRoles(ann, ["selller"]))
+    assert(no.contains("no role \"selller\"") && no.contains("seller") && r.roles(ann).unwrap().contains("buyer"), no)
+    r.revoke(ann, ["buyer"]).unwrap()
+    r.revoke(ann, ["buyer"]).unwrap()
+    assert(why(r.grant(ann, ["x"], of: "nix")).contains("no client \"nix\""))
+    assert(r.allRoles(of: "shop").unwrap() == ["edit"] && r.deleteRole("edit", of: "shop").unwrap() && !r.deleteRole("edit", of: "shop").unwrap())
+    // groups
+    let g = r.makeGroup("/staff/Köln & Bonn").unwrap()
+    assert(g.name == "Köln & Bonn" && r.makeGroup("/staff/Köln & Bonn").unwrap().id == g.id)
+    r.grantGroup("/staff", ["seller"]).unwrap()
+    r.join(ann, "/staff/Köln & Bonn").unwrap()
+    r.join(ann, "/staff/Köln & Bonn").unwrap()
+    assert(r.groups(ann).unwrap() == ["/staff/Köln & Bonn"])
+    assert(r.roles(ann).unwrap().contains("seller"))
+    var l: [String] = []
+    r.eachMember("/staff/Köln & Bonn") {
+        l.append(it.username)
+        true
+    }.unwrap()
+    assert(l == ["ann"])
+    r.leave(ann, "/staff/Köln & Bonn").unwrap()
+    r.leave(ann, "/staff/Köln & Bonn").unwrap()
+    assert(r.groups(ann).unwrap().isEmpty && r.group("/nix").unwrap() == nil && why(r.join(ann, "/nix")).contains("no group"))
+    assert(r.deleteGroup("/staff").unwrap() && !r.deleteGroup("/staff").unwrap())
+    assert(r.call("DELETE", "").isOk())
+    r.close()
+}
+
+/// What a browser does: opens the page, fills in the form, and says where it is sent.
+fun signIn(there: String, name: String, password: String) -> String {
+    let web = http.Client(maxRedirects: 0)
+    let page = web.send("GET", there, body: http.Body(), headers: [:]).unwrap()
+    let html = page.text().unwrap()
+    let i = (html.find("action=\"") ?? -8) + 8
+    let rest = html[i:]
+    let action = rest[:rest.find("\"") ?? 0].replace("&amp;", "&")
+    var jar: [String] = []
+    for (k, v) in page.headers {
+        if k.lowercased() == "set-cookie" {
+            for l in v.split("\n") {
+                jar.append(l.split(";").first() ?? "")
+            }
+        }
+    }
+    let done = web.send("POST", action, body: http.Body(data: "username={name}&password={password}".bytes(), contentType: "application/x-www-form-urlencoded"), headers: ["Cookie": jar.join("; ")]).unwrap()
+    web.closeIdle()
+    done.headers.get("location") ?? "status {done.status}"
+}
+
+@test(timeout: 60) fun signingInAndOutOfARealOne() {
+    let r = realm("s-login") ?? return
+    let there = env.var("KEYCLOAK_TEST") ?? ""
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let ann = r.save(User(username: "ann", email: "ann@example.com", firstName: "Ann", lastName: "A"), password: "pw 1&2").unwrap().id
+    r.makeRole("seller").unwrap()
+    r.grant(ann, ["seller"]).unwrap()
+    r.makeGroup("/staff").unwrap()
+    r.join(ann, "/staff").unwrap()
+    r.saveApp(App(id: "api", hasLogin: false, hasAccount: true)).unwrap()
+    let web = App(id: "web", redirects: ["http://127.0.0.1:9/back"], audiences: ["api"], tellsGroups: true, goodbye: "http://{l.address}/goodbye")
+    let made = r.saveApp(web).unwrap()
+    assert(made.audiences == ["api"] && made.tellsGroups && !made.secret.isEmpty && made.goodbye == web.goodbye)
+    let again = r.saveApp(web).unwrap()
+    assert(again.secret == made.secret && again.audiences == ["api"])
+
+    let shop = client.connect(there, "s-login", "web", secret: made.secret).unwrap()
+    let api = client.connect(there, "s-login", "api", secret: r.app("api").unwrap()?.secret ?? "").unwrap()
+    let login = shop.login("http://127.0.0.1:9/back").unwrap()
+    let go = login.authRequest().unwrap()
+    let back = signIn(go.url, "ann", "pw%201%262")
+    assert(back.startsWith("http://127.0.0.1:9/back?"), back)
+    let token = login.finishLoginAt(go, back).unwrap()
+    let who = api.check("Bearer {token.accessToken}").unwrap()
+    assert(who.id == ann && who.has("seller") && who.isIn("/staff") && who.app == "web" && who.name == "Ann A" && !who.isService())
+    assert(shop.check(token.accessToken).isOk())
+    assert(why(shop.check(token.idToken)).contains("ID token") && !shop.check(token.refreshToken).isOk())
+    assert(api.isActive(token.accessToken).unwrap())
+    // `web` itself is not in the audience: that is no reason to say that ann is gone
+    let r2 = shop.isActive(token.accessToken)
+    assert((r2.ok() ?? false) || why(r2).contains("audience"), why(r2))
+    let s = r.sessions(ann).unwrap()
+    assert(s.count == 1 && s[0].id == who.session && s[0].apps == ["web"] && s[0].address == "127.0.0.1")
+    // signed out by the administrator: the app hears of it
+    r.signOut(ann).unwrap()
+    let c = l.accept().unwrap()
+    let g = heard(c).unwrap()
+    let _ = c.write("HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".bytes())
+    c.close()
+    l.close()
+    let bye = shop.goodbye(url.percentDecode(g.text.removePrefix("logout_token=")).unwrap()).unwrap()
+    assert(bye.user == ann && g.path == "/goodbye")
+    assert(!api.isActive(token.accessToken).unwrap() && api.check(token.accessToken).isOk())
+    assert(login.refresh(token.refreshToken).isErr() && r.sessions(ann).unwrap().isEmpty)
+    assert(!r.endSession(who.session).unwrap())
+    // an account of an app: first it may nothing, then it manages the realm
+    assert(why(api.user("ann")).contains("kc-admin-api") || why(api.user("ann")).contains("manage-users"), why(api.user("ann")))
+    r.letManage("api", ["view-users"]).unwrap()
+    let mine = client.connect(there, "s-login", "web", secret: made.secret).unwrap()
+    assert(why(mine.token()).contains("HTTP 4"), why(mine.token()))
+    let robot = client.connect(there, "s-login", "api", secret: r.newSecret("api").unwrap()).unwrap()
+    assert(robot.user("ann").unwrap()?.id == some(ann))
+    let own = robot.token().unwrap()
+    let itself = robot.check(own).unwrap()
+    assert(itself.isService() && itself.app == "api" && robot.token().unwrap() == own)
+    assert(why(robot.save(User(username: "eve"))).contains("manage-users"))
+    // what is not asked for any more goes
+    var less = again
+    less.audiences = []
+    less.tellsGroups = false
+    let now = r.saveApp(less).unwrap()
+    assert(now.audiences.isEmpty && !now.tellsGroups && now.redirects == web.redirects)
+    assert(r.deleteApp("web").unwrap() && !r.deleteApp("web").unwrap() && r.app("web").unwrap() == nil)
+    assert(r.call("DELETE", "").isOk())
+    for x in [r, shop, api, robot, mine] {
+        x.close()
+    }
+}

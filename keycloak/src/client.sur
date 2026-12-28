@@ -1,0 +1,359 @@
+//! The connection to one realm: requests, and the token of this program for the admin API.
+
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import pkg.jwt
+import errors
+import errors.{KeycloakError}
+import paths.{at, intAt, textAt}
+
+/// The client scope without which newer versions refuse a token for the admin API.
+const ADMIN_SCOPE: String = "kc-admin-api"
+
+/// A realm, seen by one app. Share it by all tasks of a program: it keeps the keys and the connections. Nothing is sent yet.
+///
+/// @param server the address that browsers use, which is also in the tokens: `https://id.example.com`
+/// @param clientId the app that this program is
+/// @param secret of that app; a program that only checks tokens needs none
+/// @param audience whom a token must be for; without it the app itself: tokens with `clientId` in `aud`, and those it got for itself
+/// @param through another way to the same server for this program's own requests, such as `http://keycloak:8080` in a cluster
+/// @param username of an administrator, to manage the realm as that user instead of as the app
+/// @param adminRealm where that administrator lives
+/// @param isPlain allows http to other machines, where anybody on the way can read along
+public fun connect(server: String, realm: String, clientId: String, secret: String = "", audience: String = "", through: String = "", username: String = "", password: String = "", adminRealm: String = "master", isPlain: Bool = false, timeout: Double = 30.0, patience: Double = 30.0, roots: [x509.Cert] = []) fails KeycloakError -> Realm {
+    if realm.isEmpty || clientId.isEmpty {
+        return err(.invalid("a realm and the id of a client are needed"))
+    }
+    let outer = server.removeSuffix("/")
+    let inner = if through.isEmpty { outer } else { through.removeSuffix("/") }
+    for a in [outer, inner] {
+        let there = url.parse(a).ok() ?? return err(.invalid("\"{a}\" is no address"))
+        if there.scheme() != "https" && there.scheme() != "http" {
+            return err(.invalid("\"{a}\" begins with neither https:// nor http://"))
+        }
+        if a == inner && there.scheme() == "http" && !isPlain && !["localhost", "127.0.0.1", "::1", "[::1]"].contains(there.host()) {
+            return err(.invalid("over http, anybody on the way could read passwords and change keys: use https, or say isPlain: true"))
+        }
+    }
+    let name = url.percentEncode(realm)
+    Realm(
+        name: realm,
+        root: "{inner}/admin/realms",
+        issuer: "{outer}/realms/{name}",
+        clientId: clientId,
+        inner: "{inner}/realms/{name}",
+        admin: "{inner}/admin/realms/{name}",
+        gate: if username.isEmpty { "{inner}/realms/{name}" } else { "{inner}/realms/{url.percentEncode(adminRealm)}" },
+        secret: secret,
+        audience: audience,
+        username: username,
+        password: password,
+        patience: patience,
+        http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 8, roots: roots)
+    )
+}
+
+/// Whether a request may go out again when its answer got lost.
+internal enum Again {
+    /// It changes nothing, or the same twice.
+    always
+    /// Nobody knows whether the first one was done.
+    never
+}
+
+/// The keys of the realm, as they were last fetched.
+internal struct Keys {
+    internal list: [jwt.Key] = []
+    internal fetched: Double = 0.0
+    internal tried: Double = 0.0
+}
+
+/// The token of this program.
+struct Pass {
+    token: String = ""
+    until: Double = 0.0
+}
+
+public class Realm {
+    /// The address of the realm, as it is in its tokens.
+    public let issuer: String
+    /// The app that this program is.
+    public let clientId: String
+    /// The name of the realm.
+    public let name: String
+    let root: String
+    internal let inner: String
+    let admin: String
+    let gate: String
+    internal let secret: String
+    internal let audience: String
+    let username: String
+    let password: String
+    let patience: Double
+    let http: http.Client
+    internal let keys: Mutex[Keys] = Mutex(Keys())
+    let pass: Mutex[Pass] = Mutex(Pass())
+    let own: Mutex[Pass] = Mutex(Pass())
+
+    // ---------- anything ----------
+
+    /// Any request of [the admin API](https://www.keycloak.org/docs-api/latest/rest-api/index.html) below this realm, and its answer.
+    ///
+    /// @param path with its query: `/identity-provider/instances`; "" is the realm itself
+    /// @param body as JSON
+    public fun call(method: String, path: String, body: String = "") fails KeycloakError -> js.Value = parsed(self.ask(method, path, body, .never)?)
+
+    /// The answer at a path, as a struct of yours with `@derive(Json)`: name the fields as Keycloak does, and leave out the others.
+    public fun read[T: Json](path: String) fails KeycloakError -> T =
+        js.decode[T](js.encode(self.find(path)?)).mapErr { e -> .answer("{path} is not of the struct asked for: {e.message()}") }
+
+    /// Goes through any list, page by page, without holding all of it, until `body` returns false.
+    public fun each(path: String, body: (js.Value) -> Bool) fails KeycloakError {
+        let base = "{path}{if path.contains("?") { "&" } else { "?" }}"
+        var first = 0
+        loop {
+            let l = (self.find("{base}first={first}&max=100")?).asList() ?? return err(.answer("{path} is no list"))
+            for x in l {
+                if !body(x) {
+                    return
+                }
+            }
+            if l.count < 100 {
+                return
+            }
+            first += l.count
+        }
+    }
+
+    internal fun find(path: String) fails KeycloakError -> js.Value = parsed(self.ask("GET", path, "", .always)?)
+
+    /// The list at a path that has no pages.
+    internal fun items(path: String) fails KeycloakError -> [js.Value] = (self.find(path)?).asList() ?? []
+
+    /// The members of the object at a path.
+    internal fun fields(path: String) fails KeycloakError -> [String: js.Value] = (self.find(path)?).asMap() ?? return err(.answer("{path} is no object"))
+
+    /// What is at a path, or nil if nothing is.
+    internal fun maybe(path: String) fails KeycloakError -> js.Value? {
+        when self.find(path) {
+            ok(v) -> some(v)
+            err(e) -> {
+                if e.isMissing() && !textOfError(e).startsWith("Realm") {
+                    return nil
+                }
+                err(e)
+            }
+        }
+    }
+
+    /// Changes something in a way that may be done twice.
+    internal fun put(method: String, path: String, body: String = "") fails KeycloakError -> http.Response = self.ask(method, path, body, .always)
+
+    /// Deletes; whether it was there.
+    internal fun remove(path: String, body: String = "") fails KeycloakError -> Bool {
+        when self.put("DELETE", path, body) {
+            ok(_) -> true
+            err(e) -> if e.isMissing() { false } else { err(e) }
+        }
+    }
+
+    /// Makes this realm, which takes an administrator of the whole server; false if it was there.
+    public fun make() fails KeycloakError -> Bool {
+        let body = js.encode(js.Value.obj(["realm": .str(self.name), "enabled": .bool(true)]))
+        when self.askAt("POST", self.root, body, .always) {
+            ok(_) -> {
+                // (the token was made before, so it says nothing about the new realm)
+                self.pass.with { inout p -> p = Pass() }
+                true
+            }
+            err(e) -> if e.isTaken() { false } else { err(e) }
+        }
+    }
+
+    /// A token of this app's own account, to call other servers with; it is kept, and renewed in time.
+    /// Those servers have to be among its `App.audiences`.
+    public fun token() fails KeycloakError -> String {
+        let have = self.own.get()
+        if have.until > time.now() {
+            return have.token
+        }
+        if self.secret.isEmpty {
+            return err(.invalid("the client \"{self.clientId}\" has an account of its own only with its secret"))
+        }
+        let asked = time.now()
+        let got = self.post(self.inner + "/protocol/openid-connect/token", [("grant_type", "client_credentials"), ("client_id", self.clientId), ("client_secret", self.secret)])?
+        let p = passOf(got, asked)?
+        self.own.with { inout o -> o = p }
+        p.token
+    }
+
+    // ---------- requests ----------
+
+    internal fun ask(method: String, path: String, body: String, again: Again) fails KeycloakError -> http.Response {
+        if !path.isEmpty && !path.startsWith("/") {
+            return err(.invalid("a path begins with /, not \"{path}\""))
+        }
+        self.askAt(method, self.admin + path, body, again)
+    }
+
+    fun askAt(method: String, there: String, body: String, again: Again) fails KeycloakError -> http.Response {
+        let content = if body.isEmpty { http.Body() } else { http.jsonBody(body) }
+        let used = self.adminToken("")?
+        when self.deliver(method, there, content, ["Authorization": "Bearer {used}"], again) {
+            ok(r) -> {
+                return r
+            }
+            err(e) -> {
+                if e.status() == 403 {
+                    return err(.server(status: 403, reason: "{self.who()} may not do this: its {if self.username.isEmpty { "service account" } else { "user" }} needs a role of the client realm-management for it, such as manage-users or view-users"))
+                }
+                if e.status() != 401 {
+                    return err(e)
+                }
+            }
+        }
+        // (nothing was done; the session behind the token may have ended)
+        let next = self.adminToken(used)?
+        when self.deliver(method, there, content, ["Authorization": "Bearer {next}"], again) {
+            ok(r) -> r
+            err(e) -> {
+                if e.status() == 401 && !scopesOf(next).contains(ADMIN_SCOPE) {
+                    return err(.server(status: 401, reason: "{self.who()} got a token, but not for the admin API: since version 26.8.2 the client needs the client scope {ADMIN_SCOPE}; give it that scope, or make the client with saveApp and letManage"))
+                }
+                err(e)
+            }
+        }
+    }
+
+    fun who() -> String = if self.username.isEmpty { "the client \"{self.clientId}\"" } else { "the user \"{self.username}\"" }
+
+    /// A token for the admin API; another one than `refused`.
+    fun adminToken(refused: String) fails KeycloakError -> String {
+        let have = self.pass.get()
+        if !have.token.isEmpty && have.token != refused && have.until > time.now() {
+            return have.token
+        }
+        var form = if self.username.isEmpty {
+            [("grant_type", "client_credentials"), ("client_id", self.clientId), ("client_secret", self.secret)]
+        } else {
+            [("grant_type", "password"), ("client_id", "admin-cli"), ("username", self.username), ("password", self.password)]
+        }
+        if self.username.isEmpty && self.secret.isEmpty {
+            return err(.invalid("to manage the realm, give the secret of the client \"{self.clientId}\", or an administrator's username and password"))
+        }
+        let asked = time.now()
+        var got = self.post(self.gate + "/protocol/openid-connect/token", form)?
+        if !scopesOf(textAt(got, "access_token")).contains(ADMIN_SCOPE) {
+            // The scope may be one that has to be asked for; older versions do not know it.
+            form.append(("scope", ADMIN_SCOPE))
+            when self.post(self.gate + "/protocol/openid-connect/token", form) {
+                ok(v) -> {
+                    got = v
+                }
+                err(e) -> {
+                    if e.status() != 400 {
+                        return err(e)
+                    }
+                }
+            }
+        }
+        let p = passOf(got, asked)?
+        self.pass.with { inout o -> o = p }
+        p.token
+    }
+
+    /// Posts a form to one of the endpoints of OpenID Connect.
+    internal fun post(there: String, form: [(String, String)]) fails KeycloakError -> js.Value {
+        let body = form.map { "{url.percentEncode(it.0)}={url.percentEncode(it.1)}" }.join("&")
+        parsed(self.deliver("POST", there, http.Body(data: body.bytes(), contentType: "application/x-www-form-urlencoded"), [:], .always)?)
+    }
+
+    /// Sends a request, and again as long as that is safe and useful; an answer that is an error becomes one.
+    internal fun deliver(method: String, there: String, body: http.Body, more: [String: String], again: Again) fails KeycloakError -> http.Response {
+        let isFree = method == "GET" || (if let .always = again { true } else { false })
+        var headers = more
+        headers["User-Agent"] = "suraes-keycloak"
+        var chance = Rng()
+        var tried = 0
+        var waited = 0.0
+        loop {
+            let wait = Double(1 << tried.min(6)) * (0.25 + 0.25 * chance.next())
+            var problem = KeycloakError.answer("")
+            when self.http.send(method, there, body: body, headers: headers) {
+                ok(r) -> {
+                    if r.status < 300 {
+                        return r
+                    }
+                    if r.status < 400 {
+                        return err(.answer("the answer leads to \"{r.headers.get("location") ?? ""}\": is that the right address?"))
+                    }
+                    problem = errors.refused(r.status, r.text().ok() ?? "")
+                    // (429 and 503 are given before anything is done)
+                    let isEarly = r.status == 429 || r.status == 503
+                    if !(isEarly || (isFree && r.status >= 500)) || tried >= 5 {
+                        return err(problem)
+                    }
+                }
+                err(e) -> {
+                    problem = .connect(e.message())
+                    if !isFree || tried >= 5 {
+                        return err(problem)
+                    }
+                }
+            }
+            if waited + wait > self.patience {
+                return err(problem)
+            }
+            time.sleep(wait)
+            waited += wait
+            tried += 1
+        }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.http.closeIdle()
+    }
+}
+
+/// A token from an answer; it is renewed a little before it ends.
+fun passOf(v: js.Value, asked: Double) fails KeycloakError -> Pass {
+    let t = textAt(v, "access_token")
+    if t.isEmpty {
+        return err(.answer("the answer has no access_token"))
+    }
+    let life = Double(intAt(v, "expires_in"))
+    Pass(token: t, until: asked + life - (life / 4.0).min(20.0))
+}
+
+fun textOfError(e: KeycloakError) -> String = when e {
+    .server(_, reason) -> reason
+    _ -> ""
+}
+
+/// The scopes in a token of ours, which needs no check.
+fun scopesOf(token: String) -> [String] {
+    let p = jwt.peek(token).ok() ?? return []
+    textAt(js.decode[js.Value](p.payload).ok() ?? js.Value.null, "scope").split(" ")
+}
+
+internal fun parsed(r: http.Response) fails KeycloakError -> js.Value {
+    let text = r.text().mapErr { e -> KeycloakError.answer("the answer is no text: {e.message()}") }?
+    if text.trim().isEmpty {
+        return js.Value.null
+    }
+    js.decode[js.Value](text).mapErr { _ -> .answer("the answer is no JSON; it begins with \"{text[:text.count.min(60)]}\"") }
+}
+
+/// A name or an id as one part of a path.
+internal fun part(s: String) fails KeycloakError -> String {
+    if s.isEmpty || s == "." || s == ".." {
+        return err(.invalid("\"{s}\" is no name and no id"))
+    }
+    url.percentEncode(s)
+}
