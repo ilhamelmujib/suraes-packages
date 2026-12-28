@@ -1,0 +1,444 @@
+//! A database: queries, records as structs, and transactions.
+
+import std.json as js
+import std.random.{Rng}
+import std.record
+import std.task.{Mutex}
+import std.time
+import std.uuid
+import std.x509
+import pkg.websocket.{WebSocket}
+import cbor
+import errors.{SurrealError}
+import rows
+import values
+import values.{Id, Value}
+import wire
+import wire.{Link, Login}
+
+/// What all users of a connection share.
+internal class Core {
+    internal let url: String
+    internal let namespace: String
+    internal let database: String
+    internal let login: Login
+    internal let timeout: Double
+    internal let patience: Double
+    internal let roots: [x509.Cert]
+    let link: Mutex[Link?] = Mutex(nil)
+    let turn: Mutex[Int] = Mutex(0)
+    let isClosed: Mutex[Bool] = Mutex(false)
+
+    /// The connection, opened again if it broke.
+    internal fun open() fails SurrealError -> Link {
+        if let l = self.link.get() {
+            if l.isOpen() {
+                return l
+            }
+        }
+        // (one opens it, and the others wait for that one)
+        self.turn.with { inout _ -> self.reopened() }
+    }
+
+    fun reopened() fails SurrealError -> Link {
+        if self.isClosed.get() {
+            return err(.connect("the client is closed"))
+        }
+        if let l = self.link.get() {
+            if l.isOpen() {
+                return l
+            }
+        }
+        let until = time.steady() + self.patience
+        var chance = Rng()
+        var wait = 0.1
+        loop {
+            when self.dial() {
+                ok(s) -> {
+                    let l = wire.begun(s)
+                    self.link.with { inout x -> x = some(l) }
+                    return l
+                }
+                err(e) -> {
+                    // (a wrong password does not get better)
+                    if !e.isLost() || time.steady() + wait > until || self.isClosed.get() {
+                        return err(e)
+                    }
+                }
+            }
+            time.sleep(wait * (0.5 + 0.5 * chance.next()))
+            wait = (wait * 2.0).min(5.0)
+        }
+    }
+
+    internal fun dial() fails SurrealError -> WebSocket = wire.dial(self.url, self.namespace, self.database, self.login, self.timeout, self.roots)
+
+    internal fun close() {
+        self.isClosed.with { inout c -> c = true }
+        if let l = self.link.get() {
+            l.close()
+        }
+    }
+}
+
+/// The table that remembers what `once` has done.
+const DONE = "_suraes_once"
+
+/// Opens a database. One is enough for all tasks of a program; it goes over one connection, which is opened again when it breaks.
+///
+/// @param url `ws://localhost:8000`, or `wss://…` for one that is encrypted, as in SurrealDB Cloud
+/// @param login such as `.root(user: "root", password: "…")`
+/// @param timeout the most seconds that an answer may take
+/// @param patience how many seconds, at most, it tries to reach the server
+/// @param roots certificates to trust in place of the system's
+public fun connect(url: String, namespace: String, database: String, login: Login = .guest, timeout: Double = 60.0, patience: Double = 20.0, roots: [x509.Cert] = []) fails SurrealError -> Database {
+    var to = url.removeSuffix("/").replace("http://", "ws://").replace("https://", "wss://")
+    if !to.startsWith("ws://") && !to.startsWith("wss://") {
+        return err(.invalid("an address is ws://localhost:8000, not \"{url}\""))
+    }
+    if !to.endsWith("/rpc") {
+        to += "/rpc"
+    }
+    if namespace.isEmpty || database.isEmpty {
+        return err(.invalid("it needs a namespace and a database"))
+    }
+    let core = Core(url: to, namespace: namespace, database: database, login: login, timeout: timeout, patience: patience, roots: roots)
+    core.open()?
+    Database(core: core)
+}
+
+/// A database, or a transaction in it.
+public class Database {
+    internal let core: Core
+    /// The id of the transaction; "" for none.
+    let txn: String = ""
+    /// The connection that has the transaction.
+    let own: Link? = nil
+
+    // ---------- queries ----------
+
+    /// Runs a query, and gives its records as structs of yours with `@derive(Record)`. Of several statements, it gives what the last one gave.
+    ///
+    /// @param vars values for the `$names` in the query, which are never a part of its text
+    public fun query[T: record.Record](text: String, vars: [String: Value] = [:]) fails SurrealError -> [T] = rows.many(self.value(text, vars)?)
+
+    /// The first record; nil if there is none.
+    public fun first[T: record.Record](text: String, vars: [String: Value] = [:]) fails SurrealError -> T? {
+        let l: [T] = self.query(text, vars)?
+        l.first()
+    }
+
+    /// Runs a query, whatever it gives: `RETURN 1 + 1`, `SELECT VALUE name FROM person`.
+    public fun value(text: String, vars: [String: Value] = [:]) fails SurrealError -> Value {
+        let all = self.values(text, vars)?
+        for v in all.reversed() {
+            if let .none = v {
+                continue
+            }
+            return v
+        }
+        .none
+    }
+
+    /// What every statement of a query gave. If one failed, the error is that of the first that did.
+    public fun values(text: String, vars: [String: Value] = [:]) fails SurrealError -> [Value] {
+        let isFree = changesNothing(text)
+        let params = wire.list([.text(text), .map(vars)])
+        var chance = Rng()
+        var tried = 0
+        loop {
+            let r = self.ask("query", params, isFree)
+            let done = when r {
+                ok(v) -> results(v)
+                err(e) -> err(e)
+            }
+            when done {
+                ok(l) -> return l
+                err(e) -> {
+                    // (a single statement that met another one has done nothing)
+                    let isAlone = if let ok(v) = r { (v.asList() ?? []).count == 1 } else { false }
+                    if !e.isConflict() || !isAlone || !self.txn.isEmpty || tried >= 20 {
+                        return err(e)
+                    }
+                }
+            }
+            tried += 1
+            time.sleep(0.002 * Double(1 << tried.min(7)) * chance.next())
+        }
+    }
+
+    /// Goes through the records of one `SELECT` while the server still reads them, without holding all of them, until `body` returns false. It has a connection of its own; the server gives up when nobody takes more for 30 seconds.
+    public fun each[T: record.Record](text: String, vars: [String: Value] = [:], body: (T) -> Bool) fails SurrealError {
+        if !self.txn.isEmpty {
+            for x in self.query[T](text, vars)? {
+                if !body(x) {
+                    return
+                }
+            }
+            return
+        }
+        let s = self.core.dial()?
+        let r = streamed(s, text, vars, self.core.timeout, body)
+        s.abort()
+        when r {
+            ok(isDone) if isDone -> {}
+            err(e) -> return err(e)
+            // (a server before 3.3 cannot do that)
+            _ -> for x in self.query[T](text, vars)? {
+                if !body(x) {
+                    return
+                }
+            }
+        }
+    }
+
+    // ---------- records ----------
+
+    /// The record with this id; nil if there is none.
+    public fun get[T: record.Record](id: Id) fails SurrealError -> T? = self.first("SELECT * FROM $r", ["r": .id(id)])
+
+    /// Makes a record out of a struct with `@derive(Json)`, and gives its id: that of its field `id`, or a new one. A field that is `nil` is left out.
+    public fun create[T: Json](table: String, record: T) fails SurrealError -> Id {
+        let l = self.put("CREATE $t CONTENT $c RETURN VALUE id", ["t": .table(table)], js.encode(record), false)?
+        l.first() ?? return err(.decode("nothing was made"))
+    }
+
+    /// Makes many records at once, all of them or none, and gives their ids. `insert` for thousands: it sends them in one piece.
+    ///
+    /// @param isRelation for a table that holds relations: each has an `in` and an `out`
+    public fun insert[T: Json](table: String, records: [T], isRelation: Bool = false) fails SurrealError -> [Id] {
+        if records.isEmpty {
+            return []
+        }
+        self.put("INSERT {if isRelation { "RELATION " } else { "" }}INTO $t $c RETURN VALUE id", ["t": .table(table)], js.encode(records), false)
+    }
+
+    /// Keeps a struct as the record with this id, whether there was one or not. What was in it before is gone.
+    public fun save[T: Json](id: Id, record: T) fails SurrealError {
+        self.put("UPSERT $r CONTENT $c RETURN NONE", ["r": .id(id)], js.encode(record), true)?
+    }
+
+    /// Changes the fields of a record that a struct has, and leaves the others. A field that is `nil` is removed.
+    ///
+    /// @return whether there is such a record
+    public fun change[T: Json](id: Id, fields: T) fails SurrealError -> Bool = ok(!(self.put("UPDATE $r MERGE $c RETURN VALUE id", ["r": .id(id)], js.encode(fields), true)?).isEmpty)
+
+    /// Removes a record.
+    ///
+    /// @return whether there was one
+    public fun remove(id: Id) fails SurrealError -> Bool = ok(((self.value("DELETE $r RETURN VALUE $before.id", ["r": .id(id)])?).asList() ?? []).count > 0)
+
+    /// Says how two records belong together: `relate(ann, "wrote", book)`, for queries such as `$ann->wrote->book`.
+    public fun relate(from: Id, kind: String, to: Id) fails SurrealError -> Id = self.relateWith(from, kind, to, NoFields())
+
+    /// The same, with fields of its own.
+    public fun relateWith[T: Json](from: Id, kind: String, to: Id, record: T) fails SurrealError -> Id {
+        let l = self.put("RELATE $a->$k->$b CONTENT $c RETURN VALUE id", ["a": .id(from), "k": .table(kind), "b": .id(to)], js.encode(record), false)?
+        l.first() ?? return err(.decode("nothing was made"))
+    }
+
+    fun put(text: String, vars: [String: Value], record: String, isFree: Bool) fails SurrealError -> [Id] {
+        // (the struct goes from JSON straight into the message)
+        var p: [UInt8] = [0x82]
+        cbor.putText(&p, text)
+        p.append(UInt8(0xa0 + vars.count + 1))
+        for (k, v) in vars {
+            cbor.putText(&p, k)
+            cbor.put(&p, v)
+        }
+        cbor.putText(&p, "c")
+        cbor.putJson(&p, record)?
+        var chance = Rng()
+        var tried = 0
+        loop {
+            when results(self.ask("query", p, isFree)?) {
+                ok(l) -> return ((l.first() ?? .none).asList() ?? []).compactMap { it.asId() }
+                err(e) -> if !e.isConflict() || !self.txn.isEmpty || tried >= 20 {
+                    return err(e)
+                }
+            }
+            tried += 1
+            time.sleep(0.002 * Double(1 << tried.min(7)) * chance.next())
+        }
+    }
+
+    // ---------- transactions ----------
+
+    /// Runs `body` in a transaction: all that it does through `t` happens, or nothing. It runs again when another one changed the same records, or when the connection broke before the end; so it should do nothing else than work with `t`. An error in it undoes everything. SurrealDB 3 and later.
+    public fun transaction[T](body: (Database) fails SurrealError -> T) fails SurrealError -> T {
+        if !self.txn.isEmpty {
+            return err(.invalid("a transaction cannot begin inside another one"))
+        }
+        let until = time.steady() + self.core.patience
+        var chance = Rng()
+        var tried = 0
+        loop {
+            let l = self.core.open()?
+            var problem = SurrealError.connect("")
+            when l.ask("begin", wire.list([]), "", self.core.timeout) {
+                ok(id) -> {
+                    let t = Database(core: self.core, txn: id.toString(), own: some(l))
+                    when body(t) {
+                        ok(x) -> when l.ask("commit", wire.list([id]), "", self.core.timeout) {
+                            ok(_) -> return x
+                            // (when this answer is lost, nobody knows)
+                            err(e) -> {
+                                if !e.isConflict() {
+                                    return err(e)
+                                }
+                                problem = e
+                            }
+                        }
+                        err(e) -> {
+                            let _ = l.ask("cancel", wire.list([id]), "", 5.0)
+                            problem = e
+                        }
+                    }
+                }
+                err(e) -> problem = e
+            }
+            // (without a commit, nothing was done)
+            if !(problem.isConflict() || problem.isLost()) || time.steady() > until {
+                return err(problem)
+            }
+            time.sleep(0.002 * Double(1 << tried.min(8)) * chance.next())
+            tried += 1
+        }
+    }
+
+    /// Runs `body` in a transaction, and only the first time that it is asked to under this name: a lost answer, a second start of the program, or two of them at the same time change nothing more. It keeps the names in a table of its own, `_suraes_once`.
+    ///
+    /// @param name what this is, such as `order/1017`
+    /// @return whether it was done now; false if it was done before
+    public fun once(name: String, body: (Database) fails SurrealError -> ()) fails SurrealError -> Bool {
+        if name.isEmpty {
+            return err(.invalid("once needs a name"))
+        }
+        let me = uuid.v4().toString()
+        let key: [String: Value] = ["r": .id(values.id(DONE, name))]
+        var tried = 0
+        loop {
+            let r = self.transaction { t ->
+                let by = when t.value("SELECT VALUE by FROM $r", key) {
+                    ok(v) -> v.asList()?.first()?.toString() ?? ""
+                    // (the very first time, there is no such table)
+                    err(e) -> if e.kind() == "NotFound" { "" } else { return err(e) }
+                }
+                if !by.isEmpty {
+                    return ok(by == me)
+                }
+                t.values("CREATE $r SET by = $by, at = time::now() RETURN NONE", ["r": key["r"], "by": .text(me)])?
+                body(t)?
+                ok(true)
+            }
+            when r {
+                ok(isNow) -> return isNow
+                // (whether it was done stands in the table: look there)
+                err(e) -> if !e.isLost() || tried >= 5 {
+                    return err(e)
+                }
+            }
+            tried += 1
+        }
+    }
+
+    // ---------- the line ----------
+
+    fun ask(method: String, params: [UInt8], isFree: Bool) fails SurrealError -> Value {
+        if let l = self.own {
+            return l.ask(method, params, self.txn, self.core.timeout)
+        }
+        var tried = 0
+        loop {
+            let l = self.core.open()?
+            when l.ask(method, params, "", self.core.timeout) {
+                ok(v) -> return v
+                err(e) -> if !e.isLost() || !isFree || l.isOpen() || tried >= 3 {
+                    return err(e)
+                }
+            }
+            tried += 1
+        }
+    }
+
+    /// `surrealdb-4.0.2`
+    public fun version() fails SurrealError -> String = ok((self.ask("version", wire.list([]), true)?).toString())
+
+    /// Ends the connection.
+    public fun close() {
+        self.core.close()
+    }
+}
+
+@derive(Json)
+struct NoFields {}
+
+/// What each statement gave, or the error of the first that failed by itself.
+internal fun results(v: Value) fails SurrealError -> [Value] {
+    let l = v.asList() ?? return err(.decode("the answer is not of SurrealDB"))
+    var out: [Value] = []
+    var problem: SurrealError? = nil
+    for (i, r) in l.enumerate() {
+        if r.get("status").toString() != "ERR" {
+            out.append(r.get("result"))
+            continue
+        }
+        let why = r.get("result").toString()
+        let e = wire.refused(r, if l.count > 1 { "statement {i + 1}: {why}" } else { why })
+        // (the others were not done because of the one that failed)
+        if e.kind() != "NotExecuted" {
+            return err(e)
+        }
+        if problem == nil {
+            problem = e
+        }
+    }
+    if let e = problem { err(e) } else { ok(out) }
+}
+
+/// Reads the frames of a query.
+///
+/// @return false if the server cannot do that
+fun streamed[T: record.Record](s: WebSocket, text: String, vars: [String: Value], timeout: Double, body: (T) -> Bool) fails SurrealError -> Bool {
+    s.sendBytes(wire.call(2, "query_stream", wire.list([.text(text), .map(vars)]), "")).mapErr { e -> SurrealError.connect(e.message()) }?
+    loop {
+        let m = s.receive(timeout: timeout).mapErr { e -> SurrealError.connect(e.message()) }?
+        let some(.binary(b)) = m else { return err(.connect("the connection broke before the end")) }
+        var at = 0
+        let v = cbor.read(b, &at)?
+        if v.get("error").get("kind").toString() == "NotFound" {
+            return false
+        }
+        let r = wire.answered(v)?
+        when r.get("stream").toString() {
+            "rows" -> for x in r.get("values").asList() ?? [] {
+                if !body(rows.one(x)?) {
+                    return true
+                }
+            }
+            "value" -> if !body(rows.one(r.get("value"))?) {
+                return true
+            }
+            "finished" | "end" -> {
+                let e = r.get("error")
+                if !e.isNone() {
+                    return err(wire.refused(e, if e.get("message").isNone() { e.toString() } else { e.get("message").toString() }))
+                }
+                if r.get("stream").toString() == "end" {
+                    return true
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+/// Whether a query surely only reads, so that it may be sent again.
+internal fun changesNothing(text: String) -> Bool {
+    let t = text.trim().removeSuffix(";").lowercased()
+    if t.contains(";") || !(t.startsWith("select") || t.startsWith("return")) {
+        return false
+    }
+    // (inside of brackets, anything may stand; and a function may do anything)
+    !["create", "update", "upsert", "delete", "insert", "relate", "define", "remove", "alter", "fn::", "http::", "sequence::", "eval", "ext::", "mod::", "file::"].any { t.contains(it) }
+}

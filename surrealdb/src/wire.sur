@@ -1,0 +1,244 @@
+//! The line to a server: calls and answers with numbers, and what live queries tell in between.
+
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.x509
+import pkg.websocket as ws
+import pkg.websocket.{WebSocket}
+import cbor
+import errors.{SurrealError}
+import values.{Value}
+
+/// Who this is.
+public enum Login {
+    /// Nobody: what guests may do.
+    guest
+    /// A user of the whole server.
+    root(user: String, password: String)
+    /// A user of one namespace.
+    namespace(user: String, password: String)
+    /// A user of one database.
+    database(user: String, password: String)
+    /// A person who is a record of the database, by an access of the type `RECORD`, with what its `SIGNIN` asks for.
+    person(access: String, [String: Value])
+    /// A token that somebody else made.
+    token(String)
+}
+
+/// What a live query told, until somebody reads it.
+internal class Inbox {
+    internal let notes: Mutex[[Value]] = Mutex([])
+    internal let bell: Channel[Bool] = Channel(capacity: 1)
+    /// Whether there were too many, so that some are missing.
+    internal let isFull: Atomic[Bool] = Atomic(false)
+
+    internal fun put(v: Value) {
+        self.notes.with { inout n ->
+            if n.count < 100000 { n.append(v) } else { self.isFull.store(true) }
+        }
+        let _ = self.bell.trySend(true)
+    }
+
+    internal fun takeAll() -> [Value] = self.notes.with { inout n ->
+        let all = n
+        n = []
+        all
+    }
+}
+
+/// One connection.
+internal class Link {
+    let socket: WebSocket
+    let last: Atomic[Int] = Atomic(100)
+    let waiting: Mutex[[Int: Channel[Value]]] = Mutex([:])
+    let inboxes: Mutex[[String: Inbox]] = Mutex([:])
+    let isOver: Atomic[Bool] = Atomic(false)
+    let ended: Channel[Bool] = Channel(capacity: 1)
+
+    internal fun isOpen() -> Bool = !self.isOver.load()
+
+    /// Asks, and waits for the answer. An error `.connect` leaves open whether it was done.
+    internal fun ask(method: String, params: [UInt8], txn: String, timeout: Double) fails SurrealError -> Value {
+        let id = self.last.add(1) + 1
+        let c = Channel[Value](capacity: 1)
+        self.waiting.with { inout w -> w[id] = c }
+        defer {
+            self.waiting.with { inout w ->
+                let _ = w.remove(id)
+            }
+        }
+        if self.isOver.load() {
+            return err(.connect("the connection is closed"))
+        }
+        if let err(e) = self.socket.sendBytes(call(id, method, params, txn)) {
+            return err(.connect(e.message()))
+        }
+        when c.receive(timeout: timeout) {
+            some(v) -> answered(v)
+            nil -> err(.connect(if self.isOver.load() { "the connection broke before the answer came" } else { "no answer in {timeout:.0} s" }))
+        }
+    }
+
+    /// The place for what a live query tells. It may have told something already.
+    internal fun inbox(live: String) -> Inbox = self.inboxes.with { inout m ->
+        if let i = m.get(live) {
+            i
+        } else {
+            let i = Inbox()
+            m[live] = i
+            i
+        }
+    }
+
+    internal fun forget(live: String) {
+        self.inboxes.with { inout m ->
+            let _ = m.remove(live)
+        }
+    }
+
+    fun heard(v: Value) {
+        if let .int(id) = v.get("id") {
+            let c: Channel[Value]? = self.waiting.with { w -> w.get(id) }
+            if let c = c {
+                let _ = c.trySend(v)
+            }
+            return
+        }
+        let r = v.get("result")
+        let live = r.get("id")
+        if let .uuid(u) = live {
+            self.inbox(u).put(r)
+        }
+    }
+
+    /// Reads until the end, in a task of its own.
+    fun begin() {
+        let me = self
+        task.spawnDetached {
+            while let ok(m) = me.socket.receive() {
+                when m {
+                    .binary(b) -> {
+                        var at = 0
+                        let v = cbor.read(b, &at).ok() ?? break
+                        me.heard(v)
+                    }
+                    nil -> break
+                    _ -> {}
+                }
+            }
+            me.isOver.store(true)
+            me.socket.abort()
+            for c in me.waiting.with { w -> w.values().toList() } {
+                c.close()
+            }
+            for i in me.inboxes.with { m -> m.values().toList() } {
+                i.bell.close()
+            }
+            let _ = me.ended.trySend(true)
+        }
+    }
+
+    internal fun close() {
+        if !self.isOver.load() {
+            let _ = self.socket.close(wait: 1.0)
+        }
+        let _ = self.ended.receive(timeout: 2.0)
+    }
+
+    /// Drops a connection that says nothing any more.
+    internal fun abort() {
+        self.isOver.store(true)
+        self.socket.abort()
+    }
+}
+
+internal fun begun(s: WebSocket) -> Link {
+    let l = Link(socket: s)
+    l.begin()
+    l
+}
+
+/// A call as bytes.
+internal fun call(id: Int, method: String, params: [UInt8], txn: String) -> [UInt8] {
+    var out: [UInt8] = []
+    out.append(if txn.isEmpty { 0xa3 } else { 0xa4 })
+    cbor.putText(&out, "id")
+    cbor.put(&out, .int(id))
+    cbor.putText(&out, "method")
+    cbor.putText(&out, method)
+    if !txn.isEmpty {
+        cbor.putText(&out, "txn")
+        cbor.put(&out, .uuid(txn))
+    }
+    cbor.putText(&out, "params")
+    out.addAll(params)
+    out
+}
+
+/// The parameters of a call.
+internal fun list(l: [Value]) -> [UInt8] {
+    var out: [UInt8] = []
+    cbor.put(&out, .list(l))
+    out
+}
+
+/// The result, or the error, of an answer.
+internal fun answered(v: Value) fails SurrealError -> Value {
+    let e = v.get("error")
+    if e.isNone() { ok(v.get("result")) } else { err(refused(e, e.get("message").toString())) }
+}
+
+/// The kind of an error is the most exact one that SurrealDB gives.
+internal fun refused(e: Value, reason: String) -> SurrealError {
+    let deep = e.get("details.kind").toString()
+    let kind = if ["TransactionConflict", "NotExecuted"].contains(deep) { deep } else { e.get("kind").toString() }
+    let why = reason.removePrefix("There was a problem with the key-value store: ")
+    if reason.contains("can be retried") { .server(kind: "TransactionConflict", reason: why) } else { .server(kind: kind, reason: why) }
+}
+
+/// Asks before anybody else uses the connection.
+internal fun first(s: WebSocket, method: String, params: [Value], timeout: Double) fails SurrealError -> Value {
+    s.sendBytes(call(1, method, list(params), "")).mapErr { e -> SurrealError.connect(e.message()) }?
+    let m = s.receive(timeout: timeout).mapErr { e -> SurrealError.connect(e.message()) }?
+    if let some(.binary(b)) = m {
+        var at = 0
+        return answered(cbor.read(b, &at)?)
+    }
+    err(.connect("the server does not answer as SurrealDB does"))
+}
+
+/// Opens a connection and logs in.
+internal fun dial(url: String, namespace: String, database: String, login: Login, timeout: Double, roots: [x509.Cert]) fails SurrealError -> WebSocket {
+    let s = ws.connect(url, protocols: ["cbor"], timeout: timeout.min(20.0), maxMessage: 1 << 30, tlsRoots: roots).mapErr { e -> SurrealError.connect("{url}: {e.message()}") }?
+    if let err(e) = greeted(s, namespace, database, login, timeout) {
+        s.abort()
+        return err(e)
+    }
+    s
+}
+
+fun greeted(s: WebSocket, namespace: String, database: String, login: Login, timeout: Double) fails SurrealError {
+    if s.subprotocol != "cbor" {
+        return err(.connect("the server does not speak CBOR; is this SurrealDB?"))
+    }
+    let (ns, db): (Value, Value) = (.text(namespace), .text(database))
+    let who: [String: Value]? = when login {
+        .guest | .token(_) -> nil
+        .root(user, password) -> ["user": .text(user), "pass": .text(password)]
+        .namespace(user, password) -> ["NS": ns, "user": .text(user), "pass": .text(password)]
+        .database(user, password) -> ["NS": ns, "DB": db, "user": .text(user), "pass": .text(password)]
+        .person(access, more) -> {
+            var m: [String: Value] = ["NS": ns, "DB": db, "AC": .text(access)]
+            for (k, v) in more {
+                m[k] = v
+            }
+            some(m)
+        }
+    }
+    if let w = who {
+        first(s, "signin", [.map(w)], timeout)?
+    } else if let .token(t) = login {
+        first(s, "authenticate", [.text(t)], timeout)?
+    }
+    first(s, "use", [ns, db], timeout)?
+}

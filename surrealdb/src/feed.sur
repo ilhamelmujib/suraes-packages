@@ -1,0 +1,151 @@
+//! Live queries: what changes, as it changes.
+
+import std.collections.{Deque}
+import std.record
+import std.task.{Atomic, Mutex}
+import std.time
+import client
+import client.{Core, Database}
+import errors.{SurrealError}
+import rows
+import values
+import values.{Id, Value}
+import wire
+import wire.{Inbox, Link}
+
+/// What happened.
+public enum Kind {
+    created
+    updated
+    /// The record is as it was before.
+    deleted
+    /// The connection was away for a moment, and changes may be missing: read again what you show. It comes without a record.
+    gap
+}
+
+/// A change that a live query told.
+public struct Change {
+    public kind: Kind
+    /// Which record; nil for a `.gap`.
+    public id: Id?
+    /// What the query says of it.
+    public value: Value
+
+    /// The record as a struct of yours.
+    public fun record[T: record.Record]() fails SurrealError -> T = rows.one(self.value)
+}
+
+struct Place {
+    link: Link
+    live: String
+    inbox: Inbox
+}
+
+/// A live query. One task reads it.
+public class Feed {
+    let core: Core
+    let text: String
+    let vars: [String: Value]
+    let place: Mutex[Place?] = Mutex(nil)
+    let ready: Mutex[Deque[Change]] = Mutex(Deque())
+    let isClosed: Atomic[Bool] = Atomic(false)
+
+    /// The next change; nil when none came in `timeout` seconds, or after `close`. After a broken connection it begins again by itself, and says so with a `.gap`.
+    ///
+    /// @param timeout seconds; below 0 for no limit
+    public fun next(timeout: Double = -1.0) fails SurrealError -> Change? {
+        let until = time.steady() + timeout
+        loop {
+            let c: Change? = self.ready.with { inout r -> r.popFront() }
+            if c != nil {
+                return c
+            }
+            if self.isClosed.load() {
+                return nil
+            }
+            let now = self.place.get()
+            if now == nil {
+                self.begin()?
+                return some(Change(kind: .gap, id: nil, value: .none))
+            }
+            let p = now.unwrap()
+            let left = if timeout < 0.0 { 20.0 } else { until - time.steady() }
+            if left <= 0.0 {
+                return nil
+            }
+            let bell = p.inbox.bell.receive(timeout: left.min(20.0))
+            for n in p.inbox.takeAll() {
+                if let c = changeOf(n) {
+                    self.add(c)
+                } else {
+                    // (somebody ended it at the server)
+                    self.leave()
+                }
+            }
+            if p.inbox.isFull.load() {
+                p.inbox.isFull.store(false)
+                self.add(Change(kind: .gap, id: nil, value: .none))
+            }
+            if !p.link.isOpen() {
+                self.leave()
+            } else if bell == nil && left >= 20.0 {
+                // quiet for long: is anybody there?
+                if let err(e) = p.link.ask("ping", wire.list([]), "", 10.0) {
+                    if e.isLost() {
+                        p.link.abort()
+                        self.leave()
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun begin() fails SurrealError {
+        let l = self.core.open()?
+        let r = l.ask("query", wire.list([.text(self.text), .map(self.vars)]), "", self.core.timeout)?
+        for v in client.results(r)? {
+            if let .uuid(u) = v {
+                self.place.with { inout p -> p = some(Place(link: l, live: u, inbox: l.inbox(u))) }
+                return
+            }
+        }
+        err(.invalid("this is no live query: it begins with LIVE SELECT"))
+    }
+
+    fun add(c: Change) {
+        self.ready.with { inout r -> r.pushBack(c) }
+    }
+
+    fun leave() {
+        self.place.with { inout p -> p = nil }
+    }
+
+    /// Ends it.
+    public fun close() {
+        self.isClosed.store(true)
+        if let p = self.place.get() {
+            let _ = p.link.ask("kill", wire.list([.uuid(p.live)]), "", 5.0)
+            p.link.forget(p.live)
+            self.leave()
+        }
+    }
+}
+
+fun changeOf(v: Value) -> Change? {
+    let kind = when v.get("action").toString() {
+        "CREATE" -> Kind.created
+        "UPDATE" -> Kind.updated
+        "DELETE" -> Kind.deleted
+        _ -> return nil
+    }
+    some(Change(kind: kind, id: v.get("record").asId() ?? v.get("result.id").asId(), value: v.get("result")))
+}
+
+extension Database {
+    /// Tells every change from now on: `live("LIVE SELECT * FROM person WHERE age > $n", ["n": .int(17)])`.
+    public fun live(text: String, vars: [String: Value] = [:]) fails SurrealError -> Feed {
+        let f = Feed(core: self.core, text: text, vars: vars)
+        f.begin()?
+        f
+    }
+}
