@@ -1,0 +1,1079 @@
+//! Receiving.
+
+import std.crypto
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import core
+import core.{Core}
+import crc.{crc32c}
+import errors
+import errors.{PulsarError}
+import message
+import message.{Id, Message}
+import pack
+import pb
+import pb.{Msg, get32, parse}
+import producer
+import wire
+import wire.{Frame, Link}
+
+/// How the consumers of one subscription share its messages.
+public enum Kind {
+    /// Each message goes to any one of them. A slow or a failed message holds nothing up, and there is no order.
+    shared
+    /// Messages with the same key go to the same one, in their order.
+    byKey
+    /// One of them gets everything in order. When it goes away, the next one takes over.
+    failover
+    /// There may be only one, which gets everything in order.
+    exclusive
+
+    internal fun number() -> Int = when self {
+        .exclusive -> 0
+        .shared -> 1
+        .failover -> 2
+        .byKey -> 3
+    }
+
+    fun isDivided() -> Bool = when self {
+        .shared | .byKey -> true
+        _ -> false
+    }
+}
+
+/// Where to begin.
+public enum Start {
+    earliest
+    /// Only what comes from now on.
+    latest
+    /// Behind this message.
+    after(Id)
+    /// With what was sent at this time or later, in seconds since 1970.
+    since(Double)
+}
+
+internal struct Options {
+    internal subscription: String
+    internal kind: Kind
+    /// Messages that wait here.
+    internal queue: Int
+    internal name: String
+    internal isCompacted: Bool
+    /// A reader leaves no trace in Pulsar.
+    internal isReader: Bool
+}
+
+struct Note {
+    m: Message?
+    fault: PulsarError? = nil
+}
+
+/// The place of an entry, which has one message or several that were sent together.
+struct Spot {
+    ledger: Int
+    entry: Int
+}
+
+const FREE: Int = 0
+/// It waits here to be taken.
+const HERE: Int = 1
+/// Somebody works on it.
+const HELD: Int = 2
+const DONE: Int = 3
+
+struct Entry {
+    /// What each message of it is up to.
+    parts: [Int]
+    /// How many of them are not done.
+    left: Int = 0
+    isStale: Bool = false
+}
+
+struct Later {
+    at: Double
+    m: Message
+    /// Whether the broker gives it out again; else it waits here.
+    isRemote: Bool
+}
+
+/// A large message that comes in pieces.
+struct Pieces {
+    next: Int = 0
+    data: [UInt8] = []
+    spots: [Spot] = []
+}
+
+struct State {
+    link: Link? = nil
+    id: Int = 0
+    epoch: Int = 0
+    /// Messages that were taken since the broker was last told that there is room.
+    taken: Int = 0
+    entries: [Spot: Entry] = [:]
+    /// Entries that are done, and that Pulsar does not know of yet.
+    acks: [Spot] = []
+    /// Those that it was told, by the number of the question, until it says that it has them.
+    unsure: [Int: [Spot]] = [:]
+    later: [Later] = []
+    pieces: [String: Pieces] = [:]
+    /// All entries of a message that came in pieces, by the last one.
+    whole: [Spot: [Spot]] = [:]
+    /// Messages up to this one are passed over.
+    after: Id? = nil
+    isRewound: Bool = false
+    /// What was done in the last minute or so, in two halves. Pulsar writes that down only every ten seconds, and has forgotten the newest when it crashes.
+    recent: Set[Spot] = Set()
+    older: Set[Spot] = Set()
+    turnedAt: Double = 0.0
+
+    mutating fun remember(spot: Spot) {
+        let now = time.steady()
+        if now - self.turnedAt > 30.0 || self.recent.count >= 100000 {
+            self.older = self.recent
+            self.recent = Set()
+            self.turnedAt = now
+        }
+        self.recent.insert(spot)
+    }
+}
+
+/// The receiver for one part of a topic.
+class Lane {
+    let core: Core
+    let options: Options
+    let topic: String
+    let partition: Int
+    let at: Int
+    let start: Mutex[Start]
+    let queue: Int
+    let inbox: Channel[Note]
+    let state: Mutex[State] = Mutex(State())
+    let bell: Channel[Bool] = Channel(capacity: 1)
+    let isOver: Atomic[Bool] = Atomic(false)
+
+    fun attach() fails PulsarError -> Channel[Frame] {
+        let link = self.core.find(self.topic)?
+        let id = link.next()
+        let ear = link.listen(id)
+        let r = self.join(link, id, ear)
+        if r.isErr() {
+            link.forget(id)
+        }
+        r?
+        ok(ear)
+    }
+
+    fun join(link: Link, id: Int, ear: Channel[Frame]) fails PulsarError {
+        let o = self.options
+        let start = self.start.get()
+        link.ask(4, self.core.timeout) { q ->
+            var b: [UInt8] = []
+            pb.put(&b, 1, self.topic.bytes())
+            pb.put(&b, 2, o.subscription.bytes())
+            pb.putNum(&b, 3, o.kind.number())
+            pb.putNum(&b, 4, id)
+            pb.putNum(&b, 5, q)
+            if !o.name.isEmpty {
+                pb.put(&b, 6, o.name.bytes())
+            }
+            if o.isReader {
+                pb.putNum(&b, 8, 0)
+                pb.put(&b, 9, bytesOf(start))
+            }
+            if o.isCompacted {
+                pb.putNum(&b, 11, 1)
+            }
+            pb.putNum(&b, 13, if let .earliest = start { 1 } else { 0 })
+            if let .since(t) = start {
+                if o.isReader {
+                    pb.putNum(&b, 16, Int(time.now() - t + 0.999).max(1))
+                }
+            }
+            b
+        }?
+        // First what was done before the connection broke. Pulsar gives out nothing until there is room, so it does not come again.
+        let acks = self.state.with { inout s ->
+            var l = s.acks
+            for (_, x) in s.unsure {
+                l.addAll(x)
+            }
+            s.acks = l
+            s.unsure = [:]
+            l
+        }
+        if !acks.isEmpty && !o.isReader {
+            let q = link.next()
+            link.write(ackOf(id, q, acks))
+            let until = time.steady() + self.core.timeout
+            loop {
+                let f = ear.receive(timeout: until - time.steady()) ?? return err(.connect("no answer to what was done before"))
+                if f.kind == 38 && f.body.int(6) == q {
+                    break
+                }
+                if f.kind == 16 {
+                    return err(.connect("the broker gives the topic away"))
+                }
+            }
+            self.state.with { inout s -> s.acks = s.acks[acks.count:] }
+        }
+        self.state.with { inout s ->
+            s.link = link
+            s.id = id
+            s.taken = 0
+            if let .after(at) = start {
+                // (the broker begins with the whole entry)
+                s.after = some(at)
+            }
+            link.write(room(id, self.queue))
+        }
+        let _ = self.bell.trySend(true)
+    }
+
+    /// @param isSent whether the broker said so, as after a rewind by somebody else: then what is done may come again
+    fun leave(isSent: Bool) {
+        self.state.with { inout s ->
+            if let l = s.link {
+                l.forget(s.id)
+            }
+            s.link = nil
+            s.epoch += 1
+            s.pieces = [:]
+            if isSent || s.isRewound {
+                s.recent = Set()
+                s.older = Set()
+            }
+            if s.isRewound || self.options.isReader {
+                s.isRewound = false
+                s.entries = [:]
+                s.acks = []
+                s.unsure = [:]
+                s.later = []
+                s.whole = [:]
+                return
+            }
+            // What waits here comes again. What somebody works on, or has done, is remembered.
+            var kept: [Spot: Entry] = [:]
+            for (k, e) in s.entries {
+                let parts = [if p == HERE { FREE } else { p } for p in e.parts]
+                let isHeld = parts.contains(HELD)
+                if isHeld || (parts.contains(DONE) && !e.isStale) {
+                    kept[k] = Entry(parts: parts, left: e.left, isStale: !isHeld)
+                }
+            }
+            s.entries = kept
+        }
+    }
+
+    fun keep(first: Channel[Frame]) {
+        var ear = first
+        loop {
+            var isSent = false
+            while let f = ear.receive() {
+                if !self.hear(f) {
+                    isSent = true
+                    break
+                }
+            }
+            self.leave(isSent)
+            let since = time.steady()
+            var isTold = false
+            var pause = 0.05
+            loop {
+                if self.isOver.load() {
+                    return
+                }
+                when self.attach() {
+                    ok(e) -> {
+                        if self.isOver.load() {
+                            self.part()
+                            return
+                        }
+                        ear = e
+                        break
+                    }
+                    err(.closed) -> {
+                        self.isOver.store(true)
+                        self.inbox.close()
+                        self.bell.close()
+                        return
+                    }
+                    err(e) -> {
+                        if !isTold && (!e.isPassing() || time.steady() - since > self.core.patience) {
+                            isTold = true
+                            let _ = self.inbox.trySend(Note(m: nil, fault: some(e)))
+                        }
+                        if !self.isOver.load() {
+                            time.sleep(pause)
+                        }
+                        pause = (pause * 2.0).min(3.0)
+                    }
+                }
+            }
+        }
+    }
+
+    fun hear(f: Frame) -> Bool {
+        when f.kind {
+            9 -> self.arrive(f)
+            38 -> self.state.with { inout s ->
+                let _ = s.unsure.remove(f.body.int(6))
+            }
+            _ -> {
+                return false
+            }
+        }
+        true
+    }
+
+    fun fault(id: Id, why: String) {
+        let _ = self.inbox.trySend(Note(m: nil, fault: some(.answer("message {id.text()} of {self.topic}: {why}"))))
+        self.state.with { inout s -> self.took(&s, 1) }
+    }
+
+    /// There is room for `n` more.
+    fun took(inout s: State, n: Int) {
+        s.taken += n
+        if s.taken * 2 >= self.queue {
+            if let l = s.link {
+                l.write(room(s.id, s.taken))
+            }
+            s.taken = 0
+        }
+    }
+
+    fun arrive(f: Frame) {
+        let id = message.idOf(f.body.sub(2), self.partition)
+        let b = f.data
+        var p = f.from
+        // what the broker adds
+        if b.count >= p + 6 && b[p] == 0x0e && b[p + 1] == 0x02 {
+            p += 6 + get32(b, p + 2)
+        }
+        if b.count >= p + 6 && b[p] == 0x0e && b[p + 1] == 0x01 {
+            if crc32c(b, p + 6, b.count) != get32(b, p + 2) {
+                self.fault(id, "the checksum is wrong")
+                return
+            }
+            p += 6
+        }
+        if b.count < p + 4 {
+            self.fault(id, "it is cut off")
+            return
+        }
+        let size = get32(b, p)
+        let read = parse(b, p + 4, p + 4 + size)
+        if read == nil {
+            self.fault(id, "its head is broken")
+            return
+        }
+        let m = read ?? Msg()
+        if m.has(20) {
+            // (a note of Pulsar to itself)
+            self.state.with { inout s ->
+                s.acks.append(Spot(ledger: id.ledger, entry: id.entry))
+                self.took(&s, 1)
+            }
+            let _ = self.bell.trySend(true)
+            return
+        }
+        if m.has(13) {
+            self.fault(id, "it is encrypted, and this package cannot open that")
+            return
+        }
+        var data = b[p + 4 + size:]
+        let spot = Spot(ledger: id.ledger, entry: id.entry)
+        let isOld = self.state.with { inout s ->
+            if !s.recent.contains(spot) && !s.older.contains(spot) {
+                return false
+            }
+            s.acks.append(spot)
+            self.took(&s, m.int(11, or: 1).max(1))
+            true
+        }
+        if isOld {
+            let _ = self.bell.trySend(true)
+            return
+        }
+        if m.int(27) > 1 {
+            data = self.piece(spot, m, data) ?? return
+        }
+        let open = pack.unpack(m.int(8), data, m.int(9))
+        if open == nil {
+            self.fault(id, "it cannot be unpacked")
+            return
+        }
+        data = open ?? []
+        let base = Message(topic: core.trunk(self.topic, self.partition), sentAt: Double(m.int(3)) / 1000.0, producer: m.text(1), attempt: f.body.int(3) + 1, lane: self.at)
+        var l: [Message] = []
+        var count = 1
+        if m.has(11) {
+            count = m.int(11).max(1)
+            let gone = m.ints(31)
+            let left = f.body.ints(4)
+            var i = 0
+            for k in 0..<count {
+                let n = if i + 4 <= data.count { get32(data, i) } else { -1 }
+                let one = if n < 0 { nil } else { parse(data, i + 4, i + 4 + n) }
+                if one == nil {
+                    self.fault(id, "the messages in it are broken")
+                    return
+                }
+                let h = one ?? Msg()
+                let from = i + 4 + n
+                let to = from + h.int(3)
+                if to > data.count || to < from {
+                    self.fault(id, "the messages in it are broken")
+                    return
+                }
+                i = to
+                // (compaction took it away, or it was done before)
+                let isDone = !left.isEmpty && (k / 64 >= left.count || (left[k / 64] >> (k % 64)) & 1 == 0)
+                if h.int(4) == 1 || gone.contains(k) || isDone {
+                    continue
+                }
+                var x = base
+                x.data = data[from:to]
+                x.key = h.text(2)
+                x.properties = message.properties(h.each(1))
+                x.happenedAt = Double(h.int(5)) / 1000.0
+                x.number = h.int(8, or: m.int(2) + k)
+                x.isRemoval = h.int(9) == 1
+                x.id = Id(ledger: id.ledger, entry: id.entry, partition: self.partition, index: k)
+                x.part = k
+                l.append(x)
+            }
+        } else {
+            var x = base
+            x.data = data
+            x.key = m.text(6)
+            x.properties = message.properties(m.each(4))
+            x.happenedAt = Double(m.int(12)) / 1000.0
+            x.number = m.int(2)
+            x.isRemoval = m.int(25) == 1
+            x.id = Id(ledger: id.ledger, entry: id.entry, partition: self.partition)
+            l.append(x)
+        }
+        let isDone = self.state.with { inout s ->
+            var e = s.entries.get(spot) ?? Entry(parts: [DONE for _ in 0..<count])
+            let isNew = !s.entries.containsKey(spot)
+            e.isStale = false
+            var fresh = 0
+            for x in l {
+                let state = if isNew { FREE } else { e.parts[x.part] }
+                if state != FREE {
+                    continue
+                }
+                if let a = s.after {
+                    if x.id.isUpTo(a) {
+                        e.parts[x.part] = DONE
+                        continue
+                    }
+                }
+                e.parts[x.part] = HERE
+                fresh += 1
+                var y = x
+                y.epoch = s.epoch
+                let _ = self.inbox.trySend(Note(m: some(y)))
+            }
+            if fresh < count {
+                self.took(&s, count - fresh)
+            }
+            e.left = e.parts.filter { it != DONE }.count
+            if e.left == 0 {
+                self.done(&s, spot)
+                true
+            } else {
+                s.entries[spot] = e
+                false
+            }
+        }
+        if isDone {
+            let _ = self.bell.trySend(true)
+        }
+    }
+
+    /// Adds a piece of a large message; all of it when that was the last one.
+    fun piece(spot: Spot, m: Msg, data: [UInt8]) -> [UInt8]? = self.state.with { inout s ->
+        let key = m.text(26)
+        let no = m.int(29)
+        var p = if no == 0 { Pieces() } else { s.pieces.get(key) ?? Pieces(next: -1) }
+        if no < p.next {
+            // (sent twice)
+            s.acks.append(spot)
+            self.took(&s, 1)
+            return nil
+        }
+        if no != p.next || p.data.count + data.count > 1 << 30 {
+            // The beginning is missing. It stays undone, and comes again.
+            let _ = s.pieces.remove(key)
+            self.took(&s, 1)
+            return nil
+        }
+        p.next += 1
+        p.data.addAll(data)
+        p.spots.append(spot)
+        if p.next < m.int(27) {
+            s.pieces[key] = p
+            self.took(&s, 1)
+            return nil
+        }
+        let _ = s.pieces.remove(key)
+        s.whole[spot] = p.spots
+        some(p.data)
+    }
+
+    fun done(inout s: State, spot: Spot) {
+        let _ = s.entries.remove(spot)
+        for x in s.whole.remove(spot) ?? [spot] {
+            s.acks.append(x)
+            if !self.options.isReader {
+                s.remember(x)
+            }
+        }
+    }
+
+    /// Whether this message may be given out: not when the connection broke since it came, as it comes again then.
+    fun take(m: Message) -> Bool = self.state.with { inout s ->
+        let spot = Spot(ledger: m.id.ledger, entry: m.id.entry)
+        if m.epoch != s.epoch || !s.entries.containsKey(spot) {
+            return false
+        }
+        var e = s.entries.remove(spot) ?? return false
+        e.parts[m.part] = HELD
+        s.entries[spot] = e
+        if self.options.isReader {
+            s.after = some(m.id)
+            self.start.with { inout x -> x = .after(m.id) }
+        }
+        self.took(&s, 1)
+        true
+    }
+
+    fun finish(m: Message) {
+        let isDone = self.state.with { inout s ->
+            let spot = Spot(ledger: m.id.ledger, entry: m.id.entry)
+            // (taken out, so that it changes in place)
+            var e = s.entries.remove(spot) ?? return false
+            if e.parts[m.part] != HELD {
+                s.entries[spot] = e
+                return false
+            }
+            e.parts[m.part] = DONE
+            e.left -= 1
+            if e.left == 0 {
+                self.done(&s, spot)
+                return true
+            }
+            s.entries[spot] = e
+            false
+        }
+        if isDone {
+            let _ = self.bell.trySend(true)
+        }
+    }
+
+    fun again(m: Message, after: Double) {
+        self.state.with { inout s ->
+            let e = s.entries.get(Spot(ledger: m.id.ledger, entry: m.id.entry)) ?? return
+            if e.parts[m.part] == HELD {
+                // The broker can only give out again all that was sent together, with what is done of it.
+                s.later.append(Later(at: time.steady() + after, m: m, isRemote: self.options.kind.isDivided() && e.parts.count == 1))
+            }
+        }
+        let _ = self.bell.trySend(true)
+    }
+
+    /// Tells the broker what is done, and gives out again what is due.
+    fun tend() {
+        loop {
+            let next = self.state.with { s -> s.later.map { it.at }.min() }
+            let _ = self.bell.receive(timeout: next.map { ((it - time.steady()).max(0.001)).min(60.0) } ?? -1.0)
+            if self.isOver.load() {
+                return
+            }
+            if self.state.with { s -> !s.acks.isEmpty && s.acks.count < 500 } {
+                // more may follow at once
+                time.sleep(0.01)
+            }
+            self.tell()
+            self.state.with { inout s ->
+                let now = time.steady()
+                let due = s.later.filter { it.at <= now }
+                if due.isEmpty {
+                    return
+                }
+                s.later = s.later.filter { it.at > now }
+                var ids: [Spot] = []
+                for d in due {
+                    let spot = Spot(ledger: d.m.id.ledger, entry: d.m.id.entry)
+                    var e = s.entries.get(spot) ?? continue
+                    if d.isRemote || s.link == nil {
+                        // (without a connection everything comes again)
+                        e.parts[d.m.part] = FREE
+                        if e.parts.contains(DONE) || e.parts.contains(HELD) {
+                            s.entries[spot] = e
+                        } else {
+                            let _ = s.entries.remove(spot)
+                        }
+                        ids.addAll(s.whole.remove(spot) ?? [spot])
+                    } else {
+                        e.parts[d.m.part] = HERE
+                        s.entries[spot] = e
+                        var m = d.m
+                        m.attempt += 1
+                        m.epoch = s.epoch
+                        // (it takes no room of the broker)
+                        s.taken -= 1
+                        let _ = self.inbox.trySend(Note(m: some(m)))
+                    }
+                }
+                if let l = s.link {
+                    if !ids.isEmpty {
+                        var b: [UInt8] = []
+                        pb.putNum(&b, 1, s.id)
+                        for i in ids {
+                            pb.put(&b, 2, placeOf(i))
+                        }
+                        l.write(wire.command(20, b))
+                    }
+                }
+            }
+        }
+    }
+
+    fun tell() {
+        self.state.with { inout s ->
+            let l = s.link ?? return
+            while !s.acks.isEmpty {
+                let some = s.acks[:s.acks.count.min(1000)]
+                s.acks = s.acks[some.count:]
+                let q = l.next()
+                s.unsure[q] = some
+                l.write(ackOf(s.id, q, some))
+            }
+        }
+    }
+
+    /// Asks something about this consumer.
+    fun ask(kind: Int, more: [UInt8]) fails PulsarError -> Msg {
+        let place = self.state.with { s -> (s.link, s.id) }
+        let l = place.0 ?? return err(.connect("the connection to {self.topic} is broken at the moment"))
+        l.ask(kind, self.core.timeout) { q ->
+            var b: [UInt8] = []
+            pb.putNum(&b, 1, place.1)
+            pb.putNum(&b, 2, q)
+            b.addAll(more)
+            b
+        }
+    }
+
+    fun rewind(to: Start) fails PulsarError {
+        let epoch = self.state.with { inout s ->
+            s.isRewound = true
+            s.after = if let .after(id) = to { some(id) } else { nil }
+            s.epoch
+        }
+        var b: [UInt8] = []
+        if let .since(t) = to {
+            pb.putNum(&b, 4, Int(t * 1000.0))
+        } else {
+            pb.put(&b, 3, bytesOf(to))
+        }
+        if let err(e) = self.ask(28, b) {
+            // (the broker may have closed it before the answer came; then it is done)
+            if !e.isLost() || self.state.with { s -> s.epoch } == epoch {
+                self.state.with { inout s -> s.isRewound = false }
+                return err(e)
+            }
+        }
+        // the broker sends everybody away, and they come back
+        let until = time.steady() + self.core.timeout
+        while self.state.with { s -> s.epoch == epoch || s.link == nil } {
+            if time.steady() > until {
+                return err(.connect("{self.topic} did not come back after the rewind"))
+            }
+            time.sleep(0.005)
+        }
+    }
+
+    /// Leaves the broker.
+    fun part() {
+        let place = self.state.with { s -> (s.link, s.id) }
+        let _ = self.ask(16, [])
+        if let l = place.0 {
+            l.hush(place.1)
+        }
+    }
+
+    fun close() {
+        // until Pulsar has everything that is done
+        let until = time.steady() + self.core.timeout.min(10.0)
+        loop {
+            self.tell()
+            if time.steady() > until || self.state.with { s -> s.acks.isEmpty && s.unsure.isEmpty } || self.options.isReader || self.isOver.load() {
+                break
+            }
+            time.sleep(0.002)
+        }
+        if self.isOver.compareSwap(false, true) {
+            self.part()
+        }
+        self.bell.close()
+    }
+}
+
+fun placeOf(s: Spot) -> [UInt8] = Id(ledger: s.ledger, entry: s.entry).bytes(true)
+
+fun bytesOf(s: Start) -> [UInt8] = when s {
+    .latest -> Id(ledger: Int.MAX, entry: Int.MAX).bytes(true)
+    .after(id) -> id.bytes(false)
+    _ -> Id(ledger: -1, entry: -1).bytes(true)
+}
+
+fun ackOf(id: Int, q: Int, l: [Spot]) -> [UInt8] {
+    var b: [UInt8] = []
+    pb.putNum(&b, 1, id)
+    pb.putNum(&b, 2, 0)
+    for s in l {
+        pb.put(&b, 3, placeOf(s))
+    }
+    pb.putNum(&b, 8, q)
+    wire.command(10, b)
+}
+
+fun room(id: Int, n: Int) -> [UInt8] {
+    var b: [UInt8] = []
+    pb.putNum(&b, 1, id)
+    pb.putNum(&b, 2, n)
+    wire.command(11, b)
+}
+
+/// Receives the messages of a subscription. Any number of tasks may use it.
+public class Consumer {
+    let core: Core
+    let topics: [String]
+    let options: Options
+    let inbox: Channel[Note]
+    let lanes: Mutex[[Lane]] = Mutex([])
+    let isClosing: Atomic[Bool] = Atomic(false)
+    let isWorking: Atomic[Bool] = Atomic(false)
+    let watch: Channel[Bool] = Channel(capacity: 1)
+
+    /// The next message; nil when none came in `timeout` seconds, and after `stop` or `close`. It is given out again until [Consumer.ack] says that it is done,
+    /// but never while this program still works on it, also when the connection breaks meanwhile.
+    ///
+    /// @param timeout seconds; below 0 for no limit
+    /// @return an error when Pulsar was away for longer than `patience`, or refuses this consumer now. It goes on trying, and `next` may be called again
+    public fun next(timeout: Double = -1.0) fails PulsarError -> Message? {
+        let until = time.steady() + timeout
+        loop {
+            if self.isClosing.load() {
+                return nil
+            }
+            let n = self.inbox.receive(timeout: if timeout < 0.0 { -1.0 } else { (until - time.steady()).max(0.0) }) ?? return nil
+            if let e = n.fault {
+                return err(e)
+            }
+            let m = n.m ?? continue
+            if self.lane(m).take(m) {
+                return some(m)
+            }
+        }
+    }
+
+    fun lane(m: Message) -> Lane = self.lanes.with { l -> l[m.lane] }
+
+    /// It is done, and does not come again. Pulsar is told a moment later, with others together; `close` waits for that.
+    public fun ack(m: Message) {
+        self.lane(m).finish(m)
+    }
+
+    /// It could not be done, and comes again after so many seconds.
+    public fun again(m: Message, after: Double = 1.0) {
+        self.lane(m).again(m, after)
+    }
+
+    /// Gives each message to `f`, until [Consumer.stop]. When `f` ends well, the message is done. When it fails, it comes again: after `pause` seconds, then after twice as long each time, up to 5 minutes.
+    ///
+    /// With `.byKey`, messages of one key never overlap and keep their order, also when one of them fails: those behind it wait. The same holds for each part of the topic with `.failover` and `.exclusive`,
+    /// where messages with different keys may overlap.
+    ///
+    /// @param atOnce how many at the same time
+    /// @param tries after so many the message goes to the topic `failed`; 0 for no limit
+    /// @param failed the topic for them; by itself the name of the topic with `-<subscription>-DLQ` behind it, as Pulsar's own clients do
+    /// @param onFailure is told of each failure
+    /// @return an error when this consumer cannot go on, such as when it was refused
+    public fun work(atOnce: Int = 1, tries: Int = 0, failed: String = "", pause: Double = 1.0, onFailure: (Error, Message) -> () = { _, _ -> () }, f: (Message) fails -> ()) fails PulsarError {
+        if !self.isWorking.compareSwap(false, true) {
+            return err(.invalid("this consumer works already"))
+        }
+        let isShared = if let .shared = self.options.kind { true } else { false }
+        let n = atOnce.max(1)
+        let desks = [Channel[Message](capacity: 1) for _ in 0..<(if isShared { 1 } else { n })]
+        let bin = Bin(core: self.core, name: failed, subscription: self.options.subscription)
+        let r = scope {
+            for i in 0..<n {
+                let desk = desks[i % desks.count]
+                spawn {
+                    while let m = desk.receive() {
+                        self.handle(m, isShared, tries, pause, bin, onFailure, f)
+                    }
+                }
+            }
+            let r = self.deal(desks)
+            for d in desks {
+                d.close()
+            }
+            r
+        }
+        bin.close()
+        self.isWorking.store(false)
+        r
+    }
+
+    fun deal(desks: [Channel[Message]]) fails PulsarError {
+        loop {
+            when self.next() {
+                ok(nil) -> {
+                    return
+                }
+                ok(some(m)) -> {
+                    let at = if desks.count == 1 { 0 } else if m.key.isEmpty { m.lane % desks.count } else { (producer.hashOf(m.key) & 0x7fffffff) % desks.count }
+                    desks[at].send(m)
+                }
+                err(e) -> {
+                    // what passes by itself is no reason to end
+                    if !e.isPassing() {
+                        if let .answer(_) = e {
+                            continue
+                        }
+                        self.stop()
+                        return err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    fun handle(first: Message, isShared: Bool, tries: Int, pause: Double, bin: Bin, onFailure: (Error, Message) -> (), f: (Message) fails -> ()) {
+        var m = first
+        loop {
+            // (what was not begun comes again, here or elsewhere)
+            if self.isClosing.load() {
+                return
+            }
+            let e = when f(m) {
+                ok(_) -> {
+                    self.ack(m)
+                    return
+                }
+                err(e) -> e
+            }
+            onFailure(e, m)
+            if tries > 0 && m.attempt >= tries {
+                when bin.put(m, e.message()) {
+                    ok(_) -> {
+                        self.ack(m)
+                        return
+                    }
+                    err(e) -> onFailure(e, m)
+                }
+            }
+            let wait = (pause * 2.0 ** Double((m.attempt - 1).min(20))).min(300.0)
+            if isShared {
+                self.again(m, wait)
+                return
+            }
+            let until = time.steady() + wait
+            while !self.isClosing.load() && time.steady() < until {
+                time.sleep((until - time.steady()).max(0.0).min(0.1))
+            }
+            m.attempt += 1
+        }
+    }
+
+    /// Goes to another place in all topics of the subscription, for all of its consumers.
+    ///
+    /// @param to an `.after` is of one part of a topic, and moves only that
+    public fun rewind(to: Start) fails PulsarError {
+        for l in self.lanes.get() {
+            if let .after(id) = to {
+                if id.partition != l.partition {
+                    continue
+                }
+            }
+            l.rewind(to)?
+        }
+    }
+
+    /// Ends `next` and `work`: what was begun is finished. [Consumer.close] comes after it.
+    public fun stop() {
+        self.isClosing.store(true)
+        self.inbox.close()
+        self.watch.close()
+    }
+
+    /// Ends it: `work` first finishes what it has begun, and Pulsar learns what is done. The rest comes again for others. Not from inside of `work`; that is what `stop` is for.
+    public fun close() {
+        self.stop()
+        while self.isWorking.load() {
+            time.sleep(0.005)
+        }
+        for l in self.lanes.get() {
+            l.close()
+        }
+    }
+
+    /// Ends it, and deletes the subscription with everything that it has not received.
+    public fun unsubscribe() fails PulsarError {
+        for l in self.lanes.get() {
+            l.ask(12, [])?
+        }
+        self.close()
+    }
+
+    /// Joins the parts of the topics that it does not have yet.
+    fun join(start: Start) fails PulsarError {
+        for t in self.topics {
+            let n = self.core.parts(t)?
+            for i in 0..<n.max(1) {
+                let name = if n == 0 { t } else { "{t}-partition-{i}" }
+                let had = self.lanes.get()
+                if had.any { it.topic == name } {
+                    continue
+                }
+                let l = Lane(core: self.core, options: self.options, topic: name, partition: if n == 0 { -1 } else { i }, at: had.count, start: Mutex(start), queue: (self.options.queue / (n.max(1) * self.topics.count)).max(1), inbox: self.inbox)
+                let ear = l.attach()?
+                self.lanes.with { inout all -> all.append(l) }
+                task.spawnDetached { l.keep(ear) }
+                task.spawnDetached { l.tend() }
+            }
+        }
+    }
+
+    fun look() {
+        loop {
+            let _ = self.watch.receive(timeout: 60.0)
+            if self.isClosing.load() || self.core.isClosed.load() {
+                return
+            }
+            // a topic that got more parts; nothing that is in them already may be missed
+            let _ = self.join(.earliest)
+        }
+    }
+}
+
+/// Where messages go that failed too often.
+class Bin {
+    let core: Core
+    let name: String
+    let subscription: String
+    let open: Mutex[[String: producer.Producer]] = Mutex([:])
+
+    fun put(m: Message, why: String) fails {
+        let name = if self.name.isEmpty { "{m.topic}-{self.subscription}-DLQ" } else { self.name }
+        let had: producer.Producer? = self.open.with { o -> o.get(name) }
+        let p = had ?? producer.open(self.core, name, "", false, .none)?
+        if had == nil {
+            let other: producer.Producer? = self.open.with { inout o ->
+                let x = o.get(name)
+                o[name] = p
+                x
+            }
+            let _ = other?.close()
+        }
+        var props = m.properties
+        props["REAL_TOPIC"] = m.topic
+        props["ORIGIN_MESSAGE_ID"] = m.id.text()
+        props["REASON"] = why
+        p.sendBytes(m.data, key: m.key, properties: props, happenedAt: m.happenedAt)?
+    }
+
+    fun close() {
+        for p in self.open.with { o -> o.values().toList() } {
+            let _ = p.close()
+        }
+    }
+}
+
+internal fun open(core: Core, topics: [String], options: Options, start: Start) fails PulsarError -> Consumer {
+    if topics.isEmpty || options.subscription.isEmpty {
+        return err(.invalid("a subscription needs a topic and a name"))
+    }
+    let c = Consumer(core: core, topics: [core.whole(t)? for t in topics], options: options, inbox: Channel())
+    if let err(e) = c.join(start) {
+        c.close()
+        return err(e)
+    }
+    if !options.isReader {
+        task.spawnDetached { c.look() }
+    }
+    c
+}
+
+/// Reads a topic without a subscription: nobody else notices, and Pulsar remembers nothing of it.
+public class Reader {
+    let consumer: Consumer
+    let follows: Bool
+    /// The last message of each part when the reading began, and nil for those that are read.
+    let ends: Mutex[[Id?]] = Mutex([])
+
+    /// The next message; nil at the end of the topic as it was when the reading began. A reader that `follows` has no end, and gives nil when nothing came in `timeout` seconds.
+    public fun next(timeout: Double = -1.0) fails PulsarError -> Message? {
+        if !self.follows && self.ends.with { l -> l.all { it == nil } } {
+            return nil
+        }
+        let m = self.consumer.next(timeout: timeout)? ?? return nil
+        self.consumer.ack(m)
+        self.ends.with { inout l ->
+            let end: Id? = l[m.lane]
+            if let e = end {
+                if e.isUpTo(m.id) {
+                    l[m.lane] = nil
+                }
+            }
+        }
+        some(m)
+    }
+
+    public fun close() {
+        self.consumer.close()
+    }
+}
+
+internal fun read(core: Core, topic: String, start: Start, isCompacted: Bool, follows: Bool, queue: Int) fails PulsarError -> Reader {
+    let o = Options(subscription: "reader-{crypto.hex(crypto.randomBytes(6))}", kind: .exclusive, queue: queue, name: "", isCompacted: isCompacted, isReader: true)
+    let c = open(core, [topic], o, start)?
+    if let .after(id) = start {
+        if c.lanes.with { l -> l.count > 1 || l[0].partition >= 0 } {
+            c.close()
+            return err(.invalid("{topic} is in parts, and {id.text()} is a place in one of them: read {topic}-partition-{id.partition.max(0)}"))
+        }
+    }
+    var ends: [Id?] = []
+    for l in c.lanes.get() {
+        let r = when l.ask(29, []) {
+            ok(r) -> r
+            err(e) -> {
+                c.close()
+                return err(e)
+            }
+        }
+        let last = message.idOf(r.sub(1), l.partition)
+        // Pulsar says too up to where this one has read already
+        let had = message.idOf(r.sub(3), l.partition)
+        let isEmpty = last.entry < 0 || (r.has(3) && Id(ledger: last.ledger, entry: last.entry).isUpTo(Id(ledger: had.ledger, entry: had.entry)))
+        let isBehind = if let .after(id) = start { last.isUpTo(id) } else { false }
+        ends.append(if isEmpty || isBehind { nil } else { some(last) })
+        if let .latest = start {
+            // for a connection that breaks before anything came
+            l.start.with { inout s ->
+                if let .latest = s {
+                    s = if last.entry < 0 { .earliest } else { .after(last) }
+                }
+            }
+        }
+    }
+    Reader(consumer: c, follows: follows, ends: Mutex(ends))
+}

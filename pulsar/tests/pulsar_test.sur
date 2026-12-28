@@ -1,0 +1,679 @@
+//! Against a real Pulsar with deduplication: `tests/server.sh` starts one and sets `PULSAR_URL` and `PULSAR_ADMIN`. Without it only what needs no server is tried.
+
+import lib as pulsar
+import lib.{Id, Login, Message, Pulsar, PulsarError}
+import pack
+import producer
+import std.compress as gz
+import std.crypto
+import std.env
+import std.fs
+import std.httpclient as http
+import std.net
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import std.x509
+import wire
+
+@derive(Json)
+struct Order {
+    id: Int
+    total: Double
+}
+
+fun url() -> String = env.var("PULSAR_URL") ?? ""
+
+fun login() -> Login = env.var("PULSAR_TOKEN").map { Login.token(it) } ?? .guest
+
+fun fresh(name: String) -> String = "{name}-{crypto.hex(crypto.randomBytes(5))}"
+
+fun admin(method: String, path: String, body: String = "") {
+    let base = env.var("PULSAR_ADMIN") ?? "http://127.0.0.1:8080"
+    let c = http.Client(timeout: 30.0)
+    let r = c.send(method, "{base}/admin/v2/persistent/public/default/{path}", body: http.Body(data: body.bytes(), contentType: "application/json"), headers: ["Authorization": "Bearer {env.var("PULSAR_TOKEN") ?? ""}"]).unwrap()
+    assert(r.status < 300, "{method} {path}: {r.status} {r.text().unwrap()}")
+}
+
+fun refuse() fails PulsarError {
+    err(.invalid("no 13"))
+}
+
+/// Everything that comes until it is quiet.
+fun drain(c: pulsar.Consumer, quiet: Double = 1.0) -> [Message] {
+    var l: [Message] = []
+    while let m = c.next(timeout: quiet).unwrap() {
+        c.ack(m)
+        l.append(m)
+    }
+    l
+}
+
+@test fun placesAsText() {
+    let id = Id(ledger: 12, entry: 3, partition: 1, index: 40)
+    assertEq(id.text(), "12:3:1:40")
+    assertEq(pulsar.idFrom("12:3:1:40"), some(id))
+    assert(pulsar.idFrom("12:3") == nil)
+    assert(pulsar.idFrom("a:b:c:d") == nil)
+}
+
+@test fun whatMakesNoSense() {
+    assert(pulsar.connect("http://localhost").isErr())
+    when pulsar.connect("pulsar://127.0.0.1:1", timeout: 2.0) {
+        ok(_) -> assert(false)
+        err(e) -> assert(e.isLost(), e.message())
+    }
+}
+
+@test fun brokenFrames() {
+    let whole = wire.command(7, [8, 1, 16, 5]) + wire.sending(9, [8, 3], [10, 1, 97], "hello".bytes())
+    var from = 0
+    let a = wire.frameIn(whole, &from).unwrap()
+    assertEq(a.kind, 7)
+    assertEq(a.body.int(2), 5)
+    let b = wire.frameIn(whole, &from).unwrap()
+    assertEq(b.kind, 9)
+    assertEq(from, whole.count)
+    // cut off anywhere it waits for more, and any wrong byte is no crash
+    for n in 0..<whole.count {
+        var at = 0
+        while let _ = wire.frameIn(whole[:n], &at) {}
+        assert(at >= 0)
+        for x in [0, 127, 128, 255] {
+            var bad = whole
+            bad[n] = UInt8(x)
+            at = 0
+            while let f = wire.frameIn(bad, &at) {
+                let _ = f.body.sub(2).int(1)
+                let _ = f.body.text(3)
+            }
+        }
+    }
+    for kind in 1..<6 {
+        assert(pack.unpack(kind, [1, 2, 3, 4], 100) == nil)
+        assert(pack.unpack(kind, [], 5) == nil)
+    }
+    // as the client in Java sends it: flushed, never ended
+    let java = gz.zlibCompress("hello".bytes())
+    assertEq(pack.unpack(2, java, 5), some("hello".bytes()))
+    assertEq(pack.unpack(2, [120, 156, 202, 72, 205, 201, 201, 7, 0, 0, 0, 255, 255], 5), some("hello".bytes()))
+}
+
+@test fun theSameHashAsJava() {
+    assertEq(producer.hashOf("hello"), 99162322)
+    assertEq(producer.hashOf("order-1234567") & 0x7fffffff, 596902581)
+    assertEq(producer.hashOf("😀"), 1772899)
+}
+
+@test(timeout: 60) fun tokensAndTls() {
+    let tls = env.var("PULSAR_TLS") ?? return
+    let pem = fs.readText(env.var("PULSAR_CERT").unwrap()).unwrap()
+    let roots = x509.parsePem(pem)
+    // who has no token, or a wrong one, is told so
+    for l in [Login.guest, .token("no.such.token"), .basic(user: "a", password: "b")] {
+        when pulsar.connect(tls, login: l, roots: roots) {
+            ok(_) -> assert(false)
+            err(e) -> assert(e.has("AuthenticationError"), e.message())
+        }
+    }
+    // a certificate that nobody knows
+    when pulsar.connect(tls, login: login()) {
+        ok(_) -> assert(false)
+        err(e) -> assert(e.isLost(), e.message())
+    }
+    let p = pulsar.connect(tls, login: login(), roots: roots).unwrap()
+    let t = fresh("tls")
+    let c = p.subscribe(t, "s").unwrap()
+    let s = p.producer(t).unwrap()
+    let big = List.filled(3000000, UInt8(7))
+    s.sendBytes(big).unwrap()
+    let m = c.next(timeout: 20.0).unwrap().unwrap()
+    assertEq(m.data.count, 3000000)
+    c.ack(m)
+    c.close()
+    s.close().unwrap()
+    p.close()
+}
+
+@test(timeout: 60) fun sendsAndReceives() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("orders")
+    let c = p.subscribe(t, "billing").unwrap()
+    let s = p.producer(t).unwrap()
+    let id = s.send(Order(id: 7, total: 129.5), key: "ann", properties: ["from": "web"], happenedAt: 1700000000.25).unwrap()
+    assert(id.isKnown())
+    let m = c.next(timeout: 10.0).unwrap().unwrap()
+    let o: Order = m.json().unwrap()
+    assertEq(o.id, 7)
+    assertEq(m.key, "ann")
+    assertEq(m.properties, ["from": "web"])
+    assertEq(m.happenedAt, 1700000000.25)
+    assertEq(m.id, id)
+    assertEq(m.attempt, 1)
+    assertEq(m.topic, "persistent://public/default/{t}")
+    assert((m.sentAt - time.now()).abs() < 20.0)
+    c.ack(m)
+    s.sendText("").unwrap()
+    let e = c.next(timeout: 10.0).unwrap().unwrap()
+    assert(e.data.isEmpty && !e.isRemoval)
+    c.ack(e)
+    s.remove("ann").unwrap()
+    let r = c.next(timeout: 10.0).unwrap().unwrap()
+    assert(r.isRemoval)
+    c.ack(r)
+    c.close()
+    assert(c.next().unwrap() == nil)
+    // what is done stays done
+    let d = p.subscribe(t, "billing").unwrap()
+    assert(d.next(timeout: 1.0).unwrap() == nil)
+    d.close()
+    // Pulsar's own limit
+    when s.sendBytes(List.filled(5300000, UInt8(1))) {
+        ok(_) -> assert(false)
+        err(e) -> assert(e.message().contains("larger"), e.message())
+    }
+    s.sendText("still here").unwrap()
+    s.close().unwrap()
+    assert(s.sendText("late").isErr())
+    p.close()
+}
+
+@test(timeout: 120) fun manyTogetherInOrder() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    for packing in [pulsar.Packing.none, .zstd, .zlib] {
+        let t = fresh("many")
+        let c = p.subscribe(t, "s", kind: .exclusive).unwrap()
+        let s = p.producer(t, packing: packing).unwrap()
+        for i in 0..<20000 {
+            s.postText("message {i}").unwrap()
+        }
+        s.flush().unwrap()
+        var ids: Set[Id] = Set()
+        for i in 0..<20000 {
+            let m = c.next(timeout: 10.0).unwrap().unwrap()
+            assertEq(m.text(), "message {i}")
+            ids.insert(m.id)
+            c.ack(m)
+        }
+        assertEq(ids.count, 20000)
+        c.close()
+        let d = p.subscribe(t, "s", kind: .exclusive).unwrap()
+        assert(d.next(timeout: 0.5).unwrap() == nil)
+        d.close()
+        s.close().unwrap()
+    }
+    p.close()
+}
+
+@test(timeout: 60) fun comesAgain() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    for kind in [pulsar.Kind.shared, .exclusive] {
+        let t = fresh("again")
+        let c = p.subscribe(t, "s", kind: kind).unwrap()
+        let s = p.producer(t).unwrap()
+        for i in 0..<10 {
+            s.postText("{i}").unwrap()
+        }
+        s.flush().unwrap()
+        var seen: [String] = []
+        while let m = c.next(timeout: 1.5).unwrap() {
+            seen.append("{m.text()}/{m.attempt}")
+            if m.text() == "4" && m.attempt < 3 {
+                c.again(m, after: 0.2)
+            } else {
+                c.ack(m)
+            }
+        }
+        assertEq(seen.count, 12)
+        assertEq(seen.filter { it.startsWith("4/") }, ["4/1", "4/2", "4/3"])
+        c.close()
+        let d = p.subscribe(t, "s", kind: kind).unwrap()
+        assert(d.next(timeout: 0.5).unwrap() == nil)
+        d.close()
+        s.close().unwrap()
+    }
+    p.close()
+}
+
+@test(timeout: 60) fun worksAndPutsAside() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("work")
+    let c = p.subscribe(t, "s", kind: .byKey).unwrap()
+    let bad = p.subscribe("{t}-s-DLQ", "look").unwrap()
+    let s = p.producer(t).unwrap()
+    for i in 0..<60 {
+        s.postText("{i}", key: "k{i % 6}").unwrap()
+    }
+    s.flush().unwrap()
+    let done: Mutex[[String: [Int]]] = Mutex([:])
+    let n = Atomic(0)
+    scope {
+        spawn {
+            c.work(atOnce: 4, tries: 3, pause: 0.02) { m ->
+                if m.text() == "13" {
+                    refuse()?
+                }
+                done.with { inout d ->
+                    var l = d.get(m.key) ?? []
+                    l.append(m.text().parseInt().unwrap())
+                    d[m.key] = l
+                }
+                if n.add(1) == 58 {
+                    c.stop()
+                }
+            }.unwrap()
+        }
+    }
+    c.close()
+    let d = done.get()
+    assertEq(d.count, 6)
+    for (_, l) in d {
+        assertEq(l, l.sorted())
+    }
+    let b = bad.next(timeout: 10.0).unwrap().unwrap()
+    assertEq(b.text(), "13")
+    assertEq(b.key, "k1")
+    assert((b.properties.get("REASON") ?? "").contains("no 13"))
+    bad.ack(b)
+    bad.close()
+    s.close().unwrap()
+    p.close()
+}
+
+@test(timeout: 60) fun topicsInParts() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("parts")
+    admin("PUT", "{t}/partitions", "3")
+    assertEq(p.parts(t).unwrap(), 3)
+    let c = p.subscribe(t, "s", kind: .failover).unwrap()
+    let s = p.producer(t).unwrap()
+    for i in 0..<300 {
+        s.postText("{i}", key: "key {i % 20}").unwrap()
+    }
+    s.flush().unwrap()
+    let l = drain(c)
+    assertEq(l.count, 300)
+    var home: [String: Int] = [:]
+    var last: [String: Int] = [:]
+    for m in l {
+        assertEq(home.get(m.key) ?? m.id.partition, m.id.partition)
+        home[m.key] = m.id.partition
+        let i = m.text().parseInt().unwrap()
+        assert(i > (last.get(m.key) ?? -1))
+        last[m.key] = i
+        assertEq(m.topic, "persistent://public/default/{t}")
+    }
+    assertEq(Set(home.values().toList()).count, 3)
+    // reading all parts to the end
+    let r = p.read(t).unwrap()
+    var n = 0
+    while let _ = r.next(timeout: 10.0).unwrap() {
+        n += 1
+    }
+    assertEq(n, 300)
+    r.close()
+    c.close()
+    s.close().unwrap()
+    p.close()
+}
+
+@test(timeout: 60) fun goesOnWithAnImport() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("import")
+    let a = p.producer(t, name: "lines").unwrap()
+    assertEq(a.last(), -1)
+    for i in 0..<100 {
+        a.postText("{i}", number: i).unwrap()
+    }
+    a.close().unwrap()
+    let b = p.producer(t, name: "lines").unwrap()
+    assertEq(b.last(), 99)
+    for i in 50..<150 {
+        b.postText("{i}", number: i).unwrap()
+    }
+    b.flush().unwrap()
+    assert(b.sendText("x", number: 120).isErr())
+    b.close().unwrap()
+    let r = p.read(t).unwrap()
+    var l: [String] = []
+    while let m = r.next(timeout: 10.0).unwrap() {
+        l.append(m.text())
+    }
+    assertEq(l, ["{i}" for i in 0..<150])
+    r.close()
+    p.close()
+}
+
+@test(timeout: 60) fun keptBack() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("later")
+    let c = p.subscribe(t, "s").unwrap()
+    let s = p.producer(t).unwrap()
+    let from = time.steady()
+    s.sendText("later", after: 2.5).unwrap()
+    s.sendText("now").unwrap()
+    assertEq(c.next(timeout: 2.0).unwrap().unwrap().text(), "now")
+    assertEq(c.next(timeout: 10.0).unwrap().unwrap().text(), "later")
+    assert(time.steady() - from > 1.9)
+    c.close()
+    s.close().unwrap()
+    p.close()
+}
+
+@test(timeout: 100) fun readsFromPlaces() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("read")
+    let s = p.producer(t).unwrap()
+    let none = p.read(t).unwrap()
+    assert(none.next(timeout: 5.0).unwrap() == nil)
+    none.close()
+    for i in 0..<500 {
+        s.postText("{i}", key: "k{i % 10}").unwrap()
+        if i == 249 {
+            s.flush().unwrap()
+            time.sleep(1.2)
+        }
+    }
+    s.flush().unwrap()
+    let all = texts(p, t, .earliest)
+    assertEq(all.count, 500)
+    assertEq(all.map { it.text() }, ["{i}" for i in 0..<500])
+    let at = pulsar.idFrom(all[123].id.text()).unwrap()
+    assertEq(texts(p, t, .after(at)).map { it.text() }, ["{i}" for i in 124..<500])
+    assertEq(texts(p, t, .after(all[499].id)).count, 0)
+    assertEq(texts(p, t, .latest).count, 0)
+    let since = texts(p, t, .since(all[250].sentAt - 0.3))
+    assert(since.count >= 250 && since.count < 500, "{since.count}")
+    // following
+    let f = p.read(t, from: .latest, follows: true).unwrap()
+    s.sendText("new").unwrap()
+    assertEq(f.next(timeout: 10.0).unwrap().unwrap().text(), "new")
+    f.close()
+    // only the last of each key
+    s.remove("k3").unwrap()
+    s.sendText("end", key: "k1").unwrap()
+    s.remove("k4").unwrap()
+    admin("PUT", "{t}/compaction")
+    var l: [Message] = []
+    for _ in 0..<100 {
+        time.sleep(0.2)
+        l = []
+        let r = p.read(t, isCompacted: true).unwrap()
+        while let m = r.next(timeout: 5.0).unwrap() {
+            l.append(m)
+        }
+        r.close()
+        if l.count < 50 {
+            break
+        }
+    }
+    let now = [m.key: m.text() for m in l if !m.key.isEmpty && !m.isRemoval]
+    assertEq(now.count, 8)
+    assertEq(now["k1"], "end")
+    assertEq(now["k9"], "499")
+    s.close().unwrap()
+    p.close()
+}
+
+fun texts(p: Pulsar, t: String, from: pulsar.Start) -> [Message] {
+    let r = p.read(t, from: from).unwrap()
+    var l: [Message] = []
+    while let m = r.next(timeout: 5.0).unwrap() {
+        l.append(m)
+    }
+    r.close()
+    l
+}
+
+@test(timeout: 60) fun rewinds() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("rewind")
+    let c = p.subscribe(t, "s", kind: .exclusive).unwrap()
+    let s = p.producer(t).unwrap()
+    for i in 0..<100 {
+        s.postText("{i}").unwrap()
+    }
+    s.flush().unwrap()
+    let l = drain(c)
+    assertEq(l.count, 100)
+    c.rewind(.earliest).unwrap()
+    assertEq(drain(c).count, 100)
+    c.rewind(.after(l[59].id)).unwrap()
+    assertEq(drain(c).map { it.text() }, ["{i}" for i in 60..<100])
+    c.rewind(.latest).unwrap()
+    assertEq(drain(c, quiet: 0.5).count, 0)
+    c.rewind(.since(l[0].sentAt - 5.0)).unwrap()
+    assertEq(drain(c).count, 100)
+    // somebody else may do it too
+    admin("POST", "{t}/subscription/s/resetcursor/{Int(l[0].sentAt * 1000.0) - 5000}")
+    assertEq(drain(c).count, 100)
+    // there may be only one
+    when p.subscribe(t, "s", kind: .exclusive) {
+        ok(_) -> assert(false)
+        err(e) -> assert(e.has("ConsumerBusy"), e.message())
+    }
+    c.unsubscribe().unwrap()
+    let d = p.subscribe(t, "s", fromStart: true).unwrap()
+    assertEq(drain(d).count, 100)
+    d.close()
+    s.close().unwrap()
+    p.close()
+}
+
+/// Stands between this program and Pulsar, and cuts all connections again and again.
+class Cutter {
+    let port: Int
+    let l: net.Listener
+    let open: Mutex[[net.Conn]] = Mutex([])
+    let isOver: Atomic[Bool] = Atomic(false)
+
+    fun run() {
+        while let c = self.l.accept().ok() {
+            let up = net.connect("127.0.0.1:6650").unwrap()
+            self.open.with { inout o ->
+                o.append(c)
+                o.append(up)
+            }
+            task.spawnDetached { self.pipe(c, up, false) }
+            task.spawnDetached { self.pipe(up, c, true) }
+        }
+    }
+
+    fun pipe(a: net.Conn, b: net.Conn, isBack: Bool) {
+        loop {
+            var d = a.read(max: 65536).ok() ?? break
+            if d.isEmpty {
+                break
+            }
+            if isBack {
+                // the address of the broker becomes this one
+                d = swap(d, "localhost:6650".bytes(), "localhost:{self.port}".bytes())
+            }
+            if b.write(d).isErr() {
+                break
+            }
+        }
+        a.shutdown()
+        b.shutdown()
+    }
+
+    fun cut() -> Int {
+        let l = self.open.with { inout o ->
+            let l = o
+            o = []
+            l
+        }
+        for c in l {
+            c.shutdown()
+        }
+        l.count
+    }
+}
+
+fun swap(d: [UInt8], a: [UInt8], b: [UInt8]) -> [UInt8] {
+    var r = d
+    if d.count > 2000 {
+        return r
+    }
+    for i in 0..<(d.count - a.count + 1).max(0) {
+        if d[i] == a[0] && d[i:i + a.count] == a {
+            for (k, x) in b.enumerate() {
+                r[i + k] = x
+            }
+        }
+    }
+    r
+}
+
+@test(timeout: 100) fun onlyOnceThoughTheLineBreaks() {
+    if url().isEmpty { return }
+    let port = 7650
+    let cutter = Cutter(port: port, l: net.listen("127.0.0.1:{port}").unwrap())
+    task.spawnDetached { cutter.run() }
+    let p = pulsar.connect("pulsar://localhost:{port}", login: login()).unwrap()
+    let t = fresh("cut")
+    let c = p.subscribe(t, "s", kind: .exclusive).unwrap()
+    let q = p.subscribe(t, "q", kind: .shared).unwrap()
+    let s = p.producer(t).unwrap()
+    let count = 60000
+    var cuts = 0
+    var got: [Int] = []
+    var other: [Int: Int] = [:]
+    scope {
+        spawn {
+            for i in 0..<count {
+                s.postText("{i}").unwrap()
+                if i % 200 == 0 {
+                    time.sleep(0.01)
+                }
+            }
+            s.flush().unwrap()
+        }
+        let breaker = spawn {
+            var n = 0
+            while !cutter.isOver.load() {
+                time.sleep(0.23)
+                n += if cutter.cut() > 0 { 1 } else { 0 }
+            }
+            n
+        }
+        let second = spawn {
+            var m: [Int: Int] = [:]
+            while m.count < count {
+                let x = q.next(timeout: 20.0).unwrap() ?? break
+                let i = x.text().parseInt().unwrap()
+                m[i] = (m.get(i) ?? 0) + 1
+                q.ack(x)
+            }
+            m
+        }
+        while got.count < count {
+            let m = c.next(timeout: 20.0).unwrap() ?? break
+            got.append(m.text().parseInt().unwrap())
+            c.ack(m)
+        }
+        other = second.join()
+        cutter.isOver.store(true)
+        cuts = breaker.join()
+    }
+    print("cut {cuts} times")
+    assert(cuts > 5)
+    assertEq(got.count, count)
+    for (i, x) in got.enumerate() {
+        assertEq(x, i)
+    }
+    assertEq(other.count, count)
+    assertEq(other.values().filter { it > 1 }.count(), 0)
+    time.sleep(0.3)
+    assert(c.next(timeout: 0.5).unwrap() == nil)
+    c.close()
+    q.close()
+    s.close().unwrap()
+    p.close()
+    cutter.l.close()
+    let _ = cutter.cut()
+    time.sleep(0.3)
+}
+
+@test(timeout: 60) fun aTopicMoves() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("move")
+    let c = p.subscribe(t, "s", kind: .exclusive).unwrap()
+    let s = p.producer(t).unwrap()
+    for i in 0..<2000 {
+        s.postText("{i}").unwrap()
+        if i % 500 == 250 {
+            admin("PUT", "{t}/unload")
+        }
+    }
+    s.flush().unwrap()
+    assertEq(drain(c, quiet: 2.0).map { it.text() }, ["{i}" for i in 0..<2000])
+    c.close()
+    s.close().unwrap()
+    p.close()
+}
+
+@test(timeout: 60) fun severalConsumers() {
+    if url().isEmpty { return }
+    let p = pulsar.connect(url(), login: login()).unwrap()
+    let t = fresh("several")
+    let a = p.subscribe(t, "keys", kind: .byKey).unwrap()
+    let b = p.subscribe(t, "keys", kind: .byKey).unwrap()
+    let first = p.subscribe(t, "over", kind: .failover).unwrap()
+    let next = p.subscribe(t, "over", kind: .failover).unwrap()
+    let s = p.producer(t).unwrap()
+    for i in 0..<400 {
+        s.postText("{i}", key: "key {i % 40}").unwrap()
+    }
+    s.flush().unwrap()
+    let x = drain(a)
+    let y = drain(b)
+    assertEq(x.count + y.count, 400)
+    let mine = Set(x.map { it.key })
+    let other = Set(y.map { it.key })
+    assert(!mine.isEmpty && !other.isEmpty)
+    assertEq(mine.filter { other.contains(it) }.count, 0)
+    for l in [x, y] {
+        var last: [String: Int] = [:]
+        for m in l {
+            let i = m.text().parseInt().unwrap()
+            assert(i > (last.get(m.key) ?? -1))
+            last[m.key] = i
+        }
+    }
+    // one of them has everything, and when it goes away in the middle the other goes on
+    var one = first
+    var two = next
+    var m = one.next(timeout: 2.0).unwrap()
+    if m == nil {
+        one = next
+        two = first
+        m = one.next(timeout: 5.0).unwrap()
+    }
+    for i in 0..<150 {
+        assertEq(m.unwrap().text(), "{i}")
+        one.ack(m.unwrap())
+        if i < 149 {
+            m = one.next(timeout: 5.0).unwrap()
+        }
+    }
+    assert(two.next(timeout: 0.2).unwrap() == nil)
+    one.close()
+    // (Pulsar waits a second before the next one takes over)
+    assertEq(drain(two, quiet: 4.0).map { it.text() }, ["{i}" for i in 150..<400])
+    two.close()
+    a.close()
+    b.close()
+    s.close().unwrap()
+    p.close()
+}

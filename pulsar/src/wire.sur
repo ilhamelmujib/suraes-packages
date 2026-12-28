@@ -1,0 +1,358 @@
+//! One connection to one broker.
+
+import std.net
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import std.tls
+import std.x509
+import crc.{crc32c}
+import errors
+import errors.{PulsarError}
+import pb
+import pb.{Msg, get32, parse, put32}
+
+/// Who this is.
+public enum Login {
+    guest
+    /// A JSON Web Token.
+    token(String)
+    basic(user: String, password: String)
+
+    internal fun method() -> String = when self {
+        .guest -> ""
+        .token(_) -> "token"
+        .basic(_, _) -> "basic"
+    }
+
+    internal fun data() -> [UInt8] = when self {
+        .guest -> []
+        .token(t) -> t.bytes()
+        .basic(user, password) -> "{user}:{password}".bytes()
+    }
+}
+
+enum Socket {
+    plain(net.Conn)
+    safe(tls.TlsConn)
+
+    fun readInto(inout b: [UInt8]) -> Int? = when self {
+        .plain(c) -> c.readInto(&b, max: 262144).ok()
+        .safe(c) -> c.readInto(&b, max: 262144).ok()
+    }
+
+    fun write(b: [UInt8]) -> Bool = when self {
+        .plain(c) -> c.write(b).isOk()
+        .safe(c) -> c.write(b).isOk()
+    }
+
+    fun limit(seconds: Double) {
+        when self {
+            .plain(c) -> c.setTimeout(seconds)
+            .safe(c) -> c.setTimeout(seconds)
+        }
+    }
+
+    fun shutdown() {
+        when self {
+            .plain(c) -> c.shutdown()
+            .safe(c) -> c.shutdown()
+        }
+    }
+
+    fun close() {
+        when self {
+            .plain(c) -> c.close()
+            .safe(c) -> c.close()
+        }
+    }
+}
+
+/// What a broker said: the kind of the command, the command, and what follows it.
+internal struct Frame {
+    internal kind: Int
+    internal body: Msg
+    internal data: [UInt8] = []
+    /// Where the metadata and the payload begin.
+    internal from: Int = 0
+}
+
+internal class Link {
+    let socket: Socket
+    let login: Login
+    internal let maxSize: Int
+    let last: Atomic[Int] = Atomic(1)
+    let waiting: Mutex[[Int: Channel[Frame]]] = Mutex([:])
+    /// Producers and consumers, by their numbers.
+    let ears: Mutex[[Int: Channel[Frame]]] = Mutex([:])
+    let gathered: Mutex[[UInt8]] = Mutex([])
+    let bell: Channel[Bool] = Channel(capacity: 1)
+    let isOver: Atomic[Bool] = Atomic(false)
+
+    internal fun isOpen() -> Bool = !self.isOver.load()
+
+    /// Hands bytes to the task that writes, in the order of the calls. It does not wait.
+    internal fun write(b: [UInt8]) {
+        self.gathered.with { inout g -> g.addAll(b) }
+        let _ = self.bell.trySend(true)
+    }
+
+    internal fun next() -> Int = self.last.add(1) + 1
+
+    /// Asks, and waits for the answer.
+    ///
+    /// @param make the command for the number that the question gets
+    internal fun ask(kind: Int, timeout: Double, make: (Int) -> [UInt8]) fails PulsarError -> Msg {
+        let id = self.next()
+        let c = Channel[Frame](capacity: 1)
+        self.waiting.with { inout w -> w[id] = c }
+        defer {
+            self.waiting.with { inout w ->
+                let _ = w.remove(id)
+            }
+        }
+        if self.isOver.load() {
+            return err(.connect("the connection is closed"))
+        }
+        self.write(command(kind, make(id)))
+        let f = c.receive(timeout: timeout) ?? return err(.connect(if self.isOver.load() { "the connection broke before the answer came" } else { "no answer in {timeout:.0} s" }))
+        if f.kind == 14 {
+            return err(errors.refused(f.body.int(2), f.body.text(3)))
+        }
+        f.body
+    }
+
+    /// From now on, what is for this producer or consumer goes into the channel, which is closed with the connection.
+    internal fun listen(id: Int) -> Channel[Frame] {
+        let c = Channel[Frame]()
+        self.ears.with { inout m -> m[id] = c }
+        if self.isOver.load() {
+            c.close()
+        }
+        c
+    }
+
+    internal fun forget(id: Int) {
+        self.ears.with { inout m ->
+            let _ = m.remove(id)
+        }
+    }
+
+    /// As `forget`, and who listens hears that it is over.
+    internal fun hush(id: Int) {
+        let c: Channel[Frame]? = self.ears.with { inout m -> m.remove(id) }
+        c?.close()
+    }
+
+    fun heard(f: Frame) {
+        // where the number of the question is
+        let place = when f.kind {
+            13 | 14 | 17 -> 1
+            22 | 30 -> 2
+            24 -> 4
+            _ -> 0
+        }
+        if place > 0 {
+            // (a producer that has to wait for its turn is told twice)
+            if f.kind == 17 && f.body.int(6, or: 1) == 0 {
+                return
+            }
+            let c: Channel[Frame]? = self.waiting.with { w -> w.get(f.body.int(place)) }
+            if let c = c {
+                let _ = c.trySend(f)
+            }
+            return
+        }
+        when f.kind {
+            7 | 8 | 9 | 15 | 16 | 38 -> {
+                let c: Channel[Frame]? = self.ears.with { m -> m.get(f.body.int(1)) }
+                if let c = c {
+                    let _ = c.trySend(f)
+                }
+            }
+            18 -> self.write(command(19, []))
+            36 -> {
+                var a: [UInt8] = []
+                pb.put(&a, 1, self.login.method().bytes())
+                pb.put(&a, 2, self.login.data())
+                var r: [UInt8] = []
+                pb.put(&r, 1, VERSION.bytes())
+                pb.put(&r, 2, a)
+                pb.putNum(&r, 3, PROTOCOL)
+                self.write(command(37, r))
+            }
+            _ -> {}
+        }
+    }
+
+    fun begin(rest: [UInt8]) {
+        let me = self
+        task.spawnDetached {
+            var b = rest
+            var from = 0
+            loop {
+                while let f = frameIn(b, &from) {
+                    me.heard(f)
+                }
+                if from < 0 {
+                    break
+                }
+                b = b[from:]
+                from = 0
+                if (me.socket.readInto(&b) ?? 0) == 0 {
+                    break
+                }
+            }
+            me.isOver.store(true)
+            me.socket.shutdown()
+            me.bell.close()
+            for c in me.waiting.with { w -> w.values().toList() } {
+                c.close()
+            }
+            for c in me.ears.with { m -> m.values().toList() } {
+                c.close()
+            }
+        }
+        task.spawnDetached {
+            while me.bell.receive() != nil {
+                let b = me.gathered.with { inout g ->
+                    let all = g
+                    g = []
+                    all
+                }
+                if !b.isEmpty && !me.socket.write(b) {
+                    break
+                }
+            }
+            me.isOver.store(true)
+            me.socket.shutdown()
+        }
+    }
+
+    /// Drops the connection.
+    internal fun abort() {
+        self.isOver.store(true)
+        self.socket.shutdown()
+    }
+}
+
+const VERSION: String = "suraes-pulsar 0.1.0"
+const PROTOCOL: Int = 19
+
+/// A command as a frame of its own.
+internal fun command(kind: Int, body: [UInt8]) -> [UInt8] {
+    let c = based(kind, body)
+    var b: [UInt8] = []
+    put32(&b, c.count + 4)
+    put32(&b, c.count)
+    b.addAll(c)
+    b
+}
+
+/// A command with metadata and a payload.
+internal fun sending(kind: Int, body: [UInt8], meta: [UInt8], payload: [UInt8]) -> [UInt8] {
+    let c = based(kind, body)
+    var b: [UInt8] = []
+    put32(&b, 4 + c.count + 10 + meta.count + payload.count)
+    put32(&b, c.count)
+    b.addAll(c)
+    b.append(0x0e)
+    b.append(0x01)
+    let place = b.count
+    put32(&b, 0)
+    put32(&b, meta.count)
+    b.addAll(meta)
+    b.addAll(payload)
+    let sum = crc32c(b, place + 4, b.count)
+    for i in 0..<4 {
+        b[place + i] = UInt8(sum >> (24 - 8 * i) & 255)
+    }
+    b
+}
+
+fun based(kind: Int, body: [UInt8]) -> [UInt8] {
+    var c: [UInt8] = []
+    pb.putNum(&c, 1, kind)
+    pb.put(&c, kind, body)
+    c
+}
+
+/// The frame that begins at `from`, which moves behind it; nil if it is not whole yet, or, with `from` below 0, if it is broken.
+internal fun frameIn(b: [UInt8], inout from: Int) -> Frame? {
+    if from < 0 || b.count - from < 8 {
+        return nil
+    }
+    let size = get32(b, from)
+    let head = get32(b, from + 4)
+    if size > 1 << 28 || head > size - 4 {
+        from = -1
+        return nil
+    }
+    if b.count - from < size + 4 {
+        return nil
+    }
+    let c = parse(b, from + 8, from + 8 + head)
+    if c == nil {
+        from = -1
+        return nil
+    }
+    let m = c.unwrap()
+    let kind = m.int(1)
+    let whole = b[from + 8:from + 4 + size]
+    from += 4 + size
+    let own = parse(whole, 0, head) ?? Msg()
+    some(Frame(kind: kind, body: own.sub(kind), data: whole, from: head))
+}
+
+/// Opens a connection and says who this is.
+///
+/// @param through for a proxy: the broker behind it
+internal fun dial(host: String, isSafe: Bool, login: Login, through: String, timeout: Double, roots: [x509.Cert]) fails PulsarError -> Link {
+    let c = net.connect(host, timeout: timeout.min(20.0)).mapErr { e -> PulsarError.connect("{host}: {e.message()}") }?
+    var s = Socket.plain(c)
+    if isSafe {
+        let name = if let i = host.find(":") { host[:i] } else { host }
+        s = .safe(tls.client(c, tls.Config(serverName: name, roots: roots)).mapErr { e -> PulsarError.connect("{host}: {e.message()}") }?)
+    }
+    s.limit(timeout.min(20.0))
+    var b: [UInt8] = []
+    pb.put(&b, 1, VERSION.bytes())
+    if !login.method().isEmpty {
+        pb.put(&b, 3, login.data())
+        pb.put(&b, 5, login.method().bytes())
+    }
+    pb.putNum(&b, 4, PROTOCOL)
+    if !through.isEmpty {
+        pb.put(&b, 6, through.bytes())
+    }
+    var flags: [UInt8] = []
+    pb.putNum(&flags, 1, 1)
+    pb.put(&b, 10, flags)
+    if !s.write(command(2, b)) {
+        s.close()
+        return err(.connect("{host}: the connection broke"))
+    }
+    var got: [UInt8] = []
+    var from = 0
+    loop {
+        if let f = frameIn(got, &from) {
+            if f.kind == 14 {
+                s.close()
+                return err(errors.refused(f.body.int(2), f.body.text(3)))
+            }
+            if f.kind != 3 {
+                s.close()
+                return err(.answer("{host} does not greet as Pulsar does"))
+            }
+            // Brokers ask every 30 seconds whether anybody is there. Who is silent for longer than two of these is gone.
+            s.limit(75.0)
+            let l = Link(socket: s, login: login, maxSize: f.body.int(3, or: 5242880))
+            l.begin(got[from:])
+            return l
+        }
+        if from < 0 || (s.readInto(&got) ?? 0) == 0 {
+            s.close()
+            return err(if from < 0 { .answer("{host} does not speak as Pulsar does") } else { .connect("{host}: no greeting came") })
+        }
+    }
+}

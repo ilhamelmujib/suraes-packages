@@ -1,0 +1,596 @@
+//! Sending.
+
+import std.collections.{Deque}
+import std.json as js
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import core
+import core.{Core}
+import errors
+import errors.{PulsarError}
+import message
+import message.{Id}
+import pack.{Packing}
+import pb
+import pb.{Msg}
+import wire
+import wire.{Frame, Link}
+
+/// The most messages, and the most bytes, that travel together.
+const MOST: Int = 1000
+const MOST_BYTES: Int = 131072
+/// So many packets go without waiting; when more are on their way, messages gather.
+const EASY: Int = 8
+/// More than so many packets are never on their way.
+const FULL: Int = 1000
+
+type Reply = Channel[Result[Id, PulsarError]]
+
+struct Item {
+    data: [UInt8]
+    key: String
+    properties: [String: String]
+    happenedAt: Double
+    dueAt: Double
+    /// -1 for the next one.
+    number: Int
+    isRemoval: Bool
+    reply: Reply?
+
+    /// Whether others may travel with it.
+    fun isSocial() -> Bool = self.dueAt <= 0.0
+
+    fun size() -> Int = self.data.count + self.key.count + 40
+}
+
+/// What was sent and has no answer yet.
+struct Packet {
+    first: Int
+    last: Int
+    count: Int
+    isBatch: Bool
+    meta: [UInt8]
+    payload: [UInt8]
+    replies: [Reply?]
+    since: Double
+}
+
+struct State {
+    link: Link? = nil
+    id: Int = 0
+    /// What Pulsar calls this producer.
+    name: String = ""
+    /// The number of the last message that was sent, or that Pulsar had before.
+    last: Int = -1
+    waiting: Deque[Packet] = Deque()
+}
+
+/// The sender for one part of a topic.
+class Lane {
+    let core: Core
+    let topic: String
+    let partition: Int
+    let isNamed: Bool
+    let mixesKeys: Bool
+    let packing: Packing
+    let desk: Desk
+    let state: Mutex[State]
+    /// What Pulsar had when this began.
+    let had: Atomic[Int] = Atomic(-1)
+    let tries: Atomic[Int] = Atomic(0)
+    let box: Channel[Item] = Channel(capacity: 10000)
+    let space: Channel[Bool] = Channel(capacity: 1)
+    let isOver: Atomic[Bool] = Atomic(false)
+
+    /// Tells the broker of this producer, and sends again what it has not got.
+    fun attach() fails PulsarError -> Channel[Frame] {
+        let link = self.core.find(self.topic)?
+        let id = link.next()
+        let ear = link.listen(id)
+        let name = self.state.with { s -> s.name }
+        let epoch = self.tries.add(1)
+        let r = link.ask(5, self.core.timeout) { q ->
+            var b: [UInt8] = []
+            pb.put(&b, 1, self.topic.bytes())
+            pb.putNum(&b, 2, id)
+            pb.putNum(&b, 3, q)
+            if !name.isEmpty {
+                pb.put(&b, 4, name.bytes())
+            }
+            pb.putNum(&b, 8, epoch)
+            pb.putNum(&b, 9, if self.isNamed { 1 } else { 0 })
+            b
+        }
+        if let err(e) = r {
+            link.forget(id)
+            return err(e)
+        }
+        let m = r?
+        let last = m.int(3, or: -1)
+        var there: [Packet] = []
+        self.state.with { inout s ->
+            s.name = m.text(2)
+            if epoch == 0 {
+                s.last = last
+                self.had.store(last)
+            }
+            // what arrived although the answer got lost
+            while let p = s.waiting.front() {
+                if p.last > last {
+                    break
+                }
+                there.append(p)
+                let _ = s.waiting.popFront()
+            }
+            s.link = link
+            s.id = id
+            for p in s.waiting.toList() {
+                link.write(frame(id, p))
+            }
+        }
+        for p in there {
+            self.settle(p, ok(Id(ledger: -1, entry: -1, partition: self.partition)))
+        }
+        ok(ear)
+    }
+
+    /// Listens to the broker, and finds the topic again when the connection breaks.
+    fun keep(first: Channel[Frame]) {
+        var ear = first
+        loop {
+            while let f = ear.receive() {
+                if !self.hear(f) {
+                    break
+                }
+            }
+            self.state.with { inout s ->
+                if let l = s.link {
+                    l.forget(s.id)
+                }
+                s.link = nil
+            }
+            var pause = 0.05
+            loop {
+                if self.isOver.load() {
+                    return
+                }
+                when self.attach() {
+                    ok(e) -> {
+                        if self.isOver.load() {
+                            self.leave()
+                            return
+                        }
+                        ear = e
+                        break
+                    }
+                    err(.closed) -> {
+                        self.box.close()
+                        self.isOver.store(true)
+                        self.giveUp(.closed, 0.0)
+                        return
+                    }
+                    err(e) -> {
+                        self.giveUp(e, if e.isPassing() { self.core.patience } else { 0.0 })
+                        // (it may be over by now)
+                        if !self.isOver.load() {
+                            time.sleep(pause)
+                        }
+                        pause = (pause * 2.0).min(3.0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fails what waits for longer than `age` seconds.
+    fun giveUp(e: PulsarError, age: Double) {
+        let now = time.steady()
+        var old: [Packet] = []
+        self.state.with { inout s ->
+            while let p = s.waiting.front() {
+                if now - p.since < age {
+                    break
+                }
+                old.append(p)
+                let _ = s.waiting.popFront()
+            }
+        }
+        for p in old {
+            self.settle(p, err(e))
+        }
+    }
+
+    /// Takes what the broker says; false when it is time for a new beginning.
+    fun hear(f: Frame) -> Bool {
+        let number = f.body.int(2)
+        when f.kind {
+            7 -> {
+                let p: Packet? = self.state.with { inout s -> if s.waiting.front()?.first == number { s.waiting.popFront() } else { nil } }
+                if let p = p {
+                    self.settle(p, ok(message.idOf(f.body.sub(3), self.partition)))
+                    return true
+                }
+                // an answer to what was answered already is fine; one that is ahead means that something got lost
+                self.state.with { s -> s.waiting.front().map { it.first > number } ?? true }
+            }
+            8 -> {
+                let e = errors.refused(f.body.int(3), f.body.text(4))
+                if e.isPassing() || e.has("ChecksumError") || f.body.int(6) == 1 {
+                    time.sleep(0.1)
+                    return false
+                }
+                let p: Packet? = self.state.with { inout s -> if s.waiting.front()?.first == number { s.waiting.popFront() } else { nil } }
+                if let p = p {
+                    self.settle(p, err(e))
+                }
+                true
+            }
+            _ -> false
+        }
+    }
+
+    fun settle(p: Packet, r: Result[Id, PulsarError]) {
+        for (i, c) in p.replies.enumerate() {
+            let own = if let ok(id) = r {
+                if p.isBatch && id.isKnown() { ok(Id(ledger: id.ledger, entry: id.entry, partition: id.partition, index: i)) } else { r }
+            } else {
+                r
+            }
+            self.desk.answer(c, own)
+        }
+        let _ = self.space.trySend(true)
+    }
+
+    fun answer(i: Item, r: Result[Id, PulsarError]) {
+        self.desk.answer(i.reply, r)
+    }
+
+    fun load() -> Int = self.state.with { s -> s.waiting.count }
+
+    /// Gathers messages and sends them, until the box is closed.
+    fun work() {
+        var held: Item? = nil
+        loop {
+            let first = held ?? self.box.receive() ?? break
+            held = nil
+            var l = [first]
+            var size = first.size()
+            loop {
+                let load = self.load()
+                if !first.isSocial() || l.count >= MOST || size >= MOST_BYTES {
+                    break
+                }
+                let next = self.box.receive(timeout: if load < EASY { 0.0 } else { 0.002 })
+                if let n = next {
+                    if !n.isSocial() || size + n.size() > MOST_BYTES || (n.key != first.key && !self.mixesKeys) {
+                        held = some(n)
+                        break
+                    }
+                    size += n.size()
+                    l.append(n)
+                } else if load < EASY || self.box.isClosed() {
+                    break
+                }
+            }
+            while self.load() >= FULL && !self.isOver.load() {
+                let _ = self.space.receive(timeout: 0.1)
+            }
+            self.send(l)
+        }
+    }
+
+    fun send(l: [Item]) {
+        if self.isOver.load() {
+            for i in l {
+                self.answer(i, err(.closed))
+            }
+            return
+        }
+        // the numbers
+        var items: [Item] = []
+        var numbers: [Int] = []
+        let had = self.had.load()
+        var last = self.state.with { s -> s.last }
+        for i in l {
+            if i.number >= 0 && i.number <= had {
+                self.answer(i, ok(Id(ledger: -1, entry: -1, partition: self.partition)))
+            } else if i.number >= 0 && i.number <= last {
+                self.answer(i, err(.invalid("message {i.number} after message {last}: Pulsar would drop it, as numbers only grow")))
+            } else {
+                last = if i.number >= 0 { i.number } else { last + 1 }
+                numbers.append(last)
+                items.append(i)
+            }
+        }
+        if items.isEmpty {
+            return
+        }
+        let name = self.state.with { s -> s.name }
+        let p = self.packet(items, numbers, name)
+        // Pulsar's limit is for all of a message, and it closes the connection when one is larger
+        let most = self.state.with { s -> s.link?.maxSize ?? 5242880 }
+        if p.meta.count + p.payload.count > most {
+            if items.count > 1 {
+                for i in items {
+                    self.send([i])
+                }
+            } else {
+                self.answer(items[0], err(.invalid("a message of {p.payload.count} bytes is larger than the {most} that this Pulsar takes")))
+            }
+            return
+        }
+        self.state.with { inout s ->
+            s.last = last
+            s.waiting.pushBack(p)
+            if let link = s.link {
+                link.write(frame(s.id, p))
+            }
+        }
+    }
+
+    fun packet(l: [Item], numbers: [Int], name: String) -> Packet {
+        let isBatch = l.count > 1
+        let first = l[0]
+        var m: [UInt8] = []
+        pb.put(&m, 1, name.bytes())
+        pb.putNum(&m, 2, numbers[0])
+        pb.putNum(&m, 3, Int(time.now() * 1000.0))
+        var payload = first.data
+        if isBatch {
+            payload = []
+            for (i, x) in l.enumerate() {
+                var one: [UInt8] = []
+                message.putPairs(&one, 1, x.properties)
+                if !x.key.isEmpty {
+                    pb.put(&one, 2, x.key.bytes())
+                }
+                pb.putNum(&one, 3, x.data.count)
+                if x.happenedAt > 0.0 {
+                    pb.putNum(&one, 5, Int(x.happenedAt * 1000.0))
+                }
+                pb.putNum(&one, 8, numbers[i])
+                if x.isRemoval {
+                    pb.putNum(&one, 9, 1)
+                }
+                pb.put32(&payload, one.count)
+                payload.addAll(one)
+                payload.addAll(x.data)
+            }
+        } else {
+            message.putPairs(&m, 4, first.properties)
+        }
+        if !first.key.isEmpty && !(isBatch && self.mixesKeys) {
+            pb.put(&m, 6, first.key.bytes())
+        }
+        let whole = payload.count
+        let kind = self.packing.number()
+        if kind > 0 && whole > 0 {
+            payload = self.packing.pack(payload)
+            pb.putNum(&m, 8, kind)
+            pb.putNum(&m, 9, whole)
+        }
+        if isBatch {
+            pb.putNum(&m, 11, l.count)
+            pb.putNum(&m, 24, numbers[l.count - 1])
+        } else {
+            if first.happenedAt > 0.0 {
+                pb.putNum(&m, 12, Int(first.happenedAt * 1000.0))
+            }
+            if first.dueAt > 0.0 {
+                pb.putNum(&m, 19, Int(first.dueAt * 1000.0))
+            }
+            if first.isRemoval {
+                pb.putNum(&m, 25, 1)
+            }
+        }
+        Packet(first: numbers[0], last: numbers[l.count - 1], count: l.count, isBatch: isBatch, meta: m, payload: payload, replies: [x.reply for x in l], since: time.steady())
+    }
+
+    fun close() {
+        self.box.close()
+        self.isOver.store(true)
+        self.leave()
+        self.giveUp(.closed, 0.0)
+    }
+
+    fun leave() {
+        let place = self.state.with { inout s ->
+            let p = (s.link, s.id)
+            s.link = nil
+            p
+        }
+        if let l = place.0 {
+            let _ = l.ask(15, 5.0) { q ->
+                var b: [UInt8] = []
+                pb.putNum(&b, 1, place.1)
+                pb.putNum(&b, 2, q)
+                b
+            }
+            l.hush(place.1)
+        }
+    }
+}
+
+fun frame(id: Int, p: Packet) -> [UInt8] {
+    var b: [UInt8] = []
+    pb.putNum(&b, 1, id)
+    pb.putNum(&b, 2, p.first)
+    if p.isBatch {
+        pb.putNum(&b, 3, p.count)
+        pb.putNum(&b, 6, p.last)
+    }
+    wire.sending(6, b, p.meta, p.payload)
+}
+
+/// What the lanes of a producer share: who waits for which answer.
+class Desk {
+    /// Messages of `post` that have no answer yet.
+    let open: Atomic[Int] = Atomic(0)
+    let trouble: Mutex[PulsarError?] = Mutex(nil)
+    let bell: Channel[Bool] = Channel(capacity: 1)
+
+    fun answer(c: Reply?, r: Result[Id, PulsarError]) {
+        if let c = c {
+            let _ = c.trySend(r)
+            return
+        }
+        if let err(e) = r {
+            self.trouble.with { inout t -> t = t ?? some(e) }
+        }
+        if self.open.add(-1) == 1 {
+            let _ = self.bell.trySend(true)
+        }
+    }
+
+    /// The first thing that went wrong, once.
+    fun check() fails PulsarError {
+        let e = self.trouble.with { inout t ->
+            let e = t
+            t = nil
+            e
+        }
+        if let e = e {
+            return err(e)
+        }
+    }
+}
+
+/// Sends to one topic. Any number of tasks may use it.
+public class Producer {
+    /// The topic, with its tenant and namespace.
+    public let topic: String
+    let lanes: [Lane]
+    let desk: Desk
+    let isParted: Bool
+
+    /// Sends a struct as JSON, and waits until Pulsar has stored it.
+    ///
+    /// @param key messages with the same key keep their order
+    /// @param happenedAt seconds since 1970
+    /// @param after seconds that it is kept back; only consumers of the kinds `.shared` and `.byKey` wait for it, others get it at once
+    /// @param number its number among all of this producer, such as the line of a file; by itself the next one. Pulsar drops numbers that it had, and [Producer.last] says where to go on
+    public fun send[T: Json](value: T, key: String = "", properties: [String: String] = [:], happenedAt: Double = 0.0, after: Double = 0.0, number: Int = -1) fails PulsarError -> Id = self.sendBytes(js.encode(value).bytes(), key, properties, happenedAt, after, number)
+
+    /// As [Producer.send], for a text.
+    public fun sendText(text: String, key: String = "", properties: [String: String] = [:], happenedAt: Double = 0.0, after: Double = 0.0, number: Int = -1) fails PulsarError -> Id = self.sendBytes(text.bytes(), key, properties, happenedAt, after, number)
+
+    /// As [Producer.send], for bytes.
+    public fun sendBytes(data: [UInt8], key: String = "", properties: [String: String] = [:], happenedAt: Double = 0.0, after: Double = 0.0, number: Int = -1) fails PulsarError -> Id {
+        let c: Reply = Channel(capacity: 1)
+        self.put(item(data, key, properties, happenedAt, after, number, some(c)))?
+        c.receive() ?? err(.closed)
+    }
+
+    /// Sends a struct as JSON without waiting. [Producer.flush] waits for all, and says what went wrong; so does the next `post`. It waits only when very many are on their way.
+    public fun post[T: Json](value: T, key: String = "", properties: [String: String] = [:], happenedAt: Double = 0.0, after: Double = 0.0, number: Int = -1) fails PulsarError {
+        self.postBytes(js.encode(value).bytes(), key, properties, happenedAt, after, number)?
+    }
+
+    /// As [Producer.post], for a text.
+    public fun postText(text: String, key: String = "", properties: [String: String] = [:], happenedAt: Double = 0.0, after: Double = 0.0, number: Int = -1) fails PulsarError {
+        self.postBytes(text.bytes(), key, properties, happenedAt, after, number)?
+    }
+
+    /// As [Producer.post], for bytes.
+    public fun postBytes(data: [UInt8], key: String = "", properties: [String: String] = [:], happenedAt: Double = 0.0, after: Double = 0.0, number: Int = -1) fails PulsarError {
+        self.desk.check()?
+        let _ = self.desk.open.add(1)
+        if let err(e) = self.put(item(data, key, properties, happenedAt, after, number, nil)) {
+            let _ = self.desk.open.add(-1)
+            return err(e)
+        }
+    }
+
+    /// Says that a key is gone: compaction then drops all that was sent with it.
+    public fun remove(key: String) fails PulsarError -> Id {
+        if key.isEmpty {
+            return err(.invalid("remove needs a key"))
+        }
+        let c: Reply = Channel(capacity: 1)
+        self.put(Item(data: [], key: key, properties: [:], happenedAt: 0.0, dueAt: 0.0, number: -1, isRemoval: true, reply: some(c)))?
+        c.receive() ?? err(.closed)
+    }
+
+    /// Waits until all that was posted is stored.
+    ///
+    /// @return the first error since the last `flush` or `post`
+    public fun flush() fails PulsarError {
+        while self.desk.open.load() > 0 {
+            let _ = self.desk.bell.receive(timeout: 0.05)
+        }
+        self.desk.check()?
+    }
+
+    /// The number up to which Pulsar had everything when this producer was opened; -1 for nothing. It needs a `name` that was used before, and a broker with deduplication.
+    /// Of a topic in parts it is that of the part that is the furthest behind; what the others have already is not sent twice.
+    public fun last() -> Int = self.lanes.map { it.had.load() }.min() ?? -1
+
+    /// Waits for what was posted, and ends.
+    public fun close() fails PulsarError {
+        let r = self.flush()
+        for l in self.lanes {
+            l.close()
+        }
+        r?
+    }
+
+    fun put(i: Item) fails PulsarError {
+        let n = self.lanes.count
+        let at = if n == 1 {
+            0
+        } else if !i.key.isEmpty {
+            (hashOf(i.key) & 0x7fffffff) % n
+        } else if i.number >= 0 {
+            // (the same place when it is sent again)
+            i.number % n
+        } else {
+            // a few milliseconds long the same one, so that messages can travel together
+            Int(time.steady() * 200.0) % n
+        }
+        if !self.lanes[at].box.trySend(i, timeout: -1.0) {
+            return err(.closed)
+        }
+    }
+}
+
+fun item(data: [UInt8], key: String, properties: [String: String], happenedAt: Double, after: Double, number: Int, reply: Reply?) -> Item = Item(data: data, key: key, properties: properties, happenedAt: happenedAt, dueAt: if after > 0.0 { time.now() + after } else { 0.0 }, number: number, isRemoval: false, reply: reply)
+
+/// The hash of a text in Java, by which the clients in Java and others choose the part of a topic.
+internal fun hashOf(s: String) -> Int {
+    var h = 0
+    for c in s {
+        let n = Int(c)
+        if n >= 0x10000 {
+            h = h * 31 + (0xd800 + ((n - 0x10000) >> 10)) & 0xffffffff
+            h = h * 31 + (0xdc00 + ((n - 0x10000) & 0x3ff)) & 0xffffffff
+        } else {
+            h = h * 31 + n & 0xffffffff
+        }
+    }
+    h
+}
+
+internal fun open(core: Core, topic: String, name: String, mixesKeys: Bool, packing: Packing) fails PulsarError -> Producer {
+    let t = core.whole(topic)?
+    let n = core.parts(t)?
+    let desk = Desk()
+    var lanes: [Lane] = []
+    for i in 0..<n.max(1) {
+        let l = Lane(core: core, topic: if n == 0 { t } else { "{t}-partition-{i}" }, partition: if n == 0 { -1 } else { i }, isNamed: !name.isEmpty, mixesKeys: mixesKeys, packing: packing, desk: desk, state: Mutex(State(name: name)))
+        when l.attach() {
+            ok(ear) -> {
+                task.spawnDetached { l.keep(ear) }
+                task.spawnDetached { l.work() }
+                lanes.append(l)
+            }
+            err(e) -> {
+                for o in lanes {
+                    o.close()
+                }
+                return err(e)
+            }
+        }
+    }
+    Producer(topic: t, lanes: lanes, desk: desk, isParted: n > 0)
+}
