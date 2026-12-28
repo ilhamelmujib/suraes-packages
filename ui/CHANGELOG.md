@@ -5,6 +5,9 @@
 - `suraes app preview` answers what is at a place of the app: `look N X Y` gives the views there with their boxes and the places in the
   app's code that make them. An editor goes from a press to the code with it (`examples/ide`). `mark FROM LINE COLUMN PATH` tells where the views are that a line of the code makes. The places need a Suraes that knows
   `SURAES_PLACES`; with an older one the lists are empty.
+- An app that runs with `suraes app dev --lines` or `suraes app ios dev --lines` (a simulator) finds code too: after a line `find on` on
+  stdin the next press in its window does nothing in the app and is told as `dev: pressed ["src/main.sur:12:5", …]`, innermost first.
+- `ui.toFront()` brings the app's window before those of other apps on a Mac.
 - **Fixed:** a disabled or loading `Button` in a `Row` took all the room that was left, and squeezed the ones after it.
 - **`Pen.image`** draws a picture in a `Drawing`, `Pen.scale` says how many pixels a point is, and `Image.fromColors` makes a
   picture from the colours that a program computed: a 3D view, a heat map, a camera's frame.
