@@ -1,0 +1,130 @@
+//! Locks on blobs.
+
+import std.log
+import std.task
+import std.task.{Atomic, Channel}
+import std.time
+import std.uuid
+import access.{Access, Ask}
+import clock
+import download
+import errors.{BlobError}
+
+/// How much of its time a holder counts on: the rest is for clocks that do not run alike.
+const TRUST = 0.9
+
+/// A lock that is held. It is renewed until `release`, or until nothing holds this value.
+public class Held: Drop {
+    /// The blob.
+    public let name: String
+    let access: Access
+    internal let path: String
+    internal let id: String
+    /// Until when it is surely held, in microseconds of [clock].
+    let until: Atomic[Int]
+    let isGone: Atomic[Bool]
+    let back: Channel[Bool]
+
+    /// Whether it is surely still held. False a little before others can have it.
+    public fun isHeld() -> Bool = !self.isGone.load() && Double(self.until.load()) / 1.0e6 > clock.seconds()
+
+    /// An error when it is not held any more, to stop with `?` between two steps of the work.
+    public fun check() fails BlobError = if self.isHeld() { ok(()) } else { err(.lost(self.name)) }
+
+    /// Gives it back, so that the next can have it at once. Again does nothing.
+    public fun release() {
+        if self.back.trySend(true) && self.isGone.compareSwap(false, true) {
+            let (a, path, id, name) = (self.access, self.path, self.id, self.name)
+            // in a task of its own: one that was cancelled cannot talk any more
+            let t = task.spawnDetached { lease(a, path, name, "release", id, 0) }
+            when t.joinResult() {
+                ok(err(.lost(_))) -> {}
+                ok(err(e)) -> log.warn().str("error", e.message()).msg("azblob: a lock was not given back, it ends by itself")
+                _ -> {}
+            }
+        }
+    }
+
+    fun drop() {
+        self.release()
+    }
+}
+
+fun lease(a: Access, path: String, name: String, action: String, id: String, seconds: Int) fails BlobError {
+    var h = ["x-ms-lease-action": action]
+    if action == "acquire" {
+        h["x-ms-proposed-lease-id"] = id
+        h["x-ms-lease-duration"] = "{seconds}"
+    } else {
+        h["x-ms-lease-id"] = id
+    }
+    a.ask(Ask(method: "PUT", path: path, query: [("comp", "lease")], headers: h, about: name))?
+}
+
+fun sureUntil(asked: Double, seconds: Int) -> Int = Int((asked + Double(seconds) * TRUST) * 1.0e6)
+
+/// Renews a lock three times in its length, until it is given back or lost. (Without the lock itself, so that it ends when nobody has it.)
+fun keep(a: Access, path: String, name: String, id: String, seconds: Int, until: Atomic[Int], isGone: Atomic[Bool], back: Channel[Bool]) {
+    var pause = Double(seconds) / 3.0
+    loop {
+        if back.receive(timeout: pause) != nil || isGone.load() {
+            return
+        }
+        let asked = clock.seconds()
+        when lease(a, path, name, "renew", id, 0) {
+            ok(_) -> {
+                until.store(sureUntil(asked, seconds))
+                pause = Double(seconds) / 3.0
+            }
+            err(.lost(_)) -> {
+                isGone.store(true)
+                return
+            }
+            err(e) if e.isMissing() -> {
+                isGone.store(true)
+                return
+            }
+            // (Azure renews also one that ended, if nobody had it or wrote since)
+            err(_) -> pause = 0.5
+        }
+    }
+}
+
+/// Takes a lock.
+///
+/// @param wait the most seconds
+internal fun hold(a: Access, path: String, name: String, wait: Double, seconds: Int) fails BlobError -> Held {
+    if seconds < 15 || seconds > 60 {
+        return err(.invalid("Azure holds a lock for 15 to 60 seconds until it is renewed, not {seconds}"))
+    }
+    let end = clock.seconds() + wait
+    let id = uuid.v4().toString()
+    loop {
+        let asked = clock.seconds()
+        when lease(a, path, name, "acquire", id, seconds) {
+            ok(_) -> {
+                let (until, isGone) = (Atomic(sureUntil(asked, seconds)), Atomic(false))
+                let back: Channel[Bool] = Channel(capacity: 1)
+                task.spawnDetached { keep(a, path, name, id, seconds, until, isGone, back) }
+                return Held(name: name, access: a, path: path, id: id, until: until, isGone: isGone, back: back)
+            }
+            err(e) if e.isMissing() -> {
+                // an empty one, to be locked
+                let r = a.ask(Ask(method: "PUT", path: path, headers: ["x-ms-blob-type": "BlockBlob", "if-none-match": "*", "content-type": "application/octet-stream"], about: name))
+                if let err(x) = r {
+                    if !x.isChanged() && !x.isLocked() {
+                        return err(x)
+                    }
+                }
+            }
+            err(e) if e.code() == "LeaseAlreadyPresent" || e.code() == "LeaseIsBreakingAndCannotBeAcquired" -> {
+                let rest = end - clock.seconds()
+                if rest <= 0.0 {
+                    return err(.busy(name))
+                }
+                time.sleep(rest.min(0.5))
+            }
+            err(e) -> return err(e)
+        }
+    }
+}

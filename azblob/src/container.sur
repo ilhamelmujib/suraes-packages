@@ -1,0 +1,634 @@
+//! A container, and the blobs in it.
+
+import std.fs
+import std.file.{File}
+import std.json as js
+import std.random.{Rng}
+import std.task.{Atomic, Mutex}
+import std.time
+import std.uuid
+import access.{Access, Ask}
+import blob
+import blob.{Blob, Content, Folder, Only, Page, Tier}
+import download
+import errors.{BlobError}
+import held
+import held.{Held}
+import link
+import link.{Lent}
+import upload
+import upload.{Sent}
+
+/// The end of a blob to which this program adds, or -1: one task adds at a time.
+class End {
+    let at: Mutex[Int] = Mutex(-1)
+}
+
+/// A container: a place for blobs.
+public class Container {
+    let access: Access
+    public let name: String
+    let lent: Mutex[Lent]
+    let ends: Mutex[[String: End]] = Mutex([:])
+
+    fun path(name: String) fails BlobError -> String = "/{self.name}/{blob.clean(name)?}"
+
+    // ---------- writing ----------
+
+    /// Puts a struct there, as JSON.
+    ///
+    /// @param only when it is written: `.absent`, `.same(tag)`
+    /// @param held the lock on this blob, if you hold it
+    /// @param metadata words of your own, in ASCII; their names as those of variables
+    /// @param cache what browsers may do with it: `max-age=3600`
+    /// @return its new tag
+    public fun put[T: Json](name: String, value: T, only: Only = .always, held: Held? = nil, metadata: [String: String] = [:], cache: String = "") fails BlobError -> String =
+        self.putBytes(name, js.encode(value).bytes(), "application/json", only, held, metadata, cache)
+
+    public fun putText(name: String, text: String, type: String = "text/plain; charset=utf-8", only: Only = .always, held: Held? = nil, metadata: [String: String] = [:], cache: String = "") fails BlobError -> String =
+        self.putBytes(name, text.bytes(), type, only, held, metadata, cache)
+
+    /// @param type what it is, `image/png`; without it, by the end of the name
+    public fun putBytes(name: String, data: [UInt8], type: String = "", only: Only = .always, held: Held? = nil, metadata: [String: String] = [:], cache: String = "", tier: Tier? = nil) fails BlobError -> String {
+        var h = about(name, type, metadata, cache, tier)?
+        h["x-ms-blob-type"] = "BlockBlob"
+        self.save(name, Ask(method: "PUT", path: self.path(name)?, headers: h, data: data, about: name), only, held)
+    }
+
+    /// Puts a file of this computer there, in blocks when it is large, never all in memory. Others see the blob when it is whole.
+    ///
+    /// Blocks that are there already are not sent again. So when the program ends in the middle, the next call goes on where it was, and a file that changed a
+    /// little sends the blocks that changed.
+    ///
+    /// @param onProgress is told the bytes that are there, and how many it will be
+    public fun putFile(name: String, from: String, type: String = "", only: Only = .always, held: Held? = nil, metadata: [String: String] = [:], cache: String = "", tier: Tier? = nil, onProgress: (Int, Int) -> () = { _, _ -> () }) fails BlobError -> Sent {
+        let size = sizeOf(from)?
+        if size <= upload.BLOCK {
+            let data = fs.readBytes(from).mapErr { e -> BlobError.invalid("{from}: {e.message()}") }?
+            let tag = self.putBytes(name, data, type, only, held, metadata, cache, tier)?
+            onProgress(size, size)
+            return Sent(tag: tag, size: size, sent: size)
+        }
+        let path = self.path(name)?
+        let lock = under(name, held)?
+        var sent = 0
+        var tried = 0
+        loop {
+            tried += 1
+            let (ids, n) = upload.blocks(self.access, path, from, size, lock, name, onProgress)?
+            sent += n
+            when self.commit(name, path, ids, about(name, type, metadata, cache, tier)?, only, held) {
+                ok(tag) -> return Sent(tag: tag, size: size, sent: sent)
+                // somebody else finished this blob meanwhile, and Azure threw our blocks away
+                err(e) if e.code() == "InvalidBlockList" && tried < 5 -> {}
+                err(e) -> return err(e)
+            }
+        }
+    }
+
+    fun commit(name: String, path: String, ids: [String], h: [String: String], only: Only, held: Held?) fails BlobError -> String =
+        self.save(name, Ask(method: "PUT", path: path, query: [("comp", "blocklist")], headers: h, data: upload.listOf(ids), about: name), only, held)
+
+    /// Writes a blob piece by piece, without knowing how large it will be. Others see it when `f` ended well, and then all of it; when `f` fails, nothing changes.
+    public fun write(name: String, type: String = "", only: Only = .always, held: Held? = nil, metadata: [String: String] = [:], cache: String = "", tier: Tier? = nil, f: (Writer) fails -> ()) fails Error -> String {
+        let h = about(name, type, metadata, cache, tier)?
+        let path = self.path(name)?
+        let w = Writer(access: self.access, path: path, name: name, lock: under(name, held)?, there: upload.there(self.access, path, [:], name)?)
+        f(w)?
+        let ids = w.finish()?
+        let tag = self.commit(name, path, ids, h, only, held)?
+        tag
+    }
+
+    /// Sends a write. When its answer gets lost, looks whether it was made.
+    fun save(name: String, ask: Ask, only: Only, held: Held?) fails BlobError -> String {
+        var a = ask
+        for (k, v) in under(name, held)? {
+            a.headers[k] = v
+        }
+        // (a write with a condition cannot just be made twice)
+        var mark = uuid.v4().simple()
+        when only {
+            .always -> mark = ""
+            .absent -> a.headers["if-none-match"] = "*"
+            .same(tag) -> {
+                if tag.isEmpty {
+                    return err(.invalid("{name}: the tag is empty"))
+                }
+                a.headers["if-match"] = tag
+            }
+        }
+        if !mark.isEmpty {
+            a.headers["x-ms-meta-{blob.MARK}"] = mark
+        }
+        let came = self.access.exchange(a)
+        let e = when came.result {
+            ok(r) -> return r.headers.get("etag") ?? ""
+            err(e) -> e
+        }
+        // (of a write without content it is not known whether it was sent twice)
+        if mark.isEmpty || !(came.wasLost || a.data.isEmpty) || !(e.isChanged() || isSilent(e)) {
+            return err(e)
+        }
+        // it was sent, and an answer got lost: is it ours that is there?
+        let r = self.access.ask(Ask(method: "HEAD", path: a.path, about: name))
+        when r {
+            ok(r) if r.headers.get("x-ms-meta-{blob.MARK}") == mark -> r.headers.get("etag") ?? ""
+            _ -> err(.unsure("{name}: the answer to a write got lost, and somebody else may have written since"))
+        }
+    }
+
+    /// Reads a struct, lets `f` change it, and writes it if nobody was faster; otherwise again. So no change of anybody gets lost.
+    ///
+    /// @param f gets nil when there is no blob; it may run several times
+    /// @return what was written
+    public fun change[T: Json](name: String, held: Held? = nil, f: (T?) fails -> T) fails Error -> T {
+        var chance = Rng()
+        var tried = 0
+        loop {
+            let c = self.read(name)?
+            // (a lock makes an empty blob when there was none)
+            let old: T? = if let c = c { if c.data.isEmpty { nil } else { some(decoded(name, c.data)?) } }
+            let new = f(old)?
+            when self.put(name, new, only: if let c = c { .same(c.blob.tag) } else { .absent }, held: held, metadata: c?.blob.metadata ?? [:]) {
+                ok(_) -> return new
+                err(e) if e.isChanged() && tried < 60 -> {}
+                err(e) -> return refuse(e)?
+            }
+            tried += 1
+            time.sleep(0.01 * Double(1 << tried.min(6)) * chance.next())
+        }
+    }
+
+    /// Adds to the end of a blob, and makes it when it is not there. What many programs add stays whole, and is there once, also when an answer gets lost.
+    ///
+    /// Such a blob is of a kind of its own: `append` does not work on one that was put there, and Azure takes at most 50,000 additions.
+    ///
+    /// @return where in the blob it stands
+    public fun append(name: String, data: [UInt8]) fails BlobError -> Int {
+        if data.isEmpty || data.count > 100 * 1024 * 1024 {
+            return err(.invalid("{name}: at least a byte and at most 100 MiB are added at a time"))
+        }
+        let path = self.path(name)?
+        let end = self.ends.with { inout m ->
+            let e = m.get(name) ?? End()
+            m[name] = e
+            e
+        }
+        end.at.with { inout at -> self.add(name, path, data, &at) }
+    }
+
+    public fun appendText(name: String, text: String) fails BlobError -> Int = self.append(name, text.bytes())
+
+    fun add(name: String, path: String, data: [UInt8], inout at: Int) fails BlobError -> Int {
+        var chance = Rng()
+        var tried = 0
+        loop {
+            if at < 0 {
+                at = if let b = self.info(name)? { b.size } else { self.begin(name, path)? }
+            }
+            let came = self.access.exchange(Ask(method: "PUT", path: path, query: [("comp", "appendblock")], headers: ["x-ms-blob-condition-appendpos": "{at}"], data: data, about: name))
+            let was = at
+            when came.result {
+                ok(_) -> {
+                    at += data.count
+                    return was
+                }
+                err(e) -> {
+                    at = -1
+                    let isMoved = e.code() == "AppendPositionConditionNotMet"
+                    if came.wasLost && (isMoved || isSilent(e)) {
+                        // was it done?
+                        when self.bytesAt(name, was, data.count) {
+                            ok(there) -> if there == data {
+                                at = was + data.count
+                                return was
+                            }
+                            err(_) -> return err(.unsure("{name}: the answer to an addition got lost"))
+                        }
+                        if !isMoved {
+                            return err(e)
+                        }
+                    }
+                    if !(isMoved || e.isMissing()) || tried >= 60 {
+                        return err(e)
+                    }
+                }
+            }
+            tried += 1
+            time.sleep(0.005 * Double(1 << tried.min(6)) * chance.next())
+        }
+    }
+
+    /// Makes a blob to add to; where its end is.
+    fun begin(name: String, path: String) fails BlobError -> Int {
+        when self.access.ask(Ask(method: "PUT", path: path, headers: ["x-ms-blob-type": "AppendBlob", "if-none-match": "*", "content-type": blob.typeOf(name)], about: name)) {
+            ok(_) -> 0
+            err(e) if e.isChanged() -> (self.info(name)?)?.size ?? 0
+            err(e) -> err(e)
+        }
+    }
+
+    // ---------- reading ----------
+
+    /// Reads a struct; nil when it is not there.
+    public fun get[T: Json](name: String) fails BlobError -> T? {
+        let c = self.read(name)? ?? return nil
+        some(decoded(name, c.data)?)
+    }
+
+    public fun text(name: String) fails BlobError -> String? {
+        let c = self.read(name)? ?? return nil
+        some(blob.asText(c.data, name)?)
+    }
+
+    public fun bytes(name: String) fails BlobError -> [UInt8]? = (self.read(name)?)?.data
+
+    /// A blob with all that is known about it; nil when it is not there. It is one version of it, also when somebody writes meanwhile.
+    public fun read(name: String) fails BlobError -> Content? {
+        let path = self.path(name)?
+        var tried = 0
+        loop {
+            tried += 1
+            let (b, head) = download.first(self.access, path, name)? ?? return nil
+            if head.count >= b.size {
+                return some(Content(blob: b, data: head))
+            }
+            let parts: Mutex[[[UInt8]]] = Mutex(List.filled((b.size + download.PART - 1) / download.PART, []))
+            parts.with { inout l -> l[0] = head }
+            when download.rest(self.access, path, b, { at, d ->
+                parts.with { inout l -> l[at / download.PART] = d }
+            }) {
+                ok(_) -> {
+                    var all: [UInt8] = []
+                    for p in parts.get() {
+                        all.addAll(p)
+                    }
+                    return some(Content(blob: b, data: all))
+                }
+                err(e) if (e.isChanged() || e.isMissing()) && tried < 5 -> {}
+                err(e) -> return err(e)
+            }
+        }
+    }
+
+    /// A part of a blob.
+    ///
+    /// @param at the first byte
+    /// @return fewer bytes when the blob ends before
+    public fun bytesAt(name: String, at: Int, count: Int) fails BlobError -> [UInt8] {
+        if at < 0 || count < 1 {
+            return err(.invalid("{name}: no part begins at {at} and has {count} bytes"))
+        }
+        when self.access.ask(Ask(method: "GET", path: self.path(name)?, headers: ["x-ms-range": "bytes={at}-{at + count - 1}"], about: name)) {
+            ok(r) -> r.body
+            err(.refused(416, _, _)) -> []
+            err(e) -> err(e)
+        }
+    }
+
+    /// Gives a blob piece by piece, in order, without holding it in memory. All pieces are of one version: when the blob changes meanwhile, that is an error.
+    public fun pieces(name: String, f: ([UInt8]) fails -> ()) fails Error {
+        let path = self.path(name)?
+        let (b, head) = download.first(self.access, path, name)? ?? return refuse(.refused(status: 404, code: "BlobNotFound", message: "{name}: it is not there"))?
+        if !head.isEmpty {
+            f(head)?
+        }
+        var at = head.count
+        while at < b.size {
+            let d = download.part(self.access, path, b, at, download.PART.min(b.size - at))?
+            f(d)?
+            at += d.count
+        }
+    }
+
+    /// Gets a blob into a file of this computer, by several tasks and without holding it in memory. The file appears when it is whole.
+    ///
+    /// @return false when the blob is not there
+    public fun getFile(name: String, to: String, onProgress: (Int, Int) -> () = { _, _ -> () }) fails BlobError -> Bool {
+        let path = self.path(name)?
+        let half = "{to}.{uuid.v4().simple()[0:8]}.part"
+        var tried = 0
+        loop {
+            tried += 1
+            let (b, head) = download.first(self.access, path, name)? ?? return false
+            when self.into(half, path, b, head, onProgress) {
+                ok(_) -> {
+                    fs.rename(half, to).mapErr { e -> BlobError.invalid("{to}: {e.message()}") }?
+                    return true
+                }
+                err(e) -> {
+                    let _ = fs.remove(half)
+                    if !(e.isChanged() || e.isMissing()) || tried >= 5 {
+                        return err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    fun into(half: String, path: String, b: Blob, head: [UInt8], onProgress: (Int, Int) -> ()) fails BlobError {
+        let file = Mutex(File.open(half).mapErr { e -> BlobError.invalid(e.message()) }?)
+        let put = { at: Int, d: [UInt8] -> file.with { f -> f.writeAt(at, d).mapErr { e -> BlobError.invalid(e.message()) } } }
+        put(0, head)?
+        let done = Mutex(head.count)
+        onProgress(head.count, b.size)
+        if head.count < b.size {
+            download.rest(self.access, path, b, { at, d ->
+                let r = put(at, d)
+                done.with { inout n ->
+                    n += d.count
+                    onProgress(n, b.size)
+                }
+                r
+            })?
+        }
+        file.with { it.close() }
+    }
+
+    /// What is known about a blob, without what is in it; nil when it is not there.
+    public fun info(name: String) fails BlobError -> Blob? = download.info(self.access, self.path(name)?, name)
+
+    // ---------- order ----------
+
+    /// All blobs whose names begin so, by name.
+    public fun list(prefix: String = "") fails BlobError -> [Blob] {
+        var out: [Blob] = []
+        self.each(prefix) { b ->
+            out.append(b)
+            true
+        }?
+        out
+    }
+
+    /// Gives the blobs one after another, while `f` says true. For containers with more blobs than fit in memory.
+    public fun each(prefix: String = "", f: (Blob) -> Bool) fails BlobError {
+        var next = ""
+        loop {
+            let p = self.page(prefix, "", next)?
+            for b in p.blobs {
+                if !f(b) {
+                    return
+                }
+            }
+            if p.next.isEmpty {
+                return
+            }
+            next = p.next
+        }
+    }
+
+    /// What lies directly in a folder: `""`, or `photos/2026`.
+    public fun folder(name: String = "") fails BlobError -> Folder {
+        var out = Folder(blobs: [], folders: [])
+        let prefix = if name.isEmpty || name.endsWith("/") { name } else { "{name}/" }
+        var next = ""
+        loop {
+            let p = self.page(prefix, "/", next)?
+            out.blobs.addAll(p.blobs)
+            out.folders.addAll(p.folders)
+            if p.next.isEmpty {
+                return out
+            }
+            next = p.next
+        }
+    }
+
+    fun page(prefix: String, by: String, next: String) fails BlobError -> Page {
+        var q = [("restype", "container"), ("comp", "list"), ("include", "metadata")]
+        if !prefix.isEmpty {
+            q.append(("prefix", prefix))
+        }
+        if !by.isEmpty {
+            q.append(("delimiter", by))
+        }
+        if !next.isEmpty {
+            q.append(("marker", next))
+        }
+        blob.page((self.access.ask(Ask(method: "GET", path: "/{self.name}", query: q, about: self.name))?).body)
+    }
+
+    /// Deletes a blob.
+    ///
+    /// @return whether it was there
+    public fun delete(name: String, only: Only = .always, held: Held? = nil) fails BlobError -> Bool {
+        var h = under(name, held)?
+        if let .same(tag) = only {
+            h["if-match"] = tag
+        }
+        // (with its snapshots: Azure refuses otherwise)
+        h["x-ms-delete-snapshots"] = "include"
+        let came = self.access.exchange(Ask(method: "DELETE", path: self.path(name)?, headers: h, about: name))
+        when came.result {
+            ok(_) -> true
+            err(e) if e.isMissing() -> came.wasLost
+            err(e) -> err(e)
+        }
+    }
+
+    /// Deletes all blobs whose names begin so.
+    ///
+    /// @return how many were there
+    public fun deleteAll(prefix: String) fails BlobError -> Int {
+        if prefix.isEmpty {
+            return err(.invalid("an empty prefix would delete all blobs; `remove` does that, with the container"))
+        }
+        let names = (self.list(prefix)?).map { it.name }.toList()
+        let next = Atomic(0)
+        let gone = Atomic(0)
+        let failed: Mutex[BlobError?] = Mutex(nil)
+        scope {
+            for _ in 0..<names.count.min(16) {
+                spawn {
+                    loop {
+                        let i = next.add(1)
+                        if i >= names.count || failed.get() != nil {
+                            break
+                        }
+                        when self.delete(names[i]) {
+                            ok(isGone) -> if isGone {
+                                gone.add(1)
+                            }
+                            err(e) -> failed.with { inout x -> x = x ?? e }
+                        }
+                    }
+                }
+            }
+        }
+        if let e = failed.get() {
+            return err(e)
+        }
+        gone.load()
+    }
+
+    /// Copies a blob within this account, without getting it. Waits until it is done.
+    ///
+    /// @param to the name of the copy
+    /// @param into another container of this account
+    public fun copy(from: String, to: String, into: Container? = nil) fails BlobError {
+        let there = into ?? self
+        let path = there.path(to)?
+        let source = self.access.target(Ask(method: "GET", path: self.path(from)?))
+        let r = self.access.ask(Ask(method: "PUT", path: path, headers: ["x-ms-copy-source": source], about: "{from} to {to}"))?
+        var state = r.headers.get("x-ms-copy-status") ?? "success"
+        var pause = 0.05
+        while state == "pending" {
+            time.sleep(pause)
+            pause = (pause * 1.5).min(2.0)
+            let now = self.access.ask(Ask(method: "HEAD", path: path, about: to))?
+            state = now.headers.get("x-ms-copy-status") ?? "success"
+        }
+        if state != "success" {
+            return err(.refused(status: 409, code: "CopyFailed", message: "{from} to {to}: {state}"))
+        }
+    }
+
+    /// Moves a blob to where it is cheaper to keep, or quicker to read.
+    public fun setTier(name: String, tier: Tier) fails BlobError {
+        self.access.ask(Ask(method: "PUT", path: self.path(name)?, query: [("comp", "tier")], headers: ["x-ms-access-tier": tier.word()], about: name))?
+    }
+
+    // ---------- locks ----------
+
+    /// Locks a blob: until it is given back, Azure refuses every write that comes without this lock. An empty blob is made when it is not there.
+    ///
+    /// @param wait how many seconds to wait while somebody else has it
+    /// @param seconds after how long others can have it when this program is gone, 15 to 60
+    public fun hold(name: String, wait: Double = 0.0, seconds: Int = 30) fails BlobError -> Held = held.hold(self.access, self.path(name)?, name, wait, seconds)
+
+    // ---------- links ----------
+
+    /// An address under which everybody who has it can get this blob, for a while. Nothing is asked, so nothing says whether the blob is there.
+    ///
+    /// @param seconds for how long
+    /// @param saveAs a name under which a browser saves it, instead of showing it
+    public fun link(name: String, seconds: Int, saveAs: String = "") fails BlobError -> String = self.linked(name, "r", seconds, saveAs)
+
+    /// An address to which somebody without an account can send this blob, with a `PUT` and the header `x-ms-blob-type: BlockBlob`.
+    ///
+    /// @param replace whether it may replace one that is there
+    public fun uploadLink(name: String, seconds: Int, replace: Bool = false) fails BlobError -> String = self.linked(name, if replace { "cw" } else { "c" }, seconds, "")
+
+    fun linked(name: String, may: String, seconds: Int, saveAs: String) fails BlobError -> String {
+        let path = self.path(name)?
+        "{self.access.address}{path}?{link.query(self.access, self.lent, "b", "{self.name}/{name}", may, seconds, saveAs)?}"
+    }
+
+    /// The address of this container for another program, with which `connect(address)` gives it `container(name)`.
+    ///
+    /// @param canWrite whether it may also write and delete
+    public fun containerLink(seconds: Int, canWrite: Bool = false) fails BlobError -> String =
+        "{self.access.address}/{self.name}?{link.query(self.access, self.lent, "c", self.name, if canWrite { "racwdl" } else { "rl" }, seconds, "")?}"
+
+    // ---------- the container ----------
+
+    /// Makes the container, unless it is there.
+    ///
+    /// @param isPublic whether everybody may read its blobs; the account has to allow it
+    /// @return whether it was made now
+    public fun make(isPublic: Bool = false) fails BlobError -> Bool {
+        let h: [String: String] = if isPublic { ["x-ms-blob-public-access": "blob"] } else { [:] }
+        when self.access.ask(Ask(method: "PUT", path: "/{self.name}", query: [("restype", "container")], headers: h, about: self.name)) {
+            ok(_) -> true
+            err(e) if e.code() == "ContainerAlreadyExists" -> false
+            err(e) -> err(e)
+        }
+    }
+
+    /// Whether the container is there.
+    public fun exists() fails BlobError -> Bool = when self.access.ask(Ask(method: "HEAD", path: "/{self.name}", query: [("restype", "container")], about: self.name)) {
+        ok(_) -> true
+        err(e) if e.code() == "ContainerNotFound" -> false
+        err(e) -> return err(e)
+    }
+
+    /// Deletes the container with all that is in it.
+    public fun remove() fails BlobError {
+        self.access.ask(Ask(method: "DELETE", path: "/{self.name}", query: [("restype", "container")], about: self.name))?
+    }
+}
+
+/// Where a blob is written piece by piece.
+public class Writer {
+    let access: Access
+    let path: String
+    let name: String
+    let lock: [String: String]
+    let there: upload.There
+    let state: Mutex[([UInt8], [String])] = Mutex(([], []))
+
+    public fun write(data: [UInt8]) fails BlobError = self.state.with { inout s ->
+        s.0.addAll(data)
+        while s.0.count >= upload.BLOCK {
+            let block = s.0[0:upload.BLOCK]
+            s.0 = s.0[upload.BLOCK:]
+            s.1.append(self.send(s.1.count, block)?)
+        }
+    }
+
+    public fun writeText(text: String) fails BlobError = self.write(text.bytes())
+
+    fun send(index: Int, block: [UInt8]) fails BlobError -> String {
+        let id = upload.idOf(index, block, self.there.length)
+        if !self.there.names.containsKey(id) {
+            upload.putBlock(self.access, self.path, id, block, self.lock, self.name)?
+        }
+        id
+    }
+
+    internal fun finish() fails BlobError -> [String] = self.state.with { inout s ->
+        if !s.0.isEmpty {
+            s.1.append(self.send(s.1.count, s.0)?)
+            s.0 = []
+        }
+        s.1
+    }
+}
+
+internal fun make(access: Access, name: String, lent: Mutex[Lent]) -> Container = Container(access: access, name: name, lent: lent)
+
+/// Whether no answer came.
+fun isSilent(e: BlobError) -> Bool = when e {
+    .connect(_) -> true
+    .refused(status, _, _) -> status >= 500
+    _ -> false
+}
+
+fun refuse[T](e: BlobError) fails BlobError -> T = err(e)
+
+fun sizeOf(path: String) fails BlobError -> Int {
+    let f = File.open(path, create: false, readOnly: true).mapErr { e -> BlobError.invalid(e.message()) }?
+    f.size().mapErr { e -> .invalid(e.message()) }
+}
+
+fun decoded[T: Json](name: String, data: [UInt8]) fails BlobError -> T =
+    js.decode[T](blob.asText(data, name)?).mapErr { e -> .shape("{name}: {e.message()}") }
+
+/// The header of a lock, for a write to its blob.
+fun under(name: String, held: Held?) fails BlobError -> [String: String] {
+    let h = held ?? return [:]
+    if h.name != name {
+        return err(.invalid("the lock is on {h.name} and not on {name}"))
+    }
+    h.check()?
+    ["x-ms-lease-id": h.id]
+}
+
+/// The headers that say what a blob is.
+fun about(name: String, type: String, metadata: [String: String], cache: String, tier: Tier?) fails BlobError -> [String: String] {
+    var h = ["x-ms-blob-content-type": if type.isEmpty { blob.typeOf(name) } else { type }]
+    if !cache.isEmpty {
+        h["x-ms-blob-cache-control"] = cache
+    }
+    if let t = tier {
+        h["x-ms-access-tier"] = t.word()
+    }
+    for (k, v) in metadata {
+        let isName = !k.isEmpty && k.bytes().all { (it >= 97 && it <= 122) || (it >= 65 && it <= 90) || it == 95 || (it >= 48 && it <= 57) } && k.bytes()[0] > 57
+        if !isName || !v.bytes().all({ it >= 32 && it < 127 }) || v.trim() != v {
+            return err(.invalid("{name}: metadata \"{k}\" cannot be sent: Azure takes names as those of variables, and values in ASCII"))
+        }
+        h["x-ms-meta-{k.lowercased()}"] = v
+    }
+    h
+}

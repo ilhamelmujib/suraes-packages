@@ -1,0 +1,186 @@
+//! Against a real server: a connection string in `AZBLOB_TEST`, such as that of Azurite. Without it these tests do nothing.
+
+import std.crypto
+import std.env
+import std.fs
+import std.net
+import std.task.{Atomic, Mutex}
+import client
+import container.{Container}
+import ground.{no, temp, tried}
+
+@derive(Json, Eq, Debug)
+struct Count {
+    n: Int
+}
+
+// ---------- a line that loses answers ----------
+
+/// Between us and the server. It lets requests through and throws away some of the answers, with their connections.
+class Between {
+    let target: String
+    let isOver: Atomic[Bool] = Atomic(false)
+    /// How many of the next answers get lost.
+    let losses: Atomic[Int] = Atomic(0)
+    /// Cuts everything once, after so many bytes to the server; 0: never.
+    let limit: Atomic[Int] = Atomic(0)
+    let passed: Atomic[Int] = Atomic(0)
+    let open: Mutex[[net.Conn]] = Mutex([])
+
+    fun serve(l: net.Listener) {
+        scope {
+            while let ok(c) = l.accept() {
+                if self.isOver.load() {
+                    c.close()
+                    break
+                }
+                spawn {
+                    if let ok(d) = net.connect(self.target) {
+                        self.open.with { inout o ->
+                            o.append(c)
+                            o.append(d)
+                        }
+                        scope {
+                            spawn self.pipe(c, d, true)
+                            spawn self.pipe(d, c, false)
+                        }
+                        d.close()
+                    }
+                    c.close()
+                }
+            }
+        }
+    }
+
+    fun pipe(a: net.Conn, b: net.Conn, isUp: Bool) {
+        loop {
+            var x: [UInt8] = []
+            if (a.readInto(&x).ok() ?? 0) == 0 {
+                break
+            }
+            if !isUp && self.losses.load() > 0 {
+                self.losses.add(-1)
+                break
+            }
+            if b.write(x).isErr() {
+                break
+            }
+            if isUp && self.limit.load() > 0 && self.passed.add(x.count) > self.limit.load() {
+                self.limit.store(0)
+                self.cut()
+            }
+        }
+        a.shutdown()
+        b.shutdown()
+    }
+
+    fun cut() {
+        for c in self.open.with({ inout o ->
+            let all = o
+            o = []
+            all
+        }) {
+            c.shutdown()
+        }
+    }
+}
+
+fun between(f: (Between, Container, Container) -> ()) {
+    tried { s, c ->
+        let l = net.listen("127.0.0.1:0").unwrap()
+        let place = client.addressOf(s).split("://").last.unwrap()
+        let (host, _) = place.splitOnce("/") ?? (place, "")
+        let b = Between(target: host)
+        scope {
+            spawn b.serve(l)
+            let far = client.connect((env.var("AZBLOB_TEST") ?? "").replace(host, l.address)).unwrap()
+            f(b, c, far.container(c.name).unwrap())
+            far.close()
+            b.isOver.store(true)
+            b.cut()
+            if let ok(x) = net.connect(l.address) {
+                x.close()
+            }
+        }
+        l.close()
+    }
+}
+
+@test
+fun answersThatGetLost() {
+    between { b, c, far ->
+        // on a new connection, and on one that was kept, where the client below us sends again by itself
+        for (i, n) in [1, 1, 2, 3].enumerate() {
+            b.losses.store(n)
+            far.putText("a{i}", "mine", only: .absent).unwrap()
+            assertEq(b.losses.load(), 0)
+            assert(no(far.putText("a{i}", "again", only: .absent)).isChanged())
+        }
+        for i in 0..<12 {
+            b.losses.store(i % 4)
+            far.change("n.json") { old: Count? -> Count(n: (old?.n ?? 0) + 1) }.unwrap()
+        }
+        assertEq(c.get("n.json").unwrap(), Count(n: 12))
+        for i in 0..<12 {
+            b.losses.store(i % 4)
+            far.appendText("log", "same\n").unwrap()
+        }
+        assertEq(c.text("log").unwrap().unwrap().count, 60)
+        b.losses.store(0)
+        // an empty one, of which nobody can count how often it was sent
+        far.text("a0").unwrap()
+        b.losses.store(1)
+        far.putBytes("empty", [], only: .absent).unwrap()
+    }
+}
+
+@test
+fun somebodyWritesBetween() {
+    between { b, c, far ->
+        // the answer gets lost, and before we ask again somebody replaces what we wrote: nobody can say what was
+        var unsure = 0
+        for i in 0..<6 {
+            let name = "u{i}"
+            b.losses.store(2)
+            scope {
+                spawn {
+                    while c.info(name).unwrap() == nil {
+                    }
+                    c.putText(name, "theirs").unwrap()
+                }
+                when far.putText(name, "mine", only: .absent) {
+                    ok(_) -> {}
+                    err(.unsure(_)) -> unsure += 1
+                    err(e) -> assert(false, e.message())
+                }
+            }
+            assertEq(c.text(name).unwrap(), "theirs")
+        }
+        assert(unsure > 0)
+    }
+}
+
+@test
+fun aLargeFileOverABadLine() {
+    between { b, c, far ->
+        let data = crypto.randomBytes(26000001)
+        let from = temp()
+        fs.writeBytes(from, data).unwrap()
+        b.limit.store(12000000)
+        far.putFile("big.bin", from).unwrap()
+        assertEq(b.limit.load(), 0)
+        assert(c.bytes("big.bin").unwrap().unwrap() == data)
+        // a program that ended in the middle: its blocks are there, and are not sent again
+        var other = crypto.randomBytes(26000001)
+        fs.writeBytes(from, other).unwrap()
+        let half = c.write("big.bin") { w ->
+            w.write(other[0:9000000])?
+            err(Error.msg("the end"))
+        }
+        assert(half.isErr())
+        assert(c.bytes("big.bin").unwrap().unwrap() == data)
+        assertEq(c.putFile("big.bin", from).unwrap().sent, 26000001 - 1 * 8 * 1024 * 1024)
+        assert(c.bytes("big.bin").unwrap().unwrap() == other)
+        fs.remove(from).unwrap()
+    }
+}

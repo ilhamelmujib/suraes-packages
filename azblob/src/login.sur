@@ -1,0 +1,164 @@
+//! Who asks: a key, a link, or an account of Microsoft Entra.
+
+import std.crypto
+import std.crypto.{HmacKey}
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.process
+import std.task.{Mutex}
+import std.time
+import std.url
+import errors.{BlobError}
+
+const RESOURCE = "https://storage.azure.com"
+const ASSERTION = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+/// Where an account of Entra gets its passes.
+internal enum Source {
+    /// A program with a secret: the page, and its form.
+    secret(String, String)
+    /// A program in Kubernetes: the page, its form, and the file with the proof (which is changed from time to time).
+    workload(String, String, String)
+    /// The account that Azure gave to this computer or app: the address, a header and its value.
+    machine(String, String, String)
+    /// The person who ran `az login`.
+    person
+}
+
+internal enum Who {
+    /// Nobody: for containers that everybody may read.
+    anyone
+    /// The key of the account.
+    key(HmacKey)
+    /// What stands behind the `?` of a link.
+    link(String)
+    entra(Logins)
+}
+
+struct Pass {
+    token: String = ""
+    until: Double = 0.0
+}
+
+/// The passes of an account of Entra.
+internal class Logins {
+    let source: Source
+    let web: http.Client
+    let pass: Mutex[Pass] = Mutex(Pass())
+
+    /// The pass, fetched by one task while the others wait for it.
+    internal fun token() fails BlobError -> String = self.pass.with { inout p ->
+        let now = time.now()
+        if p.until <= now {
+            p = self.fetch(now)?
+        }
+        p.token
+    }
+
+    /// Forgets a pass that was refused.
+    internal fun forget(token: String) {
+        self.pass.with { inout p ->
+            if p.token == token {
+                p = Pass()
+            }
+        }
+    }
+
+    fun fetch(now: Double) fails BlobError -> Pass {
+        if let .person = self.source {
+            let o = process.output("az", ["account", "get-access-token", "--resource", RESOURCE, "--output", "json"]).mapErr { _ -> nobody() }?
+            if o.code != 0 {
+                return err(.invalid("no login: `az account get-access-token` said: {o.errorText().trim()}"))
+            }
+            return read(o.text(), now)
+        }
+        var tried = 0
+        loop {
+            tried += 1
+            let r = when self.source {
+                .secret(page, form) -> self.web.post(page, formOf(form))
+                .workload(page, form, file) -> {
+                    let proof = fs.readText(file).mapErr { e -> BlobError.invalid("{file}: {e.message()}") }?
+                    self.web.post(page, formOf("{form}&client_assertion_type={url.percentEncode(ASSERTION)}&client_assertion={url.percentEncode(proof.trim())}"))
+                }
+                .machine(at, name, value) -> self.web.get(at, headers: [name: value])
+                .person -> return err(nobody())
+            }
+            var e = BlobError.connect("")
+            when r {
+                ok(a) -> {
+                    let text = a.text().ok() ?? ""
+                    if a.isSuccess() {
+                        return read(text, now)
+                    }
+                    let v = js.decode[js.Value](text).ok() ?? js.Value.null
+                    let said = v.get("error_description")?.asStr() ?? v.get("message")?.asStr() ?? text
+                    e = .refused(status: a.status, code: v.get("error")?.asStr() ?? "", message: "no login: {said.split("\r\n").first ?? ""}")
+                    if a.status < 500 && ![404, 410, 429].contains(a.status) {
+                        return err(e)
+                    }
+                }
+                err(x) -> e = .connect("no login: {x.message()}")
+            }
+            if tried >= 5 {
+                return err(e)
+            }
+            time.sleep(0.25 * Double(1 << tried))
+        }
+    }
+}
+
+fun formOf(form: String) -> http.Body = http.body(form.bytes(), contentType: "application/x-www-form-urlencoded")
+
+fun nobody() -> BlobError = .invalid("nobody is logged in: give an address with a key, set AZURE_STORAGE_CONNECTION_STRING, or run `az login`. In Azure, give the computer or the app an identity")
+
+/// A number that some of the servers write as text.
+fun number(v: js.Value?) -> Double? = v?.asInt().map { Double(it) } ?? v?.asStr()?.parseDouble().ok()
+
+fun read(text: String, now: Double) fails BlobError -> Pass {
+    let v = js.decode[js.Value](text).mapErr { e -> BlobError.answer("no login: {e.message()}") }?
+    let t = v.get("access_token")?.asStr() ?? v.get("accessToken")?.asStr() ?? return err(.answer("no login: the answer has no pass"))
+    let left = number(v.get("expires_in")) ?? number(v.get("expires_on")).map { it - now } ?? 300.0
+    Pass(token: t, until: now + left - (left / 5.0).min(300.0))
+}
+
+fun given(name: String) -> String = env.var(name) ?? ""
+
+/// Finds who is logged in, in the order of Microsoft's own libraries.
+///
+/// @param id of the account to use, when the computer has several
+internal fun find(id: String, web: http.Client) -> Logins {
+    let tenant = given("AZURE_TENANT_ID")
+    let client = given("AZURE_CLIENT_ID")
+    let secret = given("AZURE_CLIENT_SECRET")
+    let proof = given("AZURE_FEDERATED_TOKEN_FILE")
+    let host = given("AZURE_AUTHORITY_HOST")
+    var base = if host.isEmpty { "https://login.microsoftonline.com" } else { host }
+    if base.endsWith("/") {
+        base = base[0:base.count - 1]
+    }
+    let page = "{base}/{tenant}/oauth2/v2.0/token"
+    let form = "grant_type=client_credentials&client_id={url.percentEncode(if id.isEmpty { client } else { id })}&scope={url.percentEncode("{RESOURCE}/.default")}"
+    let whose = if id.isEmpty { client } else { id }
+    let query = "resource={url.percentEncode(RESOURCE)}{if whose.isEmpty { "" } else { "&client_id={url.percentEncode(whose)}" }}"
+    let source: Source = if !tenant.isEmpty && !client.isEmpty && !secret.isEmpty {
+        .secret(page, "{form}&client_secret={url.percentEncode(secret)}")
+    } else if !tenant.isEmpty && !proof.isEmpty {
+        .workload(page, form, proof)
+    } else if !given("IDENTITY_ENDPOINT").isEmpty {
+        .machine("{given("IDENTITY_ENDPOINT")}?api-version=2019-08-01&{query}", "X-IDENTITY-HEADER", given("IDENTITY_HEADER"))
+    } else {
+        let at = "http://169.254.169.254/metadata/identity/oauth2/token"
+        // whether this computer is one of Azure's: without the header, its answer is a refusal
+        if http.Client(timeout: 1.0, maxRedirects: 0).get("{at}?api-version=2018-02-01").isOk() {
+            .machine("{at}?api-version=2018-02-01&{query}", "Metadata", "true")
+        } else {
+            .person
+        }
+    }
+    Logins(source: source, web: web)
+}
+
+internal fun keyOf(bytes: [UInt8]) -> HmacKey = crypto.hmacKey(.sha256, bytes)
