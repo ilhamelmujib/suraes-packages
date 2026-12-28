@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- `connect(maxMessage:)` and `clientOn(maxMessage:)`: the largest message that a client accepts, for servers that answer
+  with more than 4 MB.
+
 ## 0.2.0
 
 - Runs on Suraes 0.7 too.
