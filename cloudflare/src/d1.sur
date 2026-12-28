@@ -1,0 +1,316 @@
+//! D1: a database of SQLite at Cloudflare.
+
+import std.httpclient as http
+import std.json as js
+import std.json.text as jsontext
+import std.record
+import std.time
+import std.uuid
+import client
+import client.{Client, part}
+import errors.{CloudflareError}
+import paths.{at, intAt, listAt, textAt}
+import sql
+import sql.{Statement, Value}
+
+/// What a statement did.
+public struct Changed {
+    /// How many rows it made, changed or removed.
+    public rows: Int
+    /// The id of the last row that was made.
+    public lastId: Int
+    /// How many rows had to be read, which is what D1 counts for the bill.
+    public read: Int
+    public written: Int
+}
+
+/// The table that remembers what `once` has done.
+const DONE = "_suraes_once"
+
+/// A database of D1.
+public struct Database {
+    let cf: Client
+    public id: String
+
+    /// All rows, as structs of yours with `@derive(Record)`. A field gets the column of its name, also when one is written `startedAt` and the other `started_at`.
+    ///
+    /// @param values for the `?` in the SQL, in order, or by number: `?1`
+    public fun query[T: record.Record](statement: String, values: [Value] = []) fails CloudflareError -> [T] {
+        let text = self.send(sql.written(statement, values)?, if changesNothing(statement) { .always } else { .never })?
+        let t = tableOf(text)?
+        var out: [T] = []
+        let width = t.columns.count
+        if width > 0 {
+            for i in 0..<t.cells.count / width {
+                out.append(T.fromRecord(Row(table: t, base: i * width)).mapErr { e -> CloudflareError.answer("row {i + 1}: {e.message()}") }?)
+            }
+        }
+        out
+    }
+
+    /// The first row; nil if there is none.
+    public fun first[T: record.Record](statement: String, values: [Value] = []) fails CloudflareError -> T? {
+        let l: [T] = self.query(statement, values)?
+        l.first
+    }
+
+    /// Runs one statement: `insert`, `update`, `delete`, `create table`. When its answer is lost, nobody knows whether it was done; `once` does.
+    public fun run(statement: String, values: [Value] = []) fails CloudflareError -> Changed = changedOf(self.result(sql.written(statement, values)?, .never)?)
+
+    /// Runs statements one after another, all of them or none.
+    public fun all(statements: [Statement]) fails CloudflareError -> [Changed] {
+        if statements.isEmpty {
+            return []
+        }
+        let l = [for s in statements { sql.written(s.sql, s.values)? }]
+        listAt(self.result(batch(l), .never)?, "result").map(meta)
+    }
+
+    /// Runs statements, all of them or none, and only the first time that it is asked to under this name: a lost answer, a second start of the program, or two of them at the same time change nothing more. It keeps the names in a table of its own, `_suraes_once`.
+    ///
+    /// @param name what this is, such as `order/1017` or `2026-12 add column city`
+    /// @return whether it was done now; false if it was done before
+    public fun once(name: String, statements: [Statement]) fails CloudflareError -> Bool {
+        if name.isEmpty || statements.isEmpty {
+            return err(.invalid("once needs a name and a statement"))
+        }
+        let me = uuid.v4().toString()
+        var l = [
+            "\{\"sql\":\"create table if not exists {DONE}(name text primary key, by text, at integer) without rowid\"\}",
+            sql.written("insert into {DONE}(name, by, at) values(?, ?, unixepoch())", [.text(name), .text(me)])?,
+        ]
+        for s in statements {
+            l.append(sql.written(s.sql, s.values)?)
+        }
+        let body = batch(l)
+        var tried = 0
+        loop {
+            when self.result(body, .never) {
+                ok(_) -> return true
+                err(e) -> {
+                    if e.message().contains("{DONE}.name") {
+                        // done already, by whom?
+                        let v = self.result(sql.written("select by from {DONE} where name = ?", [.text(name)])?, .always)?
+                        let by = (listAt(v, "result").first ?? js.Value.null).get("results")?.get("rows")?.at(0)?.at(0)?.asStr() ?? ""
+                        return by == me
+                    }
+                    let isLost = if let .connect(_) = e { true } else { e.status() >= 500 }
+                    if !isLost || tried >= 5 {
+                        return err(e)
+                    }
+                }
+            }
+            tried += 1
+            time.sleep(0.3 * Double(1 << tried))
+        }
+    }
+
+    /// Adds structs of yours with `@derive(Json)` as rows, any number of them, about a megabyte in one request. Each field goes into the column of its name in JSON; a list or a struct is kept as JSON.
+    ///
+    /// @param replace a row with the same key is replaced instead of an error
+    /// @param once a name for this load: started again with the same rows after it broke off, it goes on where it was, and no row comes twice
+    /// @return how many rows were sent now
+    public fun insert[T: Json](table: String, rows: [T], replace: Bool = false, once: String = "") fails CloudflareError -> Int {
+        let head = rows.first ?? return 0
+        let names = (js.decode[js.Value](js.encode(head)).ok()?.asMap() ?? return err(.invalid("a row is a struct"))).keys()
+        if names.any { it.contains("\"") || it.contains("\\") } || names.isEmpty {
+            return err(.invalid("a column has no quotes in its name"))
+        }
+        let into = names.map { "\"{it}\"" }.join(", ")
+        let from = names.map { "value->>'$.\"{it.replace("'", "''")}\"'" }.join(", ")
+        let statement = "insert{if replace { " or replace" } else { "" }} into \"{table.replace("\"", "\"\"")}\" ({into}) select {from} from json_each(?)"
+        var sent = 0
+        var piece: [String] = []
+        var size = 0
+        var n = 0
+        for (i, r) in rows.enumerate() {
+            let one = js.encode(r)
+            size += one.byteCount() + 1
+            piece.append(one)
+            if size > 1000000 || i == rows.count - 1 {
+                let s = Statement(sql: statement, values: [.text("[{piece.join(",")}]")])
+                if once.isEmpty {
+                    self.run(s.sql, s.values)?
+                    sent += piece.count
+                } else if self.once("{once}#{n}", [s])? {
+                    sent += piece.count
+                }
+                n += 1
+                piece = []
+                size = 0
+            }
+        }
+        sent
+    }
+
+    fun send(body: String, again: client.Again) fails CloudflareError -> String {
+        let r = self.cf.send("POST", "/accounts/me/d1/database/{part(self.id)}/raw", http.jsonBody(body), again)?
+        client.textOf(r)
+    }
+
+    fun result(body: String, again: client.Again) fails CloudflareError -> js.Value = self.cf.ask("POST", "/accounts/me/d1/database/{part(self.id)}/raw", body, again)
+}
+
+fun batch(l: [String]) -> String = "\{\"batch\":[{l.join(",")}]\}"
+
+fun changedOf(v: js.Value) -> Changed {
+    // (several statements in one text: what all of them did)
+    var all = Changed(rows: 0, lastId: 0, read: 0, written: 0)
+    for r in listAt(v, "result") {
+        let c = meta(r)
+        all = Changed(rows: all.rows + c.rows, lastId: c.lastId, read: all.read + c.read, written: all.written + c.written)
+    }
+    all
+}
+
+fun meta(r: js.Value) -> Changed = Changed(rows: intAt(r, "meta.changes"), lastId: intAt(r, "meta.last_row_id"), read: intAt(r, "meta.rows_read"), written: intAt(r, "meta.rows_written"))
+
+/// Whether a statement surely only reads, so that it may be sent again.
+internal fun changesNothing(statement: String) -> Bool {
+    let words = statement.lowercased().split(" ").flatMap { it.split("\n") }.filter { !it.isEmpty }
+    let first = words.first ?? ""
+    // (several statements in one text may begin with a harmless one)
+    if statement.trim().removeSuffix(";").contains(";") {
+        return false
+    }
+    first == "select" || (first == "with" && !words.any { ["insert", "update", "delete", "replace"].any { w -> it.contains(w) } })
+}
+
+// ---------- rows ----------
+
+/// An answer: the columns, and every value as the JSON it came in.
+internal class Table {
+    internal let columns: [String]
+    internal let cells: [String]
+}
+
+fun tableOf(text: String) fails CloudflareError -> Table {
+    let what = "$.result[-1].results"
+    let columns = jsontext.find(text, "{what}.columns[*]").mapErr { e -> CloudflareError.answer("the answer is no JSON: {e.message()}") }?
+    let cells = jsontext.find(text, "{what}.rows[*][*]").mapErr { e -> CloudflareError.answer("the answer is no JSON: {e.message()}") }?
+    if !columns.isEmpty && cells.count % columns.count != 0 {
+        return err(.answer("the rows do not have as many values as there are columns"))
+    }
+    ok(Table(columns: columns.map { js.decode[String](it).ok() ?? "" }, cells: cells))
+}
+
+struct Row: record.RecordReader {
+    table: Table
+    base: Int
+    /// How many items, if it is a list.
+    count: Int = -1
+
+    fun cell(at: Int, name: String) fails -> String {
+        if self.count >= 0 {
+            return self.table.cells[self.base + at]
+        }
+        let k = place(self.table.columns, at, name)
+        if k < 0 {
+            return err(Error.msg("there is no column {name}; there are {self.table.columns.join(", ")}"))
+        }
+        self.table.cells[self.base + k]
+    }
+
+    fun one(at: Int, name: String) fails -> String {
+        let c = self.cell(at, name)?
+        if c == "null" {
+            return err(Error.msg("{label(name)} is NULL; make the field optional"))
+        }
+        c
+    }
+
+    fun fieldInt(at: Int, name: String) -> Result[Int, Error] {
+        let c = self.one(at, name)?
+        let t = if c.startsWith("\"") { js.decode[String](c)? } else { c }
+        if let ok(v) = t.parseInt() {
+            // D1 sends numbers as JavaScript has them
+            if !c.startsWith("\"") && (v > 9007199254740991 || v < -9007199254740991) {
+                return err(Error.msg("{label(name)} is beyond 2^53, and D1 rounds such numbers on their way; select it as text: cast({name} as text) as {name}"))
+            }
+            return ok(v)
+        }
+        let x = t.parseDouble().ok() ?? 0.5
+        if x.floor() == x && x.abs() < 9.0e15 { ok(Int(x)) } else { err(Error.msg("{label(name)} is {brief(c)}, not a whole number")) }
+    }
+
+    fun fieldDouble(at: Int, name: String) -> Result[Double, Error] {
+        let c = self.one(at, name)?
+        c.parseDouble().mapErr { _ -> Error.msg("{label(name)} is {brief(c)}, not a number") }
+    }
+
+    fun fieldBool(at: Int, name: String) -> Result[Bool, Error] = when self.one(at, name)? {
+        "1" | "true" -> ok(true)
+        "0" | "false" -> ok(false)
+        other -> err(Error.msg("{label(name)} is {brief(other)}, not 1 or 0"))
+    }
+
+    fun fieldText(at: Int, name: String) -> Result[String, Error] {
+        let c = self.one(at, name)?
+        if c.startsWith("\"") { js.decode[String](c) } else { ok(c) }
+    }
+
+    fun fieldIsNull(at: Int, name: String) -> Result[Bool, Error] = ok(self.cell(at, name)? == "null")
+
+    /// A struct is kept as JSON.
+    fun fieldRecord(at: Int, name: String) -> Result[Row, Error] {
+        let c = self.inside(at, name)?
+        let m = js.decode[js.Value](c).ok()?.asMap() ?? return err(Error.msg("{label(name)} is {brief(c)}, not an object of JSON"))
+        var cells: [String] = []
+        for (k, _) in m {
+            cells.append((jsontext.find(c, "$[{js.encode(k)}]")?).first ?? "null")
+        }
+        ok(Row(table: Table(columns: m.keys(), cells: cells), base: 0))
+    }
+
+    /// A list is kept as JSON; bytes come as a list of numbers.
+    fun fieldList(at: Int, name: String) -> Result[Row, Error] {
+        let c = self.inside(at, name)?
+        if !c.startsWith("[") {
+            return err(Error.msg("{label(name)} is {brief(c)}, not a list"))
+        }
+        let cells = jsontext.find(c, "$[*]")?
+        ok(Row(table: Table(columns: [], cells: cells), base: 0, count: cells.count))
+    }
+
+    /// JSON that is kept as text, without the quotes around it.
+    fun inside(at: Int, name: String) fails -> String {
+        let c = self.one(at, name)?
+        if c.startsWith("\"") { ok((js.decode[String](c)?).trim()) } else { ok(c) }
+    }
+
+    fun itemCount() -> Int = self.count
+
+    fun hasField(at: Int, name: String) -> Bool = self.count >= 0 || place(self.table.columns, at, name) >= 0
+}
+
+fun label(name: String) -> String = if name.isEmpty { "an item of a list" } else { "the column {name}" }
+
+fun brief(c: String) -> String = if c.count > 40 { "{c[:40]}…" } else { c }
+
+fun plain(name: String) -> String = name.replace("_", "").lowercased()
+
+/// Where a column is: mostly at the place of its field.
+fun place(columns: [String], at: Int, name: String) -> Int {
+    if at < columns.count && columns[at] == name {
+        return at
+    }
+    for (i, c) in columns.enumerate() {
+        if c == name {
+            return i
+        }
+    }
+    for (i, c) in columns.enumerate() {
+        if plain(c) == plain(name) {
+            return i
+        }
+    }
+    -1
+}
+
+extension Client {
+    /// A database of D1 by its name.
+    ///
+    /// @param make makes it if it is not there
+    public fun database(name: String, make: Bool = false) fails CloudflareError -> Database =
+        ok(Database(cf: self, id: self.idOf("/accounts/me/d1/database", "?name={part(name)}", name, "name", "uuid", "database", if make { "\{\"name\":{js.encode(name)}\}" } else { "" })?))
+}

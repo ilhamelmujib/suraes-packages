@@ -1,0 +1,274 @@
+//! A domain at Cloudflare: its DNS records and its cache.
+
+import std.httpclient as http
+import std.json as js
+import std.time
+import client
+import client.{Client, part}
+import errors.{CloudflareError}
+import paths.{at, flagAt, intAt, listAt, textAt}
+import records
+
+/// A DNS record.
+public struct Record {
+    public id: String
+    /// Such as `A` or `MX`.
+    public type: String
+    /// In full: `www.example.com`.
+    public name: String
+    /// As a zone file has it: `192.0.2.1`, `10 mail.example.com`, `0 issue "letsencrypt.org"`. Text without its quotes.
+    public value: String
+    /// Seconds that others may remember it; 1 if Cloudflare chooses.
+    public ttl: Int
+    /// Whether visitors go through Cloudflare.
+    public isProxied: Bool
+    public comment: String
+}
+
+fun recordOf(v: js.Value) -> Record {
+    let type = textAt(v, "type")
+    Record(id: textAt(v, "id"), type: type, name: textAt(v, "name"), value: records.value(type, v), ttl: intAt(v, "ttl"), isProxied: flagAt(v, "proxied"), comment: textAt(v, "comment"))
+}
+
+/// A domain. `zone("example.com")` makes one.
+public struct Zone {
+    let cf: Client
+    public id: String
+    public name: String
+
+    // ---------- DNS ----------
+
+    /// The records, all of them or those of a name or a type.
+    ///
+    /// @param name `www`, `www.example.com`, or `@` for the domain itself
+    public fun records(name: String = "", type: String = "") fails CloudflareError -> [Record] {
+        var q: [String] = []
+        if !name.isEmpty {
+            q.append("name.exact={part(self.full(name)?)}")
+        }
+        if !type.isEmpty {
+            q.append("type={part(type.uppercased())}")
+        }
+        var out: [Record] = []
+        self.cf.each("/zones/{self.id}/dns_records?{[..q, "order=name"].join("&")}") {
+            out.append(recordOf(it))
+            true
+        }?
+        out
+    }
+
+    /// Makes these values all that a name has of a type: what is missing is made, what is there is kept or changed, and any other is removed, all at once or not at all. It can run again and again.
+    ///
+    /// For the TXT records of a domain, where several services leave theirs, `add` is the right one.
+    ///
+    /// @param type `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `SRV`, `CAA`, …
+    /// @param name `www`, `www.example.com`, or `@` for the domain itself
+    /// @param values as a zone file has them: `["10 mail.example.com", "20 spare.example.com"]`; text needs no quotes
+    /// @param ttl seconds, 60 to 86400; 1 lets Cloudflare choose
+    /// @param proxied whether visitors go through Cloudflare; nil leaves it as it is, and off for a new one
+    /// @return how many records were made, changed or removed; 0 if all of it was so already
+    public fun set(type: String, name: String, values: [String], ttl: Int = 1, proxied: Bool? = nil, comment: String? = nil) fails CloudflareError -> Int = self.put(type, name, values, ttl, proxied, comment, true)
+
+    /// Sees to it that a name has this value of a type, beside any others. It can run again and again.
+    ///
+    /// @return whether something was made or changed
+    public fun add(type: String, name: String, value: String, ttl: Int = 1, proxied: Bool? = nil, comment: String? = nil) fails CloudflareError -> Bool = ok(self.put(type, name, [value], ttl, proxied, comment, false)? > 0)
+
+    fun put(kind: String, name: String, values: [String], ttl: Int, proxied: Bool?, comment: String?, isAll: Bool) fails CloudflareError -> Int {
+        let type = kind.trim().uppercased()
+        let whole = self.full(name)?
+        if ttl != 1 && (ttl < 30 || ttl > 86400) {
+            return err(.invalid("a ttl is 60 to 86400 seconds, or 1 to let Cloudflare choose"))
+        }
+        if values.isEmpty {
+            return err(.invalid("set needs a value; to have none, use remove"))
+        }
+        // (so that a wrong value is found before anything is asked)
+        for v in values {
+            records.fields(type, v)?
+        }
+        var tried = 0
+        loop {
+            let p = planned(self.records(whole, type)?, type, whole, values, ttl, proxied, comment, isAll)?
+            let n = p.gone.count + p.changed.count + p.made.count
+            if n == 0 {
+                // (when an answer was lost, what it was about is done)
+                return if tried > 0 { values.count } else { 0 }
+            }
+            when self.batch(p) {
+                ok(_) -> return n
+                err(e) -> {
+                    // nobody knows whether it was done: look again, and send only what is still to do
+                    let isLost = if let .connect(_) = e { true } else { e.status() >= 500 }
+                    if !isLost || tried >= 3 {
+                        return err(e)
+                    }
+                }
+            }
+            tried += 1
+            time.sleep(0.5 * Double(tried))
+        }
+    }
+
+    fun batch(p: Plan) fails CloudflareError {
+        var all: [String] = []
+        for (what, l) in [("deletes", p.gone), ("patches", p.changed), ("posts", p.made)] {
+            if !l.isEmpty {
+                all.append("\"{what}\":[{l.join(",")}]")
+            }
+        }
+        let _ = self.cf.ask("POST", "/zones/{self.id}/dns_records/batch", "\{{all.join(",")}\}", .never)?
+    }
+
+    /// Removes the records of a type that a name has, or only the one with this value.
+    ///
+    /// @return how many there were
+    public fun remove(type: String, name: String, value: String = "") fails CloudflareError -> Int {
+        let kind = type.trim().uppercased()
+        let l = (self.records(name, kind)?).filter { value.isEmpty || records.isSame(kind, it.value, value) }
+        for r in l {
+            when self.cf.ask("DELETE", "/zones/{self.id}/dns_records/{part(r.id)}", "", .always) {
+                ok(_) -> {}
+                // (gone already: an answer was lost, or somebody else was faster)
+                err(e) -> if !e.isMissing() {
+                    return err(e)
+                }
+            }
+        }
+        l.count
+    }
+
+    /// All records as a zone file, for a backup or another provider.
+    public fun file() fails CloudflareError -> String = client.textOf(self.cf.send("GET", "/zones/{self.id}/dns_records/export", http.Body(), .always)?)
+
+    // ---------- the cache ----------
+
+    /// Lets Cloudflare forget what it has cached, so that it is fetched anew.
+    ///
+    /// @param urls single files, in full: `https://example.com/style.css`
+    /// @param tags all that was sent with one of these in `Cache-Tag`
+    /// @param prefixes all below: `example.com/images`
+    public fun purge(urls: [String] = [], tags: [String] = [], hosts: [String] = [], prefixes: [String] = []) fails CloudflareError {
+        for u in urls {
+            if !u.startsWith("https://") && !u.startsWith("http://") {
+                return err(.invalid("a file to purge is https://{self.name}/…, not \"{u}\""))
+            }
+        }
+        for p in prefixes {
+            if p.contains("://") {
+                return err(.invalid("a prefix has no https://: {self.name}/images, not \"{p}\""))
+            }
+        }
+        for (what, l) in [("files", urls), ("tags", tags), ("hosts", hosts), ("prefixes", prefixes)] {
+            // (a request takes 100)
+            for some100 in l.chunked(100) {
+                let _ = self.cf.ask("POST", "/zones/{self.id}/purge_cache", "\{\"{what}\":{js.encode(some100)}\}", .always)?
+            }
+        }
+    }
+
+    /// Lets Cloudflare forget everything of this domain. For a while, all visitors reach your own server.
+    public fun purgeAll() fails CloudflareError {
+        let _ = self.cf.ask("POST", "/zones/{self.id}/purge_cache", "\{\"purge_everything\":true\}", .always)?
+    }
+
+    /// `www` as `www.example.com`.
+    fun full(name: String) fails CloudflareError -> String {
+        let n = name.trim().lowercased().removeSuffix(".")
+        if n.isEmpty || n == "@" || n == self.name {
+            return self.name
+        }
+        if n.contains(" ") || n.contains("/") || n.startsWith(".") {
+            return err(.invalid("\"{name}\" is no name"))
+        }
+        if n.endsWith(".{self.name}") { n } else { "{n}.{self.name}" }
+    }
+}
+
+/// What is to do, each as JSON.
+internal struct Plan {
+    internal gone: [String]
+    internal changed: [String]
+    internal made: [String]
+}
+
+/// What has to happen so that a name has these values.
+internal fun planned(now: [Record], type: String, name: String, values: [String], ttl: Int, proxied: Bool?, comment: String?, isAll: Bool) fails CloudflareError -> Plan {
+    var old = now
+    var plan = Plan(gone: [], changed: [], made: [])
+    var missing: [String] = []
+    var seen: [String] = []
+    for v in values {
+        if seen.any({ records.isSame(type, it, v) }) {
+            continue
+        }
+        seen.append(v)
+        let i = old.firstIndex { records.isSame(type, it.value, v) } ?? -1
+        if i < 0 {
+            missing.append(v)
+            continue
+        }
+        let r = old[i]
+        old.remove_at(i)
+        // (what goes through Cloudflare always has the ttl 1)
+        let isProxied = proxied ?? r.isProxied
+        if (r.ttl != ttl && !isProxied) || isProxied != r.isProxied || (comment ?? r.comment) != r.comment {
+            plan.changed.append(whole(r.id, type, name, v, ttl, isProxied, comment)?)
+        }
+    }
+    var next = 0
+    for v in missing {
+        // a new value takes the place of an old one
+        if isAll && next < old.count {
+            let r = old[next]
+            next += 1
+            plan.changed.append(whole(r.id, type, name, v, ttl, proxied ?? r.isProxied, comment)?)
+        } else {
+            plan.made.append(whole("", type, name, v, ttl, proxied ?? now.any { it.isProxied }, comment)?)
+        }
+    }
+    if isAll {
+        plan.gone = old[next:].map { "\{\"id\":{js.encode(it.id)}\}" }
+    }
+    plan
+}
+
+/// A record as JSON.
+fun whole(id: String, type: String, name: String, value: String, ttl: Int, isProxied: Bool, comment: String?) fails CloudflareError -> String {
+    var l: [String] = []
+    if !id.isEmpty {
+        l.append("\"id\":{js.encode(id)}")
+    }
+    l.append("\"type\":{js.encode(type)}")
+    l.append("\"name\":{js.encode(name)}")
+    l.append(records.fields(type, value)?)
+    l.append("\"ttl\":{if isProxied { 1 } else { ttl }}")
+    // (only these can go through Cloudflare)
+    if ["A", "AAAA", "CNAME"].contains(type) {
+        l.append("\"proxied\":{isProxied}")
+    } else if isProxied {
+        return err(.invalid("only A, AAAA and CNAME can go through Cloudflare, not {type}"))
+    }
+    if let c = comment {
+        l.append("\"comment\":{js.encode(c)}")
+    }
+    "\{{l.join(",")}\}"
+}
+
+extension Client {
+    /// A domain by its name.
+    public fun zone(name: String) fails CloudflareError -> Zone {
+        let n = name.trim().lowercased().removeSuffix(".")
+        Zone(cf: self, id: self.idOf("/zones", "?name={part(n)}", n, "name", "id", "domain", "")?, name: n)
+    }
+
+    /// All domains that the token can see.
+    public fun zones() fails CloudflareError -> [Zone] {
+        var out: [Zone] = []
+        self.each("/zones") {
+            out.append(Zone(cf: self, id: textAt(it, "id"), name: textAt(it, "name")))
+            true
+        }?
+        out
+    }
+}

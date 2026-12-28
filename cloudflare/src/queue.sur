@@ -1,0 +1,154 @@
+//! Queues: work that is handed over, and done later or elsewhere.
+
+import std.base64
+import std.json as js
+import std.net
+import std.time
+import client
+import client.{Client, part}
+import errors.{CloudflareError}
+import paths.{at, intAt, listAt, textAt}
+
+/// A message that was taken from a queue, for a while.
+public struct Message {
+    public id: String
+    /// What was sent, decoded.
+    public body: [UInt8]
+    /// How often it was handed out, this time included.
+    public attempts: Int
+    /// When it was sent, in seconds since 1970.
+    public sentAt: Double
+    let lease: String
+
+    /// The body as text; "" if it is none.
+    public fun text() -> String = net.text(self.body) ?? ""
+
+    /// The body as a struct of yours.
+    public fun read[T: Json]() fails CloudflareError -> T = js.decode[T](self.text()).mapErr { e -> .answer("the message {self.id} is not of the struct asked for: {e.message()}") }
+}
+
+/// A queue. Cloudflare hands each message out at least once, and now and then twice, so what is done with it should bear that; `Database.once` with the id of what it is about does.
+public struct Queue {
+    let cf: Client
+    public id: String
+
+    /// Sends text.
+    ///
+    /// @param after how many seconds it is held back, up to 86400
+    public fun send(text: String, after: Int = 0) fails CloudflareError = self.sendAll([text], after)
+
+    /// Sends a struct of yours, as JSON.
+    public fun post[T: Json](value: T, after: Int = 0) fails CloudflareError = self.postAll([value], after)
+
+    /// Sends many texts, 100 in one request.
+    public fun sendAll(texts: [String], after: Int = 0) fails CloudflareError = self.put(texts.map { "\"body\":{js.encode(it)},\"content_type\":\"text\"" }, after)
+
+    /// Sends many structs of yours, 100 in one request.
+    public fun postAll[T: Json](values: [T], after: Int = 0) fails CloudflareError = self.put(values.map { "\"body\":{js.encode(it)},\"content_type\":\"json\"" }, after)
+
+    fun put(messages: [String], after: Int) fails CloudflareError {
+        if after < 0 || after > 86400 {
+            return err(.invalid("a message is held back for 0 to 86400 seconds, not {after}"))
+        }
+        for m in messages {
+            if m.byteCount() > 128000 {
+                return err(.invalid("a message has at most 128 KB"))
+            }
+        }
+        let more = if after > 0 { ",\"delay_seconds\":{after}" } else { "" }
+        var piece: [String] = []
+        var size = 0
+        for (i, m) in messages.enumerate() {
+            if piece.count == 100 || (size + m.byteCount() > 240000 && !piece.isEmpty) {
+                self.batch(piece)?
+                piece = []
+                size = 0
+            }
+            piece.append("\{{m}{more}\}")
+            size += m.byteCount()
+            if i == messages.count - 1 {
+                self.batch(piece)?
+            }
+        }
+    }
+
+    fun batch(l: [String]) fails CloudflareError {
+        // (sent again when the answer is lost: twice is what a queue may do anyway, never is not)
+        let _ = self.cf.ask("POST", "{self.base()}/messages/batch", "\{\"messages\":[{l.join(",")}]\}", .always)?
+    }
+
+    /// Takes messages out of the queue, which must have an HTTP pull consumer. Whatever is not `done` in time is handed out again.
+    ///
+    /// @param count up to 100
+    /// @param seconds how long they are yours, up to 43200
+    public fun take(count: Int = 10, seconds: Int = 30) fails CloudflareError -> [Message] {
+        let v = self.cf.ask("POST", "{self.base()}/messages/pull", "\{\"batch_size\":{count.clamp(1, 100)},\"visibility_timeout_ms\":{seconds.clamp(1, 43200) * 1000}\}", .always)?
+        listAt(v, "result.messages").map(messageOf)
+    }
+
+    /// Says that messages are done with.
+    public fun done(messages: [Message]) fails CloudflareError = self.settle(messages, [], 0)
+
+    /// Gives messages back, to be handed out again.
+    ///
+    /// @param after how many seconds they are held back
+    public fun again(messages: [Message], after: Int = 0) fails CloudflareError = self.settle([], messages, after)
+
+    fun settle(done: [Message], back: [Message], after: Int) fails CloudflareError {
+        if done.isEmpty && back.isEmpty {
+            return
+        }
+        let acks = done.map { "\{\"lease_id\":{js.encode(it.lease)}\}" }.join(",")
+        let retries = back.map { "\{\"lease_id\":{js.encode(it.lease)},\"delay_seconds\":{after.clamp(0, 86400)}\}" }.join(",")
+        let _ = self.cf.ask("POST", "{self.base()}/messages/ack", "\{\"acks\":[{acks}],\"retries\":[{retries}]\}", .always)?
+    }
+
+    /// Takes messages and hands them to `body`, one after another, for as long as it says so. What it returns `true` for is done; anything else comes again, later each time: after 10 s, 20 s, 40 s, up to an hour.
+    ///
+    /// @param seconds how long the messages of one request are yours: enough for all of them
+    /// @param idle how many seconds to wait when the queue is empty
+    /// @param isOver asked between two requests; the default is never
+    public fun work(count: Int = 10, seconds: Int = 300, idle: Double = 2.0, isOver: () -> Bool = { false }, body: (Message) -> Bool) fails CloudflareError {
+        while !isOver() {
+            let l = self.take(count, seconds)?
+            if l.isEmpty {
+                time.sleep(idle)
+                continue
+            }
+            for m in l {
+                // (one by one, so that a program that dies does not leave done work open)
+                if body(m) {
+                    self.settle([m], [], 0)?
+                } else {
+                    self.settle([], [m], (10 << (m.attempts - 1).clamp(0, 9)).min(3600))?
+                }
+            }
+        }
+    }
+
+    fun base() -> String = "/accounts/me/queues/{part(self.id)}"
+}
+
+fun messageOf(v: js.Value) -> Message {
+    let text = textAt(v, "body")
+    let kind = at(v, "metadata").get("CF-Content-Type")?.asStr() ?? ""
+    // JSON and bytes come as base64
+    let body = if kind == "json" || kind == "bytes" { base64.decode(text) ?? text.bytes() } else { text.bytes() }
+    Message(id: textAt(v, "id"), body: body, attempts: intAt(v, "attempts"), sentAt: (at(v, "timestamp_ms").asDouble() ?? 0.0) / 1000.0, lease: textAt(v, "lease_id"))
+}
+
+extension Client {
+    /// A queue by its name.
+    ///
+    /// @param make makes it if it is not there, with an HTTP pull consumer, so that `take` works
+    public fun queue(name: String, make: Bool = false) fails CloudflareError -> Queue {
+        let q = Queue(cf: self, id: self.idOf("/accounts/me/queues", "?name={part(name)}", name, "queue_name", "queue_id", "queue", if make { "\{\"queue_name\":{js.encode(name)}\}" } else { "" })?)
+        if make {
+            let to = "{q.base()}/consumers"
+            if !listAt(self.ask("GET", to, "", .always)?, "result").any({ textAt(it, "type") == "http_pull" }) {
+                let _ = self.ask("POST", to, "\{\"type\":\"http_pull\"\}", .never)?
+            }
+        }
+        q
+    }
+}

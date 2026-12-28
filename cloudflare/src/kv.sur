@@ -1,0 +1,219 @@
+//! Workers KV: values by key, close to every visitor.
+
+import std.httpclient as http
+import std.json as js
+import std.time
+import std.url
+import client
+import client.{Client, part}
+import errors.{CloudflareError}
+import paths.{at, intAt, listAt, textAt}
+
+/// A key, without its value.
+public struct Key {
+    public name: String
+    /// When it goes away by itself, in seconds since 1970; nil if it stays.
+    public expires: Int?
+    /// What was kept beside the value, as JSON.
+    public metadata: js.Value
+}
+
+/// A namespace of KV. A change is seen at once where it was made, and up to a minute later elsewhere.
+public struct Store {
+    let cf: Client
+    public id: String
+
+    // ---------- one key ----------
+
+    /// The value of a key as text; nil if there is none.
+    public fun get(key: String) fails CloudflareError -> String? {
+        let r = self.fetch(key)? ?? return nil
+        some(client.textOf(r)?)
+    }
+
+    /// The value of a key, whatever it is.
+    public fun bytes(key: String) fails CloudflareError -> [UInt8]? {
+        let r = self.fetch(key)? ?? return nil
+        some(r.body)
+    }
+
+    /// The value of a key as a struct of yours, as `save` wrote it.
+    public fun read[T: Json](key: String) fails CloudflareError -> T? {
+        let text = self.get(key)? ?? return nil
+        some(js.decode[T](text).mapErr { e -> CloudflareError.answer("\"{key}\" is not of the struct asked for: {e.message()}") }?)
+    }
+
+    fun fetch(key: String) fails CloudflareError -> http.Response? = when self.cf.send("GET", self.path(key)?, http.Body(), .always) {
+        ok(r) -> ok(some(r))
+        // (10009: no such key; any other 404 is about the namespace)
+        err(e) -> if e.has(10009) { ok(nil) } else { err(e) }
+    }
+
+    /// Keeps text under a key.
+    ///
+    /// @param seconds after which it goes away by itself, 60 or more; 0 for never
+    /// @param metadata JSON of up to 1024 bytes that lists show without fetching the value
+    public fun set(key: String, value: String, seconds: Int = 0, metadata: String = "") fails CloudflareError = self.put(key, value.bytes(), seconds, metadata)
+
+    /// Keeps bytes under a key.
+    public fun setBytes(key: String, value: [UInt8], seconds: Int = 0, metadata: String = "") fails CloudflareError = self.put(key, value, seconds, metadata)
+
+    /// Keeps a struct of yours under a key, as JSON.
+    public fun save[T: Json](key: String, value: T, seconds: Int = 0, metadata: String = "") fails CloudflareError = self.put(key, js.encode(value).bytes(), seconds, metadata)
+
+    fun put(key: String, value: [UInt8], seconds: Int, metadata: String) fails CloudflareError {
+        if value.count > 25 * 1024 * 1024 {
+            return err(.invalid("a value of KV has at most 25 MiB, not {value.count} bytes"))
+        }
+        checked(seconds, metadata)?
+        let to = "{self.path(key)?}{if seconds > 0 { "?expiration_ttl={seconds}" } else { "" }}"
+        let body = if metadata.isEmpty { http.body(value) } else { http.multipartBody([http.dataPart("value", value, "value"), http.field("metadata", metadata)]) }
+        let _ = client.parsed(self.cf.send("PUT", to, body, .always)?)?
+    }
+
+    /// Forgets a key; one that is not there is fine.
+    public fun remove(key: String) fails CloudflareError {
+        let _ = self.cf.ask("DELETE", self.path(key)?, "", .always)?
+    }
+
+    // ---------- many ----------
+
+    /// The texts of many keys, asked for 100 at a time; a key without a value is left out.
+    public fun getAll(keys: [String]) fails CloudflareError -> [String: String] {
+        var out: [String: String] = [:]
+        for some100 in keys.chunked(100) {
+            for k in some100 {
+                sound(k)?
+            }
+            let v = self.cf.ask("POST", "{self.base()}/bulk/get", "\{\"keys\":{js.encode(some100)}\}", .always)?
+            for (k, x) in at(v, "result.values").asMap() ?? [:] {
+                if let s = x.asStr() {
+                    out[k] = s
+                } else if !x.isNull() {
+                    out[k] = js.encode(x)
+                }
+            }
+        }
+        out
+    }
+
+    /// Keeps many texts, up to 10 000 in one request. What Cloudflare did not take is sent again.
+    public fun setAll(values: [String: String], seconds: Int = 0) fails CloudflareError {
+        checked(seconds, "")?
+        let more = if seconds > 0 { ",\"expiration_ttl\":{seconds}" } else { "" }
+        var part: [String] = []
+        var size = 0
+        for (k, v) in values {
+            sound(k)?
+            let one = "\{\"key\":{js.encode(k)},\"value\":{js.encode(v)}{more}\}"
+            // (a request takes 100 MB)
+            if part.count == 10000 || (size + one.byteCount() > 90000000 && !part.isEmpty) {
+                self.many("PUT", "bulk", part)?
+                part = []
+                size = 0
+            }
+            size += one.byteCount() + 1
+            part.append(one)
+        }
+        self.many("PUT", "bulk", part)
+    }
+
+    /// Forgets many keys.
+    public fun removeAll(keys: [String]) fails CloudflareError {
+        for k in keys {
+            sound(k)?
+        }
+        for part in keys.chunked(10000) {
+            self.many("POST", "bulk/delete", part.map { js.encode(it) })?
+        }
+    }
+
+    fun many(method: String, to: String, all: [String]) fails CloudflareError {
+        if all.isEmpty {
+            return
+        }
+        var tried = 0
+        loop {
+            let v = self.cf.ask(method, "{self.base()}/{to}", "[{all.join(",")}]", .always)?
+            let left = listAt(v, "result.unsuccessful_keys")
+            if left.isEmpty {
+                return
+            }
+            tried += 1
+            if tried == 4 {
+                return err(.answer("Cloudflare did not take {left.count} of {all.count} keys, such as \"{left[0].asStr() ?? ""}\""))
+            }
+            time.sleep(Double(tried))
+        }
+    }
+
+    /// Goes through the keys in order, without holding all of them, until `body` returns false.
+    ///
+    /// @param prefix only those that begin so
+    public fun each(prefix: String = "", body: (Key) -> Bool) fails CloudflareError {
+        var cursor = ""
+        loop {
+            var q = "?limit=1000"
+            if !prefix.isEmpty {
+                q += "&prefix={part(prefix)}"
+            }
+            if !cursor.isEmpty {
+                q += "&cursor={part(cursor)}"
+            }
+            let v = self.cf.ask("GET", "{self.base()}/keys{q}", "", .always)?
+            // (a page may be empty although more follow)
+            for k in listAt(v, "result") {
+                if !body(Key(name: textAt(k, "name"), expires: at(k, "expiration").asInt(), metadata: at(k, "metadata"))) {
+                    return
+                }
+            }
+            cursor = textAt(v, "result_info.cursor")
+            if cursor.isEmpty {
+                return
+            }
+        }
+    }
+
+    /// The names of all keys, or of those that begin with `prefix`.
+    public fun keys(prefix: String = "") fails CloudflareError -> [String] {
+        var out: [String] = []
+        self.each(prefix) {
+            out.append(it.name)
+            true
+        }?
+        out
+    }
+
+    fun base() -> String = "/accounts/me/storage/kv/namespaces/{part(self.id)}"
+
+    fun path(key: String) fails CloudflareError -> String {
+        sound(key)?
+        "{self.base()}/values/{part(key)}"
+    }
+}
+
+fun sound(key: String) fails CloudflareError {
+    if key.isEmpty || key == "." || key == ".." || key.byteCount() > 512 {
+        return err(.invalid("a key of KV has 1 to 512 bytes and is not \".\" or \"..\""))
+    }
+}
+
+fun checked(seconds: Int, metadata: String) fails CloudflareError {
+    if seconds != 0 && seconds < 60 {
+        return err(.invalid("KV keeps a value for 60 seconds at least, not {seconds}"))
+    }
+    if metadata.byteCount() > 1024 {
+        return err(.invalid("metadata has at most 1024 bytes"))
+    }
+    if !metadata.isEmpty && !js.decode[js.Value](metadata).isOk() {
+        return err(.invalid("metadata is JSON"))
+    }
+}
+
+extension Client {
+    /// A namespace of Workers KV by its title.
+    ///
+    /// @param make makes it if it is not there
+    public fun kv(title: String, make: Bool = false) fails CloudflareError -> Store =
+        ok(Store(cf: self, id: self.idOf("/accounts/me/storage/kv/namespaces", "", title, "title", "id", "KV namespace", if make { "\{\"title\":{js.encode(title)}\}" } else { "" })?))
+}

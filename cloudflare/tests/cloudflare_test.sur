@@ -1,0 +1,636 @@
+//! Without Cloudflare: a server of our own answers as its API does, loses answers and refuses.
+//! With `CLOUDFLARE_LOG=<file>` it writes down every request, to be checked with Cloudflare's own description of its API.
+
+import std.base64
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.record.{Record}
+import std.task.{Atomic, Mutex}
+import std.time
+import client
+import client.{Client}
+import d1
+import dns
+import errors.{CloudflareError}
+import kv
+import lib
+import paths.{at, intAt, listAt, textAt}
+import queue
+import records
+import sql
+import turnstile
+
+struct Got {
+    method: String
+    path: String
+    asked: String
+    headers: String
+    body: [UInt8]
+
+    fun text() -> String = net.text(self.body) ?? ""
+
+    fun json() -> js.Value = js.decode[js.Value](self.text()).ok() ?? js.Value.null
+
+    fun header(name: String) -> String {
+        for l in self.headers.split("\r\n") {
+            if let some((k, v)) = l.splitOnce(":") {
+                if k.lowercased() == name {
+                    return v.trim()
+                }
+            }
+        }
+        ""
+    }
+}
+
+/// Answers each request with what `f` makes of it and of its number; a status of 0 closes the connection without a word.
+fun served(f: (Int, Got) -> (Int, String, String), use: (String) -> ()) -> [Got] {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let isOver = Atomic(false)
+    let all: Mutex[[Got]] = Mutex([])
+    scope {
+        spawn {
+            var n = 0
+            while let ok(c) = l.accept() {
+                if isOver.load() {
+                    c.close()
+                    break
+                }
+                if let some(g) = heard(c) {
+                    all.with { inout h -> h.append(g) }
+                    let (status, more, body) = f(n, g)
+                    n += 1
+                    if status > 0 {
+                        let _ = c.write("HTTP/1.1 {status} X\r\n{more}Content-Length: {body.byteCount()}\r\nConnection: close\r\n\r\n{body}".bytes())
+                        c.shutdown()
+                    }
+                }
+                c.close()
+            }
+        }
+        use("http://{l.address}")
+        isOver.store(true)
+        if let ok(x) = net.connect(l.address) {
+            x.close()
+        }
+    }
+    l.close()
+    time.sleep(0.2)
+    let got = all.get()
+    if let some(path) = env.var("CLOUDFLARE_LOG") {
+        let lines = got.map { "{js.encode([it.method, it.path, it.asked, it.header("content-type"), it.text()])}\n" }.join("")
+        fs.writeText(path, (fs.readText(path).ok() ?? "") + lines).unwrap()
+    }
+    got
+}
+
+fun asked(f: (Int, Got) -> (Int, String, String), patience: Double = 10.0, timeout: Double = 5.0, use: (Client) -> ()) -> [Got] = served(f) { url ->
+    let cf = client.connect(token: "tok", account: "acc", timeout: timeout, patience: patience, api: url).unwrap()
+    use(cf)
+    cf.close()
+}
+
+fun fine(result: String, info: String = "") -> (Int, String, String) = (200, "Content-Type: application/json\r\n", "\{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{result}{if info.isEmpty { "" } else { ",\"result_info\":{info}" }}\}")
+
+fun bad(status: Int, code: Int, why: String) -> (Int, String, String) = (status, "", "\{\"success\":false,\"errors\":[\{\"code\":{code},\"message\":{js.encode(why)}\}],\"messages\":[],\"result\":null\}")
+
+fun heard(c: net.Conn) -> Got? {
+    var got: [UInt8] = []
+    var head = -1
+    var need = 0
+    loop {
+        if head < 0 {
+            if let i = endOfHead(got) {
+                head = i
+                need = i + lengthIn(net.text(got[0:i]) ?? "")
+            }
+        }
+        if (head >= 0 && got.count >= need) || (c.readInto(&got).ok() ?? 0) == 0 {
+            break
+        }
+    }
+    if head < 0 {
+        return nil
+    }
+    let top = net.text(got[0:head]) ?? ""
+    let line = top.split("\r\n")[0].split(" ")
+    let target = line[1].split("?")
+    Got(method: line[0], path: target[0], asked: if target.count > 1 { target[1] } else { "" }, headers: top, body: got[head:])
+}
+
+fun endOfHead(b: [UInt8]) -> Int? {
+    for i in 0..<(b.count - 3).max(0) {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return i + 4
+        }
+    }
+    nil
+}
+
+fun lengthIn(head: String) -> Int {
+    for l in head.lowercased().split("\r\n") {
+        if l.startsWith("content-length:") {
+            return l.removePrefix("content-length:").trim().parseInt().unwrap()
+        }
+    }
+    0
+}
+
+fun no[T](r: T fails CloudflareError) -> CloudflareError = when r {
+    ok(_) -> .answer("it went well")
+    err(e) -> e
+}
+
+// ---------- DNS ----------
+
+@test
+fun values() {
+    // there and back
+    for (type, value) in [
+        ("A", "192.0.2.1"), ("MX", "10 mail.example.com"), ("SRV", "10 5 5060 sip.example.com"), ("CAA", "0 issue \"letsencrypt.org; policy=ev\""), ("TXT", "v=spf1 include:example.com -all"), ("TXT", "a \"quoted\" back\\slash"), ("HTTPS", "1 . alpn=\"h3,h2\" ipv4hint=192.0.2.1"),
+        ("TLSA", "3 1 1 abcdef"), ("SSHFP", "4 2 abcdef"), ("DS", "1 13 2 abcdef"), ("NAPTR", "100 10 \"S\" \"SIP+D2U\" \"\" _sip._udp.example.com"), ("URI", "10 1 \"https://example.com/a b\""), ("CNAME", "example.net")
+    ] {
+        let v = js.decode[js.Value]("\{{records.fields(type, value).unwrap()}\}").unwrap()
+        assertEq(records.value(type, v), value)
+        assert(records.isSame(type, records.value(type, v), value))
+    }
+    assertEq(records.fields("MX", "10 Mail.example.com.").unwrap(), "\"priority\":10,\"content\":\"Mail.example.com\"")
+    assertEq(records.fields("SRV", "1 2 3 a.b").unwrap(), "\"data\":\{\"priority\":1,\"weight\":2,\"port\":3,\"target\":\"a.b\"\}")
+    // text that is longer than one piece, never cut inside a letter
+    let long = "é".repeat(200)
+    let cut = records.pieces(long)
+    assertEq(cut.split("\" \"").map { it.replace("\"", "").byteCount() }, [254, 146])
+    assertEq(records.joined(cut), long)
+    // the same, written otherwise
+    assert(records.isSame("AAAA", "2001:DB8::0:1", "2001:db8:0:0:0:0:0:1"))
+    assert(records.isSame("AAAA", "::ffff:192.0.2.1", "::ffff:c000:201"))
+    assert(!records.isSame("AAAA", "2001:db8::1", "2001:db8::10"))
+    assert(records.isSame("TXT", "\"ab\" \"c\"", "abc"))
+    assert(!records.isSame("TXT", "Abc", "abc"))
+    assert(records.isSame("CNAME", "Example.NET.", "example.net"))
+    // wrong ones
+    for (type, value) in [("MX", "mail.example.com"), ("SRV", "10 5 sip.example.com"), ("CAA", "x issue \"a\""), ("A", " "), ("LOC", "1")] {
+        assert(!records.fields(type, value).isOk(), "{type} {value}")
+    }
+}
+
+/// A domain that keeps its records, for the tests.
+fun zoneAnswer(kept: Mutex[[[String: js.Value]]], g: Got) -> (Int, String, String) {
+    if g.path == "/zones" {
+        return fine("[\{\"id\":\"z1\",\"name\":\"example.com\"\}]", "\{\"total_pages\":1,\"page\":1\}")
+    }
+    if g.path == "/zones/z1/dns_records" {
+        let q = g.asked.split("&")
+        let name = q.find { it.startsWith("name.exact=") }?.removePrefix("name.exact=") ?? ""
+        let type = q.find { it.startsWith("type=") }?.removePrefix("type=") ?? ""
+        let l = kept.get().filter { r -> (name.isEmpty || r.get("name")?.asStr() == some(name)) && (type.isEmpty || r.get("type")?.asStr() == some(type)) }
+        return fine(js.encode(l), "\{\"total_pages\":1\}")
+    }
+    if g.path == "/zones/z1/dns_records/batch" {
+        let v = g.json()
+        kept.with { inout k ->
+            for d in listAt(v, "deletes") {
+                k = k.filter { it.get("id")?.asStr() != some(textAt(d, "id")) }
+            }
+            for p in listAt(v, "patches") {
+                for i in 0..<k.count {
+                    if k[i].get("id")?.asStr() == some(textAt(p, "id")) {
+                        for (a, b) in p.asMap() ?? [:] {
+                            k[i][a] = b
+                        }
+                    }
+                }
+            }
+            for p in listAt(v, "posts") {
+                var m = p.asMap() ?? [:]
+                m["id"] = js.Value.str("n{k.count}x{textAt(p, "content").byteCount()}")
+                k.append(m)
+            }
+        }
+        return fine("\{\}")
+    }
+    if g.method == "DELETE" {
+        let id = g.path.split("/").last ?? ""
+        kept.with { inout k -> k = k.filter { it.get("id")?.asStr() != some(id) } }
+        return fine("\{\"id\":\"{id}\"\}")
+    }
+    bad(404, 7003, "no route {g.path}")
+}
+
+@test
+fun recordsAreMadeOnce() {
+    let kept: Mutex[[[String: js.Value]]] = Mutex([])
+    let losses = Atomic(1)
+    let got = asked({ _, g ->
+        let a = zoneAnswer(kept, g)
+        // the first change is done, but its answer is lost
+        if g.path.endsWith("/batch") && losses.load() > 0 {
+            losses.store(0)
+            return (0, "", "")
+        }
+        a
+    }) { cf ->
+        let z = cf.zone("Example.com.").unwrap()
+        assertEq(z.id, "z1")
+        assertEq(z.set("A", "www", ["192.0.2.1", "192.0.2.2"], proxied: true).unwrap(), 2)
+        assertEq(kept.get().count, 2)
+        // all of it is so already
+        assertEq(z.set("a", "www.example.com", ["192.0.2.2", "192.0.2.1", "192.0.2.1"]).unwrap(), 0)
+        // one changes, one goes; what goes through Cloudflare stays so
+        assertEq(z.set("A", "www", ["192.0.2.3"], comment: "new").unwrap(), 2)
+        let l = z.records("www").unwrap()
+        assertEq(l.map { "{it.type} {it.name} {it.value} {it.isProxied} {it.comment} {it.ttl}" }, ["A www.example.com 192.0.2.3 true new 1"])
+        // beside others
+        assert(z.add("TXT", "@", "v=spf1 -all").unwrap())
+        assert(z.add("TXT", "example.com", "site=1", ttl: 300).unwrap())
+        assert(!z.add("TXT", "@", "v=spf1 -all").unwrap())
+        assert(z.add("TXT", "@", "v=spf1 -all", ttl: 600).unwrap())
+        assertEq(z.records("@", "TXT").unwrap().map { "{it.value} {it.ttl}" }.sorted(), ["site=1 300", "v=spf1 -all 600"])
+        assert(z.add("SRV", "_sip._udp", "10 5 5060 sip.example.com").unwrap())
+        assertEq(z.records(type: "srv").unwrap()[0].value, "10 5 5060 sip.example.com")
+        assertEq(z.remove("TXT", "@", "site=1").unwrap(), 1)
+        assertEq(z.remove("TXT", "@", "site=1").unwrap(), 0)
+        // nothing is sent for these
+        assert(no(z.set("A", "www", [])).message().contains("remove"))
+        assert(no(z.set("MX", "@", ["mail"])).message().contains("10 mail.example.com"))
+        assert(no(z.set("TXT", "@", ["a"], proxied: true)).message().contains("only A, AAAA and CNAME"))
+        assert(no(z.set("A", "a b", ["1.1.1.1"])).message().contains("no name"))
+        assert(no(z.set("A", "www", ["1.1.1.1"], ttl: 5)).message().contains("ttl"))
+        assert(!z.purge(urls: ["https://example.com/1"]).isOk())
+        assert(no(z.purge(urls: ["style.css"])).message().contains("https://example.com/"))
+        assert(no(z.purge(prefixes: ["https://example.com/a"])).message().contains("no https://"))
+    }
+    // the domain was looked up once
+    assertEq(got.filter { it.path == "/zones" }.count, 1)
+    assertEq(got.filter { it.path.endsWith("purge_cache") }.count, 1)
+    assertEq(got[0].header("authorization"), "Bearer tok")
+}
+
+@test
+fun caches() {
+    let got = asked({ _, g -> if g.path == "/zones" { fine("[\{\"id\":\"z1\",\"name\":\"example.com\"\}]") } else { fine("\{\"id\":\"z1\"\}") } }) { cf ->
+        let z = cf.zone("example.com").unwrap()
+        z.purge(urls: [for i in 0..<150 { "https://example.com/{i}" }], tags: ["a"], hosts: ["b.example.com"], prefixes: ["example.com/c"]).unwrap()
+        z.purgeAll().unwrap()
+    }
+    let l = got.filter { it.path.endsWith("purge_cache") }.map { it.json() }
+    assertEq(l.map { listAt(it, "files").count }, [100, 50, 0, 0, 0, 0])
+    assertEq(l[2:].map { js.encode(it) }, ["\{\"tags\":[\"a\"]\}", "\{\"hosts\":[\"b.example.com\"]\}", "\{\"prefixes\":[\"example.com/c\"]\}", "\{\"purge_everything\":true\}"])
+}
+
+// ---------- the connection ----------
+
+@test
+fun troubles() {
+    let got = asked({ n, g ->
+        when n {
+            0 -> (429, "Retry-After: 1\r\n", "\{\}")
+            1 -> (0, "", "")
+            2 -> bad(503, 0, "later")
+            3 -> fine("[\{\"id\":\"q1\",\"queue_name\":\"other\"\}]")
+            4 -> bad(502, 0, "bad gateway")
+            5 -> (403, "", "\{\"success\":false,\"errors\":[\{\"code\":9109,\"message\":\"Unauthorized\",\"error_chain\":[\{\"code\":1,\"message\":\"needs DNS:Edit\"\}]\}]\}")
+            6 -> (429, "Retry-After: 300\r\n", "")
+            7 -> (200, "", "<html>")
+            _ -> fine("\{\"success\":true,\"n\":{g.path.byteCount()}\}")
+        }
+    }) { cf ->
+        assertEq(no(cf.queue("jobs")).message(), "cloudflare: there is no queue \"jobs\"; there are other")
+        // one that changes something is not sent twice
+        assertEq(no(cf.call("POST", "/x", "\{\}")).status(), 502)
+        let e = no(cf.call("GET", "/y"))
+        assert(e.isForbidden() && e.has(9109))
+        assertEq(e.message(), "cloudflare: Unauthorized; needs DNS:Edit (code 9109)")
+        assertEq(no(cf.call("GET", "/y")).message(), "cloudflare: too many requests; again in 301 s")
+        assert(no(cf.call("GET", "/y")).message().contains("<html>"))
+        assert(no(cf.call("GET", "y")).message().contains("begins with /"))
+        assertEq(intAt(cf.call("GET", "/accounts/me/x").unwrap(), "n"), 15)
+    }
+    assertEq(got.count, 9)
+    // an account that is not given is found, if there is only one
+    let two = served({ n, _ -> if n == 0 { fine("[\{\"id\":\"a1\",\"name\":\"Ann\"\}]") } else if n == 2 { fine("[\{\"id\":\"a1\",\"name\":\"Ann\"\},\{\"id\":\"b1\",\"name\":\"Bo\"\}]") } else { fine("\{\}") } }) { url ->
+        let _ = client.connect(token: "t", api: url).unwrap().call("GET", "/accounts/me/x").unwrap()
+        assertEq(no(client.connect(token: "t", api: url).unwrap().account()).message(), "cloudflare: the token sees several accounts, so give the id of one: a1 (Ann), b1 (Bo)")
+    }
+    assertEq(two[1].path, "/accounts/a1/x")
+    assert(no(client.connect(token: "a b")).message().contains("no token"))
+    assert(no(client.connect(token: "a", api: "http://example.com")).message().contains("https"))
+}
+
+// ---------- KV ----------
+
+@test
+fun keys() {
+    let got = asked({ n, g ->
+        when n {
+            0 -> fine("[\{\"id\":\"k1\",\"title\":\"sessions\"\}]")
+            1 -> fine("\{\"successful_key_count\":1,\"unsuccessful_keys\":[\"b\"]\}")
+            2 -> fine("\{\"successful_key_count\":2,\"unsuccessful_keys\":[]\}")
+            3 -> fine("[\{\"name\":\"a\",\"expiration\":1800000000,\"metadata\":\{\"n\":1\}\}]", "\{\"count\":1,\"cursor\":\"c/1\"\}")
+            4 -> fine("[]", "\{\"count\":0,\"cursor\":\"c2\"\}")
+            5 -> fine("[\{\"name\":\"b\"\}]", "\{\"count\":1,\"cursor\":\"\"\}")
+            6 -> bad(404, 10009, "get: 'key not found'")
+            7 -> bad(404, 10013, "namespace not found")
+            _ -> fine("\{\}")
+        }
+    }) { cf ->
+        let s = cf.kv("sessions").unwrap()
+        s.setAll(["a": "1", "b": "2"], seconds: 3600).unwrap()
+        var all: [String] = []
+        s.each("p/") {
+            all.append("{it.name} {it.expires ?? 0} {js.encode(it.metadata)}")
+            true
+        }.unwrap()
+        assertEq(all, ["a 1800000000 \{\"n\":1\}", "b 0 null"])
+        assertEq(s.get("x").unwrap(), nil)
+        assertEq(no(s.get("x")).status(), 404)
+        s.set("a/b ü", "v", seconds: 60, metadata: "\{\"a\":1\}").unwrap()
+        assert(no(s.set("a", "v", seconds: 5)).message().contains("60 seconds"))
+        assert(no(s.set("..", "v")).message().contains("1 to 512"))
+        assert(no(s.set("a", "v", metadata: "\{")).message().contains("JSON"))
+    }
+    assertEq(got[4].asked, "limit=1000&prefix=p%2F&cursor=c%2F1")
+    assertEq(got[8].path, "/accounts/acc/storage/kv/namespaces/k1/values/a%2Fb%20%C3%BC")
+    assertEq(got[8].asked, "expiration_ttl=60")
+    assert(got[8].text().contains("name=\"metadata\""))
+}
+
+// ---------- D1 ----------
+
+@test
+fun placesInSql() {
+    fun w(s: String, v: [sql.Value]) -> String = when sql.written(s, v) {
+        ok(t) -> t
+        err(e) -> e.message()
+    }
+    assertEq(w("select ?, ?, ?", [.int(-5), .text("a'b"), .null]), "\{\"sql\":\"select (-5), ?1, null\",\"params\":[\"a'b\"]\}")
+    assertEq(w("select ?2, ?1, ?2, ?", [.text("a"), .text("b"), .double(2.0)]), "\{\"sql\":\"select ?1, ?2, ?1, 2.0\",\"params\":[\"b\",\"a\"]\}")
+    // question marks in text, names and comments are none
+    assertEq(w("select '?''?', \"a?\", `b?`, [c?] -- ?\n /* ? */ , ?", [.bool(true)]), "\{\"sql\":\"select '?''?', \\\"a?\\\", `b?`, [c?] -- ?\\n /* ? */ , 1\"\}")
+    assertEq(w("select ?", [.bytes([0, 255])]), "\{\"sql\":\"select x'00ff'\"\}")
+    assert(w("select ?", []).contains("asks for value 1"))
+    assert(w("select 1", [.int(1)]).contains("0 places for 1 values"))
+    assert(w("select ?0", [.int(1)]).contains("value 0"))
+    assert(d1.changesNothing("Select * from t;") && d1.changesNothing("with a as (select 1) select * from a"))
+    for s in ["insert into t values(1)", "with a as (select 1) insert into t select * from a", "select 1; delete from t", "pragma user_version = 3"] {
+        assert(!d1.changesNothing(s), s)
+    }
+}
+
+// ---------- queues ----------
+
+@derive(Json)
+struct Job {
+    id: Int
+    to: String
+}
+
+@test
+fun jobs() {
+    let got = asked({ n, g ->
+        if g.path.endsWith("/pull") {
+            return fine("\{\"message_backlog_count\":3,\"messages\":[\{\"id\":\"m1\",\"lease_id\":\"l1\",\"attempts\":1,\"timestamp_ms\":1500,\"body\":{js.encode(base64.encode("\{\"id\":7,\"to\":\"bo\"\}".bytes()))},\"metadata\":\{\"CF-Content-Type\":\"json\"\}\},\{\"id\":\"m2\",\"lease_id\":\"l2\",\"attempts\":3,\"timestamp_ms\":2000,\"body\":\"hello\",\"metadata\":\{\"CF-Content-Type\":\"text\"\}\}]\}")
+        }
+        when n {
+            0 -> fine("[]")
+            1 -> fine("\{\"queue_id\":\"q1\"\}")
+            2 -> fine("[]")
+            _ -> fine("\{\}")
+        }
+    }) { cf ->
+        let q = cf.queue("jobs", make: true).unwrap()
+        q.post(Job(id: 7, to: "bo"), after: 5).unwrap()
+        q.sendAll([for i in 0..<250 { "t{i}" }]).unwrap()
+        assert(no(q.send("x".repeat(130000))).message().contains("128 KB"))
+        let rounds = Atomic(0)
+        q.work(isOver: { rounds.add(1) >= 1 }) { m ->
+            if m.id == "m1" {
+                let j: Job = m.read().unwrap()
+                assertEq(j.to, "bo")
+                assertEq(m.sentAt, 1.5)
+                return true
+            }
+            assertEq(m.text(), "hello")
+            false
+        }.unwrap()
+    }
+    let sent = got.filter { it.path.endsWith("/messages/batch") }.map { listAt(it.json(), "messages").count }
+    assertEq(sent, [1, 100, 100, 50])
+    let acks = got.filter { it.path.endsWith("/ack") }.map { it.text() }
+    assertEq(acks, ["\{\"acks\":[\{\"lease_id\":\"l1\"\}],\"retries\":[]\}", "\{\"acks\":[],\"retries\":[\{\"lease_id\":\"l2\",\"delay_seconds\":40\}]\}"])
+    assertEq(got[3].text(), "\{\"type\":\"http_pull\"\}")
+}
+
+// ---------- Workers AI, Turnstile ----------
+
+@test
+fun models() {
+    let got = asked({ n, _ ->
+        when n {
+            0 -> fine("\{\"response\":\"Hi\"\}")
+            1 -> fine("\{\"choices\":[\{\"message\":\{\"content\":\"Hello\"\}\}]\}")
+            2 -> fine("\{\"shape\":[2,2],\"data\":[[1,0.5],[0,1]]\}")
+            3 -> fine("\{\"image\":\"AAEC\"\}")
+            4 -> (200, "Content-Type: image/png\r\n", "PNG")
+            _ -> bad(400, 5007, "No such model")
+        }
+    }) { cf ->
+        assertEq(cf.prompt("@cf/meta/llama-3.1-8b-instruct", "Hi", system: "Be brief").unwrap(), "Hi")
+        assertEq(cf.prompt("@cf/openai/gpt-oss-20b", "Hi").unwrap(), "Hello")
+        assertEq(cf.embed("@cf/baai/bge-m3", ["a", "b"]).unwrap(), [[1.0, 0.5], [0.0, 1.0]])
+        assertEq(cf.make("@cf/black-forest-labs/flux-1-schnell", "\{\"prompt\":\"a cat\"\}").unwrap(), [0, 1, 2])
+        assertEq(cf.make("@cf/lykon/dreamshaper-8-lcm", "\{\"prompt\":\"a cat\"\}").unwrap(), "PNG".bytes())
+        assert(no(cf.prompt("@cf/a/b", "Hi")).has(5007))
+        assert(no(cf.prompt("llama", "Hi")).message().contains("a model is"))
+    }
+    assertEq(got[0].path, "/accounts/acc/ai/run/@cf/meta/llama-3.1-8b-instruct")
+}
+
+@test
+fun people() {
+    let got = served({ n, _ -> if n == 0 { (500, "", "") } else if n == 1 { (200, "", "\{\"success\":true,\"error-codes\":[],\"hostname\":\"example.com\",\"action\":\"login\",\"cdata\":\"u1\"\}") } else { (200, "", "\{\"success\":false,\"error-codes\":[\"invalid-input-secret\"]\}") } }) { url ->
+        let v = turnstile.verify("s", "tok&1", ip: "192.0.2.9", api: url).unwrap()
+        assert(v.isHuman && v.host == "example.com" && v.action == "login" && v.data == "u1")
+        assert(!turnstile.verify("s", "", api: url).unwrap().isHuman)
+        assert(!turnstile.verify("s", "x".repeat(3000), api: url).unwrap().isHuman)
+        assert(no(turnstile.verify("s", "t", api: url)).message().contains("invalid-input-secret"))
+    }
+    assertEq(got.count, 3)
+    // the same question again, with the same key
+    assertEq(got[0].text(), got[1].text())
+    assert(got[0].text().contains("response=tok%261"))
+}
+
+/// With `CLOUDFLARE_PUBLIC=1`: Turnstile itself, with Cloudflare's own keys for tests.
+@test
+fun realTurnstile() {
+    if env.var("CLOUDFLARE_PUBLIC") == nil {
+        return
+    }
+    assert(turnstile.verify("1x0000000000000000000000000000000AA", "XXXX.DUMMY.TOKEN.XXXX").unwrap().isHuman)
+    let v = turnstile.verify("2x0000000000000000000000000000000AA", "XXXX.DUMMY.TOKEN.XXXX").unwrap()
+    assert(!v.isHuman && v.reasons == ["invalid-input-response"])
+    assertEq(turnstile.verify("3x0000000000000000000000000000000AA", "XXXX.DUMMY.TOKEN.XXXX").unwrap().reasons, ["timeout-or-duplicate"])
+    assert(no(turnstile.verify("wrong", "XXXX.DUMMY.TOKEN.XXXX")).message().contains("invalid-input-secret"))
+    let cf = client.connect(token: "wrong", account: "x").unwrap()
+    assert(no(cf.zones()).status() == 400)
+}
+
+// ---------- Cloudflare's own simulator ----------
+
+/// Hands requests on to the simulator that `wrangler dev` runs (tests/simulator.sh), which has KV and D1 as the real API does, but knows no accounts. `loses` says after which requests the answer gets lost.
+fun simulated(loses: (Int, Got) -> Bool = { _, _ -> false }, use: (Client) -> ()) {
+    let to = env.var("CLOUDFLARE_SIMULATOR") ?? return
+    let h = http.Client(timeout: 90.0)
+    let _ = asked({ n, g ->
+        let there = "{to}{g.path.removePrefix("/accounts/acc")}{if g.asked.isEmpty { "" } else { "?{g.asked}" }}"
+        let r = h.send(g.method, there, body: if g.body.isEmpty { http.Body() } else { http.body(g.body, contentType: g.header("content-type")) }).unwrap()
+        if loses(n, g) { (0, "", "") } else { (r.status, "Content-Type: {r.headers.get("content-type") ?? ""}\r\n", r.text().unwrap()) }
+    }, timeout: 90.0, use: use)
+    h.closeIdle()
+}
+
+@derive(Json, Record)
+struct Trip {
+    id: Int
+    city: String
+    km: Double?
+    isDone: Bool
+    tags: [String]
+    from: Place?
+}
+
+@derive(Json, Record)
+struct Place {
+    name: String
+    zip: Int
+}
+
+@derive(Record)
+struct Num {
+    n: Int
+}
+
+@derive(Record)
+struct Raw {
+    b: [UInt8]
+    s: String
+}
+
+@test
+fun simulatorDatabase() {
+    simulated { cf ->
+        let db = cf.database("DB").unwrap()
+        assert(no(cf.database("nope")).message().contains("there are DB"))
+        db.run("drop table if exists trips").unwrap()
+        db.run("create table trips(id integer primary key, city text, km real, isDone int, tags text, \"from\" text)").unwrap()
+        let trips = [for i in 1..=30000 { Trip(id: i, city: "It's \"{i}\" ü", km: if i % 2 == 0 { nil } else { some(2.0) }, isDone: i % 3 == 0, tags: ["a", "b{i}"], from: if i % 5 == 0 { some(Place(name: "x", zip: i)) } else { nil }) }]
+        assertEq(db.insert("trips", trips).unwrap(), 30000)
+        let back: [Trip] = db.query("select * from trips order by id").unwrap()
+        assertEq(js.encode(back), js.encode(trips))
+        // values keep their types
+        let n: Num? = db.first("select count(*) as n from trips where id > ? and city <> ? and km is not ?", [.int(29990), .text("x"), .null]).unwrap()
+        assertEq(n?.n, some(5))
+        let t: [Raw] = db.query("select ? as b, typeof(?) || typeof(?) || typeof(?) as s", [.bytes([0, 200, 255]), .double(2.0), .int(-9223372036854775808), .bool(true)]).unwrap()
+        assertEq(t[0].b, [0, 200, 255])
+        assertEq(t[0].s, "realintegerinteger")
+        // a number that D1 rounds is an error, and never a wrong number
+        let big: [Num] fails CloudflareError = db.query("select ? as n", [.int(9007199254740993)])
+        assert(no(big).message().contains("as text"))
+        assertEq(db.query[Num]("select cast(? as text) as n", [.int(9007199254740993)]).unwrap()[0].n, 9007199254740993)
+        // all or none
+        let c = db.all([sql.Statement(sql: "update trips set km = 1 where id <= ?", values: [.int(10)]), sql.Statement(sql: "delete from trips where id = 11")]).unwrap()
+        assertEq(c.map { it.rows }, [10, 1])
+        assert(!db.all([sql.Statement(sql: "delete from trips"), sql.Statement(sql: "insert into trips(id) values(1),(1)")]).isOk())
+        assertEq(db.query[Num]("select count(*) n from trips").unwrap()[0].n, 29999)
+        assert(no(db.run("select nope")).message().contains("no such column: nope"))
+        assert(no(db.query[Num]("select km as n from trips where id = 12")).message().contains("make the field optional"))
+        assert(no(db.query[Num]("select 1 as x")).message().contains("no column n"))
+        assertEq(db.insert("trips", [Trip(id: 1, city: "new", km: nil, isDone: true, tags: [], from: nil)], replace: true).unwrap(), 1)
+    }
+}
+
+@test
+fun simulatorOnce() {
+    // every second answer gets lost
+    let isLossy = Atomic(false)
+    simulated({ n, g -> isLossy.load() && g.path.endsWith("/raw") && n % 2 == 0 }) { cf ->
+        let db = cf.database("DB").unwrap()
+        db.run("drop table if exists _suraes_once").unwrap()
+        db.run("drop table if exists stock").unwrap()
+        db.run("create table stock(id integer primary key, n int)").unwrap()
+        db.run("insert into stock values(1, 100)").unwrap()
+        isLossy.store(true)
+        let less = [sql.Statement(sql: "update stock set n = n - ? where id = 1", values: [.int(1)])]
+        for i in 0..<20 {
+            assert(db.once("order/{i}", less).unwrap(), "order {i}")
+            assert(!db.once("order/{i}", less).unwrap(), "order {i} again")
+        }
+        // several at once, under one name
+        let done = Atomic(0)
+        scope {
+            for _ in 0..<4 {
+                spawn {
+                    if db.once("order/x", less).unwrap() {
+                        done.add(1)
+                    }
+                }
+            }
+        }
+        assertEq(done.load(), 1)
+        // one that fails leaves no trace, and may be done later
+        assert(!db.once("order/y", [sql.Statement(sql: "insert into stock values(1, 5)")]).isOk())
+        assert(db.once("order/y", less).unwrap())
+        // a load that is started again
+        let rows = [for i in 10..<20010 { Item(id: i, n: i, note: "x".repeat(100)) }]
+        db.once("note", [sql.Statement(sql: "alter table stock add column note text")]).unwrap()
+        assertEq(db.insert("stock", rows, once: "load").unwrap(), 20000)
+        assertEq(db.insert("stock", rows, once: "load").unwrap(), 0)
+        isLossy.store(false)
+        assertEq(db.query[Num]("select n from stock where id = 1").unwrap()[0].n, 78)
+        assertEq(db.query[Num]("select count(*) as n from stock").unwrap()[0].n, 20001)
+    }
+}
+
+@derive(Json)
+struct Item {
+    id: Int
+    n: Int
+    note: String
+}
+
+@test
+fun simulatorKeys() {
+    simulated({ n, g -> g.path.contains("/values/") && n % 3 == 0 }) { cf ->
+        let s = cf.kv("KV").unwrap()
+        s.removeAll(s.keys().unwrap()).unwrap()
+        s.set("a/b ü?&", "tea", seconds: 100, metadata: "\{\"n\":[1]\}").unwrap()
+        assertEq(s.get("a/b ü?&").unwrap(), some("tea"))
+        assertEq(s.get("nothing").unwrap(), nil)
+        s.save("item", Item(id: 1, n: 2, note: "x")).unwrap()
+        assertEq(s.read[Item]("item").unwrap()?.n, some(2))
+        s.each {
+            if it.name != "item" {
+                assertEq(it.name, "a/b ü?&")
+                assertEq(js.encode(it.metadata), "\{\"n\":[1]\}")
+            }
+            true
+        }.unwrap()
+        var many: [String: String] = [:]
+        for i in 0..<1100 {
+            many["m/{i:04}"] = "v{i}"
+        }
+        s.setAll(many).unwrap()
+        assertEq(s.keys("m/").unwrap(), [for i in 0..<1100 { "m/{i:04}" }])
+        let got = s.getAll([..[for i in 0..<250 { "m/{i:04}" }], "none"]).unwrap()
+        assertEq(got.count, 250)
+        assertEq(got.get("m/0249"), some("v249"))
+        s.remove("item").unwrap()
+        s.remove("item").unwrap()
+        s.removeAll(s.keys("m/").unwrap()).unwrap()
+        assertEq(s.keys().unwrap(), ["a/b ü?&"])
+    }
+}

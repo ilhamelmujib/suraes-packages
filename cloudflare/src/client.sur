@@ -1,0 +1,226 @@
+//! The connection: who asks, for which account, and one page after the other.
+
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import errors
+import errors.{CloudflareError}
+import paths.{at, intAt, listAt, textAt}
+
+/// Cloudflare, with a token. Share one by all tasks of a program: it keeps its connections. Nothing is sent yet.
+///
+/// @param token an [API token](https://dash.cloudflare.com/profile/api-tokens); without it, that of `CLOUDFLARE_API_TOKEN`
+/// @param account the id of the account; without it, that of `CLOUDFLARE_ACCOUNT_ID`, or the only one that the token can see
+/// @param patience how many seconds, at most, a call waits when it has to be sent again
+/// @param api another address than Cloudflare's, for tests
+public fun connect(token: String = "", account: String = "", timeout: Double = 60.0, patience: Double = 60.0, api: String = "https://api.cloudflare.com/client/v4", roots: [x509.Cert] = []) fails CloudflareError -> Client {
+    let key = (if token.isEmpty { env.var("CLOUDFLARE_API_TOKEN") ?? "" } else { token }).trim()
+    if key.isEmpty {
+        return err(.invalid("there is no token: give one, or set CLOUDFLARE_API_TOKEN"))
+    }
+    if key.bytes().any { it <= 32 || it >= 127 } {
+        return err(.invalid("this is no token"))
+    }
+    let there = url.parse(api).ok() ?? return err(.invalid("\"{api}\" is no address"))
+    if there.scheme() != "https" && !["localhost", "127.0.0.1", "::1", "[::1]"].contains(there.host()) {
+        return err(.invalid("over http, anybody on the way could read the token: use https"))
+    }
+    let id = if account.isEmpty { env.var("CLOUDFLARE_ACCOUNT_ID") ?? "" } else { account }
+    Client(root: api.removeSuffix("/"), pass: "Bearer {key}", patience: patience, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 8, roots: roots), owner: Mutex(id.trim()))
+}
+
+/// Whether a request may go out again when its answer got lost.
+internal enum Again {
+    /// It changes nothing, or the same twice.
+    always
+    /// Nobody knows whether the first one was done.
+    never
+}
+
+public class Client {
+    let root: String
+    let pass: String
+    let patience: Double
+    let http: http.Client
+    /// The id of the account, once it is known.
+    let owner: Mutex[String]
+    /// Ids by the names that people use: `kv/sessions`.
+    let known: Mutex[[String: String]] = Mutex([:])
+
+    // ---------- anything ----------
+
+    /// Any request of [the API](https://developers.cloudflare.com/api/), and the `result` of its answer.
+    ///
+    /// @param path with its query: `/zones/{id}/settings/ssl`; `/accounts/me/…` stands for the account of this connection
+    /// @param body as JSON
+    public fun call(method: String, path: String, body: String = "") fails CloudflareError -> js.Value = at(self.ask(method, path, body, .never)?, "result")
+
+    /// The `result` at a path, as a struct of yours with `@derive(Json)`: name the fields as Cloudflare does, and leave out the others.
+    public fun read[T: Json](path: String) fails CloudflareError -> T =
+        js.decode[T](js.encode(at(self.ask("GET", path, "", .always)?, "result"))).mapErr { e -> .answer("{path} is not of the struct asked for: {e.message()}") }
+
+    /// Goes through any list, page by page, without holding all of it, until `body` returns false.
+    public fun each(path: String, body: (js.Value) -> Bool) fails CloudflareError {
+        let base = "{path}{if path.contains("?") { "&" } else { "?" }}"
+        var n = 1
+        var seen = 0
+        loop {
+            let v = self.ask("GET", "{base}page={n}&per_page=50", "", .always)?
+            let l = at(v, "result").asList() ?? return err(.answer("{path} is no list"))
+            for x in l {
+                if !body(x) {
+                    return
+                }
+            }
+            seen += l.count
+            // (not every list counts its pages)
+            let pages = intAt(v, "result_info.total_pages")
+            let all = intAt(v, "result_info.total_count")
+            if l.isEmpty || (pages > 0 && n >= pages) || (all > 0 && seen >= all) || (pages == 0 && all == 0 && l.count < 50) {
+                return
+            }
+            n += 1
+        }
+    }
+
+    /// The id of the account.
+    public fun account() fails CloudflareError -> String {
+        let id = self.owner.get()
+        if !id.isEmpty {
+            return id
+        }
+        var all: [(String, String)] = []
+        self.each("/accounts") {
+            all.append((textAt(it, "id"), textAt(it, "name")))
+            all.count < 20
+        }?
+        if all.count != 1 {
+            let names = all.map { "{it.0} ({it.1})" }.join(", ")
+            return err(.invalid(if all.isEmpty { "the token sees no account: give its id" } else { "the token sees several accounts, so give the id of one: {names}" }))
+        }
+        self.owner.with { inout o -> o = all[0].0 }
+        all[0].0
+    }
+
+    /// The id of what is called `name` in a list, which is looked up once.
+    ///
+    /// @param make the body of the request that makes it, if it is not there; "" for never
+    internal fun idOf(list: String, query: String, name: String, label: String, id: String, what: String, make: String) fails CloudflareError -> String {
+        let key = "{list}/{name}"
+        if let i = self.known.with { m -> m.get(key) } {
+            return i
+        }
+        var found = ""
+        var others: [String] = []
+        self.each(list + query) {
+            let n = textAt(it, label)
+            if n == name {
+                found = textAt(it, id)
+            } else if others.count < 8 {
+                others.append(n)
+            }
+            found.isEmpty
+        }?
+        if found.isEmpty {
+            if make.isEmpty {
+                if others.isEmpty && !query.isEmpty {
+                    // (only that name was asked for: which ones are there?)
+                    self.each(list) {
+                        others.append(textAt(it, label))
+                        others.count < 8
+                    }?
+                }
+                return err(.invalid("there is no {what} \"{name}\"{if others.isEmpty { "" } else { "; there are {others.join(", ")}" }}"))
+            }
+            found = textAt(self.call("POST", list, make)?, id)
+            if found.isEmpty {
+                return err(.answer("the new {what} has no id"))
+            }
+        }
+        self.known.with { inout m -> m[key] = found }
+        found
+    }
+
+    // ---------- requests ----------
+
+    internal fun ask(method: String, path: String, body: String, again: Again) fails CloudflareError -> js.Value = parsed(self.send(method, path, if body.isEmpty { http.Body() } else { http.jsonBody(body) }, again)?)
+
+    /// Sends a request until it is answered for good; an answer that is an error becomes one.
+    internal fun send(method: String, path: String, body: http.Body, again: Again) fails CloudflareError -> http.Response {
+        if !path.startsWith("/") {
+            return err(.invalid("a path begins with /, not \"{path}\""))
+        }
+        let own = if path.startsWith("/accounts/me/") { "/accounts/{self.account()?}/{path.removePrefix("/accounts/me/")}" } else { path }
+        deliver(self.http, method, self.root + own, body, ["Authorization": self.pass], again, self.patience)
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.http.closeIdle()
+    }
+}
+
+/// Sends a request, and again as long as that is safe and useful.
+internal fun deliver(by: http.Client, method: String, there: String, body: http.Body, more: [String: String], again: Again, patience: Double) fails CloudflareError -> http.Response {
+    let isFree = method == "GET" || (if let .always = again { true } else { false })
+    var headers = more
+    headers["User-Agent"] = "suraes-cloudflare"
+    var chance = Rng()
+    var tried = 0
+    var waited = 0.0
+    loop {
+        var wait = Double(1 << tried.min(6)) * (0.25 + 0.25 * chance.next())
+        var problem = CloudflareError.answer("")
+        when by.send(method, there, body: body, headers: headers) {
+            ok(r) -> {
+                if r.status < 300 {
+                    return r
+                }
+                if r.status < 400 {
+                    return err(.answer("the answer leads to \"{r.headers.get("location") ?? ""}\""))
+                }
+                problem = errors.refused(r.status, r.text().ok() ?? "")
+                if r.status == 429 {
+                    // nothing was done: any request may go out again
+                    wait = (r.headers.get("retry-after")?.trim().parseDouble().ok() ?? 1.0).max(wait)
+                    if waited + wait > patience {
+                        return err(.busy(Int(wait) + 1))
+                    }
+                } else if !(isFree && r.status >= 500) || tried >= 5 {
+                    return err(problem)
+                }
+            }
+            err(e) -> {
+                problem = .connect(e.message())
+                if !isFree || tried >= 5 {
+                    return err(problem)
+                }
+            }
+        }
+        if waited + wait > patience {
+            return err(problem)
+        }
+        time.sleep(wait)
+        waited += wait
+        tried += 1
+    }
+}
+
+internal fun textOf(r: http.Response) fails CloudflareError -> String = r.text().mapErr { e -> .answer("the answer is no text: {e.message()}") }
+
+internal fun parsed(r: http.Response) fails CloudflareError -> js.Value {
+    let text = textOf(r)?
+    let v = js.decode[js.Value](text).mapErr { _ -> CloudflareError.answer("the answer is no JSON; it begins with \"{text[:text.count.min(60)]}\"") }?
+    if at(v, "success").asBool() == some(false) {
+        return err(errors.refused(r.status, text))
+    }
+    v
+}
+
+/// A name or an id as one part of a path.
+internal fun part(s: String) -> String = url.percentEncode(s)
