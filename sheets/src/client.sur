@@ -1,0 +1,620 @@
+//! The client.
+
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import pkg.jwt
+import pkg.jwt.{Key}
+import cells
+import cells.{Cell}
+import errors.{SheetsError}
+
+const GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+const SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+
+/// The parts of the key file that are needed.
+@derive(Json)
+struct Account {
+    @json("client_email") email: String
+    @json("private_key") key: String
+    @json("token_uri") tokens: String
+}
+
+@derive(Json)
+struct Claims {
+    iss: String
+    @json("scope") use: String
+    aud: String
+    iat: Int
+    exp: Int
+}
+
+@derive(Json)
+struct Granted {
+    @json("access_token") token: String
+    @json("expires_in") seconds: Int
+}
+
+struct Pass {
+    token: String = ""
+    until: Double = 0.0
+}
+
+/// Who asks.
+enum Who {
+    /// The email of a service account, its key, and where it gets its passes.
+    account(String, Key, String)
+    /// Gives the pass of a person, as from the package oauth.
+    person(() fails -> String)
+}
+
+/// A client with a service account of Google: an account for programs, with an email of its own. Share a spreadsheet with that email, as with a person.
+/// No request is sent yet.
+///
+/// @param account the text of its key file; without it, the file that `GOOGLE_APPLICATION_CREDENTIALS` names
+/// @param timeout the most seconds in which nothing comes
+/// @param patience how many seconds to wait at most, all in all, when Google says there were too many requests. It allows 60 a minute for each account
+public fun connect(account: String = "", timeout: Double = 60.0, patience: Double = 90.0, endpoint: String = "https://sheets.googleapis.com", roots: [x509.Cert] = []) fails SheetsError -> Sheets {
+    var text = account
+    if text.isEmpty {
+        let path = env.var("GOOGLE_APPLICATION_CREDENTIALS") ?? return err(.invalid("no account: give the text of its key file, or its path in GOOGLE_APPLICATION_CREDENTIALS"))
+        text = fs.readText(path).mapErr { e -> SheetsError.invalid("{path}: {e.message()}") }?
+    }
+    let a = js.decode[Account](text).mapErr { e -> SheetsError.invalid("this is no key file of a service account: {e.message()}") }?
+    let key = Key.fromPem(a.key).mapErr { e -> SheetsError.invalid("the key of the account: {e.message()}") }?
+    make(.account(a.email, key, a.tokens), timeout, patience, endpoint, roots)
+}
+
+/// A client for a person who allowed it: `token` gives their pass, each time it is needed.
+public fun asPerson(token: () fails -> String, timeout: Double = 60.0, patience: Double = 90.0, endpoint: String = "https://sheets.googleapis.com", roots: [x509.Cert] = []) -> Sheets =
+    make(.person(token), timeout, patience, endpoint, roots)
+
+fun make(who: Who, timeout: Double, patience: Double, endpoint: String, roots: [x509.Cert]) -> Sheets =
+    Sheets(who: who, patience: patience, endpoint: endpoint, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 8, roots: roots))
+
+/// A client. Share one by all tasks of a program.
+public class Sheets {
+    let who: Who
+    let patience: Double
+    let endpoint: String
+    let http: http.Client
+    let pass: Mutex[Pass] = Mutex(Pass())
+
+    /// The email that a spreadsheet has to be shared with; "" for a person.
+    public fun email() -> String = when self.who {
+        .account(e, _, _) -> e
+        _ -> ""
+    }
+
+    /// A spreadsheet. No request is sent yet.
+    ///
+    /// @param at its address in the browser, or the id in it
+    public fun open(at: String) fails SheetsError -> Book {
+        let id = if let i = at.find("/spreadsheets/d/") { at[i + 16:].split("/")[0].split("?")[0].split("#")[0] } else { at }
+        if id.isEmpty || !id.bytes().all { (it >= 48 && it <= 57) || (it >= 65 && it <= 90) || (it >= 97 && it <= 122) || it == 45 || it == 95 } {
+            return err(.invalid("this is no spreadsheet: {at}"))
+        }
+        Book(client: self, id: id)
+    }
+
+    /// Makes a new spreadsheet. It belongs to the account of this client: people see it when somebody shares it with them.
+    public fun create(title: String) fails SheetsError -> Book {
+        let v = self.exchange("POST", "/v4/spreadsheets", "\{\"properties\":\{\"title\":{js.encode(title)}\}\}", false)?
+        self.open(v.get("spreadsheetId")?.asStr() ?? "")
+    }
+
+    /// Any other request of the API.
+    ///
+    /// @param path begins with `/v4/`
+    /// @param body JSON, or ""
+    /// @param repeats whether it does no harm to send it twice when an answer is lost
+    public fun call(method: String, path: String, body: String = "", repeats: Bool = false) fails SheetsError -> js.Value {
+        if !path.startsWith("/") {
+            return err(.invalid("a path begins with /"))
+        }
+        self.exchange(method, path, body, repeats)
+    }
+
+    /// The pass, fetched by one task while the others wait for it.
+    fun token() fails SheetsError -> String = when self.who {
+        .person(f) -> f().mapErr { e -> .invalid("no pass: {e.message()}") }
+        .account(email, key, at) -> self.pass.with { inout p ->
+            let now = time.now()
+            if p.until > now {
+                return p.token
+            }
+            let signed = jwt.sign(Claims(iss: email, use: SCOPE, aud: at, iat: Int(now), exp: Int(now) + 3600), key, .rs256).mapErr { e -> SheetsError.invalid(e.message()) }?
+            let form = "grant_type={url.percentEncode(GRANT)}&assertion={signed}"
+            let r = self.http.send("POST", at, body: http.body(form.bytes(), contentType: "application/x-www-form-urlencoded")).mapErr { e -> SheetsError.connect(e.message()) }?
+            let text = r.text().ok() ?? ""
+            if !r.isSuccess() {
+                return err(refusal(r.status, text))
+            }
+            let g = js.decode[Granted](text).mapErr { e -> SheetsError.answer("no pass: {e.message()}") }?
+            p = Pass(token: g.token, until: now + Double(g.seconds) - 300.0)
+            g.token
+        }
+    }
+
+    internal fun exchange(method: String, path: String, body: String, repeats: Bool) fails SheetsError -> js.Value {
+        let end = time.now() + self.patience
+        var chance = Rng()
+        var tried = 0
+        var renewed = false
+        loop {
+            let e = when self.token() {
+                err(e) -> e
+                ok(t) -> when self.http.send(method, "{self.endpoint}{path}", body: if body.isEmpty { http.Body() } else { http.jsonBody(body) }, headers: ["Authorization": "Bearer {t}"]) {
+                    ok(r) -> {
+                        let text = r.text().ok() ?? ""
+                        if r.isSuccess() {
+                            return js.decode[js.Value](text).mapErr { e -> .answer("no JSON: {e.message()}") }
+                        }
+                        if r.status == 401 && !renewed {
+                            // the pass was taken back: once more with a new one
+                            renewed = true
+                            self.pass.with { inout p ->
+                                if p.token == t {
+                                    p = Pass()
+                                }
+                            }
+                            continue
+                        }
+                        refusal(r.status, text)
+                    }
+                    err(e) -> .connect(e.message())
+                }
+            }
+            tried += 1
+            // too many requests: nothing was done, so that anything may go again. After a lost answer only what does no harm twice
+            let wait = when e {
+                .server(429, _, _) -> Double(1 << tried.min(5)) + chance.next()
+                .server(status, _, _) -> if repeats && status >= 500 && tried < 4 { Double(tried) + chance.next() } else { -1.0 }
+                .connect(_) -> if repeats && tried < 4 { Double(tried) * 0.3 } else { -1.0 }
+                _ -> -1.0
+            }
+            if wait < 0.0 || time.now() + wait > end {
+                return err(self.explained(e))
+            }
+            time.sleep(wait)
+        }
+    }
+
+    fun explained(e: SheetsError) -> SheetsError = when e {
+        .server(403, "PERMISSION_DENIED", m) -> if self.email() == "" || m.contains("has not been used") || m.contains("disabled") {
+            e
+        } else {
+            .server(status: 403, code: "PERMISSION_DENIED", message: "{m} Share the spreadsheet with {self.email()}")
+        }
+        _ -> e
+    }
+}
+
+/// A tab of a spreadsheet.
+struct Place {
+    name: String
+    id: Int
+    rows: Int
+    columns: Int
+}
+
+/// A spreadsheet.
+public class Book {
+    internal let client: Sheets
+    public let id: String
+    let known: Mutex[[Place]] = Mutex([])
+
+    /// Its address in the browser.
+    public fun address() -> String = "https://docs.google.com/spreadsheets/d/{self.id}/edit"
+
+    /// The names of its tabs, from left to right.
+    public fun tabs() fails SheetsError -> [String] = (self.look()?).map { it.name }
+
+    /// A tab, by its name. No request is sent yet.
+    public fun tab(name: String) -> Tab = Tab(book: self, name: name)
+
+    /// Makes a tab, unless it is there.
+    public fun addTab(name: String) fails SheetsError -> Tab {
+        if !(self.look()?).any { it.name == name } {
+            self.change(["\{\"addSheet\":\{\"properties\":\{\"title\":{js.encode(name)}\}\}\}"], false)?
+            self.look()?
+        }
+        self.tab(name)
+    }
+
+    /// Deletes a tab with all that is in it. That it was not there is no error.
+    public fun dropTab(name: String) fails SheetsError {
+        for p in self.look()? {
+            if p.name == name {
+                self.change(["\{\"deleteSheet\":\{\"sheetId\":{p.id}\}\}"], false)?
+                self.look()?
+            }
+        }
+    }
+
+    /// Several changes as the API's `Request`s, each as JSON: all of them are done, or none.
+    ///
+    /// @param repeats whether it does no harm to send them twice when an answer is lost
+    public fun change(requests: [String], repeats: Bool = false) fails SheetsError -> js.Value = self.client.exchange("POST", "/v4/spreadsheets/{self.id}:batchUpdate", "\{\"requests\":[{requests.join(",")}]\}", repeats)
+
+    fun look() fails SheetsError -> [Place] {
+        let v = self.client.exchange("GET", "/v4/spreadsheets/{self.id}?fields=sheets.properties", "", true)?
+        let l = (v.get("sheets")?.asList() ?? []).map { s ->
+            let p = s.get("properties") ?? js.Value.null
+            let g = p.get("gridProperties") ?? js.Value.null
+            Place(name: p.get("title")?.asStr() ?? "", id: p.get("sheetId")?.asInt() ?? 0, rows: g.get("rowCount")?.asInt() ?? 0, columns: g.get("columnCount")?.asInt() ?? 0)
+        }
+        self.known.with { inout k -> k = l }
+        l
+    }
+
+    /// Where a tab is. Its number stays for ever, its size does not.
+    internal fun place(name: String, isFresh: Bool) fails SheetsError -> Place {
+        if !isFresh {
+            if let p = self.known.get().filter { it.name == name }.first() {
+                return p
+            }
+        }
+        (self.look()?).filter { it.name == name }.first().orErr(.invalid("there is no tab {name}"))
+    }
+}
+
+/// A tab of a spreadsheet, as a table: its first row has the names of the columns, and each row below is a struct. A field belongs to the column with its name,
+/// wherever that is; `@json("Order no.")` before a field gives it another name.
+public class Tab {
+    let book: Book
+    public let name: String
+
+    // ---------- rows ----------
+
+    /// All rows. Empty ones are left out, and columns that the struct does not have are not looked at.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Order {
+    ///     number: Int
+    ///     customer: String
+    ///     total: Double
+    ///     paid: Bool = false
+    /// }
+    ///
+    /// let orders: [Order] = shop.tab("Orders").rows()?
+    /// ```
+    ///
+    /// A date fills a `String`, as the cell shows it.
+    public fun rows[T: Json]() fails SheetsError -> [T] {
+        let wanted = cells.wantedOf[T]()?
+        let all = self.grid("")?
+        if all.isEmpty {
+            return []
+        }
+        let head = all[0].map { heading(it) }
+        var columns: [Int] = []
+        for w in wanted {
+            let c = self.column(head, w.name)?
+            if c < 0 && w.isNeeded {
+                return err(.invalid("{self.name} has no column {w.name}"))
+            }
+            columns.append(c)
+        }
+        var out: [T] = []
+        for i in 1..<all.count {
+            if all[i].any { it.asStr() != "" } {
+                out.append(cells.read[T](all[i], wanted, columns, self.name, i + 1)?)
+            }
+        }
+        out
+    }
+
+    /// Adds rows below the last one: all of them or none. In an empty tab, the names of the fields become the first row.
+    ///
+    /// When the connection breaks before Google answers, it is not known whether the rows are there. They are not sent again then, and it is an error.
+    ///
+    /// @param dates the fields that are dates, as `2026-12-28` or `2026-12-28 10:30`. They become dates to calculate with; in a new table their columns show them
+    ///   like that
+    public fun add[T: Json](rows: [T], dates: [String] = []) fails SheetsError {
+        if rows.isEmpty {
+            return
+        }
+        let l = self.fields(rows, dates)?
+        let id = (self.book.place(self.name, isFresh: false)?).id
+        let head = (self.grid("!1:1")?).first()?.map { heading(it) } ?? []
+        var out: [String] = []
+        var requests: [String] = []
+        if head.all { it.isEmpty } {
+            // the first row stays empty only when the whole tab is
+            if (self.grid("")?).any { r -> r.any { it.asStr() != "" } } {
+                return err(.invalid("the first row of {self.name} is empty: it has to have the names of the columns"))
+            }
+            out.append(cells.rowOf(l[0].map { .text(it.0) })?)
+            for r in l {
+                out.append(cells.rowOf(r.map { it.1 })?)
+            }
+            requests = shown(id, l, dates)
+        } else {
+            let columns = self.columnsOf(head, l[0])?
+            for r in l {
+                out.append(cells.rowOf(placed(r, columns))?)
+            }
+        }
+        requests.append("\{\"appendCells\":\{\"sheetId\":{id},\"rows\":[{out.join(",")}],\"fields\":\"userEnteredValue\"\}\}")
+        self.book.change(requests, repeats: false)?
+    }
+
+    /// Changes the rows that have the same `key`, in the columns that the struct has. Other columns, and formulas in them, stay as they are.
+    ///
+    /// ```
+    /// orders.change([Paid(number: 17, paid: true)], key: "number")?
+    /// ```
+    ///
+    /// @param key the field that says which row it is
+    /// @param add whether rows whose key is not there are added
+    /// @return how many rows were changed, not counting the added ones
+    public fun change[T: Json](rows: [T], key: String, add: Bool = false, dates: [String] = []) fails SheetsError -> Int {
+        if rows.isEmpty {
+            return 0
+        }
+        let l = self.fields(rows, dates)?
+        if !l[0].any { it.0 == key } {
+            return err(.invalid("the row has no field {key}"))
+        }
+        let id = (self.book.place(self.name, isFresh: false)?).id
+        let all = self.grid("")?
+        if all.isEmpty {
+            if add {
+                self.add(rows, dates: dates)?
+            }
+            return 0
+        }
+        let head = all[0].map { heading(it) }
+        let columns = self.columnsOf(head, l[0])?
+        let at = self.column(head, key)?
+        let there = self.numbers(all, at)?
+        var requests: [String] = []
+        var fresh: [String] = []
+        var seen: Set[String] = Set()
+        var changed: [(Int, String)] = []
+        for r in l {
+            let k = shownKey(r.filter { it.0 == key }[0].1)
+            if k.isEmpty || !seen.insert(k) {
+                return err(.invalid("the key {key} is empty or there twice: {k}"))
+            }
+            if let n = there.get(k) {
+                changed.append((n, k))
+                for i in 0..<r.count {
+                    if r[i].0 != key {
+                        requests.append("\{\"updateCells\":\{\"start\":\{\"sheetId\":{id},\"rowIndex\":{n},\"columnIndex\":{columns[i]}\},\"rows\":[{cells.rowOf([r[i].1])?}],\"fields\":\"userEnteredValue\"\}\}")
+                    }
+                }
+            } else if add {
+                fresh.append(cells.rowOf(placed(r, columns))?)
+            }
+        }
+        if !fresh.isEmpty {
+            requests.append("\{\"appendCells\":\{\"sheetId\":{id},\"rows\":[{fresh.join(",")}],\"fields\":\"userEnteredValue\"\}\}")
+        }
+        if requests.isEmpty {
+            return changed.count
+        }
+        self.book.change(requests, repeats: false)?
+        self.check(at, changed)?
+        changed.count
+    }
+
+    /// Deletes the rows with these keys.
+    ///
+    /// @param key the column that says which row it is
+    /// @return how many there were
+    public fun remove(key: String, values: [String]) fails SheetsError -> Int {
+        let id = (self.book.place(self.name, isFresh: false)?).id
+        let all = self.grid("")?
+        if all.isEmpty {
+            return 0
+        }
+        let at = self.column(all[0].map { heading(it) }, key)?
+        if at < 0 {
+            return err(.invalid("{self.name} has no column {key}"))
+        }
+        let there = self.numbers(all, at)?
+        var l: [Int] = []
+        for v in Set(values) {
+            if let n = there.get(v) {
+                l.append(n)
+            }
+        }
+        if l.isEmpty {
+            return 0
+        }
+        // from below, so that the numbers of the others stay
+        self.book.change(l.sorted().reversed().map { n -> "\{\"deleteDimension\":\{\"range\":\{\"sheetId\":{id},\"dimension\":\"ROWS\",\"startIndex\":{n},\"endIndex\":{n + 1}\}\}\}" }.toList(), repeats: false)?
+        l.count
+    }
+
+    /// Puts these rows in the place of all that is in the tab, in one step: nobody sees it half done. Colours and widths stay.
+    public fun replace[T: Json](rows: [T], dates: [String] = []) fails SheetsError {
+        let l = self.fields(rows, dates)?
+        let p = self.book.place(self.name, isFresh: true)?
+        let names = (cells.wantedOf[T]()?).map { it.name }
+        let out = [
+            cells.rowOf(names.map { .text(it) })?,
+            for r in l {
+                cells.rowOf(names.map { n -> r.filter { it.0 == n }[0].1 })?
+            },
+        ]
+        var requests: [String] = []
+        for (kind, more) in [("ROWS", out.count - p.rows), ("COLUMNS", names.count - p.columns)] {
+            if more > 0 {
+                requests.append("\{\"appendDimension\":\{\"sheetId\":{p.id},\"dimension\":\"{kind}\",\"length\":{more}\}\}")
+            }
+        }
+        requests.append("\{\"updateCells\":\{\"range\":\{\"sheetId\":{p.id}\},\"rows\":[{out.join(",")}],\"fields\":\"userEnteredValue\"\}\}")
+        requests.addAll(shown(p.id, l, dates))
+        self.book.change(requests, repeats: false)?
+    }
+
+    // ---------- cells ----------
+
+    /// The cells of a range such as `B2:D9`, or of the whole tab. What a formula gives is a value here. Empty rows and cells at the end are left out.
+    public fun cells(range: String = "") fails SheetsError -> [[Cell]] = (self.grid(if range.isEmpty { "" } else { "!{range}" })?).map { r -> r.map { cellOf(it) } }
+
+    /// Writes cells, from this one to the right and down.
+    ///
+    /// ```
+    /// tab.set("D1", [[.text("Sum"), .formula("=SUM(C:C)")]])?
+    /// ```
+    public fun set(at: String, rows: [[Cell]]) fails SheetsError {
+        let (row, column) = position(at).orErr(.invalid("this is no cell: {at}"))?
+        let id = (self.book.place(self.name, isFresh: false)?).id
+        var out: [String] = []
+        for r in rows {
+            out.append(cells.rowOf(r)?)
+        }
+        self.book.change(["\{\"updateCells\":\{\"start\":\{\"sheetId\":{id},\"rowIndex\":{row},\"columnIndex\":{column}\},\"rows\":[{out.join(",")}],\"fields\":\"userEnteredValue\"\}\}"], repeats: true)?
+    }
+
+    /// Empties the tab.
+    public fun clear() fails SheetsError {
+        let id = (self.book.place(self.name, isFresh: false)?).id
+        self.book.change(["\{\"updateCells\":\{\"range\":\{\"sheetId\":{id}\},\"fields\":\"userEnteredValue\"\}\}"], repeats: true)?
+    }
+
+    fun grid(range: String) fails SheetsError -> [[js.Value]] {
+        let r = url.percentEncode("{cells.quoted(self.name)}{range}")
+        let v = self.book.client.exchange("GET", "/v4/spreadsheets/{self.book.id}/values/{r}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING", "", true)?
+        (v.get("values")?.asList() ?? []).map { it.asList() ?? [] }
+    }
+
+    /// Where a column is; -1 when it is not there.
+    fun column(head: [String], name: String) fails SheetsError -> Int {
+        let l = (0..<head.count).filter { head[it] == name }.toList()
+        if l.count > 1 {
+            return err(.invalid("{self.name} has {l.count} columns called {name}"))
+        }
+        l.first() ?? -1
+    }
+
+    fun columnsOf(head: [String], fields: [(String, Cell)]) fails SheetsError -> [Int] {
+        var out: [Int] = []
+        for (name, _) in fields {
+            let c = self.column(head, name)?
+            if c < 0 {
+                return err(.invalid("{self.name} has no column {name}"))
+            }
+            out.append(c)
+        }
+        out
+    }
+
+    /// The fields of all rows.
+    fun fields[T: Json](rows: [T], dates: [String]) fails SheetsError -> [[(String, Cell)]] {
+        var l: [[(String, Cell)]] = []
+        for i in 0..<rows.count {
+            l.append(cells.fieldsOf(rows[i], dates, i)?)
+        }
+        l
+    }
+
+    /// The index of the row of each key.
+    fun numbers(all: [[js.Value]], at: Int) fails SheetsError -> [String: Int] {
+        var out: [String: Int] = [:]
+        var twice: Set[String] = Set()
+        for i in 1..<all.count {
+            if at < all[i].count {
+                let k = shownKey(cellOf(all[i][at]))
+                if !k.isEmpty {
+                    if out.containsKey(k) {
+                        twice.insert(k)
+                    }
+                    out[k] = i
+                }
+            }
+        }
+        for k in twice {
+            return err(.invalid("{self.name} has more than one row with {k} in {cells.letters(at)}"))
+        }
+        out
+    }
+
+    /// Looks whether the changed rows are still those that were meant.
+    fun check(at: Int, changed: [(Int, String)]) fails SheetsError {
+        if changed.isEmpty {
+            return
+        }
+        let c = cells.letters(at)
+        let now = self.grid("!{c}:{c}")?
+        let wrong = changed.filter { (n, k) -> n >= now.count || now[n].isEmpty || shownKey(cellOf(now[n][0])) != k }
+        if !wrong.isEmpty {
+            return err(.moved("somebody moved rows of {self.name} meanwhile, look at the rows {wrong.map { "{it.0 + 1}" }.join(", ")}, and at those of {wrong.map { it.1 }.join(", ")}"))
+        }
+    }
+}
+
+fun heading(v: js.Value) -> String = shownKey(cellOf(v)).trim()
+
+fun cellOf(v: js.Value) -> Cell =
+    if let s = v.asStr() { if s.isEmpty { .empty } else { .text(s) } } else if let b = v.asBool() { .flag(b) } else if let d = v.asDouble() { .number(d) } else { .empty }
+
+/// A cell as the key of a row: 17 and "17" are the same.
+fun shownKey(c: Cell) -> String = when c {
+    .empty -> ""
+    .text(s) -> s
+    .number(d) -> if d == d.floor() && d.abs() < 1e15 { "{Int(d)}" } else { "{d}" }
+    .flag(b) -> if b { "TRUE" } else { "FALSE" }
+    .formula(s) -> s
+}
+
+/// The cells of a row in the order of the columns. A cell between them stays empty.
+fun placed(fields: [(String, Cell)], columns: [Int]) -> [Cell] {
+    var out: [Cell] = []
+    for c in 0..=(columns.max() ?? 0) {
+        out.append(if let i = (0..<columns.count).filter { columns[it] == c }.toList().first() { fields[i].1 } else { .empty })
+    }
+    out
+}
+
+/// Lets the columns with dates show them.
+fun shown(id: Int, rows: [[(String, Cell)]], dates: [String]) -> [String] {
+    var out: [String] = []
+    if rows.isEmpty {
+        return out
+    }
+    for i in 0..<rows[0].count {
+        if dates.contains(rows[0][i].0) {
+            let hasTime = rows.any { r -> if let .number(d) = r[i].1 { d != d.floor() } else { false } }
+            let how = if hasTime { "\"type\":\"DATE_TIME\",\"pattern\":\"yyyy-mm-dd hh:mm:ss\"" } else { "\"type\":\"DATE\",\"pattern\":\"yyyy-mm-dd\"" }
+            out.append("\{\"repeatCell\":\{\"range\":\{\"sheetId\":{id},\"startRowIndex\":1,\"startColumnIndex\":{i},\"endColumnIndex\":{i + 1}\},\"cell\":\{\"userEnteredFormat\":\{\"numberFormat\":\{{how}\}\}\},\"fields\":\"userEnteredFormat.numberFormat\"\}\}")
+        }
+    }
+    out
+}
+
+/// The row and the column of `B2`, from 0.
+fun position(at: String) -> (Int, Int)? {
+    var column = 0
+    var i = 0
+    let b = at.uppercased().bytes()
+    while i < b.count && b[i] >= 65 && b[i] <= 90 {
+        column = column * 26 + Int(b[i] - 64)
+        i += 1
+    }
+    if i == 0 || i > 3 || i == b.count || !b[i:].all { it >= 48 && it <= 57 } {
+        return nil
+    }
+    let row = at[i:].parseInt().ok() ?? 0
+    if row < 1 { nil } else { (row - 1, column - 1) }
+}
+
+fun refusal(status: Int, text: String) -> SheetsError {
+    let v = js.decode[js.Value](text).ok() ?? js.Value.null
+    let e = v.get("error") ?? js.Value.null
+    // the place that gives passes answers in its own way
+    let code = e.get("status")?.asStr() ?? e.asStr() ?? ""
+    let m = e.get("message")?.asStr() ?? v.get("error_description")?.asStr() ?? ""
+    .server(status: status, code: code, message: if m.isEmpty { "refused" } else { m })
+}

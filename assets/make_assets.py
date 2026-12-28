@@ -44,6 +44,7 @@ BRANDS = {
     "grpc": ("#244C5A", "#74cbca", None),
     "elasticsearch": ("#005571", "#2fb6c4", None),
     "sqlserver": ("#CC2927", "#ee5a55", None),
+    "sheets": ("#34A853", "#6fcf8a", None),
     "influxdb": ("#22ADF6", "#5cc4f9", None),
     "ollama": ("#000000", "#f2f2f2", None),
     "meilisearch": ("#FF5CAA", "#ff8cc4", None),
@@ -194,7 +195,7 @@ def package_banner(pkg, product, lines, sub, dark):
 
 # the packages on the front banner, in rows of eight: the products first
 ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "sqlserver", "mongodb", "dynamodb", "elasticsearch", "meilisearch", "clickhouse", "influxdb", "kafka",
-                 "amqp", "nats", "mqtt", "s3", "stripe", "telegram", "slack", "discord", "github", "whatsapp", "cassandra", "neo4j", "qdrant", "openai", "ollama", "gemini", "anthropic", "hf", "mcp",
+                 "amqp", "nats", "mqtt", "s3", "stripe", "telegram", "slack", "sheets", "discord", "github", "whatsapp", "cassandra", "neo4j", "qdrant", "openai", "ollama", "gemini", "anthropic", "hf", "mcp",
                  "otel", "grpc", "jwt", "yaml", "markdown",
                  "web", "websocket", "session", "auth", "passkeys", "oauth", "webhooks", "live", "ratelimit",
                  "templates", "ui", "smtp", "push", "jobs", "lease", "cache", "pgvector", "embed",
@@ -223,7 +224,7 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">Suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Fifty-eight packages,", "written in Suraes."], t, size=60)
+    words, y = headline(76, 234, ["Fifty-nine packages,", "written in Suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
