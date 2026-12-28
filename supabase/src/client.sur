@@ -1,0 +1,319 @@
+//! The client.
+
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.task.{Mutex}
+import std.url
+import std.x509
+import access
+import access.{Access, Session, parsed}
+import bucket
+import bucket.{Bucket}
+import errors.{SupabaseError}
+import filter.{Filter}
+import live
+import live.{Live}
+import person
+import person.{Login, Person}
+import query
+import query.{Query}
+import room
+import room.{Hub, Room, Wish}
+
+/// A client of a project. No request is sent yet.
+///
+/// @param address `https://abc.supabase.co`; without it, `SUPABASE_URL`
+/// @param key the publishable key for an app, or the secret one for a server, for which no policy holds; without it, `SUPABASE_KEY`
+/// @param onLogin is told each change of a login, as a text to keep for `resume`, or nil after signing out. A login is renewed about every hour, and only the last text is good
+/// @param timeout the most seconds that a request takes
+public fun connect(address: String = "", key: String = "", onLogin: (String?) -> () = { _ -> () }, timeout: Double = 30.0, roots: [x509.Cert] = []) fails SupabaseError -> Supabase {
+    var a = if address.isEmpty { env.var("SUPABASE_URL") ?? "" } else { address }
+    while a.endsWith("/") {
+        a = a[:a.count - 1]
+    }
+    if !a.startsWith("https://") && !a.startsWith("http://") {
+        return err(.invalid("the address of a project begins with https://; give it, or set SUPABASE_URL"))
+    }
+    let k = if key.isEmpty { env.var("SUPABASE_KEY") ?? "" } else { key }
+    if k.isEmpty || k.bytes().any { it <= 32 || it >= 127 } {
+        return err(.invalid("which key? Give it, or set SUPABASE_KEY"))
+    }
+    Supabase(access: access.make(a, k, http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots)), onLogin: onLogin)
+}
+
+/// A project, and who asks: the program with its key, or a person who signed in. Share one by all tasks.
+public class Supabase {
+    let access: Access
+    let onLogin: (String?) -> ()
+    let line: Mutex[Hub?] = Mutex(nil)
+
+    // ---------- tables ----------
+
+    /// The rows of a table or a view.
+    ///
+    /// @param schema has to be among those that the settings of the project open to the API
+    public fun table(name: String, schema: String = "public") -> Query = query.make(self.access, schema, name)
+
+    /// Calls a function of the database.
+    ///
+    /// @param values a struct or a map with its arguments by name
+    /// @param repeats whether it does no harm twice
+    public fun call[A: Json, T: Json](function: String, values: A, schema: String = "public", repeats: Bool = false) fails SupabaseError -> T {
+        let r = self.access.ask("POST", "/rest/v1/rpc/{url.percentEncode(function)}", http.jsonBody(js.encode(values)), ["Content-Profile": schema, "Accept-Profile": schema], repeats)?
+        let t = r.text().ok() ?? ""
+        js.decode[T](if t.isEmpty { "null" } else { t }).mapErr { e -> .shape("{function}: {e.message()}") }
+    }
+
+    // ---------- signing in ----------
+
+    /// The same project as someone who signed in. The login is renewed by itself.
+    fun person(text: String) fails SupabaseError -> Supabase = self.with(person.login(text)?, false)
+
+    fun with(l: Login, isLent: Bool) -> Supabase {
+        let s = access.session(l, isLent, self.onLogin)
+        if !isLent {
+            s.set(l)
+        }
+        Supabase(access: self.access.with(s), onLogin: self.onLogin)
+    }
+
+    fun auth[T: Json](path: String, body: T) fails SupabaseError -> String {
+        let r = self.access.with(nil).ask("POST", "/auth/v1/{path}", http.jsonBody(js.encode(body)))?
+        r.text().ok() ?? ""
+    }
+
+    /// Makes an account.
+    ///
+    /// @param about a struct or a map with what the person tells about itself
+    /// @return the client of the new person, or nil when an address has to be confirmed first, which is what projects ask for unless set otherwise
+    public fun signUp[T: Json](email: String, password: String, about: T) fails SupabaseError -> Supabase? {
+        let t = self.auth("signup", ["email": js.Value.str(email), "password": js.Value.str(password), "data": parsed(js.encode(about))?])?
+        if (parsed(t)?).get("access_token")?.asStr() == nil { nil } else { some(self.person(t)?) }
+    }
+
+    public fun signIn(email: String, password: String) fails SupabaseError -> Supabase = self.person(self.auth("token?grant_type=password", ["email": email, "password": password])?)
+
+    /// Signs in without an account; the person can get one later with `change`. It has to be allowed in the settings.
+    public fun signInAsGuest() fails SupabaseError -> Supabase = self.person(self.auth("signup", ["data": js.Value.obj([:])])?)
+
+    /// Signs in with the token that an app got from Google, Apple or another provider.
+    ///
+    /// @param provider `google`, `apple`
+    public fun signInWith(provider: String, token: String, nonce: String = "") fails SupabaseError -> Supabase {
+        var b = ["provider": provider, "id_token": token]
+        if !nonce.isEmpty {
+            b["nonce"] = nonce
+        }
+        self.person(self.auth("token?grant_type=id_token", b)?)
+    }
+
+    /// Sends an email with a link and, if the template of the project has one, a code for `signInWithCode`.
+    ///
+    /// @param isNew whether an account is made when there is none
+    public fun sendCode(email: String, isNew: Bool = true) fails SupabaseError {
+        self.auth("otp", ["email": js.Value.str(email), "create_user": js.Value.bool(isNew)])?
+    }
+
+    /// @param kind what the code is for: `email`, `recovery`, `invite`, `email_change`
+    public fun signInWithCode(email: String, code: String, kind: String = "email") fails SupabaseError -> Supabase = self.person(self.auth("verify", ["type": kind, "email": email, "token": code])?)
+
+    /// Sends an email to somebody who forgot the password.
+    public fun recover(email: String) fails SupabaseError {
+        self.auth("recover", ["email": email])?
+    }
+
+    /// Goes on with a login that was kept (`onLogin`, `login`). No request is sent.
+    public fun resume(login: String) fails SupabaseError -> Supabase {
+        let l = js.decode[Login](login).mapErr { _ -> SupabaseError.invalid("this is no login") }?
+        Supabase(access: self.access.with(access.session(l, false, self.onLogin)), onLogin: self.onLogin)
+    }
+
+    /// The same project as the person whose token came with a request, for a server: the policies of the database hold for that person. The token is not checked here; the servers of
+    /// Supabase do so with each request.
+    public fun asBearer(token: String) fails SupabaseError -> Supabase {
+        if token.isEmpty || token.bytes().any { it <= 32 || it >= 127 } {
+            return err(.signedOut("there is no token"))
+        }
+        self.with(Login(token: token), true)
+    }
+
+    /// The login as a text to keep, for `resume`; nil when nobody is signed in.
+    public fun login() -> String? = self.access.session?.now().map(js.encode)
+
+    /// The token of the person, renewed if it ends soon: for a server of your own.
+    public fun token() fails SupabaseError -> String = self.access.pass()
+
+    /// Who is signed in, asked from the server: so it is also known to be true.
+    public fun me() fails SupabaseError -> Person {
+        self.signedIn()?
+        person.person(parsed(self.access.text("GET", "/auth/v1/user", repeats: true)?)?)
+    }
+
+    fun signedIn() fails SupabaseError {
+        if self.access.session == nil {
+            return err(.signedOut("nobody signed in"))
+        }
+    }
+
+    /// Changes the account of who is signed in.
+    ///
+    /// @param about a struct or a map; what is not in it stays as it is
+    public fun change[T: Json](about: T, email: String = "", password: String = "") fails SupabaseError -> Person {
+        self.signedIn()?
+        var b = ["data": parsed(js.encode(about))?]
+        if !email.isEmpty {
+            b["email"] = js.Value.str(email)
+        }
+        if !password.isEmpty {
+            b["password"] = js.Value.str(password)
+        }
+        person.person(parsed(self.access.text("PUT", "/auth/v1/user", js.encode(b))?)?)
+    }
+
+    /// Signs out, here or on all devices. The token itself is good until it ends, at most an hour.
+    public fun signOut(everywhere: Bool = false) fails SupabaseError {
+        let s = self.access.session ?? return
+        let r = self.access.text("POST", "/auth/v1/logout?scope={if everywhere { "global" } else { "local" }}")
+        self.closeLine()
+        s.set(nil)
+        if let err(e) = r {
+            if !e.isForbidden() {
+                return err(e)
+            }
+        }
+    }
+
+    // ---------- people, for servers with the secret key ----------
+
+    /// All accounts.
+    public fun people() fails SupabaseError -> [Person] {
+        var out: [Person] = []
+        var page = 1
+        loop {
+            let v = parsed(self.access.text("GET", "/auth/v1/admin/users?page={page}&per_page=500", repeats: true)?)?
+            let l = v.get("users")?.asList() ?? return err(.answer("the server gave no people"))
+            for x in l {
+                out.append(person.person(x)?)
+            }
+            if l.count < 500 {
+                return out
+            }
+            page += 1
+        }
+    }
+
+    /// Makes an account whose address counts as confirmed.
+    ///
+    /// @param fixed a struct or a map that the person cannot change: its roles
+    public fun addPerson[T: Json](email: String, password: String, fixed: T) fails SupabaseError -> Person {
+        let b = ["email": js.Value.str(email), "password": js.Value.str(password), "email_confirm": js.Value.bool(true), "app_metadata": parsed(js.encode(fixed))?]
+        person.person(parsed(self.access.text("POST", "/auth/v1/admin/users", js.encode(b))?)?)
+    }
+
+    public fun deletePerson(id: String) fails SupabaseError {
+        self.access.text("DELETE", "/auth/v1/admin/users/{url.percentEncode(id)}", repeats: true)?
+    }
+
+    // ---------- files ----------
+
+    public fun bucket(name: String) -> Bucket = bucket.make(self.access, name)
+
+    /// Makes a bucket; false when it is there already.
+    ///
+    /// @param isPublic whether everybody can get its files without an account
+    public fun makeBucket(name: String, isPublic: Bool = false) fails SupabaseError -> Bool {
+        when self.access.text("POST", "/storage/v1/bucket", js.encode(["id": js.Value.str(name), "name": js.Value.str(name), "public": js.Value.bool(isPublic)])) {
+            ok(_) -> true
+            err(.refused(409, _, _)) -> false
+            err(e) -> err(e)
+        }
+    }
+
+    /// Deletes a bucket.
+    ///
+    /// @param all also when files are in it
+    public fun deleteBucket(name: String, all: Bool = false) fails SupabaseError {
+        if all {
+            self.access.text("POST", "/storage/v1/bucket/{url.percentEncode(name)}/empty", "\{\}")?
+        }
+        self.access.text("DELETE", "/storage/v1/bucket/{url.percentEncode(name)}")?
+    }
+
+    // ---------- as it happens ----------
+
+    fun hub() -> Hub = self.line.with { inout l ->
+        let h = l ?? room.hub(self.access)
+        l = h
+        h
+    }
+
+    fun closeLine() {
+        let h = self.line.with { inout l ->
+            let h = l
+            l = nil
+            h
+        }
+        h?.close()
+    }
+
+    /// Enters a room, where people hear each other. All rooms share one connection, which is made again when it is lost.
+    ///
+    /// @param who our name among those who are there (`appear`); without it, the server makes one up
+    /// @param isPrivate whether the policies on `realtime.messages` say who may be in
+    /// @param isEcho whether we hear also what we say
+    public fun room(name: String, who: String = "", isPrivate: Bool = false, isEcho: Bool = false) fails SupabaseError -> Room = self.hub().room(name, isPrivate, isEcho, who, [])
+
+    /// Says something to a room without being in it.
+    public fun tell[T: Json](room: String, message: String, value: T, isPrivate: Bool = false) fails SupabaseError {
+        let body = "\{\"messages\":[\{\"topic\":{js.encode(room)},\"event\":{js.encode(message)},\"payload\":{js.encode(value)},\"private\":{isPrivate}\}]\}"
+        self.access.text("POST", "/realtime/v1/api/broadcast", body)?
+    }
+
+    /// The changes of a table from now on, as `changed` in `Room.run`. The table has to be in the publication `supabase_realtime`, and one hears only of rows that one may read.
+    ///
+    /// Changes that are made while the connection is lost are never told; `joined` says when that may have been. For rows that are always right there is `live`.
+    ///
+    /// @param only a filter for new and changed rows
+    public fun changes(table: String, only: Filter? = nil, schema: String = "public") fails SupabaseError -> Room {
+        let h = self.hub()
+        h.room(h.own("changes-{table}"), false, false, "", [Wish(event: "*", schema: schema, table: table, filter: only.map { it.text() } ?? "")])
+    }
+
+    /// Rows of a table in memory, which change when the table does; they have been read when this returns. The table has to be in the publication `supabase_realtime`.
+    ///
+    /// @param key the primary key
+    /// @param only `supabase.eq(column, value)`: only rows with this value
+    /// @param onChange is told that something changed
+    public fun live[T: Json](table: String, key: String = "id", only: Filter? = nil, schema: String = "public", onChange: () -> () = { () }) fails SupabaseError -> Live[T] {
+        let h = self.hub()
+        let q = self.table(table, schema)
+        let name = h.own("live-{table}")
+        let f = only ?? return live.make(q, h.room(name, false, false, "", [Wish(event: "*", schema: schema, table: table)])?, key, "", "", onChange)
+        let (column, value) = f.equal() ?? return err(.invalid("live takes only supabase.eq(column, value)"))
+        // every update is needed: the server does not say when a row stops to fit
+        let w = [Wish(event: "INSERT", schema: schema, table: table, filter: f.text()), Wish(event: "UPDATE", schema: schema, table: table), Wish(event: "DELETE", schema: schema, table: table)]
+        live.make(q.only(f), h.room(name, false, false, "", w)?, key, column, value, onChange)
+    }
+
+    // ---------- the rest ----------
+
+    /// Calls an edge function.
+    ///
+    /// @param value a struct or a map, sent as JSON
+    public fun invoke[A: Json, T: Json](function: String, value: A) fails SupabaseError -> T {
+        let t = self.access.text("POST", "/functions/v1/{url.percentEncode(function)}", js.encode(value))?
+        js.decode[T](if t.isEmpty { "null" } else { t }).mapErr { e -> .shape("{function}: {e.message()}") }
+    }
+
+    /// Closes the connection of the rooms.
+    public fun close() {
+        self.closeLine()
+        self.access.web.closeIdle()
+    }
+}
+
+internal fun addressOf(s: Supabase) -> String = s.access.address
+
+/// Renews a login now.
+internal fun renewed(s: Supabase) fails SupabaseError -> String = s.access.renew(s.access.pass()?)

@@ -1,0 +1,253 @@
+//! Tables: reading and writing rows.
+
+import std.httpclient as http
+import std.json as js
+import std.url
+import access.{Access}
+import errors.{SupabaseError}
+import filter
+import filter.{Filter}
+import raw
+
+/// Rows of a table or a view. Each function gives a new question, so one can be kept and used again.
+public struct Query {
+    access: Access
+    schema: String
+    internal name: String
+    wanted: String = "*"
+    filters: [(String, String)] = []
+    orders: [String] = []
+    most: Int = -1
+    skipped: Int = 0
+
+    // ---------- which rows ----------
+
+    /// Only rows that fit; all filters have to.
+    public fun only(f: Filter) -> Query = self.with(filters: [..self.filters, f.alone()])
+
+    public fun eq[T: Json](column: String, value: T) -> Query = self.only(filter.eq(column, value))
+    public fun neq[T: Json](column: String, value: T) -> Query = self.only(filter.neq(column, value))
+    public fun gt[T: Json](column: String, value: T) -> Query = self.only(filter.gt(column, value))
+    public fun gte[T: Json](column: String, value: T) -> Query = self.only(filter.gte(column, value))
+    public fun lt[T: Json](column: String, value: T) -> Query = self.only(filter.lt(column, value))
+    public fun lte[T: Json](column: String, value: T) -> Query = self.only(filter.lte(column, value))
+    public fun like(column: String, pattern: String, exact: Bool = false) -> Query = self.only(filter.like(column, pattern, exact))
+    public fun isIn[T: Json](column: String, values: [T]) -> Query = self.only(filter.isIn(column, values))
+    public fun isNull(column: String) -> Query = self.only(filter.isNull(column))
+    public fun notNull(column: String) -> Query = self.only(filter.notNull(column))
+
+    /// Rows for which at least one of these is so: `anyOf([supabase.eq("a", 1), supabase.isNull("b")])`.
+    public fun anyOf(filters: [Filter]) fails SupabaseError -> Query {
+        let parts: [String] = [f.inside()? for f in filters]
+        self.with(filters: [..self.filters, ("or", "({parts.join(",")})")])
+    }
+
+    /// Words in a column of text, as in a search field: `cat -dog "red fish"`.
+    ///
+    /// @param language `english`, `indonesian`; without one, the setting of the database
+    public fun search(column: String, words: String, language: String = "") -> Query =
+        self.with(filters: [..self.filters, (column, "wfts{if language.isEmpty { "" } else { "({language})" }}.{words}")])
+
+    /// Sorts by a column; several calls sort by several.
+    public fun order(column: String, isDown: Bool = false) -> Query = self.with(orders: [..self.orders, "{column}.{if isDown { "desc" } else { "asc" }}"])
+
+    public fun limit(n: Int) -> Query = self.with(most: n)
+    public fun skip(n: Int) -> Query = self.with(skipped: n)
+
+    /// Only these columns, and rows of other tables that belong to it: `columns("id,title,author:people(name)")`.
+    public fun columns(names: String) -> Query = self.with(wanted: names)
+
+    // ---------- reading ----------
+
+    /// All rows, however many. Supabase gives at most 1,000 at once and does not say so when there are more: this asks for the rest. For that the rows need an `order` in which
+    /// no two are alike; without one, more rows than fit into one answer are an error, not a part that looks like all.
+    public fun all[T: Json]() fails SupabaseError -> [T] {
+        var out: [T] = []
+        self.each { v: T -> out.append(v) }?
+        out
+    }
+
+    /// As `all`, one row after the other, for more than fits into memory.
+    public fun each[T: Json](f: (T) -> ()) fails SupabaseError = self.pages { x -> f(decoded(x, self.name)?) }
+
+    /// All rows as JSON.
+    internal fun texts() fails SupabaseError -> [String] {
+        var out: [String] = []
+        self.pages { x -> out.append(x) }?
+        out
+    }
+
+    fun pages(f: (String) fails SupabaseError -> ()) fails SupabaseError {
+        var done = 0
+        var total = -1
+        loop {
+            let left = if self.most < 0 { -1 } else { self.most - done }
+            if left == 0 {
+                return
+            }
+            // (counting costs little here: all of them are read anyway)
+            let r = self.read(self.skipped + done, left, if total < 0 { "count=exact" } else { "" })?
+            let rows = rowsOf(r.text().ok() ?? "")?
+            if total < 0 {
+                total = countOf(r)
+            }
+            for x in rows {
+                f(x)?
+            }
+            done += rows.count
+            let isAll = rows.isEmpty || (total >= 0 && self.skipped + done >= total) || (self.most >= 0 && done >= self.most)
+            if isAll {
+                return
+            }
+            if self.orders.isEmpty {
+                return err(.count("{self.name} has {total} such rows, and one answer holds {rows.count}: say order(…) with a column that is unique, or limit(…)"))
+            }
+        }
+    }
+
+    /// The first row, or nil.
+    public fun first[T: Json]() fails SupabaseError -> T? {
+        let r = self.read(self.skipped, 1, "")?
+        let x = (rowsOf(r.text().ok() ?? "")?).first ?? return nil
+        let v: T = decoded(x, self.name)?
+        some(v)
+    }
+
+    /// The only row; an error when there is none, or more than one.
+    public fun one[T: Json]() fails SupabaseError -> T {
+        let r = self.read(self.skipped, 2, "")?
+        let rows = rowsOf(r.text().ok() ?? "")?
+        if rows.count != 1 {
+            return err(.count("{self.name}: {if rows.isEmpty { "there is no such row" } else { "there is more than one such row" }}"))
+        }
+        let v: T = decoded(rows[0], self.name)?
+        v
+    }
+
+    /// How many rows there are.
+    public fun count() fails SupabaseError -> Int {
+        let r = self.access.ask("HEAD", self.path(self.filters), headers: ["Prefer": "count=exact", "Accept-Profile": self.schema], repeats: true)?
+        let n = countOf(r)
+        if n < 0 {
+            return err(.answer("the server did not count"))
+        }
+        n
+    }
+
+    fun read(from: Int, most: Int, prefer: String) fails SupabaseError -> http.Response {
+        var p = [("select", self.wanted), ..self.filters]
+        if !self.orders.isEmpty {
+            p.append(("order", self.orders.join(",")))
+        }
+        if from > 0 {
+            p.append(("offset", "{from}"))
+        }
+        if most >= 0 {
+            p.append(("limit", "{most}"))
+        }
+        var h = ["Accept-Profile": self.schema]
+        if !prefer.isEmpty {
+            h["Prefer"] = prefer
+        }
+        self.access.ask("GET", self.path(p), headers: h, repeats: true)
+    }
+
+    fun path(params: [(String, String)]) -> String {
+        let q = params.map { (k, v) -> "{url.percentEncode(k)}={url.percentEncode(v)}" }.toList().join("&")
+        "/rest/v1/{url.percentEncode(self.name)}{if q.isEmpty { "" } else { "?{q}" }}"
+    }
+
+    // ---------- writing ----------
+
+    /// Adds a row. What is nil in the struct is left to the database: an id that it gives, a default.
+    public fun insert[T: Json](value: T) fails SupabaseError {
+        self.write("POST", [js.encode(value)], "return=minimal", [])?
+    }
+
+    /// Adds a row and gives it back as the database has it, with its id.
+    public fun add[T: Json](value: T) fails SupabaseError -> T {
+        let r = self.write("POST", [js.encode(value)], "return=representation", [("select", self.wanted)])?
+        let x = (rowsOf(r.text().ok() ?? "")?).first ?? return err(.answer("the server gave no row back"))
+        let v: T = decoded(x, self.name)?
+        v
+    }
+
+    /// Adds many rows, all or none.
+    public fun insertAll[T: Json](values: [T]) fails SupabaseError {
+        if !values.isEmpty {
+            self.write("POST", values.map(js.encode).toList(), "return=minimal", [])?
+        }
+    }
+
+    /// Adds rows, and replaces those that are there already.
+    ///
+    /// @param on the unique columns that say which row is the same, with commas; without, the primary key
+    /// @param keep leave those that are there as they are
+    public fun upsert[T: Json](values: [T], on: String = "", keep: Bool = false) fails SupabaseError {
+        if !values.isEmpty {
+            let p = if on.isEmpty { [] } else { [("on_conflict", on)] }
+            self.write("POST", values.map(js.encode).toList(), "return=minimal,resolution={if keep { "ignore" } else { "merge" }}-duplicates", p)?
+        }
+    }
+
+    fun write(method: String, rows: [String], prefer: String, params: [(String, String)]) fails SupabaseError -> http.Response {
+        // rows may differ in what they leave out: so all names are said, and what is missing gets its default
+        var names: [String] = []
+        var seen: [String: Bool] = [:]
+        var lines: [String] = []
+        for r in rows {
+            let m = raw.members(r) ?? return err(.invalid("a row has to be a struct or a map"))
+            let there = m.filter({ it.1 != "null" }).toList()
+            for (k, _) in there {
+                if seen.get(k) == nil {
+                    seen[k] = true
+                    names.append(k)
+                }
+            }
+            lines.append("\{{there.map { (k, v) -> "{js.encode(k)}:{v}" }.toList().join(",")}\}")
+        }
+        var p = params
+        if !names.isEmpty {
+            p.append(("columns", names.map { "\"{it}\"" }.toList().join(",")))
+        }
+        self.access.ask(method, self.path(p), http.jsonBody("[{lines.join(",")}]"), ["Prefer": "{prefer},missing=default", "Content-Profile": self.schema, "Accept-Profile": self.schema])
+    }
+
+    /// Changes the rows that fit the filters.
+    ///
+    /// @param value a struct or a map with the columns to change; what is nil becomes null
+    /// @param everyRow without a filter this is an error, unless one says that every row is meant
+    /// @return how many rows were changed
+    public fun update[T: Json](value: T, everyRow: Bool = false) fails SupabaseError -> Int {
+        self.meant(everyRow)?
+        let r = self.access.ask("PATCH", self.path(self.filters), http.jsonBody(js.encode(value)), ["Prefer": "return=minimal,count=exact", "Content-Profile": self.schema])?
+        countOf(r).max(0)
+    }
+
+    /// Deletes the rows that fit the filters: how many.
+    ///
+    /// @param everyRow without a filter this is an error, unless one says that every row is meant
+    public fun delete(everyRow: Bool = false) fails SupabaseError -> Int {
+        self.meant(everyRow)?
+        let r = self.access.ask("DELETE", self.path(self.filters), headers: ["Prefer": "return=minimal,count=exact", "Content-Profile": self.schema])?
+        countOf(r).max(0)
+    }
+
+    fun meant(everyRow: Bool) fails SupabaseError {
+        if self.filters.isEmpty && !everyRow {
+            return err(.invalid("this would change every row of {self.name}; say so with `everyRow: true`"))
+        }
+        if self.most >= 0 || self.skipped > 0 || !self.orders.isEmpty {
+            return err(.invalid("order, limit and skip are for reading"))
+        }
+    }
+}
+
+internal fun make(access: Access, schema: String, name: String) -> Query = Query(access: access, schema: schema, name: name)
+
+internal fun rowsOf(text: String) fails SupabaseError -> [String] = raw.items(text) ?? return err(.answer("the server gave no rows"))
+
+internal fun decoded[T: Json](text: String, what: String) fails SupabaseError -> T = js.decode[T](text).mapErr { e -> .shape("{what}: {e.message()}") }
+
+/// The number at the end of `Content-Range: 0-24/3573`; -1 when it was not counted.
+fun countOf(r: http.Response) -> Int = (r.headers.get("content-range") ?? "").split("/").last?.parseInt().ok() ?? -1

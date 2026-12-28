@@ -1,0 +1,155 @@
+//! The way to the servers, and who asks.
+
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import errors
+import errors.{SupabaseError}
+import person
+import person.{Login}
+
+/// Seconds before its end at which a pass is renewed.
+const EARLY = 60.0
+
+/// Someone who is signed in.
+internal class Session {
+    internal let login: Mutex[Login?]
+    /// One that cannot be renewed: a pass that came with a request.
+    let isLent: Bool
+    let onChange: (String?) -> ()
+
+    internal fun now() -> Login? = self.login.get()
+
+    /// Notes a new login, or that there is none any more.
+    internal fun set(l: Login?) {
+        self.login.with { inout x -> x = l }
+        self.onChange(l.map(js.encode))
+    }
+}
+
+internal fun session(l: Login, isLent: Bool, onChange: (String?) -> ()) -> Session = Session(login: Mutex(some(l)), isLent: isLent, onChange: onChange)
+
+/// One project, and who asks.
+internal class Access {
+    internal let address: String
+    internal let key: String
+    internal let web: http.Client
+    internal let session: Session?
+    /// One task renews the pass while the others wait.
+    let gate: Mutex[Int] = Mutex(0)
+
+    internal fun with(s: Session?) -> Access = Access(address: self.address, key: self.key, web: self.web, session: s)
+
+    /// The pass of who asks: of the person, or the key when it is one (`eyJ…`; the new keys `sb_…` are not).
+    internal fun pass() fails SupabaseError -> String {
+        let s = self.session ?? return if self.key.startsWith("eyJ") { self.key } else { "" }
+        let l = s.now() ?? return err(.signedOut("nobody is signed in any more"))
+        if s.isLent || l.until - EARLY > time.now() {
+            return l.token
+        }
+        self.renew(l.token)?
+    }
+
+    /// Renews the pass, if it is still `old`.
+    internal fun renew(old: String) fails SupabaseError -> String {
+        let s = self.session ?? return ""
+        if s.isLent {
+            return err(.signedOut("the pass that came with the request is over"))
+        }
+        self.gate.with { inout _ ->
+            let l = s.now() ?? return err(.signedOut("nobody is signed in any more"))
+            if l.token != old {
+                return l.token
+            }
+            // (sending it again within ten seconds gives the same: a lost answer does no harm)
+            let r = self.exchange("POST", "/auth/v1/token?grant_type=refresh_token", http.jsonBody("\{\"refresh_token\":{js.encode(l.refresh)}\}"), [:], "", 4)
+            when r {
+                ok(a) -> {
+                    let new = person.login(a.text().ok() ?? "")?
+                    s.set(new)
+                    new.token
+                }
+                err(.refused(status, code, m)) -> {
+                    if status >= 500 || status == 429 {
+                        // it may still do
+                        return if l.until > time.now() { l.token } else { err(.refused(status: status, code: code, message: m)) }
+                    }
+                    s.set(nil)
+                    err(.signedOut(m))
+                }
+                err(e) -> if l.until > time.now() { l.token } else { err(e) }
+            }
+        }
+    }
+
+    /// One request, sent again where that does no harm; an error for every status from 400.
+    ///
+    /// @param tries how often at most
+    fun exchange(method: String, path: String, body: http.Body, headers: [String: String], pass: String, tries: Int, toFile: String = "") fails SupabaseError -> http.Response {
+        var h = headers
+        h["apikey"] = self.key
+        if !pass.isEmpty {
+            h["Authorization"] = "Bearer {pass}"
+        }
+        var chance = Rng()
+        var tried = 0
+        loop {
+            tried += 1
+            var e = SupabaseError.answer("")
+            var isUndone = false
+            var pause = 0.1 * Double(1 << tried.min(6)) * (0.5 + chance.next())
+            when self.web.send(method, self.address + path, body: body, headers: h, toFile: toFile) {
+                ok(r) -> {
+                    if r.status < 400 {
+                        return r
+                    }
+                    e = errors.refused(r.status, r.text().ok() ?? "")
+                    // too many requests, or PostgREST had no database: nothing was done
+                    isUndone = r.status == 429 || r.status == 503 && e.code().startsWith("PGRST00")
+                    if tries < 2 && !isUndone || r.status < 500 && !isUndone || r.status == 501 {
+                        return err(e)
+                    }
+                    if let s = r.headers.get("retry-after")?.parseDouble().ok() {
+                        if s > 30.0 {
+                            return err(e)
+                        }
+                        pause = pause.max(s)
+                    }
+                }
+                err(x) -> e = .connect(x.message())
+            }
+            if tried >= (if isUndone { 4 } else { tries }) {
+                return err(e)
+            }
+            time.sleep(pause)
+        }
+    }
+
+    /// A request of whoever asks.
+    ///
+    /// @param path from `/`, with its query
+    /// @param repeats whether it does no harm twice
+    internal fun ask(method: String, path: String, body: http.Body = http.Body(), headers: [String: String] = [:], repeats: Bool = false, toFile: String = "") fails SupabaseError -> http.Response {
+        let pass = self.pass()?
+        let tries = if repeats { 4 } else { 1 }
+        let r = self.exchange(method, path, body, headers, pass, tries, toFile)
+        // a pass that ended on the way, or whose secret was changed
+        if let err(.refused(401, _, _)) = r {
+            if self.session != nil && !(self.session?.isLent ?? true) {
+                return self.exchange(method, path, body, headers, self.renew(pass)?, tries, toFile)
+            }
+        }
+        r
+    }
+
+    internal fun text(method: String, path: String, body: String = "", repeats: Bool = false) fails SupabaseError -> String {
+        let r = self.ask(method, path, if body.isEmpty { http.Body() } else { http.jsonBody(body) }, repeats: repeats)?
+        r.text().mapErr { e -> .answer("the answer is no text: {e.message()}") }
+    }
+}
+
+internal fun make(address: String, key: String, web: http.Client) -> Access = Access(address: address, key: key, web: web, session: nil)
+
+internal fun parsed(text: String) fails SupabaseError -> js.Value = js.decode[js.Value](text).mapErr { e -> .answer("the answer is no JSON: {e.message()}") }

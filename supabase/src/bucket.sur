@@ -1,0 +1,219 @@
+//! Files.
+
+import std.base64
+import std.file
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.time
+import std.url
+import access.{Access, parsed}
+import errors.{SupabaseError}
+
+/// Files larger than this go in parts of this size, which is what Supabase asks for.
+internal const PART = 6 * 1024 * 1024
+
+/// A file, or a folder.
+public struct Object {
+    public name: String
+    public isFolder: Bool = false
+    /// In bytes.
+    public size: Int = 0
+    /// `image/png`
+    public type: String = ""
+    /// As `2026-12-28T05:14:03.123Z`.
+    public changed: String = ""
+}
+
+/// A bucket: a place for files with rules of its own.
+public class Bucket {
+    let access: Access
+    public let name: String
+
+    // ---------- sending ----------
+
+    /// Puts a file there.
+    ///
+    /// @param path in the bucket: `ann/photo.png`
+    /// @param type what it is, `image/png`; without it, by the end of the name
+    /// @param replace whether one that is there already is replaced; otherwise that is an error
+    /// @param cache how many seconds browsers and the network of Supabase may keep it
+    public fun upload(path: String, data: [UInt8], type: String = "", replace: Bool = false, cache: Int = 3600) fails SupabaseError {
+        let p = clean(path)?
+        let kind = if type.isEmpty { typeOf(path) } else { type }
+        self.access.ask("POST", "/storage/v1/object/{url.percentEncode(self.name)}/{p}", http.body(data, contentType: kind), ["x-upsert": "{replace}", "cache-control": "max-age={cache}"], repeats: replace)?
+    }
+
+    /// Puts a file of this computer there. A large one goes in parts: when the connection breaks, it goes on where it was.
+    ///
+    /// @param onProgress is told the bytes that are there, and how many it will be
+    public fun uploadFile(path: String, from: String, type: String = "", replace: Bool = false, cache: Int = 3600, onProgress: (Int, Int) -> () = { _, _ -> () }) fails SupabaseError {
+        let p = clean(path)?
+        let kind = if type.isEmpty { typeOf(path) } else { type }
+        let f = file.File.open(from, create: false, readOnly: true).mapErr { e -> SupabaseError.invalid(e.message()) }?
+        let size = f.size().mapErr { e -> SupabaseError.invalid(e.message()) }?
+        if size <= PART {
+            let data = f.readAt(0, size).mapErr { e -> SupabaseError.invalid(e.message()) }?
+            self.upload(path, data, kind, replace, cache)?
+            onProgress(size, size)
+            return
+        }
+        let _ = p
+        let words = [("bucketName", self.name), ("objectName", path), ("contentType", kind), ("cacheControl", "{cache}")]
+        let r = self.access.ask("POST", "/storage/v1/upload/resumable", headers: [
+            "Tus-Resumable": "1.0.0",
+            "Upload-Length": "{size}",
+            "Upload-Metadata": words.map { (k, v) -> "{k} {base64.encode(v.bytes())}" }.toList().join(","),
+            "x-upsert": "{replace}",
+        ])?
+        // (the address in it is the one that the server thinks it has)
+        let id = (r.headers.get("location") ?? "").split("/upload/resumable/").last ?? ""
+        if id.isEmpty {
+            return err(.answer("the server gave no place for the parts"))
+        }
+        let place = "/storage/v1/upload/resumable/{id}"
+        var at = 0
+        var chance = Rng()
+        var tried = 0
+        while at < size {
+            let part = f.readAt(at, PART.min(size - at)).mapErr { e -> SupabaseError.invalid(e.message()) }?
+            if part.isEmpty {
+                return err(.invalid("{from} became shorter"))
+            }
+            let sent = self.access.ask("PATCH", place, http.body(part, contentType: "application/offset+octet-stream"), ["Tus-Resumable": "1.0.0", "Upload-Offset": "{at}"])
+            when sent {
+                ok(a) -> {
+                    at = a.headers.get("upload-offset")?.parseInt().ok() ?? (at + part.count)
+                    tried = 0
+                    onProgress(at, size)
+                }
+                err(e) -> {
+                    let mayPass = when e {
+                        .connect(_) -> true
+                        // (409: another part than the server waits for; 423: it still works on the last one)
+                        .refused(status, _, _) -> status >= 500 || [409, 423, 429].contains(status)
+                        _ -> false
+                    }
+                    tried += 1
+                    if !mayPass || tried > 8 {
+                        return err(e)
+                    }
+                    time.sleep((0.2 * Double(1 << tried)).min(10.0) * (0.5 + chance.next()))
+                    // how much of it is there
+                    if let ok(a) = self.access.ask("HEAD", place, headers: ["Tus-Resumable": "1.0.0"], repeats: true) {
+                        at = a.headers.get("upload-offset")?.parseInt().ok() ?? at
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- getting ----------
+
+    public fun download(path: String) fails SupabaseError -> [UInt8] = (self.access.ask("GET", "/storage/v1/object/authenticated/{url.percentEncode(self.name)}/{clean(path)?}", repeats: true)?).body
+
+    /// Into a file of this computer, without holding it in memory.
+    public fun downloadFile(path: String, to: String) fails SupabaseError {
+        self.access.ask("GET", "/storage/v1/object/authenticated/{url.percentEncode(self.name)}/{clean(path)?}", repeats: true, toFile: to)?
+    }
+
+    /// An address under which everybody can get a file, for a while.
+    ///
+    /// @param seconds for how long
+    /// @param saveAs a name under which a browser saves it, instead of showing it
+    public fun link(path: String, seconds: Int, saveAs: String = "") fails SupabaseError -> String {
+        let v = parsed(self.access.text("POST", "/storage/v1/object/sign/{url.percentEncode(self.name)}/{clean(path)?}", "\{\"expiresIn\":{seconds}\}", repeats: true)?)?
+        let u = v.get("signedURL")?.asStr() ?? return err(.answer("the server gave no link"))
+        "{self.access.address}/storage/v1{u}{if saveAs.isEmpty { "" } else { "&download={url.percentEncode(saveAs)}" }}"
+    }
+
+    /// The address of a file in a public bucket. Nothing is asked, so nothing says whether the file is there.
+    public fun address(path: String) fails SupabaseError -> String = "{self.access.address}/storage/v1/object/public/{url.percentEncode(self.name)}/{clean(path)?}"
+
+    /// An address to which somebody without an account can send one file, within two hours: with a `PUT`, or as a form.
+    public fun uploadLink(path: String, replace: Bool = false) fails SupabaseError -> String {
+        let r = self.access.ask("POST", "/storage/v1/object/upload/sign/{url.percentEncode(self.name)}/{clean(path)?}", headers: if replace { ["x-upsert": "true"] } else { [:] })?
+        let u = (parsed(r.text().ok() ?? "")?).get("url")?.asStr() ?? return err(.answer("the server gave no link"))
+        "{self.access.address}/storage/v1{u}"
+    }
+
+    /// Whether a file is there.
+    public fun has(path: String) fails SupabaseError -> Bool = when self.access.ask("HEAD", "/storage/v1/object/{url.percentEncode(self.name)}/{clean(path)?}", repeats: true) {
+        ok(_) -> true
+        // (400 is what older servers say)
+        err(.refused(status, _, _)) if status == 404 || status == 400 -> false
+        err(e) -> return err(e)
+    }
+
+    // ---------- order ----------
+
+    /// The files and folders in a folder, by name, all of them.
+    public fun list(folder: String = "") fails SupabaseError -> [Object] {
+        var out: [Object] = []
+        loop {
+            let body = "\{\"prefix\":{js.encode(folder)},\"limit\":1000,\"offset\":{out.count},\"sortBy\":\{\"column\":\"name\",\"order\":\"asc\"\}\}"
+            let v = parsed(self.access.text("POST", "/storage/v1/object/list/{url.percentEncode(self.name)}", body, repeats: true)?)?
+            let l = v.asList() ?? return err(.answer("the server gave no list"))
+            for x in l {
+                let m = x.get("metadata")
+                out.append(Object(name: x.get("name")?.asStr() ?? "", isFolder: x.get("id")?.asStr() == nil, size: m?.get("size")?.asInt() ?? 0, type: m?.get("mimetype")?.asStr() ?? "", changed: x.get("updated_at")?.asStr() ?? ""))
+            }
+            if l.count < 1000 {
+                return out
+            }
+        }
+    }
+
+    /// Deletes files.
+    ///
+    /// @return how many were there
+    public fun delete(paths: [String]) fails SupabaseError -> Int {
+        var n = 0
+        for part in paths.chunks(500) {
+            let v = parsed(self.access.text("DELETE", "/storage/v1/object/{url.percentEncode(self.name)}", "\{\"prefixes\":{js.encode(part.toList())}\}", repeats: true)?)?
+            n += v.asList()?.count ?? 0
+        }
+        n
+    }
+
+    public fun move(from: String, to: String) fails SupabaseError {
+        self.access.text("POST", "/storage/v1/object/move", self.both(from, to))?
+    }
+
+    public fun copy(from: String, to: String) fails SupabaseError {
+        self.access.text("POST", "/storage/v1/object/copy", self.both(from, to))?
+    }
+
+    fun both(from: String, to: String) -> String = js.encode(["bucketId": self.name, "sourceKey": from, "destinationKey": to])
+}
+
+internal fun make(access: Access, name: String) -> Bucket = Bucket(access: access, name: name)
+
+/// A path for an address. One with empty parts or `..` would mean another file.
+fun clean(path: String) fails SupabaseError -> String {
+    let parts = path.split("/").toList()
+    if parts.any { it.isEmpty || it == "." || it == ".." } {
+        return err(.invalid("{path} is no path of a file: it is written folder/name, without a / in front"))
+    }
+    parts.map { url.percentEncode(it) }.toList().join("/")
+}
+
+fun typeOf(path: String) -> String = when (path.split(".").last ?? "").lowercased() {
+    "png" -> "image/png"
+    "jpg" | "jpeg" -> "image/jpeg"
+    "webp" -> "image/webp"
+    "gif" -> "image/gif"
+    "svg" -> "image/svg+xml"
+    "avif" -> "image/avif"
+    "pdf" -> "application/pdf"
+    "json" -> "application/json"
+    "txt" -> "text/plain; charset=utf-8"
+    "csv" -> "text/csv; charset=utf-8"
+    "html" -> "text/html; charset=utf-8"
+    "mp4" -> "video/mp4"
+    "webm" -> "video/webm"
+    "mp3" -> "audio/mpeg"
+    "m4a" -> "audio/mp4"
+    "zip" -> "application/zip"
+    _ -> "application/octet-stream"
+}

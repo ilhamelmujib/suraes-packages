@@ -1,0 +1,488 @@
+//! What happens now: messages between people, who is there, and changes of rows. All over one connection.
+
+import std.json as js
+import std.log
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import std.url
+import pkg.websocket
+import access.{Access}
+import errors.{SupabaseError}
+import raw
+
+/// Seconds between two signs of life; the server wants one every 25 seconds.
+const BEAT = 20.0
+/// How much may wait for one that listens slowly. After that the room is entered again.
+const QUEUE = 5000
+
+/// What happened to a row.
+public enum Kind {
+    added
+    changed
+    deleted
+}
+
+/// A change of a row.
+public struct Change {
+    public kind: Kind
+    public schema: String
+    public table: String
+    /// When it was made, as `2026-12-28T05:14:03.123Z`.
+    public time: String
+    now: String
+    before: String
+
+    /// The row after the change. After a delete there is none, and this is an error.
+    public fun row[T: Json]() fails SupabaseError -> T = decoded(self.now, self.table)
+
+    /// The row before a change or a delete. Only its primary key, unless the table has `replica identity full`.
+    public fun old[T: Json]() fails SupabaseError -> T = decoded(self.before, self.table)
+
+    /// A column of the row after the change, or of the old one after a delete; as text.
+    internal fun column(name: String) -> String? = raw.at(if self.kind == .deleted { self.before } else { self.now }, [name]).map(raw.plain)
+
+    internal fun text() -> String = self.now
+}
+
+fun decoded[T: Json](text: String, what: String) fails SupabaseError -> T = js.decode[T](if text.isEmpty { "null" } else { text }).mapErr { e -> .shape("{what}: {e.message()}") }
+
+/// What one hears in a room.
+public enum News {
+    /// We are in, for the first time or again. What happened while we were away is not told.
+    joined
+    /// Somebody said something: the name of the message, and what it holds.
+    said(String, js.Value)
+    /// Who is there now: what each has told about itself, by the name it gave.
+    here([String: [js.Value]])
+    /// A row changed.
+    changed(Change)
+    /// The connection is lost, and why. It is tried again by itself.
+    away(String)
+}
+
+/// Which changes of rows one wants to hear.
+internal struct Wish {
+    /// `*`, `INSERT`, `UPDATE`, `DELETE`
+    internal event: String
+    internal schema: String
+    internal table: String
+    /// `list=eq.7`
+    internal filter: String = ""
+
+    fun text() -> String = js.encode(if self.filter.isEmpty { ["event": self.event, "schema": self.schema, "table": self.table] } else { ["event": self.event, "schema": self.schema, "table": self.table, "filter": self.filter] })
+}
+
+struct State {
+    /// The number of the request with which we entered; empty while we are out.
+    entry: String = ""
+    isIn: Bool = false
+    /// When to enter next; 0: not now.
+    next: Double = 0.0
+    tried: Int = 0
+    /// The pass that the server knows.
+    pass: String = ""
+    here: [String: [js.Value]] = [:]
+    /// What we told about ourselves.
+    mine: String = ""
+    failure: SupabaseError? = nil
+}
+
+/// A room, by its name: who is in it hears what the others say.
+public class Room {
+    /// (it holds us)
+    let hub: weak Hub?
+    public let name: String
+    let isPrivate: Bool
+    let isEcho: Bool
+    let who: String
+    let wishes: [Wish]
+    let state: Mutex[State] = Mutex(State())
+    let heard: Channel[News] = Channel(capacity: QUEUE)
+    let isLeft: Atomic[Bool] = Atomic(false)
+
+    /// Tells `f` what happens, one after the other, until `leave`.
+    ///
+    /// @return after `leave`. An error when we may not be in this room; a lost connection is none
+    public fun run(f: (News) -> ()) fails SupabaseError {
+        while let n = self.heard.receive() {
+            f(n)
+        }
+        if let e = self.state.get().failure {
+            return err(e)
+        }
+    }
+
+    /// Says something to all others in the room. Who is not connected at this moment never hears it.
+    ///
+    /// @return an error when we are not in the room now
+    public fun say[T: Json](message: String, value: T) fails SupabaseError {
+        let isSent = self.state.with { inout s -> s.isIn && self.send("broadcast", "\{\"type\":\"broadcast\",\"event\":{js.encode(message)},\"payload\":{js.encode(value)}\}", s.entry) }
+        if !isSent {
+            return err(.connect("we are not in the room {self.name} at the moment"))
+        }
+    }
+
+    /// Tells the others that we are here, with something about us; also after a lost connection. They get it as `here`.
+    public fun appear[T: Json](value: T) {
+        self.state.with { inout s ->
+            s.mine = js.encode(value)
+            if s.isIn {
+                self.show(s)
+            }
+        }
+    }
+
+    /// Takes back what `appear` told.
+    public fun vanish() {
+        self.state.with { inout s ->
+            s.mine = ""
+            if s.isIn {
+                self.send("presence", "\{\"type\":\"presence\",\"event\":\"untrack\"\}", s.entry)
+            }
+        }
+    }
+
+    fun send(event: String, payload: String, entry: String) -> Bool = self.hub?.send(self.name, event, payload, entry) ?? false
+
+    fun show(s: State) {
+        self.send("presence", "\{\"type\":\"presence\",\"event\":\"track\",\"payload\":{s.mine}\}", s.entry)
+    }
+
+    /// Whether we are in the room now.
+    public fun isIn() -> Bool = self.state.with { inout s -> s.isIn }
+
+    /// Leaves the room: `run` ends.
+    public fun leave() {
+        self.end(nil)
+    }
+
+    fun end(why: SupabaseError?) {
+        if self.isLeft.compareSwap(false, true) {
+            self.hub?.forget(self)
+            self.state.with { inout s ->
+                s.failure = why
+                if !s.entry.isEmpty {
+                    self.send("phx_leave", "\{\}", s.entry)
+                }
+                s.isIn = false
+            }
+            self.heard.close()
+        }
+    }
+
+    fun tell(n: News) {
+        if !self.isLeft.load() && !self.heard.trySend(n) {
+            // whoever listens is too slow: what is lost is said by entering again
+            self.state.with { inout s ->
+                if s.isIn {
+                    s.isIn = false
+                    s.next = time.now() + 1.0
+                }
+            }
+        }
+    }
+
+    /// Enters, or enters again.
+    fun enter() {
+        if self.isLeft.load() {
+            return
+        }
+        let hub = self.hub ?? return
+        let pass = when hub.access.pass() {
+            ok(p) -> p
+            err(.signedOut(m)) -> {
+                self.end(.signedOut(m))
+                return
+            }
+            err(e) -> {
+                self.later(e.message(), 0.0)
+                return
+            }
+        }
+        let wishes = self.wishes.map { it.text() }.toList().join(",")
+        let config = "\{\"broadcast\":\{\"ack\":false,\"self\":{self.isEcho}\},\"presence\":\{\"key\":{js.encode(self.who)},\"enabled\":true\},\"postgres_changes\":[{wishes}],\"private\":{self.isPrivate}\}"
+        self.state.with { inout s ->
+            let old = s.entry
+            if !old.isEmpty {
+                self.send("phx_leave", "\{\}", old)
+            }
+            s.entry = hub.number()
+            s.isIn = false
+            s.here = [:]
+            s.pass = pass
+            // if no word comes, once more
+            s.next = time.now() + 15.0
+            hub.sendAs(self.name, "phx_join", "\{\"config\":{config}{if pass.isEmpty { "" } else { ",\"access_token\":{js.encode(pass)}" }}\}", s.entry, s.entry)
+        }
+    }
+
+    /// Enters again after a while.
+    fun later(why: String, least: Double) {
+        let wasIn = self.state.with { inout s ->
+            let was = s.isIn
+            s.isIn = false
+            s.entry = ""
+            s.next = time.now() + least.max((0.5 * Double(1 << s.tried.min(6))).min(30.0) * (0.5 + chance()))
+            s.tried += 1
+            was
+        }
+        if wasIn {
+            self.tell(.away(why))
+        }
+    }
+
+    fun lost(why: String) {
+        let wasIn = self.state.with { inout s ->
+            let was = s.isIn
+            s.isIn = false
+            s.entry = ""
+            s.next = 0.0
+            was
+        }
+        if wasIn {
+            self.tell(.away(why))
+        }
+    }
+
+    fun arrived() {
+        let isNew = self.state.with { inout s ->
+            let isNew = !s.isIn
+            s.isIn = true
+            s.tried = 0
+            s.next = 0.0
+            if isNew && !s.mine.isEmpty {
+                self.show(s)
+            }
+            isNew
+        }
+        if isNew {
+            self.tell(.joined)
+        }
+    }
+
+    /// A message of the server for this room.
+    fun hear(event: String, ref: String, entry: String, text: String) {
+        let now = self.state.with { inout s -> s.entry }
+        if now.isEmpty || (!entry.isEmpty && entry != now) {
+            // about a time that is over
+            return
+        }
+        let at = { path: [String] -> raw.at(text, ["payload", ..path]).map(raw.plain) ?? "" }
+        when event {
+            "phx_reply" -> if ref == now {
+                if at(["status"]) == "ok" {
+                    if self.wishes.isEmpty {
+                        self.arrived()
+                    }
+                } else {
+                    self.turnedAway(at(["response", "reason"]))
+                }
+            }
+            "system" -> {
+                let m = at(["message"])
+                if at(["status"]) == "ok" {
+                    // only now the changes come
+                    if at(["extension"]) == "postgres_changes" && !self.wishes.isEmpty {
+                        self.arrived()
+                    }
+                } else if at(["extension"]) == "postgres_changes" || !self.isIn() {
+                    self.turnedAway(m)
+                } else {
+                    log.warn().str("room", self.name).str("message", m).msg("supabase: a word of the server")
+                }
+            }
+            "phx_error" | "phx_close" -> self.later("the server closed the room", 0.0)
+            "broadcast" -> self.tell(.said(at(["event"]), value(raw.at(text, ["payload", "payload"]))))
+            "postgres_changes" -> {
+                let d = raw.at(text, ["payload", "data"]) ?? return
+                let one = { n: String -> raw.at(d, [n]).map(raw.plain) ?? "" }
+                let kind = when one("type") {
+                    "INSERT" -> Kind.added
+                    "UPDATE" -> Kind.changed
+                    _ -> Kind.deleted
+                }
+                self.tell(.changed(Change(kind: kind, schema: one("schema"), table: one("table"), time: one("commit_timestamp"), now: if kind == .deleted { "" } else { raw.at(d, ["record"]) ?? "" }, before: raw.at(d, ["old_record"]) ?? "")))
+            }
+            "presence_state" -> self.people(value(raw.at(text, ["payload"])), nil)
+            "presence_diff" -> self.people(value(raw.at(text, ["payload", "joins"])), value(raw.at(text, ["payload", "leaves"])))
+            _ -> {}
+        }
+    }
+
+    fun turnedAway(why: String) {
+        if why.contains("InvalidJWTExpiration") || why.contains("Token has expired") {
+            let old = self.state.with { inout s -> s.pass }
+            let hub = self.hub ?? return
+            if let err(e) = hub.access.renew(old) {
+                if e.isForbidden() {
+                    self.end(e)
+                    return
+                }
+            }
+            self.later(why, 0.0)
+        } else if ["Unauthorized", "MalformedJWT", "JwtSignatureError", "Unable to subscribe", "TopicNameRequired"].any(why.contains) {
+            self.end(.refused(status: 403, code: "", message: "the room {self.name}: {why}"))
+        } else {
+            self.later(why, if why.contains("RateLimit") { 5.0 } else { 0.0 })
+        }
+    }
+
+    /// @param leaves nil when `joins` is all there are
+    fun people(joins: js.Value, leaves: js.Value?) {
+        let now = self.state.with { inout s ->
+            if leaves == nil {
+                s.here = [:]
+            }
+            for (k, v) in leaves?.asMap() ?? [:] {
+                let gone = (v.get("metas")?.asList() ?? []).map { it.get("phx_ref")?.asStr() ?? "" }.toList()
+                let rest = (s.here.get(k) ?? []).filter { !gone.contains(it.get("phx_ref")?.asStr() ?? "") }.toList()
+                if rest.isEmpty {
+                    s.here.remove(k)
+                } else {
+                    s.here[k] = rest
+                }
+            }
+            for (k, v) in joins.asMap() ?? [:] {
+                s.here[k] = [..(s.here.get(k) ?? []), ..(v.get("metas")?.asList() ?? [])]
+            }
+            s.here
+        }
+        self.tell(.here(now))
+    }
+}
+
+fun value(text: String?) -> js.Value = js.decode[js.Value](text ?? "null").ok() ?? js.Value.null
+
+fun chance() -> Double {
+    var r = Rng()
+    r.next()
+}
+
+/// The connection that all rooms of a client share.
+internal class Hub {
+    let access: Access
+    let line: websocket.Live
+    let rooms: Mutex[[String: Room]] = Mutex([:])
+    let numbers: Atomic[Int] = Atomic(1)
+    let isClosed: Atomic[Bool] = Atomic(false)
+
+    fun number() -> String = "{self.numbers.add(1)}"
+
+    fun send(room: String, event: String, payload: String, entry: String) -> Bool = self.sendAs(room, event, payload, self.number(), entry)
+
+    /// Only while the connection is open: what waits would be about a time that is over.
+    fun sendAs(room: String, event: String, payload: String, ref: String, entry: String) -> Bool {
+        if self.line.status() != .open {
+            return false
+        }
+        let topic = if room.isEmpty { "phoenix" } else { "realtime:{room}" }
+        self.line.send("\{\"topic\":{js.encode(topic)},\"event\":\"{event}\",\"payload\":{payload},\"ref\":\"{ref}\",\"join_ref\":{if entry.isEmpty { "null" } else { "\"{entry}\"" }}\}")
+    }
+
+    internal fun room(name: String, isPrivate: Bool, isEcho: Bool, who: String, wishes: [Wish]) fails SupabaseError -> Room {
+        if name.isEmpty {
+            return err(.invalid("a room needs a name"))
+        }
+        let r = Room(hub: self, name: name, isPrivate: isPrivate, isEcho: isEcho, who: who, wishes: wishes)
+        let isNew = self.rooms.with { inout m ->
+            if m.get(name) != nil {
+                return false
+            }
+            m[name] = r
+            true
+        }
+        if !isNew {
+            return err(.invalid("this client is in the room {name} already"))
+        }
+        if self.line.status() == .open {
+            r.enter()
+        }
+        r
+    }
+
+    /// A number for a room of our own.
+    internal fun own(what: String) -> String = "{what}-{self.number()}"
+
+    fun forget(r: Room) {
+        self.rooms.with { inout m -> m.remove(r.name) }
+    }
+
+    fun all() -> [Room] = self.rooms.with { inout m -> m.values().toList() }
+
+    /// Reads what comes, until the end.
+    fun listen() {
+        while let e = self.line.events.receive() {
+            when e {
+                .opened -> for r in self.all() {
+                    r.enter()
+                }
+                .message(.text(t)) -> {
+                    let topic = raw.at(t, ["topic"]).map(raw.plain) ?? ""
+                    let part = { n: String -> raw.at(t, [n]).map { if it == "null" { "" } else { raw.plain(it) } } ?? "" }
+                    let r = self.rooms.with { inout m -> m.get(topic.replace("realtime:", "")) }
+                    r?.hear(part("event"), part("ref"), part("join_ref"), t)
+                }
+                .waiting(_, _, why) -> for r in self.all() {
+                    r.lost(why)
+                }
+                .closed -> break
+                _ -> {}
+            }
+        }
+        for r in self.all() {
+            r.leave()
+        }
+    }
+
+    /// Signs of life, passes that were renewed, and rooms to enter again.
+    fun mind() {
+        var beat = time.now()
+        var looked = time.now()
+        while !self.isClosed.load() {
+            time.sleep(0.1)
+            if self.line.status() != .open {
+                continue
+            }
+            let now = time.now()
+            if now - beat > BEAT {
+                beat = now
+                self.send("", "heartbeat", "\{\}", "")
+            }
+            for r in self.all() {
+                let next = r.state.with { inout s -> s.next }
+                if next > 0.0 && now >= next {
+                    r.enter()
+                }
+            }
+            if now - looked > 2.0 {
+                looked = now
+                if let ok(pass) = self.access.pass() {
+                    for r in self.all() {
+                        r.state.with { inout s ->
+                            if s.isIn && s.pass != pass {
+                                s.pass = pass
+                                self.send(r.name, "access_token", "\{\"access_token\":{js.encode(pass)}\}", s.entry)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun close() {
+        if self.isClosed.compareSwap(false, true) {
+            self.line.close()
+        }
+    }
+}
+
+internal fun hub(access: Access) -> Hub {
+    let address = access.address.replace("https://", "wss://").replace("http://", "ws://")
+    let h = Hub(access: access, line: websocket.live("{address}/realtime/v1/websocket?apikey={url.percentEncode(access.key)}&vsn=1.0.0", tlsRoots: access.web.roots))
+    task.spawnDetached { h.listen() }
+    task.spawnDetached { h.mind() }
+    h
+}
