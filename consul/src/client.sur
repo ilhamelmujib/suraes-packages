@@ -1,0 +1,239 @@
+//! Consul, as a program uses it.
+
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.tls
+import std.url
+import std.x509
+import access
+import access.{Access, Ask}
+import errors.{ConsulError}
+import held
+import held.{Held}
+import kv
+import kv.{Entry}
+import service
+import service.{Card, Check, Instance, Registered, Service}
+import transaction
+import transaction.{Tx}
+import watch
+import watch.{Change, Mirror, Watch}
+
+/// Connects to an agent of Consul.
+///
+/// What is not given comes from the variables that the command `consul` reads: `CONSUL_HTTP_ADDR`, `CONSUL_HTTP_TOKEN`, `CONSUL_HTTP_TOKEN_FILE`, `CONSUL_HTTP_SSL`,
+/// `CONSUL_CACERT`, `CONSUL_CLIENT_CERT`, `CONSUL_CLIENT_KEY`; without them it is `http://127.0.0.1:8500`, the agent on this computer.
+///
+/// @param datacenter another one than that of the agent
+/// @param timeout the most seconds in which nothing comes
+/// @param roots trusted roots in place of the system's
+public fun connect(address: String = "", token: String = "", datacenter: String = "", timeout: Double = 10.0, roots: [x509.Cert] = [], identity: tls.Identity? = nil) fails ConsulError -> Consul {
+    var a = if address.isEmpty { variable("HTTP_ADDR") } else { address }
+    if a.isEmpty {
+        a = "127.0.0.1:8500"
+    }
+    if a.startsWith("unix:") {
+        return err(.invalid("an agent on a Unix socket is not reached by this package: {a}"))
+    }
+    if !a.contains("://") {
+        a = (if ["1", "true"].contains(variable("HTTP_SSL").lowercased()) { "https://" } else { "http://" }) + a
+    }
+    if !a.startsWith("http://") && !a.startsWith("https://") {
+        return err(.invalid("an address begins with http:// or https://: {a}"))
+    }
+    while a.endsWith("/") {
+        a = a[:a.count - 1]
+    }
+    var pass = if token.isEmpty { variable("HTTP_TOKEN") } else { token }
+    if pass.isEmpty && !variable("HTTP_TOKEN_FILE").isEmpty {
+        pass = (read(variable("HTTP_TOKEN_FILE"))?).trim()
+    }
+    var trusts = roots
+    if trusts.isEmpty && !variable("CACERT").isEmpty {
+        trusts = x509.parsePem(read(variable("CACERT"))?)
+        if trusts.isEmpty {
+            return err(.invalid("{variable("CACERT")} has no certificate"))
+        }
+    }
+    var own = identity
+    let (cert, key) = (variable("CLIENT_CERT"), variable("CLIENT_KEY"))
+    if own == nil && !cert.isEmpty && !key.isEmpty {
+        own = tls.identity(read(cert)? + "\n" + read(key)?).mapErr { e -> ConsulError.invalid("{cert}: {e.message()}") }?
+    }
+    let checks = !["0", "false"].contains(variable("HTTP_SSL_VERIFY").lowercased())
+    let (r, o) = (trusts, own)
+    Consul(access: access.make(a, pass, datacenter, { t -> http.Client(timeout: t, maxRedirects: 0, maxIdlePerHost: 16, roots: r, verify: checks, identity: o) }, timeout))
+}
+
+fun variable(name: String) -> String = env.var("CONSUL_{name}") ?? ""
+
+fun read(path: String) fails ConsulError -> String = fs.readText(path).mapErr { e -> .invalid("{path}: {e.message()}") }
+
+/// An agent of Consul. Share one by all tasks of a program.
+public class Consul {
+    let access: Access
+
+    // ---------- keys ----------
+
+    /// The value under a key as a struct; nil when it is not there.
+    public fun get[T: Json](key: String) fails ConsulError -> T? {
+        let e = self.entry(key)? ?? return nil
+        let v: T = e.json()?
+        some(v)
+    }
+
+    public fun getText(key: String) fails ConsulError -> String? = (self.entry(key)?).map { it.text() }
+
+    /// The bytes under a key, with their version.
+    public fun entry(key: String) fails ConsulError -> Entry? = kv.read(self.access, key)
+
+    /// All whose key begins with `prefix`, sorted.
+    public fun list(prefix: String) fails ConsulError -> [Entry] = kv.list(self.access, prefix)
+
+    /// Only the keys, sorted. With a separator such as `/` they end at the first one behind the prefix, like the folders of a folder.
+    public fun keys(prefix: String, separator: String = "") fails ConsulError -> [String] {
+        var q = [("keys", ""), ("consistent", "")]
+        if !separator.isEmpty {
+            q.append(("separator", separator))
+        }
+        let a = self.access.ask(Ask(path: kv.path(prefix), query: q, about: "the keys under \"{prefix}\"")) else { e ->
+            return if e.isMissing() { ok([]) } else { err(e) }
+        }
+        ok(((a.json()?).asList() ?? []).map { it.asStr() ?? "" }.toList())
+    }
+
+    /// Writes a value as JSON.
+    public fun put[T: Json](key: String, value: T) fails ConsulError = self.putBytes(key, js.encode(value).bytes())
+
+    public fun putText(key: String, text: String) fails ConsulError = self.putBytes(key, text.bytes())
+
+    /// Consul takes at most 512 KB under a key.
+    public fun putBytes(key: String, data: [UInt8]) fails ConsulError {
+        kv.named(key)?
+        let c = self.access.exchange(Ask(method: "PUT", path: kv.path(key), data: data, repeats: false, about: key))
+        if let .err(e) = c.result {
+            // (a server that finds it too much may say so, or only close the door)
+            if data.count > 524288 && (e.status() == 413 || e.status() == 0) {
+                return err(.invalid("{key}: {data.count} bytes are too much; Consul takes 524288 unless its settings say something else"))
+            }
+            return err(e)
+        }
+    }
+
+    /// Writes only if nothing is there; whether it was.
+    public fun create[T: Json](key: String, value: T) fails ConsulError -> Bool {
+        let tx = transaction.make(self.access)
+        if tx.entry(key)? != nil {
+            return false
+        }
+        tx.put(key, value)?
+        tx.commit(nil)
+    }
+
+    public fun delete(key: String) fails ConsulError {
+        kv.named(key)?
+        self.access.ask(Ask(method: "DELETE", path: kv.path(key), repeats: false, about: key))?
+    }
+
+    /// Deletes all whose key begins with `prefix`.
+    ///
+    /// @param all needed for an empty prefix, which is the whole store
+    public fun deleteAll(prefix: String, all: Bool = false) fails ConsulError {
+        if prefix.isEmpty && !all {
+            return err(.invalid("an empty prefix deletes everything; say all: true"))
+        }
+        self.access.ask(Ask(method: "DELETE", path: kv.path(prefix), query: [("recurse", "")], repeats: false, about: "the keys under \"{prefix}\""))?
+    }
+
+    /// Changes a value: `f` makes the new one from the old one, and runs again when somebody else was faster. With nil the key is deleted.
+    public fun update[T: Json](key: String, f: (T?) fails -> T?) fails Error -> T? = self.transact { tx ->
+        let old: T? = tx.get(key)?
+        let v = f(old)?
+        if let v = v {
+            tx.put(key, v)?
+        } else {
+            tx.delete(key)?
+        }
+        ok(v)
+    }
+
+    /// Reads and writes several keys as one: the writes are made together, and only if nobody changed what was read; otherwise `f` runs again.
+    /// Consul takes 128 steps at once, and each key that is read or written is one.
+    public fun transact[T](tries: Int = 40, f: (Tx) fails -> T) fails Error -> T = held.attempt(self.access, nil, tries, f)
+
+    // ---------- changes ----------
+
+    /// Changes of the keys that begin with `prefix`.
+    public fun watch(prefix: String) -> Watch = watch.make(self.access, prefix)
+
+    /// The keys that begin with `prefix`, in memory and kept up to date.
+    public fun mirror(prefix: String, onChange: (Change) -> () = { _ -> () }) fails ConsulError -> Mirror = watch.mirror(watch.make(self.access, prefix), onChange)
+
+    // ---------- services ----------
+
+    /// Lets others find this program.
+    ///
+    /// @param address where others reach it; without it, the address of the agent
+    /// @param id one for each instance at an agent; without it, the name and the port
+    /// @param weight how much of the work it takes, beside the others
+    /// @param goneAfter so many seconds after it was taken for ill, it is forgotten; Consul counts at least a minute. 0: never
+    public fun register(name: String, port: Int = 0, address: String = "", id: String = "", tags: [String] = [], meta: [String: String] = [:], weight: Int = 1, check: Check = .alive(15.0), goneAfter: Double = 600.0) fails ConsulError -> Registered =
+        service.register(self.access, Card(name: name, port: port, address: address, id: id, tags: tags, meta: meta, weight: weight, check: check, goneAfter: goneAfter))
+
+    /// The healthy instances of a service, in memory and kept up to date.
+    ///
+    /// @param tag only those that have it
+    /// @param near the nearest first, as Consul has measured it
+    /// @param withWarning those too whose check warns
+    public fun service(name: String, tag: String = "", near: Bool = false, withWarning: Bool = false, onChange: ([Instance]) -> () = { _ -> () }) fails ConsulError -> Service =
+        service.service(self.access, name, service.question(name, tag, near, withWarning), onChange)
+
+    /// The healthy instances of a service at this moment.
+    public fun instances(name: String, tag: String = "", near: Bool = false, withWarning: Bool = false) fails ConsulError -> [Instance] =
+        service.instances(self.access.ask(service.question(name, tag, near, withWarning))?)
+
+    /// The names of all services, each with its tags.
+    public fun services() fails ConsulError -> [String: [String]] {
+        var out: [String: [String]] = [:]
+        for (k, v) in kv.fields((self.access.ask(Ask(path: "/v1/catalog/services", about: "the services"))?).json()?) {
+            out[k] = (v.asList() ?? []).map { it.asStr() ?? "" }.toList()
+        }
+        out
+    }
+
+    // ---------- locks ----------
+
+    /// Takes a lock, which is a key. It is renewed until `release`, or until nothing holds the value.
+    ///
+    /// @param wait the most seconds to wait for it
+    /// @param ttl how long others wait when this program dies: Consul takes the lock away after one to two times as many seconds, at least 10
+    /// @param who what others read about the one who holds it
+    public fun hold(name: String, wait: Double = 30.0, ttl: Double = 15.0, who: String = "") fails ConsulError -> Held = held.hold(self.access, name, who, wait, ttl)
+
+    /// Runs `f` while the lock is held, and gives it back.
+    public fun withLock[T](name: String, wait: Double = 30.0, ttl: Double = 15.0, who: String = "", f: (Held) fails -> T) fails Error -> T {
+        let h = self.hold(name, wait, ttl, who)?
+        defer {
+            h.release()
+        }
+        f(h)
+    }
+
+    /// Runs `f` on one program at a time: here when it is our turn, and again when the lock was lost, which cancels `f`. Returns when `f` does.
+    public fun lead(name: String, ttl: Double = 15.0, who: String = "", f: (Held) -> ()) {
+        held.lead(self.access, name, who, ttl, f)
+    }
+
+    /// What the one who holds a lock said about itself; nil when nobody holds it.
+    public fun holder(name: String) fails ConsulError -> String? {
+        let e = self.entry(name)? ?? return nil
+        if e.session.isEmpty { nil } else { some(e.text()) }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.access.close()
+    }
+}

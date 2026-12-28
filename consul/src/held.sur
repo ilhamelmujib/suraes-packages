@@ -1,0 +1,263 @@
+//! Locks.
+
+import std.json as js
+import std.log
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Channel}
+import std.time
+import access.{Access, Ask}
+import clock
+import errors.{ConsulError}
+import kv
+import transaction
+import transaction.{Tx}
+
+/// How much of a session its holder counts on: the rest is for clocks that do not run alike.
+const TRUST = 0.9
+/// By this the command `consul lock` and Consul's own library for Go know a key that is a lock, so that they stand before the same door.
+const LOCK = 3304740253564472344
+
+/// A session of Consul, and the task that renews it.
+internal class Lent: Drop {
+    let access: Access
+    internal let id: String
+    /// Until when it is surely there, in microseconds of [clock].
+    let until: Atomic[Int]
+    let isGone: Atomic[Bool] = Atomic(false)
+    /// Something comes when it is given back.
+    let back: Channel[Bool] = Channel(capacity: 1)
+    /// Closed when it is not there any more.
+    let over: Channel[Bool] = Channel(capacity: 1)
+
+    fun left() -> Double = Double(self.until.load()) / 1.0e6 - clock.seconds()
+
+    internal fun isHeld() -> Bool = !self.isGone.load() && self.left() > 0.0
+
+    fun end() {
+        if self.isGone.compareSwap(false, true) {
+            self.over.close()
+        }
+    }
+
+    /// Waits until it is lost or given back, at most `timeout` seconds; whether it is.
+    internal fun waitLost(timeout: Double) -> Bool {
+        let end = clock.seconds() + timeout
+        loop {
+            let rest = end - clock.seconds()
+            if !self.isHeld() || rest <= 0.0 {
+                return !self.isHeld()
+            }
+            self.over.receive(timeout: rest.min(self.left()).max(0.001))
+        }
+    }
+
+    /// Gives back the lock of this name, and the session. Again does nothing.
+    internal fun release(name: String) {
+        if self.back.trySend(true) {
+            self.end()
+            let (a, id) = (self.access, self.id)
+            // in a task of its own: one that was cancelled cannot talk any more
+            let t = task.spawnDetached { giveBack(a, id, name) }
+            if let ok(err(e)) = t.joinResult() {
+                log.warn().str("error", e.message()).msg("consul: a lock was not given back, it ends by itself")
+            }
+        }
+    }
+
+    fun drop() {
+        self.release("")
+    }
+}
+
+fun giveBack(access: Access, id: String, name: String) fails ConsulError {
+    if !name.isEmpty {
+        // (first the lock: when only the session ends, Consul keeps the others waiting for a second)
+        access.ask(Ask(method: "PUT", path: kv.path(name), query: [("release", id), ("flags", "{LOCK}")], about: "the lock {name}"))?
+    }
+    access.ask(Ask(method: "PUT", path: "/v1/session/destroy/{id}", about: "a session"))?
+}
+
+fun sureUntil(asked: Double, ttl: Double) -> Int = Int((asked + ttl * TRUST) * 1.0e6)
+
+fun lend(access: Access, name: String, ttl: Double) fails ConsulError -> Lent {
+    let asked = clock.seconds()
+    // It depends on nothing but its time. Usually it would end too when the computer is not heard for a moment, and the holder would not know.
+    let body = "\{\"Name\":{js.encode(name)},\"TTL\":\"{Int((ttl * 1000.0).round())}ms\",\"LockDelay\":\"1s\",\"Behavior\":\"release\",\"NodeChecks\":[]\}"
+    // (one that nobody hears of ends by itself)
+    let v = (access.ask(Ask(method: "PUT", path: "/v1/session/create", data: body.bytes(), about: "a session"))?).json()?
+    let id = v.get("ID")?.asStr() ?? return err(.answer("a session without an id"))
+    let l = Lent(access: access, id: id, until: Atomic(sureUntil(asked, ttl)))
+    let (until, isGone, back, over) = (l.until, l.isGone, l.back, l.over)
+    task.spawnDetached { keep(access, id, ttl, until, isGone, back, over) }
+    l
+}
+
+/// Renews a session three times in its length, until it is given back or lost. (Without the session itself, so that it ends when nobody has it.)
+fun keep(access: Access, id: String, ttl: Double, until: Atomic[Int], isGone: Atomic[Bool], back: Channel[Bool], over: Channel[Bool]) {
+    var pause = ttl / 3.0
+    loop {
+        let left = Double(until.load()) / 1.0e6 - clock.seconds()
+        if back.receive(timeout: pause.min(left.max(0.0))) != nil || isGone.load() {
+            return
+        }
+        let asked = clock.seconds()
+        var isLost = Double(until.load()) / 1.0e6 <= asked
+        if !isLost {
+            when access.quickly(Ask(method: "PUT", path: "/v1/session/renew/{id}", about: "a session")) {
+                ok(_) -> {
+                    until.store(sureUntil(asked, ttl))
+                    pause = ttl / 3.0
+                }
+                err(e) -> {
+                    isLost = e.isMissing()
+                    pause = (ttl / 20.0).max(0.05)
+                }
+            }
+        }
+        if isLost {
+            if isGone.compareSwap(false, true) {
+                over.close()
+            }
+            return
+        }
+    }
+}
+
+/// A lock that is held. It is renewed until `release`, or until nothing holds this value.
+public class Held: Drop {
+    /// The name of the lock, which is a key.
+    public let name: String
+    /// Higher than that of everybody who held this lock before: for places other than Consul that you write to, which can refuse a lower one.
+    public let token: Int
+    let lent: Lent
+
+    /// Whether it is surely still held. False a little before others can have it.
+    public fun isHeld() -> Bool = self.lent.isHeld()
+
+    /// An error when it is not held any more, to stop with `?` between two steps of the work.
+    public fun check() fails ConsulError = if self.isHeld() { ok(()) } else { err(.lost(self.name)) }
+
+    /// Waits until it is lost or given back, at most `timeout` seconds; whether it is.
+    public fun waitLost(timeout: Double) -> Bool = self.lent.waitLost(timeout)
+
+    /// As `Consul.transact`, and Consul itself makes the writes only if the lock is still held at that moment. So a program that stood still, and does not know
+    /// yet that others have the lock, does no harm.
+    public fun transact[T](f: (Tx) fails -> T) fails Error -> T {
+        self.check()?
+        attempt(self.lent.access, self, 40, f)
+    }
+
+    /// Gives it back, so that the next has it at once. Again does nothing.
+    public fun release() {
+        self.lent.release(self.name)
+    }
+
+    fun drop() {
+        self.release()
+    }
+}
+
+fun refuse[T](e: ConsulError) fails ConsulError -> T = err(e)
+
+/// Runs a transaction again until nobody was faster.
+internal fun attempt[T](access: Access, held: Held?, tries: Int, f: (Tx) fails -> T) fails Error -> T {
+    var chance = Rng()
+    var tried = 0
+    loop {
+        tried += 1
+        let tx = transaction.make(access)
+        let v = f(tx)?
+        if tx.commit(held.map { (it.name, it.lent.id) })? {
+            return v
+        }
+        if let h = held {
+            if (kv.read(access, h.name)?)?.session != h.lent.id {
+                h.lent.end()
+                return refuse(.lost(h.name))?
+            }
+        }
+        if tried >= tries {
+            return refuse(.server(status: 409, message: "others changed the same keys, {tried} times"))?
+        }
+        time.sleep(0.002 * Double(1 << tried.min(7)) * chance.next())
+    }
+}
+
+/// Takes a lock.
+///
+/// @param who what others read about the one who holds it
+/// @param wait the most seconds
+internal fun hold(access: Access, name: String, who: String, wait: Double, ttl: Double) fails ConsulError -> Held {
+    kv.named(name)?
+    let end = clock.seconds() + wait
+    var chance = Rng()
+    loop {
+        let l = lend(access, name, ttl)?
+        while l.isHeld() {
+            let r = access.ask(Ask(method: "PUT", path: kv.path(name), query: [("acquire", l.id), ("flags", "{LOCK}")], data: who.bytes(), about: "the lock {name}")) else { e ->
+                if e.says("invalid session") {
+                    break
+                }
+                l.release(name)
+                return err(e)
+            }
+            let e = kv.read(access, name)?
+            if let e = e {
+                if e.session == l.id {
+                    return Held(name: name, token: e.version, lent: l)
+                }
+            }
+            let rest = end - clock.seconds()
+            if rest <= 0.0 {
+                l.release("")
+                return err(.busy(name))
+            }
+            if r.text().trim() == "false" && !(e?.session ?? "").isEmpty {
+                access.wait(Ask(path: kv.path(name), about: name), e?.version ?? 0, rest.min(10.0))
+            } else {
+                // nobody has it, and Consul keeps us waiting for a second because the last one was lost
+                time.sleep((0.05 + 0.1 * chance.next()).min(rest))
+            }
+        }
+        l.release("")
+    }
+}
+
+/// Runs `f` while we hold the lock, and waits for it again when it is lost.
+internal fun lead(access: Access, name: String, who: String, ttl: Double, f: (Held) -> ()) {
+    loop {
+        let held = when hold(access, name, who, 60.0, ttl) {
+            ok(h) -> h
+            err(.busy(_)) -> continue
+            err(e) -> {
+                log.warn().str("lock", name).str("error", e.message()).msg("consul: cannot lead yet")
+                time.sleep(1.0)
+                continue
+            }
+        }
+        defer {
+            held.release()
+        }
+        var isLost = false
+        var failed: String? = nil
+        scope {
+            let t = spawn f(held)
+            while !t.isDone() {
+                if held.waitLost(0.05) && !t.isDone() {
+                    isLost = true
+                    t.cancel()
+                    break
+                }
+            }
+            if let err(e) = t.joinResult() {
+                failed = e.message()
+            }
+        }
+        if let why = failed {
+            assert(isLost, why)
+        } else {
+            return
+        }
+    }
+}

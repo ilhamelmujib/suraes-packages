@@ -1,0 +1,123 @@
+//! Several keys read and written as one.
+
+import std.base64
+import std.json as js
+import std.task.{Mutex}
+import access.{Access, Ask}
+import errors.{ConsulError}
+import kv
+import kv.{Entry}
+
+/// The most steps that Consul takes at once.
+const MOST = 128
+
+/// What is under a key when the transaction is done; nil: nothing.
+struct After {
+    data: [UInt8]?
+    flags: Int = 0
+}
+
+/// What was read under a key; nil: nothing.
+struct Seen {
+    entry: Entry?
+}
+
+/// What a transaction has read and wants to write.
+struct Notes {
+    seen: [String: Seen] = [:]
+    writes: [String: After] = [:]
+}
+
+/// A transaction: its writes are made together, and only if nothing that it read has changed.
+public class Tx {
+    let access: Access
+    let notes: Mutex[Notes] = Mutex(Notes())
+
+    /// The value under a key as a struct; nil when it is not there.
+    public fun get[T: Json](key: String) fails ConsulError -> T? {
+        let e = self.entry(key)? ?? return nil
+        let v: T = e.json()?
+        some(v)
+    }
+
+    public fun getText(key: String) fails ConsulError -> String? = (self.entry(key)?).map { it.text() }
+
+    public fun entry(key: String) fails ConsulError -> Entry? {
+        let (written, seen) = self.notes.with { inout n -> (n.writes.get(key), n.seen.get(key)) }
+        if let w = written {
+            return w.data.map { Entry(key: key, data: it, flags: w.flags) }
+        }
+        if let s = seen {
+            return s.entry
+        }
+        let e = kv.read(self.access, key)?
+        self.notes.with { inout n -> n.seen[key] = Seen(entry: e) }
+        e
+    }
+
+    /// Writes a value as JSON.
+    public fun put[T: Json](key: String, value: T) fails ConsulError = self.putBytes(key, js.encode(value).bytes())
+
+    public fun putText(key: String, text: String) fails ConsulError = self.putBytes(key, text.bytes())
+
+    public fun putBytes(key: String, data: [UInt8]) fails ConsulError {
+        kv.named(key)?
+        self.notes.with { inout n ->
+            // (the number beside the value stays)
+            let flags = n.seen.get(key)?.entry?.flags ?? 0
+            n.writes[key] = After(data: data, flags: flags)
+        }
+    }
+
+    public fun delete(key: String) fails ConsulError {
+        kv.named(key)?
+        self.notes.with { inout n -> n.writes[key] = After(data: nil) }
+    }
+
+    /// Makes the writes.
+    ///
+    /// @param held the key and the session of a lock that must be held
+    /// @return false when others changed what was read, or the lock is gone
+    internal fun commit(held: (String, String)?) fails ConsulError -> Bool {
+        let n = self.notes.get()
+        var l: [String] = []
+        if let (key, session) = held {
+            l.append(step("check-session", key, ",\"Session\":{js.encode(session)}"))
+        }
+        // one that checks a key which it writes can be sent again: at most one of them is made
+        var isSafe = n.writes.isEmpty
+        for (k, s) in n.seen {
+            l.append(if let e = s.entry { step("check-index", k, ",\"Index\":{e.version}") } else { step("check-not-exists", k, "") })
+            isSafe = isSafe || n.writes.get(k) != nil
+        }
+        for (k, w) in n.writes {
+            l.append(if let d = w.data { step("set", k, ",\"Flags\":{w.flags},\"Value\":\"{base64.encode(d)}\"") } else { step("delete", k, "") })
+        }
+        if l.isEmpty {
+            return true
+        }
+        if l.count > MOST {
+            return err(.invalid("a transaction of {l.count} steps; Consul takes {MOST}, and each key that is read or written is one"))
+        }
+        let c = self.access.exchange(Ask(method: "PUT", path: "/v1/txn", data: "[{l.join(",")}]".bytes(), repeats: isSafe, about: "a transaction"))
+        let e = when c.result {
+            ok(_) -> return true
+            err(e) -> e
+        }
+        if e.status() != 409 {
+            return err(e)
+        }
+        if e.says("ermission denied") {
+            return err(.server(status: 403, message: "a transaction: the token does not allow it"))
+        }
+        if !e.says("failed") && !e.says("exists") {
+            return err(e)
+        }
+        // refused, but one that was sent before may have been the reason
+        if c.wasLost && !n.writes.isEmpty { err(.unknown("a transaction")) } else { ok(false) }
+    }
+}
+
+fun step(verb: String, key: String, more: String) -> String = "\{\"KV\":\{\"Verb\":\"{verb}\",\"Key\":{js.encode(key)}{more}\}\}"
+
+internal fun make(access: Access) -> Tx = Tx(access: access)

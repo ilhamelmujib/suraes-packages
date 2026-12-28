@@ -1,0 +1,252 @@
+//! The way to the agent.
+
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import std.url
+import errors.{ConsulError}
+
+/// The longest that a question waits for news, in seconds.
+const NEWS = 55
+
+/// One request.
+internal struct Ask {
+    internal method: String = "GET"
+    /// Encoded, from `/v1/`.
+    internal path: String
+    internal query: [(String, String)] = []
+    internal data: [UInt8] = []
+    /// Whether it does no harm twice.
+    internal repeats: Bool = true
+    /// What an error is about.
+    internal about: String
+}
+
+internal struct Answer {
+    internal data: [UInt8]
+    /// Which state of the servers it shows.
+    internal index: Int
+
+    internal fun text() -> String = net.text(self.data) ?? ""
+
+    internal fun json() fails ConsulError -> js.Value = js.decode[js.Value](self.text()).mapErr { _ -> .answer("an answer that is no JSON") }
+}
+
+internal struct Came {
+    internal result: Answer fails ConsulError
+    /// Whether one that was sent before got no answer, so that it may have been done.
+    internal wasLost: Bool = false
+}
+
+internal class Access {
+    /// `http://127.0.0.1:8500`
+    internal let address: String
+    let token: String
+    let datacenter: String
+    let web: http.Client
+    /// For questions that wait for news.
+    let slow: http.Client
+    /// For what is only worth something at once.
+    let quick: http.Client
+
+    internal fun close() {
+        self.web.closeIdle()
+        self.slow.closeIdle()
+        self.quick.closeIdle()
+    }
+
+    fun once(a: Ask, web: http.Client, call: http.Call? = nil) -> Came {
+        var q = a.query
+        if !self.datacenter.isEmpty && !a.path.startsWith("/v1/agent/") {
+            q.append(("dc", self.datacenter))
+        }
+        let h: [String: String] = if self.token.isEmpty { [:] } else { ["X-Consul-Token": self.token] }
+        // the client itself sends once more when a kept connection breaks without an answer: that too may have been done twice
+        let whole = Atomic(0)
+        let r = web.send(a.method, "{self.address}{a.path}{if q.isEmpty { "" } else { "?{url.encodeQuery(q)}" }}", body: http.Body(data: a.data, contentType: "application/json"), headers: h, call: call, onUpload: { sent, total ->
+            if sent == total {
+                whole.add(1)
+            }
+        })
+        let wasSent = a.data.isEmpty || whole.load() > 0
+        when r {
+            ok(r) -> {
+                if r.status >= 300 && r.status < 400 {
+                    return Came(result: err(.answer("{a.about}: the server sends us elsewhere ({r.status}); is the address right?")))
+                }
+                if r.status >= 400 {
+                    let said = (r.text().ok() ?? "").trim()
+                    return Came(result: err(.server(status: r.status, message: "{a.about}: {if said.isEmpty { "refused" } else { said }}")), wasLost: whole.load() > 1)
+                }
+                Came(result: Answer(data: r.body, index: r.headers.get("x-consul-index")?.parseInt().ok() ?? 0), wasLost: whole.load() > 1)
+            }
+            err(e) -> Came(result: err(.connect(hidden(e.message()))), wasLost: wasSent)
+        }
+    }
+
+    /// Asks, up to six times.
+    internal fun exchange(a: Ask) -> Came {
+        var chance = Rng()
+        var tried = 0
+        var wasLost = false
+        loop {
+            tried += 1
+            let c = self.once(a, self.web)
+            wasLost = wasLost || c.wasLost
+            let e = when c.result {
+                ok(r) -> return Came(result: r, wasLost: wasLost)
+                err(e) -> e
+            }
+            if !e.mayPass() {
+                return Came(result: err(e), wasLost: wasLost)
+            }
+            if e.status() > 0 && !e.isBefore() {
+                wasLost = true
+            }
+            if wasLost && !a.repeats {
+                return Came(result: err(.unknown(a.about)), wasLost: true)
+            }
+            if tried >= 6 {
+                return Came(result: err(e), wasLost: wasLost)
+            }
+            time.sleep(0.05 * Double(1 << tried) * (0.5 + chance.next()))
+        }
+    }
+
+    internal fun ask(a: Ask) fails ConsulError -> Answer = self.exchange(a).result
+
+    /// Asks once, and does not wait long.
+    internal fun quickly(a: Ask) fails ConsulError -> Answer = self.once(a, self.quick).result
+
+    /// Waits for something newer than `index`, at most `seconds`.
+    internal fun wait(a: Ask, index: Int, seconds: Double) {
+        var b = a
+        b.query.append(("index", "{index}"))
+        b.query.append(("wait", "{Int((seconds * 1000.0).max(1.0))}ms"))
+        if let err(e) = self.once(b, self.slow).result {
+            if !e.isMissing() {
+                time.sleep(0.1)
+            }
+        }
+    }
+
+    /// Asks once, and waits for something newer than `index`.
+    internal fun news(a: Ask, index: Int, call: http.Call) fails ConsulError -> Answer {
+        var b = a
+        if index > 0 {
+            b.query.append(("index", "{index}"))
+            b.query.append(("wait", "{NEWS}s"))
+        }
+        self.once(b, self.slow, call).result
+    }
+}
+
+/// Without what stands behind the `?`.
+fun hidden(m: String) -> String {
+    let (a, rest) = m.splitOnce("?") ?? return m
+    let (_, b) = rest.splitOnce(": ") ?? return a
+    "{a}: {b}"
+}
+
+internal fun make(address: String, token: String, datacenter: String, client: (Double) -> http.Client, timeout: Double) -> Access =
+    Access(address: address, token: token, datacenter: datacenter, web: client(timeout), slow: client(Double(NEWS) * 17.0 / 16.0 + 10.0), quick: client(timeout.min(3.0)))
+
+internal fun follow(access: Access, ask: Ask) -> Follower = Follower(access: access, ask: ask)
+
+/// The same question again and again, each time when there is something new.
+internal class Follower {
+    let access: Access
+    let ask: Ask
+    let index: Atomic[Int] = Atomic(0)
+    let isStopping: Atomic[Bool] = Atomic(false)
+    let isFresh: Atomic[Bool] = Atomic(false)
+    /// Something comes when an answer is there, or when it is to stop.
+    let bell: Channel[Bool] = Channel(capacity: 1)
+    let tried: Atomic[Int] = Atomic(0)
+
+    internal fun stop() {
+        self.isStopping.store(true)
+        self.bell.trySend(true)
+    }
+
+    internal fun isStopped() -> Bool = self.isStopping.load()
+
+    /// Whether the last question was answered, or is being waited for at a server that lives.
+    internal fun isConnected() -> Bool = self.isFresh.load()
+
+    /// The next answer, however long it takes; nil after `stop`, and for a thing that is not there an empty one.
+    /// An error only when asking again does not help.
+    internal fun next() fails ConsulError -> Answer? {
+        var chance = Rng()
+        loop {
+            if self.isStopping.load() {
+                self.isFresh.store(false)
+                return nil
+            }
+            let (access, ask, at, bell) = (self.access, self.ask, self.index.load(), self.bell)
+            let call = http.Call()
+            let came: Mutex[(Answer fails ConsulError)?] = Mutex(nil)
+            // in a task of its own, which can be ended while it waits
+            let t = task.spawnDetached {
+                let r = access.news(ask, at, call)
+                came.with { inout c -> c = some(r) }
+                bell.trySend(true)
+            }
+            var got: (Answer fails ConsulError)? = nil
+            loop {
+                got = came.get()
+                if got.isSome() || self.isStopping.load() {
+                    break
+                }
+                bell.receive(timeout: 1.0)
+            }
+            if self.isStopping.load() {
+                call.cancel()
+                let _ = t.joinResult()
+                self.isFresh.store(false)
+                return nil
+            }
+            let _ = t.joinResult()
+            let r = got ?? return err(.answer("no answer"))
+            when r {
+                ok(a) -> {
+                    self.isFresh.store(true)
+                    self.tried.store(0)
+                    // an index that goes back means that the servers began anew
+                    self.index.store(if a.index < at { 0 } else { a.index.max(1) })
+                    if a.index == at && at > 0 {
+                        continue
+                    }
+                    return a
+                }
+                err(e) -> {
+                    if e.isMissing() {
+                        self.isFresh.store(true)
+                        return Answer(data: [], index: 0)
+                    }
+                    if !e.mayPass() && e.status() != 500 {
+                        self.isFresh.store(false)
+                        return err(e)
+                    }
+                    self.isFresh.store(false)
+                    let n = self.tried.add(1).min(6)
+                    // the servers may have lost what they knew
+                    self.index.store(0)
+                    self.pause(0.05 * Double(1 << n) * (0.5 + chance.next()))
+                }
+            }
+        }
+    }
+
+    /// Waits, or until it is to stop.
+    fun pause(seconds: Double) {
+        let end = time.now() + seconds
+        while !self.isStopping.load() && time.now() < end {
+            self.bell.receive(timeout: (end - time.now()).max(0.001))
+        }
+    }
+}

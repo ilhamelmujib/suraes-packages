@@ -1,0 +1,362 @@
+//! Services: to be found, and to find.
+
+import std.json as js
+import std.log
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Channel, Mutex, Task}
+import std.time
+import std.url
+import std.uuid
+import access.{Access, Answer, Ask, Follower, follow}
+import errors.{ConsulError}
+import kv.{fields}
+
+/// How Consul finds out whether an instance is well.
+public enum Check {
+    /// The program says it itself, three times in so many seconds. It is taken for ill when it did not for that long.
+    alive(Double)
+    /// Consul gets this address every so many seconds, and wants an answer of 200 to 299.
+    http(String, every: Double)
+    /// Consul connects to this `host:port` every so many seconds.
+    tcp(String, every: Double)
+    /// Always well, as long as its computer is.
+    none
+}
+
+public enum State {
+    passing
+    /// Well enough to be used, if those who ask want such ones too.
+    warning
+    critical
+
+    internal fun word() -> String = when self {
+        .passing -> "passing"
+        .warning -> "warning"
+        .critical -> "critical"
+    }
+}
+
+/// What the program says about itself.
+struct Said {
+    state: State = .passing
+    note: String = ""
+}
+
+/// This program as an instance of a service. It can be found until `release`, or until nothing holds this value.
+public class Registered: Drop {
+    public let name: String
+    public let id: String
+    let access: Access
+    let check: Check
+    let said: Mutex[Said]
+    let back: Channel[Bool]
+    let task: Task[()]
+
+    /// Says how the program is, for those that say it themselves (`.alive`), with a note for people.
+    public fun say(state: State, note: String = "") fails ConsulError {
+        if let .alive(_) = self.check {
+            self.said.with { inout s -> s = Said(state: state, note: note) }
+            return report(self.access, self.id, Said(state: state, note: note))
+        }
+        err(.invalid("only an instance with the check .alive says itself how it is"))
+    }
+
+    /// Nobody is sent here any more, and it stays registered: before an update, or to end what is being done. `resume` ends it.
+    public fun pause(reason: String = "") fails ConsulError {
+        self.access.ask(Ask(method: "PUT", path: "/v1/agent/service/maintenance/{url.percentEncode(self.id)}", query: [("enable", "true"), ("reason", reason)], about: self.name))?
+    }
+
+    public fun resume() fails ConsulError {
+        self.access.ask(Ask(method: "PUT", path: "/v1/agent/service/maintenance/{url.percentEncode(self.id)}", query: [("enable", "false")], about: self.name))?
+    }
+
+    /// Takes it out: it is not found any more. Again does nothing.
+    public fun release() {
+        if self.back.trySend(true) {
+            let _ = self.task.joinResult()
+        }
+    }
+
+    fun drop() {
+        self.release()
+    }
+}
+
+fun report(access: Access, id: String, s: Said) fails ConsulError {
+    let body = "\{\"Status\":\"{s.state.word()}\",\"Output\":{js.encode(s.note)}\}"
+    access.quickly(Ask(method: "PUT", path: "/v1/agent/check/update/{url.percentEncode("service:{id}")}", data: body.bytes(), about: id))?
+}
+
+fun span(seconds: Double) -> String = "{Int((seconds * 1000.0).round())}ms"
+
+internal struct Card {
+    internal name: String
+    internal port: Int
+    internal address: String
+    internal id: String
+    internal tags: [String]
+    internal meta: [String: String]
+    internal weight: Int
+    internal check: Check
+    internal goneAfter: Double
+
+    fun json(s: Said) -> String {
+        var l = ["\"ID\":{js.encode(self.id)}", "\"Name\":{js.encode(self.name)}", "\"Tags\":{js.encode(self.tags)}", "\"Meta\":{js.encode(self.meta)}", "\"Weights\":\{\"Passing\":{self.weight},\"Warning\":1\}"]
+        if self.port > 0 {
+            l.append("\"Port\":{self.port}")
+        }
+        if !self.address.isEmpty {
+            l.append("\"Address\":{js.encode(self.address)}")
+        }
+        let how = when self.check {
+            .alive(ttl) -> "\"TTL\":\"{span(ttl)}\",\"Status\":\"{s.state.word()}\""
+            .http(to, every) -> "\"HTTP\":{js.encode(to)},\"Interval\":\"{span(every)}\",\"Timeout\":\"{span(every.min(10.0))}\""
+            .tcp(to, every) -> "\"TCP\":{js.encode(to)},\"Interval\":\"{span(every)}\",\"Timeout\":\"{span(every.min(10.0))}\""
+            .none -> ""
+        }
+        if !how.isEmpty {
+            let gone = if self.goneAfter > 0.0 { ",\"DeregisterCriticalServiceAfter\":\"{span(self.goneAfter)}\"" } else { "" }
+            l.append("\"Check\":\{\"CheckID\":{js.encode("service:{self.id}")},{how}{gone}\}")
+        }
+        "\{{l.join(",")}\}"
+    }
+
+    fun send(access: Access, s: Said) fails ConsulError {
+        access.ask(Ask(method: "PUT", path: "/v1/agent/service/register", query: [("replace-existing-checks", "true")], data: self.json(s).bytes(), about: self.name))?
+    }
+}
+
+internal fun register(access: Access, card: Card) fails ConsulError -> Registered {
+    if card.name.isEmpty {
+        return err(.invalid("a service needs a name"))
+    }
+    var c = card
+    if c.id.isEmpty {
+        // the same after a start again, so that the old one does not stay beside the new one
+        c.id = if c.port > 0 { "{c.name}-{c.port}" } else { "{c.name}-{uuid.v4()}" }
+    }
+    c.send(access, Said())?
+    let said = Mutex(Said())
+    let back: Channel[Bool] = Channel(capacity: 1)
+    let mine = c
+    let t = task.spawnDetached { stay(access, mine, said, back) }
+    Registered(name: c.name, id: c.id, access: access, check: c.check, said: said, back: back, task: t)
+}
+
+/// Says that the program is alive, and registers it again when the agent has forgotten it.
+fun stay(access: Access, card: Card, said: Mutex[Said], back: Channel[Bool]) {
+    let every = if let .alive(ttl) = card.check { ttl / 3.0 } else { 10.0 }
+    var pause = 0.0
+    var isKnown = true
+    loop {
+        if back.receive(timeout: pause) != nil {
+            break
+        }
+        let r = if let .alive(_) = card.check {
+            report(access, card.id, said.get())
+        } else {
+            access.quickly(Ask(path: "/v1/agent/service/{url.percentEncode(card.id)}", about: card.name)).map { _ -> () }
+        }
+        pause = every
+        if let err(e) = r {
+            pause = (every / 5.0).min(1.0)
+            if e.isMissing() {
+                // the agent began anew without what it knew
+                if let err(e) = card.send(access, said.get()) {
+                    log.warn().str("service", card.name).str("error", e.message()).msg("consul: the service cannot be registered again yet")
+                }
+            } else if isKnown {
+                log.warn().str("service", card.name).str("error", e.message()).msg("consul: the agent does not hear that the service is alive")
+            }
+        }
+        isKnown = r.isOk()
+    }
+    if let err(e) = access.ask(Ask(method: "PUT", path: "/v1/agent/service/deregister/{url.percentEncode(card.id)}", about: card.name)) {
+        if !e.isMissing() {
+            log.warn().str("service", card.name).str("error", e.message()).msg("consul: the service is not taken out, it ends when its check does")
+        }
+    }
+}
+
+// ---------- to find ----------
+
+/// A place where a service runs.
+@derive(Eq)
+public struct Instance {
+    public id: String
+    /// A name or a number, without the port.
+    public address: String
+    public port: Int
+    public tags: [String] = []
+    public meta: [String: String] = [:]
+    /// The computer that it is on.
+    public node: String = ""
+    /// How much of the work it takes, beside the others.
+    public weight: Int = 1
+    public isWarning: Bool = false
+
+    /// `10.0.0.5:8080`, and for IPv6 `[fe80::1]:8080`.
+    public fun place() -> String = if self.address.contains(":") { "[{self.address}]:{self.port}" } else { "{self.address}:{self.port}" }
+}
+
+internal fun question(name: String, tag: String, near: Bool, withWarning: Bool) -> Ask {
+    var q: [(String, String)] = if withWarning { [] } else { [("passing", "")] }
+    if !tag.isEmpty {
+        q.append(("tag", tag))
+    }
+    if near {
+        q.append(("near", "_agent"))
+    }
+    Ask(path: "/v1/health/service/{url.percentEncode(name)}", query: q, about: "the service {name}")
+}
+
+internal fun instances(a: Answer) fails ConsulError -> [Instance] {
+    if a.data.isEmpty {
+        return []
+    }
+    var out: [Instance] = []
+    for v in (a.json()?).asList() ?? [] {
+        let states = (v.get("Checks")?.asList() ?? []).map { it.get("Status")?.asStr() ?? "" }
+        if states.any({ it == "critical" || it == "maintenance" }) {
+            continue
+        }
+        let isWarning = states.any { it == "warning" }
+        let s = v.get("Service") ?? return err(.answer("an instance without a service"))
+        let own = s.get("Address")?.asStr() ?? ""
+        var meta: [String: String] = [:]
+        for (k, m) in fields(s.get("Meta")) {
+            meta[k] = m.asStr() ?? ""
+        }
+        out.append(Instance(id: s.get("ID")?.asStr() ?? "", address: if own.isEmpty { v.get("Node")?.get("Address")?.asStr() ?? "" } else { own }, port: s.get("Port")?.asInt() ?? 0, tags: (s.get("Tags")?.asList() ?? []).map { it.asStr() ?? "" }.toList(), meta: meta, node: v.get("Node")?.get("Node")?.asStr() ?? "", weight: s.get("Weights")?.get(if isWarning { "Warning" } else { "Passing" })?.asInt() ?? 1, isWarning: isWarning))
+    }
+    out
+}
+
+struct Known {
+    all: [Instance] = []
+    /// Those that are not used for a while, and until when.
+    avoided: [String: Double] = [:]
+}
+
+/// The healthy instances of a service, kept in memory and kept up to date. Asking it costs nothing, and works while Consul is away.
+public class Service: Drop {
+    public let name: String
+    let known: Mutex[Known]
+    let turn: Atomic[Int]
+    let follower: Follower
+    let task: Task[()]
+
+    public fun all() -> [Instance] = self.known.with { inout k -> k.all }
+
+    /// The next one in turn; one with a higher weight comes more often. An error when none is healthy.
+    public fun pick() fails ConsulError -> Instance {
+        let now = time.now()
+        let l = self.known.with { inout k ->
+            let some = k.all.filter { (k.avoided.get(it.id) ?? 0.0) <= now }.toList()
+            // (rather one that failed than none)
+            if some.isEmpty { k.all } else { some }
+        }
+        if l.isEmpty {
+            return err(.nobody(self.name))
+        }
+        let whole = l.map { it.weight.max(0) }.sum()
+        if whole == 0 {
+            return l[self.turn.add(1) % l.count]
+        }
+        // (steps of the golden section, so that a heavy one does not come many times in a row)
+        var at = (self.turn.add(1) % whole) * stride(whole) % whole
+        for i in l {
+            at -= i.weight.max(0)
+            if at < 0 {
+                return i
+            }
+        }
+        l[0]
+    }
+
+    /// Leaves one out for some seconds: it did not answer, and Consul does not know that yet.
+    public fun avoid(i: Instance, seconds: Double = 10.0) {
+        let now = time.now()
+        self.known.with { inout k ->
+            var a: [String: Double] = [:]
+            for (id, until) in k.avoided {
+                if until > now {
+                    a[id] = until
+                }
+            }
+            a[i.id] = now + seconds
+            k.avoided = a
+        }
+    }
+
+    /// Waits until at least so many are healthy; whether they are.
+    public fun waitFor(count: Int = 1, timeout: Double = 30.0) -> Bool {
+        let end = time.now() + timeout
+        while self.all().count < count {
+            if time.now() >= end {
+                return false
+            }
+            time.sleep(0.02)
+        }
+        true
+    }
+
+    /// Whether changes come at the moment. While it is false, the list may be old.
+    public fun isConnected() -> Bool = self.follower.isConnected()
+
+    /// Ends it. The last list stays.
+    public fun close() {
+        self.follower.stop()
+        let _ = self.task.joinResult()
+    }
+
+    fun drop() {
+        self.close()
+    }
+}
+
+/// A step that has no divisor in common with `n`, near n / 1.618.
+fun stride(n: Int) -> Int {
+    fun common(a: Int, b: Int) -> Int = if b == 0 { a } else { common(b, a % b) }
+    var s = (Double(n) * 0.618034).round()
+    var k = Int(s).max(1)
+    while common(n, k) != 1 {
+        k += 1
+    }
+    k
+}
+
+fun newer(f: Follower) fails ConsulError -> [Instance]? {
+    let a = f.next()? ?? return nil
+    some(instances(a)?)
+}
+
+internal fun service(access: Access, name: String, ask: Ask, onChange: ([Instance]) -> ()) fails ConsulError -> Service {
+    let f = follow(access, ask)
+    let first = instances(f.next()? ?? Answer(data: [], index: 0))?
+    let known = Mutex(Known(all: first))
+    onChange(first)
+    let t = task.spawnDetached {
+        var last = first
+        loop {
+            when newer(f) {
+                ok(some(l)) -> {
+                    if l != last {
+                        last = l
+                        known.with { inout k -> k.all = l }
+                        onChange(l)
+                    }
+                }
+                ok(nil) -> break
+                err(e) -> {
+                    log.warn().str("service", name).str("error", e.message()).msg("consul: the list of instances is not kept up to date any more")
+                    break
+                }
+            }
+        }
+    }
+    // (each program begins somewhere else, or all would go to the first one)
+    var chance = Rng()
+    Service(name: name, known: known, turn: Atomic(chance.nextInt(0, 1000000)), follower: f, task: t)
+}
