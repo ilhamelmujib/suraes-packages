@@ -18,6 +18,7 @@
   address. Without it they are their descriptions in brackets, as before.
 - **Fixed:** a command of the Mac menu bar with the Tab key (`ctrl+tab`) can be called by it.
 - **Fixed:** the lines of a code block in a `MarkdownView` stand under each other wherever the app runs.
+- `CodeBuffer.setFlags` puts a small flag by lines, for bookmarks; they move with the text.
 - `ui.appMenus` can be called again while the app runs, for menus or keys that change.
 - `FieldRef.hearsAll` gives `onKey` every key, letters too: for a field that asks for the keys of a shortcut.
 - `ui.toFront()` brings the app's window before those of other apps on a Mac.

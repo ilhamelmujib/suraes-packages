@@ -134,6 +134,9 @@ the rest works.
 - Looks like its icon: white on ink, with what is chosen in the light. Or ink on paper, or as the Mac is (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it, each file at the line you were in.
 
+- **Keeps bookmarks** (Option-Command-K in a line; a small flag stands by it): Option-Command-J goes to the next one, in any file, with Shift to the
+  one before, and Option-Shift-Command-K lists them. They move with the text, are found again when another program wrote
+  above them, and are kept with the project.
 - **Debugs a program** (Shift-Command-D): press the number of a line, or F9, and the program stops there. *Debugger* in the lower
   panel shows the variables of each function in its list, whose parts open; F10 steps over a line, F11 into a function, Shift-F11 out
   of it, F5 goes on, and F6 pauses. While it stands still, the values stand beside the lines that name them, and a variable or field under the pointer shows its own. A line can stop only if something holds (Shift-F9), or only write something without stopping
