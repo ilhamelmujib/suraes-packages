@@ -162,6 +162,11 @@ the rest works.
   clock beside a variable goes to the line that gave it its value. What was recorded can still be looked at when the program has ended.
 - **Themes to choose from** (Option-Command-T): its own, six more that come with it, by day and by night, and those of extensions. The whole
   IDE wears each as you move through the list; Return keeps it, and Escape brings back the one before.
+- **Draws the map of the project** (Control-Shift-K): every module as a card with its lines, coloured by folder, from `main` at the top down to
+  what imports nothing, with a thin line for each import. Drag to move, scroll or pinch to zoom; pointing at a card lights what it imports
+  and what imports it, and a press opens the file. Modules that import each other in a ring are red.
+- **Draws the graph of the commits** (Shift-Command-Y): all branches as coloured lanes with their names and tags, 500 commits and more as you
+  scroll, narrowed by words. A commit shows its files, and each file opens in the comparison.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
