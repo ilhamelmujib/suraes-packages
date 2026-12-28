@@ -87,7 +87,7 @@ the rest works.
   While you write a name with a capital letter, such types are among what is offered, with their module, and choosing one imports it.
 - **Says what a call wants**: after `(` or a comma, the parameters of the function (or the fields of the type that is made) stand over
   the line, and the one you are at stands out. Shift-Command-Space shows them anywhere between the parentheses, Esc sends them
-  away. Functions of the same name are shown together, at most three. The cases of enums of the project are known by their names (`.move(`); closures are not yet.
+  away. Functions of the same name are shown together, at most three. The cases of enums of the project are known by their names (`.move(`). A closure shows its types, and its names for them where it has any.
 - **Part of a file** is staged from its changes: put the caret in one and press *Stage This Part* (Option-Command-Y); in what is
   staged, it takes that part out again. *Put Changes Aside* is a stash of Git, named by the commit message if there is one, and
   *Changes Put Aside…* brings one back or deletes it.
