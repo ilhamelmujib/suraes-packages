@@ -1,5 +1,5 @@
 # Stands in for `suraes dap` in the tests: a program of eight lines that stands at the places it was told of.
-# usage: fake_dap.py SCENARIO LOG   (SCENARIO: normal, long, panic, build, slow)
+# usage: fake_dap.py SCENARIO LOG   (SCENARIO: normal, long, panic, build, slow, trace)
 import json, os, sys, time, signal
 
 scenario, log = sys.argv[1], sys.argv[2]
@@ -86,6 +86,11 @@ def run():
     running = True
     if scenario == "long":
         return
+    if scenario == "trace":
+        pos = 0
+        frames = [("main", main, 1)]
+        stand("entry")
+        return
     if scenario == "panic":
         frames = [("inner", main, 6), ("main", main, 2)]
         stand("exception", "index out of range")
@@ -109,8 +114,25 @@ def run():
                 return
 
 
+# trace: `total` is one more at each of ten lines, and at lines 4 to 6 a function `add` is in between; then the program ends
+PATH = [(1, 0), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (3, 2), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3)]
+
+
+def trace():
+    global pos, frames
+    pos += 1
+    if pos >= len(PATH):
+        finish()
+        return
+    line = PATH[pos][0]
+    frames = [("add", main, line), ("main", main, 3)] if 4 <= line <= 6 else [("main", main, line)]
+    stand("step")
+
+
 def step(how):
     global pos, frames
+    if scenario == "trace":
+        return trace()
     v = visits()
     if how == "stepIn":
         frames = [("helper", main, 11)] + frames
@@ -125,6 +147,11 @@ def step(how):
 
 
 def variables(ref):
+    if scenario == "trace":
+        line, total = PATH[pos]
+        if 4 <= line <= 6:
+            return [{"name": "n", "type": "Int", "value": str(line), "variablesReference": 0}] if ref == 1 else []
+        return [{"name": "total", "type": "Int", "value": str(total), "variablesReference": 0}, {"name": "name", "type": "String", "value": "Dewi", "variablesReference": 0}]
     if ref == 1:
         return [{"name": "count", "type": "Int", "value": str(stops), "variablesReference": 0},
                 {"name": "user", "type": "User", "value": "User", "variablesReference": 2}]
