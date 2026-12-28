@@ -56,6 +56,9 @@ the rest works.
   first; a new file goes to the Trash), a message and Command-Return to commit. With nothing staged, Commit takes
   everything, and its button says so. The branch is at the bottom left: press it to go to another or make one. Pull and
   Push run `git` in the *Output* panel; it cannot ask for a password there, so the remote needs a key or a credential helper.
+- **Settles conflicts**: a file that two branches changed at the same lines opens at the first of them, with the lines of each side in a
+  colour of its own. Above the text you take one side, by its name (`HEAD`, the other branch), or both, one conflict after the other,
+  and when none is left you stage the file there. It works for a merge, a rebase and changes that were put aside.
 - **Edits many places in one text**: *Edit All in One Text* above what was found (Control-Shift-E), or all problems or all changes
   (the *Go* and *Git* menus). Each place has two lines around it under the name of its file; what you write goes into the files, which
   save themselves, and what changes in a file comes here. Command-D and Option-click work across files. Command-click goes to the place in its file.
