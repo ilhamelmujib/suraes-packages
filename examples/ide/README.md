@@ -156,6 +156,12 @@ the rest works.
   stops are kept with the project. It needs a Suraes with `suraes dap`. An app is
   debugged on the device chosen for it (the button beside *Run* that says where it runs, or Shift-Command-R): this computer, an iOS simulator, an iPhone, an Android emulator, an Android phone or the browser;
   of several, on the first of these. An iPhone has to be on a cable.
+- **Goes back in time** (Shift-F5): *Record Every Line* runs the program line by line and keeps how each was, from the first line or
+  from where it stands, to the next stop, a panic, a pause or the end, 10,000 lines at a time. The timeline in *Debugger* and Shift-F10 go back, the
+  other steps go forward again, and the code shows the values as they were then. What the line before changed is marked, and the
+  clock beside a variable goes to the line that gave it its value. What was recorded can still be looked at when the program has ended.
+- **Themes to choose from** (Option-Command-T): its own, six more that come with it, by day and by night, and those of extensions. The whole
+  IDE wears each as you move through the list; Return keeps it, and Escape brings back the one before.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
