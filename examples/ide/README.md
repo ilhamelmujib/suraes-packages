@@ -120,6 +120,9 @@ the rest works.
   in, Command-1 and Command-2 go to the left and the right one, and the edge between them moves.
 - **Takes extensions** (Shift-Command-X): languages, themes, snippets, and commands that run a program on the text. See
   [EXTENSIONS.md](EXTENSIONS.md).
+- **Has one page of settings** (Command-comma): light or dark, the theme, the size of the text, whether long lines wrap, and the
+  keys of every command. Press the keys of a command to give it others: if another one has them it says which, and
+  pressed again they are taken from it. Delete takes them away, and the arrow beside them brings the first ones back.
 - Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
   always).
 - Looks like its icon: white on ink, with what is chosen in the light. Or ink on paper, or as the Mac is (the *View* menu).
