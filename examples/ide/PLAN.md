@@ -78,7 +78,8 @@ From a look at other editors in December 2026, by worth against work. Whose idea
    a test failed is marked in the text. Left: the types the compiler found shown in it (Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter): written for the preview on
    27 December 2026. The caret in code frames its view in the preview. Since
-   28 December a press finds code in an app that runs in a window or on a simulator too. Left: the same in a browser and on a phone.
+   28 December a press finds code in an app that runs in a window, in the browser, on a simulator or on a phone too. Left: a try on
+   a phone and a simulator.
 4. **Many places in one text to edit** (Zed): written on 27 December 2026, for what was found, uses, problems and changes; on
    28 December with more lines around a place at a press, and names offered, underlines and what is under the pointer as in a file.
 5. **Staging part of a file, stashes, several terminals**: written on 27 December 2026.

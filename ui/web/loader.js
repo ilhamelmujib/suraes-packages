@@ -456,6 +456,8 @@ const cursors = { default: 'default', pointer: 'pointer', text: 'text', grab: 'g
 // kept is taken once: a page that the user loads again starts anew.
 const KEPT = 'suraes:kept:' + location.pathname;
 let keptNow = null;
+// Its press-to-find (`find on` for the tool): the app is told, and says where its code makes what was pressed (op 39).
+window.suraesFind = (on) => push(13, on ? 1 : 0);
 window.suraesKeep = () => new Promise((ok) => { keptNow = ok; push(12); setTimeout(ok, 1500); });
 function call(op, p, n) {
   const s = text(p, n);
@@ -957,6 +959,7 @@ function services(op, s, a, p, n) {
       sessionStorage.removeItem(KEPT);
       return enc.encode(was).length > half ? '' : was;
     }
+    case 39: if (window.suraesDev) fetch('pressed', { method: 'POST', body: s }).catch(() => {}); return '';
     case 38: try { sessionStorage.setItem(KEPT, s); } catch (e) { console.warn('suraes: too much to keep: ' + e); } keptNow?.(); return '';
     default: return undefined;
   }
