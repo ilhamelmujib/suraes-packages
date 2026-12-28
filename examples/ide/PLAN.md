@@ -78,8 +78,8 @@ From a look at other editors in December 2026, by worth against work. Whose idea
    a test failed is marked in the text. Left: the types the compiler found shown in it (Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter): written for the preview on
    27 December 2026. The caret in code frames its view in the preview. Left: both in an app that runs in a window, a browser or on a phone.
-4. **Many places in one text to edit** (Zed): written on 27 December 2026, for what was found, uses, problems and changes. Left: more
-   lines around a place at a press, and what the language server offers while typing there.
+4. **Many places in one text to edit** (Zed): written on 27 December 2026, for what was found, uses, problems and changes; on
+   28 December with more lines around a place at a press, and names offered, underlines and what is under the pointer as in a file.
 5. **Staging part of a file, stashes, several terminals**: written on 27 December 2026.
 6. **An agent of the user's choice beside the text**, over the Agent Client Protocol (Zed, Xcode): written on 27 December 2026. Its
    changes are taken or refused part by part, and it works in a worktree of its own. Off until it is turned on. Left: a first run with each
