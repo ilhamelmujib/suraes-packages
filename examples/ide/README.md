@@ -113,7 +113,7 @@ the rest works.
   [EXTENSIONS.md](EXTENSIONS.md).
 - Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
   always).
-- Is dark, in the black of its icon; or light, or as the Mac is (the *View* menu).
+- Looks like its icon: white on ink, with what is chosen in the light. Or ink on paper, or as the Mac is (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it, each file at the line you were in.
 
 - **Debugs a program** (Shift-Command-D): press the number of a line, or F9, and the program stops there. *Debugger* in the lower
