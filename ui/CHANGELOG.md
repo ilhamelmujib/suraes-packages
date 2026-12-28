@@ -13,10 +13,10 @@
 - `Dialog(width: 640)`: a dialog that holds a form or a table is wider than 340 points where there is room.
 - For editors with modes, as with Vim keys: `CodeBuffer.hearsText` gives `onKey` what is typed before it reaches the text, `blockCaret` draws
   the caret as a block, and `holdStep(true)` makes all that follows one step of undo, until `holdStep(false)`.
-- `CodeBuffer.setFocusBlock(true)` draws the lines outside the block at the caret fainter (a block is what lies between blank lines, with the body of a function whole); `blockAtCaret()` says where the block is. For reading or writing one thing at a time (the focus mode of `examples/ide`).
+- `CodeBuffer.setFocusBlock(true)` draws the lines outside the block at the caret fainter (a block is what lies between blank lines, with the body of a function whole); `blockAtCaret()` says where the block is. For reading or writing one thing at a time (the focus mode of Surinity).
 - `CodeBuffer.setSwatches` puts a thin bar of a colour under stretches of text (a colour written in the text, say), without changing the text or its columns; they move with it, and a press on one (the lower part of its line) goes to `onSwatch`.
 - `suraes app preview` answers what is at a place of the app: `look N X Y` gives the views there with their boxes and the places in the
-  app's code that make them. An editor goes from a press to the code with it (`examples/ide`). `mark FROM LINE COLUMN PATH` tells where the views are that a line of the code makes. The places need a Suraes that knows
+  app's code that make them. An editor goes from a press to the code with it (Surinity). `mark FROM LINE COLUMN PATH` tells where the views are that a line of the code makes. The places need a Suraes that knows
   `SURAES_PLACES`; with an older one the lists are empty.
 - An app that runs with `--lines` after `suraes app dev`, `app web dev`, `app ios dev` or `app android dev` finds code too: after a line `find on` on
   stdin the next press in it does nothing in the app and is told as `dev: pressed ["src/main.sur:12:5", …]`, innermost first (on an
@@ -111,14 +111,14 @@
 - **Scroll bars.** A `CodeEditor` has one that the mouse can drag, with marks where something is wrong, found or
   changed; `WithScrollBar(list)` gives one to a list of a desktop app. Phones have none.
 - **A `Drawing` that hears the mouse and the keyboard.** With `onEvent` it hears what a `Viewport` does, and `ref` gives it
-  the keyboard: enough for a terminal, a board game or an editor of your own. The terminal of `examples/ide` is one.
+  the keyboard: enough for a terminal, a board game or an editor of your own. The terminal of Surinity is one.
 - **The theme's roles in colours of your own.** `ui.roleColor(.background, "#fcfcf9|#101513")` gives a role its colour
   everywhere: in the widgets, in views that name it, and with the `code` roles (`.codeKeyword`, `.codeString`, …) in the
   text of a `CodeEditor`. A system that asks for more contrast still gets it. `ui.titleBarColor` makes a Mac window's title
   bar one with what is under it.
 - **Bars beside the lines of a `CodeEditor`.** `code.setBars([CodeBar(line=3, count=2, tone=.success)])` puts a bar by lines 4
   and 5, between their numbers and the text; with a `count` of 0 it stands between two lines, where something was taken
-  out, and `isFilled` colours the lines too. They move with the text. `examples/ide` shows with them what changed since
+  out, and `isFilled` colours the lines too. They move with the text. Surinity shows with them what changed since
   the last commit.
 - **Fixed: a tooltip that says what its button is called was read twice** by a screen reader ("Pull, Pull").
 - **An app shown inside another program.** `suraes app preview` runs an app with no window: its picture goes to
@@ -126,14 +126,14 @@
   state (a line of stderr tells of each build; what does not build leaves the app as it was). `ui.Viewport(image) { e -> … }`
   is the other side: a picture that something else draws, which hears presses, the pointer, the wheel and, once
   clicked, the keyboard. `Image.ofPixels` and `image.withRows` make its pictures, `displayScale()` says how many
-  pixels a point has (Macs). `examples/ide` shows the app beside its code this way. The command runs on a Mac only, for now.
+  pixels a point has (Macs). Surinity shows the app beside its code this way. The command runs on a Mac only, for now.
 - **What a desktop app needs, first of all an editor.** On a Mac `appMenus([AppMenu("File", [menuCommand("Save",
   keys="cmd+s") { … }])])` puts the app's own menus in the menu bar, `windowTitle(title, edited=)` changes the title
   while the app runs, `onWindowClose { … }` may keep the window open, and `quit()` ends the app.
   `pickFolder { path -> … }` asks for a folder (macOS and Linux; elsewhere it answers ""). `FieldRef.onKey` hears the arrows, Return
   and Escape before a field does, for a list under it; `CodeBuffer` has `onKey`, `onHover`, `onFollow`
   (a click with Command) and `pointInView`, for what floats over the text. The pointer can be `.resizeAcross` and
-  `.resizeDown`, and F1 to F12 are keys for a `KeyShortcut` on a Mac. `examples/ide`, an editor for Suraes projects,
+  `.resizeDown`, and F1 to F12 are keys for a `KeyShortcut` on a Mac. Surinity, an editor for Suraes projects,
   is made with them.
 - **Fixed: letters typed into the wrong field.** A `FieldRef` asked for the focus while nothing else changed was
   heard only at the next change, and could then take the focus from the field that change had opened. It is

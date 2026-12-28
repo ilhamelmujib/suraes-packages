@@ -32,7 +32,7 @@ average 7 to 10), so compare the two rows with each other and not with the table
 |---|---|
 | A reload of todo, five in a row, before | 4,967 to 5,286 ms; median 5.0 s |
 | The same, after | 1,970 to 2,080 ms; **median 2.0 s** |
-| From a key typed in `examples/ide` to the changed app in its preview, before and after | 5.8 s and 2.4 s |
+| From a key typed in Surinity, the IDE for Suraes, to the changed app in its preview, before and after | 5.8 s and 2.4 s |
 
 The compiler uses every core and does less work twice. The rest came from macOS, which scans each
 new library for 0.5 to 0.8 s when it is first opened: the dev host now maps it itself

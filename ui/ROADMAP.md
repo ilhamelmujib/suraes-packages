@@ -117,8 +117,8 @@ plan below): done, W1 to W5.
 | Suraes | What it is | Flutter / Compose / SwiftUI | Wave |
 |---|---|---|---|
 | `Field` (one line, many lines, password, keyboards) | text input | TextField / TextField / TextField, SecureField, TextEditor | done |
-| `CodeEditor` | source code: colours, line numbers, several carets, undo | (library) / (library) / (library) | done, without word wrap, a scroll bar and folding; used by [examples/ide](../examples/ide), driven by script in its macOS window; not yet tried on a phone |
-| `Viewport` | a picture something else draws, which hears presses, the pointer, the wheel and keys | AndroidView / Texture / UIViewRepresentable | done; `app preview` draws for it (macOS); used by [examples/ide](../examples/ide) |
+| `CodeEditor` | source code: colours, line numbers, several carets, undo | (library) / (library) / (library) | done, without word wrap, a scroll bar and folding; used by Surinity, the IDE for Suraes, driven by script in its macOS window; not yet tried on a phone |
+| `Viewport` | a picture something else draws, which hears presses, the pointer, the wheel and keys | AndroidView / Texture / UIViewRepresentable | done; `app preview` draws for it (macOS); used by Surinity, the IDE for Suraes |
 | `PlainCheckbox` | tick box | Checkbox / Checkbox / Toggle(.checkbox) | done |
 | `Toggle` | switch | Switch / Switch / Toggle | done |
 | `PlainRadio` | one of several | Radio / RadioButton / Picker(.radioGroup) | done: `PlainRadio`, `PlainRadioGroup` |
