@@ -220,6 +220,11 @@ the rest works.
 - **Finds and replaces by the shape of code** (the `$a` beside the field of *Find in Files*): `assertEq($a, true)` finds every such call however
   it is laid out, and `assert($a)` takes its place. `$a` is one expression, the same name twice is the same code, `$$rest` is any number of
   arguments or statements, and `$_` one that is not kept. Texts and comments are left alone.
+- **Reviews a pull request** (*Review* on one in the GitHub tab): its files with a tick for each that was read, which goes when the file changes
+  again, and each compared as the pull request has it, without going to its branch. Comments stand under their lines with their answers, and
+  settled ones are folded. A press on a line's number (or Option-Command-C) writes a draft, which stays on this computer until *Send Review…*
+  shows all of them and sends them as one: a comment, an approval, or a wish for changes. Option-F8 goes to the next change, Option-F7 to the
+  next file that was not read.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
