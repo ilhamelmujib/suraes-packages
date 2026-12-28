@@ -4,6 +4,8 @@
 #
 #     sh .ci/examples.sh [example…]
 #
+# EXCEPT="ide atlas" leaves some out.
+#
 # For each: the files are formatted, it compiles, its tests pass, and its `smoke.sh` (if
 # any) runs it as a user would. An example whose `suraes = ">=…"` is newer than this
 # Suraes is skipped with a note, not failed: examples may need the next release.
@@ -29,7 +31,10 @@ packages() {
 }
 
 if [ $# -eq 0 ]; then
-    set -- $(for d in examples/*/; do [ -n "$(packages "$d")" ] && printf '%s ' "$(basename "$d")"; done)
+    set -- $(for d in examples/*/; do
+        case " ${EXCEPT:-} " in (*" $(basename "$d") "*) continue ;; esac
+        [ -n "$(packages "$d")" ] && printf '%s ' "$(basename "$d")"
+    done)
 fi
 
 # Compiles the example in the current folder; a library (src/lib.sur and no main.sur) is
@@ -63,7 +68,10 @@ check_package() {
     }
     r=0
     (cd "$1" && "$SURAES" fmt --check) || r=1
-    if [ -d "$1/tests" ] || [ -f "$1/src/main.sur" ]; then
+    if [ "$(ls "$1"/tests/*_test.sur 2>/dev/null | wc -l)" -gt 12 ]; then
+        # each file builds the whole program again: several at a time
+        (cd "$1" && sh "$ROOT/.ci/test-parts.sh") || r=1
+    elif [ -d "$1/tests" ] || [ -f "$1/src/main.sur" ]; then
         (cd "$1" && "$SURAES" test) || r=1
     fi
     return $r

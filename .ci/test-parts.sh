@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the tests of the package in the current folder, `PARTS` files at a time (default 4), and
+# Runs the tests of the package or example in the current folder, `PARTS` files at a time (default 4), and
 # the ones that measure time (perf_test.sur) alone afterwards. Each file has a process of its
 # own: the compiler builds every test file as a program anyway, and what one build took of
 # memory is given back before the next. Prints the sum of the tests, and everything a failed
