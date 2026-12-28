@@ -88,8 +88,8 @@ From a look at other editors in December 2026, by worth against work. Whose idea
    28 December: uses of a name and what was found, a picture of the preview when it is wanted, and going on with an old
    conversation, with agents that can. Left: a first run with each real agent.
 7. **Selecting by structure** (Helix, IntelliJ): written on 27 December 2026, from brackets, strings and lines, so in every
-   language. On 28 December: a selected value gets a name, and a name gives way to its value. Left: a function of its own for
-   selected lines, which needs the types from the compiler.
+   language. On 28 December: a selected value gets a name, and a name gives way to its value, and
+   a selected part becomes a function of its own, with the types from the language server.
 8. **A debugger**: written on 27 December 2026, over the Debug Adapter Protocol (`suraes dap`): stops, conditions, points that write, steps,
    variables of every function, panics. Apps on simulators, emulators and Android
    phones, and iPhones on a cable: written, not yet tried on one. In the browser too.
