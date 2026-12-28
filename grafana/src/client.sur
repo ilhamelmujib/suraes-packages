@@ -1,0 +1,201 @@
+//! The connection.
+
+import std.base64
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import errors
+import errors.{GrafanaError}
+import paths.{at, listAt, textAt}
+
+/// Grafana, with the token of a service account. Share one by all tasks of a program: it keeps its connections. Nothing is sent yet.
+///
+/// @param server such as `https://grafana.example.com`; without it, that of `GRAFANA_URL`
+/// @param token of a [service account](https://grafana.com/docs/grafana/latest/administration/service-accounts/); without it, that of `GRAFANA_TOKEN`
+/// @param user signs in with a name and a password instead
+/// @param isPlain allows http to other machines, where anybody on the way can read the token
+/// @param patience how many seconds, at most, a call waits when it has to be sent again
+public fun connect(server: String = "", token: String = "", user: String = "", password: String = "", isPlain: Bool = false, timeout: Double = 60.0, patience: Double = 30.0, roots: [x509.Cert] = []) fails GrafanaError -> Client {
+    let root = (if server.isEmpty { env.var("GRAFANA_URL") ?? "" } else { server }).removeSuffix("/")
+    let there = url.parse(root).ok() ?? return err(.invalid("\"{root}\" is no address of a Grafana"))
+    if there.scheme() != "https" && there.scheme() != "http" {
+        return err(.invalid("\"{root}\" begins with neither https:// nor http://"))
+    }
+    if there.scheme() == "http" && !isPlain && !["localhost", "127.0.0.1", "::1", "[::1]"].contains(there.host()) {
+        return err(.invalid("over http, anybody on the way could read the token: use https, or say isPlain: true"))
+    }
+    var pass = ""
+    if user.isEmpty {
+        let key = (if token.isEmpty { env.var("GRAFANA_TOKEN") ?? "" } else { token }).trim()
+        if key.isEmpty || key.bytes().any { it <= 32 || it >= 127 } {
+            return err(.invalid("there is no token: give one, or set GRAFANA_TOKEN"))
+        }
+        pass = "Bearer {key}"
+    } else {
+        pass = "Basic {base64.encode("{user}:{password}".bytes())}"
+    }
+    Client(root: root, pass: pass, patience: patience, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 8, roots: roots))
+}
+
+/// Whether a request may go out again when its answer got lost.
+internal enum Again {
+    /// It changes nothing, or the same twice.
+    always
+    /// Nobody knows whether the first one was done.
+    never
+}
+
+public class Client {
+    internal let root: String
+    let pass: String
+    let patience: Double
+    let http: http.Client
+    /// What has to be asked only once: the namespace, and the versions of the parts of the API.
+    let known: Mutex[[String: String]] = Mutex([:])
+
+    // ---------- anything ----------
+
+    /// Any request of the API, and its answer.
+    ///
+    /// @param path with its query: `/api/org/preferences`
+    /// @param body as JSON
+    public fun call(method: String, path: String, body: String = "") fails GrafanaError -> js.Value = self.ask(method, path, body, .never)
+
+    /// The answer at a path, as a struct of yours with `@derive(Json)`: name the fields as Grafana does, and leave out the others.
+    public fun read[T: Json](path: String) fails GrafanaError -> T =
+        js.decode[T](js.encode(self.find(path)?)).mapErr { e -> .answer("{path} is not of the struct asked for: {e.message()}") }
+
+    internal fun find(path: String) fails GrafanaError -> js.Value = self.ask("GET", path, "", .always)
+
+    /// What is at a path, or nil if nothing is.
+    internal fun maybe(path: String) fails GrafanaError -> js.Value? {
+        when self.find(path) {
+            ok(v) -> some(v)
+            err(e) -> if e.isMissing() { nil } else { err(e) }
+        }
+    }
+
+    /// Changes something in a way that may be done twice.
+    internal fun put(method: String, path: String, body: js.Value) fails GrafanaError -> js.Value = self.ask(method, path, js.encode(body), .always)
+
+    /// Deletes; whether it was there.
+    internal fun remove(path: String) fails GrafanaError -> Bool {
+        when self.ask("DELETE", path, "", .always) {
+            ok(_) -> true
+            err(e) -> if e.isMissing() { false } else { err(e) }
+        }
+    }
+
+    /// Where the things of a kind are, in the newer part of the API: `/apis/folder.grafana.app/v1/namespaces/default/folders`.
+    internal fun kind(group: String, name: String) fails GrafanaError -> String {
+        if let have = self.known.with { m -> m.get(name) } {
+            return have
+        }
+        let space = textAt(self.find("/api/frontend/settings")?, "namespace")
+        let there = self.maybe("/apis/{group}")? ?? return err(.invalid("this Grafana does not have {group} yet: version 13 does"))
+        let versions = listAt(there, "versions").map { textAt(it, "version") }.toList()
+        var version = ""
+        for v in ["v1", "v1beta1"] {
+            if version.isEmpty && versions.contains(v) {
+                version = v
+            }
+        }
+        if version.isEmpty {
+            return err(.invalid("this Grafana has {group} only as {versions.join(", ")}, which this package does not know; version 13 has more"))
+        }
+        let path = "/apis/{group}/{version}/namespaces/{if space.isEmpty { "default" } else { space }}/{name}"
+        self.known.with { inout m -> m[name] = path }
+        path
+    }
+
+    /// Goes through all things of a kind until `body` returns false.
+    internal fun eachOf(path: String, body: (js.Value) -> Bool) fails GrafanaError {
+        var next = ""
+        loop {
+            let v = self.find("{path}?limit=100{if next.isEmpty { "" } else { "&continue={url.percentEncode(next)}" }}")?
+            for x in listAt(v, "items") {
+                if !body(x) {
+                    return
+                }
+            }
+            next = textAt(v, "metadata.continue")
+            if next.isEmpty {
+                return
+            }
+        }
+    }
+
+    // ---------- requests ----------
+
+    internal fun ask(method: String, path: String, body: String, again: Again) fails GrafanaError -> js.Value {
+        if !path.startsWith("/") {
+            return err(.invalid("a path begins with /, not \"{path}\""))
+        }
+        let content = if body.isEmpty { http.Body() } else { http.jsonBody(body) }
+        let r = self.deliver(method, self.root + path, content, again)?
+        let text = r.text().mapErr { e -> GrafanaError.answer("the answer is no text: {e.message()}") }?
+        if text.trim().isEmpty {
+            return js.Value.null
+        }
+        js.decode[js.Value](text).mapErr { _ -> .answer("the answer is no JSON; it begins with \"{text[:text.count.min(60)]}\"") }
+    }
+
+    /// Sends a request, and again as long as that is safe and useful; an answer that is an error becomes one.
+    fun deliver(method: String, there: String, body: http.Body, again: Again) fails GrafanaError -> http.Response {
+        let isFree = method == "GET" || (if let .always = again { true } else { false })
+        let headers = ["Authorization": self.pass, "Accept": "application/json", "User-Agent": "suraes-grafana"]
+        var chance = Rng()
+        var tried = 0
+        var waited = 0.0
+        loop {
+            let wait = Double(1 << tried.min(6)) * (0.25 + 0.25 * chance.next())
+            var problem = GrafanaError.answer("")
+            when self.http.send(method, there, body: body, headers: headers) {
+                ok(r) -> {
+                    if r.status < 300 {
+                        return r
+                    }
+                    if r.status < 400 {
+                        return err(.answer("the answer leads to \"{r.headers.get("location") ?? ""}\": is that the right address?"))
+                    }
+                    problem = errors.refused(r.status, r.text().ok() ?? "")
+                    // (429 and 503 are given before anything is done)
+                    let isEarly = r.status == 429 || r.status == 503
+                    if !(isEarly || (isFree && r.status >= 502)) || tried >= 5 {
+                        return err(problem)
+                    }
+                }
+                err(e) -> {
+                    problem = .connect(e.message())
+                    if !isFree || tried >= 5 {
+                        return err(problem)
+                    }
+                }
+            }
+            if waited + wait > self.patience {
+                return err(problem)
+            }
+            time.sleep(wait)
+            waited += wait
+            tried += 1
+        }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.http.closeIdle()
+    }
+}
+
+/// An id as one part of a path.
+internal fun part(s: String) fails GrafanaError -> String {
+    if s.isEmpty || s.bytes().any { !((it >= 48 && it <= 57) || (it >= 65 && it <= 90) || (it >= 97 && it <= 122) || it == 45 || it == 95) } {
+        return err(.invalid("\"{s}\" is no id: letters, digits, - and _"))
+    }
+    s
+}

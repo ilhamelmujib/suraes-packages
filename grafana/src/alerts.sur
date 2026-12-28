@@ -1,0 +1,315 @@
+//! Alerts: the rules, whom they tell, and reading what they tell.
+
+import std.crypto
+import std.json as js
+import std.net
+import std.time
+import client.{Client, part}
+import errors.{GrafanaError}
+import keep.{hexOf}
+import paths.{at, flagAt, listAt, num, textAt, texts, words, wordsAt}
+import sources.{Query, Source, queryJson}
+
+/// When a value is worth an alert.
+public enum Limit {
+    above(Double)
+    below(Double)
+    /// Between two values.
+    inside(Double, Double)
+    outside(Double, Double)
+}
+
+/// What an alert does when there is no answer to look at.
+public enum Silence {
+    /// It says so, in an alert of its own.
+    tell
+    /// It counts as bad.
+    bad
+    /// It counts as good.
+    good
+    /// It stays as it was.
+    keep
+}
+
+/// A question that Grafana asks again and again. Each line in the answer is an alert of its own.
+public struct Rule {
+    /// An id of your choice: letters, digits, - and _.
+    public id: String
+    public title: String
+    /// The id of the folder that it is in; a rule has to be in one.
+    public folder: String
+    public query: Query
+    /// What is asked, if the query names no source itself.
+    public source: Source? = nil
+    /// The last value is looked at.
+    public limit: Limit
+    /// How long it has to be so: `5m`; `0s` for at once.
+    public lasting: String = "5m"
+    /// How often it is asked: a multiple of `10s`.
+    public every: String = "1m"
+    /// How far back the query looks.
+    public span: String = "10m"
+    public labels: [String: String] = [:]
+    /// What somebody reads in the night: `\{\{ $labels.shop \}\} has \{\{ $values.B.Value \}\} errors`.
+    public summary: String = ""
+    /// The name of a [Contact]; "" for what the rules of Grafana say.
+    public tells: String = ""
+    public ifNothing: Silence = .tell
+    public ifError: Silence = .tell
+    public isPaused: Bool = false
+}
+
+/// A way to somebody.
+public enum Way {
+    /// Mails, by Grafana's own mail server.
+    mail([String])
+    /// Posts JSON to an address. With a secret it is signed: see `notice`.
+    webhook(url: String, secret: String)
+    /// Slack, by an incoming webhook.
+    slack(String)
+    /// Any other kind, with its settings as a JSON object: `pagerduty`, `telegram`, `teams`, …
+    other(type: String, settings: String)
+}
+
+/// Whom alerts tell.
+public struct Contact {
+    public name: String
+    public ways: [Way]
+}
+
+/// One alert in a [Notice], or one that is on now.
+public struct Alert {
+    public isFiring: Bool
+    public labels: [String: String]
+    public summary: String
+    /// All of its annotations.
+    public notes: [String: String]
+    /// The values that were looked at: `B` is the last one of the query.
+    public values: [String: Double]
+    /// As in RFC 3339.
+    public started: String
+    /// "" while it is on.
+    public ended: String
+    /// The rule in Grafana.
+    public url: String
+    /// The same for the same alert, each time.
+    public key: String
+}
+
+/// What Grafana posts to a webhook.
+public struct Notice {
+    /// Whether at least one alert is on.
+    public isFiring: Bool
+    public title: String
+    /// The name of the [Contact].
+    public contact: String
+    public alerts: [Alert]
+}
+
+extension Client {
+    /// Makes a rule, or brings the one of that id to what you say.
+    public fun saveRule(r: Rule) fails GrafanaError {
+        let s = r.query.source ?? r.source ?? return err(.invalid("the rule \"{r.id}\" has no source"))
+        if r.folder.isEmpty {
+            return err(.invalid("the rule \"{r.id}\" is in no folder: Grafana wants one"))
+        }
+        // Grafana takes a rule that asks nobody, and only complains in the night.
+        if self.maybe("/api/datasources/uid/{part(s.uid)?}")? == nil {
+            return err(.invalid("the rule \"{r.id}\" asks the data source \"{s.uid}\", which is not there"))
+        }
+        let place = self.kind("rules.alerting.grafana.app", "alertrules")?
+        let spec = specOf(r, s)?
+        for _ in 0..<4 {
+            let old = self.maybe("{place}/{part(r.id)?}")?
+            var meta: [String: js.Value] = ["name": .str(r.id), "annotations": words(["grafana.app/folder": r.folder])]
+            if let o = old {
+                meta["resourceVersion"] = at(o, "metadata.resourceVersion")
+            }
+            let body = js.Value.obj(["metadata": .obj(meta), "spec": spec])
+            when if old == nil { self.put("POST", place, body) } else { self.put("PUT", "{place}/{r.id}", body) } {
+                ok(_) -> {
+                    return
+                }
+                err(e) -> {
+                    // (another rule of that title in the folder is a 409 too, and no second look helps)
+                    if e.status() != 409 || (old == nil && self.maybe("{place}/{r.id}")? == nil) {
+                        return err(e)
+                    }
+                }
+            }
+        }
+        err(.server(status: 409, reason: "the rule \"{r.id}\" is being changed all the time"))
+    }
+
+    /// Deletes a rule; whether there was one.
+    public fun deleteRule(id: String) fails GrafanaError -> Bool = self.remove("{self.kind("rules.alerting.grafana.app", "alertrules")?}/{part(id)?}")
+
+    /// Makes a contact, or gives the one of that name these ways.
+    public fun saveContact(c: Contact) fails GrafanaError {
+        if c.name.isEmpty || c.ways.isEmpty {
+            return err(.invalid("a contact needs a name and a way"))
+        }
+        let place = self.kind("notifications.alerting.grafana.app", "receivers")?
+        var ways: [js.Value] = []
+        for w in c.ways {
+            ways.append(wayOf(w)?)
+        }
+        let spec = js.Value.obj(["title": .str(c.name), "integrations": .arr(ways)])
+        for _ in 0..<4 {
+            let old = self.contact(place, c.name)?
+            let name = textAt(old ?? js.Value.null, "metadata.name")
+            let r = if let o = old {
+                self.put("PUT", "{place}/{part(name)?}", .obj(["metadata": .obj(["name": .str(name), "resourceVersion": at(o, "metadata.resourceVersion")]), "spec": spec]))
+            } else {
+                self.put("POST", place, .obj(["metadata": .obj(["name": .str("c-{hexOf(crypto.sha256(c.name.bytes()))[:20]}")]), "spec": spec]))
+            }
+            when r {
+                ok(_) -> {
+                    return
+                }
+                err(e) -> {
+                    if e.status() != 409 {
+                        return err(e)
+                    }
+                }
+            }
+        }
+        err(.server(status: 409, reason: "the contact \"{c.name}\" is being changed all the time"))
+    }
+
+    fun contact(place: String, name: String) fails GrafanaError -> js.Value? {
+        var found: js.Value? = nil
+        self.eachOf(place) {
+            if textAt(it, "spec.title") == name {
+                found = it
+            }
+            found == nil
+        }?
+        found
+    }
+
+    /// Deletes a contact that no rule names; whether there was one.
+    public fun deleteContact(name: String) fails GrafanaError -> Bool {
+        let place = self.kind("notifications.alerting.grafana.app", "receivers")?
+        let c = self.contact(place, name)? ?? return false
+        self.remove("{place}/{part(textAt(c, "metadata.name"))?}")
+    }
+
+    /// The alerts that are on now.
+    public fun firing() fails GrafanaError -> [Alert] =
+        ((self.find("/api/alertmanager/grafana/api/v2/alerts?active=true&silenced=false&inhibited=false")?).asList() ?? []).map { alertOf(it, isFiring: true) }.toList()
+}
+
+/// Reads what Grafana posts to a webhook, and refuses it if somebody else sent it.
+///
+/// @param body exactly as it came
+/// @param secret the one of the [Way]
+/// @param signature the header `X-Grafana-Alerting-Signature`
+/// @param stamp the header `X-Grafana-Alerting-Timestamp`
+/// @param oldest how many seconds old a notice may be
+public fun notice(body: [UInt8], secret: String, signature: String?, stamp: String?, oldest: Int = 300) fails GrafanaError -> Notice {
+    if secret.isEmpty {
+        return err(.invalid("there is no secret"))
+    }
+    let moment = stamp ?? ""
+    let sent = moment.parseInt().ok() ?? return err(.forged("the notice has no time"))
+    let good = hexOf(crypto.hmacSha256(secret.bytes(), "{moment}:".bytes() + body))
+    if !crypto.equal(good.bytes(), (signature ?? "").bytes()) {
+        return err(.forged("the signature of the notice is not good"))
+    }
+    let age = Int(time.now()) - sent
+    if age > oldest || age < -oldest {
+        return err(.forged("the notice is {age} seconds old"))
+    }
+    let v = js.decode[js.Value](net.text(body) ?? "").mapErr { e -> GrafanaError.answer("the notice is no JSON: {e.message()}") }?
+    Notice(isFiring: textAt(v, "status") == "firing", title: textAt(v, "title"), contact: textAt(v, "receiver"), alerts: listAt(v, "alerts").map { alertOf(it, isFiring: textAt(it, "status") == "firing") }.toList())
+}
+
+fun alertOf(v: js.Value, isFiring: Bool) -> Alert {
+    var values: [String: Double] = [:]
+    for (k, x) in at(v, "values").asMap() ?? [:] {
+        if let n = x.asDouble() {
+            values[k] = n
+        }
+    }
+    var notes = wordsAt(v, "annotations")
+    // (the list of what is on now keeps the values in a note)
+    if let t = notes.get("__values__") {
+        for (k, x) in (js.decode[js.Value](t).ok() ?? js.Value.null).asMap() ?? [:] {
+            if let n = x.asDouble() {
+                values[k] = n
+            }
+        }
+    }
+    notes = outer(notes)
+    let end = textAt(v, "endsAt")
+    Alert(isFiring: isFiring, labels: outer(wordsAt(v, "labels")), summary: notes.get("summary") ?? "", notes: notes, values: values, started: textAt(v, "startsAt"), ended: if isFiring || end.startsWith("0001-") { "" } else { end }, url: textAt(v, "generatorURL"), key: textAt(v, "fingerprint"))
+}
+
+/// Without what Grafana writes there for itself: `__alert_rule_uid__`.
+fun outer(m: [String: String]) -> [String: String] {
+    var o: [String: String] = [:]
+    for (k, v) in m {
+        if !(k.startsWith("__") && k.endsWith("__")) || k == "__name__" {
+            o[k] = v
+        }
+    }
+    o
+}
+
+fun specOf(r: Rule, s: Source) fails GrafanaError -> js.Value {
+    let (kind, limits) = when r.limit {
+        .above(a) -> ("gt", [a])
+        .below(a) -> ("lt", [a])
+        .inside(a, b) -> ("within_range", [a, b])
+        .outside(a, b) -> ("outside_range", [a, b])
+    }
+    var ask = queryJson(r.query, s, "A")?
+    ask.remove("datasource")
+    let evaluator = js.Value.obj(["type": .str(kind), "params": .arr(limits.map { js.Value.num(it) }.toList())])
+    var m: [String: js.Value] = [
+        "title": .str(r.title),
+        "trigger": words(["interval": r.every]),
+        "for": .str(r.lasting),
+        "labels": words(r.labels),
+        "annotations": words(if r.summary.isEmpty { [:] } else { ["summary": r.summary] }),
+        "paused": .bool(r.isPaused),
+        "noDataState": .str(when r.ifNothing {
+            .tell -> "NoData"
+            .bad -> "Alerting"
+            .good -> "Ok"
+            .keep -> "KeepLast"
+        }),
+        "execErrState": .str(when r.ifError {
+            .tell -> "Error"
+            .bad -> "Alerting"
+            .good -> "Ok"
+            .keep -> "KeepLast"
+        }),
+        "expressions": .obj([
+            "A": .obj(["datasourceUID": .str(s.uid), "relativeTimeRange": words(["from": r.span, "to": "0s"]), "model": .obj(ask)]),
+            "B": .obj(["model": words(["refId": "B", "type": "reduce", "expression": "A", "reducer": "last"])]),
+            "C": .obj(["source": .bool(true), "model": .obj(["refId": .str("C"), "type": .str("threshold"), "expression": .str("B"), "conditions": .arr([.obj(["evaluator": evaluator])])])])
+        ])
+    ]
+    if !r.tells.isEmpty {
+        m["notificationSettings"] = words(["type": "SimplifiedRouting", "receiver": r.tells])
+    }
+    js.Value.obj(m)
+}
+
+fun wayOf(w: Way) fails GrafanaError -> js.Value {
+    let (type, settings) = when w {
+        .mail(to) -> ("email", js.Value.obj(["addresses": .str(to.join(";"))]))
+        .webhook(url, secret) -> ("webhook", if secret.isEmpty { words(["url": url]) } else { js.Value.obj(["url": .str(url), "hmacConfig": words(["secret": secret, "timestampHeader": "X-Grafana-Alerting-Timestamp"])]) })
+        .slack(url) -> ("slack", words(["url": url]))
+        .other(type, settings) -> {
+            let v = js.decode[js.Value](settings).ok() ?? js.Value.null
+            if v.asMap() == nil {
+                return err(.invalid("the settings of a way \"{type}\" are no JSON object"))
+            }
+            (type, v)
+        }
+    }
+    js.Value.obj(["type": .str(type), "version": .str("v1"), "settings": settings])
+}
