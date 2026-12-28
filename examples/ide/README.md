@@ -90,7 +90,7 @@ the rest works.
   packages and the language, and imports each from the one module that has it. A type that several modules have is only
   told of, with their names; a module that itself imports the file is left out, as the two cannot import each other.
   While you write a name with a capital letter, such types are among what is offered, with their module, and choosing one imports it.
-- **Puts mistakes right** (Option-Return, in the line with one): imports a name that is not known, makes a `let` that changes a
+- **Puts mistakes right** (Option-Return, in the line with one): writes the arguments that a call lacks and `_` for what nothing uses, imports a name that is not known, makes a `let` that changes a
   `var`, writes the `&`, adds a branch to a `when` or `@derive(Json)` to a type, lets a function fail that uses `?`, writes the
   methods of a protocol that a type has not, the `?.` for what may be nil and the `?` that passes an error on, and takes the word that
   the compiler proposes. With several ways you choose. Each can be undone.
