@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Fixed:** a `Card` or `Column` with a `width` of its own is as tall as its contents are at that width. It was measured at the width of
+  the window, so long text ran out of it at the bottom.
 - A picture painted at its own size (as many pixels as it has, square corners, not faded) is copied as it is: a window of
   2560 × 1640 full of pictures takes 3.7 ms where it took 7.
 - **Fixed:** `themeFromAccent` keeps a quiet accent quiet. It raised the vividness of a muted colour, so a greyish green came out mint and a
