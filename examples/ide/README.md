@@ -134,6 +134,9 @@ the rest works.
 - **Has one page of settings** (Command-comma): light or dark, the theme, the size of the text, whether long lines wrap, and the
   keys of every command. Press the keys of a command to give it others: if another one has them it says which, and
   pressed again they are taken from it. Delete takes them away, and the arrow beside them brings the first ones back.
+- **Tells where the time of a program goes** (Run and Measure, Control-Option-M; on a Mac): it runs for ten seconds at most, and what
+  each function took stands beside it and in a list, those with the most work of their own first. It is the program as it always
+  runs, so a small function that the compiler put into its caller counts as part of that. Waiting is not counted.
 - **Shows a small picture of the text** beside the scroll bar, with what changed since the last commit, what was found and what is wrong:
   press it to go there, or drag the part in view. The settings turn it off; an editor that is too narrow goes without.
 - Keeps the first lines of the type and the function in view at the top while their text is scrolled; a press on one goes there. The
