@@ -160,6 +160,10 @@ the rest works.
   from where it stands, to the next stop, a panic, a pause or the end, 10,000 lines at a time. The timeline in *Debugger* and Shift-F10 go back, the
   other steps go forward again, and the code shows the values as they were then. What the line before changed is marked, and the
   clock beside a variable goes to the line that gave it its value. What was recorded can still be looked at when the program has ended.
+- **Shows what each line does, live** (Control-Option-L, *Live* above the text): the program runs again out of sight at each save, and
+  beside each line stand the values it gave (`sum = 2, 6, 12 … 72`), what a function was given, how often a line ran, and where it
+  panicked. It is for programs with a `main` that end soon: a run is ended after 10,000 lines or 5 seconds. It is off until
+  it is turned on for a file, as the program really runs, with all that it does.
 - **Themes to choose from** (Option-Command-T): its own, six more that come with it, by day and by night, and those of extensions. The whole
   IDE wears each as you move through the list; Return keeps it, and Escape brings back the one before.
 - **Draws the map of the project** (Control-Shift-K): every module as a card with its lines, coloured by folder, from `main` at the top down to
