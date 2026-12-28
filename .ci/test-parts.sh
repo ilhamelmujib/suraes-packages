@@ -3,7 +3,7 @@
 # the ones that measure time (perf_test.sur) alone afterwards. Each file has a process of its
 # own: the compiler builds every test file as a program anyway, and what one build took of
 # memory is given back before the next. Prints the sum of the tests, and everything a failed
-# file said.
+# file said. TESTS=2/3 runs the second of three parts of the files.
 set -eu
 SURAES=${SURAES:-suraes}
 PARTS=${PARTS:-4}
@@ -15,9 +15,11 @@ export logs
 one='n=$(basename "$1" .sur)
 "$SURAES" test "$1" > "$logs/$n" 2>&1 || touch "$logs/$n.failed"'
 
-count=$(ls tests/*_test.sur | wc -l)
-ls tests/*_test.sur | grep -v /perf_test | xargs -P "$PARTS" -n 1 sh -c "$one" sh
-[ ! -f tests/perf_test.sur ] || sh -c "$one" sh tests/perf_test.sur
+part=${TESTS:-1/1}
+files=$(ls tests/*_test.sur | awk -v i="${part%/*}" -v n="${part#*/}" 'NR % n == i - 1')
+count=$(echo "$files" | wc -l)
+echo "$files" | grep -v /perf_test | xargs -P "$PARTS" -n 1 sh -c "$one" sh
+! echo "$files" | grep -q /perf_test || sh -c "$one" sh tests/perf_test.sur
 
 r=0
 ran=0

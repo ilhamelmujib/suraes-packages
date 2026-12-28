@@ -69,7 +69,7 @@ check_package() {
     r=0
     (cd "$1" && "$SURAES" fmt --check) || r=1
     if [ "$(ls "$1"/tests/*_test.sur 2>/dev/null | wc -l)" -gt 12 ]; then
-        # each file builds the whole program again: several at a time
+        # each file builds the whole program again: PARTS at a time, or only a part of them (TESTS)
         (cd "$1" && sh "$ROOT/.ci/test-parts.sh") || r=1
     elif [ -d "$1/tests" ] || [ -f "$1/src/main.sur" ]; then
         (cd "$1" && "$SURAES" test) || r=1
