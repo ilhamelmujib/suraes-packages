@@ -1,0 +1,400 @@
+//! Metrics: what a program counts and measures.
+
+import std.json as js
+import std.log
+import std.task.{Atomic, RwLock}
+import std.time as clock
+import labels
+
+/// Seconds that fit most requests.
+public const SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+
+internal enum Kind {
+    counter, gauge, histogram
+}
+
+/// A number that several tasks change. It holds the bits of a `Double`.
+class Number {
+    bits: Atomic[Int] = Atomic(0)
+
+    fun get() -> Double = Double.fromBits(self.bits.load())
+
+    fun set(v: Double) {
+        self.bits.store(v.toBits())
+    }
+
+    fun add(v: Double) {
+        loop {
+            let old = self.bits.load()
+            if self.bits.compareSwap(old, (Double.fromBits(old) + v).toBits()) {
+                return
+            }
+        }
+    }
+}
+
+/// A number that only grows, until the program ends.
+public class Counter {
+    // (whole numbers are quicker to add)
+    whole: Atomic[Int] = Atomic(0)
+    let part: Number = Number()
+
+    /// Adds `n`. What is below zero, or not a number, is left out: a counter never goes back.
+    public fun add(n: Double = 1.0) {
+        if n == 1.0 {
+            self.whole.add(1)
+        } else if n > 0.0 && n < 9.0e15 && n == n.floor() {
+            self.whole.add(Int(n))
+        } else if n > 0.0 {
+            self.part.add(n)
+        }
+    }
+
+    public fun value() -> Double = Double(self.whole.load()) + self.part.get()
+}
+
+/// A number that goes up and down.
+public class Gauge {
+    let now: Number = Number()
+
+    public fun set(v: Double) {
+        self.now.set(v)
+    }
+
+    public fun add(n: Double = 1.0) {
+        self.now.add(n)
+    }
+
+    public fun subtract(n: Double = 1.0) {
+        self.now.add(-n)
+    }
+
+    /// Sets it to now, in seconds since 1970: for when something last went well.
+    public fun setToNow() {
+        self.now.set(clock.now())
+    }
+
+    /// One more while `f` runs, also when it fails.
+    public fun during[T](f: () -> T) -> T {
+        self.now.add(1.0)
+        defer {
+            self.now.add(-1.0)
+        }
+        f()
+    }
+
+    public fun value() -> Double = self.now.get()
+}
+
+/// How often values came in, by size: how long requests take, how large files are.
+public class Histogram {
+    let bounds: [Double]
+    let counts: [Atomic[Int]]
+    let total: Number = Number()
+
+    /// Takes in a value. What is not a number is left out.
+    public fun record(v: Double) {
+        if v != v {
+            return
+        }
+        // (few enough that a search from the front is quicker than halving)
+        var i = 0
+        while i < self.bounds.count && v > self.bounds[i] {
+            i += 1
+        }
+        self.counts[i].add(1)
+        self.total.add(v)
+    }
+
+    /// Runs `f` and takes in how many seconds it took, also when it fails.
+    public fun time[T](f: () -> T) -> T {
+        let t = clock.now()
+        defer {
+            self.record((clock.now() - t).max(0.0))
+        }
+        f()
+    }
+
+    /// How many values came in.
+    public fun count() -> Int = self.counts.map { it.load() }.toList().sum()
+
+    /// All values together.
+    public fun sum() -> Double = self.total.get()
+
+    /// How many values each bound holds that no smaller one does; the last is for those above all bounds.
+    internal fun shares() -> [Int] = self.counts.map { it.load() }.toList()
+}
+
+fun made(bounds: [Double]) -> Histogram = Histogram(bounds: bounds, counts: (0..=bounds.count).map { _ -> Atomic(0) }.toList())
+
+/// A series: its labels in order, and what holds its number.
+internal struct Row {
+    internal labels: [(String, String)]
+    internal cell: Cell
+    /// Since when it counts, in seconds since 1970.
+    internal since: Double
+    /// The labels as they stand in the text, and those of each size of a histogram. They are asked for again and again, and stay the same.
+    internal text: String
+    internal sizes: [String]
+}
+
+internal enum Cell {
+    counter(Counter)
+    gauge(Gauge)
+    histogram(Histogram)
+    asked(() -> Double)
+
+    fun kind() -> Kind = when self {
+        .counter(_) -> .counter
+        .histogram(_) -> .histogram
+        _ -> .gauge
+    }
+}
+
+/// All series of one name.
+internal class Family {
+    internal let name: String
+    internal let help: String
+    internal let kind: Kind
+    internal let bounds: [Double]
+    /// The names of its labels.
+    internal let labels: [String]
+    /// The most series; the values of those that come after them go into one for all.
+    internal let most: Int
+    internal let rows: RwLock[[String: Row]] = RwLock([:])
+    /// How many values went into the one for all.
+    internal let over: Atomic[Int] = Atomic(0)
+
+    fun fresh(own: [(String, String)]) -> Row {
+        let cell: Cell = when self.kind {
+            .counter -> .counter(Counter())
+            .gauge -> .gauge(Gauge())
+            .histogram -> .histogram(made(self.bounds))
+        }
+        let sizes = if self.kind != .histogram { [] } else { (0..=self.bounds.count).map { i -> labels.braces([..own, ("le", if i < self.bounds.count { labels.number(self.bounds[i]) } else { "+Inf" })]) }.toList() }
+        Row(labels: own, cell: cell, since: clock.now(), text: labels.braces(own), sizes: sizes)
+    }
+
+    /// The series with these labels, which is made when it is new; and whether it is the one for all.
+    internal fun row(labels: [(String, String)]) -> (Row, Bool) {
+        let key = js.encode(labels.map { it.1 }.toList())
+        let found: Row? = self.rows.write { inout m ->
+            if let r = m.get(key) {
+                return r
+            }
+            if m.count >= self.most && !labels.isEmpty {
+                return nil
+            }
+            let r = self.fresh(labels)
+            m[key] = r
+            r
+        }
+        if let r = found {
+            return (r, false)
+        }
+        if self.over.add(1) == 0 {
+            log.warn().str("metric", self.name).int("most", self.most).msg("prometheus: too many series of one metric; new ones are counted together, with the labels \"other\"")
+        }
+        let all = labels.map { l -> (l.0, "other") }.toList()
+        let rest = js.encode(all.map { it.1 }.toList())
+        let r: Row = self.rows.write { inout m ->
+            if let r = m.get(rest) {
+                return r
+            }
+            let r = self.fresh(all)
+            m[rest] = r
+            r
+        }
+        (r, true)
+    }
+
+    internal fun remove(labels: [(String, String)]) {
+        let key = js.encode(labels.map { it.1 }.toList())
+        self.rows.write { inout m ->
+            let _ = m.remove(key)
+        }
+    }
+
+    internal fun all() -> [Row] = self.rows.read { m -> m.values().toList() }
+}
+
+/// The metrics of a program. There is one for all, which [counter] and the others use; make one of your own for a test, or a job that sends only its own.
+public class Registry {
+    let families: RwLock[[Family]] = RwLock([])
+
+    /// A metric. One that is there already is given again, so that several places can name the same.
+    internal fun family(name: String, help: String, kind: Kind, labels: [String], bounds: [Double] = [], most: Int = 1) -> Family {
+        if !isName(name) || name.startsWith("__") {
+            panic("prometheus: \"{name}\" is no name for a metric: letters, digits and _, and no digit at the front")
+        }
+        for l in labels {
+            if !isName(l) || l.contains(":") || l.startsWith("__") || (l == "le" && kind == .histogram) {
+                panic("prometheus: \"{l}\" is no name for a label of {name}")
+            }
+        }
+        for i in 0..<bounds.count {
+            if bounds[i] != bounds[i] || (i > 0 && bounds[i] <= bounds[i - 1]) {
+                panic("prometheus: the bounds of {name} must grow")
+            }
+        }
+        self.families.write { inout all ->
+            for f in all {
+                if f.name == name {
+                    if f.kind != kind || f.labels != labels || f.bounds != bounds {
+                        panic("prometheus: there is another metric with the name {name}")
+                    }
+                    return f
+                }
+            }
+            let f = Family(name: name, help: help, kind: kind, bounds: bounds, labels: labels, most: most)
+            all.append(f)
+            f
+        }
+    }
+
+    /// A number that grows. By custom its name ends with `_total`.
+    public fun counter(name: String, help: String) -> Counter = if let .counter(c) = self.family(name, help, .counter, []).row([]).0.cell { c } else { Counter() }
+
+    /// A number that goes up and down.
+    public fun gauge(name: String, help: String) -> Gauge = if let .gauge(g) = self.family(name, help, .gauge, []).row([]).0.cell { g } else { Gauge() }
+
+    /// A number that `read` gives whenever Prometheus asks: how long a queue is, how much is free.
+    public fun watch(name: String, help: String, read: () -> Double) {
+        let f = self.family(name, help, .gauge, [])
+        f.rows.write { inout m ->
+            m["[]"] = Row(labels: [], cell: .asked(read), since: clock.now(), text: "", sizes: [])
+        }
+    }
+
+    /// How often values came in, by size.
+    ///
+    /// @param bounds the sizes, growing. Without them, seconds from 5 ms to 10 s
+    public fun histogram(name: String, help: String, bounds: [Double] = SECONDS) -> Histogram = if let .histogram(h) = self.family(name, help, .histogram, [], finite(bounds)).row([]).0.cell { h } else { made(finite(bounds)) }
+
+    /// Counters with labels, which are the fields of a struct.
+    ///
+    /// @param most the most series; the values of those that come after them are counted together, with the labels `other`
+    public fun counters[L: Json + Hashable](name: String, help: String, most: Int = 2000) -> Counters[L] = Counters(series: Series(family: self.family(name, help, .counter, labels.names[L](name), [], most)))
+
+    /// Gauges with labels, which are the fields of a struct.
+    public fun gauges[L: Json + Hashable](name: String, help: String, most: Int = 2000) -> Gauges[L] = Gauges(series: Series(family: self.family(name, help, .gauge, labels.names[L](name), [], most)))
+
+    /// Histograms with labels, which are the fields of a struct.
+    public fun histograms[L: Json + Hashable](name: String, help: String, bounds: [Double] = SECONDS, most: Int = 500) -> Histograms[L] = Histograms(series: Series(family: self.family(name, help, .histogram, labels.names[L](name), finite(bounds), most)))
+
+    internal fun all() -> [Family] = self.families.read { it.toList() }
+}
+
+/// (the bound without end is always there)
+fun finite(bounds: [Double]) -> [Double] = bounds.filter { it - it == 0.0 }.toList()
+
+fun isName(s: String) -> Bool {
+    let b = s.bytes()
+    !b.isEmpty && !(b[0] >= 48 && b[0] <= 57) && b.all { (it >= 97 && it <= 122) || (it >= 65 && it <= 90) || (it >= 48 && it <= 57) || it == 95 || it == 58 }
+}
+
+/// The series of a metric by their labels.
+class Series[L: Json + Hashable] {
+    let family: Family
+    known: RwLock[[L: Cell]] = RwLock([:])
+
+    fun at(l: L) -> Cell {
+        let c: Cell? = self.known.read { m -> m.get(l) }
+        if let c = c {
+            return c
+        }
+        let (r, isRest) = self.family.row(labels.of(l))
+        if !isRest {
+            self.known.write { inout m ->
+                m[l] = r.cell
+            }
+        }
+        r.cell
+    }
+
+    fun remove(l: L) {
+        self.known.write { inout m ->
+            let _ = m.remove(l)
+        }
+        self.family.remove(labels.of(l))
+    }
+}
+
+/// Counters, one for each set of labels.
+public class Counters[L: Json + Hashable] {
+    let series: Series[L]
+
+    /// The counter with these labels. Where it is added to very often, keep it.
+    public fun at(labels: L) -> Counter = if let .counter(c) = self.series.at(labels) { c } else { Counter() }
+
+    public fun add(labels: L, n: Double = 1.0) {
+        let isDone = self.series.known.read { m ->
+            if let .counter(c) = m.get(labels) {
+                c.add(n)
+                return true
+            }
+            false
+        }
+        if !isDone {
+            self.at(labels).add(n)
+        }
+    }
+
+    /// Forgets a series, whose thing is no more.
+    public fun remove(labels: L) {
+        self.series.remove(labels)
+    }
+}
+
+/// Gauges, one for each set of labels.
+public class Gauges[L: Json + Hashable] {
+    let series: Series[L]
+
+    public fun at(labels: L) -> Gauge = if let .gauge(g) = self.series.at(labels) { g } else { Gauge() }
+
+    public fun set(labels: L, v: Double) {
+        self.at(labels).set(v)
+    }
+
+    public fun add(labels: L, n: Double = 1.0) {
+        self.at(labels).add(n)
+    }
+
+    /// Forgets a series, whose thing is no more.
+    public fun remove(labels: L) {
+        self.series.remove(labels)
+    }
+}
+
+/// Histograms, one for each set of labels.
+public class Histograms[L: Json + Hashable] {
+    let series: Series[L]
+
+    public fun at(labels: L) -> Histogram = if let .histogram(h) = self.series.at(labels) { h } else { made([]) }
+
+    public fun record(labels: L, v: Double) {
+        let isDone = self.series.known.read { m ->
+            if let .histogram(h) = m.get(labels) {
+                h.record(v)
+                return true
+            }
+            false
+        }
+        if !isDone {
+            self.at(labels).record(v)
+        }
+    }
+
+    /// Runs `f` and takes in how many seconds it took, also when it fails.
+    public fun time[T](labels: L, f: () -> T) -> T = self.at(labels).time(f)
+
+    /// Forgets a series, whose thing is no more.
+    public fun remove(labels: L) {
+        self.series.remove(labels)
+    }
+}
+
+/// The metrics that all parts of a program share.
+static let shared: Registry = Registry()
+
+internal fun common() -> Registry = shared

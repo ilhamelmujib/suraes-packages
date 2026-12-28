@@ -1,0 +1,325 @@
+//! Asking Prometheus.
+
+import std.base64
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.log
+import std.random.{Rng}
+import std.task.{Atomic}
+import std.time
+import std.url
+import std.x509
+import errors.{PromError}
+import metrics
+import metrics.{Registry}
+import rows
+import rows.{Line, Sample}
+import send
+import send.{Point}
+
+/// Something that Prometheus asks for metrics.
+public struct Target {
+    public job: String
+    public address: String
+    public isUp: Bool
+    /// Why the last time went wrong, or nothing.
+    public error: String
+    public labels: [String: String]
+}
+
+/// A rule whose condition holds.
+public struct Alert {
+    public name: String
+    /// Whether it held long enough to tell somebody; before that it is waiting.
+    public isFiring: Bool
+    public labels: [String: String]
+    public notes: [String: String]
+    /// Since when, in seconds since 1970.
+    public since: Double
+    public value: Double
+}
+
+/// Prometheus, or what speaks as it does (Mimir, Thanos, VictoriaMetrics). Nothing is sent yet.
+///
+/// @param address without it, `PROMETHEUS_URL` or `http://localhost:9090`
+/// @param user with `password`, for one behind a password
+/// @param token for one that wants a token
+/// @param headers others that each request takes along, such as `X-Scope-OrgID`
+/// @param timeout seconds without an answer after which a request has failed
+/// @param onWarning gets what Prometheus warns about, such as an answer of which a part is missing. Without it, it goes to the log
+public fun connect(address: String = "", user: String = "", password: String = "", token: String = "", headers: [String: String] = [:], timeout: Double = 60.0, roots: [x509.Cert] = [], onWarning: ((String) -> ())? = nil) fails PromError -> Prometheus {
+    var a = if address.isEmpty { env.var("PROMETHEUS_URL") ?? "http://localhost:9090" } else { address }
+    while a.endsWith("/") {
+        a = a.removeSuffix("/")
+    }
+    if !(a.startsWith("http://") || a.startsWith("https://")) || !a.bytes().all { it > 32 && it < 127 } {
+        return err(.invalid("an address begins with http:// or https://: {a}"))
+    }
+    var h = headers
+    if !token.isEmpty {
+        h["Authorization"] = "Bearer {token}"
+    } else if !user.isEmpty {
+        h["Authorization"] = "Basic {base64.encode("{user}:{password}".bytes())}"
+    }
+    for (_, v) in h {
+        if v.contains("\n") || v.contains("\r") {
+            return err(.invalid("a header cannot have a new line"))
+        }
+    }
+    Prometheus(address: a, headers: h, web: http.Client(timeout: timeout, userAgent: "suraes-prometheus/0.1", maxRedirects: 0, maxIdlePerHost: 32, roots: roots), warn: onWarning ?? { m -> log.warn().msg("prometheus: {m}") })
+}
+
+/// A text between quotes, for a query: `up\{job=\{prom.quoted(job)}}`. Nothing in it can leave the quotes.
+public fun quoted(text: String) -> String = "\"{text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\""
+
+/// A text that stands for itself in a pattern, for `=~`: `prom.quoted(prom.plain(name) + ".*")`.
+public fun plain(text: String) -> String {
+    var out = ""
+    for c in text.chars() {
+        if "\\.+*?()|[]\{}}^$".contains("{c}") {
+            out += "\\"
+        }
+        out += "{c}"
+    }
+    out
+}
+
+/// The most points that Prometheus gives for a series at once.
+const MOST = 11000
+
+/// A connection to Prometheus. Share one by all tasks of a program.
+public class Prometheus {
+    let address: String
+    let headers: [String: String]
+    let web: http.Client
+    let warn: (String) -> ()
+
+    // ---------- asking ----------
+
+    /// What a query gives now, or at a time.
+    ///
+    /// @param at seconds since 1970
+    public fun query(promql: String, at: Double? = nil) fails PromError -> [Sample] {
+        var q = [("query", promql)]
+        if let t = at {
+            q.append(("time", "{t:.3}"))
+        }
+        rows.samples(self.ask("/api/v1/query", q, isLong: true)?)
+    }
+
+    /// The one number that a query gives, such as a sum; nil when it gives nothing.
+    public fun value(promql: String, at: Double? = nil) fails PromError -> Double? {
+        let l = self.query(promql, at)?
+        if l.count > 1 {
+            return err(.answer("the query gives {l.count} series, and not one: {promql}"))
+        }
+        l.first?.value
+    }
+
+    /// The series that a query gives, each as a struct: a field gets the label of its name, `value` the value and `at` the time.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Load {
+    ///     route: String
+    ///     status: Int
+    ///     value: Double
+    /// }
+    ///
+    /// let busy: [Load] = p.rows("sum by (route, status) (rate(http_requests_total[5m]))")?
+    /// ```
+    ///
+    /// A label that is not there needs a field that can be nil or has a value of its own. A value that is not a number needs `value: Double?`.
+    public fun rows[T: Json](promql: String, at: Double? = nil) fails PromError -> [T] {
+        let kinds = rows.kinds[T]()?
+        var out: [T] = []
+        for s in self.query(promql, at)? {
+            out.append(rows.read(s.labels, s.at, s.value, kinds)?)
+        }
+        out
+    }
+
+    /// What a query gives over a time. Prometheus gives at most 11,000 points of a series at once; for more it is asked several times.
+    ///
+    /// @param from seconds since 1970
+    /// @param step seconds between two points
+    /// @param to without it, now
+    public fun lines(promql: String, from: Double, step: Double, to: Double? = nil) fails PromError -> [Line] {
+        let to = to ?? time.now()
+        // (whole milliseconds, so that no point is asked for twice or left out)
+        let (a, b, s) = (Int((from * 1000.0).round()), Int((to * 1000.0).round()), Int((step * 1000.0).round()))
+        if s < 1 || b < a {
+            return err(.invalid("from {from} to {to} in steps of {step} seconds is no time"))
+        }
+        var out: [Line] = []
+        var known: [String: Int] = [:]
+        var at = a
+        while at <= b {
+            let end = b.min(at + s * (MOST - 1))
+            let v = self.ask("/api/v1/query_range", [("query", promql), ("start", ms(at)), ("end", ms(end)), ("step", ms(s))], isLong: true)?
+            for l in rows.lines(v)? {
+                let key = l.labels.map { (k, v) -> "{js.encode(k)}{js.encode(v)}" }.toList().sorted().join("")
+                if let i = known.get(key) {
+                    out[i].points.addAll(l.points)
+                } else {
+                    known[key] = out.count
+                    out.append(l)
+                }
+            }
+            at = end + s
+        }
+        out
+    }
+
+    // ---------- what there is ----------
+
+    /// The names of all metrics.
+    public fun names() fails PromError -> [String] = self.values("__name__")
+
+    /// The values that a label has.
+    ///
+    /// @param of only in series that this fits: `http_requests_total`, `\{job="shop"}`
+    public fun values(label: String, of: String = "") fails PromError -> [String] {
+        var out: [String] = []
+        for x in (self.ask("/api/v1/label/{url.percentEncode(label)}/values", if of.isEmpty { [] } else { [("match[]", of)] })?).asList() ?? [] {
+            out.append(x.asStr() ?? "")
+        }
+        out
+    }
+
+    /// What Prometheus asks for metrics, and how that went.
+    public fun targets() fails PromError -> [Target] {
+        var out: [Target] = []
+        for t in (self.ask("/api/v1/targets", [("state", "active")])?).get("activeTargets")?.asList() ?? [] {
+            let l = rows.texts(t.get("labels"))
+            out.append(Target(job: l.get("job") ?? "", address: t.get("scrapeUrl")?.asStr() ?? "", isUp: t.get("health")?.asStr() == "up", error: t.get("lastError")?.asStr() ?? "", labels: l))
+        }
+        out
+    }
+
+    /// The alerts that wait or fire.
+    public fun alerts() fails PromError -> [Alert] {
+        var out: [Alert] = []
+        for x in (self.ask("/api/v1/alerts", [])?).get("alerts")?.asList() ?? [] {
+            let l = rows.texts(x.get("labels"))
+            let since = x.get("activeAt")?.asStr() ?? ""
+            out.append(Alert(name: l.get("alertname") ?? "", isFiring: x.get("state")?.asStr() == "firing", labels: l, notes: rows.texts(x.get("annotations")), since: rows.moment(since), value: rows.number(x.get("value")?.asStr() ?? "")))
+        }
+        out
+    }
+
+    // ---------- sending ----------
+
+    /// Sends the metrics of this program: for a job that is over before Prometheus would ask for them. Prometheus has to run with `--web.enable-remote-write-receiver`.
+    ///
+    /// When an answer gets lost they are sent again, which does no harm: Prometheus takes the same point of a series twice.
+    ///
+    /// @param job which job this is; it becomes the label `job`
+    /// @param labels others for each series, such as `instance`
+    /// @param of the metrics; without it, the ones that all parts of the program share
+    public fun push(job: String, labels: [String: String] = [:], of: Registry? = nil) fails PromError {
+        var all = labels
+        all["job"] = job
+        self.send(send.points(of ?? metrics.common(), all, time.now()))
+    }
+
+    /// Sends points of your own, such as those of another system. The times of a series have to grow, and may not lie far back.
+    ///
+    /// When an answer gets lost they are sent again. If Prometheus then finds some of them there already, the error is `.unsure`.
+    public fun send(points: [Point]) fails PromError {
+        send.check(points)?
+        var from = 0
+        while from < points.count {
+            let to = points.count.min(from + 5000)
+            self.put(points[from:to].toList())?
+            from = to
+        }
+    }
+
+    fun put(points: [Point]) fails PromError {
+        let lost = Atomic(false)
+        let r = self.exchange("POST", "/api/v1/write", send.second(points), send.SECOND, { lost.store(true) })
+        // one that knows only the first form refuses the second, or takes it for nothing and does not say what it wrote
+        let isOld = when r {
+            ok(r) -> r.status != 202 && r.headers.get("x-prometheus-remote-write-samples-written") == nil
+            err(.refused(415, _, _)) -> true
+            err(.refused(400, _, m)) if m.contains("proto") || m.contains("nmarshal") -> true
+            err(.refused(_, _, m)) if lost.load() && (m.contains("out of order") || m.contains("duplicate")) -> return err(.unsure("the answer got lost, and sent again: {m}"))
+            err(e) -> return err(e)
+        }
+        if isOld {
+            self.exchange("POST", "/api/v1/write", send.first(points), send.FIRST)?
+        } else {
+            r?
+        }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.web.closeIdle()
+    }
+
+    // ---------- the line ----------
+
+    /// The `data` of an answer.
+    fun ask(path: String, q: [(String, String)], isLong: Bool = false) fails PromError -> js.Value {
+        let r = if isLong {
+            // (a long query does not fit in an address)
+            self.exchange("POST", path, url.encodeQuery(q).bytes(), ["Content-Type": "application/x-www-form-urlencoded"])?
+        } else {
+            self.exchange("GET", if q.isEmpty { path } else { "{path}?{url.encodeQuery(q)}" }, [], [:])?
+        }
+        let v = js.decode[js.Value](r.text().ok() ?? "").mapErr { _ -> PromError.answer("the answer is no JSON; is {self.address} Prometheus?") }?
+        for w in v.get("warnings")?.asList() ?? [] {
+            self.warn(w.asStr() ?? "")
+        }
+        v.get("data") ?? return err(.answer("the answer has no data"))
+    }
+
+    /// Asks, up to five times: nothing here does harm twice.
+    fun exchange(method: String, path: String, data: [UInt8], more: [String: String], onLost: () -> () = { () }) fails PromError -> http.Response {
+        var h = self.headers
+        for (k, v) in more {
+            h[k] = v
+        }
+        var chance = Rng()
+        var tried = 0
+        loop {
+            tried += 1
+            var wait = 0.1 * Double(1 << tried) * (0.5 + chance.next())
+            let e: PromError = when self.web.send(method, "{self.address}{path}", body: http.Body(data: data, contentType: h.get("Content-Type") ?? ""), headers: h) {
+                ok(r) if r.isSuccess() -> return r
+                ok(r) -> {
+                    wait = wait.max(((r.headers.get("retry-after") ?? "").parseDouble().ok() ?? 0.0).min(30.0))
+                    refused(r)
+                }
+                err(e) -> .connect(e.message())
+            }
+            let mayPass = when e {
+                .connect(_) -> true
+                .refused(status, kind, _) -> status == 429 || status == 502 || status == 504 || (status == 500 && kind.isEmpty) || (status == 503 && kind != "timeout" && kind != "canceled")
+                _ -> false
+            }
+            if !mayPass || tried >= 5 {
+                return err(e)
+            }
+            if e.isSilent() {
+                onLost()
+            }
+            time.sleep(wait)
+        }
+    }
+}
+
+fun ms(t: Int) -> String = "{t / 1000}.{t % 1000:03}"
+
+fun refused(r: http.Response) -> PromError {
+    let text = r.text().ok() ?? ""
+    if let v = js.decode[js.Value](text).ok() {
+        if let m = v.get("error")?.asStr() {
+            return .refused(status: r.status, kind: v.get("errorType")?.asStr() ?? "", message: m)
+        }
+    }
+    .refused(status: r.status, kind: "", message: if text.trim().isEmpty { "refused" } else { text.trim()[:300.min(text.trim().count)] })
+}
