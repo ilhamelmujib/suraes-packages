@@ -1,0 +1,292 @@
+//! A worker: the program that has the functions.
+
+import std.json as js
+import std.log
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import access.{Access}
+import activity
+import activity.{Activity}
+import errors.{TemporalError}
+import run
+import run.{Made, Run}
+import wire
+import wire.{Msg, Part, failure, pack, unpack}
+import workflow
+import workflow.{Workflow}
+
+/// How long the server keeps a question for work open, and some time more.
+const POLL = 75.0
+
+/// Does the work of a queue: the workflows and activities whose functions it was given. Several may do the work of one queue.
+public class Worker {
+    let access: Access
+    /// For the questions for work, so that they can be ended.
+    let line: Access
+    public let queue: String
+    /// How many activities run at the same time.
+    let tasks: Int
+    let workflows: Mutex[[String: Made]] = Mutex([:])
+    let activities: Mutex[[String: (Activity, [UInt8]) fails -> [UInt8]]] = Mutex([:])
+    let running: Mutex[[Int: Activity]] = Mutex([:])
+    let numbers: Atomic[Int] = Atomic(0)
+    /// How many activities were taken and are not answered yet.
+    let busy: Atomic[Int] = Atomic(0)
+    let isStopping: Atomic[Bool] = Atomic(false)
+    /// Told to activities when the time to end is near.
+    let isClosing: Atomic[Bool] = Atomic(false)
+
+    /// Gives it the function of a workflow.
+    ///
+    /// @param f gets the workflow and its input; what it returns is the result. An error ends the workflow as failed. A panic does not: the task is tried again, until a
+    ///   repaired program does it
+    public fun workflow[I: Json, O: Json](name: String, f: (Workflow, I) fails -> O) {
+        self.workflows.with { inout m ->
+            m[name] = Made(run: { r: Run ->
+                let input: I = when unpack[I](r.input, "the input of {r.name}") {
+                    ok(x) -> x
+                    err(e) -> {
+                        r.breaks(e.message())
+                        return no(e)?
+                    }
+                }
+                pack(f(workflow.on(r), input)?)
+            })
+        }
+    }
+
+    /// Gives it the function of an activity: the one that touches the world. It may run twice, when a program ends before it could say that it was done; `key` helps then.
+    public fun activity[I: Json, O: Json](name: String, f: (Activity, I) fails -> O) {
+        self.activities.with { inout m ->
+            m[name] = { a: Activity, data: [UInt8] ->
+                let input: I = when unpack[I](data, "the input of {name}") {
+                    ok(x) -> x
+                    err(e) -> return a.giveUp(e.message(), type: "Shape")
+                }
+                pack(f(a, input)?)
+            }
+        }
+    }
+
+    /// Works until `stop`.
+    public fun run() fails TemporalError {
+        // is the server there, and are we let in?
+        self.access.call("DescribeNamespace", [.text(1, self.access.namespace)], tries: 5)?
+        let slots: Channel[Bool] = Channel(capacity: self.tasks)
+        let hasFlows = self.workflows.with { !it.isEmpty }
+        let hasSteps = self.activities.with { !it.isEmpty }
+        scope {
+            if hasFlows {
+                for _ in 0..<8 {
+                    spawn self.poll("PollWorkflowTaskQueue", self.play)
+                }
+            }
+            if hasSteps {
+                for _ in 0..<self.tasks.min(4) {
+                    spawn {
+                        loop {
+                            // only when there is room, so that others get what we could not begin
+                            slots.send(true)
+                            let got = self.ask("PollActivityTaskQueue")
+                            if let m = got {
+                                self.busy.add(1)
+                                task.spawnDetached {
+                                    defer {
+                                        self.busy.add(-1)
+                                        slots.receive()
+                                    }
+                                    self.act(m)
+                                }
+                            } else {
+                                slots.receive()
+                                if self.isStopping.load() {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            spawn {
+                while !self.isStopping.load() || self.busy.load() > 0 {
+                    // (soon seen when it is to end)
+                    for _ in 0..<10 {
+                        if !self.isStopping.load() || self.busy.load() > 0 {
+                            time.sleep(0.1)
+                        }
+                    }
+                    for (_, a) in self.running.get() {
+                        a.beat()
+                    }
+                }
+            }
+        }
+        ok(())
+    }
+
+    /// Asks for no more work, and lets what runs come to its end.
+    ///
+    /// @param grace seconds after which activities are told to stop
+    public fun stop(grace: Double = 10.0) {
+        if !self.isStopping.compareSwap(false, true) {
+            return
+        }
+        self.line.close()
+        let (busy, isClosing) = (self.busy, self.isClosing)
+        task.spawnDetached {
+            let end = time.now() + grace
+            while time.now() < end && busy.load() > 0 {
+                time.sleep(0.05)
+            }
+            isClosing.store(true)
+        }
+    }
+
+    /// Asks for work once; nil when there was none.
+    fun ask(method: String) -> Msg? {
+        if self.isStopping.load() {
+            return nil
+        }
+        when self.line.call(method, [.text(1, self.access.namespace), .sub(2, [.text(1, self.queue)]), .text(3, self.access.identity)], timeout: POLL, tries: 1) {
+            ok(m) if m.has(1) -> m
+            ok(_) -> nil
+            err(e) -> {
+                if !self.isStopping.load() {
+                    log.warn().str("queue", self.queue).str("error", e.message()).msg("temporal: no work could be asked for")
+                    time.sleep(1.0)
+                }
+                nil
+            }
+        }
+    }
+
+    fun poll(method: String, f: (Msg) -> ()) {
+        while !self.isStopping.load() {
+            if let m = self.ask(method) {
+                f(m)
+            }
+        }
+    }
+
+    // ---------- workflows ----------
+
+    /// The whole history of a task.
+    fun history(m: Msg) fails TemporalError -> [Msg] {
+        var events = m.sub(8).all(1)
+        var next = m.data(9)
+        while !next.isEmpty {
+            let r = self.access.call("GetWorkflowExecutionHistory", [.text(1, self.access.namespace), .sub(2, [.text(1, m.sub(2).text(1)), .text(2, m.sub(2).text(2))]), .data(4, next)])?
+            events.addAll(r.sub(1).all(1))
+            next = r.data(3)
+        }
+        events
+    }
+
+    fun play(m: Msg) {
+        let token = m.data(1)
+        let name = m.sub(3).text(1)
+        let events = when self.history(m) {
+            ok(l) -> l
+            // the server gives the task again
+            err(_) -> return
+        }
+        let isQuestion = m.has(10)
+        var p = run.Played()
+        let made = self.workflows.with { it.get(name) }
+        if let f = made {
+            let r = run.make(m.sub(2).text(1), m.sub(2).text(2), name, self.queue, self.access.namespace, (events.first ?? Msg()).inner().data(6))
+            p = run.play(r, f, events, isQuestion)
+        } else {
+            p.broken = "no worker of the queue {self.queue} knows the workflow {name}: give it one with worker.workflow(\"{name}\", …)"
+        }
+        if isQuestion {
+            self.send("RespondQueryTaskCompleted", answered(m.sub(10), p, 2, 3, 4) + [.data(1, token), .text(6, self.access.namespace)], name)
+            return
+        }
+        if !p.broken.isEmpty {
+            log.error().str("workflow", name).str("id", m.sub(2).text(1)).str("error", p.broken).msg("temporal: a workflow cannot go on")
+            // (it comes back at once: not too often)
+            time.sleep((Double(m.int(6) - 1) * 0.5).min(5.0))
+            self.send("RespondWorkflowTaskFailed", [.data(1, token), .int(2, 14), .sub(3, failure(p.broken)), .text(4, self.access.identity), .text(6, self.access.namespace)], name)
+            return
+        }
+        var parts: [Part] = [.data(1, token), .text(3, self.access.identity), .text(9, self.access.namespace)]
+        for o in p.orders {
+            parts.append(.sub(2, o))
+        }
+        for (id, q) in m.map(14) {
+            parts.append(.sub(8, [.text(1, id), .sub(2, answered(q, p, 1, 2, 3))]))
+        }
+        self.send("RespondWorkflowTaskCompleted", parts, name)
+    }
+
+    /// Sends what came of a task. When the server does not want it any more, or something came in between, it gives the task again by itself.
+    fun send(method: String, parts: [Part], about: String) {
+        if let err(e) = self.access.call(method, parts, timeout: 10.0, tries: 6) {
+            if !e.isMissing() && !e.message().contains("UnhandledCommand") {
+                log.warn().str("about", about).str("error", e.message()).msg("temporal: a result was not taken")
+            }
+        }
+    }
+
+    // ---------- activities ----------
+
+    fun act(m: Msg) {
+        let a = activity.from(m, self.access, self.isClosing)
+        let number = self.numbers.add(1)
+        self.running.with { inout l -> l[number] = a }
+        defer {
+            self.running.with { inout l -> l.remove(number) }
+        }
+        let common: [Part] = [.data(1, a.token), .text(3, self.access.identity), .text(4, self.access.namespace)]
+        let f = self.activities.with { it.get(a.name) }
+        if f == nil {
+            let why = "no worker of the queue {self.queue} knows the activity {a.name}: give it one with worker.activity(\"{a.name}\", …)"
+            log.error().str("error", why).msg("temporal: an activity cannot run")
+            self.send("RespondActivityTaskFailed", common + [.sub(2, failure(why, type: "NotFound"))], a.name)
+            return
+        }
+        // in a task of its own: a panic is an error of this try
+        let input = m.data(8)
+        let done: Mutex[Result[[UInt8], String]?] = Mutex(nil)
+        let t = task.spawnDetached {
+            if let g = f {
+                let r = g(a, input).mapErr { e -> e.message() }
+                done.with { inout d -> d = r }
+            }
+        }
+        if let err(e) = t.joinResult() {
+            done.with { inout d -> d = err("a panic: {e.message()}") }
+        }
+        when done.get() ?? err("it ended without a result") {
+            ok(data) -> self.send("RespondActivityTaskCompleted", common + [.data(2, data)], a.name)
+            err(why) -> {
+                if a.isUnwanted.load() {
+                    self.send("RespondActivityTaskCanceled", common, a.name)
+                    return
+                }
+                let (message, type) = a.final.get() ?? (why, "")
+                self.send("RespondActivityTaskFailed", common + [.sub(2, failure(message, type: type, isFinal: a.final.get() != nil)), .data(5, a.noteNow())], a.name)
+            }
+        }
+    }
+}
+
+/// The answer to a question: with the fields for how it went, the value, and why not.
+fun answered(q: Msg, p: run.Played, how: Int, value: Int, why: Int) -> [Part] {
+    let name = q.text(1)
+    if name == "__stack_trace" {
+        let s = if !p.broken.isEmpty { p.broken } else if p.waiting.isEmpty { "it ended" } else { "it waits for {p.waiting}" }
+        return [.int(how, 1), .data(value, pack(s))]
+    }
+    if let v = p.shown.get(name) {
+        return [.int(how, 1), .data(value, v)]
+    }
+    let known = p.shown.keys().toList().sorted().join(", ")
+    [.int(how, 2), .text(why, if !p.broken.isEmpty { p.broken } else { "the workflow shows no \"{name}\"{if known.isEmpty { "" } else { ", only {known}" }}" })]
+}
+
+fun no(e: TemporalError) fails TemporalError -> [UInt8] = err(e)
+
+internal fun make(access: Access, queue: String, tasks: Int) -> Worker = Worker(access: access, line: access.again(), queue: queue, tasks: tasks.max(1))

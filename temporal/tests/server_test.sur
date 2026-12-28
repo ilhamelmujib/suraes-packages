@@ -1,0 +1,349 @@
+//! Against a server: `temporal server start-dev`, and `TEMPORAL_TEST=localhost:7233`.
+
+import std.env
+import std.json as js
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import std.uuid
+import activity.{Activity}
+import client
+import client.{Temporal}
+import errors.{TemporalError}
+import worker.{Worker}
+import workflow.{Tries, Workflow}
+
+struct Order: Json {
+    number: Int
+    email: String = ""
+}
+
+fun server() -> Temporal? = if let a = env.var("TEMPORAL_TEST") { client.connect(a).ok() }
+
+fun some() -> String = uuid.v4().simple()[0:8]
+
+/// Runs a worker while `f` runs.
+fun with(t: Temporal, queue: String, give: (Worker) -> (), f: () fails -> ()) fails Error {
+    let w = t.worker(queue)
+    give(w)
+    let job = task.spawnDetached { w.run() }
+    let r = f()
+    w.stop()
+    job.join()?
+    r
+}
+
+/// Activities, one after the other and at the same time.
+@test
+fun activitiesOneAfterTheOtherAndAtTheSameTime() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    with(t, q, { w ->
+        w.workflow("order") { f: Workflow, o: Order ->
+            let paid: String = f.run("charge", o)?
+            let a = f.begin[Int, Int]("double", 4, key: "a")?
+            let b = f.begin[Int, Int]("double", 5, key: "b")?
+            "{paid} {a.get()? + b.get()?}"
+        }
+        w.activity("charge") { a: Activity, o: Order -> "paid {o.number}, try {a.attempt}" }
+        w.activity("double") { a: Activity, n: Int -> n * 2 }
+    }) {
+        let id = "order-{some()}"
+        let h = t.start("order", id, Order(number: 7), q)?
+        assert(h.isNew)
+        let r: String = h.result(timeout: 20.0)?
+        assert(r == "paid 7, try 1 18", r)
+        assert(h.status()? == .completed)
+        // from another program
+        let again: String = t.handle(id).result(timeout: 5.0)?
+        assert(again == r)
+    }.unwrap()
+}
+
+/// An activity that fails is tried again, one that gives up is not.
+@test
+fun anActivityThatFailsIsTriedAgainOneThatGivesUpIsNot() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    let calls: Atomic[Int] = Atomic(0)
+    let keys: Mutex[[String]] = Mutex([])
+    with(t, q, { w ->
+        w.workflow("w") { f: Workflow, name: String -> f.run[Int, Int](name, 1, tries: Tries(pause: 0.1, most: 5))? }
+        w.activity("shaky") { a: Activity, n: Int ->
+            keys.with { inout l -> l.append(a.key) }
+            if let x = a.noted[Int]()? {
+                assert(x == a.attempt - 1)
+            }
+            a.note(a.attempt)
+            if a.attempt < 3 {
+                return err(Error.msg("not yet"))
+            }
+            a.attempt
+        }
+        w.activity("never") { a: Activity, n: Int ->
+            calls.add(1)
+            a.giveUp[Int]("no money", type: "CardDeclined")
+        }
+        w.activity("weak") { a: Activity, n: Int ->
+            calls.add(1)
+            let none: [Int] = []
+            none[n]
+        }
+    }) {
+        let a: Int = t.run("w", "w-{some()}", "shaky", q)?
+        assert(a == 3)
+        let l = keys.get()
+        assert(l.count == 3 && l[0] == l[2])
+        let r: Int fails TemporalError = t.run("w", "w-{some()}", "never", q)
+        assert(calls.load() == 1)
+        assert(r.err().unwrap().message().contains("no money"), r.err().unwrap().message())
+        // a panic is an error of one try
+        let p: Int fails TemporalError = t.run("w", "w-{some()}", "weak", q)
+        assert(calls.load() == 6)
+        assert(p.err().unwrap().message().contains("a panic"), p.err().unwrap().message())
+    }.unwrap()
+}
+
+/// Signals, questions and time.
+@test
+fun signalsQuestionsAndTime() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    with(t, q, { w ->
+        w.workflow("cart") { f: Workflow, start: Int ->
+            var sum = start
+            f.show("sum", sum)
+            loop {
+                let n: Int? = f.wait("add", timeout: 3.0)?
+                sum += n ?? break
+                f.show("sum", sum)
+            }
+            let before = f.now()
+            f.sleep(1.0)?
+            assert(f.now() - before >= 0.99)
+            sum
+        }
+    }) {
+        let h = t.startWith("cart", "cart-{some()}", 1, q, "add", 10)?
+        h.signal("add", 100)?
+        h.signal("add", 1000)?
+        time.sleep(0.5)
+        let s: Int = h.ask("sum")?
+        assert(s == 1111, "{s}")
+        let no: Int fails TemporalError = h.ask("other")
+        assert(no.err().unwrap().message().contains("only sum"), no.err().unwrap().message())
+        let why: String = h.ask("__stack_trace")?
+        assert(why.contains("signal add"), why)
+        let r: Int = h.result(timeout: 20.0)?
+        assert(r == 1111)
+        let after: Int = h.ask("sum")?
+        assert(after == 1111)
+    }.unwrap()
+}
+
+/// A cancelled workflow tidies up.
+@test
+fun aCancelledWorkflowTidiesUp() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    let undone: Atomic[Int] = Atomic(0)
+    let stopped: Atomic[Int] = Atomic(0)
+    with(t, q, { w ->
+        w.workflow("trip") { f: Workflow, n: Int ->
+            let r: Int fails TemporalError = f.run("long", n)
+            if r.isErr() {
+                f.shielded { f.run[Int, Int]("undo", n)? }?
+                return r?
+            }
+            0
+        }
+        w.activity("long") { a: Activity, n: Int ->
+            while !a.isStopped() {
+                time.sleep(0.1)
+                a.note(1)
+            }
+            stopped.add(1)
+            err(Error.msg("stopped"))
+        }
+        w.activity("undo") { a: Activity, n: Int -> undone.add(1) }
+    }) {
+        let h = t.start("trip", "trip-{some()}", 1, q)?
+        time.sleep(1.0)
+        h.cancel()?
+        let r: Int fails TemporalError = h.result(timeout: 20.0)
+        assert(r.err().unwrap().message() == TemporalError.cancelled.message(), r.err().unwrap().message())
+        assert(h.status()? == .cancelled)
+        assert(undone.load() == 1)
+        time.sleep(5.0)
+        assert(stopped.load() == 1)
+        let l = t.start("trip", "trip-{some()}", 1, q)?
+        l.terminate("enough")?
+        let x: Int fails TemporalError = l.result(timeout: 5.0)
+        assert(x.err().unwrap().message().contains("enough"))
+    }.unwrap()
+}
+
+/// Children, news to others, and a new run.
+@test
+fun childrenNewsToOthersAndANewRun() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    let id = some()
+    with(t, q, { w ->
+        w.workflow("parent") { f: Workflow, n: Int ->
+            let a = f.beginChild[Int, Int]("child", "{f.id}-a", n)?
+            f.tell("{f.id}-a", "go", 5)?
+            let bad: Int fails TemporalError = f.child("fails", "{f.id}-b", 1)
+            // one that is not wanted any more
+            let c = f.beginChild[Int, Int]("child", "{f.id}-c", n)?
+            f.sleep(0.2)?
+            c.cancel()
+            if let ok(_) = c.get() {
+                assert(false, "it was cancelled")
+            }
+            let d = f.beginChild[Int, Int]("child", "{f.id}-d", n)?
+            d.cancel()
+            assert(d.isDone())
+            "{a.get()?} {bad.err().unwrap().message()}"
+        }
+        w.workflow("child") { f: Workflow, n: Int -> n + (f.wait[Int]("go")? ?? 0) }
+        w.workflow("fails") { f: Workflow, n: Int -> err(Error.msg("child is ill")) }
+        w.workflow("count") { f: Workflow, n: Int ->
+            if n < 3 {
+                return f.again(n + 1)
+            }
+            n
+        }
+    }) {
+        let r: String = t.run("parent", "p-{id}", 1, q)?
+        assert(r.startsWith("6 ") && r.contains("child is ill"), r)
+        let n: Int = t.run("count", "c-{id}", 0, q)?
+        assert(n == 3)
+    }.unwrap()
+}
+
+/// The same id, twice.
+@test
+fun theSameIdTwice() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    let id = "same-{some()}"
+    // (no worker: they wait)
+    let a = t.start("w", id, 1, q).unwrap()
+    let b = t.start("w", id, 1, q).unwrap()
+    assert(a.isNew && !b.isNew && a.runId == b.runId)
+    let c = t.start("w", id, 1, q, existing: .refuse)
+    assert(c.err().unwrap().isRunning())
+    let d = t.start("w", id, 1, q, existing: .replace).unwrap()
+    assert(d.isNew && d.runId != a.runId)
+    let r: Int fails TemporalError = d.result(timeout: 0.5)
+    assert(r.err().unwrap().message().contains("too long"))
+    d.terminate().unwrap()
+    assert(t.start("w", id, 1, q, isOnce: true).err().unwrap().isRunning())
+    assert(t.handle("none-{some()}").status().err().unwrap().isMissing())
+}
+
+/// A program that was changed goes on with what began before.
+@test
+fun aProgramThatWasChangedGoesOnWithWhatBeganBefore() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    let log: Mutex[[String]] = Mutex([])
+    let give = { w: Worker ->
+        for name in ["one", "two", "extra", "three"] {
+            w.activity(name) { a: Activity, n: Int ->
+                log.with { inout l -> l.append(name) }
+                n + 1
+            }
+        }
+    }
+    let h = t.start("job", "job-{some()}", 0, q).unwrap()
+    with(t, q, { w ->
+        give(w)
+        w.workflow("job") { f: Workflow, n: Int ->
+            let a: Int = f.run("one", n)?
+            let b: Int = f.run("two", a)?
+            f.wait[Bool]("go")?
+            f.run[Int, Int]("three", b)?
+        }
+    }) {
+        while (h.ask[String]("__stack_trace")?) != "it waits for signal go" {
+            time.sleep(0.1)
+        }
+    }.unwrap()
+    h.signal("go", true).unwrap()
+    // `two` went to the front, `extra` is new
+    with(t, q, { w ->
+        give(w)
+        w.workflow("job") { f: Workflow, n: Int ->
+            let b: Int = f.run("two", 1)?
+            let a: Int = f.run("one", n)?
+            f.wait[Bool]("go")?
+            let x: Int = f.run("extra", b * 10)?
+            f.run[Int, Int]("three", x + a)?
+        }
+    }) {
+        let r: Int = h.result(timeout: 20.0)?
+        assert(r == 23, "{r}")
+    }.unwrap()
+    assert(log.get() == ["one", "two", "extra", "three"], "{log.get()}")
+}
+
+/// A broken program does not end a workflow, a repaired one goes on.
+@test
+fun aBrokenProgramDoesNotEndAWorkflowARepairedOneGoesOn() {
+    let t = server() ?? return
+    defer {
+        t.close()
+        time.sleep(0.5)
+    }
+    let q = "q-{some()}"
+    let isRepaired: Atomic[Bool] = Atomic(false)
+    let made: Atomic[Int] = Atomic(0)
+    with(t, q, { w ->
+        w.workflow("job") { f: Workflow, n: Int ->
+            let chance: Int = f.once("number") { made.add(1) }?
+            let r = f.random()
+            f.sleep(0.2)?
+            let l = [1]
+            let x = if isRepaired.load() { 0 } else { 1 }
+            l[x] + chance * 0 + (if r == f.random() { 100 } else { 0 })
+        }
+    }) {
+        let h = t.start("job", "job-{some()}", 0, q)?
+        time.sleep(1.5)
+        assert(h.status()? == .running)
+        isRepaired.store(true)
+        let r: Int = h.result(timeout: 30.0)?
+        assert(r == 1)
+        assert(made.load() == 1, "{made.load()}")
+    }.unwrap()
+}

@@ -1,0 +1,228 @@
+//! The side that asks for workflows.
+
+import std.env
+import std.json as js
+import std.time
+import std.tls
+import std.uuid
+import access
+import access.{Access}
+import errors.{TemporalError}
+import wire
+import wire.{Msg, Part, explain, pack, unpack}
+import worker
+import worker.{Worker}
+
+/// A client. No request is sent yet.
+///
+/// @param address the server: `localhost:7233`, or `https://…` for one with TLS
+/// @param key an API key, as Temporal Cloud gives them; TLS is used then
+/// @param tls the roots to trust and the certificate to show, for `https://`
+/// @param identity what Temporal's pages show for this program; empty: the name of the machine
+public fun connect(address: String = "localhost:7233", namespace: String = "default", key: String = "", tls: tls.Config = tls.Config(), identity: String = "") fails TemporalError -> Temporal {
+    let a = address.trim()
+    let (scheme, host) = a.splitOnce("://") ?? (if key.isEmpty { "http" } else { "https" }, a)
+    if host.isEmpty || !["http", "https"].contains(scheme) {
+        return err(.invalid("{address}: which server? One is written as localhost:7233 or https://…"))
+    }
+    if scheme == "http" && !key.isEmpty {
+        return err(.invalid("an API key goes only over https"))
+    }
+    let bare = host.removeSuffix("/")
+    let hasPort = (bare.split("]").last ?? "").contains(":")
+    let who = if identity.isEmpty { env.var("HOSTNAME") ?? "suraes" } else { identity }
+    Temporal(access: access.open("{scheme}://{bare}{if hasPort { "" } else { ":7233" }}", tls, key, namespace, who))
+}
+
+/// What to do when a workflow of the same id runs already.
+public enum Existing {
+    /// Nothing is started; the handle is that of the one that runs. So a request that comes twice does no harm.
+    join
+    /// It fails: `isRunning()` of the error is true.
+    refuse
+    /// The one that runs is ended.
+    replace
+
+    fun number() -> Int = when self {
+        .join -> 2
+        .refuse -> 1
+        .replace -> 3
+    }
+}
+
+/// How it is with a workflow.
+public enum Status {
+    running
+    completed
+    failed
+    cancelled
+    terminated
+    timedOut
+    paused
+}
+
+/// A Temporal server. Share one by all tasks of a program.
+public class Temporal {
+    let access: Access
+
+    /// Starts a workflow, and does not wait for it. When this returns, the server has it, and it will come to its end also when every program is gone in the meantime.
+    ///
+    /// @param workflow its name, as a worker knows it
+    /// @param id your own name for it: `order-1042`. Two of the same id never run at the same time
+    /// @param queue the queue of the workers that have it
+    /// @param delay seconds until it begins
+    /// @param limit seconds until it is ended, with all its runs; 0: no end
+    /// @param isOnce whether an id is never used again, also not after its end
+    public fun start[I: Json](workflow: String, id: String, input: I, queue: String, existing: Existing = .join, delay: Double = 0.0, limit: Double = 0.0, isOnce: Bool = false) fails TemporalError -> Handle {
+        check(workflow, id, queue)?
+        let r = self.access.call("StartWorkflowExecution", self.order(workflow, id, input, queue, existing, limit, isOnce) + [.seconds(20, delay)])?
+        Handle(access: self.access, id: id, runId: r.text(1), isNew: r.int(3) == 1)
+    }
+
+    /// Starts a workflow and waits for its result.
+    public fun run[I: Json, O: Json](workflow: String, id: String, input: I, queue: String) fails TemporalError -> O = (self.start(workflow, id, input, queue)?).result()
+
+    /// Sends a signal to a workflow, and starts it when it does not run: both happen, or none.
+    public fun startWith[I: Json, S: Json](workflow: String, id: String, input: I, queue: String, signal: String, value: S, limit: Double = 0.0) fails TemporalError -> Handle {
+        check(workflow, id, queue)?
+        let r = self.access.call("SignalWithStartWorkflowExecution", self.order(workflow, id, input, queue, .join, limit, false) + [.text(12, signal), .data(13, pack(value))])?
+        Handle(access: self.access, id: id, runId: r.text(1), isNew: r.int(2) == 1)
+    }
+
+    fun order[I: Json](workflow: String, id: String, input: I, queue: String, existing: Existing, limit: Double, isOnce: Bool) -> [Part] = [
+        .text(1, self.access.namespace),
+        .text(2, id),
+        .sub(3, [.text(1, workflow)]),
+        .sub(4, [.text(1, queue)]),
+        .data(5, pack(input)),
+        .seconds(6, limit),
+        .text(9, self.access.identity),
+        // the same in every try, so that a lost answer starts nothing twice
+        .text(10, uuid.v4().toString()),
+        .int(11, if isOnce { 3 } else { 1 }),
+        .int(22, existing.number()),
+    ]
+
+    /// A workflow that was started before, perhaps by another program.
+    ///
+    /// @param runId one of its runs; empty: the last
+    public fun handle(id: String, runId: String = "") -> Handle = Handle(access: self.access, id: id, runId: runId, isNew: false)
+
+    /// A worker for a queue. Give it functions, then let it `run`.
+    ///
+    /// @param tasks how many activities it runs at the same time
+    public fun worker(queue: String, tasks: Int = 100) -> Worker = worker.make(self.access, queue, tasks)
+
+    public fun close() {
+        self.access.close()
+    }
+}
+
+fun check(workflow: String, id: String, queue: String) fails TemporalError {
+    if workflow.isEmpty || id.isEmpty || queue.isEmpty {
+        return err(.invalid("a workflow needs its name, an id and a queue"))
+    }
+}
+
+/// A workflow, seen from outside.
+public class Handle {
+    let access: Access
+    public let id: String
+    /// The run that was started or found; empty when it was not asked for.
+    public let runId: String
+    /// Whether this start began it, and none ran before.
+    public let isNew: Bool
+
+    fun which(runId: String) -> [Part] = [.text(1, self.id), .text(2, runId)]
+
+    /// Waits for the end and gives the result; when the workflow goes on in a new run, for the end of that one.
+    ///
+    /// @param timeout seconds to wait, or nil for no end. The workflow goes on when they are over, and the error is `timedOut`
+    public fun result[T: Json](timeout: Double? = nil) fails TemporalError -> T {
+        let end = time.now() + (timeout ?? 1.0e12)
+        var run = self.runId
+        var page: [UInt8] = []
+        loop {
+            let left = end - time.now()
+            if left <= 0.0 {
+                return err(.timedOut(self.id))
+            }
+            let r = self.access.call("GetWorkflowExecutionHistory", [.text(1, self.access.namespace), .sub(2, self.which(run)), .data(4, page), .int(5, 1), .int(6, 2)], timeout: left.min(60.0), tries: 1)
+            let m = when r {
+                ok(m) -> m
+                err(.connect(_)) -> {
+                    // the time was over, or the connection: what is asked for stays the same
+                    if time.now() < end {
+                        time.sleep(0.2)
+                    }
+                    continue
+                }
+                err(e) -> {
+                    if e.has("RESOURCE_EXHAUSTED") || e.has("INTERNAL") {
+                        time.sleep(1.0)
+                        continue
+                    }
+                    return err(e)
+                }
+            }
+            page = m.data(3)
+            let e = m.sub(1).all(1).last ?? continue
+            let x = e.inner()
+            let next = when e.int(3) {
+                2 -> x.text(3)
+                3 -> x.text(4)
+                4 -> x.text(2)
+                28 -> x.text(1)
+                _ -> ""
+            }
+            if !next.isEmpty {
+                run = next
+                page = []
+                continue
+            }
+            when e.int(3) {
+                2 -> return unpack(x.data(1), "the result of {self.id}")
+                3 -> return err(explain(x.sub(1), self.id))
+                4 -> return err(.timedOut(self.id))
+                21 -> return err(.cancelled)
+                27 -> return err(.terminated(x.text(1)))
+                _ -> {}
+            }
+        }
+    }
+
+    /// Sends a value to the workflow, which gets it with `wait`. When this returns, the server has it, and it will not be lost.
+    public fun signal[T: Json](name: String, value: T) fails TemporalError {
+        self.access.call("SignalWorkflowExecution", [.text(1, self.access.namespace), .sub(2, self.which("")), .text(3, name), .data(4, pack(value)), .text(5, self.access.identity), .text(6, uuid.v4().toString())])?
+    }
+
+    /// Asks for a value that the workflow shows with `show`, also after its end. A worker has to run for this.
+    public fun ask[T: Json](name: String, timeout: Double = 10.0) fails TemporalError -> T {
+        let r = self.access.call("QueryWorkflow", [.text(1, self.access.namespace), .sub(2, self.which(self.runId)), .sub(3, [.text(1, name)])], timeout: timeout, tries: 2)?
+        unpack(r.data(1), name)
+    }
+
+    /// Asks the workflow to stop. It may tidy up first; `result` fails with `cancelled` when it is over.
+    public fun cancel(reason: String = "") fails TemporalError {
+        self.access.call("RequestCancelWorkflowExecution", [.text(1, self.access.namespace), .sub(2, self.which("")), .text(3, self.access.identity), .text(4, uuid.v4().toString()), .text(6, reason)])?
+    }
+
+    /// Ends the workflow at once. It does not learn of it.
+    public fun terminate(reason: String = "") fails TemporalError {
+        self.access.call("TerminateWorkflowExecution", [.text(1, self.access.namespace), .sub(2, self.which("")), .text(3, reason), .text(5, self.access.identity)])?
+    }
+
+    /// How it is with the last run.
+    public fun status() fails TemporalError -> Status {
+        let r = self.access.call("DescribeWorkflowExecution", [.text(1, self.access.namespace), .sub(2, self.which(""))])?
+        when r.sub(2).int(5) {
+            2 -> .completed
+            3 -> .failed
+            4 -> .cancelled
+            5 -> .terminated
+            7 -> .timedOut
+            8 -> .paused
+            _ -> .running
+        }
+    }
+}
