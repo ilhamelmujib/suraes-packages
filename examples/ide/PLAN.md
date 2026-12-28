@@ -73,7 +73,7 @@ not through the IDE.
 
 From a look at other editors in December 2026, by worth against work. Whose idea it is stands behind each.
 
-1. **History of a file without Git** (IntelliJ): done on 27 December 2026. Left: a copy of every file before a rename, as one step to take back.
+1. **History of a file without Git** (IntelliJ): done on 27 December 2026. A rename is taken back in every file at once since 28 December.
 2. **Run beside each `@test` and `main`** (VS Code): done on 27 December 2026. The line where
    a test failed is marked in the text. Left: the types the compiler found shown in it (Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter): written for the preview on
@@ -86,7 +86,8 @@ From a look at other editors in December 2026, by worth against work. Whose idea
    28 December: uses of a name and what was found, a picture of the preview when it is wanted, and going on with an old
    conversation, with agents that can. Left: a first run with each real agent.
 7. **Selecting by structure** (Helix, IntelliJ): written on 27 December 2026, from brackets, strings and lines, so in every
-   language. Left: a few refactorings, from the parser.
+   language. On 28 December: a selected value gets a name, and a name gives way to its value. Left: a function of its own for
+   selected lines, which needs the types from the compiler.
 8. **A debugger**: written on 27 December 2026, over the Debug Adapter Protocol (`suraes dap`): stops, conditions, points that write, steps,
    variables of every function, panics. Apps on simulators, emulators and Android
    phones, and iPhones on a cable: written, not yet tried on one. In the browser too.
