@@ -129,6 +129,8 @@ the rest works.
 - **Has one page of settings** (Command-comma): light or dark, the theme, the size of the text, whether long lines wrap, and the
   keys of every command. Press the keys of a command to give it others: if another one has them it says which, and
   pressed again they are taken from it. Delete takes them away, and the arrow beside them brings the first ones back.
+- Keeps the first lines of the type and the function in view at the top while their text is scrolled; a press on one goes there. The
+  settings turn it off.
 - Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
   always).
 - Looks like its icon: white on ink, with what is chosen in the light. Or ink on paper, or as the Mac is (the *View* menu).
