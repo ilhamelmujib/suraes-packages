@@ -57,6 +57,8 @@ the rest works.
 - **Finds**: a file (Command-P), a command (Shift-Command-P), a function or a type of the file (Shift-Command-O) or of the
   project (Command-T), words in the file (Command-F) or in all of them (Shift-Command-F): with small and
   capital letters told apart, as whole words, or as a pattern (`get(\w+)`).
+- **Shows what the file has** at the left (*Outline*, Shift-Command-L): its types with their functions, or the headings of a page. It
+  follows what is typed and where the caret is, and a press goes there.
 - **Replaces in the whole project** (Option-Command-F): each line shows what goes and what comes in its place before anything is
   done, a line can be left out, and `$1` stands for a group of a pattern. Files that are not open get no tab. What was
   replaced can be taken back in one step, except in files that were changed since.
