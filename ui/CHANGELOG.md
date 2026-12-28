@@ -11,6 +11,8 @@
 - And the other way round: after a line `mark FROM LINE COLUMN "PATH"` such an app frames, for two seconds, the views that the code
   there makes (`Ui.markCode`). Tried in Chromium.
 - `ui.toFront()` brings the app's window before those of other apps on a Mac.
+- **Fixed:** a view with `flex` that is pressable or draggable, or has an effect such as `clip`, keeps its share of the room:
+  `Column(flex: 1) [ … ].pressable { … }` in a `Row` took all of it and pushed the views after it out of sight.
 - **Fixed:** a disabled or loading `Button` in a `Row` took all the room that was left, and squeezed the ones after it.
 - **`Pen.image`** draws a picture in a `Drawing`, `Pen.scale` says how many pixels a point is, and `Image.fromColors` makes a
   picture from the colours that a program computed: a 3D view, a heat map, a camera's frame.
