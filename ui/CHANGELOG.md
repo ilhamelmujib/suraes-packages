@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Fixed:** `themeFromAccent` keeps a quiet accent quiet. It raised the vividness of a muted colour, so a greyish green came out mint and a
+  near white came out blue.
 - `suraes app preview` answers what is at a place of the app: `look N X Y` gives the views there with their boxes and the places in the
   app's code that make them. An editor goes from a press to the code with it (`examples/ide`). `mark FROM LINE COLUMN PATH` tells where the views are that a line of the code makes. The places need a Suraes that knows
   `SURAES_PLACES`; with an older one the lists are empty.
