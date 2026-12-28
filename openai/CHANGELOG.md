@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Embeddings in the base64 form are right with Suraes builds that keep a `[Float]` in 4 bytes per number. With such a
+  build, 0.2.3 and older write past the end of the list: update.
+
 ## 0.2.3
 
 - Runs on Suraes 0.7 too.
