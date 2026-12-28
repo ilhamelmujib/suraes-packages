@@ -1,0 +1,245 @@
+# Findings: where each package wins
+
+One entry for every package, new ones too: where it is ahead, how that was measured, and where it is still behind.
+Keep it current: a change that moves a number, a new package and a release each update their entry in the same commit.
+
+- Numbers come from the package's `bench/` unless an entry says otherwise. A figure without a measurement does not belong here.
+- "Official" is a run of `bench/run.py` on a quiet machine, written to `bench/RESULTS.md`. Cycle counts from a busy machine are marked.
+- A package without a benchmark says what it does that others leave to the program; that is a design claim from its README, not a speed claim.
+
+## Measured against others
+
+### amqp
+
+- **Ahead:** Highest throughput in all eight publish, confirm and consume rows (publish 16 B: 255k messages/s, amqplib 203k) and the lowest RPC latency (p50 262 µs, amqprs 265: a tie).
+- **Behind:** Consume uses more CPU per message than amqprs (2.99 against 2.12 µs): allocating, counting and freeing a `Delivery` for each message.
+- **Measured:** 2026-12-19, RabbitMQ 4.4, five other clients.
+
+### anthropic
+
+- **Ahead:** One request at a time (32,751/s, the Rust crate 27,358), time to the first text (35 µs against 52), start (3.1 ms), and the least memory.
+- **Behind:** Long streams, tool input and batch lines: the Rust crate parses 2.4 to 2.7 times faster in that run. Improved since, not measured officially.
+- **Measured:** Suraes 0.6.0, mock server.
+
+### cache
+
+- **Ahead:** Ahead of moka in every row and of otter (Go) in all but the many-task rows; 1,000,000 entries in 58 MB (quick_cache 61, otter 138); hit ratio level with quick_cache.
+- **Behind:** One task: quick_cache (Rust) is still ahead. Eight tasks reading: otter, whose reads take no lock.
+- **Measured:** Suraes 0.6; work of 2026-12-29 below.
+
+### clickhouse
+
+- **Ahead:** Ping, plain `UInt64` scans and mixed scans with LZ4 (0.099 s, ch-go 0.132); least memory on every scan.
+- **Behind:** Inserts with LZ4: ch-go is 26% faster. `SELECT 1`: klickhouse by 6%.
+- **Measured:** ClickHouse 26.12, medians of 5.
+
+### grpc
+
+- **Ahead:** Unary client (134,891 calls/s, grpc-go 126,976, tonic 42,417) and client streams (2.18M messages/s, grpc-go 1.32M); a server with the least CPU per call and a third of the memory.
+- **Behind:** Server streams: tonic 2.35M messages/s, Suraes 1.47M.
+- **Measured:** ghz and own clients, a loaded machine.
+
+### hf
+
+- **Ahead:** Start (3 ms), cached lookups (2 µs, Rust 10, Python 40), 61 small files (14 ms, Rust 31), and it checks the SHA-256 of what it downloads.
+- **Behind:** One 300 MB file with that check on: 1.18 s, Rust 0.13 s.
+- **Measured:** a Hub on the loopback.
+
+### image
+
+- **Ahead:** Fastest in all 15 time rows, from 1.07 times (JPEG 4:4:4) to 5 times and more (JPEG encoding); JPEG pixels are libjpeg-turbo's bit for bit.
+- **Behind:** Peak memory: image-rs and zune use a third to two thirds as much on most rows.
+- **Measured:** Apple M5, 3 runs, six other libraries.
+
+### jobs
+
+- **Ahead:** Every throughput and latency row: 3,863 single inserts/s (River 1,283), a waiting job starts after 694 µs (River 2,188), 188,178 batch inserts/s.
+- **Behind:** Memory while working (22 MB, apalis 11), and CPU per job of batch inserts (1.1 µs, apalis 0.5).
+- **Measured:** PostgreSQL 18, against River (Go) and apalis (Rust).
+
+### jwt
+
+- **Ahead:** ES256 verify in half the cycles of Rust and Go, ES256 sign 1.4 times ahead of Rust, HS256 sign 1.2 times.
+- **Behind:** HS256 verify and RS256 are level with Rust; key sets take 1.35 times Rust's cycles; RS256 signing is behind OpenSSL (Node, Python).
+- **Measured:** 2026-12-29, least cycles of 2 to 3 alternating runs on a loaded machine; not the official run.
+
+### kafka
+
+- **Ahead:** Small messages out (7.07M records/s, franz-go 6.79M, librdkafka 3.48M) in 6 MB of memory (franz-go 52), and the lowest latency (p50 183 µs, p99 246).
+- **Behind:** Consuming: franz-go is 1.7 times faster on small records and 1.2 times on 1 KiB ones. Producing 1 KiB: 2 to 5% behind.
+- **Measured:** Kafka 3.9, medians of 5.
+
+### markdown
+
+- **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer).
+- **Behind:** pulldown-cmark (Rust) needs half the cycles, on small texts a third.
+- **Measured:** 2026-12-29, least cycles of 3 alternating runs.
+
+### mcp
+
+- **Ahead:** Every rate in both protocol versions: 132,818 calls/s piped over stdio (TypeScript 73,319), 96,277 over HTTP with 16 connections (Rust 62,687); starts in 2 ms.
+- **Behind:** Nothing in that run; memory of the older protocol ties Rust.
+- **Measured:** 2026-12-18, medians of 5, official SDKs of four languages.
+
+### mongodb
+
+- **Ahead:** Inserts, single reads, and rows into flat structs (6.0 ms for 10,000, Rust 8.4) or documents; BSON encoding and decoding of documents.
+- **Behind:** Login (15 ms of SCRAM hashing). Nested structs lost officially; since 2026-12-26 they are ahead of Rust on a loaded machine (14.6 ms against 16.9).
+- **Measured:** MongoDB 7.0, medians of 3.
+
+### mqtt
+
+- **Ahead:** Publishing at every QoS: 2.44M messages/s at QoS 0 (mqtt.js 1.05M, rumqttc 0.80M), 1.69M at QoS 1 (rumqttc 0.63M), with a small part of the CPU.
+- **Behind:** Publish and receive at QoS 1: rumqttc is 2 to 5% ahead. First connection 0.84 ms (rumqttc 0.28).
+- **Measured:** rumqttd 0.20, medians of 3.
+
+### mysql
+
+- **Ahead:** First or level in every Linux row: 20,000 point queries in 344 ms (C 626), 10,000 pipelined inserts in 75 ms (C 343), a shared pool in 250 ms (Go 292).
+- **Behind:** On macOS the large reads and `LOAD DATA` are ties, where the server is the cost.
+- **Measured:** MySQL 8.0 on Linux, medians of 3 rounds.
+
+### nats
+
+- **Ahead:** 1 KB publishing (5.83M/s, nats.go 4.87M), publish and receive, and requests (p50 57 µs, async-nats 65); CPU per message the least or level.
+- **Behind:** Small publishing ties nats.go; the first connection takes 1.2 ms (nats.go 0.5).
+- **Measured:** nats-server 2.15, medians of 5.
+
+### oauth
+
+- **Ahead:** Checking ID tokens: RS256 46,503/s (go-oidc 35,193, Rust 11,096), ES256 53,503/s (go-oidc 25,600).
+- **Behind:** No row lost.
+- **Measured:** Apple M5, best of 3.
+
+### openai
+
+- **Ahead:** Streams (796,465 tokens/s, async-openai 663,266), time to the first token (38 µs, 53), least memory.
+- **Behind:** Embeddings as float: 93 ms, async-openai 53. 64 requests at a time: 12% behind.
+- **Measured:** mock server on the loopback.
+
+### otel
+
+- **Ahead:** A span that is not sampled (39.6 ns, Rust 40.8, Go 125); bytes per exported span; memory of an export (98 MB, Rust 215).
+- **Behind:** Sampled spans (587 ns, Rust 104.5), counters and histograms (about 2 times Rust's time or more).
+- **Measured:** OpenTelemetry Go 1.48 and Rust 0.33, medians of 5.
+
+### pgvector
+
+- **Ahead:** Encoding a vector takes a quarter of the cycles of Rust and Go, decoding three quarters of Rust's. COPY, reads and nearest-neighbour searches were ahead in the official run too.
+- **Behind:** Single inserts tie; 16 tasks inserting are 7% behind Rust.
+- **Measured:** 2026-12-29, least cycles of 3 alternating runs.
+
+### postgres
+
+- **Ahead:** First in all seven rows: 20,000 point queries in 334 ms (psycopg 643, libpq 654), 1,000-insert pipelines, 200,000 rows by COPY in 28.7 ms.
+- **Behind:** On macOS pgx or tokio-postgres were 2 to 5% ahead in single runs of the large reads.
+- **Measured:** PostgreSQL 17 on Linux, medians of 3 rounds.
+
+### redis
+
+- **Ahead:** First in all seven rows: 20,000 GETs in 271 ms (hiredis 454), pipelines in 17.9 ms (go-redis 25.4), hashes and lists into maps and lists.
+- **Behind:** No row lost on Linux.
+- **Measured:** Redis 7.0 on Linux, best of 5.
+
+### s3
+
+- **Ahead:** Small objects (32,897 GETs/s with 32 tasks, Rust 18,866), multipart upload (2,261 MB/s, Rust 2,150), start, and CPU per operation.
+- **Behind:** Downloading 100 MB to a file: Rust 5,494 MB/s, Suraes 2,499 (Rust takes 212 MB of memory for it, Suraes 30).
+- **Measured:** one machine, best of the runs.
+
+### smtp
+
+- **Ahead:** 2 times the messages per second of the next client on one connection and in a pool (62,783/s, lettre 31,336).
+- **Behind:** Building rich messages lost to lettre officially (0.66 times); level or ahead since 2026-12-25, not measured officially. First message: 0.47 ms, 0.36.
+- **Measured:** own sink, medians of 3.
+
+### sqlite
+
+- **Ahead:** First or level against every binding that is not raw C: scan 49 ms (rusqlite 87), structs 79 (rusqlite 141), eight readers at once 250.
+- **Behind:** The raw C interface is 5 to 20% ahead. The win with eight readers comes from mapping the file by default: C with the same setting is as fast.
+- **Measured:** SQLite 3.55, medians of 7.
+
+### templates
+
+- **Ahead:** Escaping takes 0.8 of sailfish's cycles; far ahead of templ and html/template (Go) in the official run.
+- **Behind:** sailfish is ahead on a table of numbers (1.4 times) and by 6% on a small page.
+- **Measured:** 2026-12-29, least cycles of 3 alternating runs.
+
+### ui
+
+- **Ahead:** Draws all of itself in Suraes, so an app looks the same everywhere; frame times are kept in `bench/`.
+- **Behind:** A comparison with Flutter, Compose and React Native has not been made.
+- **Measured:** own frame times, no comparison with another toolkit yet.
+
+### web
+
+- **Ahead:** Requests per second level with actix-web and axum (first on JSON and on parameters), the lowest average latency of the Rust and Go servers on JSON at 128 connections; a 0.45 MB program.
+- **Behind:** p99 is 0.04 to 0.3 ms behind the Rust servers, and a request costs 10 to 25% more CPU than actix-web.
+- **Measured:** wrk, medians of 3.
+
+### zstd
+
+- **Ahead:** Ahead of ruzstd (the other one without C) in compression, and the frames are the size of libzstd's within 1.3%.
+- **Behind:** libzstd is 1.3 to 1.9 times faster at compressing, and libzstd or klauspost at decompressing; small messages are the widest gap.
+- **Measured:** one thread, best times.
+
+## No comparison yet
+
+| Package | What it does better, by design |
+|---|---|
+| auth | Signing in with a password and a second step: passwords stored with Argon2id, the six digits of authenticator apps, and codes on paper for when the phone is gone. No service, no C library, no other package. |
+| azblob | A file that is sent again sends only what is not there yet: Azure Blob Storage with your own structs, large files that go on after a break, and writes of which no answer can get lost unnoticed. |
+| bigquery | A lost answer never loads or changes anything twice: Google BigQuery with your own structs for rows, a limit on what a query may cost, and structs loaded into tables as Parquet, which BigQuery takes for free. |
+| cassandra | A client for Apache Cassandra and ScyllaDB. Each statement goes straight to a node that holds the row, and rows come back as your structs. |
+| chrome | Google Chrome, worked by your program: tests of a website, what stands on its pages as structs, pictures and PDFs. It does what Puppeteer and Playwright do, without Node. |
+| cloudflare | Say how it should be, as often as you like: Cloudflare's DNS, cache, KV, D1, queues, Workers AI and Turnstile. What is so already is left alone, and a lost answer changes nothing twice. |
+| consul | Services that find each other, also while Consul is away: HashiCorp Consul with a list of healthy instances in memory, programs that register again when the agent forgot them, your own structs under keys, and locks where Consul itself refuses the write of one who lost them. |
+| discord | Apps for Discord: slash commands, buttons, menus and forms, messages with embeds and files, and what happens on a server. It uses the package [websocket](websocket/). |
+| docker | Containers that are ready when you get them, and gone when you are done: a real database for a test, a tool that runs in its own box, images, logs and events. |
+| dynamodb | A client for Amazon DynamoDB: your structs are the items, and conditions, updates and transactions are written in Suraes, not in JSON. No AWS SDK, no other package. |
+| elasticsearch | A client for Elasticsearch and OpenSearch: your structs in, your structs back, and queries without writing JSON. No other package. |
+| embed | Vectors for sentences, made in your own program: texts that mean the same lie close together, also when they are in different languages. For search by meaning, topics, duplicates and suggestions. No service is asked, and no text leaves the machine. |
+| etcd | A lock that a write can prove: etcd with your own structs under its keys, changes of which none is missed, and locks where etcd itself refuses the write of one who lost them. |
+| firestore | Cloud Firestore, the database of Firebase, for programs on a server: documents as your own structs, transactions that run again when others were faster, and changes as they happen. |
+| gcs | An upload goes on where it was, also after the program was killed: Google Cloud Storage with your own structs, files whose checksum is compared on both ways, and writes of which no answer can get lost unnoticed. |
+| gemini | Google's Gemini models: questions with pictures and documents, conversations, answers as structs, your functions as tools, streams, pictures, speech and embeddings. It speaks the [Interactions API](https://ai.google.dev/gemini-api/docs/interactions-overview). |
+| github | GitHub from a program: issues, pull requests, files, releases and workflows, as a person or as an app, and webhooks. It uses the package [jwt](jwt/). |
+| gitlab | Several files in one commit, and nobody's change is lost: GitLab at gitlab.com or on a server of your own, with issues, merge requests, releases, pipelines and their logs, and webhooks whose signature is checked. |
+| grafana | Dashboards and alerts as Suraes, which never write over what somebody changed by hand. Also data sources, queries into your own structs, and marks for releases. |
+| influxdb | A client for InfluxDB 3: measurements and events with their time, stored and asked for as structs of yours. |
+| jira | You read and write Markdown, and Jira gets its own documents: Jira Cloud, with search, a status by its name, your site's own fields by theirs, comments, links, files, and webhooks whose signature is checked. |
+| keycloak | Who is this, and what may they do? Checks the tokens of Keycloak without asking it each time, signs people in and out, and keeps users, groups, roles and apps the way you say. It names the traps that Keycloak passes over in silence. |
+| kubernetes | A roll-out that says why it does not get ready, and changes that are told once: what runs in a cluster as your own structs, manifests applied, logs, commands in a pod, and watching. |
+| lease | One at a time, over all servers: a lock, a number of seats, or a leader, in [Redis](redis/), [PostgreSQL](postgres/) or memory. A holder that dies is followed by the next, and one that lost its lease knows it. |
+| live | Live events for apps that keep a WebSocket open. The server tells a topic, and every socket that hears it gets the message, also those at your other servers when they share a [Redis](redis/). |
+| meilisearch | A client for Meilisearch: search that forgives typing mistakes and answers while people type, among things that are structs of yours. |
+| neo4j | A client for Neo4j, and for Memgraph, which speaks the same protocol. Nodes come back as your structs, and a transaction is tried again when that is safe. |
+| notion | The pages of a Notion database as your own structs, and what is written in them as Markdown: read all of them, look for some, change those with a key, and hear when people change something. |
+| ollama | A client for Ollama: language models on your own computer, without a key, and without your texts going anywhere. |
+| parquet | Apache Parquet files as lists of your own structs. Write a table that Pandas, DuckDB, Spark and BigQuery read, or read theirs. Only the columns that your struct has are read from the file. |
+| passkeys | Signing in without a password: a fingerprint, a face or a PIN on the person's own device. This is the server's part of passkeys (WebAuthn), with the few lines the page needs. |
+| pdf | PDF documents: invoices, receipts, reports, tickets. You say what is in them, and the package lays it out on as many pages as it takes. No browser, no C library, no template language. |
+| prometheus | The labels of a metric are a struct, so a wrong one does not compile: metrics for Prometheus, queries whose answers are structs too, and metrics of jobs that are over in a moment. |
+| pubsub | A message is yours for as long as you work on it: Google Cloud Pub/Sub with your own structs, sending that groups by itself, order by key, and a stop that loses nothing. |
+| push | Push notifications to phones, from a server. Apple's service (APNs) directly, and Firebase Cloud Messaging (FCM, the HTTP v1 API) for Android and, if you like, for iPhones too. One `Message` for both, many at once over one HTTP/2 connection, and errors that say what to do: delete the token, wait so many seconds, or look at the settings. |
+| qdrant | A client for Qdrant, the vector database: search by meaning, by words, or by both at once, among things that are structs of yours. |
+| ratelimit | So many in so much time: for each caller of a server, or for the calls a program makes. In memory, or in [Redis](redis/) for all servers together, and as middleware for the [web](web/) package with the 429 and the header fields that clients understand. |
+| sentry | What goes wrong in a program that runs, told to Sentry: errors with what led to them, panics and crashes with the functions they happened in, and jobs that did not run. |
+| session | Who is signed in, and signing them out for real: the cookie, the list of devices, "sign out everywhere else", and requests that another site sends refused. In memory, Redis or PostgreSQL. |
+| sheets | Google Sheets as a table of your structs: read the rows, add some, change those with a key, while people work in the same spreadsheet. |
+| shopify | A shop without writing GraphQL: products, stock that is booked exactly once, orders from paid to sent, exports of everything, carts for customers, and webhooks whose signature is checked. |
+| slack | Apps for Slack: they send messages and files, and answer mentions, commands and buttons. It uses the package [websocket](websocket/). |
+| sqlserver | A client for Microsoft SQL Server: queries into your structs, bulk loads, transactions and a pool, with no ODBC driver to install. No other package. |
+| ssh | Other computers over SSH: commands, files, tunnels. It does what Paramiko and Go's `x/crypto/ssh` do, reads `~/.ssh/config` as `ssh` does, and needs neither OpenSSH nor OpenSSL on this computer. |
+| stripe | A client for Stripe: checkout pages, payments, refunds, subscriptions and webhooks. No other package. |
+| supabase | All rows means all rows: Supabase with your own structs, people who stay signed in, files that arrive over a bad connection, and tables in memory that are right again after a lost one. |
+| surrealdb | Your structs are the records, and a broken connection never does anything twice: SurrealDB with transactions that are tried again when that is safe, relations, and live queries that say when they missed something. |
+| telegram | Bots for Telegram: they answer messages and buttons, and send texts, pictures and files. No other package. |
+| temporal | A function that comes to its end, whatever happens to the program that runs it: Temporal workflows and activities as plain functions with your own structs. And you may change the program while workflows run: steps are found by their names, not by their order. |
+| vault | Passwords that never end while you use them: HashiCorp Vault and OpenBao, with secrets as your own structs, accounts that are renewed and replaced in time, encryption and certificates. |
+| webhooks | Webhooks, both ways: checks those that come in ([Standard Webhooks](https://www.standardwebhooks.com), GitHub, Stripe, Slack, Shopify), and signs and sends your own, without letting anybody reach into your network. |
+| websocket | Client and server side of WebSocket in one package, on its own or behind [web](web/), with the close code RFC 6455 names when the other side breaks the protocol. |
+| whatsapp | WhatsApp for your business: messages, buttons, menus, files and templates, and what people write back. It speaks with Meta's [Cloud API](https://developers.facebook.com/documentation/business-messaging/whatsapp/) and needs no other package. |
+| wordpress | You write Markdown, and WordPress gets the blocks that its own editor would have made. Read a post, change a line and save it: what you did not touch stays as it was, also what Markdown cannot say. With pictures, categories by their names, comments, and anything else of the site's API. |
+| xlsx | Excel workbooks (`.xlsx`): exports that look right when they are opened, and uploads read into your structs, with the cell named when something does not fit. No Excel, no C library, no other package. |
+| yaml | YAML 1.2 read and written as values or straight into your own structs, with every scalar style, anchors and several documents. |
