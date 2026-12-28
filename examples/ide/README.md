@@ -211,6 +211,12 @@ the rest works.
   (*Scratches…* lists them), and *Keep This Scratch in the Project…* makes a file of one.
 - **Completes behind a value**: `xs.for` becomes `for x in xs { }`, and so do `.if`, `.iflet`, `.letelse`, `.let`, `.var`, `.while`, `.when`,
   `.whenok`, `.return`, `.print`, `.assert`, `.not`, `.paren` and `.string`, each one step of undo.
+- **Moves code to another file** (*Move to Another File…*, Option-Shift-Command-M): the function, type, constant or extension at the caret goes
+  with its comment and the imports it needs, and every file that used it gets its import put right. It says no, and why, when two files would
+  import each other.
+- **Changes the parameters of a function** (Option-Shift-Command-P) and all its calls: move, rename, retype, add (with a default, or a value
+  written at each call) and remove. A call it cannot be sure of is listed and left. This and the move show file by file what changes before
+  anything is written, and *Take Back the Last Rename or Replace* undoes either in one step.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
