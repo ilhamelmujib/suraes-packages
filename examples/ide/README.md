@@ -206,6 +206,11 @@ the rest works.
   tangled functions; the largest files, and those that change most. A press goes there. A row can be hidden, and there is no score.
 - **Shows any other file as bytes**: sixteen in a line with their letters, what the picked ones are as numbers, what kind of file it seems
   to be, and a search for a text or for bytes (`7f 45 4c`). It is only shown, never written.
+- **Has scratch pads** (*New Scratch*, Option-Shift-Command-N): a small program beside the project, where each line shows what it does as you
+  write, and Command-R runs it. When the project is a library, it can be imported there. They stay until you put them in the Trash
+  (*Scratches…* lists them), and *Keep This Scratch in the Project…* makes a file of one.
+- **Completes behind a value**: `xs.for` becomes `for x in xs { }`, and so do `.if`, `.iflet`, `.letelse`, `.let`, `.var`, `.while`, `.when`,
+  `.whenok`, `.return`, `.print`, `.assert`, `.not`, `.paren` and `.string`, each one step of undo.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
