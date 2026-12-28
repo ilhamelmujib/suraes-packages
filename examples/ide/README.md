@@ -85,6 +85,9 @@ the rest works.
   packages and the language, and imports each from the one module that has it. A type that several modules have is only
   told of, with their names; a module that itself imports the file is left out, as the two cannot import each other.
   While you write a name with a capital letter, such types are among what is offered, with their module, and choosing one imports it.
+- **Puts mistakes right** (Option-Return, in the line with one): imports a name that is not known, makes a `let` that changes a
+  `var`, writes the `&`, adds a branch to a `when` or `@derive(Json)` to a type, lets a function fail that uses `?`, and takes the word
+  that the compiler proposes. With several ways you choose. Each can be undone.
 - **Says what a call wants**: after `(` or a comma, the parameters of the function (or the fields of the type that is made) stand over
   the line, and the one you are at stands out. Shift-Command-Space shows them anywhere between the parentheses, Esc sends them
   away. Functions of the same name are shown together, at most three. The cases of enums of the project and
