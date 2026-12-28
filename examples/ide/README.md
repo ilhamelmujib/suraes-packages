@@ -198,6 +198,14 @@ the rest works.
 - **Hears Vim keys** (off until turned on: *Vim Keys* in the View menu, or Settings): normal, insert and visual modes, with the mode in the status
   bar; counts, motions, operators (`d c y > < =`) with text objects (`iw a" i( a{ ip`), `.`, `/ n N * #`, and `:w :q :wq :12`. Each command
   is one step of undo, and so is what is typed in insert mode. Keys with Command stay as they are.
+- **Changes the history of Git**: on a commit in the graph, by its buttons or a right-click, make a branch or a tag there, take the commit
+  (cherry-pick), undo it with a new one (revert), or go back to it, with your files kept. *Changes* adds to the last commit or takes it back.
+  *Rearrange the Last Commits…* in the Git menu lists what is not pushed yet: move (Option-Up, Option-Down), reword, join, leave out, then
+  one button does it, and another puts it back as it was. What is pushed is locked, and nothing here pushes or forces.
+- **Shows the health of the project** (Control-Shift-H): what seems unused, and why; code written twice, side by side; the longest and most
+  tangled functions; the largest files, and those that change most. A press goes there. A row can be hidden, and there is no score.
+- **Shows any other file as bytes**: sixteen in a line with their letters, what the picked ones are as numbers, what kind of file it seems
+  to be, and a search for a text or for bytes (`7f 45 4c`). It is only shown, never written.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
