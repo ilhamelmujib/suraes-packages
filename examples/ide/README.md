@@ -39,6 +39,9 @@ the rest works.
   It works for the app that Run started too, in a window, in the browser, on a simulator or on a phone: the next press there goes to
   the code, and the IDE comes to the front. The view at the caret is framed there too, once the caret rests. (Not yet tried on a
   phone or a simulator.)
+- **Shows pictures**, and **the page of a text** beside it (Shift-Command-V, or *Page* above the text): Markdown with its pictures and links,
+  and SVG drawings, as they are while you write. A picture from the web is named only, not fetched, and an address on the web is asked
+  about before the browser opens it.
 - **Knows the language**, through `suraes lsp`: errors while you type, completion, what a name is (rest the pointer on
   it), its definition (F12 or Command-click), its uses (Shift-F12), and a new name everywhere (F2).
 - **Runs the app where you choose**: beside the Run button is a list of this computer, simulators, emulators, phones and the

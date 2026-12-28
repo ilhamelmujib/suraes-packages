@@ -14,6 +14,9 @@
   iPhone the app writes it itself, as `ui dev: pressed […]`). Tried in a Mac window and in Chromium; on phones and simulators not yet.
 - And the other way round: after a line `mark FROM LINE COLUMN "PATH"` such an app frames, for two seconds, the views that the code
   there makes (`Ui.markCode`). Tried in Chromium.
+- `MarkdownView(…, picture: { at -> … })` shows the pictures that stand on a line of their own, from the source given for their
+  address. Without it they are their descriptions in brackets, as before.
+- **Fixed:** the lines of a code block in a `MarkdownView` stand under each other wherever the app runs.
 - `ui.toFront()` brings the app's window before those of other apps on a Mac.
 - **Fixed:** a view with `flex` that is pressable or draggable, or has an effect such as `clip`, keeps its share of the room:
   `Column(flex: 1) [ … ].pressable { … }` in a `Row` took all of it and pushed the views after it out of sight.
