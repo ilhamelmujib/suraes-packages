@@ -1,0 +1,351 @@
+//! The client: sending, and topics and subscriptions.
+
+import std.env
+import std.json as js
+import std.net
+import std.task.{Atomic, Mutex}
+import std.tls
+import std.x509
+import pkg.grpc.pb.{Writer}
+import access
+import access.{Access}
+import errors.{PubSubError}
+import receiver as receiving
+import receiver.{Receiver}
+import wire
+import wire.{Message, putBytes, putInt, putText}
+
+/// Google takes 1,000 messages and 10 MB at once.
+const MOST = 1000
+const BYTES = 9000000
+
+/// A client. No request is sent yet.
+///
+/// Who asks is found as in Google's own libraries: the key file of a service account that `GOOGLE_APPLICATION_CREDENTIALS` names, the person who ran
+/// `gcloud auth application-default login`, or the account of the computer in Google's cloud (Cloud Run, a virtual machine) that this runs on. With
+/// `PUBSUB_EMULATOR_HOST` set, it is Google's emulator, and no account is needed.
+///
+/// @param project the id of the project; without it, `GOOGLE_CLOUD_PROJECT`, or the project of the account
+/// @param account the text of a key file, instead of finding one
+/// @param emulator `localhost:8085`, instead of the variable
+/// @param timeout the most seconds that a request takes
+/// @param endpoint one region, which messages with keys need: `europe-west1-pubsub.googleapis.com:443`
+public fun connect(project: String = "", account: String = "", emulator: String = "", timeout: Double = 60.0, endpoint: String = "pubsub.googleapis.com:443", roots: [x509.Cert] = []) fails PubSubError -> PubSub {
+    let local = if emulator.isEmpty && account.isEmpty { env.var("PUBSUB_EMULATOR_HOST") ?? "" } else { emulator }
+    let found = if local.isEmpty { access.find(account)? } else { access.Found(who: .emulator, project: "") }
+    var name = project
+    if name.isEmpty {
+        name = env.var("GOOGLE_CLOUD_PROJECT") ?? ""
+    }
+    if name.isEmpty {
+        name = found.project
+    }
+    if name.isEmpty || name.contains("/") {
+        return err(.invalid("which project? Give its id, or set GOOGLE_CLOUD_PROJECT"))
+    }
+    PubSub(access: Access(
+        who: found.who,
+        address: if local.isEmpty { "https://{endpoint}" } else { "http://{local}" },
+        tls: if roots.isEmpty { tls.Config() } else { tls.Config(roots: roots) },
+        project: name,
+        timeout: timeout,
+    ))
+}
+
+/// Messages of several tasks that go out together, and what became of them.
+class Batch {
+    let number: Int
+    let ids: Mutex[Result[[String], PubSubError]?] = Mutex(nil)
+    let messages: Mutex[[[UInt8]]] = Mutex([])
+}
+
+/// What waits for one topic.
+struct Waiting {
+    batch: Batch
+    count: Int = 0
+    bytes: Int = 0
+}
+
+/// A client of a project. Share one by all tasks of a program.
+///
+/// A topic and a subscription are named by their id, or for another project by the whole name: `projects/other/topics/orders`.
+public class PubSub {
+    internal let access: Access
+    let topics: Mutex[[String: Waiting]] = Mutex([:])
+    let numbers: Atomic[Int] = Atomic(0)
+    /// Who sends for a topic goes through here, one at a time.
+    let gates: Mutex[[String: Mutex[Int]]] = Mutex([:])
+
+    // ---------- sending ----------
+
+    /// Sends a value as JSON, and waits until the server has it.
+    ///
+    /// What several tasks send at the same time goes out together, without waiting for more: the more there is to send, the more goes at once.
+    ///
+    /// @param attributes for the filters of subscriptions
+    /// @param key messages with the same key keep their order, for subscriptions that do so; it needs one region (`endpoint:`)
+    /// @return the id that the server gave
+    public fun publish[T: Json](topic: String, value: T, attributes: [String: String] = [:], key: String = "") fails PubSubError -> String = self.publishBytes(topic, js.encode(value).bytes(), attributes, key)
+
+    public fun publishText(topic: String, text: String, attributes: [String: String] = [:], key: String = "") fails PubSubError -> String = self.publishBytes(topic, text.bytes(), attributes, key)
+
+    public fun publishBytes(topic: String, data: [UInt8], attributes: [String: String] = [:], key: String = "") fails PubSubError -> String {
+        let name = self.full(topic, "topics")?
+        let m = checked(Message(data: data, attributes: attributes, key: key))?
+        // into the batch that waits, or a new one
+        let (batch, place) = self.topics.with { inout all ->
+            var w = all.get(name) ?? self.fresh()
+            if w.count == MOST || (w.count > 0 && w.bytes + m.count > BYTES) {
+                w = self.fresh()
+            }
+            let place = w.count
+            w.batch.messages.with { inout l -> l.append(m) }
+            w.count += 1
+            w.bytes += m.count + 8
+            all[name] = w
+            (w.batch, place)
+        }
+        let gate = self.gates.with { inout all ->
+            let g = all.get(name) ?? Mutex(0)
+            all[name] = g
+            g
+        }
+        // one request at a time: who comes through first sends for all that wait, and the others find it done
+        gate.with { inout _ ->
+            let isDone = batch.ids.with { inout x -> x != nil }
+            if !isDone {
+                self.topics.with { inout all ->
+                    if let w = all.get(name) {
+                        if w.batch.number == batch.number {
+                            all.remove(name)
+                        }
+                    }
+                }
+                let r = self.sent(name, batch.messages.get())
+                batch.ids.with { inout x -> x = some(r) }
+            }
+        }
+        let r = batch.ids.get() ?? return err(.answer("nothing was sent"))
+        let ids = r?
+        ids[place]
+    }
+
+    /// Sends many values as JSON, in their order, and gives their ids. When it fails in the middle, those before may have been sent.
+    ///
+    /// @param key the key of a value, for those that shall keep their order
+    public fun publishAll[T: Json](topic: String, values: [T], attributes: [String: String] = [:], key: ((T) -> String)? = nil) fails PubSubError -> [String] {
+        let name = self.full(topic, "topics")?
+        var out: [String] = []
+        var now: [[UInt8]] = []
+        var bytes = 0
+        for v in values {
+            let k = if let f = key { f(v) } else { "" }
+            let m = checked(Message(data: js.encode(v).bytes(), attributes: attributes, key: k))?
+            if now.count == MOST || (!now.isEmpty && bytes + m.count > BYTES) {
+                out.addAll(self.sent(name, now)?)
+                now = []
+                bytes = 0
+            }
+            bytes += m.count + 8
+            now.append(m)
+        }
+        if !now.isEmpty {
+            out.addAll(self.sent(name, now)?)
+        }
+        out
+    }
+
+    fun fresh() -> Waiting = Waiting(batch: Batch(number: self.numbers.add(1)))
+
+    fun sent(topic: String, messages: [[UInt8]]) fails PubSubError -> [String] {
+        var w = Writer()
+        putText(&w, 1, topic)
+        for m in messages {
+            putBytes(&w, 2, m)
+        }
+        // sent twice is better than lost: that is what Pub/Sub promises
+        let ids = wire.texts(self.access.call("Publisher/Publish", "topic={topic}", w.buf, true)?, 1)?
+        if ids.count != messages.count { err(.answer("{ids.count} ids for {messages.count} messages"))? } else { ids }
+    }
+
+    // ---------- receiving ----------
+
+    /// Receives the messages of a subscription; `run` of it does the work.
+    ///
+    /// @param tasks how many messages are worked on at the same time
+    /// @param patience the most seconds that the work on a message may take; until then no other program gets it
+    public fun receiver(subscription: String, tasks: Int = 16, patience: Double = 3600.0) fails PubSubError -> Receiver {
+        if tasks < 1 {
+            return err(.invalid("a receiver has at least one task"))
+        }
+        receiving.make(self.access, self.full(subscription, "subscriptions")?, tasks, patience)
+    }
+
+    /// Takes up to `most` messages that are there now, maybe none. They come again unless `done` is called in time.
+    public fun pull(subscription: String, most: Int = 100) fails PubSubError -> [Message] {
+        let name = self.full(subscription, "subscriptions")?
+        var w = Writer()
+        putText(&w, 1, name)
+        putInt(&w, 2, 1)
+        putInt(&w, 3, most.min(1000))
+        var out: [Message] = []
+        for (f, b) in wire.odd(wire.parts(self.access.call("Subscriber/Pull", "subscription={name}", w.buf, true)?))? {
+            if f == 1 {
+                out.append(wire.odd(wire.received(b))?)
+            }
+        }
+        out
+    }
+
+    /// Tells that these are done and must not come again.
+    public fun done(subscription: String, messages: [Message]) fails PubSubError {
+        receiving.settle(self.access, self.full(subscription, "subscriptions")?, messages.map { it.receipt }.toList(), nil)?
+    }
+
+    /// Gives these back at once, for others.
+    public fun again(subscription: String, messages: [Message]) fails PubSubError {
+        receiving.settle(self.access, self.full(subscription, "subscriptions")?, messages.map { it.receipt }.toList(), some(0))?
+    }
+
+    // ---------- topics and subscriptions ----------
+
+    /// Makes a topic. That it is there already is no error.
+    ///
+    /// @param keepsFor seconds for which all messages are kept, so that a subscription can go back (`rewind`); 0 for not at all
+    /// @return whether it is new
+    public fun makeTopic(topic: String, keepsFor: Double = 0.0) fails PubSubError -> Bool {
+        let name = self.full(topic, "topics")?
+        var w = Writer()
+        putText(&w, 1, name)
+        if keepsFor > 0.0 {
+            putBytes(&w, 8, wire.seconds(keepsFor))
+        }
+        isNew(self.access.call("Publisher/CreateTopic", "name={name}", w.buf, true))
+    }
+
+    /// Makes a subscription: from now on it gets every message of the topic. That it is there already is no error, and then it stays as it is.
+    ///
+    /// @param isOrdered messages with the same key come one after the other, in their order
+    /// @param isExactlyOnce a message that is done never comes again; slower
+    /// @param filter only messages that fit, by their attributes: `attributes.kind = "paid"`
+    /// @param failed the topic for messages that failed `tries` times
+    /// @param pause seconds before a message that failed comes again: at first, and at most
+    /// @param keepsFor seconds for which messages wait to be fetched
+    /// @return whether it is new
+    public fun subscribe(subscription: String, topic: String, isOrdered: Bool = false, isExactlyOnce: Bool = false, filter: String = "", failed: String = "", tries: Int = 5, pause: (Double, Double) = (1.0, 600.0), keepsFor: Double = 604800.0) fails PubSubError -> Bool {
+        let name = self.full(subscription, "subscriptions")?
+        var w = Writer()
+        putText(&w, 1, name)
+        putText(&w, 2, self.full(topic, "topics")?)
+        putInt(&w, 5, 60)
+        putBytes(&w, 8, wire.seconds(keepsFor))
+        putInt(&w, 10, if isOrdered { 1 } else { 0 })
+        // it does not go away when nobody asks for a month
+        putBytes(&w, 11, [])
+        putText(&w, 12, filter)
+        if !failed.isEmpty {
+            var d = Writer()
+            putText(&d, 1, self.full(failed, "topics")?)
+            putInt(&d, 2, tries)
+            putBytes(&w, 13, d.buf)
+        }
+        var p = Writer()
+        putBytes(&p, 1, wire.seconds(pause.0))
+        putBytes(&p, 2, wire.seconds(pause.1))
+        putBytes(&w, 14, p.buf)
+        putInt(&w, 16, if isExactlyOnce { 1 } else { 0 })
+        isNew(self.access.call("Subscriber/CreateSubscription", "name={name}", w.buf, true))
+    }
+
+    /// The ids of all topics of the project.
+    public fun topics() fails PubSubError -> [String] = self.all("Publisher/ListTopics", "topics")
+
+    /// The ids of all subscriptions of the project.
+    public fun subscriptions() fails PubSubError -> [String] = self.all("Subscriber/ListSubscriptions", "subscriptions")
+
+    fun all(method: String, kind: String) fails PubSubError -> [String] {
+        let project = "projects/{self.access.project}"
+        var out: [String] = []
+        var next = ""
+        loop {
+            var w = Writer()
+            putText(&w, 1, project)
+            putInt(&w, 2, 1000)
+            putText(&w, 3, next)
+            next = ""
+            for (f, b) in wire.odd(wire.parts(self.access.call(method, "project={project}", w.buf, true)?))? {
+                if f == 1 {
+                    let name = (wire.texts(b, 1)?).first() ?? ""
+                    out.append(name.replace("{project}/{kind}/", ""))
+                } else if f == 2 {
+                    next = net.text(b) ?? ""
+                }
+            }
+            if next.isEmpty {
+                return out
+            }
+        }
+    }
+
+    /// That it was not there is no error.
+    public fun deleteTopic(topic: String) fails PubSubError {
+        let name = self.full(topic, "topics")?
+        gone(self.access.call("Publisher/DeleteTopic", "topic={name}", one(name), true))?
+    }
+
+    /// That it was not there is no error.
+    public fun deleteSubscription(subscription: String) fails PubSubError {
+        let name = self.full(subscription, "subscriptions")?
+        gone(self.access.call("Subscriber/DeleteSubscription", "subscription={name}", one(name), true))?
+    }
+
+    /// All messages since `time`, in seconds since 1970, come again, as far as they are kept; a time in the future leaves out all that wait.
+    public fun rewind(subscription: String, time: Double) fails PubSubError {
+        let name = self.full(subscription, "subscriptions")?
+        var w = Writer()
+        putText(&w, 1, name)
+        putBytes(&w, 2, wire.seconds(time))
+        self.access.call("Subscriber/Seek", "subscription={name}", w.buf, true)?
+    }
+
+    fun full(name: String, kind: String) fails PubSubError -> String {
+        let parts = name.split("/")
+        if parts.count == 4 && parts[0] == "projects" && parts[2] == kind && !parts[1].isEmpty && !parts[3].isEmpty {
+            return name
+        }
+        if parts.count != 1 || name.isEmpty {
+            return err(.invalid("this is no name for one of the {kind}: {name}"))
+        }
+        "projects/{self.access.project}/{kind}/{name}"
+    }
+
+    /// Ends the connections. Receivers have to be stopped before.
+    public fun close() {
+        self.access.close()
+    }
+}
+
+fun one(name: String) -> [UInt8] {
+    var w = Writer()
+    putText(&w, 1, name)
+    w.buf
+}
+
+/// The bytes of a message, when it is one that the server takes.
+fun checked(m: Message) fails PubSubError -> [UInt8] {
+    if m.data.isEmpty && m.attributes.isEmpty {
+        return err(.invalid("a message has data or attributes"))
+    }
+    let b = m.encoded()
+    if b.count > BYTES { err(.invalid("a message of {b.count} bytes is too long"))? } else { b }
+}
+
+fun isNew(r: Result[[UInt8], PubSubError]) fails PubSubError -> Bool = when r {
+    ok(_) -> true
+    err(e) -> if e.has("ALREADY_EXISTS") { false } else { err(e)? }
+}
+
+fun gone(r: Result[[UInt8], PubSubError]) fails PubSubError = when r {
+    ok(_) -> ()
+    err(e) -> if e.isMissing() { () } else { err(e)? }
+}

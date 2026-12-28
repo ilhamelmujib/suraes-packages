@@ -1,0 +1,303 @@
+//! Receiving: a stream that messages come through, tasks that work on them, and one that keeps them from being given to others meanwhile.
+
+import std.collections.{Deque}
+import std.random.{Rng}
+import std.task.{Atomic, Mutex, Channel}
+import std.time
+import pkg.grpc
+import pkg.grpc.pb.{Writer}
+import access.{Access}
+import errors
+import errors.{PubSubError}
+import wire
+import wire.{Message, Raw, putInt, putText}
+
+/// Seconds for which the server leaves a message to us, and after which we ask for more time.
+const LEASE = 60
+internal const EXTENSION = 20.0
+/// How long a stream lasts, in seconds: so a connection that died without a word is found out.
+const RENEWAL = 600.0
+
+/// A message that is here.
+struct Held {
+    receipt: String
+    /// When it came.
+    since: Double
+    /// When it has to be prolonged.
+    due: Double
+}
+
+/// Messages with the same key as one that is worked on.
+class Row {
+    waiting: Deque[Message] = Deque()
+}
+
+/// What the tasks of a receiver share.
+struct Desk {
+    /// The messages that are here, by their id.
+    held: [String: Held] = [:]
+    /// Those that wait until the one before with the same key is done.
+    behind: [String: Row] = [:]
+    /// Receipts of those that are done, and of those that failed.
+    done: [String] = []
+    failed: [String] = []
+}
+
+/// Takes the messages of a subscription. One `run` at a time.
+public class Receiver {
+    let access: Access
+    let name: String
+    let tasks: Int
+    let patience: Double
+    let prolongs: Double
+    let desk: Mutex[Desk] = Mutex(Desk())
+    let isStopping: Atomic[Bool] = Atomic(false)
+    let isRunning: Atomic[Bool] = Atomic(false)
+    /// The work has ended, and what is done was told.
+    let isOver: Atomic[Bool] = Atomic(false)
+    let line: Mutex[grpc.Client?] = Mutex(nil)
+
+    /// Gives each message as a struct to `f`, `tasks` of them at the same time, until `stop`.
+    ///
+    /// When `f` ends well, the message is done. When it fails, or the message does not fit the struct, the message comes again later. However long `f` takes, no other program gets
+    /// the message meanwhile. It can still come twice, as Pub/Sub promises only "at least once".
+    ///
+    /// @param onFailure is told of each failure
+    /// @return after `stop`, when all that was begun has ended. An error when the subscription is not there or may not be read; everything else passes, and it goes on
+    public fun run[T: Json](onFailure: (Error, Message) -> () = { _, _ -> () }, f: (T, Message) fails -> ()) fails PubSubError {
+        self.runRaw(onFailure) { m -> f(m.json()?, m) }
+    }
+
+    /// As `run`, with the message as it is.
+    public fun runRaw(onFailure: (Error, Message) -> () = { _, _ -> () }, f: (Message) fails -> ()) fails PubSubError {
+        if !self.isRunning.compareSwap(false, true) {
+            return err(.invalid("this receiver runs already"))
+        }
+        self.isOver.store(false)
+        let work: Channel[Message] = Channel(capacity: 100000)
+        let r = scope {
+            let keeper = spawn self.keep()
+            let r = scope {
+                for _ in 0..<self.tasks {
+                    spawn {
+                        while let m = work.receive() {
+                            self.handle(m, work, onFailure, f)
+                        }
+                    }
+                }
+                let r = self.listen(work)
+                // what nobody has begun goes back
+                while let m = work.receive(timeout: 0.0) {
+                    self.finish(m, false, work)
+                }
+                work.close()
+                r
+            }
+            self.isOver.store(true)
+            keeper.join()
+            r
+        }
+        self.isStopping.store(false)
+        self.isRunning.store(false)
+        r
+    }
+
+    /// Ends `run`, from any task: what was begun is finished, and what was not goes back at once.
+    public fun stop() {
+        self.isStopping.store(true)
+        self.cut()
+    }
+
+    fun cut() {
+        // without the lock while the connection ends
+        let c = self.line.with { inout l ->
+            let c = l
+            l = nil
+            c
+        }
+        c?.close()
+    }
+
+    fun handle(m: Message, work: Channel[Message], onFailure: (Error, Message) -> (), f: (Message) fails -> ()) {
+        // it may have waited here until the end
+        let r = if self.isStopping.load() { nil } else { some(f(m)) }
+        let isDone = when r {
+            some(ok(_)) -> true
+            some(err(e)) -> {
+                onFailure(e, m)
+                false
+            }
+            nil -> false
+        }
+        self.finish(m, isDone, work)
+    }
+
+    /// Notes what became of a message, and lets the next one with its key go.
+    fun finish(m: Message, isDone: Bool, work: Channel[Message]) {
+        let next = self.desk.with { inout d ->
+            if let h = d.held.remove(m.id) {
+                if isDone { d.done.append(h.receipt) } else { d.failed.append(h.receipt) }
+            }
+            var next: Message? = nil
+            if !m.key.isEmpty {
+                let l = d.behind.get(m.key) ?? Row()
+                if !isDone || self.isStopping.load() {
+                    // those behind it must not overtake it: the server gives them again, in their order
+                    while let x = l.waiting.popFront() {
+                        if let h = d.held.remove(x.id) {
+                            d.failed.append(h.receipt)
+                        }
+                    }
+                    d.behind.remove(m.key)
+                } else {
+                    next = l.waiting.popFront()
+                    if next == nil {
+                        d.behind.remove(m.key)
+                    }
+                }
+            }
+            next
+        }
+        if let n = next {
+            // (closed when it is all over: then the message comes again)
+            let _ = work.trySend(n, timeout: -1.0)
+        }
+    }
+
+    /// A message has come.
+    fun take(m: Message, work: Channel[Message]) {
+        let now = time.now()
+        let isFree = self.desk.with { inout d ->
+            let before = d.held.get(m.id)
+            d.held[m.id] = Held(receipt: m.receipt, since: before?.since ?? now, due: now + self.prolongs)
+            if before != nil {
+                // it came once more, while we are at it: only its receipt is new
+                return false
+            }
+            if m.key.isEmpty {
+                return true
+            }
+            if let l = d.behind.get(m.key) {
+                l.waiting.pushBack(m)
+                return false
+            }
+            d.behind[m.key] = Row()
+            true
+        }
+        if isFree {
+            work.send(m)
+        }
+    }
+
+    // ---------- the stream ----------
+
+    fun listen(work: Channel[Message]) fails PubSubError {
+        var chance = Rng()
+        var tried = 0
+        while !self.isStopping.load() {
+            let began = time.now()
+            let e = when self.follow(work) {
+                ok(_) -> PubSubError.server(code: "UNAVAILABLE", message: "the server ended the call")
+                err(e) -> e
+            }
+            self.cut()
+            if self.isStopping.load() {
+                return
+            }
+            let isPassing = ["UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED", "CANCELLED", "UNKNOWN", "RESOURCE_EXHAUSTED"].any { e.has(it) }
+            if !isPassing && !(e.has("UNAUTHENTICATED") && tried == 0) {
+                self.isStopping.store(true)
+                return err(e)
+            }
+            // a stream that lasted was well: again at once
+            tried = if time.now() - began > 30.0 { 0 } else { tried + 1 }
+            let end = time.now() + (if tried == 0 { 0.0 } else { (0.1 * Double(1 << tried.min(9))).min(30.0) * (0.5 + chance.next()) })
+            while time.now() < end && !self.isStopping.load() {
+                time.sleep((end - time.now()).max(0.0).min(0.1))
+            }
+        }
+    }
+
+    fun follow(work: Channel[Message]) fails PubSubError {
+        let o = self.access.lasting(RENEWAL, "subscription={self.name}")?
+        let c = self.access.open()?
+        self.line.with { inout l -> l = c }
+        if self.isStopping.load() {
+            return
+        }
+        let s: grpc.BidiStream[Raw, Raw] = c.bidiStream("/google.pubsub.v1.Subscriber/StreamingPull", o).mapErr { errors.fromStatus(it) }?
+        var w = Writer()
+        putText(&w, 1, self.name)
+        putInt(&w, 5, LEASE)
+        // no more than is worked on soon: other programs may have time
+        putInt(&w, 7, (self.tasks * 4).max(20).min(10000))
+        putInt(&w, 8, 100 * 1024 * 1024)
+        s.send(Raw(data: w.buf)).mapErr { errors.fromStatus(it) }?
+        while let m = s.next().mapErr { errors.fromStatus(it) }? {
+            for (f, b) in wire.odd(wire.parts(m.data))? {
+                if f == 1 {
+                    self.take(wire.odd(wire.received(b))?, work)
+                }
+            }
+        }
+    }
+
+    // ---------- keeping ----------
+
+    /// Tells the server what is done and what failed, and asks for more time for the rest.
+    fun keep() {
+        loop {
+            let isLast = self.isOver.load()
+            let now = time.now()
+            let (done, failed, more) = self.desk.with { inout d ->
+                let done = d.done
+                let failed = d.failed
+                d.done = []
+                d.failed = []
+                var more: [String] = []
+                for (id, h) in d.held {
+                    if now >= h.due && now - h.since < self.patience {
+                        more.append(id)
+                    }
+                }
+                var receipts: [String] = []
+                for id in more {
+                    if let h = d.held.get(id) {
+                        receipts.append(h.receipt)
+                        d.held[id] = h.with(due: now + self.prolongs)
+                    }
+                }
+                (done, failed, receipts)
+            }
+            // when it cannot be told, the messages come again: nothing is lost
+            let _ = settle(self.access, self.name, done, nil)
+            let _ = settle(self.access, self.name, failed, some(0))
+            let _ = settle(self.access, self.name, more, some(LEASE))
+            if isLast {
+                return
+            }
+            if done.isEmpty && failed.isEmpty {
+                time.sleep(0.02)
+            }
+        }
+    }
+}
+
+internal fun make(access: Access, name: String, tasks: Int, patience: Double, prolongs: Double = EXTENSION) -> Receiver = Receiver(access: access, name: name, tasks: tasks, patience: patience, prolongs: prolongs)
+
+/// Tells the server what becomes of messages.
+///
+/// @param receipts of the messages
+/// @param more nil: they are done; else the seconds for which they stay ours, 0 to give them back
+internal fun settle(access: Access, name: String, receipts: [String], more: Int?) fails PubSubError {
+    // a request may have 512 KB, and a receipt has about 200 bytes
+    for part in receipts.chunks(1000) {
+        var w = Writer()
+        putText(&w, 1, name)
+        for r in part {
+            putText(&w, if more == nil { 2 } else { 4 }, r)
+        }
+        putInt(&w, 3, more ?? 0)
+        access.call(if more == nil { "Subscriber/Acknowledge" } else { "Subscriber/ModifyAckDeadline" }, "subscription={name}", w.buf, true)?
+    }
+}

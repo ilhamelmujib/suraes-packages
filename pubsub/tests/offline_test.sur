@@ -1,0 +1,210 @@
+//! Without Google: a small server in the test that behaves as the real one does on a bad day.
+
+import std.net
+import std.task.{Atomic, Mutex}
+import std.time
+import pkg.grpc
+import pkg.grpc.pb.{Writer}
+import client
+import client.{PubSub}
+import errors.{PubSubError}
+import receiver
+import wire
+import wire.{Message, Raw, putBytes, putInt, putText}
+
+@derive(Json, Eq, Debug)
+struct Order {
+    id: Int
+}
+
+/// Serves with the handlers that `s` has.
+fun served(s: grpc.Server, f: (PubSub) -> ()) {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let at = l.address
+    scope {
+        spawn { s.serveOn(l) }
+        let ps = client.connect(project: "p", emulator: at).unwrap()
+        f(ps)
+        ps.close()
+        s.stop()
+    }
+}
+
+/// A `StreamingPullResponse` with one message.
+fun coming(receipt: String, id: String, data: String, key: String = "") -> Raw {
+    var m = Writer()
+    putBytes(&m, 1, data.bytes())
+    putText(&m, 3, id)
+    putText(&m, 5, key)
+    var r = Writer()
+    putText(&r, 1, receipt)
+    putBytes(&r, 2, m.buf)
+    var w = Writer()
+    putBytes(&w, 1, r.buf)
+    Raw(data: w.buf)
+}
+
+@test
+fun names() {
+    let ps = client.connect(project: "p", emulator: "127.0.0.1:1").unwrap()
+    for n in ["", "a/b", "projects/p/topics/", "projects/p/subscriptions/x"] {
+        assert(if let err(.invalid(_)) = ps.publishText(n, "x") { true } else { false }, n)
+    }
+    assert(if let err(.invalid(_)) = ps.publishText("t", "") { true } else { false })
+    assert(if let err(.invalid(_)) = ps.receiver("s", tasks: 0) { true } else { false })
+    assert(if let err(.invalid(_)) = client.connect(project: "a/b", emulator: "127.0.0.1:1") { true } else { false })
+}
+
+@test
+fun bytesThereAndBack() {
+    let m = Message(data: [0, 1, 255], attributes: ["a": "é", "b": ""], key: "k")
+    var w = Writer()
+    putText(&w, 1, "r")
+    putBytes(&w, 2, m.encoded())
+    putInt(&w, 3, 4)
+    let x = wire.received(w.buf).unwrap()
+    assertEq((x.data, x.attributes, x.key, x.receipt, x.attempt), (m.data, m.attributes, "k", "r", 4))
+    assert(wire.received([10, 200]).isErr())
+    assertEq(wire.seconds(1.5), [8, 1, 16, 128, 202, 181, 238, 1])
+}
+
+@test
+fun togetherByItself() {
+    // the first goes alone; those that come while it is on its way go together
+    let sizes: Mutex[[Int]] = Mutex([])
+    let s = grpc.Server()
+    s.unary("/google.pubsub.v1.Publisher/Publish") { r: Raw, _ ->
+        let l = wire.parts(r.data).unwrap().filter { it.0 == 2 }.toList()
+        let n = sizes.with { inout x ->
+            x.append(l.count)
+            x.count
+        }
+        time.sleep(0.3)
+        // once the server is not there: the same goes again
+        if n == 1 {
+            return err(grpc.status(grpc.UNAVAILABLE, "a moment"))
+        }
+        var w = Writer()
+        for (_, b) in l {
+            putText(&w, 1, "id-{wire.texts(b, 1).unwrap()[0]}")
+        }
+        ok(Raw(data: w.buf))
+    }
+    served(s) { ps ->
+        scope {
+            for i in 0..<50 {
+                spawn {
+                    if i > 0 {
+                        time.sleep(0.1)
+                    }
+                    assertEq(ps.publishText("t", "m{i}").unwrap(), "id-m{i}")
+                }
+            }
+        }
+    }
+    assertEq(sizes.get(), [1, 1, 49])
+}
+
+@test
+fun brokenAndTwice() {
+    // the connection breaks while a message is worked on, and the server gives it once more with another receipt
+    let calls = Atomic(0)
+    let acked: Mutex[[String]] = Mutex([])
+    let extended = Atomic(0)
+    let s = grpc.Server()
+    s.bidiStream("/google.pubsub.v1.Subscriber/StreamingPull") { r: grpc.Receiver[Raw], o: grpc.Sender[Raw] ->
+        r.next()?
+        if calls.add(1) == 0 {
+            o.send(coming("r1", "a", "\{\"id\":1\}"))?
+            time.sleep(0.2)
+            return err(grpc.status(grpc.UNAVAILABLE, "going away"))
+        }
+        o.send(coming("r2", "a", "\{\"id\":1\}"))?
+        o.send(coming("r3", "b", "\{\"id\":2\}"))?
+        while r.next()? != nil {}
+        ok(())
+    }
+    s.unary("/google.pubsub.v1.Subscriber/Acknowledge") { r: Raw, _ ->
+        let l = wire.texts(r.data, 2).unwrap()
+        acked.with { inout a -> a.addAll(l) }
+        ok(Raw(data: []))
+    }
+    s.unary("/google.pubsub.v1.Subscriber/ModifyAckDeadline") { _: Raw, _ ->
+        extended.add(1)
+        ok(Raw(data: []))
+    }
+    let done: Mutex[[Int]] = Mutex([])
+    served(s) { ps ->
+        let r = receiver.make(ps.access, "projects/p/subscriptions/s", 4, 60.0, prolongs: 0.3)
+        scope {
+            let w = spawn r.run { o: Order, _ ->
+                if o.id == 1 {
+                    time.sleep(1.5)
+                }
+                done.with { inout d -> d.append(o.id) }
+                ok(())
+            }
+            let end = time.now() + 10.0
+            while acked.get().count < 2 && time.now() < end {
+                time.sleep(0.02)
+            }
+            r.stop()
+            w.join().unwrap()
+        }
+    }
+    // once, although it came twice; and the newest receipt is the one that counts
+    assertEq(done.get(), [2, 1])
+    assertEq(acked.get(), ["r3", "r2"])
+    assert(extended.load() >= 2, "{extended.load()}")
+}
+
+@test
+fun orderAfterAFailure() {
+    // when one fails, those behind it with the same key go back too, and do not overtake it
+    let given: Mutex[[String]] = Mutex([])
+    let s = grpc.Server()
+    s.bidiStream("/google.pubsub.v1.Subscriber/StreamingPull") { r: grpc.Receiver[Raw], o: grpc.Sender[Raw] ->
+        r.next()?
+        for i in 0..<3 {
+            o.send(coming("r{i}", "m{i}", "\{\"id\":{i}\}", key: "k"))?
+        }
+        o.send(coming("x", "x", "\{\"id\":9\}", key: "other"))?
+        while r.next()? != nil {}
+        ok(())
+    }
+    s.unary("/google.pubsub.v1.Subscriber/Acknowledge") { r: Raw, _ -> ok(Raw(data: [])) }
+    s.unary("/google.pubsub.v1.Subscriber/ModifyAckDeadline") { r: Raw, _ ->
+        let l = wire.texts(r.data, 4).unwrap()
+        given.with { inout a -> a.addAll(l) }
+        ok(Raw(data: []))
+    }
+    let seen: Mutex[Set[Int]] = Mutex(Set())
+    served(s) { ps ->
+        let r = ps.receiver("s", tasks: 4).unwrap()
+        scope {
+            let w = spawn r.run { o: Order, _ ->
+                seen.with { inout x -> x.insert(o.id) }
+                time.sleep(0.3)
+                if o.id == 0 { err(Error.msg("no")) } else { ok(()) }
+            }
+            let end = time.now() + 10.0
+            while given.get().count < 3 && time.now() < end {
+                time.sleep(0.02)
+            }
+            r.stop()
+            w.join().unwrap()
+        }
+    }
+    assertEq(given.get(), ["r0", "r1", "r2"])
+    assertEq(seen.get(), Set([0, 9]))
+}
+
+@test
+fun refusedForGood() {
+    let s = grpc.Server()
+    s.bidiStream("/google.pubsub.v1.Subscriber/StreamingPull") { _: grpc.Receiver[Raw], _: grpc.Sender[Raw] -> err(grpc.status(grpc.PERMISSION_DENIED, "not yours")) }
+    served(s) { ps ->
+        let r = ps.receiver("s").unwrap().runRaw { _ -> ok(()) }
+        assert(if let err(e) = r { e.isForbidden() } else { false })
+    }
+}
