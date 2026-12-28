@@ -217,6 +217,9 @@ the rest works.
 - **Changes the parameters of a function** (Option-Shift-Command-P) and all its calls: move, rename, retype, add (with a default, or a value
   written at each call) and remove. A call it cannot be sure of is listed and left. This and the move show file by file what changes before
   anything is written, and *Take Back the Last Rename or Replace* undoes either in one step.
+- **Finds and replaces by the shape of code** (the `$a` beside the field of *Find in Files*): `assertEq($a, true)` finds every such call however
+  it is laid out, and `assert($a)` takes its place. `$a` is one expression, the same name twice is the same code, `$$rest` is any number of
+  arguments or statements, and `$_` one that is not kept. Texts and comments are left alone.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
