@@ -125,6 +125,8 @@ the rest works.
   (`src/app.sur:12:4`) is a link, Command-K clears it, and `vim`, `less` and `top` have the whole of it.
 - **Shows two files side by side** (Command-\\, or *Open at the Right* in the menu of a file): a tab goes to the half you are
   in, Command-1 and Command-2 go to the left and the right one, and the edge between them moves.
+- **Writes the frame of code for a short word**: `fun`, `for`, `iflet`, `when`, `test`, `struct` and others at the start of a line, then
+  Tab, or choose it in the list. Tab goes on to the next place to fill in, Shift-Tab back, Escape stops. Extensions bring more.
 - **Takes extensions** (Shift-Command-X): languages, themes, snippets, and commands that run a program on the text. See
   [EXTENSIONS.md](EXTENSIONS.md).
 - **Has one page of settings** (Command-comma): light or dark, the theme, the size of the text, whether long lines wrap, and the
