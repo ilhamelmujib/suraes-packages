@@ -1,0 +1,252 @@
+//! Large objects, sent in pieces to an address that Google gives: it knows how much it has, also after this program is gone.
+
+import std.crypto
+import std.file.{File}
+import std.fs
+import std.json as js
+import std.random.{Rng}
+import std.time
+import access
+import access.{Access, Ask}
+import blob
+import blob.{Blob, Only}
+import crc
+import errors.{GcsError}
+
+/// The size of a piece. (Google takes only multiples of 256 KiB.)
+internal const PIECE = 8 * 1024 * 1024
+
+/// What sending a file did.
+public struct Sent {
+    public blob: Blob
+    /// The bytes that had to be sent. The rest was there already.
+    public sent: Int
+}
+
+/// The address to send to.
+///
+/// @param about what the object is to be, in JSON
+internal fun begin(a: Access, bucket: String, name: String, about: js.Value, only: Only) fails GcsError -> String {
+    let r = a.ask(Ask(method: "POST", path: "/upload/storage/v1/b/{bucket}/o", query: [("uploadType", "resumable"), ("name", name), ..only.query()], headers: ["X-Upload-Content-Type": about.get("contentType")?.asStr() ?? "application/octet-stream"], data: js.encode(about).bytes(), type: "application/json; charset=UTF-8", about: name))?
+    r.headers.get("location") ?? return err(.answer("{name}: no address to send to"))
+}
+
+/// How far an upload is.
+internal enum Far {
+    /// Google has so many bytes.
+    has(Int)
+    done(Blob)
+    /// It knows nothing of this upload any more.
+    gone
+}
+
+/// How many bytes it has, of `bytes=0-8388607`; the header is not there when it has none.
+fun had(h: [String: String]) -> Int = if let n = ((h.get("range") ?? "").split("-").last ?? "").parseInt().ok() { n + 1 } else { 0 }
+
+/// Sends what may be nothing, and hears how far it is.
+fun tell(a: Access, uri: String, name: String, data: [UInt8], range: String, sum: String) fails GcsError -> Far {
+    var h = ["Content-Range": range]
+    if !sum.isEmpty {
+        h["X-Goog-Hash"] = "crc32c={sum}"
+    }
+    when a.once(Ask(method: "PUT", to: uri, headers: h, data: data, about: name)).result {
+        ok(r) if r.status == 308 -> .has(had(r.headers))
+        ok(r) -> .done(blob.of(blob.parsed(r.body)?))
+        err(e) if e.status() == 404 || e.status() == 410 -> .gone
+        err(e) -> err(e)
+    }
+}
+
+/// How far an upload is that was begun before.
+fun known(a: Access, uri: String, name: String, size: Int) fails GcsError -> Far {
+    var tried = 0
+    loop {
+        tried += 1
+        when tell(a, uri, name, [], "bytes */{size}", "") {
+            ok(x) -> return x
+            err(e) if access.mayPass(e) && tried < 6 -> time.sleep(0.1 * Double(1 << tried))
+            // (whatever it does not like about an old one: a new one is begun)
+            err(e) -> return if access.mayPass(e) || e.isForbidden() { err(e) } else { .gone }
+        }
+    }
+}
+
+/// Writes the address of an upload down, for this user only: whoever has it can send to the upload.
+fun writeDown(note: String, uri: String) fails {
+    forget(note)
+    let f = File.open(note, mode: 0o600)?
+    f.writeAt(0, uri.bytes())?
+}
+
+fun forget(note: String) {
+    if !note.isEmpty {
+        let _ = fs.remove(note)
+    }
+}
+
+/// Sends a piece, and what is missing of it again, until Google has it.
+///
+/// @param start where in the object the piece stands
+/// @param size of the whole, or -1 when that is not known yet
+/// @param sum the checksum of the whole, with the last piece
+/// @param from how much Google has already
+/// @param onSent is told how much was sent
+internal fun push(a: Access, uri: String, name: String, piece: [UInt8], start: Int, size: Int, sum: String, from: Int, onSent: (Int) -> ()) fails GcsError -> Far {
+    let end = start + piece.count
+    let all = if size < 0 { "*" } else { "{size}" }
+    var at = from
+    var tried = 0
+    var isAsking = false
+    var chance = Rng()
+    loop {
+        if at == end && end != size {
+            return .has(at)
+        }
+        let r = if isAsking || at == end { tell(a, uri, name, [], "bytes */{all}", if at == end { sum } else { "" }) } else {
+            let rest = if at == start { piece } else { piece[at - start:] }
+            let r = tell(a, uri, name, rest, "bytes {at}-{end - 1}/{all}", if end == size { sum } else { "" })
+            onSent(rest.count)
+            r
+        }
+        when r {
+            ok(.has(n)) -> {
+                if n < start || n > end {
+                    return err(.answer("{name}: Google has {n} bytes, and not {start} to {end}"))
+                }
+                isAsking = false
+                if n > at {
+                    tried = 0
+                    at = n
+                    continue
+                }
+                at = n
+            }
+            ok(x) -> return x
+            err(e) if access.mayPass(e) || (e.status() == 401 && tried == 0) -> {
+                // some of it may be there: it says how much
+                isAsking = true
+                if tried >= 7 {
+                    return err(e)
+                }
+            }
+            err(e) if e.status() == 400 && end == size && isSum(e) -> return err(.damaged("{name}: what Google got has another checksum; did the file change while it was sent?"))
+            err(e) -> return err(e)
+        }
+        tried += 1
+        if tried > 8 {
+            return err(.connect("{name}: Google takes nothing of it any more"))
+        }
+        time.sleep((0.05 * Double(1 << tried)).min(8.0) * (0.5 + chance.next()))
+    }
+}
+
+fun isSum(e: GcsError) -> Bool {
+    let m = e.message().lowercased()
+    m.contains("crc32c") || m.contains("hash") || m.contains("checksum")
+}
+
+// ---------- files ----------
+
+fun opened(path: String) fails GcsError -> File = File.open(path, create: false, readOnly: true).mapErr { e -> .invalid(e.message()) }
+
+internal fun sizeOf(path: String) fails GcsError -> Int {
+    let f = opened(path)?
+    f.size().mapErr { e -> .invalid(e.message()) }
+}
+
+fun piece(f: File, path: String, at: Int, count: Int) fails GcsError -> [UInt8] {
+    let d = f.readAt(at, count).mapErr { e -> GcsError.invalid(e.message()) }?
+    if d.count < count {
+        return err(.invalid("{path} became shorter while it was read"))
+    }
+    d
+}
+
+/// The checksum of a file.
+internal fun sumOf(path: String, size: Int) fails GcsError -> String {
+    let f = opened(path)?
+    var c = 0
+    var at = 0
+    while at < size {
+        let d = piece(f, path, at, PIECE.min(size - at))?
+        c = crc.crc32c(d, c)
+        at += d.count
+    }
+    crc.word(c)
+}
+
+/// Where the address of an upload is written down, by what it is an upload of.
+fun noteOf(a: Access, bucket: String, name: String, size: Int, sum: String, about: js.Value, only: Only) -> String {
+    if a.notes.isEmpty {
+        return ""
+    }
+    let words = "{a.address}\n{bucket}\n{name}\n{size}\n{sum}\n{js.encode(about)}\n{only.query()}"
+    "{a.notes}/{crypto.hex(crypto.sha256(words.bytes()))[0:40]}"
+}
+
+/// Sends a large file, and goes on where this or another program on this computer was.
+///
+/// @param sum its checksum
+internal fun file(a: Access, bucket: String, name: String, path: String, size: Int, sum: String, about: js.Value, only: Only, onProgress: (Int, Int) -> ()) fails GcsError -> Sent {
+    let f = opened(path)?
+    let note = noteOf(a, bucket, name, size, sum, about, only)
+    var sent = 0
+    let count = { n: Int -> sent += n }
+    var begun = 0
+    var uri = if note.isEmpty { "" } else { fs.readText(note).ok() ?? "" }
+    loop {
+        var at = 0
+        if uri.isEmpty {
+            begun += 1
+            uri = begin(a, bucket, name, about, only)?
+            if !note.isEmpty {
+                // (when it cannot be written down, the upload goes well all the same)
+                let steps = a.notes.split("/").toList()
+                let _ = fs.mkdir(steps[:steps.count - 1].join("/"))
+                let _ = fs.mkdir(a.notes)
+                let _ = writeDown(note, uri)
+            }
+        } else {
+            when known(a, uri, name, size)? {
+                .has(n) -> at = n
+                .done(b) -> {
+                    forget(note)
+                    return Sent(blob: b, sent: sent)
+                }
+                .gone -> {
+                    uri = ""
+                    continue
+                }
+            }
+        }
+        onProgress(at, size)
+        var isGone = false
+        while !isGone {
+            let start = at / PIECE * PIECE
+            let n = PIECE.min(size - start)
+            when push(a, uri, name, piece(f, path, start, n)?, start, size, sum, at, count) {
+                ok(.has(m)) -> {
+                    at = m
+                    onProgress(at, size)
+                }
+                ok(.done(b)) -> {
+                    forget(note)
+                    onProgress(size, size)
+                    return Sent(blob: b, sent: sent)
+                }
+                ok(.gone) -> isGone = true
+                err(e) -> {
+                    // (one that was refused for good is of no more use)
+                    if !access.mayPass(e) {
+                        forget(note)
+                    }
+                    return err(e)
+                }
+            }
+        }
+        uri = ""
+        if begun >= 3 {
+            return err(.connect("{name}: Google forgot the upload three times"))
+        }
+    }
+}

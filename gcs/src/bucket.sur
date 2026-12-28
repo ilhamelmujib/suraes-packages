@@ -1,0 +1,636 @@
+//! A bucket, and the objects in it.
+
+import std.file.{File}
+import std.fs
+import std.json as js
+import std.random.{Rng}
+import std.task.{Atomic, Mutex}
+import std.time
+import std.url
+import std.uuid
+import access.{Access, Ask}
+import blob
+import blob.{Blob, Content, Folder, Only, Page, Storage}
+import crc
+import download
+import download.{Place}
+import errors.{GcsError, refuse}
+import link
+import upload
+import upload.{Far, Sent}
+
+/// A bucket: a place for objects.
+public class Bucket {
+    let access: Access
+    public let name: String
+
+    fun place(name: String) fails GcsError -> Place = Place(bucket: self.name, name: name, step: blob.step(name)?)
+
+    // ---------- writing ----------
+
+    /// Puts a struct there, as JSON.
+    ///
+    /// @param only when it is written: `.absent`, `.same(version)`
+    /// @param metadata words of your own
+    /// @param cache what browsers may do with it: `max-age=3600`
+    /// @return what is there now
+    public fun put[T: Json](name: String, value: T, only: Only = .always, metadata: [String: String] = [:], cache: String = "") fails GcsError -> Blob =
+        self.putBytes(name, js.encode(value).bytes(), "application/json", only, metadata, cache)
+
+    public fun putText(name: String, text: String, type: String = "text/plain; charset=utf-8", only: Only = .always, metadata: [String: String] = [:], cache: String = "") fails GcsError -> Blob =
+        self.putBytes(name, text.bytes(), type, only, metadata, cache)
+
+    /// @param type what it is, `image/png`; without it, by the end of the name
+    public fun putBytes(name: String, data: [UInt8], type: String = "", only: Only = .always, metadata: [String: String] = [:], cache: String = "", storage: Storage? = nil) fails GcsError -> Blob {
+        blob.step(name)?
+        let w = about(name, type, metadata, cache, storage)
+        if data.count > upload.PIECE {
+            let uri = upload.begin(self.access, self.name, name, js.Value.obj(w), only)?
+            let sum = crc.word(crc.crc32c(data))
+            var at = 0
+            loop {
+                let start = at / upload.PIECE * upload.PIECE
+                let piece = data[start:(start + upload.PIECE).min(data.count)]
+                when upload.push(self.access, uri, name, piece, start, data.count, sum, at, { _ -> () })? {
+                    .has(n) -> at = n
+                    .done(b) -> return b
+                    .gone -> return err(.connect("{name}: Google forgot the upload"))
+                }
+            }
+        }
+        self.save(name, data, w, only)
+    }
+
+    /// Puts a file of this computer there, in pieces when it is large, never all in memory. Others see the object when it is whole, and Google checks that it is.
+    ///
+    /// When the program ends in the middle, the next call on this computer goes on where it was, for a week. A large file that is there already, with the same checksum, is
+    /// not sent.
+    ///
+    /// @param onProgress is told the bytes that are there, and how many it will be
+    public fun putFile(name: String, from: String, type: String = "", only: Only = .always, metadata: [String: String] = [:], cache: String = "", storage: Storage? = nil, onProgress: (Int, Int) -> () = { _, _ -> () }) fails GcsError -> Sent {
+        let p = self.place(name)?
+        let size = upload.sizeOf(from)?
+        if size <= upload.PIECE {
+            let data = fs.readBytes(from).mapErr { e -> GcsError.invalid("{from}: {e.message()}") }?
+            let b = self.putBytes(name, data, type, only, metadata, cache, storage)?
+            onProgress(size, size)
+            return Sent(blob: b, sent: size)
+        }
+        let sum = upload.sumOf(from, size)?
+        let w = about(name, type, metadata, cache, storage)
+        if let .always = only {
+            if let b = self.find(p)? {
+                if b.size == size && b.crc == sum && b.type == (w.get("contentType")?.asStr() ?? "") && b.metadata == metadata && b.cache == cache && b.encoding.isEmpty && (storage == nil || b.storage == storage?.word()) {
+                    onProgress(size, size)
+                    return Sent(blob: b, sent: 0)
+                }
+            }
+        }
+        upload.file(self.access, self.name, name, from, size, sum, js.Value.obj(w), only, onProgress)
+    }
+
+    /// Writes an object piece by piece, without knowing how large it will be. Others see it when `f` ended well, and then all of it; when `f` fails, nothing changes.
+    public fun write(name: String, type: String = "", only: Only = .always, metadata: [String: String] = [:], cache: String = "", storage: Storage? = nil, f: (Writer) fails -> ()) fails Error -> Blob {
+        blob.step(name)?
+        let about = about(name, type, metadata, cache, storage)
+        let w = Writer(access: self.access, bucket: self.name, name: name, about: js.Value.obj(about), only: only)
+        f(w)?
+        let small = when w.finish()? {
+            .done(b) -> return b
+            .has(_) | .gone -> w.rest()
+        }
+        let b = self.save(name, small, about, only)?
+        b
+    }
+
+    /// Sends a small object, with what it is, in one request. When its answer gets lost, looks whether it was made.
+    fun save(name: String, data: [UInt8], about: [String: js.Value], only: Only) fails GcsError -> Blob {
+        var w = about
+        w["crc32c"] = js.Value.str(crc.word(crc.crc32c(data)))
+        // (a write with a condition cannot just be made twice)
+        var mark = ""
+        if let .always = only {} else {
+            mark = uuid.v4().simple()
+            var m = w.get("metadata")?.asMap() ?? [:]
+            m[blob.MARK] = js.Value.str(mark)
+            w["metadata"] = js.Value.obj(m)
+        }
+        let edge = "suraes-{uuid.v4().simple()}"
+        var body = "--{edge}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{js.encode(js.Value.obj(w))}\r\n--{edge}\r\nContent-Type: {w.get("contentType")?.asStr() ?? ""}\r\n\r\n".bytes()
+        body.addAll(data)
+        body.addAll("\r\n--{edge}--\r\n".bytes())
+        let came = self.access.exchange(Ask(method: "POST", path: "/upload/storage/v1/b/{self.name}/o", query: [("uploadType", "multipart"), ("name", name), ..only.query()], data: body, type: "multipart/related; boundary={edge}", about: name))
+        let e = when came.result {
+            ok(r) -> return blob.of(blob.parsed(r.body)?)
+            err(e) -> e
+        }
+        if mark.isEmpty || !came.wasLost || !(e.isChanged() || e.isSilent()) {
+            return err(e)
+        }
+        // it was sent, and an answer got lost: is it ours that is there?
+        let r = self.access.ask(Ask(method: "GET", path: (self.place(name)?).path(), about: name))
+        if let ok(r) = r {
+            let v = blob.parsed(r.body)?
+            if blob.markOf(v) == mark {
+                return blob.of(v)
+            }
+        }
+        err(.unsure("{name}: the answer to a write got lost, and somebody else may have written since"))
+    }
+
+    /// Reads a struct, lets `f` change it, and writes it if nobody was faster; otherwise again. So no change of anybody gets lost.
+    ///
+    /// @param f gets nil when there is no object; it may run several times
+    /// @return what was written
+    public fun change[T: Json](name: String, f: (T?) fails -> T) fails Error -> T {
+        var chance = Rng()
+        var tried = 0
+        loop {
+            let c = self.read(name)?
+            let old: T? = if let c = c { some(decoded(c.blob, c.data)?) }
+            let new = f(old)?
+            when self.put(name, new, only: if let c = c { .same(c.blob.version) } else { .absent }, metadata: c?.blob.metadata ?? [:], cache: c?.blob.cache ?? "") {
+                ok(_) -> return new
+                err(e) if e.isChanged() && tried < 60 -> {}
+                err(e) -> return refuse(e)?
+            }
+            tried += 1
+            time.sleep(0.01 * Double(1 << tried.min(6)) * chance.next())
+        }
+    }
+
+    // ---------- reading ----------
+
+    /// Reads a struct; nil when it is not there.
+    public fun get[T: Json](name: String) fails GcsError -> T? {
+        let c = self.fetch(name)? ?? return nil
+        some(decoded(c.blob, c.data)?)
+    }
+
+    public fun text(name: String) fails GcsError -> String? {
+        let c = self.fetch(name)? ?? return nil
+        some(blob.asText(c.blob, c.data)?)
+    }
+
+    /// What is in an object, as it is stored: one with the encoding `gzip` comes gzipped.
+    public fun bytes(name: String) fails GcsError -> [UInt8]? = (self.fetch(name)?)?.data
+
+    /// An object with all that is known about it; nil when it is not there. Both are of one version, also when somebody writes meanwhile.
+    public fun read(name: String) fails GcsError -> Content? {
+        let p = self.place(name)?
+        for _ in 0..<5 {
+            let b = self.find(p)? ?? return nil
+            if let c = self.whole(p, b.version)? {
+                return some(Content(blob: b, data: c.data))
+            }
+        }
+        err(.connect("{name}: it changes faster than it can be read"))
+    }
+
+    fun fetch(name: String) fails GcsError -> Content? = self.whole(self.place(name)?, 0)
+
+    /// An object, checked against its checksum.
+    ///
+    /// @param version 0: the one that is there now, with those that come while it is read
+    fun whole(p: Place, version: Int) fails GcsError -> Content? {
+        var tried = 0
+        loop {
+            tried += 1
+            let (b, head) = download.first(self.access, p, version)? ?? return nil
+            let parts: Mutex[[[UInt8]]] = Mutex(List.filled(((b.size + download.PART - 1) / download.PART).max(1), []))
+            parts.with { inout l -> l[0] = head }
+            if head.count < b.size {
+                let r = download.rest(self.access, p, b, { at, d ->
+                    parts.with { inout l -> l[at / download.PART] = d }
+                })
+                if let err(e) = r {
+                    if !e.isMissing() || tried >= 5 {
+                        return err(e)
+                    }
+                    if version > 0 {
+                        return nil
+                    }
+                    continue
+                }
+            }
+            var all = head
+            var c = crc.crc32c(head)
+            for d in parts.get()[1:] {
+                all.addAll(d)
+                c = crc.crc32c(d, c)
+            }
+            if b.crc.isEmpty || crc.word(c) == b.crc {
+                return some(Content(blob: b, data: all))
+            }
+            if tried >= 3 {
+                return err(.damaged("{p.name}: what came has another checksum"))
+            }
+        }
+    }
+
+    /// A part of an object. (A checksum there is only of the whole.)
+    ///
+    /// @param at the first byte
+    /// @return fewer bytes when the object ends before
+    public fun bytesAt(name: String, at: Int, count: Int) fails GcsError -> [UInt8] {
+        if at < 0 || count < 1 {
+            return err(.invalid("{name}: no part begins at {at} and has {count} bytes"))
+        }
+        when self.access.ask(Ask(method: "GET", path: "/download{(self.place(name)?).path()}", query: [("alt", "media")], headers: ["Range": "bytes={at}-{at + count - 1}"], about: name)) {
+            ok(r) -> r.body
+            err(e) if e.status() == 416 -> []
+            err(e) -> err(e)
+        }
+    }
+
+    /// Gives an object piece by piece, in order, without holding it in memory. All pieces are of one version: when it is written meanwhile, that is an error, and so is a
+    /// wrong checksum at the end.
+    public fun pieces(name: String, f: ([UInt8]) fails -> ()) fails Error {
+        let p = self.place(name)?
+        let (b, head) = download.first(self.access, p)? ?? return refuse(.refused(status: 404, reason: "notFound", message: "{name}: it is not there"))?
+        var c = crc.crc32c(head)
+        if !head.isEmpty {
+            f(head)?
+        }
+        var at = head.count
+        while at < b.size {
+            let d = download.part(self.access, p, b, at, download.PART.min(b.size - at))?
+            c = crc.crc32c(d, c)
+            f(d)?
+            at += d.count
+        }
+        if !b.crc.isEmpty && crc.word(c) != b.crc {
+            return refuse(.damaged("{name}: what came has another checksum"))?
+        }
+    }
+
+    /// Gets an object into a file of this computer, by several tasks and without holding it in memory. The file appears when it is whole and its checksum is right.
+    ///
+    /// @return false when the object is not there
+    public fun getFile(name: String, to: String, onProgress: (Int, Int) -> () = { _, _ -> () }) fails GcsError -> Bool {
+        let p = self.place(name)?
+        let half = "{to}.{uuid.v4().simple()[0:8]}.part"
+        var tried = 0
+        loop {
+            tried += 1
+            let (b, head) = download.first(self.access, p)? ?? return false
+            when self.into(half, p, b, head, onProgress) {
+                ok(_) -> {
+                    fs.rename(half, to).mapErr { e -> GcsError.invalid("{to}: {e.message()}") }?
+                    return true
+                }
+                err(e) -> {
+                    let _ = fs.remove(half)
+                    let isWorth = when e {
+                        .damaged(_) -> true
+                        _ -> e.isMissing()
+                    }
+                    if !isWorth || tried >= 4 {
+                        return err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    fun into(half: String, p: Place, b: Blob, head: [UInt8], onProgress: (Int, Int) -> ()) fails GcsError {
+        let file = Mutex(File.open(half).mapErr { e -> GcsError.invalid(e.message()) }?)
+        let put = { at: Int, d: [UInt8] -> file.with { f -> f.writeAt(at, d).mapErr { e -> GcsError.invalid(e.message()) } } }
+        put(0, head)?
+        let done = Mutex(head.count)
+        onProgress(head.count, b.size)
+        if head.count < b.size {
+            download.rest(self.access, p, b, { at, d ->
+                let r = put(at, d)
+                done.with { inout n ->
+                    n += d.count
+                    onProgress(n, b.size)
+                }
+                r
+            })?
+        }
+        file.with { it.close() }
+        if !b.crc.isEmpty && upload.sumOf(half, b.size)? != b.crc {
+            return err(.damaged("{p.name}: what came has another checksum"))
+        }
+    }
+
+    /// What is known about an object, without what is in it; nil when it is not there.
+    public fun info(name: String) fails GcsError -> Blob? = self.find(self.place(name)?)
+
+    fun find(p: Place) fails GcsError -> Blob? = when self.access.ask(Ask(method: "GET", path: p.path(), about: p.name)) {
+        ok(r) -> some(blob.of(blob.parsed(r.body)?))
+        err(e) if e.isMissing() -> nil
+        err(e) -> return err(e)
+    }
+
+    // ---------- order ----------
+
+    /// All objects whose names begin so, by name.
+    public fun list(prefix: String = "") fails GcsError -> [Blob] {
+        var out: [Blob] = []
+        self.each(prefix) { b ->
+            out.append(b)
+            true
+        }?
+        out
+    }
+
+    /// Gives the objects one after another, while `f` says true. For buckets with more objects than fit in memory.
+    public fun each(prefix: String = "", f: (Blob) -> Bool) fails GcsError {
+        var next = ""
+        loop {
+            let p = self.page(prefix, "", next)?
+            for b in p.blobs {
+                if !f(b) {
+                    return
+                }
+            }
+            if p.next.isEmpty {
+                return
+            }
+            next = p.next
+        }
+    }
+
+    /// What lies directly in a folder: `""`, or `photos/2026`.
+    public fun folder(name: String = "") fails GcsError -> Folder {
+        var out = Folder(blobs: [], folders: [])
+        let prefix = if name.isEmpty || name.endsWith("/") { name } else { "{name}/" }
+        var next = ""
+        loop {
+            let p = self.page(prefix, "/", next)?
+            out.blobs.addAll(p.blobs)
+            out.folders.addAll(p.folders)
+            if p.next.isEmpty {
+                return out
+            }
+            next = p.next
+        }
+    }
+
+    fun page(prefix: String, by: String, next: String) fails GcsError -> Page {
+        var q = [("maxResults", "1000")]
+        if !prefix.isEmpty {
+            q.append(("prefix", prefix))
+        }
+        if !by.isEmpty {
+            q.append(("delimiter", by))
+        }
+        if !next.isEmpty {
+            q.append(("pageToken", next))
+        }
+        blob.page((self.access.ask(Ask(method: "GET", path: "/storage/v1/b/{self.name}/o", query: q, about: self.name))?).body)
+    }
+
+    /// Deletes an object.
+    ///
+    /// @return whether it was there
+    public fun delete(name: String, only: Only = .always) fails GcsError -> Bool {
+        let came = self.access.exchange(Ask(method: "DELETE", path: (self.place(name)?).path(), query: only.query(), about: name))
+        when came.result {
+            ok(_) -> true
+            err(e) if e.isMissing() -> came.wasLost
+            err(e) -> err(e)
+        }
+    }
+
+    /// Deletes all objects whose names begin so.
+    ///
+    /// @return how many were there
+    public fun deleteAll(prefix: String) fails GcsError -> Int {
+        if prefix.isEmpty {
+            return err(.invalid("an empty prefix would delete all objects; `remove(withAll: true)` does that, with the bucket"))
+        }
+        self.clear(prefix)
+    }
+
+    fun clear(prefix: String) fails GcsError -> Int {
+        let names = (self.list(prefix)?).map { it.name }.toList()
+        let next = Atomic(0)
+        let gone = Atomic(0)
+        let failed: Mutex[GcsError?] = Mutex(nil)
+        scope {
+            for _ in 0..<names.count.min(16) {
+                spawn {
+                    loop {
+                        let i = next.add(1)
+                        if i >= names.count || failed.get() != nil {
+                            break
+                        }
+                        when self.delete(names[i]) {
+                            ok(isGone) -> if isGone {
+                                gone.add(1)
+                            }
+                            err(e) -> failed.with { inout x -> x = x ?? e }
+                        }
+                    }
+                }
+            }
+        }
+        if let e = failed.get() {
+            return err(e)
+        }
+        gone.load()
+    }
+
+    /// Copies an object, without getting it.
+    ///
+    /// @param to the name of the copy
+    /// @param into another bucket
+    public fun copy(from: String, to: String, into: Bucket? = nil) fails GcsError -> Blob = self.rewrite(from, to, into ?? self, [:], .always, 0)
+
+    /// @param version of the object, or 0
+    fun rewrite(from: String, to: String, into: Bucket, about: [String: js.Value], only: Only, version: Int) fails GcsError -> Blob {
+        let path = "{(self.place(from)?).path()}/rewriteTo/b/{into.name}/o/{blob.step(to)?}"
+        var token = ""
+        loop {
+            var q = only.query()
+            if version > 0 {
+                q.append(("sourceGeneration", "{version}"))
+            }
+            if !token.isEmpty {
+                q.append(("rewriteToken", token))
+            }
+            let r = self.access.ask(Ask(method: "POST", path: path, query: q, data: if about.isEmpty { [] } else { js.encode(js.Value.obj(about)).bytes() }, type: "application/json", about: "{from} to {to}"))?
+            let v = blob.parsed(r.body)?
+            if v.get("done")?.asBool() ?? true {
+                return blob.of(v.get("resource") ?? js.Value.null)
+            }
+            // a large one, or one that goes far, takes several requests
+            token = v.get("rewriteToken")?.asStr() ?? return err(.answer("{from}: the copy did not end, and cannot go on"))
+        }
+    }
+
+    /// Gives an object another name, at once: nobody sees both or none.
+    public fun move(from: String, to: String) fails GcsError -> Blob {
+        let path = "{(self.place(from)?).path()}/moveTo/o/{blob.step(to)?}"
+        let b = self.info(from)? ?? return err(.refused(status: 404, reason: "notFound", message: "{from}: it is not there"))
+        // (only this version: asked again after a lost answer, it must not take one that came later)
+        when self.access.ask(Ask(method: "POST", path: path, query: [("ifSourceGenerationMatch", "{b.version}")], about: "{from} to {to}")) {
+            ok(r) -> blob.of(blob.parsed(r.body)?)
+            err(e) if e.isMissing() || e.isChanged() -> {
+                // it is gone: did we do that?
+                let t = self.info(to)?
+                if let t = t {
+                    if t.size == b.size && t.crc == b.crc {
+                        return t
+                    }
+                }
+                err(e)
+            }
+            err(e) -> err(e)
+        }
+    }
+
+    /// Moves an object to where it is cheaper to keep, or quicker to read.
+    public fun setStorage(name: String, storage: Storage) fails GcsError {
+        let b = self.info(name)? ?? return err(.refused(status: 404, reason: "notFound", message: "{name}: it is not there"))
+        var w = about(name, b.type, b.metadata, b.cache, storage)
+        if !b.encoding.isEmpty {
+            w["contentEncoding"] = js.Value.str(b.encoding)
+        }
+        let came = self.rewrite(name, name, self, w, .same(b.version), b.version)
+        if let err(e) = came {
+            // (its own answer may have been lost)
+            let now = self.info(name)?
+            if e.isChanged() && now?.storage == storage.word() && now?.crc == b.crc {
+                return
+            }
+            return err(e)
+        }
+    }
+
+    // ---------- links ----------
+
+    /// An address under which everybody who has it can get this object, for a while: at most 7 days. Nothing is asked, so nothing says whether the object is there.
+    ///
+    /// @param saveAs a name under which a browser saves it, instead of showing it
+    public fun link(name: String, seconds: Int, saveAs: String = "") fails GcsError -> String {
+        let clean = saveAs.replace("\"", "'").replace("\r", " ").replace("\n", " ")
+        self.linked(name, "GET", seconds, if saveAs.isEmpty { [] } else { [("response-content-disposition", "attachment; filename=\"{clean}\"")] })
+    }
+
+    /// An address to which somebody without an account can send this object, with a `PUT`. It replaces one that is there.
+    public fun uploadLink(name: String, seconds: Int) fails GcsError -> String = self.linked(name, "PUT", seconds, [])
+
+    fun linked(name: String, method: String, seconds: Int, more: [(String, String)]) fails GcsError -> String {
+        blob.step(name)?
+        link.signed(self.access.login, method, self.access.address, "/{self.name}/{url.percentEncode(name, keep: "-._~/")}", more, seconds, time.now())
+    }
+
+    // ---------- the bucket ----------
+
+    /// Makes the bucket, unless it is there. What is in it is private.
+    ///
+    /// @param location where in the world: `EU`, `US`, `asia-southeast2`; it stays there
+    /// @param project its id, when the account does not say it
+    /// @return whether it was made now
+    public fun make(location: String = "US", storage: Storage = .standard, project: String = "") fails GcsError -> Bool {
+        let p = if project.isEmpty { self.access.login.project() } else { project }
+        if p.isEmpty {
+            return err(.invalid("which project? Give its id with project:, or set GOOGLE_CLOUD_PROJECT"))
+        }
+        let w = ["name": js.Value.str(self.name), "location": js.Value.str(location), "storageClass": js.Value.str(storage.word()), "iamConfiguration": js.Value.obj(["uniformBucketLevelAccess": js.Value.obj(["enabled": js.Value.bool(true)]), "publicAccessPrevention": js.Value.str("enforced")])]
+        when self.access.ask(Ask(method: "POST", path: "/storage/v1/b", query: [("project", p)], data: js.encode(js.Value.obj(w)).bytes(), type: "application/json", about: self.name)) {
+            ok(_) -> true
+            // the names of buckets are the same for the whole world: is it one that we may use?
+            err(e) if e.status() == 409 -> when self.exists() {
+                ok(_) -> false
+                err(x) if x.isForbidden() -> err(.refused(status: 409, reason: "conflict", message: "{self.name}: somebody else has a bucket of this name; the whole world shares the names"))
+                err(x) -> err(x)
+            }
+            err(e) -> err(e)
+        }
+    }
+
+    /// Whether the bucket is there.
+    public fun exists() fails GcsError -> Bool = when self.access.ask(Ask(method: "GET", path: "/storage/v1/b/{self.name}", about: self.name)) {
+        ok(_) -> true
+        err(e) if e.status() == 404 -> false
+        err(e) -> return err(e)
+    }
+
+    /// Deletes the bucket.
+    ///
+    /// @param withAll also when something is in it, with all of it
+    public fun remove(withAll: Bool = false) fails GcsError {
+        if withAll {
+            self.clear("")?
+        }
+        self.access.ask(Ask(method: "DELETE", path: "/storage/v1/b/{self.name}", about: self.name))?
+    }
+}
+
+/// Where an object is written piece by piece.
+public class Writer {
+    let access: Access
+    let bucket: String
+    let name: String
+    let about: js.Value
+    let only: Only
+    let state: Mutex[Draft] = Mutex(Draft())
+
+    public fun write(data: [UInt8]) fails GcsError = self.state.with { inout s ->
+        s.sum = crc.crc32c(data, s.sum)
+        s.data.addAll(data)
+        // (one piece stays back: the last one ends the object)
+        while s.data.count > upload.PIECE {
+            if s.uri.isEmpty {
+                s.uri = upload.begin(self.access, self.bucket, self.name, self.about, self.only)?
+            }
+            when upload.push(self.access, s.uri, self.name, s.data[0:upload.PIECE], s.at, -1, "", s.at, { _ -> () })? {
+                .has(n) -> s.at = n
+                _ -> return err(.connect("{self.name}: Google forgot the upload"))
+            }
+            s.data = s.data[upload.PIECE:]
+        }
+    }
+
+    public fun writeText(text: String) fails GcsError = self.write(text.bytes())
+
+    /// Ends the object; `.has(0)` when it is small and nothing was sent yet.
+    internal fun finish() fails GcsError -> Far = self.state.with { inout s ->
+        if s.uri.isEmpty {
+            return .has(0)
+        }
+        when upload.push(self.access, s.uri, self.name, s.data, s.at, s.at + s.data.count, crc.word(s.sum), s.at, { _ -> () })? {
+            .done(b) -> .done(b)
+            _ -> err(.connect("{self.name}: Google forgot the upload"))
+        }
+    }
+
+    internal fun rest() -> [UInt8] = self.state.with { it.data }
+}
+
+struct Draft {
+    data: [UInt8] = []
+    uri: String = ""
+    /// How much of the object was sent.
+    at: Int = 0
+    sum: Int = 0
+}
+
+internal fun make(access: Access, name: String) -> Bucket = Bucket(access: access, name: name)
+
+fun decoded[T: Json](b: Blob, data: [UInt8]) fails GcsError -> T =
+    js.decode[T](blob.asText(b, data)?).mapErr { e -> .shape("{b.name}: {e.message()}") }
+
+/// What an object is to be, as Google wants to know it.
+fun about(name: String, type: String, metadata: [String: String], cache: String, storage: Storage?) -> [String: js.Value] {
+    var w = ["contentType": js.Value.str(if type.isEmpty { blob.typeOf(name) } else { type })]
+    if !cache.isEmpty {
+        w["cacheControl"] = js.Value.str(cache)
+    }
+    if let s = storage {
+        w["storageClass"] = js.Value.str(s.word())
+    }
+    if !metadata.isEmpty {
+        var m: [String: js.Value] = [:]
+        for (k, v) in metadata {
+            m[k] = js.Value.str(v)
+        }
+        w["metadata"] = js.Value.obj(m)
+    }
+    w
+}
