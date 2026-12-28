@@ -1,0 +1,467 @@
+//! Without GitLab: a server of our own keeps files and commits as GitLab does, lets somebody else be faster, and loses answers.
+//! With `GITLAB_LOG=<file>` it writes down every request, to be checked with GitLab's own description of its API.
+
+import std.base64
+import std.crypto
+import std.env
+import std.fs
+import std.json as js
+import std.net
+import std.task.{Atomic, Mutex}
+import std.time
+import std.url
+import client
+import client.{Client}
+import objects
+import errors.{GitLabError}
+import events
+import events.{Event}
+import objects.{at, listAt, textAt}
+
+struct Got {
+    method: String
+    /// Without `/api/v4`, not decoded.
+    path: String
+    query: String
+    headers: String
+    body: [UInt8]
+
+    fun json() -> js.Value = js.decode[js.Value](net.text(self.body) ?? "").ok() ?? js.Value.null
+}
+
+/// Answers each request with what `f` makes of it and of its number; a status of 0 closes the connection without a word.
+fun served(f: (Int, Got) -> (Int, String, String), use: (Client) -> ()) -> [Got] {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let isOver = Atomic(false)
+    let all: Mutex[[Got]] = Mutex([])
+    scope {
+        spawn {
+            var n = 0
+            while let ok(c) = l.accept() {
+                if isOver.load() {
+                    c.close()
+                    break
+                }
+                if let some(g) = heard(c) {
+                    all.with { inout h -> h.append(g) }
+                    let (status, more, body) = f(n, g)
+                    n += 1
+                    if status > 0 {
+                        let _ = c.write("HTTP/1.1 {status} X\r\n{more}Content-Length: {body.byteCount()}\r\nConnection: close\r\n\r\n{body}".bytes())
+                        c.shutdown()
+                    }
+                }
+                c.close()
+            }
+        }
+        let gl = client.connect("t-1", server: "http://{l.address}/", timeout: 5.0, patience: 5.0).unwrap()
+        use(gl)
+        gl.close()
+        isOver.store(true)
+        if let ok(x) = net.connect(l.address) {
+            x.close()
+        }
+    }
+    l.close()
+    time.sleep(0.2)
+    let got = all.get()
+    if let some(path) = env.var("GITLAB_LOG") {
+        let lines = got.map { "{js.encode([it.method, it.path, it.query, if it.headers.contains("application/json") { net.text(it.body) ?? "" } else { "" }])}\n" }.join("")
+        fs.writeText(path, (fs.readText(path).ok() ?? "") + lines).unwrap()
+    }
+    got
+}
+
+fun heard(c: net.Conn) -> Got? {
+    var got: [UInt8] = []
+    var head = -1
+    var need = 0
+    loop {
+        if head < 0 {
+            if let i = endOfHead(got) {
+                head = i
+                need = i + lengthIn(net.text(got[0:i]) ?? "")
+            }
+        }
+        if (head >= 0 && got.count >= need) || (c.readInto(&got).ok() ?? 0) == 0 {
+            break
+        }
+    }
+    if head < 0 {
+        return nil
+    }
+    let top = net.text(got[0:head]) ?? ""
+    let line = top.split("\r\n")[0].split(" ")
+    let target = line[1].split("?")
+    Got(method: line[0], path: target[0].removePrefix("/api/v4"), query: if target.count > 1 { target[1] } else { "" }, headers: top.lowercased(), body: got[head:])
+}
+
+fun endOfHead(b: [UInt8]) -> Int? {
+    for i in 0..<(b.count - 3).max(0) {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return i + 4
+        }
+    }
+    nil
+}
+
+fun lengthIn(head: String) -> Int {
+    for l in head.lowercased().split("\r\n") {
+        if l.startsWith("content-length:") {
+            return l.removePrefix("content-length:").trim().parseInt().unwrap()
+        }
+    }
+    0
+}
+
+fun no[T](r: T fails GitLabError) -> GitLabError = when r {
+    ok(_) -> .answer("it went well")
+    err(e) -> e
+}
+
+// ---------- files ----------
+
+/// A branch: its files with the commit that changed each last, and how many commits there were.
+class Repo {
+    files: [String: ([UInt8], String)] = [:]
+    n: Int = 1
+
+    fun commit(actions: [js.Value]) -> (Int, String) {
+        let id = "c{self.n + 1}"
+        var next = self.files
+        for a in actions {
+            let path = textAt(a, "file_path")
+            let old = next.get(path)
+            let last = textAt(a, "last_commit_id")
+            when textAt(a, "action") {
+                "create" -> if old != nil { return (400, "\{\"message\":\"A file with this name already exists\"\}") }
+                _ -> {
+                    let o = old ?? return (400, "\{\"message\":\"A file with this name doesn't exist\"\}")
+                    if last != o.1 {
+                        return (400, "\{\"message\":\"The file has changed since you started editing it: {path}\"\}")
+                    }
+                }
+            }
+            if textAt(a, "action") == "delete" {
+                next.remove(path)
+            } else {
+                next[path] = (base64.decode(textAt(a, "content")).unwrap(), id)
+            }
+        }
+        self.files = next
+        self.n += 1
+        (201, "\{\"id\":\"{id}\"\}")
+    }
+
+    fun answer(g: Got) -> (Int, String, String) {
+        if g.path.contains("/repository/branches/") {
+            return if g.path.endsWith("/main") { (200, "", "\{\"name\":\"main\",\"commit\":\{\"id\":\"c{self.n}\"\}\}") } else { (404, "", "\{\"message\":\"404 Branch Not Found\"\}") }
+        }
+        if g.path.contains("/repository/files/") {
+            let path = url.percentDecode(g.path.split("/repository/files/")[1]).unwrap()
+            let (data, last) = self.files.get(path) ?? return (404, "", "\{\"message\":\"404 File Not Found\"\}")
+            return (200, "", "\{\"file_path\":{js.encode(path)},\"encoding\":\"base64\",\"content\":\"{base64.encode(data)}\",\"last_commit_id\":\"{last}\"\}")
+        }
+        let (status, body) = self.commit(listAt(g.json(), "actions"))
+        (status, "", body)
+    }
+
+    fun text(path: String) -> String? = self.files.get(path).map { net.text(it.0) ?? "" }
+}
+
+fun next(old: String?) -> String = "{(old ?? "0").parseInt().unwrap() + 1}"
+
+@test
+fun severalFilesInOneCommit() {
+    let r = Mutex(Repo())
+    r.with { inout x -> x.files = ["VERSION": ("1".bytes(), "c1"), "old name \u{e9}.txt": ("x".bytes(), "c1")] }
+    let all = served({ n, g -> r.with { inout x -> x.answer(g) } }) { gl ->
+        let p = gl.project("group/sub/name").unwrap()
+        let id = p.change("main", "Next \"version\"") { f ->
+            f.write("VERSION", next(f.text("VERSION")?))?
+            assertEq(f.text("VERSION")?, some("2"))
+            f.write("dir/new.txt", "new")?
+            f.delete("old name \u{e9}.txt")?
+            f.delete("never there")?
+            ok(())
+        }.unwrap()
+        assertEq(id, "c2")
+        // the same again is no commit
+        assertEq(p.change("main", "m") { f -> f.write("VERSION", "2")? }.unwrap(), "")
+        assert(p.change("main", "m") { f -> f.write("../x", "2")? }.isErr())
+        assert(p.change("other", "m") { f -> f.write("x", "2")? }.isErr())
+        assert(p.change("main", "m") { f ->
+            f.write("VERSION", "9")?
+            err(Error.msg("no"))
+        }.isErr())
+        p.change("other", "m", from: "main") { f -> f.write("on-other", "2")? }.unwrap()
+    }
+    let now = r.with { inout x -> (x.text("VERSION"), x.text("dir/new.txt"), x.text("old name \u{e9}.txt")) }
+    assertEq(now, (some("2"), some("new"), nil))
+    assert(all[0].path.startsWith("/projects/group%2Fsub%2Fname/"))
+    assert(all[0].headers.contains("authorization: bearer t-1"))
+    let commits = all.filter { it.path.endsWith("/commits") }.toList()
+    assertEq(commits.count, 2)
+    assertEq(textAt(commits[1].json(), "start_branch"), "main")
+}
+
+/// Somebody else commits between reading and writing: both changes are there.
+@test
+fun nobodysChangeIsLost() {
+    let r = Mutex(Repo())
+    r.with { inout x -> x.files = ["n": ("5".bytes(), "c1")] }
+    let races = Atomic(0)
+    let _ = served({ n, g ->
+        if g.method == "POST" && races.add(1) < 2 {
+            r.with { inout x ->
+                let last = x.files.get("n").unwrap().1
+                x.commit(["\{\"action\":\"update\",\"file_path\":\"n\",\"content\":\"{base64.encode(next(x.text("n")).bytes())}\",\"last_commit_id\":\"{last}\"\}"].map { js.decode[js.Value](it).unwrap() })
+            }
+        }
+        r.with { inout x -> x.answer(g) }
+    }) { gl ->
+        let p = gl.project("a/b").unwrap()
+        p.change("main", "m") { f -> f.write("n", next(f.text("n")?))? }.unwrap()
+    }
+    // 5, two of the others, and ours
+    assertEq(r.with({ inout x -> x.text("n") }), some("8"))
+}
+
+/// The commit was made and its answer got lost: it is not made twice.
+@test
+fun aLostAnswer() {
+    let r = Mutex(Repo())
+    r.with { inout x -> x.files = ["n": ("5".bytes(), "c1")] }
+    let posts = Atomic(0)
+    let _ = served({ n, g ->
+        let a = r.with { inout x -> x.answer(g) }
+        if g.method == "POST" && posts.add(1) == 0 { (0, "", "") } else { a }
+    }) { gl ->
+        let p = gl.project("a/b").unwrap()
+        assertEq(p.change("main", "m") { f -> f.write("n", next(f.text("n")?))? }.unwrap(), "c2")
+    }
+    assertEq((r.with({ inout x -> x.text("n") }), posts.load()), (some("6"), 1))
+}
+
+// ---------- requests ----------
+
+/// Every other call once: what is asked is written down, and the answers have what is read from them.
+@test
+fun everythingOnce() {
+    let user = "\{\"id\":7,\"username\":\"ann\",\"name\":\"Ann\"\}"
+    let thing = "\{\"id\":70,\"iid\":3,\"title\":\"T\",\"description\":\"D\",\"state\":\"opened\",\"author\":{user},\"labels\":[\"bug\"],\"assignees\":[{user}],\"sha\":\"abc\",\"body\":\"B\",\"status\":\"success\",\"name\":\"N\",\"tag_name\":\"v1\",\"merge_commit_sha\":null,\"squash_commit_sha\":\"def\",\"detailed_merge_status\":\"mergeable\",\"source_branch\":\"f\",\"target_branch\":\"main\"\}"
+    let all = served({ n, g ->
+        let isList = g.method == "GET" && ["issues", "merge_requests", "notes", "diffs", "tree", "commits", "releases", "pipelines", "jobs", "users", "projects"].contains(g.path.split("/").last ?? "")
+        (200, "", if g.path == "/users" { "[{user}]" } else if isList { "[{thing}]" } else { thing })
+    }) { gl ->
+        let p = gl.project("a/b").unwrap()
+        let i = p.open("T \"x\"", text: "D", labels: ["bug"], people: ["ann"], isConfidential: true).unwrap()
+        assertEq((i.number, i.title, i.isOpen, i.labels, i.people, i.author.username), (3, "T", true, ["bug"], ["ann"], "ann"))
+        p.edit(3, title: "N", text: "", people: [], add: ["a", "b"], remove: ["c"]).unwrap()
+        p.close(3).unwrap()
+        p.reopen(3).unwrap()
+        assertEq(p.comment(.issue(3), "hi", isInternal: true).unwrap().text, "B")
+        p.comment(.merge(3), "hi").unwrap()
+        assertEq(p.comments(.merge(3)).unwrap().count, 1)
+        p.rewrite(.issue(3), 70, "new").unwrap()
+        p.report(.merge(3), "size", "1 MB").unwrap()
+        assert(p.report(.merge(3), "a-->", "x").isErr())
+        p.issues(state: .closed, labels: ["a b", "c"], search: "x&y").unwrap()
+        let m = p.propose("T", from: "f", into: "main", text: "D", labels: ["bug"], people: ["ann"], reviewers: ["ann"], isDraft: true, removes: true).unwrap()
+        assertEq((m.number, m.commit, m.merged, m.status, m.from), (3, "abc", "def", "mergeable", "f"))
+        p.merges(from: "f", into: "main", labels: ["x"]).unwrap()
+        p.editMerge(3, title: "T", add: ["q"]).unwrap()
+        p.closeMerge(3).unwrap()
+        p.changes(3).unwrap()
+        p.approve(3, commit: "abc").unwrap()
+        p.merge(3, commit: "abc", squash: true, whenReady: true, removes: true, message: "M").unwrap()
+        p.merge(3, message: "M").unwrap()
+        p.files("src", at: "main", deep: true).unwrap()
+        p.commits(at: "main", path: "a b").unwrap()
+        p.commit("main").unwrap()
+        p.mark("abc", "tests", .success, text: "good", link: "https://example.com", branch: "main").unwrap()
+        p.releases().unwrap()
+        p.release().unwrap()
+        p.release("v1/a").unwrap()
+        p.publish("v1", text: "D", at: "main").unwrap()
+        p.pipelines(branch: "main", commit: "abc").unwrap()
+        let l = p.start("main", variables: ["A": "1"], inputs: ["b": "2"]).unwrap()
+        assert(l.isDone() && p.waitFor(l).unwrap().isDone())
+        p.retry(l).unwrap()
+        p.cancel(l).unwrap()
+        let j = p.jobs(l).unwrap()[0]
+        p.job(70).unwrap()
+        p.play(j).unwrap()
+        gl.me().unwrap()
+        gl.projects(search: "x").unwrap()
+    }
+    let merges = all.filter { it.path.endsWith("/merge") }.toList()
+    assertEq(net.text(merges[0].body), some("\{\"sha\":\"abc\",\"squash\":true,\"auto_merge\":true,\"should_remove_source_branch\":true,\"squash_commit_message\":\"M\"\}"))
+    assertEq(net.text(merges[1].body), some("\{\"merge_commit_message\":\"M\"\}"))
+    let q = all.filter { it.path.endsWith("/issues") && it.method == "GET" }.toList()[0].query
+    assert(q.contains("state=closed") && q.contains("labels=a%20b%2Cc") && q.contains("search=x%26y"), q)
+}
+
+@test
+fun filesOfReleases() {
+    let path = "{env.var("TMPDIR") ?? "/tmp"}/suraes-gl.bin"
+    let data = "a\u{0}b".repeat(1000)
+    fs.writeText(path, data).unwrap()
+    let all = served({ n, g ->
+        if g.path.contains("/assets/links") {
+            return (201, "", "\{\"id\":1,\"name\":\"tea.bin\",\"url\":\"http://{g.headers.split("\r\nhost: ")[1].split("\r\n")[0]}/dl\"\}")
+        }
+        if g.path == "/dl" { (200, "", data) } else { (201, "", "\{\}") }
+    }) { gl ->
+        let p = gl.project("a/b").unwrap()
+        let l = p.attach("v1/ü", path, name: "tea.bin").unwrap()
+        p.fetch(l, "{path}.2").unwrap()
+        assert(p.attach("v1", "/no/such").isErr())
+    }
+    assertEq((all[0].method, all[0].path), ("PUT", "/projects/a%2Fb/packages/generic/release/v1---/tea.bin"))
+    assertEq(all[0].body, data.bytes())
+    assertEq(fs.readText("{path}.2").unwrap(), data)
+    fs.remove(path).unwrap()
+    fs.remove("{path}.2").unwrap()
+}
+
+/// What a job writes comes piece by piece, and no letter is cut in two.
+@test
+fun followingALog() {
+    let whole = "one\nz\u{fc}rich \u{6771}\u{4eac}\nend\n".bytes()
+    let asks = Atomic(0)
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let pieces: Mutex[[String]] = Mutex([])
+    scope {
+        spawn {
+            // twice as many answers: how the job stands, and what it wrote
+            for n in 0..<2 * whole.count {
+                let c = l.accept().unwrap()
+                let g = heard(c).unwrap()
+                let k = n / 2 + 1
+                let body = if g.path.endsWith("/trace") { whole[0:k] } else { "\{\"id\":5,\"status\":\"{if k == whole.count { "success" } else { "running" }}\"\}".bytes() }
+                let _ = c.write("HTTP/1.1 200 X\r\nContent-Length: {body.count}\r\nConnection: close\r\n\r\n".bytes() + body)
+                c.shutdown()
+                c.close()
+                asks.add(1)
+            }
+        }
+        let gl = client.connect("t", server: "http://{l.address}").unwrap()
+        let p = gl.project("a/b").unwrap()
+        let j = objects.jobOf(js.decode[js.Value]("\{\"id\":5\}").unwrap())
+        assertEq(p.follow(j, every: 0.0) { s -> pieces.with { inout x -> x.append(s) } }.unwrap().status, "success")
+        gl.close()
+    }
+    l.close()
+    assertEq(pieces.get().join("").bytes(), whole)
+    assert(pieces.get().contains("\u{fc}") && pieces.get().contains("\u{6771}"))
+}
+
+@test
+fun waitsAndErrors() {
+    let all = served({ n, g ->
+        when n {
+            0 -> (429, "Retry-After: 0\r\n", "Retry later")
+            1 -> (502, "", "<html>")
+            2 -> (200, "", "\{\"id\":7\}")
+            3 -> (429, "Retry-After: 99\r\n", "Retry later")
+            4 -> (400, "", "\{\"message\":\{\"title\":[\"can't be blank\",\"is odd\"],\"base\":[\"No\"]\}\}")
+            5 -> (0, "", "")
+            6 -> (302, "Location: https://elsewhere.example/x?secret=1\r\n", "")
+            _ -> (404, "", "\{\"message\":\"404 Project Not Found\"\}")
+        }
+    }) { gl ->
+        let p = gl.project("a/b").unwrap()
+        assertEq(gl.me().unwrap().id, 7)
+        assertEq(no(gl.me()).message(), "gitlab: too many requests; again in 100 s")
+        let m = no(p.open("")).message()
+        assert(m.contains("title can't be blank; is odd") && m.contains("No") && m.endsWith("(HTTP 400)"), m)
+        // what makes something new is not sent twice
+        if let .connect(_) = no(p.open("x")) {} else { assert(false) }
+        let e = no(p.open("x")).message()
+        assert(e.contains("elsewhere.example/x") && !e.contains("secret"), e)
+        assertEq(no(p.info()).message(), "gitlab: Project Not Found (HTTP 404)")
+    }
+    assertEq(all.count, 8)
+}
+
+/// Two pages; and one that leads to somebody else, who must not get the token.
+@test
+fun pages() {
+    let all = served({ n, g ->
+        let host = g.headers.split("\r\nhost: ")[1].split("\r\n")[0]
+        when n {
+            0 -> (200, "Link: <http://{host}/api/v4/x?a=1,2&page=2>; rel=\"next\", <http://{host}/api/v4/x>; rel=\"first\"\r\n", "[1,2]")
+            1 -> (200, "Link: <http://{host}/api/v4/x>; rel=\"first\"\r\n", "[3]")
+            _ -> (200, "Link: <http://evil.example/x>; rel=\"next\"\r\n", "[1]")
+        }
+    }) { gl ->
+        assertEq(gl.list("/x").unwrap().count, 3)
+        assert(no(gl.list("/x")).message().contains("evil.example"))
+    }
+    assertEq(all[1].query, "a=1,2&page=2")
+}
+
+@test
+fun names() {
+    let gl = client.connect("t").unwrap()
+    for n in ["", "a", "a//b", "../a", "/a/b", "a/b/"] {
+        assert(gl.project(n).isErr(), n)
+    }
+    assert(gl.project("12").isOk() && gl.project("a/b/c").isOk())
+    assert(client.connect("a b").isErr() && client.connect("t", server: "git.example.com").isErr())
+}
+
+// ---------- webhooks ----------
+
+fun example(kind: String) -> Event {
+    let all = js.decode[js.Value](fs.readText("tests/data/webhooks.json").unwrap()).unwrap()
+    let body = js.encode(at(all, kind))
+    let secret = "whsec_{base64.encode("a key of 24 letters now!".bytes())}"
+    let t = "{Int(time.now())}"
+    let sign = base64.encode(crypto.hmacSha256("a key of 24 letters now!".bytes(), "id-1.{t}.{body}".bytes()))
+    events.event(body, secret: secret) { name ->
+        when name {
+            "webhook-id" -> some("id-1")
+            "webhook-timestamp" -> some(t)
+            "webhook-signature" -> some("v1,AAAA v1,{sign}")
+            _ -> nil
+        }
+    }.unwrap()
+}
+
+/// The examples of GitLab's documentation.
+@test
+fun webhooks() {
+    let p = example("push")
+    assertEq((p.id, p.project), ("id-1", "mike/diaspora"))
+    if let .push(x) = p.what {
+        assertEq((x.branch, x.tag, x.count, x.after), ("master", "", 4, "da1560886d4f094c3e6c9ef40349f7d38b5d27d7"))
+        assert(!x.commits.isEmpty && !x.commits[0].message.isEmpty)
+    } else { assert(false) }
+    if let .push(x) = example("tag_push").what { assertEq((x.branch, x.tag, x.before), ("", "v1.0.0", "")) } else { assert(false) }
+    if let .issue(action, i) = example("issue").what { assertEq((action, i.number, i.isOpen, i.labels), ("open", 23, true, ["API"])) } else { assert(false) }
+    if let .merge(_, m) = example("merge_request").what { assert(m.number == 16 && m.commit.count == 40 && !m.into.isEmpty) } else { assert(false) }
+    if let .comment(.issue(n), c) = example("note_Issue").what { assertEq((n, c.text), (17, "Hello world")) } else { assert(false) }
+    if let .comment(.merge(n), _) = example("note_MergeRequest").what { assertEq(n, 1) } else { assert(false) }
+    if let .other(k) = example("note_Commit").what { assertEq(k, "note") } else { assert(false) }
+    if let .pipeline(x) = example("pipeline").what { assertEq((x.id, x.status, x.branch), (31, "success", "master")) } else { assert(false) }
+    if let .job(x) = example("build").what { assertEq((x.id, x.name, x.stage), (1977, "test", "test")) } else { assert(false) }
+    if let .release(action, x) = example("release").what { assertEq((action, x.tag), ("create", "v1.1")) } else { assert(false) }
+    if let .other(k) = example("deployment").what { assertEq(k, "deployment") } else { assert(false) }
+}
+
+@test
+fun webhooksOfOthers() {
+    let body = "\{\"object_kind\":\"push\"\}"
+    let secret = "whsec_{base64.encode("k".bytes())}"
+    let old = "{Int(time.now()) - 1000}"
+    let sign = "v1,{base64.encode(crypto.hmacSha256("k".bytes(), "i.{old}.{body}".bytes()))}"
+    let late = events.event(body, secret: secret) { n -> if n == "webhook-id" { some("i") } else if n == "webhook-timestamp" { some(old) } else if n == "webhook-signature" { some(sign) } else { nil } }
+    assert(no(late).message().contains("too old"))
+    assert(no(events.event(body, secret: secret) { _ -> nil }).message().contains("signature"))
+    // the older way
+    assert(events.event(body, secret: "s3") { n -> if n == "x-gitlab-token" { some("s3") } else { nil } }.isOk())
+    assert(events.event(body, secret: "s3") { n -> if n == "x-gitlab-token" { some("s4") } else { nil } }.isErr())
+    assert(events.event(body, secret: "") { _ -> some("") }.isErr())
+}

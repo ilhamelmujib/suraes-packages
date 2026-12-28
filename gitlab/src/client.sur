@@ -1,0 +1,247 @@
+//! The connection to GitLab: who asks, how often, and one page after the other.
+
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.time
+import std.url
+import std.x509
+import errors
+import errors.{GitLabError}
+import objects.{Info, User, infoOf, listAt, textAt, userOf}
+
+/// An answer: its text, and the address of the next page or "".
+internal struct Page {
+    internal body: String
+    internal next: String = ""
+}
+
+/// GitLab, for one token. Share one by all tasks of a program: it keeps its connections. Nothing is sent yet.
+///
+/// Without a token, only what is public can be read. In a job of GitLab CI, nothing needs to be given: the server is the one that runs the job, and it is asked with the job's own token,
+/// which may do less than others.
+///
+/// @param token a personal, project or group access token, or one of OAuth; without it, the variable `GITLAB_TOKEN`
+/// @param server your own GitLab: `https://git.example.com`; without it, that of the job or gitlab.com
+/// @param patience how many seconds, at most, a call waits when there were too many requests
+public fun connect(token: String = "", server: String = "", timeout: Double = 60.0, patience: Double = 60.0, roots: [x509.Cert] = []) fails GitLabError -> Client {
+    var t = if token.isEmpty { env.var("GITLAB_TOKEN") ?? "" } else { token }
+    var isJob = false
+    if t.isEmpty && server.isEmpty {
+        t = env.var("CI_JOB_TOKEN") ?? ""
+        isJob = !t.isEmpty
+    }
+    if t.bytes().any { it <= 32 || it >= 127 } {
+        return err(.invalid("this is no token"))
+    }
+    var to = if server.isEmpty { env.var("CI_SERVER_URL") ?? "https://gitlab.com" } else { server }
+    while to.endsWith("/") {
+        to = to[:to.count - 1]
+    }
+    to = to.removeSuffix("/api/v4")
+    if !to.startsWith("https://") && !to.startsWith("http://") {
+        return err(.invalid("a server begins with https://, not \"{to}\""))
+    }
+    Client(token: t, isJob: isJob, endpoint: "{to}/api/v4", patience: patience, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots))
+}
+
+public class Client {
+    let token: String
+    let isJob: Bool
+    internal let endpoint: String
+    internal let patience: Double
+    let http: http.Client
+
+    /// Whose token this is.
+    public fun me() fails GitLabError -> User = userOf(self.get("/user")?)
+
+    /// Somebody by their username; nil when there is nobody.
+    public fun user(username: String) fails GitLabError -> User? = (self.list("/users?username={escaped(username)}", limit: 1)?).first.map(userOf)
+
+    /// Projects, the last active first.
+    ///
+    /// @param search what is in their name
+    /// @param mine only those that the owner of the token is a member of
+    public fun projects(search: String = "", mine: Bool = true, limit: Int = 100) fails GitLabError -> [Info] =
+        (self.list("/projects?order_by=last_activity_at&membership={mine}{given("search", search)}", limit: limit)?).map(infoOf)
+
+    // ---------- anything ----------
+
+    /// Any request of the API that answers with JSON.
+    ///
+    /// @param path with its query: `/projects/42/labels`
+    /// @param body as JSON
+    public fun call(method: String, path: String, body: String = "") fails GitLabError -> js.Value = parsed((self.ask(method, path, body)?).body)
+
+    /// What is at a path, as a struct of yours with `@derive(Json)`: name the fields as GitLab does, and leave out the others.
+    public fun read[T: Json](path: String) fails GitLabError -> T =
+        js.decode[T]((self.ask("GET", path)?).body).mapErr { e -> .answer("{path} is not of the struct asked for: {e.message()}") }
+
+    /// Any list, over as many pages as it takes.
+    public fun list(path: String, limit: Int = 100) fails GitLabError -> [js.Value] {
+        var out: [js.Value] = []
+        if limit > 0 {
+            self.each(path, page: limit) { v ->
+                out.append(v)
+                out.count < limit
+            }?
+        }
+        out
+    }
+
+    /// Goes through any list, without holding all of it, until `body` returns false.
+    ///
+    /// @param page how many are asked for at a time, up to 100
+    public fun each(path: String, page: Int = 100, body: (js.Value) -> Bool) fails GitLabError {
+        var next = "{path}{if path.contains("?") { "&" } else { "?" }}per_page={page.max(1).min(100)}"
+        while !next.isEmpty {
+            let p = self.ask("GET", next)?
+            for x in (parsed(p.body)?).asList() ?? return err(.answer("{path} is no list")) {
+                if !body(x) {
+                    return
+                }
+            }
+            next = p.next
+        }
+    }
+
+    /// Asks with GraphQL, which gets much at once: the fields of the query as a struct of yours.
+    ///
+    /// @param variables as JSON: `\{"path": "group/name"\}`
+    public fun graphql[T: Json](query: String, variables: String = "\{\}") fails GitLabError -> T {
+        let r = self.send("POST", "{self.endpoint.removeSuffix("/v4")}/graphql", http.jsonBody("\{\"query\":{js.encode(query)},\"variables\":{variables}\}"), repeats: !query.trim().startsWith("mutation"))?
+        let v = parsed(r.text().ok() ?? "")?
+        let wrong = listAt(v, "errors")
+        if !wrong.isEmpty {
+            return err(.server(status: 422, reason: wrong.map { textAt(it, "message") }.join("; ")))
+        }
+        js.decode[T](js.encode(v.get("data") ?? js.Value.null)).mapErr { e -> .answer("the answer is not of the struct asked for: {e.message()}") }
+    }
+
+    internal fun get(path: String) fails GitLabError -> js.Value = parsed((self.ask("GET", path)?).body)
+
+    internal fun ask(method: String, path: String, body: String = "") fails GitLabError -> Page {
+        let address = if path.startsWith("http") { path } else { "{self.endpoint}{path}" }
+        let r = self.send(method, address, if body.isEmpty { http.Body() } else { http.jsonBody(body) })?
+        let text = r.text().mapErr { e -> GitLabError.answer("the answer is no text: {e.message()}") }?
+        let next = nextOf(r.headers.get("link") ?? "")
+        if !next.isEmpty && !self.isOwn(next) {
+            return err(.answer("the next page is not at this GitLab: {next}"))
+        }
+        Page(body: text, next: next)
+    }
+
+    /// Whether the token may go to this address.
+    internal fun isOwn(address: String) -> Bool {
+        let (a, b) = (url.parse(address).ok() ?? return false, url.parse(self.endpoint).ok() ?? return false)
+        a.scheme() == b.scheme() && a.port() == b.port() && a.host() == b.host()
+    }
+
+    /// Sends a request until it is answered for good; an answer that is an error becomes one.
+    ///
+    /// @param repeats whether it may go out again when nobody knows if the first one arrived; what only reads, puts or deletes always may, but a merge
+    /// @param toFile where a file goes
+    internal fun send(method: String, address: String, body: http.Body, repeats: Bool = false, toFile: String = "") fails GitLabError -> http.Response {
+        let again = repeats || ["GET", "PUT", "DELETE"].contains(method) && !address.endsWith("/merge")
+        var at = address
+        var chance = Rng()
+        var tried = 0
+        var hops = 0
+        var waited = 0.0
+        loop {
+            var headers = ["User-Agent": "suraes-gitlab"]
+            if self.isOwn(at) && !self.token.isEmpty {
+                if self.isJob {
+                    headers["JOB-TOKEN"] = self.token
+                } else {
+                    headers["Authorization"] = "Bearer {self.token}"
+                }
+            }
+            var wait = Double(1 << tried.min(6)) * (0.5 + 0.5 * chance.next())
+            var problem = GitLabError.answer("")
+            when self.http.send(method, at, body: body, headers: headers, toFile: toFile) {
+                ok(r) -> {
+                    if r.status < 300 {
+                        return r
+                    }
+                    if r.status < 400 {
+                        // a project that has another name now, or a file that lies elsewhere: the token does not go along to other hosts
+                        let to = whole(r.headers.get("location") ?? "", at)
+                        hops += 1
+                        if hops > 5 || !to.startsWith("http") || method != "GET" || to.startsWith("http://") && at.startsWith("https://") {
+                            return err(.answer("GitLab sends the request on, to \"{hidden(to)}\""))
+                        }
+                        at = to
+                        continue
+                    }
+                    if method == "DELETE" && r.status == 404 && tried > 0 {
+                        // the first try did it, and only its answer was lost
+                        return r
+                    }
+                    problem = errors.refused(r.status, r.text().ok() ?? "")
+                    if r.status == 429 {
+                        // GitLab did nothing: any request may go out again
+                        let reset = r.headers.get("ratelimit-reset")?.parseDouble().ok()
+                        wait = (r.headers.get("retry-after")?.parseDouble().ok() ?? reset.map { it - time.now() + 1.0 } ?? 10.0).max(wait)
+                        if waited + wait > self.patience {
+                            return err(.busy(Int(wait) + 1))
+                        }
+                    } else if !(again && r.status >= 500) || tried >= 4 {
+                        return err(problem)
+                    }
+                }
+                err(e) -> {
+                    problem = .connect(e.message())
+                    if !again || tried >= 4 {
+                        return err(problem)
+                    }
+                }
+            }
+            if waited + wait > self.patience {
+                return err(problem)
+            }
+            time.sleep(wait)
+            waited += wait
+            tried += 1
+        }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.http.closeIdle()
+    }
+}
+
+/// An address that is given from the root of a server, with the server.
+fun whole(to: String, from: String) -> String {
+    if !to.startsWith("/") || to.startsWith("//") {
+        return to
+    }
+    let parts = from.split("/")
+    "{parts[0]}//{parts[2]}{to}"
+}
+
+/// Without what stands behind the `?`, which can be a pass.
+fun hidden(address: String) -> String = address.split("?")[0]
+
+/// The next page of `<https://…>; rel="next", <https://…>; rel="last"`, or "".
+internal fun nextOf(link: String) -> String {
+    for part in link.split(", <") {
+        if let (address, rel) = part.splitOnce(">;") {
+            if rel.contains("rel=\"next\"") {
+                return address.trim().removePrefix("<")
+            }
+        }
+    }
+    ""
+}
+
+internal fun parsed(text: String) fails GitLabError -> js.Value =
+    if text.trim().isEmpty { js.Value.null } else { js.decode[js.Value](text).mapErr { e -> GitLabError.answer("the answer is no JSON: {e.message()}") }? }
+
+/// For one part of a path or a query.
+internal fun escaped(s: String) -> String = url.percentEncode(s)
+
+/// `&name=value`, or nothing for nothing.
+internal fun given(name: String, value: String) -> String = if value.isEmpty { "" } else { "&{name}={escaped(value)}" }
