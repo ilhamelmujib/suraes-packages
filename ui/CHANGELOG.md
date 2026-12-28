@@ -10,6 +10,7 @@
   2560 × 1640 full of pictures takes 3.7 ms where it took 7.
 - **Fixed:** `themeFromAccent` keeps a quiet accent quiet. It raised the vividness of a muted colour, so a greyish green came out mint and a
   near white came out blue.
+- `MarkdownView(onTask:)` hears a press on the box of a task.
 - `isHeld(.command)`, `.shift`, `.option`: whether a key is held with the press an `onTap` hears, for lists where several rows are chosen.
 - `Dialog(width: 640)`: a dialog that holds a form or a table is wider than 340 points where there is room.
 - For editors with modes, as with Vim keys: `CodeBuffer.hearsText` gives `onKey` what is typed before it reaches the text, `blockCaret` draws
