@@ -1,0 +1,741 @@
+//! The client, its pages, and its tables.
+
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import errors.{NotionError}
+import filter
+import filter.{Filter, Property, Sort}
+import values
+import values.{Wanted}
+
+const VERSION = "2026-12-01"
+
+/// A client. No request is sent yet.
+///
+/// @param token the access token of a connection, or one of your own; without it, `NOTION_API_KEY` of the environment, or `NOTION_TOKEN`
+/// @param timeout the most seconds in which nothing comes. Notion itself takes up to 60 for one request
+/// @param patience how many seconds to wait at most, all in all, when Notion says there were too many requests. It allows 180 a minute, or 600 in larger plans
+public fun connect(token: String = "", timeout: Double = 70.0, patience: Double = 120.0, endpoint: String = "https://api.notion.com", roots: [x509.Cert] = []) fails NotionError -> Notion {
+    let t = (if token.isEmpty { env.var("NOTION_API_KEY") ?? env.var("NOTION_TOKEN") ?? "" } else { token }).trim()
+    if t.isEmpty {
+        return err(.invalid("no token: give one, or set NOTION_API_KEY"))
+    }
+    asPerson({ t }, timeout: timeout, patience: patience, endpoint: endpoint, roots: roots)
+}
+
+/// A client whose token changes, as for a person who allowed it with OAuth: `token` gives it, each time it is needed.
+public fun asPerson(token: () fails -> String, timeout: Double = 70.0, patience: Double = 120.0, endpoint: String = "https://api.notion.com", roots: [x509.Cert] = []) -> Notion =
+    Notion(token: token, patience: patience, endpoint: endpoint, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 8, roots: roots))
+
+/// Makes a text safe inside Markdown: what somebody typed stays what it is, and becomes no heading, link, mention or tag.
+public fun escape(text: String) -> String {
+    var out = ""
+    for c in text.replace("\r\n", "\n").chars() {
+        let n = Int(c)
+        if n == 10 {
+            // a new line, and no new paragraph
+            out += "\\\n"
+            continue
+        }
+        if (n >= 33 && n <= 47) || (n >= 58 && n <= 64) || (n >= 91 && n <= 96) || (n >= 123 && n <= 126) {
+            out += "\\"
+        }
+        out += "{c}"
+    }
+    out
+}
+
+/// The id in an address of the browser, or the id itself.
+internal fun idOf(at: String) fails NotionError -> String {
+    var s = at.trim().split("#")[0]
+    if let (path, query) = s.splitOnce("?") {
+        s = path
+        for (k, v) in url.parseQuery(query, lenient: true) ?? [] {
+            // a page that is open beside its table
+            if k == "p" {
+                s = v
+            }
+        }
+    }
+    while s.endsWith("/") {
+        s = s[:s.count - 1]
+    }
+    let b = values.bare(s.split("/").last() ?? "")
+    let h = if b.count >= 32 { b[b.count - 32:] } else { "" }
+    if h.isEmpty || !h.bytes().all { (it >= 48 && it <= 57) || (it >= 97 && it <= 102) } {
+        return err(.invalid("there is no id of Notion in {at}"))
+    }
+    "{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+}
+
+/// What a search found.
+public struct Found {
+    public id: String
+    public title: String
+    /// Whether it is a table, for `space.table(id)`, and not a page.
+    public isTable: Bool
+    public address: String
+    /// When it was last changed.
+    public edited: String
+}
+
+/// A client. Share one by all tasks of a program.
+public class Notion {
+    let token: () fails -> String
+    let patience: Double
+    let endpoint: String
+    let http: http.Client
+    /// Until when nothing is sent, as Notion asked for.
+    let pause: Mutex[Double] = Mutex(0.0)
+
+    /// The rows of a database. No request is sent yet.
+    ///
+    /// @param at its address in the browser, or its id, or that of one of its data sources
+    /// @param name which data source, for a database that has more than one
+    public fun table(at: String, name: String = "") fails NotionError -> Table = Table(client: self, id: idOf(at)?, name: name)
+
+    /// A page. No request is sent yet.
+    ///
+    /// @param at its address in the browser, or its id
+    public fun page(at: String) fails NotionError -> Page = Page(client: self, id: idOf(at)?)
+
+    /// The pages and tables whose title has these words, the best first. Only those that are shared with the connection are found, and new ones after a while.
+    public fun search(words: String, limit: Int = 20) fails NotionError -> [Found] {
+        var out: [Found] = []
+        var cursor = ""
+        while out.count < limit {
+            let next = if cursor.isEmpty { "" } else { ",\"start_cursor\":{js.encode(cursor)}" }
+            let v = self.exchange("POST", "/v1/search", "\{\"query\":{js.encode(words)},\"page_size\":{(limit - out.count).min(100)}{next}\}", true)?
+            for r in v.get("results")?.asList() ?? [] {
+                let isTable = r.get("object")?.asStr() == "data_source"
+                let title = if isTable { values.joined(r.get("title") ?? .null) } else { titleOf(r) }
+                out.append(Found(id: r.get("id")?.asStr() ?? "", title: title, isTable: isTable, address: r.get("url")?.asStr() ?? "", edited: r.get("last_edited_time")?.asStr() ?? ""))
+            }
+            cursor = v.get("next_cursor")?.asStr() ?? ""
+            if cursor.isEmpty {
+                break
+            }
+        }
+        out
+    }
+
+    /// Any other request of the API.
+    ///
+    /// @param path begins with `/v1/`
+    /// @param body JSON, or ""
+    /// @param repeats whether it does no harm to send it twice when an answer is lost
+    public fun call(method: String, path: String, body: String = "", repeats: Bool = false) fails NotionError -> js.Value {
+        if !path.startsWith("/") {
+            return err(.invalid("a path begins with /"))
+        }
+        self.exchange(method, path, body, repeats)
+    }
+
+    /// Sends a request. When Notion says that a change was saved although it could not finish its answer, this is no error: then the answer has only the `id`, if any.
+    internal fun exchange(method: String, path: String, body: String, repeats: Bool) fails NotionError -> js.Value {
+        let end = time.now() + self.patience
+        var chance = Rng()
+        var tried = 0
+        loop {
+            let rest = self.pause.get() - time.now()
+            if rest > 0.0 {
+                if time.now() + rest > end {
+                    return err(.server(status: 429, code: "rate_limited", message: "Notion wants a pause of {Int(rest.ceil())} seconds more, which is longer than the patience"))
+                }
+                time.sleep(rest)
+            }
+            let t = self.token().mapErr { e -> NotionError.invalid("no token: {e.message()}") }?
+            var wait = -1.0
+            tried += 1
+            let e = when self.http.send(method, "{self.endpoint}{path}", body: if body.isEmpty { http.Body() } else { http.jsonBody(body) }, headers: ["Authorization": "Bearer {t}", "Notion-Version": VERSION]) {
+                err(e) -> {
+                    if repeats && tried < 4 {
+                        wait = Double(tried) * 0.3
+                    }
+                    NotionError.connect(e.message())
+                }
+                ok(r) -> {
+                    let v = js.decode[js.Value](r.text().ok() ?? "")
+                    if r.isSuccess() {
+                        return v.mapErr { e -> .answer("no JSON: {e.message()}") }
+                    }
+                    let x = v.ok() ?? js.Value.null
+                    let more = x.get("additional_data") ?? js.Value.null
+                    let code = x.get("code")?.asStr() ?? ""
+                    if r.status == 503 {
+                        let made = more.get("committed_resource_id")?.asStr() ?? ""
+                        if !made.isEmpty || (more.get("retry_guidance")?.asList() ?? []).any { it.asStr()?.contains("Do not repeat the write") ?? false } {
+                            return .obj(["id": .str(made)])
+                        }
+                    }
+                    let asked = (r.headers.get("retry-after") ?? more.get("retry_after")?.asStr() ?? "").parseDouble().ok()
+                    if (r.status == 429 || r.status == 529) && more.get("rate_limit_reason")?.asStr() != "public_api_request_blocked" {
+                        // nothing was done, so that anything may go again
+                        wait = (asked ?? Double(1 << tried.min(5))) + chance.next() * 0.25
+                        let until = time.now() + wait
+                        self.pause.with { inout p -> p = p.max(until) }
+                    } else if r.status == 409 && tried < 4 {
+                        wait = Double(tried) * 0.5 + chance.next() * 0.25
+                    } else if r.status >= 500 && repeats && tried < 4 {
+                        wait = (asked ?? Double(tried)) + chance.next() * 0.25
+                    }
+                    let m = x.get("message")?.asStr() ?? "refused"
+                    NotionError.server(status: r.status, code: code, message: m)
+                }
+            }
+            if wait < 0.0 || time.now() + wait > end {
+                return err(e)
+            }
+            time.sleep(wait)
+        }
+    }
+
+    /// All results of a list that comes in parts.
+    internal fun list(path: String) fails NotionError -> [js.Value] {
+        var out: [js.Value] = []
+        var cursor = ""
+        loop {
+            let next = if cursor.isEmpty { "" } else { "&start_cursor={url.percentEncode(cursor)}" }
+            let v = self.exchange("GET", "{path}{if path.contains("?") { "&" } else { "?" }}page_size=100{next}", "", true)?
+            out.addAll(v.get("results")?.asList() ?? return err(.answer("no list")))
+            cursor = v.get("next_cursor")?.asStr() ?? ""
+            if cursor.isEmpty {
+                return out
+            }
+        }
+    }
+
+    /// The properties of a page with all that is in them: Notion gives only the first 25 pages of a relation, and leaves out people and mentions after that.
+    internal fun whole(page: js.Value) fails NotionError -> js.Value {
+        let id = page.get("id")?.asStr() ?? ""
+        var all = page.get("properties")?.asMap() ?? return err(.answer("Notion gave a page without its properties: may the connection read content?"))
+        for (name, p) in all {
+            let kind = p.get("type")?.asStr() ?? ""
+            let l = p.get(kind)?.asList() ?? []
+            let isCut = when kind {
+                "relation" -> p.get("has_more")?.asBool() ?? false
+                "people" -> l.count >= 25
+                "title" | "rich_text" -> l.count >= 25 && l.filter { it.get("type")?.asStr() == "mention" }.count >= 25
+                _ -> false
+            }
+            if isCut {
+                let items = self.list("/v1/pages/{id}/properties/{p.get("id")?.asStr() ?? ""}")?
+                all[name] = .obj(["type": .str(kind), kind: .arr(items.map { it.get(kind) ?? .null })])
+            }
+        }
+        .obj(all)
+    }
+}
+
+internal fun titleOf(page: js.Value) -> String {
+    for (_, p) in page.get("properties")?.asMap() ?? [:] {
+        if p.get("type")?.asStr() == "title" {
+            return values.joined(p.get("title") ?? .null)
+        }
+    }
+    ""
+}
+
+/// What is written in a page.
+public struct Content {
+    public markdown: String
+    /// Whether all of it is there. Otherwise there are tags `<unknown …/>` in it, where a part is not shared with the connection, or the page is longer than about
+    /// 20000 blocks. Then never put it back with `replace`.
+    public isWhole: Bool
+    /// The ids of the parts that are not there. `space.page(id).markdown()` gives those that may be read.
+    public missing: [String]
+}
+
+/// What somebody said about a page.
+public struct Comment {
+    public id: String
+    /// The same for all comments of one conversation.
+    public thread: String
+    public author: String
+    public at: String
+    public text: String
+}
+
+/// A page.
+public class Page {
+    internal let client: Notion
+    public let id: String
+
+    /// Its address in the browser.
+    public fun address() -> String = "https://app.notion.com/p/{values.bare(self.id)}"
+
+    /// All that the API says about the page itself.
+    public fun json() fails NotionError -> js.Value = self.client.exchange("GET", "/v1/pages/{self.id}", "", true)
+
+    public fun title() fails NotionError -> String {
+        titleOf(.obj(["properties": self.client.whole(self.json()?)?]))
+    }
+
+    /// The page as a row of its table.
+    public fun entry[T: Json]() fails NotionError -> Entry[T] {
+        let wanted = values.wantedOf[T]()?
+        let v = self.json()?
+        entryOf[T](self.client, v, wanted)
+    }
+
+    /// What is written in it, as Markdown with the tags of Notion (`<callout>`, `<mention>`, …).
+    public fun markdown() fails NotionError -> Content {
+        let v = self.client.exchange("GET", "/v1/pages/{self.id}/markdown", "", true)?
+        let text = v.get("markdown")?.asStr() ?? return err(.answer("no Markdown came"))
+        Content(markdown: text, isWhole: !(v.get("truncated")?.asBool() ?? false), missing: (v.get("unknown_block_ids")?.asList() ?? []).map { it.asStr() ?? "" })
+    }
+
+    /// Adds Markdown at the end, or after a block. Put what somebody typed through `escape`.
+    ///
+    /// @param after how that block begins in `markdown()`, with its signs: `## Notes`. It has to be there once
+    public fun append(markdown: String, after: String = "") fails NotionError {
+        let place = if after.isEmpty { "\{\"type\":\"end\"\}" } else { "\{\"type\":\"after_content\",\"anchor\":{js.encode(after)}\}" }
+        self.write("insert_content", "\{\"content\":{js.encode(markdown)},\"position\":{place}\}", false)?
+    }
+
+    /// Changes a part of the text and leaves the rest alone, with what others write there meanwhile.
+    ///
+    /// @param from exactly as in `markdown()`. That it is not there is an error, and also that it is there more than once
+    /// @param all to change it everywhere
+    public fun edit(from: String, to: String, all: Bool = false) fails NotionError {
+        self.write("update_content", "\{\"content_updates\":[\{\"old_str\":{js.encode(from)},\"new_str\":{js.encode(to)},\"replace_all_matches\":{all}\}]\}", false)?
+    }
+
+    /// Puts this in the place of all that is written there.
+    ///
+    /// @param dropsPages whether pages and tables that are in it, and not in the new text, may go to the trash. Otherwise they make it an error
+    public fun replace(markdown: String, dropsPages: Bool = false) fails NotionError {
+        self.write("replace_content", "\{\"new_str\":{js.encode(markdown)},\"allow_deleting_content\":{dropsPages}\}", true)?
+    }
+
+    fun write(what: String, json: String, repeats: Bool) fails NotionError {
+        self.client.exchange("PATCH", "/v1/pages/{self.id}/markdown", "\{\"type\":\"{what}\",\"{what}\":{json}\}", repeats)?
+    }
+
+    /// Makes a page in this one.
+    public fun addPage(title: String, markdown: String = "") fails NotionError -> Page =
+        make(self.client, "\"parent\":\{\"page_id\":\"{self.id}\"\},\"properties\":\{\"title\":\{\"title\":{values.pieces(title)?}\}\}", markdown)
+
+    /// Makes a database in this page, with a property for each field: a text, a number, a checkbox, or tags for a list of texts. The first `String` is the title.
+    ///
+    /// ```
+    /// let tasks = page.addTable[Task]("Tasks", kinds: ["due": "date", "status": "select"])?
+    /// ```
+    ///
+    /// @param kinds other kinds for fields, by the names of the API: `date`, `select`, `status`, `email`, `url`, `phone_number`, `people`, `created_time`, `unique_id`, …
+    public fun addTable[T: Json](title: String, kinds: [String: String] = [:]) fails NotionError -> Table {
+        let wanted = values.wantedOf[T]()?
+        for (name, _) in kinds {
+            if !wanted.any { it.name == name } {
+                return err(.invalid("the row has no field {name}"))
+            }
+        }
+        var hasTitle = kinds.any { it.1 == "title" }
+        var out: [String] = []
+        for w in wanted {
+            let kind = kinds.get(w.name) ?? when w.kind {
+                "string" -> if hasTitle { "rich_text" } else {
+                    hasTitle = true
+                    "title"
+                }
+                "integer" | "number" -> "number"
+                "boolean" -> "checkbox"
+                "array" -> "multi_select"
+                _ -> return err(.invalid("say in `kinds` what {w.name} is"))
+            }
+            out.append("{js.encode(w.name)}:\{\"{kind}\":\{\}\}")
+        }
+        if !hasTitle {
+            return err(.invalid("one field has to be a text, for the title"))
+        }
+        let v = self.client.exchange("POST", "/v1/databases", "\{\"parent\":\{\"type\":\"page_id\",\"page_id\":\"{self.id}\"\},\"title\":{values.pieces(title)?},\"initial_data_source\":\{\"properties\":\{{out.join(",")}\}\}\}", false)?
+        self.client.table(v.get("id")?.asStr() ?? "")
+    }
+
+    /// Puts the page into the trash. People can take it out again for some time.
+    public fun trash() fails NotionError {
+        self.client.exchange("PATCH", "/v1/pages/{self.id}", "\{\"in_trash\":true\}", true)?
+    }
+
+    /// Takes the page out of the trash.
+    public fun restore() fails NotionError {
+        self.client.exchange("PATCH", "/v1/pages/{self.id}", "\{\"in_trash\":false\}", true)?
+    }
+
+    /// Says something about the page. The text stays as it is, and is no Markdown.
+    ///
+    /// @param thread the conversation that it belongs to, or "" for a new one
+    public fun comment(text: String, thread: String = "") fails NotionError {
+        let place = if thread.isEmpty { "\"parent\":\{\"page_id\":\"{self.id}\"\}" } else { "\"discussion_id\":{js.encode(thread)}" }
+        self.client.exchange("POST", "/v1/comments", "\{{place},\"rich_text\":{values.pieces(text)?}\}", false)?
+    }
+
+    /// What was said about the page and is not settled yet.
+    public fun comments() fails NotionError -> [Comment] = (self.client.list("/v1/comments?block_id={self.id}")?).map { c ->
+        let text = { name: String -> c.get(name)?.asStr() ?? "" }
+        Comment(id: text("id"), thread: text("discussion_id"), author: c.get("created_by")?.get("id")?.asStr() ?? "", at: text("created_time"), text: values.joined(c.get("rich_text") ?? .null))
+    }
+}
+
+/// Makes a page. `fields` are its parent and its properties.
+internal fun make(client: Notion, fields: String, markdown: String) fails NotionError -> Page {
+    let more = if markdown.isEmpty { "" } else { ",\"markdown\":{js.encode(markdown)}" }
+    let v = client.exchange("POST", "/v1/pages", "\{{fields}{more}\}", false)?
+    Page(client: client, id: v.get("id")?.asStr() ?? return err(.answer("no id came for the new page")))
+}
+
+// ---------- tables ----------
+
+/// A row with what Notion knows about its page.
+public struct Entry[T] {
+    public row: T
+    public page: Page
+    /// When it was made, and last changed, to the minute: `2026-12-28T03:30:00.000Z`.
+    public created: String
+    public edited: String
+    /// Its address in the browser.
+    public address: String
+}
+
+/// What `change` did.
+@derive(Eq, Debug)
+public struct Changes {
+    public changed: Int = 0
+    public added: Int = 0
+    /// Those that were so already. Nothing was sent for them.
+    public same: Int = 0
+    /// The keys that are not in the table.
+    public missing: [String] = []
+}
+
+/// Where the rows are, and what properties they have.
+struct Place {
+    id: String
+    properties: [Property]
+}
+
+internal fun entryOf[T: Json](client: Notion, page: js.Value, wanted: [Wanted]) fails NotionError -> Entry[T] {
+    let text = { name: String -> page.get(name)?.asStr() ?? "" }
+    let all = client.whole(page)?
+    Entry(row: values.read[T](all, wanted, text("url"))?, page: Page(client: client, id: text("id")), created: text("created_time"), edited: text("last_edited_time"), address: text("url"))
+}
+
+/// A database of Notion. Each page in it is a row, and a struct; each field belongs to the property with its name. `@json("Due date")` before a field gives it
+/// another name.
+public class Table {
+    let client: Notion
+    /// The id that was given: of a database, or of one of its data sources.
+    public let id: String
+    let name: String
+    let known: Mutex[Place?] = Mutex(nil)
+
+    // ---------- reading ----------
+
+    /// The rows, all of them unless `only` or `limit` says otherwise.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Task {
+    ///     @json("Name") name: String
+    ///     @json("Status") status: String
+    ///     @json("Due") due: String? = nil
+    ///     @json("Tags") tags: [String] = []
+    /// }
+    ///
+    /// let open: [Task] = tasks.rows(only: .differs("Status", "Done"), sort: [.up("Due")])?
+    /// ```
+    public fun rows[T: Json](only: Filter? = nil, sort: [Sort] = [], limit: Int = 0) fails NotionError -> [T] {
+        let l: [Entry[T]] = self.entries(only: only, sort: sort, limit: limit)?
+        l.map { it.row }
+    }
+
+    /// The rows with their pages, to read what is written in them, or to change them later.
+    ///
+    /// Notion ends each query after 10000 rows. Then this goes on with a new one from the last row's time, and gives all rows once. With `sort` it cannot, and it is an
+    /// error.
+    public fun entries[T: Json](only: Filter? = nil, sort: [Sort] = [], limit: Int = 0) fails NotionError -> [Entry[T]] {
+        let wanted = values.wantedOf[T]()?
+        let place = self.fitting(wanted.filter { it.isNeeded }.map { it.name })?
+        // a field that may be missing, and is
+        let names = wanted.map { it.name }.filter { n -> place.properties.any { it.name == n } }
+        let condition = if let f = only { filter.filterJson(f, place.properties, 0)? } else { "" }
+        let pages = self.pages(place.id, names, condition, sort.map { filter.sortJson(it) }, limit)?
+        var out: [Entry[T]] = []
+        for p in pages {
+            out.append(entryOf[T](self.client, p, wanted)?)
+        }
+        out
+    }
+
+    /// The names of the properties, with their kinds as the API calls them.
+    public fun properties() fails NotionError -> [(String, String)] = (self.look()?).properties.map { (it.name, it.kind) }
+
+    fun pages(id: String, names: [String], condition: String, sort: [String], limit: Int) fails NotionError -> [js.Value] {
+        // without any, only the title comes
+        let path = "/v1/data_sources/{id}/query?{names.map { "filter_properties={url.percentEncode(it)}" }.join("&")}"
+        var out: [js.Value] = []
+        var seen: Set[String] = Set()
+        var from = ""
+        loop {
+            var cursor = ""
+            var last = ""
+            var isCut = false
+            let filters = [
+                if !condition.isEmpty {
+                    condition
+                },
+                if !from.isEmpty {
+                    "\{\"timestamp\":\"created_time\",\"created_time\":\{\"on_or_after\":{js.encode(from)}\}\}"
+                },
+            ]
+            let order = if sort.isEmpty { [filter.sortJson(.oldest)] } else { sort }
+            var body = "\"sorts\":[{order.join(",")}],\"result_type\":\"page\""
+            if filters.count == 1 {
+                body += ",\"filter\":{filters[0]}"
+            } else if filters.count == 2 {
+                body += ",\"filter\":\{\"and\":[{filters.join(",")}]\}"
+            }
+            loop {
+                let size = if limit > 0 { (limit - out.count).min(100) } else { 100 }
+                let next = if cursor.isEmpty { "" } else { ",\"start_cursor\":{js.encode(cursor)}" }
+                let v = self.client.exchange("POST", path, "\{{body},\"page_size\":{size}{next}\}", true)?
+                for p in v.get("results")?.asList() ?? return err(.answer("no list of rows came")) {
+                    if seen.insert(p.get("id")?.asStr() ?? "") {
+                        out.append(p)
+                    }
+                    last = p.get("created_time")?.asStr() ?? last
+                    if limit > 0 && out.count >= limit {
+                        return out
+                    }
+                }
+                isCut = isCut || v.get("request_status")?.get("type")?.asStr() == "incomplete"
+                cursor = v.get("next_cursor")?.asStr() ?? ""
+                if cursor.isEmpty {
+                    break
+                }
+            }
+            if !isCut {
+                return out
+            }
+            if !sort.isEmpty {
+                return err(.invalid("there are more rows than the 10000 that Notion gives in an order. Leave out `sort`, or use `only` or `limit`"))
+            }
+            if last == from || last.isEmpty {
+                return err(.invalid("more than 10000 rows were made in the minute of {last}, and Notion gives no more. Ask for them in parts, with `only`"))
+            }
+            from = last
+        }
+    }
+
+    // ---------- writing ----------
+
+    /// Adds a row, and gives its page. Fields whose kind Notion fills in by itself (formulas, rollups, ids, the time and the person who made it) are left out.
+    ///
+    /// When the connection breaks before Notion answers, it is not known whether the row is there. It is not sent again then, and it is an error.
+    ///
+    /// @param markdown what is written in the page. Put what somebody typed through `escape`
+    /// @param newOptions whether a name that is no option of a select or of tags yet makes one. Otherwise it is an error, as it is mostly a slip of the pen
+    public fun add[T: Json](row: T, markdown: String = "", newOptions: Bool = false) fails NotionError -> Page {
+        let fields = values.fieldsOf(row)?
+        let place = self.fitting(fields.map { it.0 })?
+        self.insert(place, fields, markdown, newOptions)
+    }
+
+    fun insert(place: Place, fields: [(String, js.Value)], markdown: String, newOptions: Bool) fails NotionError -> Page {
+        var out: [String] = []
+        for (name, v) in fields {
+            // what is empty is empty in a new page anyway
+            if v.isNull() {
+                continue
+            }
+            if let s = one(place, name, v, newOptions)? {
+                out.append(s)
+            }
+        }
+        make(self.client, "\"parent\":\{\"data_source_id\":\"{place.id}\"\},\"properties\":\{{out.join(",")}\}", markdown)
+    }
+
+    /// Changes the rows that have the same `key`, in the properties that the struct has. Others stay as they are, and so do those that hold the value already: bold
+    /// words in a text stay, and nobody is told about a change that is none.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Done {
+    ///     @json("Task ID") id: String
+    ///     @json("Status") status: String
+    /// }
+    ///
+    /// tasks.change([Done(id: "TASK-12", status: "Done")], key: "Task ID")?
+    /// ```
+    ///
+    /// Notion changes one page at a time. When it fails in the middle, the error is `.partly`; call it again then, as often as you like.
+    ///
+    /// @param key the property that says which row it is
+    /// @param add whether rows whose key is not there are added. Two programs that do so at the same moment may both add one
+    public fun change[T: Json](rows: [T], key: String, add: Bool = false, newOptions: Bool = false) fails NotionError -> Changes {
+        var done = Changes()
+        if rows.isEmpty {
+            return done
+        }
+        var wanted: [(String, [(String, js.Value)])] = []
+        var keys: Set[String] = Set()
+        for r in rows {
+            let fields = values.fieldsOf(r)?
+            let v = fields.filter { it.0 == key }.first() ?? return err(.invalid("the row has no field {key}"))
+            let k = shownKey(v.1)
+            if k.isEmpty || !keys.insert(k) {
+                return err(.invalid("the key {key} is empty or there twice: {k}"))
+            }
+            wanted.append((k, fields))
+        }
+        let names = wanted[0].1.map { it.0 }
+        let place = self.fitting(names)?
+        // all are looked at before the first is changed
+        for (_, fields) in wanted {
+            for (name, v) in fields {
+                one(place, name, v, newOptions)?
+            }
+        }
+        let there = self.found(place, names, key, wanted.map { it.0 })?
+        for i in 0..<wanted.count {
+            let (k, fields) = wanted[i]
+            let r = if let page = there.get(k) {
+                self.apply(place, page, fields, key, newOptions).map { if it { done.changed += 1 } else { done.same += 1 } }
+            } else if add {
+                self.insert(place, fields, "", newOptions).map { _ -> done.added += 1 }
+            } else {
+                done.missing.append(k)
+                continue
+            }
+            if let err(e) = r {
+                return if done.changed + done.added == 0 { err(e) } else { err(.partly(done: i, all: wanted.count, why: e.message())) }
+            }
+        }
+        done
+    }
+
+    /// Changes the properties of one page to those of the struct. Whether there was anything to change.
+    ///
+    /// @param at the address or the id of the page
+    public fun update[T: Json](at: String, row: T, newOptions: Bool = false) fails NotionError -> Bool {
+        let fields = values.fieldsOf(row)?
+        let place = self.fitting(fields.map { it.0 })?
+        let page = (self.client.page(at)?).json()?
+        self.apply(place, page, fields, "", newOptions)
+    }
+
+    fun apply(place: Place, page: js.Value, fields: [(String, js.Value)], key: String, newOptions: Bool) fails NotionError -> Bool {
+        let now = self.client.whole(page)?
+        var out: [String] = []
+        for (name, v) in fields {
+            if name == key || values.isSame(now.get(name) ?? .null, v) {
+                continue
+            }
+            if let s = one(place, name, v, newOptions)? {
+                out.append(s)
+            }
+        }
+        if out.isEmpty {
+            return false
+        }
+        self.client.exchange("PATCH", "/v1/pages/{page.get("id")?.asStr() ?? ""}", "\{\"properties\":\{{out.join(",")}\}\}", true)?
+        true
+    }
+
+    /// The pages that have these keys.
+    fun found(place: Place, names: [String], key: String, keys: [String]) fails NotionError -> [String: js.Value] {
+        var out: [String: js.Value] = [:]
+        var i = 0
+        while i < keys.count {
+            let part = keys[i:(i + 100).min(keys.count)]
+            let condition = filter.filterJson(.any(part.map { .equals(key, it) }), place.properties, 0)?
+            for p in self.pages(place.id, names, condition, [], 0)? {
+                let v = values.plain(p.get("properties")?.get(key) ?? .null).mapErr { m -> NotionError.answer(m) }?
+                let k = shownKey(v)
+                // Notion does not look at capital letters
+                if part.contains(k) {
+                    if out.containsKey(k) {
+                        return err(.invalid("more than one row has {k} in {key}"))
+                    }
+                    out[k] = p
+                }
+            }
+            i += 100
+        }
+        out
+    }
+
+    // ---------- what there is ----------
+
+    /// The properties, when all these are among them. They are asked for once more when one is not, as it may be new.
+    fun fitting(names: [String]) fails NotionError -> Place {
+        let has = { p: Place -> names.filter { n -> !p.properties.any { it.name == n } } }
+        if let p = self.known.get() {
+            if has(p).isEmpty {
+                return p
+            }
+        }
+        let p = self.fetch()?
+        for n in has(p) {
+            return err(.invalid("there is no property {n}, only {p.properties.map { it.name }.join(", ")}"))
+        }
+        p
+    }
+
+    fun look() fails NotionError -> Place = if let p = self.known.get() { p } else { self.fetch() }
+
+    fun fetch() fails NotionError -> Place {
+        let id = if let p = self.known.get() { p.id } else { self.source()? }
+        let v = self.client.exchange("GET", "/v1/data_sources/{id}", "", true)?
+        var l: [Property] = []
+        for (name, p) in v.get("properties")?.asMap() ?? [:] {
+            let kind = p.get("type")?.asStr() ?? ""
+            let names = { what: String -> (p.get(kind)?.get(what)?.asList() ?? []).map { it.get("name")?.asStr() ?? "" } }
+            l.append(Property(name: name, kind: kind, options: names("options"), groups: names("groups")))
+        }
+        let place = Place(id: id, properties: l)
+        self.known.with { inout k -> k = place }
+        place
+    }
+
+    /// The id of the data source: a database has one, or several.
+    fun source() fails NotionError -> String {
+        let d = when self.client.exchange("GET", "/v1/databases/{self.id}", "", true) {
+            ok(v) -> v
+            // it may be the id of a data source
+            err(.server(404, _, _)) -> return self.id
+            err(e) -> return err(e)
+        }
+        let l = (d.get("data_sources")?.asList() ?? []).map { (it.get("name")?.asStr() ?? "", it.get("id")?.asStr() ?? "") }
+        let names = l.map { it.0 }.join(", ")
+        if self.name.isEmpty {
+            return if l.count == 1 { l[0].1 } else { err(.invalid("the database has {l.count} tables, so say with `name:` which one: {names}")) }
+        }
+        let fitting = l.filter { it.0 == self.name }
+        if fitting.count == 1 { fitting[0].1 } else { err(.invalid("the database has no table {self.name}, only {names}")) }
+    }
+}
+
+/// A property for a request; nil when Notion fills it in by itself.
+fun one(place: Place, name: String, v: js.Value, newOptions: Bool) fails NotionError -> String? {
+    let p = place.properties.filter { it.name == name }[0]
+    if values.CALCULATED.contains(p.kind) {
+        return nil
+    }
+    values.written(name, p.kind, v, p.options, newOptions)?
+}
+
+/// A value as the key of a row.
+fun shownKey(v: js.Value) -> String {
+    if let n = v.get("number") {
+        let p = v.get("prefix")?.asStr() ?? ""
+        return if p.isEmpty { js.encode(n) } else { "{p}-{js.encode(n)}" }
+    }
+    v.asStr() ?? (if v.isNull() { "" } else { js.encode(v) })
+}
