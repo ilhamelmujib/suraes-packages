@@ -1,0 +1,168 @@
+//! Who asks: a key file, a person who is logged in, or the computer in Google's cloud.
+
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.task.{Mutex}
+import std.time
+import std.url
+import pkg.jwt
+import pkg.jwt.{Key}
+import errors.{BigQueryError}
+
+const GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+const SCOPE = "https://www.googleapis.com/auth/bigquery"
+
+/// A key file: of a service account, or of a person (`gcloud auth application-default login`).
+@derive(Json)
+struct KeyFile {
+    @json("type") kind: String = ""
+    @json("client_email") email: String = ""
+    @json("private_key") key: String = ""
+    @json("token_uri") tokens: String = "https://oauth2.googleapis.com/token"
+    @json("project_id") project: String = ""
+    @json("quota_project_id") billed: String = ""
+    @json("client_id") client: String = ""
+    @json("client_secret") secret: String = ""
+    @json("refresh_token") refresh: String = ""
+}
+
+@derive(Json)
+struct Claims {
+    iss: String
+    @json("scope") use: String
+    aud: String
+    iat: Int
+    exp: Int
+}
+
+@derive(Json)
+struct Granted {
+    @json("access_token") token: String
+    @json("expires_in") seconds: Int
+}
+
+struct Pass {
+    token: String = ""
+    until: Double = 0.0
+}
+
+/// Who asks.
+internal enum Who {
+    /// Nobody in particular: a server for tests.
+    anyone
+    /// The email of a service account, its key, and where it gets its passes.
+    account(String, Key, String)
+    /// The form that gives a person's pass, and where to send it.
+    person(String, String)
+    /// The account of the computer in Google's cloud that this runs on: where to ask about it.
+    machine(String)
+}
+
+/// Who asks, and the passes they get.
+internal class Login {
+    internal let who: Who
+    /// The project of the key, or nothing.
+    let known: String
+    let web: http.Client = http.Client(timeout: 20.0, maxRedirects: 0)
+    let pass: Mutex[Pass] = Mutex(Pass())
+
+    /// The pass, fetched by one task while the others wait for it; empty for anyone.
+    internal fun token() fails BigQueryError -> String = self.pass.with { inout p ->
+        if let .anyone = self.who {
+            return ""
+        }
+        let now = time.now()
+        if p.until > now {
+            return p.token
+        }
+        let form = when self.who {
+            .account(email, key, at) -> {
+                let signed = jwt.sign(Claims(iss: email, use: SCOPE, aud: at, iat: Int(now), exp: Int(now) + 3600), key, .rs256).mapErr { e -> BigQueryError.invalid(e.message()) }?
+                "grant_type={url.percentEncode(GRANT)}&assertion={signed}"
+            }
+            .person(form, _) -> form
+            _ -> ""
+        }
+        let r = when self.who {
+            .account(_, _, at) | .person(_, at) -> self.web.send("POST", at, body: http.body(form.bytes(), contentType: "application/x-www-form-urlencoded"))
+            .machine(base) -> self.web.send("GET", "{base}/instance/service-accounts/default/token", headers: ["Metadata-Flavor": "Google"])
+            .anyone -> return ""
+        }
+        let a = r.mapErr { e -> BigQueryError.connect("no pass: {e.message()}") }?
+        let text = a.text().ok() ?? ""
+        if !a.isSuccess() {
+            let v = js.decode[js.Value](text).ok() ?? js.Value.null
+            let said = v.get("error_description")?.asStr() ?? v.get("error")?.asStr() ?? text
+            return err(if a.status >= 500 { .connect("no pass: {said}") } else { .refused(status: 401, reason: "login", message: "no pass: {said}") })
+        }
+        let g = js.decode[Granted](text).mapErr { e -> BigQueryError.answer("no pass: {e.message()}") }?
+        p = Pass(token: g.token, until: now + Double(g.seconds) - (Double(g.seconds) / 5.0).min(240.0))
+        g.token
+    }
+
+    /// Forgets a pass that was refused.
+    internal fun forget(token: String) {
+        self.pass.with { inout p ->
+            if p.token == token {
+                p = Pass()
+            }
+        }
+    }
+
+    fun asked(what: String) -> String? {
+        if let .machine(base) = self.who {
+            let r = self.web.send("GET", "{base}/{what}", headers: ["Metadata-Flavor": "Google"]).ok() ?? return nil
+            return if r.isSuccess() { r.text().ok() }
+        }
+        nil
+    }
+
+    /// The id of the project, where it is known.
+    internal fun project() -> String {
+        if !self.known.isEmpty {
+            return self.known
+        }
+        env.var("GOOGLE_CLOUD_PROJECT") ?? self.asked("project/project-id") ?? ""
+    }
+}
+
+/// Finds who asks, as Google's own libraries do.
+///
+/// @param account a key file or its text
+internal fun find(account: String) fails BigQueryError -> Login {
+    var text = account
+    var from = "the account"
+    if !account.trim().startsWith("\{") {
+        let named = if account.isEmpty { env.var("GOOGLE_APPLICATION_CREDENTIALS") ?? "" } else { account }
+        let own = "{env.var("CLOUDSDK_CONFIG") ?? "{env.var("HOME") ?? ""}/.config/gcloud"}/application_default_credentials.json"
+        from = if named.isEmpty { own } else { named }
+        if named.isEmpty && !fs.exists(own) {
+            return machine()
+        }
+        text = fs.readText(from).mapErr { e -> BigQueryError.invalid("{from}: {e.message()}") }?
+    }
+    let k = js.decode[KeyFile](text).mapErr { e -> BigQueryError.invalid("{from} is no key file: {e.message()}") }?
+    if k.kind == "authorized_user" {
+        let form = "grant_type=refresh_token&client_id={url.percentEncode(k.client)}&client_secret={url.percentEncode(k.secret)}&refresh_token={url.percentEncode(k.refresh)}"
+        return Login(who: .person(form, k.tokens), known: if k.project.isEmpty { k.billed } else { k.project })
+    }
+    if k.key.isEmpty || k.email.isEmpty {
+        return err(.invalid("{from} is neither the key file of a service account nor that of `gcloud auth application-default login`"))
+    }
+    let key = Key.fromPem(k.key).mapErr { e -> BigQueryError.invalid("the key in {from}: {e.message()}") }?
+    Login(who: .account(k.email, key, k.tokens), known: k.project)
+}
+
+fun machine() fails BigQueryError -> Login {
+    let host = env.var("GCE_METADATA_HOST") ?? "metadata.google.internal"
+    let base = "http://{host}/computeMetadata/v1"
+    let c = http.Client(timeout: 5.0)
+    if c.send("GET", "{base}/project/project-id", headers: ["Metadata-Flavor": "Google"]).isErr() {
+        return err(.invalid("no account: name its key file in GOOGLE_APPLICATION_CREDENTIALS, or run `gcloud auth application-default login`. In Google's cloud, the computer has one."))
+    }
+    Login(who: .machine(base), known: "")
+}
+
+internal fun anyone() -> Login = Login(who: .anyone, known: "")

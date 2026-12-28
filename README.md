@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=59">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=59" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=60">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=60" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The seventy-five official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The seventy-six official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -783,7 +783,16 @@
       <br><br>
       <code>v0.1.0</code> · <a href="parquet/#readme">guide</a> · <a href="parquet/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-bigquery.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="bigquery/">bigquery</a></h3>
+      Google BigQuery: your own structs for rows, a limit on what a query may cost, and free loads.
+      <br><br>
+      <b>A lost answer never loads or changes anything twice.</b> An error in the SQL shows its place. Tested against an
+      emulator and a server of our own, not yet against the real BigQuery.
+      <br><br>
+      <code>v0.1.0</code> · <a href="bigquery/#readme">guide</a> · <a href="bigquery/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
@@ -864,7 +873,7 @@ Apache 2.0 (`LICENSE`).
 <sub>PostgreSQL is a trademark of the PostgreSQL Community Association, MySQL of Oracle and/or its affiliates, Redis of Redis Ltd., SQLite of
 Hipp, Wyrick & Company, Inc., MongoDB of MongoDB, Inc., Apache Kafka, Apache Cassandra and Apache Parquet of the Apache Software Foundation, ScyllaDB of ScyllaDB, Inc., RabbitMQ of Broadcom Inc., NATS, gRPC,
 OpenTelemetry and Prometheus of the Linux Foundation, ClickHouse of ClickHouse, Inc., Elasticsearch of
-Elasticsearch B.V., SQL Server and Azure of Microsoft Corporation, OpenSearch of the Linux Foundation, Neo4j of Neo4j, Inc., Qdrant of Qdrant Solutions GmbH, Meilisearch of Meili SAS, InfluxDB of InfluxData, Inc., Google Sheets, Firebase, Firestore, Google Cloud Storage and Google Cloud Pub/Sub of Google LLC, Docker of Docker, Inc., Kubernetes and etcd of the Linux Foundation, Temporal of Temporal Technologies Inc., HashiCorp Vault of HashiCorp, Inc., OpenBao of the Linux Foundation, Sentry of Functional Software, Inc., Supabase of Supabase, Inc., Notion of Notion Labs, Inc., Amazon S3 and DynamoDB of Amazon.com, Inc. or its affiliates, Stripe of Stripe, Inc., Telegram of Telegram FZ-LLC, Slack of Slack Technologies, LLC, Discord of Discord Inc., WhatsApp of WhatsApp LLC, GitHub of GitHub, Inc., OpenSSH and Puffy of the OpenBSD project, Gemini and Google Chrome of Google LLC, OpenAI of OpenAI, Ollama of Ollama, Anthropic of
+Elasticsearch B.V., SQL Server and Azure of Microsoft Corporation, OpenSearch of the Linux Foundation, Neo4j of Neo4j, Inc., Qdrant of Qdrant Solutions GmbH, Meilisearch of Meili SAS, InfluxDB of InfluxData, Inc., Google Sheets, Firebase, Firestore, Google Cloud Storage, Google Cloud Pub/Sub and Google BigQuery of Google LLC, Docker of Docker, Inc., Kubernetes and etcd of the Linux Foundation, Temporal of Temporal Technologies Inc., HashiCorp Vault of HashiCorp, Inc., OpenBao of the Linux Foundation, Sentry of Functional Software, Inc., Supabase of Supabase, Inc., Notion of Notion Labs, Inc., Amazon S3 and DynamoDB of Amazon.com, Inc. or its affiliates, Stripe of Stripe, Inc., Telegram of Telegram FZ-LLC, Slack of Slack Technologies, LLC, Discord of Discord Inc., WhatsApp of WhatsApp LLC, GitHub of GitHub, Inc., OpenSSH and Puffy of the OpenBSD project, Gemini and Google Chrome of Google LLC, OpenAI of OpenAI, Ollama of Ollama, Anthropic of
 Anthropic PBC, and Hugging Face of Hugging Face, Inc. All other names and logos belong to their owners. These packages are not made, endorsed or
 supported by them; the logos are shown only to say what each package talks to. The Suraes logo belongs to the
 Suraes project.</sub>

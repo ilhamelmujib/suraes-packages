@@ -1,0 +1,541 @@
+//! Queries, and tables.
+
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.record.{Record}
+import std.time
+import std.url
+import std.uuid
+import pkg.parquet
+import pkg.parquet.{Kind}
+import access
+import access.{Access, Ask}
+import errors
+import errors.{BigQueryError}
+import login
+import page.{Column, Page}
+import values.{Param}
+
+/// How long one request waits for a query before it asks again, in milliseconds.
+const PATIENCE = 20000
+/// The most rows of one [Client.insert] that go into one request.
+const AT_ONCE = 500
+/// A load bigger than this is sent so that it can go on after a broken connection.
+const SMALL = 4194304
+
+/// What a query did.
+public struct Outcome {
+    /// The rows that an `insert`, `update`, `delete` or `merge` changed.
+    public rows: Int = 0
+    /// The bytes that it read, which is what BigQuery counts for the price.
+    public bytesRead: Int = 0
+    /// Whether the answer was there already, from the same query before; it costs nothing.
+    public isCached: Bool = false
+    /// The id of its job, to find it in the console.
+    public job: String = ""
+}
+
+/// What becomes of the rows that a table has when others are loaded.
+@derive(Eq)
+public enum Into {
+    /// They stay.
+    append
+    /// The new ones take their place, all at once: nobody ever sees the table empty.
+    replace
+    /// The table must be empty or not there.
+    create
+
+    fun word() -> String = when self {
+        .append -> "WRITE_APPEND"
+        .replace -> "WRITE_TRUNCATE"
+        .create -> "WRITE_EMPTY"
+    }
+}
+
+/// A table.
+public struct Table {
+    public name: String
+    /// How many rows it has, without those that were inserted moments ago.
+    public rows: Int
+    public bytes: Int
+    /// `TABLE`, `VIEW`, `EXTERNAL`, …
+    public type: String
+    public columns: [Column]
+}
+
+/// BigQuery, and who asks. Share one by all tasks of a program.
+public class Client {
+    internal let access: Access
+    /// The project that pays, and in which tables are found.
+    public let project: String
+    internal let location: String
+    internal let most: Int
+    /// Whether it is a server for tests.
+    internal let isTest: Bool = false
+
+    fun base() -> String = "/bigquery/v2/projects/{url.percentEncode(self.project)}"
+
+    // ---------- queries ----------
+
+    /// The rows of a query as values of `T`, a struct with `@derive(Record)`.
+    ///
+    /// ```
+    /// let trips: [Trip] = db.query("select * from shop.trips where city = @city", ["city": .text(name)])?
+    /// ```
+    ///
+    /// @param values the values of the `@names` in the SQL
+    /// @param most the bytes that it may read; a query that would read more is not run and costs nothing
+    public fun query[T: Record](sql: String, values: [String: Param] = [:], most: Int = 0) fails BigQueryError -> [T] {
+        var out: [T] = []
+        self.walk[T](sql, values, most) { x ->
+            out.append(x)
+            ok(true)
+        }?
+        ok(out)
+    }
+
+    /// The first row, or nil.
+    public fun first[T: Record](sql: String, values: [String: Param] = [:], most: Int = 0) fails BigQueryError -> T? {
+        var out: T? = nil
+        self.walk[T](sql, values, most) { x ->
+            out = x
+            ok(false)
+        }?
+        ok(out)
+    }
+
+    /// Hands over one row after another, for more of them than fit into memory. An error of `body` ends it.
+    public fun each[T: Record](sql: String, values: [String: Param] = [:], most: Int = 0, body: (T) -> Result[(), Error]) fails {
+        var failed: Error? = nil
+        self.walk[T](sql, values, most) { x ->
+            if let .err(e) = body(x) {
+                failed = e
+                return ok(false)
+            }
+            ok(true)
+        }?
+        if let e = failed {
+            return err(e)
+        }
+        ok(())
+    }
+
+    /// Runs SQL that has no rows for an answer: `insert`, `update`, `merge`, `create table`, a script.
+    /// It is done once, also when an answer gets lost and it is asked again.
+    public fun run(sql: String, values: [String: Param] = [:], most: Int = 0) fails BigQueryError -> Outcome {
+        let (v, _) = self.ask(sql, values, most, false)?
+        ok(Outcome(rows: number(v.get("numDmlAffectedRows")), bytesRead: number(v.get("totalBytesProcessed")), isCached: v.get("cacheHit")?.asBool() ?? false, job: v.get("jobReference")?.get("jobId")?.asStr() ?? ""))
+    }
+
+    /// How many bytes a query would read. BigQuery looks at it and does not run it, which costs nothing.
+    public fun wouldRead(sql: String, values: [String: Param] = [:]) fails BigQueryError -> Int {
+        let (v, _) = self.ask(sql, values, 0, true)?
+        ok(number(v.get("totalBytesProcessed")))
+    }
+
+    fun walk[T: Record](sql: String, values: [String: Param], most: Int, body: (T) -> Result[Bool, BigQueryError]) fails BigQueryError {
+        var (v, page) = self.ask(sql, values, most, false)?
+        let schema = Column.of(v.get("schema") ?? js.Value.null)
+        let job = v.get("jobReference")?.get("jobId")?.asStr() ?? ""
+        let place = v.get("jobReference")?.get("location")?.asStr() ?? self.location
+        loop {
+            if !self.rows[T](page, schema, body)? {
+                return ok(())
+            }
+            let next = v.get("pageToken")?.asStr() ?? ""
+            if next.isEmpty {
+                return ok(())
+            }
+            (v, page) = self.results(job, place, next)?
+        }
+    }
+
+    /// Hands over the rows of an answer; false when no more are wanted.
+    fun rows[T: Record](page: Page, schema: Column, body: (T) -> Result[Bool, BigQueryError]) fails BigQueryError -> Bool {
+        page.check(schema.columns.count)?
+        for k in 0..<page.count {
+            let x = T.fromRecord(page.row(k, schema)) else { e ->
+                return err(.shape(e.message()))
+            }
+            if !body(x)? {
+                return ok(false)
+            }
+        }
+        ok(true)
+    }
+
+    /// Starts a query and waits for it.
+    fun ask(sql: String, values: [String: Param], most: Int, isTrial: Bool) fails BigQueryError -> (js.Value, Page) {
+        var l = [
+            "\"query\":{js.encode(sql)}",
+            "\"useLegacySql\":false",
+            "\"timeoutMs\":{PATIENCE}",
+            "\"formatOptions\":\{\"useInt64Timestamp\":true\}",
+            // the same id means the same query: asked twice, it is run once
+            "\"requestId\":\"{uuid.v4()}\""
+        ]
+        if !values.isEmpty {
+            l.append("\"parameterMode\":\"NAMED\"")
+            l.append("\"queryParameters\":[{values.map { (k, v) -> v.json(k) }.join(",")}]")
+        }
+        let limit = if most > 0 { most } else { self.most }
+        if limit > 0 {
+            l.append("\"maximumBytesBilled\":\"{limit}\"")
+        }
+        if !self.location.isEmpty {
+            l.append("\"location\":{js.encode(self.location)}")
+        }
+        if isTrial {
+            l.append("\"dryRun\":true")
+        }
+        let a = Ask(method: "POST", path: "{self.base()}/queries", query: [("prettyPrint", "false")], data: "\{{l.join(",")}\}".bytes(), type: "application/json")
+        let r = self.access.ask(a).mapErr { e -> errors.placed(e, sql) }?
+        var (v, page) = Page.split(r.body)?
+        let job = v.get("jobReference")?.get("jobId")?.asStr() ?? ""
+        let place = v.get("jobReference")?.get("location")?.asStr() ?? self.location
+        while !isTrial && v.get("jobComplete")?.asBool() == false {
+            (v, page) = self.results(job, place, "").mapErr { e -> errors.placed(e, sql) }?
+        }
+        ok((v, page))
+    }
+
+    /// Some rows of a query that runs or ran.
+    fun results(job: String, place: String, next: String) fails BigQueryError -> (js.Value, Page) {
+        var q = [("prettyPrint", "false"), ("timeoutMs", "{PATIENCE}"), ("formatOptions.useInt64Timestamp", "true")]
+        if !place.isEmpty {
+            q.append(("location", place))
+        }
+        if !next.isEmpty {
+            q.append(("pageToken", next))
+        }
+        let r = self.access.ask(Ask(method: "GET", path: "{self.base()}/queries/{url.percentEncode(job)}", query: q))?
+        Page.split(r.body)
+    }
+
+    // ---------- tables ----------
+
+    /// The path of a table: `shop.trips`, or with a project `other.shop.trips`.
+    fun path(table: String) fails BigQueryError -> String {
+        let l = table.split(".")
+        if l.count < 2 || l.count > 3 || l.any { it.isEmpty } {
+            return err(.invalid("\"{table}\" is no name of a table: it is dataset.table, or project.dataset.table"))
+        }
+        let project = if l.count == 3 { l[0] } else { self.project }
+        ok("/bigquery/v2/projects/{url.percentEncode(project)}/datasets/{url.percentEncode(l[l.count - 2])}/tables/{url.percentEncode(l[l.count - 1])}")
+    }
+
+    /// What a table is, or nil when there is none.
+    public fun table(name: String) fails BigQueryError -> Table? {
+        let a = Ask(method: "GET", path: self.path(name)?, query: [("prettyPrint", "false")], about: name)
+        let r = self.access.ask(a) else { e ->
+            return if e.isMissing() { ok(nil) } else { err(e) }
+        }
+        let v = parsed(r.body)?
+        ok(Table(name: name, rows: number(v.get("numRows")), bytes: number(v.get("numBytes")), type: v.get("type")?.asStr() ?? "", columns: Column.of(v.get("schema") ?? js.Value.null).columns))
+    }
+
+    /// The names of the tables and views of a dataset, as `shop.trips`.
+    public fun tables(dataset: String) fails BigQueryError -> [String] {
+        var out: [String] = []
+        var next = ""
+        loop {
+            var q = [("prettyPrint", "false"), ("maxResults", "1000")]
+            if !next.isEmpty {
+                q.append(("pageToken", next))
+            }
+            let v = parsed((self.access.ask(Ask(method: "GET", path: "{self.base()}/datasets/{url.percentEncode(dataset)}/tables", query: q, about: dataset))?).body)?
+            for t in v.get("tables")?.asList() ?? [] {
+                out.append("{dataset}.{t.get("tableReference")?.get("tableId")?.asStr() ?? ""}")
+            }
+            next = v.get("nextPageToken")?.asStr() ?? ""
+            if next.isEmpty {
+                return ok(out)
+            }
+        }
+    }
+
+    /// Removes a table; false when there was none.
+    public fun remove(table: String) fails BigQueryError -> Bool {
+        let r = self.access.exchange(Ask(method: "DELETE", path: self.path(table)?, about: table))
+        when r.result {
+            ok(_) -> ok(true)
+            // (one of ours that got no answer may have removed it)
+            err(e) -> if e.isMissing() { ok(r.wasLost) } else { err(e) }
+        }
+    }
+
+    /// The rows of a whole table, without a query and without its price.
+    ///
+    /// @param limit so many rows at most
+    public fun read[T: Record](table: String, limit: Int = -1) fails BigQueryError -> [T] {
+        let t = self.table(table)? else {
+            return err(.refused(status: 404, reason: "notFound", message: "there is no table {table}"))
+        }
+        let schema = Column(name: "", type: "RECORD", mode: "REQUIRED", columns: t.columns)
+        let path = self.path(table)?
+        var out: [T] = []
+        var next = ""
+        loop {
+            if limit >= 0 && out.count >= limit {
+                return ok(out)
+            }
+            var q = [("prettyPrint", "false"), ("formatOptions.useInt64Timestamp", "true")]
+            if limit >= 0 {
+                q.append(("maxResults", "{limit - out.count}"))
+            }
+            if !next.isEmpty {
+                q.append(("pageToken", next))
+            }
+            let (v, page) = Page.split((self.access.ask(Ask(method: "GET", path: "{path}/data", query: q, about: table))?).body)?
+            self.rows[T](page, schema) { x ->
+                out.append(x)
+                ok(limit < 0 || out.count < limit)
+            }?
+            next = v.get("pageToken")?.asStr() ?? ""
+            if next.isEmpty {
+                return ok(out)
+            }
+        }
+    }
+
+    // ---------- rows into tables ----------
+
+    /// Loads rows into a table: all of them or none, and never twice, also when an answer gets lost. BigQuery takes no money for it.
+    /// The table is made when it is not there, with the fields of `T` (`@derive(Json)`) for columns.
+    ///
+    /// @param kinds what a column is where the type of the field does not say it: `["startedAt": .timestamp(.micros, utc: true)]`
+    /// @param partition the column of days or moments by which a new table is divided, so that queries read less
+    /// @param cluster the columns by which a new table is sorted
+    /// @param mayGrow whether fields that the table does not have become new columns
+    public fun load[T: Json](table: String, rows: [T], into: Into = .append, kinds: [String: Kind] = [:], partition: String = "", cluster: [String] = [], mayGrow: Bool = false) fails BigQueryError -> Int {
+        let data = parquet.bytes(rows, parquet.Options(kinds: kinds)) else { e ->
+            return err(.invalid(e.message().removePrefix("parquet: ")))
+        }
+        ok(self.sendLoad(table, data, "PARQUET", into, partition, cluster, mayGrow)? ?? rows.count)
+    }
+
+    /// Loads a file: Parquet, or by its ending `.csv` (with a line of names), `.jsonl`, `.avro` or `.orc`. The table is made when it is not there. Returns how many rows it had.
+    public fun loadFile(table: String, path: String, into: Into = .append, partition: String = "", cluster: [String] = [], mayGrow: Bool = false) fails BigQueryError -> Int {
+        let end = path.removeSuffix(".gz").split(".").last ?? ""
+        let format = when end.lowercased() {
+            "parquet" -> "PARQUET"
+            "csv" -> "CSV"
+            "json" | "jsonl" | "ndjson" -> "NEWLINE_DELIMITED_JSON"
+            "avro" -> "AVRO"
+            "orc" -> "ORC"
+            _ -> return err(.invalid("{path}: a file to load ends with .parquet, .csv, .jsonl, .avro or .orc"))
+        }
+        let data = fs.readBytes(path).mapErr { e -> BigQueryError.invalid("{path}: {e.message()}") }?
+        ok(self.sendLoad(table, data, format, into, partition, cluster, mayGrow)? ?? 0)
+    }
+
+    fun sendLoad(table: String, data: [UInt8], format: String, into: Into, partition: String, cluster: [String], mayGrow: Bool) fails BigQueryError -> Int? {
+        self.path(table)?
+        let l = table.split(".")
+        let project = if l.count == 3 { l[0] } else { self.project }
+        // the id is ours, so a second try is seen to be the same load
+        let id = "suraes_{uuid.v4().simple()}"
+        var c = [
+            "\"destinationTable\":\{\"projectId\":{js.encode(project)},\"datasetId\":{js.encode(l[l.count - 2])},\"tableId\":{js.encode(l[l.count - 1])}\}",
+            "\"sourceFormat\":\"{format}\"",
+            "\"writeDisposition\":\"{into.word()}\"",
+            "\"createDisposition\":\"CREATE_IF_NEEDED\""
+        ]
+        if self.isTest {
+            // (the emulator does not find out by itself what is in a file)
+            let r = self.access.ask(Ask(method: "GET", path: self.path(table)?, about: table)) else { e ->
+                return err(if e.isMissing() { .invalid("{table}: the emulator loads only into a table that is there; create it first") } else { e })
+            }
+            c.append("\"schema\":{js.encode((parsed(r.body)?).get("schema") ?? js.Value.null)}")
+        }
+        if format == "PARQUET" {
+            c.append("\"parquetOptions\":\{\"enableListInference\":true\}")
+        } else if format == "CSV" {
+            c.append("\"skipLeadingRows\":1,\"autodetect\":true")
+        } else if format == "NEWLINE_DELIMITED_JSON" {
+            c.append("\"autodetect\":true")
+        } else if format == "AVRO" {
+            c.append("\"useAvroLogicalTypes\":true")
+        }
+        if !partition.isEmpty {
+            c.append("\"timePartitioning\":\{\"type\":\"DAY\",\"field\":{js.encode(partition)}\}")
+        }
+        if !cluster.isEmpty {
+            c.append("\"clustering\":\{\"fields\":{js.encode(cluster)}\}")
+        }
+        if mayGrow {
+            c.append("\"schemaUpdateOptions\":[\"ALLOW_FIELD_ADDITION\"]")
+        }
+        let place = if self.location.isEmpty { "" } else { ",\"location\":{js.encode(self.location)}" }
+        let job = "\{\"jobReference\":\{\"projectId\":{js.encode(self.project)},\"jobId\":\"{id}\"{place}\},\"configuration\":\{\"load\":\{{c.join(",")}\}\}\}"
+        let to = "/upload{self.base()}/jobs"
+        let sent = if data.count <= SMALL {
+            let mark = "part_{uuid.v4().simple()}"
+            let body = "--{mark}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{job}\r\n--{mark}\r\nContent-Type: application/octet-stream\r\n\r\n".bytes() + data + "\r\n--{mark}--\r\n".bytes()
+            self.access.ask(Ask(method: "POST", path: to, query: [("uploadType", "multipart"), ("prettyPrint", "false")], data: body, type: "multipart/related; boundary={mark}", about: table))
+        } else {
+            self.sendLarge(to, job, data, table)
+        }
+        var v = when sent {
+            ok(r) -> parsed(r.body)?
+            // the load is there already: an answer got lost
+            err(e) -> if e.status() == 409 { self.job(id)? } else { return err(e) }
+        }
+        var waits = 0
+        while v.get("status")?.get("state")?.asStr() != "DONE" {
+            waits += 1
+            time.sleep((0.1 * Double(waits)).min(2.0))
+            v = self.job(id)?
+        }
+        if let e = v.get("status")?.get("errorResult") {
+            // (the list says which row and which column)
+            let more = (v.get("status")?.get("errors")?.asList() ?? []).map { it.get("message")?.asStr() ?? "" }.filter { !it.isEmpty && it != e.get("message")?.asStr() }
+            let f = errors.failed(e)
+            if let .refused(status, reason, m) = f {
+                return err(.refused(status: status, reason: reason, message: "{table}: {([m] + more.take(3)).join("; ")}"))
+            }
+            return err(f)
+        }
+        // (an emulator does not say how many)
+        ok(v.get("statistics")?.get("load")?.get("outputRows").map { number(it) })
+    }
+
+    /// Sends a large load in pieces, and goes on where a connection broke.
+    fun sendLarge(to: String, job: String, data: [UInt8], about: String) fails BigQueryError -> http.Response {
+        let s = self.access.ask(Ask(method: "POST", path: to, query: [("uploadType", "resumable"), ("prettyPrint", "false")], headers: ["X-Upload-Content-Type": "application/octet-stream", "X-Upload-Content-Length": "{data.count}"], data: job.bytes(), type: "application/json; charset=UTF-8", about: about))?
+        let address = s.headers.get("location") ?? return err(.answer("{about}: the server did not say where to send the load"))
+        var from = 0
+        var losses = 0
+        loop {
+            let end = (from + PIECE).min(data.count)
+            let c = self.access.once(Ask(method: "PUT", to: address, headers: ["Content-Range": "bytes {from}-{end - 1}/{data.count}"], data: data[from:end], about: about))
+            var r = c.result
+            if let .err(e) = r {
+                if !access.mayPass(e) || losses >= 6 {
+                    return err(e)
+                }
+                losses += 1
+                time.sleep(0.1 * Double(1 << losses))
+                // how much of it is there?
+                r = self.access.ask(Ask(method: "PUT", to: address, headers: ["Content-Range": "bytes */{data.count}"], about: about))
+            }
+            let a = r?
+            if a.status != 308 {
+                return ok(a)
+            }
+            // `bytes=0-1048575`; without it, nothing arrived
+            let range = a.headers.get("range") ?? ""
+            let there = if range.isEmpty { 0 } else { (range.split("-").last?.parseInt().ok() ?? -1) + 1 }
+            if there > from {
+                losses = 0
+            }
+            from = there.min(data.count)
+        }
+    }
+
+    fun job(id: String) fails BigQueryError -> js.Value {
+        let q = if self.location.isEmpty { [] } else { [("location", self.location)] }
+        parsed((self.access.ask(Ask(method: "GET", path: "{self.base()}/jobs/{id}", query: q, about: "the job {id}"))?).body)
+    }
+
+    /// Inserts rows that can be asked for at once, for those that come a few at a time. BigQuery takes money for it; [load] is free.
+    /// Each row has an id, by which BigQuery leaves out one that comes twice within about a minute.
+    /// When some rows do not fit the table, the others are inserted, and the error `.rows` names those that were not.
+    public fun insert[T: Json](table: String, rows: [T]) fails BigQueryError {
+        let path = "{self.path(table)?}/insertAll"
+        var bad: [(Int, String)] = []
+        var from = 0
+        while from < rows.count {
+            let end = (from + AT_ONCE).min(rows.count)
+            let l = rows[from:end].map { "\{\"insertId\":\"{uuid.v4()}\",\"json\":{exact(js.encode(it))}\}" }
+            let body = "\{\"skipInvalidRows\":true,\"rows\":[{l.join(",")}]\}"
+            let v = parsed((self.access.ask(Ask(method: "POST", path: path, query: [("prettyPrint", "false")], data: body.bytes(), type: "application/json", about: table))?).body)?
+            for e in v.get("insertErrors")?.asList() ?? [] {
+                let first = e.get("errors")?.at(0)
+                let spot = first?.get("location")?.asStr() ?? ""
+                bad.append((from + (e.get("index")?.asInt() ?? 0), "{if spot.isEmpty { "" } else { "{spot}: " }}{first?.get("message")?.asStr() ?? "refused"}"))
+            }
+            from = end
+        }
+        if bad.isEmpty { ok(()) } else { err(.rows(bad)) }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.access.web.closeIdle()
+    }
+}
+
+/// The pieces of a large load; a multiple of 256 KiB, as the API asks.
+const PIECE = 8388608
+
+fun parsed(b: [UInt8]) fails BigQueryError -> js.Value =
+    js.decode[js.Value](net.text(b) ?? "").mapErr { _ -> .answer("an answer that is no JSON") }
+
+/// JSON whose large whole numbers are texts: the API reads the numbers of a row as doubles, which would round them.
+internal fun exact(json: String) -> String {
+    let b = json.bytes()
+    var out: [UInt8] = []
+    var done = 0
+    var i = 0
+    while i < b.count {
+        let c = b[i]
+        if c == 34 {
+            i += 1
+            while i < b.count && b[i] != 34 {
+                i += if b[i] == 92 { 2 } else { 1 }
+            }
+            i += 1
+        } else if c == 45 || (c >= 48 && c <= 57) {
+            let from = i
+            var isWhole = true
+            while i < b.count && b[i] != 44 && b[i] != 93 && b[i] != 125 {
+                isWhole = isWhole && (b[i] == 45 || (b[i] >= 48 && b[i] <= 57))
+                i += 1
+            }
+            if isWhole && i - from > 15 {
+                out.extend(b[done:from])
+                out.append(34)
+                out.extend(b[from:i])
+                out.append(34)
+                done = i
+            }
+        } else {
+            i += 1
+        }
+    }
+    if done == 0 {
+        return json
+    }
+    out.extend(b[done:])
+    net.text(out) ?? json
+}
+
+/// A number, which the API writes as a text when it can be large.
+fun number(v: js.Value?) -> Int = v?.asStr()?.parseInt().ok() ?? v?.asInt() ?? 0
+
+/// BigQuery, as the one who is found: the key file in `GOOGLE_APPLICATION_CREDENTIALS`, the person who ran `gcloud auth application-default login`, or the account of the
+/// computer in Google's cloud. With `BIGQUERY_EMULATOR_HOST` it is a server for tests.
+///
+/// @param project the project that pays, when the account and `GOOGLE_CLOUD_PROJECT` do not say it
+/// @param account the key file of a service account, or its text
+/// @param location where the data is, such as `EU` or `asia-southeast2`; found by BigQuery for queries
+/// @param most the bytes that each query may read, unless it says something else
+/// @param timeout seconds without an answer after which it is asked again
+public fun connect(project: String = "", account: String = "", location: String = "", most: Int = 0, timeout: Double = 60.0) fails BigQueryError -> Client {
+    let test = env.var("BIGQUERY_EMULATOR_HOST") ?? ""
+    var address = "https://bigquery.googleapis.com"
+    if !test.isEmpty {
+        address = (if test.contains("://") { test } else { "http://{test}" }).removeSuffix("/")
+    }
+    let who = if !test.isEmpty && account.isEmpty { login.anyone() } else { login.find(account)? }
+    let p = if project.isEmpty { who.project() } else { project }
+    if p.isEmpty {
+        return err(.invalid("which project? Give its id with project:, or set GOOGLE_CLOUD_PROJECT"))
+    }
+    let web = http.Client(timeout: timeout, userAgent: "suraes-bigquery", maxRedirects: 0, maxIdlePerHost: 64, maxBody: 1 << 30)
+    ok(Client(access: Access(address: address, login: who, web: web), project: p, location: location, most: most, isTest: !test.isEmpty))
+}

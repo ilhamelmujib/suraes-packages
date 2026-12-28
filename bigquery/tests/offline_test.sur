@@ -1,0 +1,432 @@
+//! Without Google: a server of our own answers as the documents of the API say, and goes wrong where the emulator cannot.
+
+import std.decimal.{Decimal}
+import std.fs
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.record.{Record}
+import std.task.{Atomic, Mutex}
+import std.time
+import std.uuid
+import access.{Access}
+import client
+import client.{Client}
+import errors.{BigQueryError}
+import login
+import page.{Page}
+import values.{Param}
+
+/// A request, as the server got it.
+struct Got {
+    line: String
+    headers: String
+    body: [UInt8]
+
+    fun json() -> js.Value = js.decode[js.Value](net.text(self.body) ?? "").unwrap()
+}
+
+/// Answers each request with what `f` makes of it and of its number; a status of 0 closes the connection without a word.
+fun served(f: (Int, Got) -> (Int, String, String), use: (Client) -> ()) -> [Got] {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let isOver = Atomic(false)
+    let all: Mutex[[Got]] = Mutex([])
+    scope {
+        spawn {
+            var n = 0
+            while let ok(c) = l.accept() {
+                if isOver.load() {
+                    c.close()
+                    break
+                }
+                var got: [UInt8] = []
+                var head = -1
+                var need = 0
+                loop {
+                    if head < 0 {
+                        if let i = endOfHead(got) {
+                            head = i
+                            need = i + lengthIn(net.text(got[0:i]) ?? "")
+                        }
+                    }
+                    if (head >= 0 && got.count >= need) || (c.readInto(&got).ok() ?? 0) == 0 {
+                        break
+                    }
+                }
+                if head < 0 {
+                    c.close()
+                    continue
+                }
+                let top = net.text(got[0:head]) ?? ""
+                let g = Got(line: top.split("\r\n")[0], headers: top.lowercased(), body: got[head:])
+                all.with { inout h -> h.append(g) }
+                let (status, more, body) = f(n, g)
+                n += 1
+                if status > 0 {
+                    let _ = c.write("HTTP/1.1 {status} X\r\n{more}Content-Length: {body.byteCount()}\r\nConnection: close\r\n\r\n{body}".bytes())
+                    c.shutdown()
+                }
+                c.close()
+            }
+        }
+        let web = http.Client(timeout: 5.0, maxRedirects: 0)
+        use(Client(access: Access(address: "http://{l.address}", login: login.anyone(), web: web), project: "p", location: "EU", most: 0))
+        web.closeIdle()
+        isOver.store(true)
+        if let ok(x) = net.connect(l.address) {
+            x.close()
+        }
+    }
+    l.close()
+    time.sleep(0.2)
+    all.with { inout h -> h }
+}
+
+fun endOfHead(b: [UInt8]) -> Int? {
+    for i in 0..<(b.count - 3).max(0) {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            return i + 4
+        }
+    }
+    nil
+}
+
+fun lengthIn(head: String) -> Int {
+    for l in head.lowercased().split("\r\n") {
+        if l.startsWith("content-length:") {
+            return l.removePrefix("content-length:").trim().parseInt().unwrap()
+        }
+    }
+    0
+}
+
+fun no[T](r: T fails BigQueryError) -> BigQueryError = when r {
+    ok(_) -> .answer("it went well")
+    err(e) -> e
+}
+
+@derive(Record)
+struct Num {
+    n: Int
+}
+
+const FIELDS = "\"schema\":\{\"fields\":[\{\"name\":\"n\",\"type\":\"INTEGER\",\"mode\":\"NULLABLE\"\}]\}"
+const JOB = "\"jobReference\":\{\"projectId\":\"p\",\"jobId\":\"j1\",\"location\":\"EU\"\}"
+
+/// A query that is not ready at once, and whose rows come in three pages.
+@test
+fun waitsAndPages() {
+    let all = served({ n, g ->
+        when n {
+            0 -> (200, "", "\{{JOB},\"jobComplete\":false\}")
+            1 -> (200, "", "\{{JOB},\"jobComplete\":false\}")
+            2 -> (200, "", "\{{JOB},{FIELDS},\"jobComplete\":true,\"pageToken\":\"a/b\",\"rows\":[\{\"f\":[\{\"v\":\"1\"\}]\},\{\"f\":[\{\"v\":\"2\"\}]\}]\}")
+            3 -> (200, "", "\{ \"rows\" : [ \{ \"f\" : [ \{ \"v\" : \"3\" \} ] \} ] , {JOB} , {FIELDS} , \"pageToken\" : \"c\" \}")
+            _ -> (200, "", "\{{JOB},{FIELDS},\"jobComplete\":true\}")
+        }
+    }) { db ->
+        let l: [Num] = db.query("select n from x where a = @a", ["a": .text("it's")], most: 1000).unwrap()
+        assertEq(l.map { it.n }, [1, 2, 3])
+    }
+    assertEq(all.count, 5)
+    assert(all[0].line.startsWith("POST /bigquery/v2/projects/p/queries?"))
+    let q = all[0].json()
+    assertEq(q.get("useLegacySql")?.asBool(), false)
+    assertEq(q.get("maximumBytesBilled")?.asStr(), "1000")
+    assertEq(q.get("location")?.asStr(), "EU")
+    assertEq(q.get("queryParameters")?.at(0)?.get("parameterValue")?.get("value")?.asStr(), "it's")
+    assert(all[1].line.startsWith("GET /bigquery/v2/projects/p/queries/j1?") && all[1].line.contains("location=EU"))
+    assert(!all[2].line.contains("pageToken") && all[3].line.contains("pageToken=a%2Fb") && all[4].line.contains("pageToken=c"))
+}
+
+/// `first` and `each` ask for no page that nobody wants.
+@test
+fun stopsEarly() {
+    let all = served({ n, g -> (200, "", "\{{JOB},{FIELDS},\"jobComplete\":true,\"pageToken\":\"a\",\"rows\":[\{\"f\":[\{\"v\":\"1\"\}]\},\{\"f\":[\{\"v\":\"2\"\}]\}]\}") }) { db ->
+        let x: Num? = db.first("select").unwrap()
+        assertEq(x?.n, 1)
+        var seen = 0
+        let r = db.each[Num]("select") { x ->
+            seen += 1
+            if x.n == 2 { err(Error.msg("enough")) } else { ok(()) }
+        }
+        assertEq(seen, 2)
+        assert(r.isErr())
+    }
+    assertEq(all.count, 2)
+}
+
+/// A query whose answer gets lost is asked again with the same id, so that BigQuery runs it once.
+@test
+fun lostAnswers() {
+    let all = served({ n, g ->
+        when n {
+            0 -> (0, "", "")
+            1 -> (503, "", "\{\"error\":\{\"code\":503,\"message\":\"later\",\"errors\":[\{\"reason\":\"backendError\"\}]\}\}")
+            _ -> (200, "", "\{{JOB},\"jobComplete\":true,\"numDmlAffectedRows\":\"7\",\"totalBytesProcessed\":\"123\",\"cacheHit\":false\}")
+        }
+    }) { db ->
+        let o = db.run("update x set a = 1 where true").unwrap()
+        assertEq((o.rows, o.bytesRead, o.job), (7, 123, "j1"))
+    }
+    assert(all.count >= 3)
+    let id = all[0].json().get("requestId")?.asStr() ?? ""
+    assertEq(id.count, 36)
+    for g in all {
+        assertEq(g.json().get("requestId")?.asStr(), id)
+    }
+}
+
+@test
+fun trialsAndRefusals() {
+    let all = served({ n, g ->
+        when n {
+            0 -> (200, "", "\{\"totalBytesProcessed\":\"987654321\",\"jobComplete\":true,\"jobReference\":\{\"projectId\":\"p\"\}\}")
+            1 -> (400, "", "\{\"error\":\{\"code\":400,\"message\":\"Query exceeded limit for bytes billed: 10. 10485760 or higher required.\",\"errors\":[\{\"reason\":\"bytesBilledLimitExceeded\"\}]\}\}")
+            2 -> (400, "", "\{\"error\":\{\"code\":400,\"message\":\"Unrecognized name: cityy; Did you mean city? at [2:3]\",\"errors\":[\{\"reason\":\"invalidQuery\"\}]\}\}")
+            _ -> (403, "", "\{\"error\":\{\"code\":403,\"message\":\"Access Denied\",\"errors\":[\{\"reason\":\"accessDenied\"\}]\}\}")
+        }
+    }) { db ->
+        assertEq(db.wouldRead("select 1").unwrap(), 987654321)
+        assert(no(db.run("select 1", most: 10)).isTooExpensive())
+        let e = no(db.run("select a,\n  cityy from t")).message()
+        assert(e.endsWith("\n    cityy from t\n    ^"), e)
+        assert(no(db.run("select 1")).isForbidden())
+    }
+    // nothing of it is asked twice
+    assertEq(all.count, 4)
+    assertEq(all[0].json().get("dryRun")?.asBool(), true)
+}
+
+@derive(Json)
+struct Item {
+    id: Int
+    name: String
+}
+
+/// The load arrived and its answer did not: the second try is told so, and is no second load.
+@test
+fun aLoadIsDoneOnce() {
+    let all = served({ n, g ->
+        when n {
+            0 -> (0, "", "")
+            1 -> if g.line.startsWith("POST") { (409, "", "\{\"error\":\{\"code\":409,\"message\":\"Already Exists: Job p:EU.x\",\"errors\":[\{\"reason\":\"duplicate\"\}]\}\}") } else { (500, "", "") }
+            2 | 3 -> if g.line.startsWith("POST") { (409, "", "\{\"error\":\{\"code\":409,\"message\":\"Already Exists\",\"errors\":[\{\"reason\":\"duplicate\"\}]\}\}") } else { (200, "", "\{\"status\":\{\"state\":\"RUNNING\"\}\}") }
+            _ -> (200, "", "\{\"status\":\{\"state\":\"DONE\"\},\"statistics\":\{\"load\":\{\"outputRows\":\"2\"\}\}\}")
+        }
+    }) { db ->
+        assertEq(db.load("d.t", [Item(id: 1, name: "a"), Item(id: 2, name: "b")], into: .replace, cluster: ["name"]).unwrap(), 2)
+    }
+    let ids = [idIn(g) for g in all if g.line.startsWith("POST")]
+    assert(ids.count >= 2 && ids.all { it == ids[0] && !it.isEmpty })
+    let head = net.text(all[0].body[0:700]) ?? net.text(all[0].body.filter { it < 128 }) ?? ""
+    assert(head.contains("\"writeDisposition\":\"WRITE_TRUNCATE\"") && head.contains("\"clustering\":\{\"fields\":[\"name\"]\}"), head)
+    assert(all.last?.line.startsWith("GET /bigquery/v2/projects/p/jobs/{ids[0]}?location=EU") ?? false)
+}
+
+fun idIn(g: Got) -> String {
+    let t = net.text(g.body.filter { it < 128 }) ?? ""
+    let (_, rest) = t.splitOnce("\"jobId\":\"") ?? return ""
+    rest.split("\"")[0]
+}
+
+@test
+fun aLoadThatFails() {
+    let _ = served({ n, g -> (200, "", "\{\"status\":\{\"state\":\"DONE\",\"errorResult\":\{\"reason\":\"invalid\",\"message\":\"Error while reading data\"\},\"errors\":[\{\"reason\":\"invalid\",\"message\":\"Error while reading data\"\},\{\"reason\":\"invalid\",\"message\":\"Column id is no STRING\"\}]\}\}") }) { db ->
+        let m = no(db.load("d.t", [Item(id: 1, name: "a")])).message()
+        assert(m.contains("Error while reading data") && m.contains("Column id is no STRING") && m.contains("d.t"), m)
+    }
+}
+
+/// A large file goes in pieces. The connection breaks in the first; it goes on where the server has got to.
+@test
+fun aLargeLoadGoesOn() {
+    let path = "{env.var("TMPDIR") ?? "/tmp"}/bigquery-{uuid.v4().simple()}.csv"
+    var data = "id\n".bytes()
+    var x = 1
+    while data.count < 9000000 {
+        x = (x * 48271) % 2147483647
+
+        data.extend("{x}\n".bytes())
+    }
+    fs.writeBytes(path, data).unwrap()
+    let size = data.count
+    let all = served({ n, g ->
+        if n == 0 {
+            let at = g.headers.split("\r\nhost: ")[1].split("\r\n")[0]
+            return (200, "Location: http://{at}/up?id=1\r\n", "")
+        }
+        if g.headers.contains("content-range: bytes */{size}") {
+            return (308, "Range: bytes=0-1048575\r\n", "")
+        }
+        if g.headers.contains("content-range: bytes 0-") {
+            return (0, "", "")
+        }
+        if g.headers.contains("content-range: bytes 1048576-{size - 1}/{size}") {
+            return (200, "", "\{\"status\":\{\"state\":\"DONE\"\},\"statistics\":\{\"load\":\{\"outputRows\":\"9\"\}\}\}")
+        }
+        (400, "", "wrong range")
+    }) { db ->
+        assertEq(db.loadFile("d.t", path).unwrap(), 9)
+    }
+    fs.remove(path).unwrap()
+    assert(all[0].line.contains("uploadType=resumable") && all[0].headers.contains("x-upload-content-length: {size}"))
+    assert(all.last?.body == data[1048576:])
+}
+
+@test
+fun rowsThatDoNotFit() {
+    let all = served({ n, g ->
+        (200, "", if n == 1 { "\{\"insertErrors\":[\{\"index\":3,\"errors\":[\{\"reason\":\"invalid\",\"location\":\"name\",\"message\":\"no such field\"\}]\}]\}" } else { "\{\}" })
+    }) { db ->
+        let l = [Item(id: i, name: "n{i}") for i in 0..<600]
+        when no(db.insert("d.t", l)) {
+            .rows(bad) -> assertEq(bad, [(503, "name: no such field")])
+            e -> assert(false, e.message())
+        }
+        assert(db.insert[Item]("d.t", []).isOk())
+    }
+    assertEq(all.map { it.json().get("rows")?.asList()?.count ?? 0 }, [500, 100])
+    var ids: Set[String] = Set()
+    for g in all {
+        for r in g.json().get("rows")?.asList() ?? [] {
+            ids.insert(r.get("insertId")?.asStr() ?? "")
+        }
+    }
+    assertEq(ids.count, 600)
+}
+
+@derive(Record)
+struct Stop {
+    name: String
+    minutes: Int?
+}
+
+@derive(Record)
+struct Wide {
+    startedAt: String
+    price: Decimal
+    ratio: Double
+    isOpen: Bool
+    data: [UInt8]
+    tags: [String]
+    stops: [Stop]
+    place: Stop?
+    note: String?
+}
+
+/// Every kind of column, in the boxes of the API.
+@test
+fun kinds() {
+    let schema = "\{\"fields\":[\{\"name\":\"started_at\",\"type\":\"TIMESTAMP\"\},\{\"name\":\"price\",\"type\":\"NUMERIC\"\},\{\"name\":\"ratio\",\"type\":\"FLOAT\"\},\{\"name\":\"is_open\",\"type\":\"BOOLEAN\"\},\{\"name\":\"data\",\"type\":\"BYTES\"\},\{\"name\":\"tags\",\"type\":\"STRING\",\"mode\":\"REPEATED\"\},\{\"name\":\"stops\",\"type\":\"RECORD\",\"mode\":\"REPEATED\",\"fields\":[\{\"name\":\"minutes\",\"type\":\"INTEGER\"\},\{\"name\":\"name\",\"type\":\"STRING\"\}]\},\{\"name\":\"place\",\"type\":\"RECORD\",\"fields\":[\{\"name\":\"name\",\"type\":\"STRING\"\},\{\"name\":\"minutes\",\"type\":\"INTEGER\"\}]\},\{\"name\":\"note\",\"type\":\"STRING\"\}]\}"
+    let row = "\{\"f\":[\{\"v\":\"1798453800250000\"\},\{\"v\":\"123456789.123456789\"\},\{\"v\":\"-Infinity\"\},\{\"v\":\"true\"\},\{\"v\":\"AP8=\"\},\{\"v\":[\{\"v\":\"a\\\"]\"\},\{\"v\":\"\\u00e9\"\}]\},\{\"v\":[\{\"v\":\{\"f\":[\{\"v\":null\},\{\"v\":\"Oslo\"\}]\}\},\{\"v\":\{\"f\":[\{\"v\":\"-5\"\},\{\"v\":\"Bergen\"\}]\}\}]\},\{\"v\":null\},\{\"v\":null\}]\}"
+    let _ = served({ n, g -> (200, "", "\{{JOB},\"schema\":{schema},\"rows\":[{row}],\"jobComplete\":true\}") }) { db ->
+        let l: [Wide] = db.query("select").unwrap()
+        let w = l[0]
+        assertEq(w.startedAt, "2026-12-28T10:30:00.25Z")
+        assertEq(w.price.toString(), "123456789.123456789")
+        assertEq(w.ratio, -1.0 / 0.0)
+        assert(w.isOpen && w.place?.name == nil && w.note == nil)
+        assertEq(w.data, [0, 255])
+        assertEq(w.tags, ["a\"]", "é"])
+        assertEq(w.stops.map { "{it.name} {it.minutes ?? 0}" }, ["Oslo 0", "Bergen -5"])
+        // a struct that does not fit says so
+        let e = no(db.query[Num]("select")).message()
+        assert(e.contains("there is no column n") && e.contains("started_at"), e)
+        assert(no(db.query[Note]("select")).message().contains("the column note is NULL"))
+        assert(no(db.query[Price]("select")).message().contains("the column ratio is FLOAT, not a whole number"))
+    }
+}
+
+@derive(Record)
+struct Note {
+    note: String
+}
+
+@derive(Record)
+struct Price {
+    ratio: Int
+}
+
+@test
+fun numbers() {
+    fun one(v: String) -> Result[Int, BigQueryError] {
+        var out = 0
+        var failed: BigQueryError? = nil
+        let _ = served({ n, g -> (200, "", "\{{JOB},{FIELDS},\"jobComplete\":true,\"rows\":[\{\"f\":[\{\"v\":\"{v}\"\}]\}]\}") }) { db ->
+            when db.query[Num]("select") {
+                ok(l) -> out = l[0].n
+                err(e) -> failed = e
+            }
+        }
+        if let e = failed { err(e) } else { ok(out) }
+    }
+    assertEq(one("9223372036854775807").unwrap(), 9223372036854775807)
+    assertEq(one("-9223372036854775808").unwrap(), -9223372036854775807 - 1)
+    assert(one("-9223372036854775809").isErr() && one("9223372036854775808").isErr() && one("99999999999999999999").isErr() && one("").isErr())
+}
+
+/// Whatever comes, it ends with an error and not with a crash.
+@test
+fun brokenAnswers() {
+    let good = "\{\"a\":[1,\{\"b\":\"\\\"\"\}],\"rows\":[\{\"f\":[\{\"v\":\"1\"\},\{\"v\":[\{\"v\":\"x\"\}]\}]\}],\"z\":null\}".bytes()
+    let (v, p) = Page.split(good).unwrap()
+    assertEq(p.count, 1)
+    assertEq(js.encode(v), "\{\"a\":[1,\{\"b\":\"\\\"\"\}],\"rows\":[],\"z\":null\}")
+    for n in 0..<good.count {
+        assert(Page.split(good[0:n]).isErr(), "{n}")
+        for c in [UInt8(34), 91, 125, 0] {
+            var b = good
+            b[n] = c
+            if let ok((_, q)) = Page.split(b) {
+                let _ = q.check(2)
+            }
+        }
+    }
+}
+
+@test
+fun params() {
+    fun j(p: Param) -> String = p.json("x").removePrefix("\{\"name\":\"x\",\"parameterType\":").removeSuffix("\}")
+    assertEq(j(.int(-5)), "\{\"type\":\"INT64\"\},\"parameterValue\":\{\"value\":\"-5\"\}")
+    assertEq(j(.double(0.0 / 0.0)), "\{\"type\":\"FLOAT64\"\},\"parameterValue\":\{\"value\":\"NaN\"\}")
+    assertEq(j(.moment(1798453800.25)), "\{\"type\":\"TIMESTAMP\"\},\"parameterValue\":\{\"value\":\"2026-12-28 10:30:00.250000+00:00\"\}")
+    assertEq(j(.bytes([0, 255])), "\{\"type\":\"BYTES\"\},\"parameterValue\":\{\"value\":\"AP8=\"\}")
+    assertEq(j(.missing("STRING")), "\{\"type\":\"STRING\"\},\"parameterValue\":\{\"value\":null\}")
+    assertEq(j(.texts(["a", "\""])), "\{\"type\":\"ARRAY\",\"arrayType\":\{\"type\":\"STRING\"\}\},\"parameterValue\":\{\"arrayValues\":[\{\"value\":\"a\"\},\{\"value\":\"\\\"\"\}]\}")
+    assertEq(j(.ints([])), "\{\"type\":\"ARRAY\",\"arrayType\":\{\"type\":\"INT64\"\}\},\"parameterValue\":\{\"arrayValues\":[]\}")
+}
+
+@test
+fun names() {
+    let all = served({ n, g -> (404, "", "\{\"error\":\{\"code\":404,\"message\":\"Not found: Table\",\"errors\":[\{\"reason\":\"notFound\"\}]\}\}") }) { db ->
+        for n in ["", "t", "a..b", "a.b.c.d", ".t"] {
+            assert(db.table(n).isErr(), n)
+        }
+        assert(db.table("d.t").unwrap() == nil && db.table("other.d.t").unwrap() == nil)
+        assertEq(db.remove("d.t").unwrap(), false)
+        assert(no(db.read[Num]("d.t")).isMissing())
+        assert(db.loadFile("d.t", "x.txt").isErr() && db.loadFile("d.t", "/no/such.csv").isErr())
+    }
+    assert(all[1].line.startsWith("GET /bigquery/v2/projects/other/datasets/d/tables/t"))
+}
+
+@test
+fun largeNumbersStayExact() {
+    let t = "\{\"a\":9007199254740993,\"b\":[-9007199254740993,1.2345678901234567,5],\"c\":\"9007199254740993\\\",9007199254740993\"\}"
+    assertEq(client.exact(t), "\{\"a\":\"9007199254740993\",\"b\":[\"-9007199254740993\",1.2345678901234567,5],\"c\":\"9007199254740993\\\",9007199254740993\"\}")
+    assertEq(client.exact("\{\"a\":1\}"), "\{\"a\":1\}")
+}
+
+/// Large answers take time for each row, not for each row and all before it.
+@test
+fun manyRows() {
+    var l: [String] = []
+    for i in 0..<100000 {
+        l.append("\{\"f\":[\{\"v\":\"{i}\"\}]\}")
+    }
+    let (_, p) = Page.split("\{\"rows\":[{l.join(",")}]\}".bytes()).unwrap()
+    assertEq(p.count, 100000)
+    assert(p.check(1).isOk() && p.check(2).isErr())
+}
