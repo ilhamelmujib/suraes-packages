@@ -1,0 +1,291 @@
+//! Who asks, and the connections.
+
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Atomic, Mutex}
+import std.time
+import std.tls
+import std.url
+import std.x509
+import pkg.grpc
+import pkg.jwt
+import pkg.jwt.{Key}
+import errors
+import errors.{FirestoreError}
+import values.{Raw}
+
+const GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+const SCOPE = "https://www.googleapis.com/auth/datastore"
+/// Google allows 100 calls at a time on a connection.
+const CALLS = 90
+
+/// A key file: of a service account, or of a person (`gcloud auth application-default login`).
+@derive(Json)
+struct KeyFile {
+    @json("type") kind: String = ""
+    @json("client_email") email: String = ""
+    @json("private_key") key: String = ""
+    @json("token_uri") tokens: String = "https://oauth2.googleapis.com/token"
+    @json("project_id") project: String = ""
+    @json("client_id") client: String = ""
+    @json("client_secret") secret: String = ""
+    @json("refresh_token") refresh: String = ""
+}
+
+@derive(Json)
+struct Claims {
+    iss: String
+    @json("scope") use: String
+    aud: String
+    iat: Int
+    exp: Int
+}
+
+@derive(Json)
+struct Granted {
+    @json("access_token") token: String
+    @json("expires_in") seconds: Int
+}
+
+struct Pass {
+    token: String = ""
+    until: Double = 0.0
+}
+
+/// Who asks.
+internal enum Who {
+    /// The emulator lets everybody do everything.
+    emulator
+    /// The email of a service account, its key, and where it gets its passes.
+    account(String, Key, String)
+    /// The form that gives a person's pass, and where to send it.
+    person(String, String)
+    /// The account of the computer in Google's cloud that this runs on: where to ask.
+    machine(String)
+}
+
+internal struct Found {
+    internal who: Who
+    internal project: String
+}
+
+/// Finds who asks, as Google's own libraries do.
+internal fun find(account: String) fails FirestoreError -> Found {
+    var text = account
+    var from = "the account"
+    if text.isEmpty {
+        let named = env.var("GOOGLE_APPLICATION_CREDENTIALS") ?? ""
+        let own = "{env.var("CLOUDSDK_CONFIG") ?? "{env.var("HOME") ?? ""}/.config/gcloud"}/application_default_credentials.json"
+        from = if named.isEmpty { own } else { named }
+        if named.isEmpty && !fs.exists(own) {
+            return machine()
+        }
+        text = fs.readText(from).mapErr { e -> FirestoreError.invalid("{from}: {e.message()}") }?
+    }
+    let k = js.decode[KeyFile](text).mapErr { e -> FirestoreError.invalid("{from} is no key file: {e.message()}") }?
+    if k.kind == "authorized_user" {
+        let form = "grant_type=refresh_token&client_id={url.percentEncode(k.client)}&client_secret={url.percentEncode(k.secret)}&refresh_token={url.percentEncode(k.refresh)}"
+        return Found(who: .person(form, k.tokens), project: k.project)
+    }
+    if k.key.isEmpty || k.email.isEmpty {
+        return err(.invalid("{from} is neither the key file of a service account nor that of `gcloud auth application-default login`"))
+    }
+    let key = Key.fromPem(k.key).mapErr { e -> FirestoreError.invalid("the key in {from}: {e.message()}") }?
+    Found(who: .account(k.email, key, k.tokens), project: k.project)
+}
+
+fun machine() fails FirestoreError -> Found {
+    let host = env.var("GCE_METADATA_HOST") ?? "metadata.google.internal"
+    let base = "http://{host}/computeMetadata/v1"
+    let c = http.Client(timeout: 5.0)
+    let r = c.send("GET", "{base}/project/project-id", headers: ["Metadata-Flavor": "Google"]).mapErr { _ -> FirestoreError.invalid("no account: name its key file in GOOGLE_APPLICATION_CREDENTIALS, or run `gcloud auth application-default login`. In Google's cloud, the computer has one. For the emulator, set FIRESTORE_EMULATOR_HOST") }?
+    Found(who: .machine("{base}/instance/service-accounts/default/token"), project: if r.isSuccess() { r.text().ok() ?? "" } else { "" })
+}
+
+/// Lets a refusal of the page that gives passes speak.
+fun refusal(status: Int, text: String) -> FirestoreError {
+    let v = js.decode[js.Value](text).ok() ?? js.Value.null
+    let m = v.get("error_description")?.asStr() ?? v.get("error")?.asStr() ?? text
+    .server(code: if status >= 500 { "UNAVAILABLE" } else { "UNAUTHENTICATED" }, message: "no pass: {m}")
+}
+
+/// A connection, and how many use it.
+internal class Line {
+    internal let number: Int
+    internal let client: grpc.Client
+    internal let users: Atomic[Int] = Atomic(0)
+    internal let isLost: Atomic[Bool] = Atomic(false)
+}
+
+/// What every call needs.
+internal class Access {
+    internal let who: Who
+    internal let address: String
+    internal let tls: tls.Config
+    /// `projects/p/databases/d`
+    internal let database: String
+    internal let routing: String
+    internal let timeout: Double
+    let web: http.Client = http.Client(timeout: 20.0, maxRedirects: 0)
+    let pass: Mutex[Pass] = Mutex(Pass())
+    let lines: Mutex[[Line]] = Mutex([])
+    let numbers: Atomic[Int] = Atomic(0)
+    let isClosed: Atomic[Bool] = Atomic(false)
+
+    /// The pass, fetched by one task while the others wait for it.
+    internal fun token() fails FirestoreError -> String = self.pass.with { inout p ->
+        if let .emulator = self.who {
+            return "owner"
+        }
+        let now = time.now()
+        if p.until > now {
+            return p.token
+        }
+        let r = when self.who {
+            .account(email, key, at) -> {
+                let signed = jwt.sign(Claims(iss: email, use: SCOPE, aud: at, iat: Int(now), exp: Int(now) + 3600), key, .rs256).mapErr { e -> FirestoreError.invalid(e.message()) }?
+                self.web.send("POST", at, body: http.body("grant_type={url.percentEncode(GRANT)}&assertion={signed}".bytes(), contentType: "application/x-www-form-urlencoded"))
+            }
+            .person(form, at) -> self.web.send("POST", at, body: http.body(form.bytes(), contentType: "application/x-www-form-urlencoded"))
+            .machine(at) -> self.web.send("GET", at, headers: ["Metadata-Flavor": "Google"])
+            .emulator -> return "owner"
+        }
+        let a = r.mapErr { e -> FirestoreError.server(code: "UNAVAILABLE", message: "no pass: {e.message()}") }?
+        let text = a.text().ok() ?? ""
+        if !a.isSuccess() {
+            return err(refusal(a.status, text))
+        }
+        let g = js.decode[Granted](text).mapErr { e -> FirestoreError.answer("no pass: {e.message()}") }?
+        p = Pass(token: g.token, until: now + Double(g.seconds) - (Double(g.seconds) / 5.0).min(240.0))
+        g.token
+    }
+
+    /// Forgets a pass that was refused.
+    internal fun forget(token: String) {
+        self.pass.with { inout p ->
+            if p.token == token {
+                p = Pass()
+            }
+        }
+    }
+
+    internal fun open() fails FirestoreError -> grpc.Client =
+        grpc.connect(self.address, timeout: self.timeout.min(20.0), tlsConfig: self.tls).mapErr { s -> .server(code: "UNAVAILABLE", message: s.msg) }
+
+    /// The connection with the fewest calls, or a new one.
+    fun line() fails FirestoreError -> Line = self.lines.with { inout l ->
+        if self.isClosed.load() {
+            return err(.invalid("this client was closed"))
+        }
+        var best: Line? = nil
+        for x in l {
+            if x.users.load() < (best?.users.load() ?? CALLS) {
+                best = x
+            }
+        }
+        let x = best ?? Line(number: self.numbers.add(1), client: self.open()?)
+        if best == nil {
+            l.append(x)
+        }
+        x.users.add(1)
+        x
+    }
+
+    /// Gives a connection back. One that is lost goes, when its last call ends.
+    fun leave(x: Line, isLost: Bool) {
+        if isLost {
+            x.isLost.store(true)
+            self.lines.with { inout l -> l = l.filter { it.number != x.number }.toList() }
+        }
+        if x.users.add(-1) == 1 && x.isLost.load() {
+            x.client.close()
+        }
+    }
+
+    internal fun options(token: String, timeout: Double) -> grpc.CallOptions = grpc.CallOptions(timeout: timeout, metadata: [
+        ("authorization", "Bearer {token}"),
+        ("google-cloud-resource-prefix", self.database),
+        ("x-goog-request-params", self.routing),
+    ])
+
+    /// The options of a call that stays open.
+    internal fun lasting(timeout: Double) fails FirestoreError -> grpc.CallOptions = self.options(self.token()?, timeout)
+
+    /// Runs a call, and runs it again where that does no harm.
+    fun run[T](repeats: Bool, timeout: Double, f: (grpc.Client, grpc.CallOptions) -> Result[T, grpc.Status]) fails FirestoreError -> T {
+        var chance = Rng()
+        var tried = 0
+        var isRenewed = false
+        loop {
+            var isUnsent = true
+            let e = when self.token() {
+                err(e) -> e
+                ok(t) -> when self.line() {
+                    err(e) -> e
+                    ok(x) -> when f(x.client, self.options(t, timeout)) {
+                        ok(v) -> {
+                            self.leave(x, false)
+                            return v
+                        }
+                        err(s) -> {
+                            self.leave(x, s.code == grpc.UNAVAILABLE || s.code == grpc.DEADLINE_EXCEEDED)
+                            if s.code == grpc.UNAUTHENTICATED && !isRenewed {
+                                isRenewed = true
+                                self.forget(t)
+                                continue
+                            }
+                            isUnsent = s.code == grpc.UNAVAILABLE && ["the connection is closed", "the server sent GOAWAY", "the stream was refused"].contains(s.msg)
+                            errors.fromStatus(s)
+                        }
+                    }
+                }
+            }
+            tried += 1
+            let again = when e {
+                .server("RESOURCE_EXHAUSTED", _) -> tried < 7
+                .server("ABORTED", _) -> repeats && tried < 7
+                .server("UNAVAILABLE", _) -> (repeats || isUnsent) && tried < 5
+                .server("INTERNAL", _) | .server("DEADLINE_EXCEEDED", _) -> repeats && tried < 3
+                _ -> false
+            }
+            if !again {
+                return err(e)
+            }
+            // the first time after a connection that was closed while nobody used it: at once
+            if !(isUnsent && tried == 1) {
+                time.sleep((0.1 * Double(1 << tried)).min(10.0) * (0.5 + chance.next()))
+            }
+        }
+    }
+
+    /// A call with one answer.
+    internal fun call(method: String, request: [UInt8], repeats: Bool) fails FirestoreError -> [UInt8] {
+        let r: Raw = self.run(repeats, self.timeout, { c, o -> c.unary("/google.firestore.v1.Firestore/{method}", Raw(data: request), o) })?
+        r.data
+    }
+
+    /// A call that reads: all of its answers.
+    internal fun gather(method: String, request: [UInt8]) fails FirestoreError -> [[UInt8]] = self.run(true, self.timeout * 5.0, { c, o ->
+        let r: grpc.Receiver[Raw] = c.serverStream("/google.firestore.v1.Firestore/{method}", Raw(data: request), o)?
+        var out: [[UInt8]] = []
+        while let m = r.next()? {
+            out.append(m.data)
+        }
+        ok(out)
+    })
+
+    internal fun close() {
+        let l = self.lines.with { inout l ->
+            self.isClosed.store(true)
+            let all = l
+            l = []
+            all
+        }
+        for x in l {
+            x.client.close()
+        }
+    }
+}

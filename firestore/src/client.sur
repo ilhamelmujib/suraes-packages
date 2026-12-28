@@ -1,0 +1,1016 @@
+//! The client.
+
+import std.env
+import std.json as js
+import std.crypto
+import std.net
+import std.random.{Rng}
+import std.task.{Atomic, Mutex}
+import std.time
+import std.tls
+import std.url
+import std.x509
+import pkg.grpc
+import pkg.grpc.pb
+import pkg.grpc.pb.{ProtoError, Reader, Writer}
+import access
+import access.{Access}
+import errors
+import errors.{FirestoreError}
+import query
+import query.{Filter, Sort, Wanted}
+import values
+import values.{Came, Marks, Raw, Value, putBytes, putInt, putText}
+import writes
+import writes.{Edit, Written}
+
+const PAGE = 300
+
+/// A client. No request is sent yet.
+///
+/// Who asks is found as in Google's own libraries: the key file of a service account that `GOOGLE_APPLICATION_CREDENTIALS` names, the person who ran
+/// `gcloud auth application-default login`, or the account of the computer in Google's cloud (Cloud Run, a virtual machine) that this runs on. With
+/// `FIRESTORE_EMULATOR_HOST` set, it is Google's emulator, and no account is needed.
+///
+/// @param project the id of the project; without it, `GOOGLE_CLOUD_PROJECT`, or the project of the account
+/// @param database only for a project with several
+/// @param account the text of a key file, instead of finding one
+/// @param emulator `localhost:8080`, instead of the variable
+/// @param timeout the most seconds that a request takes
+/// @param endpoint for another region or a proxy: `eur3-firestore.googleapis.com:443`
+public fun connect(project: String = "", database: String = "(default)", account: String = "", emulator: String = "", timeout: Double = 60.0, endpoint: String = "firestore.googleapis.com:443", roots: [x509.Cert] = []) fails FirestoreError -> Firestore {
+    let local = if emulator.isEmpty && account.isEmpty { env.var("FIRESTORE_EMULATOR_HOST") ?? "" } else { emulator }
+    let found = if local.isEmpty { access.find(account)? } else { access.Found(who: .emulator, project: "") }
+    var name = project
+    if name.isEmpty {
+        name = env.var("GOOGLE_CLOUD_PROJECT") ?? ""
+    }
+    if name.isEmpty {
+        name = found.project
+    }
+    if name.isEmpty || name.contains("/") || database.isEmpty || database.contains("/") {
+        return err(.invalid("which project? Give its id, or set GOOGLE_CLOUD_PROJECT"))
+    }
+    let a = Access(
+        who: found.who,
+        address: if local.isEmpty { "https://{endpoint}" } else { "http://{local}" },
+        tls: if roots.isEmpty { tls.Config() } else { tls.Config(roots: roots) },
+        database: "projects/{name}/databases/{database}",
+        routing: "project_id={url.percentEncode(name)}&database_id={url.percentEncode(database)}",
+        timeout: timeout,
+    )
+    Firestore(access: a, root: "projects/{name}/databases/{database}/documents")
+}
+
+/// A new id for a document: 20 letters and digits by chance, as Firestore's own libraries make them.
+public fun newId() -> String {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    var out = ""
+    while out.count < 20 {
+        for b in crypto.randomBytes(32) {
+            // 248 = 4 * 62: every letter is as likely as the others
+            if b < 248 && out.count < 20 {
+                let i = Int(b) % 62
+                out += letters[i:i + 1]
+            }
+        }
+    }
+    out
+}
+
+/// A document with what is known about it.
+public struct Doc[T] {
+    /// `orders/17`
+    public path: String
+    public data: T
+    /// When it was made and changed last, as `2026-12-28T03:30:00.123456Z`.
+    public created: String
+    public updated: String
+
+    /// The last part of its path.
+    public fun id() -> String = self.path.split("/").last() ?? ""
+}
+
+/// What happened to a document that is watched.
+public enum Change[T] {
+    /// It was there at the beginning, was made, or now fits the filter.
+    added(Doc[T])
+    changed(Doc[T])
+    /// Its path: it was deleted, or does not fit the filter any more.
+    gone(String)
+}
+
+fun checked(path: String, isDocument: Bool) fails FirestoreError {
+    let parts = path.split("/")
+    if parts.any { it.isEmpty || it == "." || it == ".." } || (parts.count % 2 == 0) != isDocument {
+        return err(.invalid(if isDocument { "this is no path of a document, as orders/17: {path}" } else { "this is no path of a collection, as orders or customers/sari/orders: {path}" }))
+    }
+}
+
+/// The path of a document, checked.
+fun document(root: String, path: String) fails FirestoreError -> String {
+    checked(path, true)?
+    "{root}/{path}"
+}
+
+fun wanted(root: String, collection: String, only: Filter?, sort: [Sort], everywhere: Bool) fails FirestoreError -> Wanted {
+    checked(collection, false)?
+    let parts = collection.split("/")
+    if everywhere && parts.count != 1 {
+        return err(.invalid("with `everywhere`, a collection is only its name: {collection}"))
+    }
+    let above = parts[:parts.count - 1].join("/")
+    Wanted(parent: if above.isEmpty { root } else { "{root}/{above}" }, collection: parts[parts.count - 1], everywhere: everywhere, only: only, sort: sort)
+}
+
+fun odd[T](r: Result[T, ProtoError]) fails FirestoreError -> T = r.mapErr { e -> .answer(e.message()) }
+
+fun made[T: Json](c: Came, m: Marks?, root: String) fails FirestoreError -> Doc[T] =
+    Doc(path: c.path, data: values.read[T](c, m, root)?, created: c.created, updated: c.updated)
+
+/// The documents of a query as they came, and the time at which they were read.
+struct Part {
+    docs: [Came] = []
+    at: [UInt8] = []
+}
+
+/// @param how the transaction (5) or the time (7) that it reads in
+fun ask(a: Access, root: String, q: Wanted, after: [[UInt8]], limit: Int, how: (Int, [UInt8])?, isPlain: Bool) fails FirestoreError -> Part {
+    var w = Writer()
+    putText(&w, 1, q.parent)
+    putBytes(&w, 2, query.queryBytes(q, if isPlain { given(q) } else { query.orderOf(q) }, after, limit, root)?)
+    if let (f, b) = how {
+        putBytes(&w, f, b)
+    }
+    var p = Part()
+    for m in a.gather("RunQuery", w.buf)? {
+        odd(partOf(m, root, &p))?
+    }
+    p
+}
+
+fun given(q: Wanted) -> [(String, Bool)] = q.sort.map { if let .down(n) = it { (n, true) } else if let .up(n) = it { (n, false) } else { ("", false) } }
+
+fun partOf(m: [UInt8], root: String, inout p: Part) -> Result[(), ProtoError] {
+    var r = pb.reader(m)
+    while r.more() {
+        let (f, t) = r.tag()?
+        when f {
+            1 -> p.docs.append(values.cameOf(r.bytes()?, root)?)
+            3 -> p.at = r.bytes()?
+            _ -> r.skip(t)?
+        }
+    }
+    ok(())
+}
+
+/// Documents by their paths, in the order of `paths`.
+fun fetch(a: Access, root: String, paths: [String], how: (Int, [UInt8])?) fails FirestoreError -> [Came?] {
+    var found: [String: Came] = [:]
+    for part in paths.chunks(300) {
+        var w = Writer()
+        putText(&w, 1, a.database)
+        for p in Set(part).toList() {
+            putText(&w, 2, document(root, p)?)
+        }
+        if let (f, b) = how {
+            putBytes(&w, f, b)
+        }
+        for m in a.gather("BatchGetDocuments", w.buf)? {
+            if let b = odd(field(m, 1))? {
+                let c = odd(values.cameOf(b, root))?
+                found[c.path] = c
+            }
+        }
+    }
+    paths.map { found.get(it) }
+}
+
+/// The last bytes or text with this number, if any.
+fun field(m: [UInt8], number: Int) -> Result[[UInt8]?, ProtoError] {
+    var r = pb.reader(m)
+    var out: [UInt8]? = nil
+    while r.more() {
+        let (f, t) = r.tag()?
+        if f == number && t == pb.LEN {
+            out = r.bytes()?
+        } else {
+            r.skip(t)?
+        }
+    }
+    ok(out)
+}
+
+/// Sends writes: all of them are done, or none.
+fun finish(a: Access, l: [Written], transaction: [UInt8]) fails FirestoreError {
+    var w = Writer()
+    putText(&w, 1, a.database)
+    for x in l {
+        putBytes(&w, 2, x.data)
+    }
+    if !transaction.isEmpty {
+        putBytes(&w, 3, transaction)
+    }
+    a.call("Commit", w.buf, transaction.isEmpty && l.all { it.repeats })?
+}
+
+/// A client. Share one by all tasks of a program.
+///
+/// A collection is `orders`, or `customers/sari/orders` inside a document; a document is `orders/17`.
+public class Firestore {
+    let access: Access
+    let root: String
+
+    // ---------- reading ----------
+
+    /// A document as a struct, or nil when there is none.
+    public fun get[T: Json](path: String) fails FirestoreError -> T? {
+        let d: Doc[T]? = self.doc(path)?
+        d?.data
+    }
+
+    /// A document with its times.
+    public fun doc[T: Json](path: String) fails FirestoreError -> Doc[T]? {
+        let c = (fetch(self.access, self.root, [path], nil)?)[0] ?? return nil
+        made[T](c, values.marksOf[T](), self.root)?
+    }
+
+    /// Many documents at once, in the order of their paths, with nil for those that are not there.
+    public fun getAll[T: Json](paths: [String]) fails FirestoreError -> [T?] {
+        let m = values.marksOf[T]()
+        var out: [T?] = []
+        for c in fetch(self.access, self.root, paths, nil)? {
+            out.append(if let x = c { values.read[T](x, m, self.root)? } else { nil })
+        }
+        out
+    }
+
+    /// The documents of a collection as structs.
+    ///
+    /// ```
+    /// let open: [Order] = db.find("orders", only: .equals("paid", .bool(false)), sort: [.down("total")], limit: 20)?
+    /// ```
+    ///
+    /// @param limit the most documents; 0 for all of them
+    /// @param everywhere all collections with this name, whatever document they are in
+    public fun find[T: Json](collection: String, only: Filter? = nil, sort: [Sort] = [], limit: Int = 0, everywhere: Bool = false) fails FirestoreError -> [T] {
+        let l: [Doc[T]] = self.docs(collection, only: only, sort: sort, limit: limit, everywhere: everywhere)?
+        l.map { it.data }
+    }
+
+    /// The documents of a collection with their paths and times.
+    public fun docs[T: Json](collection: String, only: Filter? = nil, sort: [Sort] = [], limit: Int = 0, everywhere: Bool = false) fails FirestoreError -> [Doc[T]] {
+        let q = wanted(self.root, collection, only, sort, everywhere)?
+        let m = values.marksOf[T]()
+        var out: [Doc[T]] = []
+        for c in (ask(self.access, self.root, q, [], limit, nil, isPlain: true)?).docs {
+            out.append(made[T](c, m, self.root)?)
+        }
+        out
+    }
+
+    /// Goes through all documents of a collection, 300 at a time: any number of them fits. They are as they were at the beginning, whatever others write
+    /// meanwhile; after 50 minutes, as they are then.
+    public fun each[T: Json](collection: String, only: Filter? = nil, sort: [Sort] = [], everywhere: Bool = false, f: (Doc[T]) fails -> ()) fails Error {
+        let q = wanted(self.root, collection, only, sort, everywhere)?
+        let order = query.orderOf(q)
+        let m = values.marksOf[T]()
+        var after: [[UInt8]] = []
+        var at: [UInt8] = []
+        var since = time.now()
+        loop {
+            // Firestore knows an hour of the past
+            if time.now() - since > 3000.0 {
+                at = []
+                since = time.now()
+            }
+            let p = ask(self.access, self.root, q, after, PAGE, if at.isEmpty { nil } else { (7, at) }, isPlain: false)?
+            if at.isEmpty {
+                at = p.at
+            }
+            for c in p.docs {
+                f(made[T](c, m, self.root)?)?
+            }
+            if p.docs.count < PAGE {
+                return
+            }
+            let last = p.docs[p.docs.count - 1]
+            after = []
+            for (n, _) in order {
+                if n == "__name__" {
+                    after.append(values.valueBytes(.reference(last.path), self.root)?)
+                } else {
+                    after.append(odd(values.valueAt(last.data, 2, values.partsOf(n)?))? ?? values.valueBytes(.null, self.root)?)
+                }
+            }
+        }
+    }
+
+    /// How many documents there are, counted by Firestore.
+    public fun count(collection: String, only: Filter? = nil, everywhere: Bool = false) fails FirestoreError -> Int {
+        let v = self.reckon(collection, only, everywhere, 1, "")?
+        v.asInt().orErr(.answer("no count"))
+    }
+
+    /// The sum of a field. What is no number counts as nothing.
+    public fun sum(collection: String, field: String, only: Filter? = nil, everywhere: Bool = false) fails FirestoreError -> Double =
+        (self.reckon(collection, only, everywhere, 2, field)?).asDouble().orErr(.answer("no sum"))
+
+    /// The average of a field, or nil when no document has a number there.
+    public fun average(collection: String, field: String, only: Filter? = nil, everywhere: Bool = false) fails FirestoreError -> Double? =
+        (self.reckon(collection, only, everywhere, 3, field)?).asDouble()
+
+    fun reckon(collection: String, only: Filter?, everywhere: Bool, how: Int, name: String) fails FirestoreError -> js.Value {
+        let q = wanted(self.root, collection, only, [], everywhere)?
+        var of = Writer()
+        if how != 1 {
+            var r = Writer()
+            putText(&r, 2, values.quoted(values.partsOf(name)?))
+            putBytes(&of, 1, r.buf)
+        }
+        var g = Writer()
+        putBytes(&g, how, of.buf)
+        putText(&g, 7, "n")
+        var s = Writer()
+        putBytes(&s, 1, query.queryBytes(q, [], [], 0, self.root)?)
+        putBytes(&s, 3, g.buf)
+        var w = Writer()
+        putText(&w, 1, q.parent)
+        putBytes(&w, 2, s.buf)
+        for m in self.access.gather("RunAggregationQuery", w.buf)? {
+            if let b = odd(field(m, 1))? {
+                if let v = odd(values.valueAt(b, 2, ["n"]))? {
+                    return js.decode[js.Value](odd(values.valueJson(v, self.root))?).mapErr { e -> .answer(e.message()) }
+                }
+            }
+        }
+        err(.answer("no result"))
+    }
+
+    /// The names of the collections in a document, or of those that are in none.
+    public fun collections(path: String = "") fails FirestoreError -> [String] {
+        let parent = if path.isEmpty { self.root } else { document(self.root, path)? }
+        var out: [String] = []
+        var next = ""
+        loop {
+            var w = Writer()
+            putText(&w, 1, parent)
+            putInt(&w, 2, 100)
+            if !next.isEmpty {
+                putText(&w, 3, next)
+            }
+            next = ""
+            let m = self.access.call("ListCollectionIds", w.buf, repeats: true)?
+            odd(names(m, &out, &next))?
+            if next.isEmpty {
+                return out
+            }
+        }
+    }
+
+    // ---------- writing ----------
+
+    /// Writes a whole document, whatever was there. A field that is nil is left out.
+    public fun set[T: Json](path: String, row: T) fails FirestoreError {
+        let b = self.batch()
+        b.set(path, row)?
+        b.commit()?
+    }
+
+    /// Writes a new document; it is an error (`isThere`) when there is one.
+    ///
+    /// When the connection breaks before the answer, it is not known whether it was written: this error is `UNAVAILABLE`. `add` has no such doubt.
+    public fun create[T: Json](path: String, row: T) fails FirestoreError {
+        let b = self.batch()
+        b.create(path, row)?
+        b.commit()?
+    }
+
+    /// Writes a new document with an id by chance, and gives its path.
+    public fun add[T: Json](collection: String, row: T) fails FirestoreError -> String {
+        checked(collection, false)?
+        let path = "{collection}/{newId()}"
+        self.set(path, row)?
+        path
+    }
+
+    /// Writes the fields that the struct has, and leaves the others of the document alone. A field that is nil is taken away. Makes the document when there is none.
+    public fun merge[T: Json](path: String, row: T) fails FirestoreError {
+        let b = self.batch()
+        b.merge(path, row)?
+        b.commit()?
+    }
+
+    /// Changes fields of a document: all edits are done, or none. It is an error (`isMissing`) when there is no document.
+    ///
+    /// ```
+    /// db.update("orders/17", [.set("paid", .bool(true)), .add("visits", .int(1)), .now("paidAt")])?
+    /// ```
+    ///
+    /// When the connection breaks before the answer to an `.add`, it is not known whether it was done, and it is not sent again.
+    ///
+    /// @param orCreate make the document when there is none
+    /// @param unchanged the `updated` of a `Doc`: only when nobody changed it since, or else it is an error (`isChanged`)
+    public fun update(path: String, edits: [Edit], orCreate: Bool = false, unchanged: String = "") fails FirestoreError {
+        let b = self.batch()
+        b.update(path, edits, orCreate: orCreate, unchanged: unchanged)?
+        b.commit()?
+    }
+
+    /// Deletes a document, not the collections in it. That it was not there is no error.
+    public fun delete(path: String, unchanged: String = "") fails FirestoreError {
+        let b = self.batch()
+        b.delete(path, unchanged: unchanged)?
+        b.commit()?
+    }
+
+    /// Several writes of which all are done, or none.
+    public fun batch() -> Batch = Batch(access: self.access, root: self.root)
+
+    /// Writes any number of whole documents, each by its path, 500 at a time and without waiting for one to do the next. Faster than a batch, but each is on its own:
+    /// after an error, some may be written.
+    public fun load[T: Json](rows: [(String, T)]) fails FirestoreError {
+        for part in rows.chunks(500) {
+            var left: [[UInt8]] = []
+            for (p, row) in part {
+                left.append((writes.whole(document(self.root, p)?, values.fieldsOf(row, self.root)?, -1)?).data)
+            }
+            var chance = Rng()
+            var tried = 0
+            while !left.isEmpty {
+                var w = Writer()
+                putText(&w, 1, self.access.database)
+                for b in left {
+                    putBytes(&w, 2, b)
+                }
+                let m = self.access.call("BatchWrite", w.buf, repeats: true)?
+                var again: [[UInt8]] = []
+                for (i, s) in (odd(statuses(m))?).enumerate() {
+                    if s.code != grpc.OK && i < left.count {
+                        let isBusy = [grpc.ABORTED, grpc.UNAVAILABLE, grpc.RESOURCE_EXHAUSTED, grpc.INTERNAL, grpc.DEADLINE_EXCEEDED].contains(s.code)
+                        if !isBusy || tried >= 6 {
+                            return err(errors.fromStatus(s))
+                        }
+                        again.append(left[i])
+                    }
+                }
+                left = again
+                if !left.isEmpty {
+                    tried += 1
+                    time.sleep(0.1 * Double(1 << tried) * (0.5 + chance.next()))
+                }
+            }
+        }
+    }
+
+    /// Reads and writes as if nobody else did anything meanwhile: all writes are done, or none. When others were at the same documents, everything is run again, so
+    /// that `f` must do nothing else that matters.
+    ///
+    /// ```
+    /// db.transaction { tx ->
+    ///     let from: Account = tx.get("accounts/sari")? ?? Account(balance: 0)
+    ///     if from.balance < 500 {
+    ///         err(Broke())?
+    ///     }
+    ///     tx.update("accounts/sari", [.add("balance", .int(-500))])?
+    ///     tx.update("accounts/budi", [.add("balance", .int(500))])?
+    /// }?
+    /// ```
+    ///
+    /// Read first, then write. When `f` fails, nothing is written, and its error comes out.
+    ///
+    /// @param tries how often at most, when others are always faster; then the error is `isBusy`
+    public fun transaction[T](tries: Int = 8, f: (Transaction) fails -> T) fails Error -> T {
+        var chance = Rng()
+        var last: [UInt8] = []
+        var tried = 0
+        loop {
+            tried += 1
+            var w = Writer()
+            putText(&w, 1, self.access.database)
+            var rw = Writer()
+            if !last.isEmpty {
+                putBytes(&rw, 1, last)
+            }
+            var o = Writer()
+            putBytes(&o, 3, rw.buf)
+            putBytes(&w, 2, o.buf)
+            let id = odd(field(self.access.call("BeginTransaction", w.buf, repeats: true)?, 1))? ?? []
+            let tx = Transaction(access: self.access, root: self.root, id: id, batch: self.batch())
+            let r = tx.run(f)
+            if r.isOk() || !tx.wasBusy || tried >= tries {
+                if r.isErr() {
+                    self.undo(id)
+                }
+                return r
+            }
+            last = id
+            time.sleep((0.05 * Double(1 << tried.min(8))) * (0.5 + chance.next()))
+        }
+    }
+
+    fun undo(id: [UInt8]) {
+        var w = Writer()
+        putText(&w, 1, self.access.database)
+        putBytes(&w, 2, id)
+        // Firestore forgets it by itself, only later
+        let _ = self.access.call("Rollback", w.buf, repeats: false)
+    }
+
+    // ---------- watching ----------
+
+    /// Watches a collection or a document, on a connection of its own.
+    ///
+    /// ```
+    /// let orders: Watch[Order] = db.watch("orders", only: .equals("paid", .bool(false)))?
+    /// while let changes = orders.next()? {
+    ///     for c in changes {
+    ///         when c {
+    ///             .added(d) -> print("new: {d.path}")
+    ///             .changed(d) -> print("now {d.data.total}")
+    ///             .gone(path) -> print("done: {path}")
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    public fun watch[T: Json](path: String, only: Filter? = nil, sort: [Sort] = [], limit: Int = 0, everywhere: Bool = false) fails FirestoreError -> Watch[T] {
+        var t = Writer()
+        if path.split("/").count % 2 == 0 {
+            if only != nil || !sort.isEmpty || limit != 0 || everywhere {
+                return err(.invalid("{path} is one document: there is nothing to filter or to sort"))
+            }
+            var d = Writer()
+            putText(&d, 2, document(self.root, path)?)
+            putBytes(&t, 3, d.buf)
+        } else {
+            let q = wanted(self.root, path, only, sort, everywhere)?
+            var d = Writer()
+            putText(&d, 1, q.parent)
+            putBytes(&d, 2, query.queryBytes(q, given(q), [], limit, self.root)?)
+            putBytes(&t, 2, d.buf)
+        }
+        let end = End()
+        Watch[T](end: end, flow: Mutex(Flow[T](access: self.access, root: self.root, target: t.buf, marks: values.marksOf[T](), end: end)))
+    }
+
+    /// Closes the connections. Watches have their own.
+    public fun close() {
+        self.access.close()
+    }
+}
+
+fun names(m: [UInt8], inout out: [String], inout next: String) -> Result[(), ProtoError] {
+    var r = pb.reader(m)
+    while r.more() {
+        let (f, t) = r.tag()?
+        when f {
+            1 -> out.append(r.string()?)
+            2 -> next = r.string()?
+            _ -> r.skip(t)?
+        }
+    }
+    ok(())
+}
+
+/// A `google.rpc.Status`.
+fun statusOf(m: [UInt8]) -> Result[grpc.Status, ProtoError] {
+    var r = pb.reader(m)
+    var code = 0
+    var text = ""
+    while r.more() {
+        let (f, t) = r.tag()?
+        when f {
+            1 -> code = r.varint()?
+            2 -> text = r.string()?
+            _ -> r.skip(t)?
+        }
+    }
+    ok(grpc.status(code, text))
+}
+
+fun statuses(m: [UInt8]) -> Result[[grpc.Status], ProtoError] {
+    var r = pb.reader(m)
+    var out: [grpc.Status] = []
+    while r.more() {
+        let (f, t) = r.tag()?
+        if f == 2 {
+            out.append(statusOf(r.bytes()?)?)
+        } else {
+            r.skip(t)?
+        }
+    }
+    ok(out)
+}
+
+/// Writes of which all are done, or none: 10 MiB at most.
+public class Batch {
+    let access: Access
+    let root: String
+    internal writes: [Written] = []
+
+    /// See `Firestore.set`.
+    public fun set[T: Json](path: String, row: T) fails FirestoreError {
+        self.writes.append(writes.whole(document(self.root, path)?, values.fieldsOf(row, self.root)?, -1)?)
+    }
+
+    /// See `Firestore.create`.
+    public fun create[T: Json](path: String, row: T) fails FirestoreError {
+        self.writes.append(writes.whole(document(self.root, path)?, values.fieldsOf(row, self.root)?, 0)?)
+    }
+
+    /// See `Firestore.add`.
+    public fun add[T: Json](collection: String, row: T) fails FirestoreError -> String {
+        checked(collection, false)?
+        let path = "{collection}/{newId()}"
+        self.set(path, row)?
+        path
+    }
+
+    /// See `Firestore.merge`.
+    public fun merge[T: Json](path: String, row: T) fails FirestoreError {
+        self.writes.append(writes.merged(document(self.root, path)?, values.fieldsOf(row, self.root)?)?)
+    }
+
+    /// See `Firestore.update`.
+    public fun update(path: String, edits: [Edit], orCreate: Bool = false, unchanged: String = "") fails FirestoreError {
+        self.writes.append(writes.edited(document(self.root, path)?, edits, self.root, orCreate, unchanged)?)
+    }
+
+    /// See `Firestore.delete`.
+    public fun delete(path: String, unchanged: String = "") fails FirestoreError {
+        self.writes.append(writes.removed(document(self.root, path)?, -1, unchanged)?)
+    }
+
+    public fun count() -> Int = self.writes.count
+
+    /// Does them all. The batch is empty after it, and can be filled again.
+    public fun commit() fails FirestoreError {
+        if self.writes.isEmpty {
+            return
+        }
+        finish(self.access, self.writes, [])?
+        self.writes = []
+    }
+}
+
+/// What `Firestore.transaction` gives: reads see one moment, and writes are done at the end.
+public class Transaction {
+    let access: Access
+    let root: String
+    let id: [UInt8]
+    internal let batch: Batch
+    internal wasBusy: Bool = false
+
+    fun seen[X](r: Result[X, FirestoreError]) fails FirestoreError -> X {
+        if let err(e) = r {
+            if e.isBusy() {
+                self.wasBusy = true
+            }
+        }
+        r
+    }
+
+    internal fun run[T](f: (Transaction) fails -> T) fails Error -> T {
+        let v = f(self)?
+        self.seen(finish(self.access, self.batch.writes, self.id))?
+        v
+    }
+
+    fun first() fails FirestoreError {
+        if self.batch.count() > 0 {
+            return err(.invalid("a transaction reads first and writes then"))
+        }
+    }
+
+    /// A document as a struct, or nil when there is none.
+    public fun get[T: Json](path: String) fails FirestoreError -> T? = (self.getAll[T]([path])?)[0]
+
+    public fun getAll[T: Json](paths: [String]) fails FirestoreError -> [T?] {
+        self.first()?
+        let m = values.marksOf[T]()
+        var out: [T?] = []
+        for c in self.seen(fetch(self.access, self.root, paths, (4, self.id)))? {
+            out.append(if let x = c { values.read[T](x, m, self.root)? } else { nil })
+        }
+        out
+    }
+
+    /// See `Firestore.docs`.
+    public fun docs[T: Json](collection: String, only: Filter? = nil, sort: [Sort] = [], limit: Int = 0, everywhere: Bool = false) fails FirestoreError -> [Doc[T]] {
+        self.first()?
+        let q = wanted(self.root, collection, only, sort, everywhere)?
+        let m = values.marksOf[T]()
+        var out: [Doc[T]] = []
+        for c in (self.seen(ask(self.access, self.root, q, [], limit, (5, self.id), isPlain: true))?).docs {
+            out.append(made[T](c, m, self.root)?)
+        }
+        out
+    }
+
+    /// See `Firestore.find`.
+    public fun find[T: Json](collection: String, only: Filter? = nil, sort: [Sort] = [], limit: Int = 0, everywhere: Bool = false) fails FirestoreError -> [T] {
+        let l: [Doc[T]] = self.docs(collection, only: only, sort: sort, limit: limit, everywhere: everywhere)?
+        l.map { it.data }
+    }
+
+    /// See `Firestore.set`.
+    public fun set[T: Json](path: String, row: T) fails FirestoreError {
+        self.batch.set(path, row)?
+    }
+
+    /// See `Firestore.create`.
+    public fun create[T: Json](path: String, row: T) fails FirestoreError {
+        self.batch.create(path, row)?
+    }
+
+    /// See `Firestore.add`.
+    public fun add[T: Json](collection: String, row: T) fails FirestoreError -> String = self.batch.add(collection, row)
+
+    /// See `Firestore.merge`.
+    public fun merge[T: Json](path: String, row: T) fails FirestoreError {
+        self.batch.merge(path, row)?
+    }
+
+    /// See `Firestore.update`.
+    public fun update(path: String, edits: [Edit], orCreate: Bool = false) fails FirestoreError {
+        self.batch.update(path, edits, orCreate: orCreate)?
+    }
+
+    /// See `Firestore.delete`.
+    public fun delete(path: String) fails FirestoreError {
+        self.batch.delete(path)?
+    }
+}
+
+/// How often a watch begins its call anew, in seconds: so it finds out about a connection that died without a word.
+const RENEWAL = 600.0
+
+/// One step of a watch.
+enum Step {
+    came(Came)
+    left(String)
+    /// The kind of a `TargetChange`, whether it is about this watch alone, its token, whether it has a time, and why it was ended.
+    state(Int, Bool, [UInt8], Bool, grpc.Status?)
+    /// How many documents there are.
+    many(Int)
+    other
+}
+
+/// Changes as they happen.
+public class Watch[T: Json] {
+    let end: End
+    let flow: Mutex[Flow[T]]
+
+    /// The next changes that belong together, in no order. The first are all documents that are there, and may be none. Waits as long as nothing happens, connects
+    /// again by itself and leaves out nothing; nil after `close`.
+    public fun next() fails FirestoreError -> [Change[T]]? = self.flow.with { inout f -> f.next() }
+
+    /// Ends it, from any task: `next` gives nil, also to one that waits in it.
+    public fun close() {
+        self.end.isClosed.store(true)
+        self.end.cut()
+    }
+}
+
+/// What a task that waits and one that closes share.
+class End {
+    let line: Mutex[grpc.Client?] = Mutex(nil)
+    let isClosed: Atomic[Bool] = Atomic(false)
+
+    fun cut() {
+        // without the lock while the connection ends
+        let c = self.line.with { inout l ->
+            let c = l
+            l = nil
+            c
+        }
+        c?.close()
+    }
+}
+
+class Flow[T: Json] {
+    let access: Access
+    let root: String
+    let target: [UInt8]
+    let marks: Marks?
+    let end: End
+    stream: grpc.BidiStream[Raw, Raw]? = nil
+    token: [UInt8] = []
+    /// The documents that were told, with their times.
+    known: [String: String] = [:]
+    /// What came since: nil for those that went.
+    waiting: [String: Came?] = [:]
+    /// The server begins from nothing: what it does not name is gone.
+    isWhole: Bool = true
+    isCurrent: Bool = false
+    wasTold: Bool = false
+    tried: Int = 0
+
+    internal fun next() fails FirestoreError -> [Change[T]]? {
+        loop {
+            if self.end.isClosed.load() {
+                self.drop()
+                return nil
+            }
+            when self.step() {
+                ok(done) -> if done {
+                    let l = self.changes()?
+                    if !l.isEmpty || !self.wasTold {
+                        self.wasTold = true
+                        return l
+                    }
+                }
+                err(e) -> {
+                    self.drop()
+                    if self.end.isClosed.load() {
+                        return nil
+                    }
+                    let isPassing = ["UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED", "CANCELLED", "UNKNOWN", "RESOURCE_EXHAUSTED"].any { e.has(it) }
+                    if !isPassing && !(e.has("UNAUTHENTICATED") && self.tried == 0) {
+                        return err(e)
+                    }
+                    self.tried += 1
+                    self.rest(if self.tried == 1 { 0.05 } else { (0.25 * Double(1 << self.tried.min(8))).min(30.0) })
+                }
+            }
+        }
+    }
+
+    /// Waits, but not after a `close`.
+    fun rest(seconds: Double) {
+        let end = time.now() + seconds
+        while time.now() < end && !self.end.isClosed.load() {
+            time.sleep((end - time.now()).max(0.0).min(0.1))
+        }
+    }
+
+    fun drop() {
+        self.stream = nil
+        self.isCurrent = false
+        self.end.cut()
+    }
+
+    fun begin() fails FirestoreError -> grpc.BidiStream[Raw, Raw] {
+        let o = self.access.lasting(RENEWAL)?
+        let c = self.access.open()?
+        self.end.line.with { inout l -> l = c }
+        let s: grpc.BidiStream[Raw, Raw] = c.bidiStream("/google.firestore.v1.Firestore/Listen", o).mapErr { errors.fromStatus(it) }?
+        var t = Writer()
+        t.buf = self.target
+        if !self.token.isEmpty {
+            putBytes(&t, 4, self.token)
+        }
+        putInt(&t, 5, 1)
+        var w = Writer()
+        putText(&w, 1, self.access.database)
+        putBytes(&w, 2, t.buf)
+        s.send(Raw(data: w.buf)).mapErr { errors.fromStatus(it) }?
+        if self.token.isEmpty {
+            self.waiting = [:]
+            self.isWhole = true
+        }
+        self.stream = s
+        s
+    }
+
+    /// Takes one message; true when the changes are whole.
+    fun step() fails FirestoreError -> Bool {
+        let s = self.stream ?? self.begin()?
+        let m = s.next().mapErr { errors.fromStatus(it) }? ?? return err(.server(code: "UNAVAILABLE", message: "the server ended the call"))
+        when odd(stepOf(m.data, self.root))? {
+            .came(c) -> self.waiting[c.path] = c
+            .left(p) -> self.waiting[p] = nil
+            .many(n) -> {
+                var now = if self.isWhole { 0 } else { self.known.keys().count { !self.waiting.contains(it) } }
+                for (_, c) in self.waiting {
+                    if c != nil {
+                        now += 1
+                    }
+                }
+                if now != n {
+                    // something was missed: all of it again
+                    self.token = []
+                    self.drop()
+                }
+            }
+            .state(2, _, _, _, why) -> return err(errors.fromStatus(why ?? grpc.status(grpc.UNAVAILABLE, "the server ended the watch")))
+            .state(kind, isOwn, token, hasTime, _) -> {
+                if kind == 4 {
+                    self.waiting = [:]
+                    self.isWhole = true
+                    self.isCurrent = false
+                }
+                if kind == 3 {
+                    self.isCurrent = true
+                }
+                if kind == 0 && !isOwn && hasTime && self.isCurrent {
+                    self.tried = 0
+                    if !token.isEmpty {
+                        self.token = token
+                    }
+                    return true
+                }
+            }
+            .other -> ()
+        }
+        false
+    }
+
+    /// What is new against what was told.
+    fun changes() fails FirestoreError -> [Change[T]] {
+        var out: [Change[T]] = []
+        if self.isWhole {
+            for p in self.known.keys().toList() {
+                if !self.waiting.contains(p) {
+                    self.waiting[p] = nil
+                }
+            }
+        }
+        for (path, came) in self.waiting {
+            let before = self.known.get(path)
+            if let c = came {
+                if before == c.updated {
+                    continue
+                }
+                let d: Doc[T] = made(c, self.marks, self.root)?
+                self.known[path] = c.updated
+                out.append(if before == nil { .added(d) } else { .changed(d) })
+            } else if before != nil {
+                self.known.remove(path)
+                out.append(.gone(path))
+            }
+        }
+        self.waiting = [:]
+        self.isWhole = false
+        out
+    }
+}
+
+fun stepOf(m: [UInt8], root: String) -> Result[Step, ProtoError] {
+    var r = pb.reader(m)
+    let cut = { s: String -> if s.startsWith(root + "/") { s[root.count + 1:] } else { s } }
+    while r.more() {
+        let (f, t) = r.tag()?
+        when f {
+            2 -> {
+                var x = pb.reader(r.bytes()?)
+                var kind = 0
+                var isOwn = false
+                var token: [UInt8] = []
+                var hasTime = false
+                var why: grpc.Status? = nil
+                while x.more() {
+                    let (g, u) = x.tag()?
+                    when g {
+                        1 -> kind = x.varint()?
+                        2 -> {
+                            x.skip(u)?
+                            isOwn = true
+                        }
+                        3 -> why = statusOf(x.bytes()?)?
+                        4 -> token = x.bytes()?
+                        6 -> {
+                            x.skip(u)?
+                            hasTime = true
+                        }
+                        _ -> x.skip(u)?
+                    }
+                }
+                return ok(.state(kind, isOwn, token, hasTime, why))
+            }
+            3 -> {
+                var x = pb.reader(r.bytes()?)
+                var doc: [UInt8] = []
+                var fits = false
+                while x.more() {
+                    let (g, u) = x.tag()?
+                    if g == 1 {
+                        doc = x.bytes()?
+                    } else {
+                        if g == 5 {
+                            fits = true
+                        }
+                        x.skip(u)?
+                    }
+                }
+                let c = values.cameOf(doc, root)?
+                return ok(if fits { .came(c) } else { .left(c.path) })
+            }
+            4 | 6 -> {
+                let b = field(r.bytes()?, 1)? ?? []
+                return ok(.left(cut(net.text(b) ?? "")))
+            }
+            5 -> {
+                var x = pb.reader(r.bytes()?)
+                var n = 0
+                while x.more() {
+                    let (g, u) = x.tag()?
+                    if g == 2 { n = x.varint()? } else { x.skip(u)? }
+                }
+                return ok(.many(n))
+            }
+            _ -> r.skip(t)?
+        }
+    }
+    ok(.other)
+}

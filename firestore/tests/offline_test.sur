@@ -1,0 +1,310 @@
+//! What needs no Firestore: the bytes, and against a small server in the test that gives prepared answers.
+
+import std.json as js
+import std.net
+import std.task.{Atomic, Mutex}
+import std.tls
+import pkg.grpc
+import pkg.grpc.pb
+import pkg.grpc.pb.{Writer}
+import access
+import client
+import client.{Change, Firestore, Watch}
+import errors.{FirestoreError}
+import query
+import query.{Filter}
+import values
+import values.{Raw, Time, Value, putBytes, putInt, putText}
+
+@derive(Json, Eq, Debug)
+struct Row {
+    n: Int
+    at: Time? = nil
+    text: String = ""
+}
+
+const ROOT = "projects/p/databases/(default)/documents"
+
+fun jsonOf(v: Value) -> String = when values.valueBytes(v, ROOT) {
+    ok(b) -> values.valueJson(b, ROOT).unwrap()
+    err(e) -> e.message()
+}
+
+@test
+fun jsonThereAndBack() {
+    for s in ["null", "true", "false", "0", "-9223372036854775808", "9223372036854775807", "0.1", "\"a\\n\\\"é\\u0000\"", "[]", "[1,\"b\",\{\"c\":[]\}]", "\{\}", "\{\"b\":1,\"a\":\{\"x\":null\}\}".replace(",\"a\":\{\"x\":null\}", "")] {
+        assertEq(jsonOf(.json(s)), s)
+    }
+    assertEq(jsonOf(.json(" [ 1 , \{ \"a\" : 2 \} ] ")), "[1,\{\"a\":2\}]")
+    assert(jsonOf(.json("[[1]]")).contains("no list in a list"))
+    assert(jsonOf(.json("9223372036854775808")).contains("64 bits"))
+    assertEq(jsonOf(.json("\{\"$ref\":\"a/b\"\}")), "\"a/b\"")
+    assertEq(jsonOf(.json("\{\"$lat\":1.5,\"$lng\":-2.0\}")), "\{\"$lat\":1.5,\"$lng\":-2.0\}")
+    assertEq(jsonOf(.map(["k": .list([.int(1), .null])])), "\{\"k\":[1,null]\}")
+}
+
+@test
+fun times() {
+    for (a, b) in [("2026-12-28T10:30:00+07:00", "2026-12-28T03:30:00Z"), ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00Z"), ("1969-12-31T23:59:59.25Z", "1969-12-31T23:59:59.250Z"), ("2024-02-29T23:59:59.123456789-01:30", "2024-03-01T01:29:59.123456789Z"), ("0001-01-01T00:00Z", "0001-01-01T00:00:00Z")] {
+        assertEq(jsonOf(.time(a)), "\"{b}\"")
+    }
+    for s in ["", "2026-12-28", "2026-12-28T10:30:00", "2026-13-28T10:30:00Z", "2026-12-28T24:30:00Z", "2026-12-28T10:30:00.Z", "2026-12-28T10:30:00+7:00", "2026-12-28T10:30:00Zx", "2026-12-28T1é:30:00Z"] {
+        assert(jsonOf(.time(s)).contains("no time"), s)
+    }
+}
+
+@test
+fun namesOfFields() {
+    for (a, b) in [("total", "total"), ("a.b", "a.b"), ("`a.b`.c", "`a.b`.c"), ("first name", "`first name`"), ("1x", "`1x`"), ("`a\\`b`", "`a\\`b`"), ("é", "`é`")] {
+        assertEq(values.quoted(values.partsOf(a).unwrap()), b)
+    }
+    for s in ["", ".", "a.", ".a", "a..b", "`a"] {
+        assert(values.partsOf(s).isErr(), s)
+    }
+}
+
+@test
+fun paths() {
+    let db = client.connect(project: "p", emulator: "127.0.0.1:1").unwrap()
+    for p in ["orders", "orders/", "/orders/1", "orders//1", "orders/1/lines", "orders/..", ""] {
+        assert(if let err(.invalid(_)) = db.delete(p) { true } else { false }, p)
+    }
+    let r: Result[[Row], FirestoreError] = db.find("orders/1")
+    assert(if let err(.invalid(_)) = r { true } else { false })
+    // two edits at one place
+    assert(if let err(.invalid(_)) = db.update("a/1", [.set("x", .int(1)), .remove("x.y")]) { true } else { false })
+    assert(if let err(.invalid(_)) = db.update("a/1", []) { true } else { false })
+}
+
+@test
+fun ids() {
+    let l = (0..<50).map { _ -> client.newId() }.toList()
+    assert(l.all { it.count == 20 } && Set(l).count == 50)
+}
+
+/// Serves with these handlers.
+fun served(s: grpc.Server, f: (Firestore) -> ()) {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let at = l.address
+    scope {
+        spawn { s.serveOn(l) }
+        let db = client.connect(project: "p", emulator: at, timeout: 5.0).unwrap()
+        f(db)
+        db.close()
+        s.stop()
+    }
+}
+
+const SERVICE = "/google.firestore.v1.Firestore/"
+
+@test
+fun againOnlyWhereItDoesNoHarm() {
+    let s = grpc.Server()
+    let count: Atomic[Int] = Atomic(0)
+    let code: Atomic[Int] = Atomic(grpc.UNAVAILABLE)
+    let heads: Mutex[[String]] = Mutex([])
+    s.unary("{SERVICE}Commit") { _: Raw, c ->
+        heads.with { inout h -> h = [c.header("authorization") ?? "", c.header("google-cloud-resource-prefix") ?? "", c.header("x-goog-request-params") ?? ""] }
+        if count.add(1) % 3 < 2 { err(grpc.status(code.load(), "busy")) } else { ok(Raw(data: [])) }
+    }
+    served(s) { db ->
+        db.set("a/1", Row(n: 1)).unwrap()
+        assertEq(count.load(), 3)
+        assertEq(heads.get(), ["Bearer owner", "projects/p/databases/(default)", "project_id=p&database_id=%28default%29"])
+        // an addition could have been done
+        count.store(0)
+        assert(db.update("a/1", [.add("n", .int(1))]).isErr())
+        assertEq(count.load(), 1)
+        count.store(0)
+        assert(db.create("a/1", Row(n: 1)).isErr())
+        assertEq(count.load(), 1)
+        // too many: nothing was done
+        code.store(grpc.RESOURCE_EXHAUSTED)
+        count.store(0)
+        db.update("a/1", [.add("n", .int(1))]).unwrap()
+        assertEq(count.load(), 3)
+        code.store(grpc.PERMISSION_DENIED)
+        count.store(0)
+        assert(if let err(e) = db.set("a/1", Row(n: 1)) { e.isForbidden() } else { false })
+        assertEq(count.load(), 1)
+    }
+}
+
+@test
+fun loadSendsOnlyWhatFailed() {
+    let s = grpc.Server()
+    let sizes: Mutex[[Int]] = Mutex([])
+    s.unary("{SERVICE}BatchWrite") { m: Raw, _ ->
+        var r = pb.reader(m.data)
+        var n = 0
+        while r.more() {
+            let (f, t) = r.tag().unwrap()
+            if f == 2 {
+                n += 1
+            }
+            r.skip(t).unwrap()
+        }
+        sizes.with { inout l -> l.append(n) }
+        var w = Writer()
+        for i in 0..<n {
+            var x = Writer()
+            if n > 100 && i % 10 == 0 {
+                putInt(&x, 1, grpc.ABORTED)
+            }
+            putBytes(&w, 2, x.buf)
+        }
+        ok(Raw(data: w.buf))
+    }
+    served(s) { db ->
+        db.load((0..<700).map { ("a/{it}", Row(n: it)) }.toList()).unwrap()
+        assertEq(sizes.get(), [500, 50, 200, 20])
+    }
+}
+
+fun doc(path: String, n: Int, at: Int) -> [UInt8] {
+    var f = Writer()
+    putInt(&f, 2, n)
+    var t = Writer()
+    putInt(&t, 1, at)
+    var d = Writer()
+    putText(&d, 1, "{ROOT}/{path}")
+    putBytes(&d, 2, values.entry("n", f.buf))
+    putBytes(&d, 4, t.buf)
+    var c = Writer()
+    putBytes(&c, 1, d.buf)
+    putInt(&c, 5, 1)
+    var w = Writer()
+    putBytes(&w, 3, c.buf)
+    w.buf
+}
+
+/// The kind of a change of the target; 0 with a token ends a set of changes.
+fun state(kind: Int, token: String) -> [UInt8] {
+    var c = Writer()
+    putInt(&c, 1, kind)
+    if !token.isEmpty {
+        putBytes(&c, 4, token.bytes())
+        putBytes(&c, 6, [8, 1])
+    } else {
+        putInt(&c, 2, 1)
+    }
+    var w = Writer()
+    putBytes(&w, 2, c.buf)
+    w.buf
+}
+
+fun many(n: Int) -> [UInt8] {
+    var c = Writer()
+    putInt(&c, 1, 1)
+    putInt(&c, 2, n)
+    var w = Writer()
+    putBytes(&w, 5, c.buf)
+    w.buf
+}
+
+fun told(l: [Change[Row]]?) -> String {
+    var out: [String] = []
+    for c in l ?? [] {
+        out.append(when c {
+            .added(d) -> "+{d.path}={d.data.n}"
+            .changed(d) -> "~{d.path}={d.data.n}"
+            .gone(p) -> "-{p}"
+        })
+    }
+    out.sorted().join(" ")
+}
+
+/// The resume token of a request to listen.
+fun tokenOf(m: [UInt8]) -> String {
+    var r = pb.reader(m)
+    while r.more() {
+        let (f, t) = r.tag().unwrap()
+        if f != 2 {
+            r.skip(t).unwrap()
+            continue
+        }
+        var x = pb.reader(r.bytes().unwrap())
+        while x.more() {
+            let (g, u) = x.tag().unwrap()
+            if g == 4 {
+                return net.text(x.bytes().unwrap()) ?? ""
+            }
+            x.skip(u).unwrap()
+        }
+    }
+    ""
+}
+
+@test
+fun watchesAcrossBreaks() {
+    let s = grpc.Server()
+    let round: Atomic[Int] = Atomic(0)
+    let tokens: Mutex[[String]] = Mutex([])
+    s.bidiStream("{SERVICE}Listen") { rx: grpc.Receiver[Raw], tx: grpc.Sender[Raw] ->
+        let first = rx.next()? ?? Raw(data: [])
+        tokens.with { inout l -> l.append(tokenOf(first.data)) }
+        let play = when round.add(1) {
+            // half of a set is not told when the call breaks
+            0 -> [state(1, ""), doc("a/1", 1, 1), doc("a/2", 2, 1), state(3, ""), state(0, "T1"), doc("a/3", 3, 2)]
+            // it goes on from the token; what is known already is not told again
+            1 -> [state(1, ""), state(3, ""), doc("a/1", 1, 1), doc("a/3", 3, 2), state(0, "T2")]
+            // one went while nobody listened: the numbers differ, so all of it again
+            2 -> [state(1, ""), many(2), state(3, ""), state(0, "T3")]
+            3 -> [state(1, ""), doc("a/2", 5, 3), doc("a/3", 3, 2), state(3, ""), state(0, "T4"), state(4, ""), doc("a/3", 3, 2), state(3, ""), state(0, "T5")]
+            _ -> [state(2, "")]
+        }
+        for b in play {
+            tx.send(Raw(data: b))?
+        }
+        if round.load() == 3 {
+            // the client leaves by itself
+            let _ = rx.next()
+        }
+        err(grpc.status(grpc.UNAVAILABLE, "bye"))
+    }
+    served(s) { db ->
+        let w: Watch[Row] = db.watch("a").unwrap()
+        assertEq(told(w.next().unwrap()), "+a/1=1 +a/2=2")
+        assertEq(told(w.next().unwrap()), "+a/3=3")
+        assertEq(told(w.next().unwrap()), "-a/1 ~a/2=5")
+        // the server began from nothing, and named only one
+        assertEq(told(w.next().unwrap()), "-a/2")
+        w.close()
+        assert(w.next().unwrap() == nil)
+        assertEq(tokens.get()[:4].toList(), ["", "T1", "T2", ""])
+    }
+}
+
+@test
+fun passes() {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let asked: Mutex[[String]] = Mutex([])
+    scope {
+        spawn {
+            for answer in ["\{\"access_token\":\"t1\",\"expires_in\":3600\}", "\{\"access_token\":\"t2\",\"expires_in\":3600\}", ""] {
+                let c = l.accept().unwrap()
+                var all = ""
+                loop {
+                    all += net.text(c.read().unwrapOr([])) ?? ""
+                    if all.contains("refresh_token=r") || all.isEmpty {
+                        break
+                    }
+                }
+                asked.with { inout a -> a.append(all) }
+                let body = if answer.isEmpty { "\{\"error\":\"invalid_grant\",\"error_description\":\"Token has been expired or revoked.\"\}" } else { answer }
+                c.write("HTTP/1.1 {if answer.isEmpty { "400 Bad" } else { "200 OK" }}\r\ncontent-length: {body.byteCount()}\r\nconnection: close\r\n\r\n{body}".bytes()).unwrap()
+                c.close()
+            }
+        }
+        let f = access.find("\{\"type\":\"authorized_user\",\"client_id\":\"c\",\"client_secret\":\"s/\",\"refresh_token\":\"r\",\"token_uri\":\"http://{l.address}/token\"\}").unwrap()
+        let a = access.Access(who: f.who, address: "", tls: tls.Config(), database: "", routing: "", timeout: 5.0)
+        assertEq([a.token().unwrap(), a.token().unwrap()], ["t1", "t1"])
+        a.forget("other")
+        assertEq(a.token().unwrap(), "t1")
+        a.forget("t1")
+        assertEq(a.token().unwrap(), "t2")
+        a.forget("t2")
+        assert(if let err(e) = a.token() { e.isForbidden() && e.message().contains("revoked") } else { false })
+        assert(asked.get()[0].contains("grant_type=refresh_token&client_id=c&client_secret=s%2F&refresh_token=r"))
+    }
+}
