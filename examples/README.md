@@ -44,7 +44,6 @@ a few ideas to the one before.
 | 4 | [**helpdesk-api**](helpdesk-api) | The helpdesk's API written once: its types and a typed client, used by the server and the app | One set of types on both ends of HTTP; a client with a swappable transport | (std.http, std.json) |
 | 4 | [**helpdesk-mobile**](helpdesk-mobile) | The helpdesk's agent inbox as an iOS and Android app | Screens and a navigator, network calls off the UI thread, a password field, one codebase for iOS, Android and macOS | ui |
 | 4 | [**voice-feed**](voice-feed) | A feed of voice notes as an iOS, Android and Mac app, with its server | An app in layers, each a package; a store with a pure reducer per screen; sign-in through the browser, recording, camera, gallery, video, live comments, a feed that is there offline; one test through app and server | ui, web, websocket, oauth, sqlite |
-| 4 | [**ide**](ide) | An editor for Suraes projects, as a Mac app | A language server as a child process, completion, rename, files that save themselves, running and testing a project, menus, all with a pure reducer | ui |
 
 What **helpdesk** puts together:
 
@@ -66,7 +65,7 @@ suraes test
 Every project works the same way: `suraes run`, `suraes test`, and a `smoke.sh` that runs
 it as a user would. Projects that need a database start without one where they can
 (SQLite, a fake LLM), and their README says how to point them at the real thing. The
-examples need **Suraes 0.5** or newer (voice-feed and ide need 0.7).
+examples need **Suraes 0.5** or newer (voice-feed needs 0.7).
 
 ## Project layout
 
