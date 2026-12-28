@@ -1,0 +1,549 @@
+//! The client: what a program tells it, and the task that sends it on.
+
+import std.compress
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.task
+import std.task.{Atomic, Channel, Mutex, Task}
+import std.time
+import std.url
+import std.uuid
+import std.x509
+import crash
+import errors.{SentryError}
+import event
+import event.{Level, Note, Request}
+
+const VERSION = "0.1.0"
+/// How many notes go with an error.
+const NOTES = 100
+
+/// Makes a client. Do it once, first thing, and call `stop` at the end.
+///
+/// Without a DSN, here or in `SENTRY_DSN`, nothing is sent and nothing fails, so that a program needs no other code where there is no Sentry.
+///
+/// @param dsn the address that Sentry shows for a project
+/// @param release what runs: `shop@1.4.0`. Without it, `SENTRY_RELEASE`
+/// @param environment `production`, `staging`, … Without it, `SENTRY_ENVIRONMENT`
+/// @param server the name of this machine. Without it, `HOSTNAME`
+/// @param folder where panics and fatal signals are written down. They are sent while the program runs on, or by its next start; "" for not at all
+/// @param capacity how much may wait to be sent; more is dropped, and counted
+public fun start(dsn: String = "", release: String = "", environment: String = "", server: String = "", folder: String = "", capacity: Int = 1000, timeout: Double = 15.0, roots: [x509.Cert] = []) fails SentryError -> Sentry {
+    let at = if dsn.isEmpty { env.var("SENTRY_DSN") ?? "" } else { dsn }
+    let or = { s: String, name: String -> if s.isEmpty { env.var(name) ?? "" } else { s } }
+    let about = About(release: or(release, "SENTRY_RELEASE"), environment: or(environment, "SENTRY_ENVIRONMENT"), server: or(server, "HOSTNAME"))
+    let to: Address? = if at.trim().isEmpty { nil } else { addressOf(at.trim())? }
+    let core = Core(to: to, about: about, inbox: Channel[Item](capacity: capacity.max(1)), http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 1, roots: roots))
+    if to != nil {
+        var run = ""
+        if !folder.isEmpty {
+            let (file, base) = crash.image()
+            let p = crash.programId(file)
+            run = crash.begin(folder, crash.Run(started: time.now(), release: about.release, environment: about.environment, server: about.server, base: base, program: p))?
+            core.run.with { inout r ->
+                r = run
+            }
+        }
+        core.runner.with { inout r ->
+            r = task.spawnDetached { core.work(folder) }
+        }
+    }
+    let first = Scope(trace: uuid.v4().simple())
+    Sentry(core: core, known: first)
+}
+
+/// Where the events go.
+internal struct Address {
+    url: String
+    auth: String
+}
+
+/// `https://key@host/path/project`.
+internal fun addressOf(dsn: String) fails SentryError -> Address {
+    let bad = { why: String -> SentryError.invalid("the DSN {why}; it looks like https://key@host/number") }
+    let u = url.parse(dsn).mapErr { _ -> bad("is no address") }?
+    if u.scheme() != "https" && u.scheme() != "http" {
+        return err(bad("does not begin with https://"))
+    }
+    let from = dsn.find("://") ?? 0
+    let rest = dsn[from + 3:]
+    let i = rest.find("@") ?? return err(bad("has no key"))
+    let keys = rest[:i].split(":")
+    if keys[0].isEmpty || !rest[:i].bytes().all { (it >= 48 && it <= 57) || (it >= 65 && it <= 90) || (it >= 97 && it <= 122) || it == 58 || it == 45 || it == 95 } {
+        return err(bad("has no key"))
+    }
+    let place = rest[i + 1:].split("?")[0].split("/").filter { !it.isEmpty }
+    if place.count < 2 {
+        return err(bad("has no project"))
+    }
+    let path = place[1:place.count - 1].map { "/{it}" }.join("")
+    let secret = if keys.count > 1 && !keys[1].isEmpty { ", sentry_secret={keys[1]}" } else { "" }
+    Address(url: "{u.scheme()}://{place[0]}{path}/api/{place[place.count - 1]}/envelope/", auth: "Sentry sentry_version=7, sentry_client=sentry.suraes/{VERSION}, sentry_key={keys[0]}{secret}")
+}
+
+struct About {
+    release: String
+    environment: String
+    server: String
+}
+
+/// What is known where an error happens.
+struct Scope {
+    trace: String
+    user: String = ""
+    tags: [String: String] = [:]
+    request: Request? = nil
+    about: [String: [String: String]] = [:]
+}
+
+/// When a job has to run.
+public enum Schedule {
+    /// As in a crontab: `0 3 * * *`. The second is the time zone: `Asia/Jakarta`.
+    crontab(String, zone: String)
+    /// Every so many minutes.
+    minutes(Int)
+}
+
+/// Tells Sentry what goes wrong. Share one by all tasks; `with` makes one that knows more, for a request or a job.
+///
+/// No call waits for the network, and none fails: what cannot be sent is dropped and counted.
+public class Sentry {
+    let core: Core
+    let known: Scope
+    let notes: Mutex[[Note]] = Mutex([])
+
+    /// The same client, with more to say about what it is told. Its notes begin with those there are now, and stay its own: those of
+    /// two requests at once never mix.
+    ///
+    /// @param user an id that says nothing by itself. No name and no address: it is stored at Sentry
+    /// @param tags to search by
+    /// @param request what is being answered. Headers and parts of the query that sound like a secret are removed
+    /// @param about more to read, in groups: `["order": ["number": "17"]]`
+    /// @param trace the id of the trace that this belongs to, as 32 hexadecimal digits
+    public fun with(user: String = "", tags: [String: String] = [:], request: Request? = nil, about: [String: [String: String]] = [:], trace: String = "") -> Sentry {
+        var s = self.known
+        if !user.isEmpty {
+            s.user = user
+        }
+        for (k, v) in tags {
+            s.tags[k] = v
+        }
+        for (k, v) in about {
+            s.about[k] = v
+        }
+        if request != nil {
+            s.request = request
+        }
+        if trace.count == 32 {
+            s.trace = trace
+        }
+        Sentry(core: self.core, known: s, notes: Mutex(self.notes.get()))
+    }
+
+    /// Remembers something that happened. It is sent only with an error that comes later; the last hundred are kept.
+    public fun note(text: String, data: [String: String] = [:], kind: String = "", level: Level = .info) {
+        if self.core.to == nil {
+            return
+        }
+        self.notes.with { inout l ->
+            if l.count >= NOTES {
+                l.remove(0)
+            }
+            l.append(Note(at: time.now(), text: text, kind: kind, level: level, data: data))
+        }
+    }
+
+    /// Tells of an error that the program got over.
+    ///
+    /// @param kind what sort of error it is. Without it, the word before the first `: ` of its message
+    /// @param place where in the source: `src/shop.sur:12:5`
+    /// @param group errors with the same are one issue. Without it, Sentry goes by the kind and the message
+    /// @return the id of the event, to show it to somebody who asks for help
+    public fun report[E: Error](e: E, kind: String = "", place: String = "", group: String = "", tags: [String: String] = [:], level: Level = .error) -> String {
+        let one = event.exceptionJson(e.message(), kind, "generic", true, if place.isEmpty { [] } else { [event.placeJson(place)] })
+        self.event(level, [("exception", "\{\"values\":[{one}]\}")], group, tags)
+    }
+
+    /// Tells something that is no error.
+    ///
+    /// @return the id of the event
+    public fun message(text: String, level: Level = .info, group: String = "", tags: [String: String] = [:]) -> String = self.event(level, [("logentry", event.object([("formatted", event.text(text))]))], group, tags)
+
+    /// Runs `f`, and reports its error before it is passed on.
+    public fun watch[T](f: () fails -> T) fails -> T {
+        let r = f()
+        if let e = r.err() {
+            self.report(e)
+        }
+        r
+    }
+
+    /// Runs `f` as a job that Sentry waits for: it tells when the job did not run, took too long or failed.
+    ///
+    /// @param slug its name at Sentry: `nightly-report`
+    /// @param every when it has to run. With it, Sentry makes the monitor by itself
+    /// @param late how many minutes late it may begin
+    /// @param longest how many minutes it may take
+    public fun job[T](slug: String, every: Schedule? = nil, late: Int = 5, longest: Int = 30, f: () fails -> T) fails -> T {
+        let id = uuid.v4().simple()
+        let from = time.now()
+        self.checkIn(slug, id, "in_progress", -1.0, every, late, longest)
+        let r = f()
+        if let e = r.err() {
+            self.with(tags: ["monitor.slug": slug]).report(e)
+        }
+        self.checkIn(slug, id, if r.isOk() { "ok" } else { "error" }, time.now() - from, nil, late, longest)
+        r
+    }
+
+    /// Waits until all is sent, but not longer than this. Whether it was.
+    public fun flush(seconds: Double = 5.0) -> Bool = self.core.flush(seconds)
+
+    /// Sends what waits, and ends. Call it before the program does.
+    public fun stop(seconds: Double = 5.0) {
+        self.core.stop(seconds)
+    }
+
+    /// How many events were dropped: too many at once, refused by Sentry, or not sent as the network was away.
+    public fun dropped() -> Int = self.core.lost.load()
+
+    fun checkIn(slug: String, id: String, status: String, seconds: Double, every: Schedule?, late: Int, longest: Int) {
+        let a = self.core.about
+        let when_ = when every {
+            .crontab(s, zone) -> event.object([("schedule", "\{\"type\":\"crontab\",\"value\":{js.encode(s)}\}"), ("checkin_margin", "{late}"), ("max_runtime", "{longest}"), ("timezone", event.text(zone))])
+            .minutes(n) -> event.object([("schedule", "\{\"type\":\"interval\",\"value\":{n},\"unit\":\"minute\"\}"), ("checkin_margin", "{late}"), ("max_runtime", "{longest}")])
+            nil -> ""
+        }
+        self.core.give(Item(kind: "check_in", category: "monitor", id: "", body: event.object([
+            ("check_in_id", js.encode(id)),
+            ("monitor_slug", js.encode(slug)),
+            ("status", js.encode(status)),
+            ("duration", if seconds < 0.0 { "" } else { js.encode(seconds) }),
+            ("release", event.text(a.release)),
+            ("environment", event.text(if a.environment.isEmpty { "production" } else { a.environment })),
+            ("monitor_config", when_),
+            ("contexts", "\{\"trace\":{traceJson(self.known.trace)}\}"),
+        ])))
+    }
+
+    fun event(level: Level, what: [(String, String)], group: String, tags: [String: String]) -> String {
+        let id = uuid.v4().simple()
+        if self.core.to == nil {
+            return id
+        }
+        let s = self.known
+        var all = s.tags
+        for (k, v) in tags {
+            all[k] = v
+        }
+        let notes = self.notes.get().map { event.noteJson(it) }
+        let a = self.core.about
+        var parts = frontOf(id, time.now(), level, a.release, a.environment, a.server)
+        parts.addAll(what)
+        parts.append(("fingerprint", if group.isEmpty { "" } else { "[{js.encode(group)}]" }))
+        parts.append(("user", if s.user.isEmpty { "" } else { "\{\"id\":{js.encode(s.user)}\}" }))
+        parts.append(("tags", event.texts(all)))
+        parts.append(("request", if let r = s.request { event.requestJson(r) } else { "" }))
+        parts.append(("breadcrumbs", if notes.isEmpty { "" } else { "\{\"values\":[{notes.join(",")}]\}" }))
+        var contexts = [("trace", traceJson(s.trace))]
+        for (k, v) in s.about {
+            if k != "trace" {
+                contexts.append((k, event.texts(v)))
+            }
+        }
+        parts.append(("contexts", event.object(contexts)))
+        self.core.give(Item(kind: "event", category: "error", id: id, body: event.object(parts)))
+        id
+    }
+}
+
+fun traceJson(trace: String) -> String = "\{\"trace_id\":{js.encode(trace)},\"span_id\":{js.encode(trace[:16])}\}"
+
+fun frontOf(id: String, at: Double, level: Level, release: String, environment: String, server: String) -> [(String, String)] = [
+    ("event_id", js.encode(id)),
+    ("timestamp", js.encode(at)),
+    ("platform", "\"native\""),
+    ("level", js.encode(event.levelName(level))),
+    ("release", event.text(release)),
+    ("environment", event.text(if environment.isEmpty { "production" } else { environment })),
+    ("server_name", event.text(server)),
+    ("sdk", "\{\"name\":\"sentry.suraes\",\"version\":\"{VERSION}\"\}"),
+]
+
+/// One thing to send.
+struct Item {
+    kind: String
+    category: String
+    id: String
+    body: String
+}
+
+class Core {
+    let to: Address?
+    let about: About
+    let inbox: Channel[Item]
+    let http: http.Client
+    let runner: Mutex[Task[()]?] = Mutex(nil)
+    /// The files of this run.
+    let run: Mutex[String] = Mutex("")
+    let given: Atomic[Int] = Atomic(0)
+    let done: Atomic[Int] = Atomic(0)
+    let lost: Atomic[Int] = Atomic(0)
+    let ending: Atomic[Bool] = Atomic(false)
+    /// Until when a sort of event is not wanted; "" is all of them.
+    let limits: Mutex[[String: Double]] = Mutex([:])
+    /// What was dropped since Sentry was told: the reason and the sort.
+    let untold: Mutex[[String: Int]] = Mutex([:])
+
+    fun give(i: Item) {
+        if self.to == nil {
+            return
+        }
+        self.given.add(1)
+        if self.ending.load() || !self.inbox.trySend(i) {
+            self.done.add(1)
+            self.lose("queue_overflow", i.category)
+        }
+    }
+
+    fun lose(why: String, category: String) {
+        self.lost.add(1)
+        self.untold.with { inout m ->
+            let k = "{why} {category}"
+            m[k] = (m.get(k) ?? 0) + 1
+        }
+    }
+
+    fun flush(seconds: Double) -> Bool {
+        if self.to == nil {
+            return true
+        }
+        let end = time.now() + seconds
+        let all = self.given.load()
+        while self.done.load() < all {
+            if time.now() >= end {
+                return false
+            }
+            time.sleep(0.005)
+        }
+        true
+    }
+
+    fun stop(seconds: Double) {
+        let t = self.runner.with { inout r ->
+            let t = r
+            r = nil
+            t
+        }
+        let t = t ?? return
+        let isSent = self.flush(seconds)
+        self.ending.store(true)
+        self.inbox.close()
+        if isSent {
+            t.join()
+        } else {
+            t.cancel()
+        }
+        let run = self.run.get()
+        if !run.isEmpty {
+            crash.end(run)
+        }
+    }
+
+    /// The task that sends.
+    fun work(folder: String) {
+        if !folder.isEmpty {
+            self.past(folder)
+        }
+        var looked = time.now()
+        loop {
+            let i = self.inbox.receive(timeout: 1.0)
+            if let i = i {
+                self.send(i)
+                self.done.add(1)
+            } else if self.inbox.isClosed() {
+                break
+            }
+            if !folder.isEmpty && time.now() - looked >= 1.0 {
+                looked = time.now()
+                self.present()
+            }
+        }
+        if !folder.isEmpty {
+            self.present()
+        }
+        self.tell()
+    }
+
+    /// Panics that ended a task of this run, while the program goes on.
+    fun present() {
+        let name = self.run.get()
+        let text = fs.readText("{name}.txt").ok() ?? return
+        if text.isEmpty {
+            return
+        }
+        let r = crash.runOf(name) ?? return
+        let l = crash.records(text, r.base, whole: true)
+        if l.count <= r.sent {
+            return
+        }
+        self.crashes(l[r.sent:].toList(), r)
+        crash.noteSent(name, l.count)
+    }
+
+    /// What ended the runs before.
+    fun past(folder: String) {
+        for (name, fd) in crash.left(folder) {
+            if let r = crash.runOf(name) {
+                let l = crash.records(fs.readText("{name}.txt").ok() ?? "", r.base)
+                if l.count > r.sent {
+                    self.crashes(l[r.sent:].toList(), r)
+                }
+            }
+            crash.forget(name)
+            crash.letGo(fd)
+        }
+    }
+
+    fun crashes(l: [crash.Crash], r: crash.Run) {
+        // names only from the same program: another build has other places
+        let (file, _) = crash.image()
+        let bytes = if l.any { !it.calls.isEmpty } && !file.isEmpty { fs.readBytes(file).ok() ?? [] } else { [] }
+        let names = if !r.program.isEmpty && r.program == crash.programId(file) { crash.namesOf(bytes) } else { crash.Names() }
+        for c in l {
+            let id = uuid.v4().simple()
+            var parts = frontOf(id, time.now(), if c.ended { .fatal } else { .error }, r.release, r.environment, r.server)
+            parts.append(("exception", "\{\"values\":[{event.exceptionJson(c.message, c.kind, if c.kind == "panic" { "panic" } else { "signalhandler" }, false, framesOf(c, names))}]\}"))
+            // when the crash was is not written down: only when that run began
+            parts.append(("contexts", event.object([("trace", traceJson(uuid.v4().simple())), ("run", event.texts(["started": event.moment(r.started)]))])))
+            self.send(Item(kind: "event", category: "error", id: id, body: event.object(parts)))
+        }
+    }
+
+    fun send(i: Item) {
+        let to = self.to ?? return
+        if self.isLimited(i.category) {
+            self.lose("ratelimit_backoff", i.category)
+            return
+        }
+        let id = if i.id.isEmpty { "" } else { js.encode(i.id) }
+        let head = event.object([("event_id", id), ("sent_at", js.encode(event.moment(time.now()))), ("sdk", "\{\"name\":\"sentry.suraes\",\"version\":\"{VERSION}\"\}")])
+        let part = { kind: String, body: String -> "\{\"type\":\"{kind}\",\"length\":{body.bytes().count}\}\n{body}\n" }
+        let report = self.toldNow()
+        let all = "{head}\n{part(i.kind, i.body)}{if report.isEmpty { "" } else { part("client_report", report) }}"
+        let data = compress.gzip(all.bytes())
+        var tried = 0
+        loop {
+            when self.http.post(to.url, http.body(data, contentType: "application/x-sentry-envelope"), headers: ["X-Sentry-Auth": to.auth, "Content-Encoding": "gzip", "User-Agent": "sentry.suraes/{VERSION}"]) {
+                ok(r) -> {
+                    self.obey(r)
+                    if r.status == 429 {
+                        // Sentry counts these itself
+                        self.lost.add(1)
+                    } else if !r.isSuccess() {
+                        self.lose("send_error", i.category)
+                    }
+                    return
+                }
+                err(_) -> {
+                    tried += 1
+                    // the network may come back, unless the program wants to end or others wait
+                    if tried >= 5 || self.ending.load() || self.inbox.isClosed() {
+                        self.lose("network_error", i.category)
+                        return
+                    }
+                    time.sleep(0.25 * Double(1 << tried))
+                }
+            }
+        }
+    }
+
+    fun isLimited(category: String) -> Bool {
+        let now = time.now()
+        self.limits.with { inout m -> (m.get("") ?? 0.0) > now || (m.get(category) ?? 0.0) > now }
+    }
+
+    /// What Sentry does not want for a while.
+    fun obey(r: http.Response) {
+        let now = time.now()
+        var l: [(String, Double)] = []
+        if let h = r.headers.get("x-sentry-rate-limits") {
+            l = limitsOf(h)
+        } else if r.status == 429 {
+            l.append(("", r.headers.get("retry-after")?.trim().parseDouble().ok() ?? 60.0))
+        }
+        self.limits.with { inout m ->
+            for (k, s) in l {
+                m[k] = (m.get(k) ?? 0.0).max(now + s)
+            }
+        }
+    }
+
+    /// What was dropped, for Sentry's own count. It asks for that.
+    fun toldNow() -> String {
+        let m = self.untold.with { inout m ->
+            let was = m
+            m = [:]
+            was
+        }
+        if m.isEmpty {
+            return ""
+        }
+        var l: [String] = []
+        for (k, n) in m {
+            let p = k.split(" ")
+            l.append("\{\"reason\":\"{p[0]}\",\"category\":\"{p[1]}\",\"quantity\":{n}\}")
+        }
+        "\{\"timestamp\":{js.encode(time.now())},\"discarded_events\":[{l.join(",")}]\}"
+    }
+
+    fun tell() {
+        let to = self.to ?? return
+        let report = self.toldNow()
+        if report.isEmpty || self.isLimited("internal") {
+            return
+        }
+        let all = "\{\}\n\{\"type\":\"client_report\",\"length\":{report.bytes().count}\}\n{report}\n"
+        let _ = self.http.post(to.url, http.body(all.bytes(), contentType: "application/x-sentry-envelope"), headers: ["X-Sentry-Auth": to.auth, "User-Agent": "sentry.suraes/{VERSION}"])
+    }
+}
+
+/// `60:error;monitor:key, 2700::organization`: the sorts and their seconds; "" is all of them.
+internal fun limitsOf(header: String) -> [(String, Double)] {
+    var out: [(String, Double)] = []
+    for q in header.split(",") {
+        let p = q.trim().split(":")
+        let s = p[0].trim().parseDouble().ok() ?? continue
+        for c in (if p.count > 1 { p[1] } else { "" }).split(";") {
+            out.append((c.trim(), s))
+        }
+    }
+    out
+}
+
+/// The frames of a crash, the oldest first.
+fun framesOf(c: crash.Crash, names: crash.Names) -> [String] {
+    var l: [String] = []
+    var isFirst = true
+    for at in c.calls {
+        let own = names.isOwn(at)
+        // the runtime's own way into the panic says nothing
+        if isFirst && !own && c.kind == "panic" {
+            continue
+        }
+        let name = names.of(at)
+        if name.isEmpty {
+            continue
+        }
+        let n = crash.shown(name)
+        l.append(if isFirst && !c.place.isEmpty { event.placeJson(c.place, n) } else { event.object([("function", event.text(n)), ("in_app", "{own}")]) })
+        isFirst = false
+    }
+    if l.isEmpty && !c.place.isEmpty {
+        l.append(event.placeJson(c.place))
+    }
+    l.reversed().toList()
+}

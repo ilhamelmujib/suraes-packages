@@ -1,0 +1,243 @@
+// Against a small server in the test that reads envelopes as Sentry does.
+import std.compress
+import std.env
+import std.fs
+import std.json as js
+import std.net
+import std.task
+import std.task.{Mutex}
+import std.time
+import client
+import client.{Sentry}
+import crash
+import event
+import event.{Level, Request}
+
+enum ShopError: Error {
+    gone(Int)
+    fun message() -> String = when self {
+        .gone(n) -> "shop: order {n} is gone"
+    }
+}
+
+struct Part {
+    kind: String
+    body: js.Value
+}
+
+/// The parts of an envelope; each has to be as long as it says.
+fun partsOf(b: [UInt8]) -> [Part] {
+    let t = net.text(b) ?? panic("not UTF-8")
+    var out: [Part] = []
+    let first = t.find("\n") ?? panic("no line")
+    let head = js.decode[js.Value](t[:first]).unwrap()
+    var rest = b[t[:first].bytes().count + 1:].toList()
+    while !rest.isEmpty {
+        let n = (0..<rest.count).filter { rest[it] == 10 }.toList().first() ?? panic("no line")
+        let h = js.decode[js.Value](net.text(rest[:n].toList()) ?? "").unwrap()
+        let size = h.get("length")?.asInt() ?? panic("no length")
+        assert(rest[n + 1 + size] == 10, "the length is wrong")
+        let body = js.decode[js.Value](net.text(rest[n + 1:n + 1 + size].toList()) ?? "").unwrap()
+        let kind = h.get("type")?.asStr() ?? ""
+        if kind == "event" {
+            assertEq(head.get("event_id")?.asStr(), body.get("event_id")?.asStr())
+        }
+        out.append(Part(kind: kind, body: body))
+        rest = rest[n + 2 + size:].toList()
+    }
+    out
+}
+
+/// Plays Sentry: it answers with these in turn, then with 200.
+fun played(answers: [(Int, String)], f: (String) -> ()) -> [Part] {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let dsn = "http://abc@{l.address}/base/42"
+    let got: Mutex[[Part]] = Mutex([])
+    let t = task.spawnDetached {
+        var n = 0
+        loop {
+            let c = l.accept().ok() ?? break
+            var b = c.read().unwrapOr([])
+            if b.isEmpty {
+                continue
+            }
+            var at = -1
+            loop {
+                if at < 0 {
+                    at = (3..<b.count).filter { b[it - 3] == 13 && b[it - 2] == 10 && b[it - 1] == 13 && b[it] == 10 }.toList().first() ?? -1
+                }
+                if at >= 0 {
+                    let head = net.text(b[:at].toList())?.lowercased() ?? ""
+                    let size = head.split("content-length: ")[1].split("\r")[0].parseInt().unwrap()
+                    if b.count >= at + 1 + size {
+                        break
+                    }
+                }
+                b.addAll(c.read().unwrap())
+            }
+            let head = net.text(b[:at].toList()) ?? ""
+            assert(head.startsWith("POST /base/api/42/envelope/ ") && head.contains("sentry_version=7") && head.contains("sentry_key=abc"), head)
+            var body = b[at + 1:].toList()
+            if head.lowercased().contains("content-encoding: gzip") {
+                body = compress.gunzip(body).unwrap()
+            }
+            let (status, more) = if n < answers.count { answers[n] } else { (200, "") }
+            n += 1
+            if status == 0 {
+                c.close()
+                continue
+            }
+            got.with { inout g -> g.addAll(partsOf(body)) }
+            c.writeText("HTTP/1.1 {status} x\r\ncontent-length: 2\r\nconnection: close\r\n{more}\r\n\{\}").unwrap()
+            c.close()
+        }
+    }
+    f(dsn)
+    l.close()
+    t.join()
+    got.get()
+}
+
+fun at(v: js.Value, path: String) -> String {
+    var x = v
+    for p in path.split(".") {
+        x = if let i = p.parseInt().ok() { (x.asList() ?? [])[i] } else { x.get(p) ?? return "" }
+    }
+    x.asStr() ?? js.encode(x)
+}
+
+@test
+fun anError() {
+    let l = played([]) { dsn ->
+        let s = client.start(dsn: dsn, release: "shop@1.0", environment: "test", server: "m1").unwrap()
+        s.note("opened", data: ["items": "3", "card_token": "123"], kind: "cart")
+        let one = s.with(user: "u1", tags: ["plan": "pro"], request: Request(method: "POST", url: "https://a:b@shop.example/pay?id=7&access_token=xyz&q=a%20b#top", headers: ["Authorization": "Bearer x", "Accept": "*/*"]), about: ["order": ["number": "17"]])
+        one.note("paying")
+        s.note("elsewhere")
+        let id = one.report(ShopError.gone(17), place: "/home/me/shop/src/pay.sur:12:5", tags: ["step": "2"])
+        assertEq(id.count, 32)
+        s.stop()
+    }
+    assertEq(l.count, 1)
+    let e = l[0].body
+    let all = js.encode(e)
+    assert(!all.contains("xyz") && !all.contains("Bearer") && !all.contains("123") && !all.contains("a:b") && !all.contains("/home/me") && !all.contains("elsewhere"), all)
+    assertEq(["exception.values.0.type", "exception.values.0.value", "exception.values.0.stacktrace.frames.0.filename", "exception.values.0.stacktrace.frames.0.lineno", "user.id", "tags.plan", "tags.step", "request.url", "request.query_string", "request.headers.Accept", "contexts.order.number", "breadcrumbs.values.0.message", "breadcrumbs.values.1.message", "release", "environment", "server_name", "level"].map { at(e, it) }.join(" | "), "shop | order 17 is gone | src/pay.sur | 12 | u1 | pro | 2 | https://shop.example/pay | id=7&access_token=[removed]&q=a%20b | */* | 17 | opened | paying | shop@1.0 | test | m1 | error")
+}
+
+@test
+fun watchedAndMessages() {
+    let l = played([]) { dsn ->
+        let s = client.start(dsn: dsn).unwrap()
+        assertEq(s.watch { 5 }.unwrap(), 5)
+        let r: Int fails = s.watch {
+            fs.readText("/no/such/file")?
+            1
+        }
+        assert(r.isErr())
+        s.message("hello", level: .warning, group: "greeting")
+        s.stop()
+    }
+    assertEq(l.count, 2)
+    assert(at(l[0].body, "exception.values.0.value").contains("/no/such/file"))
+    assertEq("{at(l[1].body, "logentry.formatted")} {at(l[1].body, "level")} {at(l[1].body, "fingerprint.0")} {at(l[1].body, "environment")}", "hello warning greeting production")
+}
+
+@test
+fun jobs() {
+    let l = played([]) { dsn ->
+        let s = client.start(dsn: dsn).unwrap()
+        assertEq(s.job("nightly", every: .crontab("0 3 * * *", zone: "Asia/Jakarta")) { 7 }.unwrap(), 7)
+        let r: fails = s.job("often", every: .minutes(10)) { err(Error.msg("no paper")) }
+        assert(r.isErr())
+        s.stop()
+    }
+    assertEq(l.map { "{it.kind} {at(it.body, "status")}" }.join(", "), "check_in in_progress, check_in ok, check_in in_progress, event , check_in error")
+    assertEq(at(l[0].body, "check_in_id"), at(l[1].body, "check_in_id"))
+    assertEq("{at(l[0].body, "monitor_config.schedule.value")} {at(l[0].body, "monitor_config.timezone")} {at(l[2].body, "monitor_config.schedule.unit")}", "0 3 * * * Asia/Jakarta minute")
+    assertEq(at(l[3].body, "contexts.trace.trace_id"), at(l[4].body, "contexts.trace.trace_id"))
+}
+
+@test
+fun whenSentryDoesNotWant() {
+    let l = played([(429, "x-sentry-rate-limits: 60:error;transaction:key, 5:metric_bucket:x\r\n")]) { dsn ->
+        let s = client.start(dsn: dsn).unwrap()
+        s.message("1")
+        s.message("2")
+        s.message("3")
+        // another sort still goes, with what was dropped
+        assertEq(s.job("j") { 1 }.unwrap(), 1)
+        s.stop()
+        assertEq(s.dropped(), 3)
+    }
+    assertEq(l.map { it.kind }.join(" "), "event check_in client_report check_in")
+    assertEq("{at(l[2].body, "discarded_events.0.reason")} {at(l[2].body, "discarded_events.0.quantity")}", "ratelimit_backoff 2")
+    // refused is not sent again, a broken connection is
+    let m = played([(400, ""), (0, ""), (200, "")]) { dsn ->
+        let s = client.start(dsn: dsn).unwrap()
+        s.message("bad")
+        s.message("good")
+        assert(s.flush())
+        assertEq(s.dropped(), 1)
+        s.stop()
+    }
+    assertEq(m.filter { it.kind == "event" }.map { at(it.body, "logentry.formatted") }.join(" "), "bad good")
+    assertEq(client.limitsOf("60:error;monitor:key, 2700::organization, x:y").map { "{it.0}={it.1}" }.join(" "), "error=60.0 monitor=60.0 =2700.0")
+}
+
+@test
+fun neverInTheWay() {
+    // nobody there: the program does not wait, and what is too much is dropped
+    let s = client.start(dsn: "http://k@127.0.0.1:1/1", capacity: 2).unwrap()
+    let from = time.now()
+    for i in 0..<100 {
+        s.message("{i}")
+    }
+    assert(time.now() - from < 1.0)
+    s.stop(seconds: 0.2)
+    assert(time.now() - from < 3.0 && s.dropped() >= 97, "{time.now() - from} {s.dropped()}")
+    // and without an address nothing happens
+    let none = client.start(dsn: " ").unwrap()
+    assertEq(none.report(ShopError.gone(1)).count, 32)
+    assert(none.flush())
+    none.stop()
+    for bad in ["x", "ftp://k@h/1", "https://h/1", "https://k@h", "https://k k@h/1"] {
+        assert(client.start(dsn: bad).isErr(), bad)
+    }
+}
+
+fun deep(xs: [Int], i: Int) -> Int = xs[i]
+
+@test
+fun panics() {
+    let dir = "{env.var("TMPDIR") ?? "/tmp"}/sentry-test-{Int(time.now() * 1000.0)}"
+    let l = played([]) { dsn ->
+        // what a run before left
+        fs.mkdir(dir).unwrap()
+        fs.writeText("{dir}/run-1.json", "\{\"started\":1798423191.5,\"release\":\"old@1\",\"environment\":\"e\",\"server\":\"\",\"base\":4096,\"program\":\"other\",\"sent\":1\}").unwrap()
+        fs.writeText("{dir}/run-1.txt", "panic\nm told already\nf 1010\nend\npanic\nm no money\nat /x/src/pay.sur:3:9\nf 1010 1020\nend\nexit\nsignal 11 0\nf 1\nend\n").unwrap()
+        let s = client.start(dsn: dsn, folder: dir, release: "new@2").unwrap()
+        // a panic of a task, while the program goes on
+        let t = task.spawnDetached { deep([1, 2], 9) }
+        assert(t.joinResult().isErr())
+        time.sleep(2.5)
+        s.stop()
+    }
+    assertEq(fs.listDir(dir).unwrap().count, 0)
+    let _ = fs.remove(dir)
+    assertEq(l.map { "{at(it.body, "release")} {at(it.body, "level")} {at(it.body, "exception.values.0.type")}: {at(it.body, "exception.values.0.value")}" }.join("\n"), "old@1 fatal panic: no money\nnew@2 error panic: index 9 out of bounds (length 2)")
+    let frames = (l[1].body.get("exception")?.get("values")?.asList() ?? [])[0].get("stacktrace")?.get("frames")?.asList() ?? []
+    let last = frames[frames.count - 1]
+    assertEq(at(last, "filename"), "tests/offline_test.sur")
+    assert(frames.count >= 2, js.encode(l[1].body))
+}
+
+@test
+fun records() {
+    let l = crash.records("signal 11 10\nf 2000 3000\nend\nsignal 6 0\n", 4096)
+    assert(l.count == 1 && l[0].kind == "SIGSEGV" && l[0].calls == [4096, 8192] && l[0].message.contains("0x10"), "{l}")
+    // cut short
+    assertEq(crash.records("panic\nm x", 0).count, 1)
+    assertEq(crash.records("panic\nm x", 0, whole: true).count, 0)
+    assertEq(crash.records("", 0).count, 0)
+}
