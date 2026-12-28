@@ -13,10 +13,10 @@ server side of a connection, on its own or behind the [web](../web) package.
 ## Install
 
 ```sh
-suraes add websocket            # or websocket@0.4.0
+suraes add websocket            # or websocket@0.5.0
 ```
 
-websocket 0.4 needs Suraes 0.6. With Suraes 0.4 or 0.5, use `websocket@0.2.2`; with Suraes 0.3,
+websocket 0.5 needs Suraes 0.7. With Suraes 0.6, use `websocket@0.4.0`; with Suraes 0.4 or 0.5, use `websocket@0.2.2`; with Suraes 0.3,
 websocket 0.1.0:
 `suraes add websocket --git https://github.com/ilhamelmujib/suraes-packages.git --tag websocket-v0.1.0 --dir websocket`.
 
@@ -124,7 +124,7 @@ server chooses none of them: pass the ones you speak in `protocols=`.
 
 | | |
 |---|---|
-| `connect(url, headers, protocols, timeout, maxMessage, tlsInsecure, tlsRoots)` | a client connection |
+| `connect(url, headers, protocols, timeout, maxMessage, tlsInsecure, tlsRoots, tlsIdentity)` | a client connection |
 | `handshake(method, header, protocols)` | the `101` headers for an upgrade request, or why it is refused |
 | `server(conn, rest, subprotocol, maxMessage)` | the server side, after the `101` |
 | `accept(conn, protocols, maxMessage, timeout)` | the handshake and the server side on a raw connection |
@@ -150,7 +150,7 @@ and what a browser cannot do fails with a message that says so, never silently d
 |---|---|
 | `connect(url, protocols, timeout)` | waits for the handshake (a refused handshake, no server, `ws://` from an `https://` page: an error with the browser's reason) |
 | `connect(headers: ...)` | error: a browser cannot set headers on a handshake (put what they carry in the URL, a subprotocol or the first message) |
-| `tlsInsecure`, `tlsRoots` | error: the browser checks certificates itself |
+| `tlsInsecure`, `tlsRoots`, `tlsIdentity` | error: the browser checks certificates itself |
 | `send`, `sendBytes`, `sendMessage` | go out at once (messages of a megabyte too); there is no back-pressure: `bufferedAmount` is not read |
 | `ping` | error: a browser cannot send ping frames (it answers the server's pings itself) |
 | `receive(timeout)` | text and binary messages; `receive(timeout=0.0)` looks without waiting |

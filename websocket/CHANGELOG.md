@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+Needs Suraes 0.7 (`suraes = ">=0.7, <0.8"`); with Suraes 0.6, stay on 0.4.0.
+
+- `connect(tlsIdentity:)`: the client's certificate and key, for a server that asks for one. `tls.identity(pem)` reads them.
+- Fixed: when sending failed because the peer had gone, what it had sent before was lost, its last message and the reason for
+  closing among it. `receive` now gives that first, and then the end.
+
 ## 0.4.0
 
 0.3.0 was never tagged: this release brings what is written there too. Needs Suraes 0.6 (`suraes = ">=0.6, <0.8"`).
