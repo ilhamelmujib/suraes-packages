@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A picture painted at its own size (as many pixels as it has, square corners, not faded) is copied as it is: a window of
+  2560 × 1640 full of pictures takes 3.7 ms where it took 7.
 - **Fixed:** `themeFromAccent` keeps a quiet accent quiet. It raised the vividness of a muted colour, so a greyish green came out mint and a
   near white came out blue.
 - `suraes app preview` answers what is at a place of the app: `look N X Y` gives the views there with their boxes and the places in the
