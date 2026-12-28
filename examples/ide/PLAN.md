@@ -82,8 +82,9 @@ From a look at other editors in December 2026, by worth against work. Whose idea
    28 December with more lines around a place at a press, and names offered, underlines and what is under the pointer as in a file.
 5. **Staging part of a file, stashes, several terminals**: written on 27 December 2026.
 6. **An agent of the user's choice beside the text**, over the Agent Client Protocol (Zed, Xcode): written on 27 December 2026. Its
-   changes are taken or refused part by part, and it works in a worktree of its own. Off until it is turned on. Left: a first run with each
-   real agent, giving it more of what the IDE knows (errors and failed tests go with the words; uses and a picture of the preview not yet), and going on with an old conversation.
+   changes are taken or refused part by part, and it works in a worktree of its own. Off until it is turned on. On
+   28 December: uses of a name and what was found, a picture of the preview when it is wanted, and going on with an old
+   conversation, with agents that can. Left: a first run with each real agent.
 7. **Selecting by structure** (Helix, IntelliJ): written on 27 December 2026, from brackets, strings and lines, so in every
    language. Left: a few refactorings, from the parser.
 8. **A debugger**: written on 27 December 2026, over the Debug Adapter Protocol (`suraes dap`): stops, conditions, points that write, steps,

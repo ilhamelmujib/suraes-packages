@@ -10,6 +10,8 @@ FLAGS is a comma separated list: "plain" for none, or any of
   mute      it never answers `initialize`
   crashnew  it ends in the middle of `session/new`, with a complaint
   junk      it writes lines that are no messages, a very long one among them
+  loads     it goes on with conversations of before: it tells again what was said in them
+  sees      it takes pictures
   stubborn  it does not end when it is told to
 
 Everything it hears is written to LOGFILE, with its process number and that of the children it starts.
@@ -237,7 +239,8 @@ def handle(m):
             while True:
                 time.sleep(1)
         ways = [{"id": "login", "name": "Log in", "type": "agent"}, {"id": "term", "name": "In a terminal", "type": "terminal"}] if "auth" in flags else []
-        reply(i, {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": ways})
+        can = {"loadSession": "loads" in flags, "promptCapabilities": {"image": "sees" in flags}}
+        reply(i, {"protocolVersion": 1, "agentCapabilities": can, "authMethods": ways})
     elif method == "authenticate":
         signed_in = True
         reply(i, {})
@@ -256,6 +259,15 @@ def handle(m):
         if "config" in flags:
             result["configOptions"] = options()
         reply(i, result)
+    elif method == "session/load":
+        log("cwd " + os.getcwd())
+        if m["params"]["sessionId"] != session:
+            fail(i, -32602, "no such conversation")
+            return
+        say("say what was", "user_message_chunk")
+        update({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Wrong in the project now, as the editor sees it:\n\nx"}})
+        say("what was")
+        reply(i, None)
     elif method == "session/set_mode":
         mode = m["params"]["modeId"]
         reply(i, {})

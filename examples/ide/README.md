@@ -68,6 +68,8 @@ the rest works.
   not copied. The project has to be in a Git repository. The copies are in `~/Library/Application Support/suraes IDE/agents`. With your words go the file in front,
   what is selected in it, and what is wrong in the project (errors, and tests that failed), each only while its switch under the message is on;
   *Have the Agent Fix What Is Wrong* in the Run menu writes the message for you and leaves the sending to you.
+  *Give to the Agent* above what was found, or the uses of a name, sends those lines with your next words. A picture of the preview goes
+  too when you turn that on. The clock above the conversation goes on with an earlier one, for agents that keep them.
 - **Selects by structure**: Control-Shift-Right selects the word, then what is in the brackets, the argument, the call, the
   statement, the function with its comment; Control-Shift-Left goes back.
 - **Part of a file** is staged from its changes: put the caret in one and press *Stage This Part* (Option-Command-Y); in what is
