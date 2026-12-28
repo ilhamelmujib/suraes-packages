@@ -88,6 +88,8 @@ the rest works.
   of these goes to its first line, and on the file to a list of what it has.
 - **Goes back and forward** through the places you jumped from (Control-minus, Control-Shift-minus), to the file before this one
   (Control-Tab) or any of the last ones, also closed (Command-E), and opens again what was closed last (Shift-Command-T).
+- **Says who calls a function** (Control-Option-H), and who calls those, as a tree: a press goes to the call, and at another press to
+  the next one in the same function. *What Is Still to Do* in the Go menu lists the comments with TODO, FIXME, HACK or XXX.
 - **Selects by structure**: Control-Shift-Right selects the word, then what is in the brackets, the argument, the call, the
   statement, the function with its comment; Control-Shift-Left goes back.
 - **Changes code by its shape**: Option-Command-V gives the selected value a name on a line before (`let area = one.area()`), with
