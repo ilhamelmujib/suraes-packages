@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A large picture that is drawn at another size than its own is drawn on all cores (not on the web): two to four times faster for a whole window.
 - **Fixed:** a `Checkbox` or `Radio` without a label or a description takes only the room of its mark, not the rest of the `Row` it is in.
 - **Fixed:** a `Card` or `Column` with a `width` of its own is as tall as its contents are at that width. It was measured at the width of
   the window, so long text ran out of it at the bottom.
