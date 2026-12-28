@@ -1,0 +1,198 @@
+//! Without etcd: small servers in the test that behave as real ones do on a bad day.
+
+import std.net
+import std.task.{Atomic, Mutex}
+import std.time
+import pkg.grpc
+import pkg.grpc.pb.{Writer}
+import client
+import client.{Etcd}
+import errors.{EtcdError}
+import wire
+import wire.{Keys, Raw, putBytes, putInt}
+
+/// Serves with the handlers that `s` has.
+fun served(s: grpc.Server, before: String = "", f: (Etcd) -> ()) {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let at = l.address
+    scope {
+        spawn { s.serveOn(l) }
+        let e = client.connect("{before}{at}", timeout: 3.0).unwrap()
+        f(e)
+        e.close()
+        s.stop()
+    }
+    time.sleep(0.3)
+}
+
+fun header(revision: Int) -> [UInt8] {
+    var h = Writer()
+    putInt(&h, 3, revision)
+    h.buf
+}
+
+/// A `RangeResponse` with one key.
+fun one(key: String, value: String) -> Raw {
+    var kv = Writer()
+    putBytes(&kv, 1, key.bytes())
+    putInt(&kv, 2, 5)
+    putInt(&kv, 3, 7)
+    putBytes(&kv, 5, value.bytes())
+    var w = Writer()
+    putBytes(&w, 1, header(9))
+    putBytes(&w, 2, kv.buf)
+    putInt(&w, 4, 1)
+    Raw(data: w.buf)
+}
+
+fun away(m: String) -> grpc.Status = grpc.status(grpc.UNAVAILABLE, m)
+
+@test
+fun addresses() {
+    for bad in ["", " , ", "ftp://a:1", "http://"] {
+        assert(if let err(.invalid(_)) = client.connect(bad) { true } else { false }, bad)
+    }
+    let e = client.connect("a, https://b, http://c:1, [::1], http://[::1]:5/").unwrap()
+    assertEq(client.serversOf(e), ["http://a:2379", "https://b:2379", "http://c:1", "http://[::1]:2379", "http://[::1]:5"])
+}
+
+@test
+fun keysThatMakeNoSense() {
+    let e = client.connect("127.0.0.1:1", timeout: 0.2).unwrap()
+    assert(if let err(.invalid(_)) = e.putText("", "x") { true } else { false })
+    assert(if let err(.invalid(_)) = e.getText("") { true } else { false })
+    assert(if let err(.invalid(_)) = e.deleteAll("") { true } else { false })
+    assert(if let err(.invalid(_)) = e.hold("a", ttl: 0.5) { true } else { false })
+    let r = e.getText("a")
+    assert(if let err(x) = r { x.isAway() } else { false })
+}
+
+@test
+fun whichKeys() {
+    assertEq((Keys.under("a/").start(), Keys.under("a/").end()), ([97, 47], [97, 48]))
+    assertEq((Keys.under("").start(), Keys.under("").end()), ([0], [0]))
+    assertEq((Keys.one("a").start(), Keys.one("a").end()), ([97], []))
+}
+
+@test
+fun theNextServer() {
+    let s = grpc.Server()
+    s.unary("/etcdserverpb.KV/Range") { _: Raw, _ -> one("a", "x") }
+    // the first ones are not there
+    served(s, before: "127.0.0.1:1, 127.0.0.1:2, ") { e ->
+        for _ in 0..<3 {
+            assertEq(e.getText("a").unwrap(), "x")
+        }
+    }
+}
+
+@test
+fun askedAgain() {
+    let asked = Atomic(0)
+    let written = Atomic(0)
+    let s = grpc.Server()
+    s.unary("/etcdserverpb.KV/Range") { _: Raw, _ -> if asked.add(1) < 2 { err(away("etcdserver: leader changed")) } else { one("a", "x") } }
+    s.unary("/etcdserverpb.KV/Put") { _: Raw, _ ->
+        when written.add(1) {
+            // nothing was done: again
+            0 -> err(away("etcdserver: no leader"))
+            1 -> err(grpc.status(grpc.RESOURCE_EXHAUSTED, "etcdserver: too many requests"))
+            2 -> {
+                var w = Writer()
+                putBytes(&w, 1, header(12))
+                Raw(data: w.buf)
+            }
+            // it may have been done: not again
+            3 -> err(away("etcdserver: request timed out"))
+            else -> err(grpc.status(grpc.RESOURCE_EXHAUSTED, "etcdserver: mvcc: database space exceeded"))
+        }
+    }
+    served(s) { e ->
+        assertEq(e.getText("a").unwrap(), "x")
+        assertEq(asked.load(), 3)
+        assertEq(e.putText("a", "y").unwrap(), 12)
+        assertEq(written.load(), 3)
+        assert(if let err(.unknown(_)) = e.putText("a", "y") { true } else { false })
+        assertEq(written.load(), 4)
+        assert(if let err(.server("RESOURCE_EXHAUSTED", _)) = e.putText("a", "y") { true } else { false })
+        assertEq(written.load(), 5)
+    }
+}
+
+@test
+fun passes() {
+    let given = Atomic(0)
+    let seen: Mutex[[String]] = Mutex([])
+    let s = grpc.Server()
+    s.unary("/etcdserverpb.Auth/Authenticate") { q: Raw, _ ->
+        let p = wire.parts(q.data).unwrap()
+        if p.map({ net.text(it.data) ?? "" }).toList() != ["ann", "secret"] {
+            return err(grpc.status(grpc.INVALID_ARGUMENT, "etcdserver: authentication failed, invalid user ID or password"))
+        }
+        var w = Writer()
+        putBytes(&w, 2, "pass-{given.add(1)}".bytes())
+        Raw(data: w.buf)
+    }
+    s.unary("/etcdserverpb.KV/Range") { _: Raw, c ->
+        let t = c.header("token") ?? "none"
+        seen.with { inout l -> l.append(t) }
+        if t == "pass-0" { err(grpc.status(grpc.UNAUTHENTICATED, "etcdserver: invalid auth token")) } else { one("a", "x") }
+    }
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let at = l.address
+    scope {
+        spawn { s.serveOn(l) }
+        let e = client.connect(at, user: "ann", password: "secret").unwrap()
+        assertEq(e.getText("a").unwrap(), "x")
+        assertEq(e.getText("a").unwrap(), "x")
+        assertEq(seen.get(), ["pass-0", "pass-1", "pass-1"])
+        e.close()
+        let wrong = client.connect(at, user: "ann", password: "no").unwrap()
+        let r = wrong.getText("a")
+        assert(if let err(x) = r { x.isForbidden() && x.message().contains("invalid user ID or password") } else { false })
+        wrong.close()
+        s.stop()
+    }
+    time.sleep(0.3)
+}
+
+@test
+fun aServerThatHangs() {
+    // it takes the connection and never says a word
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let s = grpc.Server()
+    s.unary("/etcdserverpb.KV/Range") { _: Raw, _ -> one("a", "x") }
+    s.unary("/etcdserverpb.KV/Put") { _: Raw, _ -> Raw(data: []) }
+    let good = net.listen("127.0.0.1:0").unwrap()
+    let at = good.address
+    let hanging = l.address
+    let kept: Mutex[[net.Conn]] = Mutex([])
+    scope {
+        spawn { s.serveOn(good) }
+        spawn {
+            while let ok(c) = l.accept() {
+                if kept.with({ inout k ->
+                    k.append(c)
+                    k.count
+                }) > 50 {
+                    break
+                }
+            }
+        }
+        let began = time.now()
+        for _ in 0..<4 {
+            let e = client.connect("{hanging}, {at}", timeout: 20.0).unwrap()
+            assertEq(e.getText("a").unwrap(), "x")
+            e.close()
+        }
+        // found out long before the 20 seconds
+        assert(time.now() - began < 24.0, "{time.now() - began}")
+        s.stop()
+        l.close()
+        for c in kept.get() {
+            c.close()
+        }
+        let _ = net.connect(hanging)
+    }
+    time.sleep(0.3)
+}

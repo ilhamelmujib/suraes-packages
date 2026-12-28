@@ -1,0 +1,408 @@
+//! Keys that are there as long as this program lives, and locks made of them.
+
+import std.log
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Channel, Mutex, Task}
+import std.time
+import pkg.grpc
+import pkg.grpc.pb.{Writer}
+import access.{Access, options}
+import clock
+import errors
+import errors.{EtcdError}
+import transaction
+import transaction.{Tx}
+import wire
+import wire.{Must, Raw, Write, putBytes, putInt}
+
+/// How much of a lease its holder counts on: the rest is for clocks that do not run alike.
+const TRUST = 0.9
+
+/// A lease of etcd, and the task that renews it.
+internal class Lent: Drop {
+    let access: Access
+    internal let id: Int
+    let ttl: Double
+    /// Until when it is surely there, in microseconds of [clock].
+    let until: Atomic[Int]
+    let isGone: Atomic[Bool] = Atomic(false)
+    /// Something comes when it is given back.
+    let back: Channel[Bool] = Channel(capacity: 1)
+    /// Closed when it is not there any more.
+    let over: Channel[Bool] = Channel(capacity: 1)
+
+    fun left() -> Double = Double(self.until.load()) / 1.0e6 - clock.seconds()
+
+    internal fun isHeld() -> Bool = !self.isGone.load() && self.left() > 0.0
+
+    fun end() {
+        if self.isGone.compareSwap(false, true) {
+            self.over.close()
+        }
+    }
+
+    /// Waits until it is lost or given back, at most `timeout` seconds; whether it is.
+    internal fun waitLost(timeout: Double) -> Bool {
+        let end = clock.seconds() + timeout
+        loop {
+            let rest = end - clock.seconds()
+            if !self.isHeld() || rest <= 0.0 {
+                return !self.isHeld()
+            }
+            self.over.receive(timeout: rest.min(self.left()).max(0.001))
+        }
+    }
+
+    /// Gives it back: its keys go at once.
+    internal fun release() {
+        if self.back.trySend(true) {
+            self.end()
+            let (a, id) = (self.access, self.id)
+            // in a task of its own: one that was cancelled cannot talk any more
+            let t = task.spawnDetached { revoke(a, id) }
+            if let ok(err(e)) = t.joinResult() {
+                log.warn().str("error", e.message()).msg("etcd: a lease was not given back, it ends by itself")
+            }
+        }
+    }
+
+    fun drop() {
+        self.release()
+    }
+}
+
+internal fun revoke(access: Access, id: Int) fails EtcdError {
+    var w = Writer()
+    putInt(&w, 1, id)
+    if let err(e) = access.call("Lease/LeaseRevoke", w.buf, repeats: true) {
+        if !e.has("NOT_FOUND") {
+            return err(e)
+        }
+    }
+}
+
+fun sureUntil(asked: Double, ttl: Double) -> Int = Int((asked + ttl * TRUST) * 1.0e6)
+
+/// The number in a field of an answer.
+fun number(b: [UInt8], field: Int) fails EtcdError -> Int {
+    for p in wire.parts(b)? {
+        if p.field == field {
+            return p.number
+        }
+    }
+    0
+}
+
+internal fun lend(access: Access, ttl: Double) fails EtcdError -> Lent {
+    if ttl < 2.0 {
+        return err(.invalid("a lease lasts at least 2 seconds"))
+    }
+    var w = Writer()
+    putInt(&w, 1, Int(ttl.ceil()))
+    let asked = clock.seconds()
+    // (one that nobody hears of ends by itself)
+    let a = access.call("Lease/LeaseGrant", w.buf, repeats: true)?
+    let id = number(a, 2)?
+    let given = Double(number(a, 3)?)
+    let l = Lent(access: access, id: id, ttl: given, until: Atomic(sureUntil(asked, given)))
+    let (until, isGone, back, over) = (l.until, l.isGone, l.back, l.over)
+    task.spawnDetached { keep(access, id, given, until, isGone, back, over) }
+    l
+}
+
+/// Renews a lease three times in its length, until it is given back or lost. (Without the lease itself, so that it ends when nobody has it.)
+fun keep(access: Access, id: Int, ttl: Double, until: Atomic[Int], isGone: Atomic[Bool], back: Channel[Bool], over: Channel[Bool]) {
+    var w = Writer()
+    putInt(&w, 1, id)
+    var pause = ttl / 3.0
+    loop {
+        let left = Double(until.load()) / 1.0e6 - clock.seconds()
+        if back.receive(timeout: pause.min(left.max(0.0))) != nil || isGone.load() {
+            return
+        }
+        let asked = clock.seconds()
+        var isLost = Double(until.load()) / 1.0e6 <= asked
+        if !isLost {
+            when access.exchange("Lease/LeaseKeepAlive", w.buf, ttl / 3.0, (ttl / 6.0).max(0.5)) {
+                ok(a) -> {
+                    let given = number(a, 3).ok() ?? 0
+                    if given > 0 {
+                        until.store(sureUntil(asked, Double(given)))
+                        pause = ttl / 3.0
+                    } else {
+                        isLost = true
+                    }
+                }
+                err(_) -> pause = (ttl / 20.0).max(0.05)
+            }
+        }
+        if isLost {
+            if isGone.compareSwap(false, true) {
+                over.close()
+            }
+            return
+        }
+    }
+}
+
+// ---------- being there ----------
+
+/// A key that is there as long as this program lives, and holds this value.
+public class Present: Drop {
+    public let key: String
+    let back: Channel[Bool]
+    let task: Task[()]
+
+    /// Takes the key away. Again does nothing.
+    public fun release() {
+        if self.back.trySend(true) {
+            let _ = self.task.joinResult()
+        }
+    }
+
+    fun drop() {
+        self.release()
+    }
+}
+
+internal fun present(access: Access, key: String, data: [UInt8], ttl: Double) fails EtcdError -> Present {
+    transaction.named(key)?
+    let first = lend(access, ttl)?
+    write(access, .put(key, data, first.id))?
+    let back: Channel[Bool] = Channel(capacity: 1)
+    let t = task.spawnDetached {
+        var l = first
+        loop {
+            // until it is given back or lost
+            while !l.waitLost(0.0) {
+                if back.receive(timeout: 0.25) != nil {
+                    l.release()
+                    return
+                }
+            }
+            // etcd was away for longer than the lease: the key is put there again
+            loop {
+                if back.receive(timeout: 0.2) != nil {
+                    return
+                }
+                if let ok(n) = lend(access, ttl) {
+                    if write(access, .put(key, data, n.id)).isOk() {
+                        l = n
+                        break
+                    }
+                    n.release()
+                }
+            }
+        }
+    }
+    Present(key: key, back: back, task: t)
+}
+
+fun write(access: Access, w: Write) fails EtcdError {
+    access.call("KV/Put", w.encoded(), repeats: true)?
+}
+
+// ---------- locks ----------
+
+/// A lock that is held. It is renewed until `release`, or until nothing holds this value.
+public class Held: Drop {
+    /// The name of the lock.
+    public let name: String
+    /// Higher than that of everybody who held this lock before: for places other than etcd that you write to, which can refuse a lower one.
+    public let token: Int
+    let key: String
+    let lent: Lent
+
+    /// Whether it is surely still held. False a little before others can have it.
+    public fun isHeld() -> Bool = self.lent.isHeld()
+
+    /// An error when it is not held any more, to stop with `?` between two steps of the work.
+    public fun check() fails EtcdError = if self.isHeld() { ok(()) } else { err(.lost(self.name)) }
+
+    /// Waits until it is lost or given back, at most `timeout` seconds; whether it is.
+    public fun waitLost(timeout: Double) -> Bool = self.lent.waitLost(timeout)
+
+    /// As `Etcd.transact`, and etcd itself makes the writes only if the lock is still held at that moment. So a program that stood still, and does not know
+    /// yet that others have the lock, does no harm.
+    public fun transact[T](f: (Tx) fails -> T) fails Error -> T {
+        self.check()?
+        attempt(self.lent.access, self, 40, f)
+    }
+
+    internal fun must() -> Must = .created(self.key, self.token)
+
+    /// Gives it back, so that the next has it at once. Again does nothing.
+    public fun release() {
+        self.lent.release()
+    }
+
+    fun drop() {
+        self.release()
+    }
+}
+
+fun refuse[T](e: EtcdError) fails EtcdError -> T = err(e)
+
+/// Runs a transaction again until nobody was faster.
+internal fun attempt[T](access: Access, held: Held?, tries: Int, f: (Tx) fails -> T) fails Error -> T {
+    var chance = Rng()
+    var tried = 0
+    loop {
+        tried += 1
+        let tx = transaction.make(access)
+        let r = f(tx)
+        // (the past that it read may be gone by now)
+        let isOld = if let err(e) = r { e.message().contains("has been compacted") } else { false }
+        if !isOld {
+            let v = r?
+            if tx.commit(if let h = held { [h.must()] } else { [] })? {
+                return v
+            }
+        }
+        if let h = held {
+            let now = (wire.found(access.call("KV/Range", wire.Ask(keys: .one(h.key)).encoded(), repeats: true)?)?).entries.first
+            if now?.created != h.token {
+                h.lent.end()
+                return refuse(.lost(h.name))?
+            }
+        }
+        if tried >= tries {
+            return refuse(.server(code: "ABORTED", message: "others changed the same keys, {tried} times"))?
+        }
+        time.sleep(0.002 * Double(1 << tried.min(7)) * chance.next())
+    }
+}
+
+/// As etcd writes a lease in a key.
+fun hex(n: Int) -> String {
+    var s = ""
+    var rest = n
+    while rest != 0 {
+        let d = rest & 15
+        s = "0123456789abcdef"[d:d + 1] + s
+        rest = (rest >> 4) & 1152921504606846975
+    }
+    s
+}
+
+/// Takes a lock.
+///
+/// @param who what others read about the one who holds it
+/// @param wait the most seconds
+internal fun hold(access: Access, name: String, who: String, wait: Double, ttl: Double) fails EtcdError -> Held {
+    transaction.named(name)?
+    let end = clock.seconds() + wait
+    loop {
+        let l = lend(access, ttl)?
+        if let token = queue(access, name, who, l, end)? {
+            return Held(name: name, token: token, key: "{name}/{hex(l.id)}", lent: l)
+        }
+        l.release()
+        if clock.seconds() >= end {
+            return err(.busy(name))
+        }
+    }
+}
+
+/// Stands in the line until it is our turn: the revision with which we came, or nil when the time is up or the lease was lost.
+fun queue(access: Access, name: String, who: String, l: Lent, end: Double) fails EtcdError -> Int? {
+    // as `etcdctl lock` and etcd's own library for Go do, so that they stand in the same line
+    let key = "{name}/{hex(l.id)}"
+    var token = 0
+    while token == 0 {
+        when access.call("KV/Txn", wire.transaction([.created(key, 0)], [.put(key, who.bytes(), l.id)]), repeats: false) {
+            ok(a) -> token = wire.committed(a)? ?? 0
+            err(.unknown(_)) -> {}
+            err(e) -> return err(e)
+        }
+        if token == 0 {
+            // it may have been done
+            token = (wire.found(access.call("KV/Range", wire.Ask(keys: .one(key)).encoded(), repeats: true)?)?).entries.first?.created ?? 0
+        }
+    }
+    loop {
+        if !l.isHeld() {
+            return nil
+        }
+        let f = wire.found(access.call("KV/Range", wire.Ask(keys: .under(name + "/"), before: token).encoded(), repeats: true)?)?
+        let ahead = f.entries.first ?? return token
+        let rest = end - clock.seconds()
+        if rest <= 0.0 {
+            return nil
+        }
+        // it is asked again after a while, in case something was missed
+        if let err(e) = gone(access, ahead.key, f.revision + 1, rest.min(10.0)) {
+            if e.isForbidden() {
+                return err(e)
+            }
+            if e.has("UNAVAILABLE") {
+                access.turnAway()
+                time.sleep(0.05)
+            }
+        }
+    }
+}
+
+/// Waits until a key is deleted, at most `timeout` seconds, or until the connection breaks.
+fun gone(access: Access, key: String, from: Int, timeout: Double) fails EtcdError {
+    let token = access.token()?
+    // of its own, so that nothing of it stays behind
+    let c = access.open()?
+    defer {
+        c.close()
+    }
+    let s: grpc.BidiStream[Raw, Raw] = c.bidiStream("/etcdserverpb.Watch/Watch", options(token, timeout)).mapErr(errors.fromStatus)?
+    var w = Writer()
+    putBytes(&w, 1, key.bytes())
+    putInt(&w, 3, from)
+    var q = Writer()
+    putBytes(&q, 1, w.buf)
+    s.send(Raw(data: q.buf)).mapErr(errors.fromStatus)?
+    while let a = s.next().mapErr(errors.fromStatus)? {
+        for p in wire.parts(a.data)? {
+            // canceled, or an event
+            if p.field == 4 || (p.field == 11 && number(p.data, 1)? == 1) {
+                return
+            }
+        }
+    }
+}
+
+/// Runs `f` while we hold the lock, and waits for it again when it is lost.
+internal fun lead(access: Access, name: String, who: String, ttl: Double, f: (Held) -> ()) {
+    loop {
+        let held = when hold(access, name, who, 60.0, ttl) {
+            ok(h) -> h
+            err(.busy(_)) -> continue
+            err(e) -> {
+                log.warn().str("lock", name).str("error", e.message()).msg("etcd: cannot lead yet")
+                time.sleep(1.0)
+                continue
+            }
+        }
+        defer {
+            held.release()
+        }
+        var isLost = false
+        var failed: String? = nil
+        scope {
+            let t = spawn f(held)
+            while !t.isDone() {
+                if held.waitLost(0.05) && !t.isDone() {
+                    isLost = true
+                    t.cancel()
+                    break
+                }
+            }
+            if let err(e) = t.joinResult() {
+                failed = e.message()
+            }
+        }
+        if let why = failed {
+            assert(isLost, why)
+        } else {
+            return
+        }
+    }
+}

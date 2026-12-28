@@ -1,0 +1,227 @@
+//! The client.
+
+import std.json as js
+import std.tls
+import pkg.grpc.pb.{Writer}
+import access
+import access.{Access}
+import errors.{EtcdError}
+import held
+import held.{Held, Present}
+import mirror
+import mirror.{Mirror}
+import transaction
+import transaction.{Tx}
+import watch
+import watch.{Change, Watch}
+import wire
+import wire.{Ask, Entry, Keys, Write, putInt}
+
+/// A client. No request is sent yet.
+///
+/// @param servers the servers of the cluster, with commas between them: `http://10.0.0.1:2379, http://10.0.0.2:2379`. One is used at a time, and the next one when it is lost
+/// @param user for a cluster that asks who one is
+/// @param tls the roots to trust and the certificate to show, for `https://`
+/// @param timeout the most seconds that a request takes, with all that is tried again
+public fun connect(servers: String = "http://127.0.0.1:2379", user: String = "", password: String = "", tls: tls.Config = tls.Config(), timeout: Double = 10.0) fails EtcdError -> Etcd {
+    var all: [String] = []
+    for s in servers.split(",") {
+        let t = s.trim()
+        if t.isEmpty {
+            continue
+        }
+        let (scheme, rest) = t.splitOnce("://") ?? ("http", t)
+        if !["http", "https"].contains(scheme) {
+            return err(.invalid("{t}: an address begins with http:// or https://"))
+        }
+        let host = rest.split("/").first ?? ""
+        if host.isEmpty {
+            return err(.invalid("{t}: which server?"))
+        }
+        let hasPort = (host.split("]").last ?? "").contains(":")
+        all.append("{scheme}://{host}{if hasPort { "" } else { ":2379" }}")
+    }
+    if all.isEmpty {
+        return err(.invalid("which servers?"))
+    }
+    Etcd(access: access.make(all, tls, user, password, timeout))
+}
+
+/// A cluster of etcd. Share one by all tasks of a program.
+///
+/// What was read is what the cluster agreed on, never an old copy of one server. A change that was sent and got no answer is an error of its own
+/// (`unknown`), because it may have been made.
+public class Etcd {
+    let access: Access
+
+    // ---------- reading ----------
+
+    /// The value under a key as a struct; nil when it is not there.
+    public fun get[T: Json](key: String) fails EtcdError -> T? {
+        let e = self.entry(key)? ?? return nil
+        let v: T = e.json()?
+        some(v)
+    }
+
+    public fun getText(key: String) fails EtcdError -> String? = (self.entry(key)?).map { it.text() }
+
+    /// A key with its bytes and revisions.
+    public fun entry(key: String) fails EtcdError -> Entry? {
+        transaction.named(key)?
+        (wire.found(self.access.call("KV/Range", Ask(keys: .one(key)).encoded(), repeats: true)?)?).entries.first
+    }
+
+    /// All keys that begin with `prefix`, sorted, as they were at one moment, however many they are.
+    public fun list(prefix: String) fails EtcdError -> [Entry] {
+        let (all, _) = watch.everything(self.access, .under(prefix))?
+        all
+    }
+
+    /// How many keys begin with `prefix`.
+    public fun count(prefix: String) fails EtcdError -> Int = (wire.found(self.access.call("KV/Range", Ask(keys: .under(prefix), countOnly: true).encoded(), repeats: true)?)?).count
+
+    // ---------- writing ----------
+
+    /// Writes a value as JSON.
+    ///
+    /// @return the revision of the store with this change
+    public fun put[T: Json](key: String, value: T) fails EtcdError -> Int = self.putBytes(key, js.encode(value).bytes())
+
+    public fun putText(key: String, text: String) fails EtcdError -> Int = self.putBytes(key, text.bytes())
+
+    public fun putBytes(key: String, data: [UInt8]) fails EtcdError -> Int {
+        transaction.named(key)?
+        self.change("KV/Put", .put(key, data, 0), 1)
+    }
+
+    /// Writes a value only if the key is not there.
+    ///
+    /// @return whether it was written
+    public fun create[T: Json](key: String, value: T) fails EtcdError -> Bool {
+        transaction.named(key)?
+        let r = self.access.call("KV/Txn", wire.transaction([.created(key, 0)], [.put(key, js.encode(value).bytes(), 0)]), repeats: false)?
+        wire.committed(r)? != nil
+    }
+
+    /// Whether the key was there.
+    public fun delete(key: String) fails EtcdError -> Bool {
+        transaction.named(key)?
+        self.change("KV/DeleteRange", .delete(.one(key)), 2)? > 0
+    }
+
+    /// Deletes all keys that begin with `prefix`.
+    ///
+    /// @param prefix not empty: to delete all there is, say `all: true`
+    /// @return how many there were
+    public fun deleteAll(prefix: String, all: Bool = false) fails EtcdError -> Int {
+        if prefix.isEmpty && !all {
+            return err(.invalid("that would delete every key; say so with `all: true`"))
+        }
+        self.change("KV/DeleteRange", .delete(.under(prefix)), 2)
+    }
+
+    /// @param field the number of the answer to give: 1 for the revision
+    fun change(method: String, w: Write, field: Int) fails EtcdError -> Int {
+        for p in wire.parts(self.access.call(method, w.encoded(), repeats: false)?)? {
+            if p.field == field {
+                return if field == 1 { wire.revisionOf(p.data)? } else { p.number }
+            }
+        }
+        0
+    }
+
+    /// Changes a value: `f` gets what is there (nil: nothing) and gives what shall be there (nil: delete it). When others change it meanwhile, `f` runs again with what they wrote.
+    ///
+    /// @return what is there now
+    public fun update[T: Json](key: String, f: (T?) fails -> T?) fails Error -> T? = self.transact { tx ->
+        let before: T? = tx.get(key)?
+        let after = f(before)?
+        if let v = after {
+            tx.put(key, v)?
+        } else if before != nil {
+            tx.delete(key)?
+        }
+        after
+    }
+
+    /// Reads and writes several keys as one. All that `f` reads is from the same moment. Its writes are made together at the end, and only if nobody changed what it
+    /// read; otherwise `f` runs again. So `f` should do nothing else. When it fails, nothing is written.
+    ///
+    /// etcd takes 128 keys at once unless told otherwise.
+    ///
+    /// @param tries how often others may be faster
+    public fun transact[T](tries: Int = 40, f: (Tx) fails -> T) fails Error -> T = held.attempt(self.access, nil, tries, f)
+
+    /// Forgets all changes before a revision. etcd keeps them all unless its servers were started with `--auto-compaction-retention`.
+    public fun compact(revision: Int) fails EtcdError {
+        var w = Writer()
+        putInt(&w, 1, revision)
+        self.access.call("KV/Compact", w.buf, repeats: false)?
+    }
+
+    internal fun revoke(lease: Int) fails EtcdError = held.revoke(self.access, lease)
+
+    // ---------- changes ----------
+
+    /// The changes of all keys that begin with `prefix`, from now on.
+    ///
+    /// @param old also tell what is there already, first
+    public fun watch(prefix: String, old: Bool = false) -> Watch = watch.make(self.access, .under(prefix), old)
+
+    /// The changes of one key.
+    public fun watchKey(key: String, old: Bool = false) fails EtcdError -> Watch {
+        transaction.named(key)?
+        watch.make(self.access, .one(key), old)
+    }
+
+    /// Keeps all keys that begin with `prefix` in memory and up to date. What is there now has been read when this returns.
+    ///
+    /// @param onChange is told each change after that
+    public fun mirror(prefix: String, onChange: (Change) -> () = { _ -> () }) fails EtcdError -> Mirror = mirror.make(watch.make(self.access, .under(prefix), true), onChange)
+
+    // ---------- being there ----------
+
+    /// Writes a value that is there as long as this program lives: for others to find a service that runs. When etcd was away for too long and the key went, it is put there again.
+    ///
+    /// @param ttl how many seconds after the program died the key goes
+    public fun present[T: Json](key: String, value: T, ttl: Double = 10.0) fails EtcdError -> Present = held.present(self.access, key, js.encode(value).bytes(), ttl)
+
+    // ---------- locks ----------
+
+    /// Waits for a lock and takes it. Those who wait get it in the order in which they came, over all programs, and also those that use `etcdctl lock` or etcd's library for Go.
+    ///
+    /// @param wait the most seconds; then the error is `busy`
+    /// @param ttl how many seconds after a program died its lock is free again
+    /// @param who what `holder` tells others
+    public fun hold(name: String, wait: Double = 30.0, ttl: Double = 15.0, who: String = "") fails EtcdError -> Held = held.hold(self.access, name, who, wait, ttl)
+
+    /// Holds a lock while `f` runs. When it is lost meanwhile, `f` goes on (ask `held.check()?` between its steps), and the answer is an error.
+    public fun withLock[T](name: String, wait: Double = 30.0, ttl: Double = 15.0, f: (Held) fails -> T) fails Error -> T {
+        let h = self.hold(name, wait, ttl)?
+        defer {
+            h.release()
+        }
+        let v = f(h)?
+        h.check()?
+        v
+    }
+
+    /// Runs `f` on one program at a time: this call waits until this one leads. When the lock is lost, the task of `f` is cancelled (it stops at its next wait), and this waits for its turn again. Ends when `f` returns.
+    public fun lead(name: String, ttl: Double = 15.0, who: String = "", f: (Held) -> ()) {
+        held.lead(self.access, name, who, ttl, f)
+    }
+
+    /// What the one who holds a lock or leads said about itself (`who:`); nil when nobody does.
+    public fun holder(name: String) fails EtcdError -> String? {
+        transaction.named(name)?
+        let e = (wire.found(self.access.call("KV/Range", Ask(keys: .under(name + "/"), isFirst: true).encoded(), repeats: true)?)?).entries.first
+        e.map { it.text() }
+    }
+
+    /// Closes the connection. Watches, mirrors and locks end by themselves, with their own `stop`, `close` and `release`.
+    public fun close() {
+        self.access.close()
+    }
+}
+
+internal fun serversOf(e: Etcd) -> [String] = e.access.servers

@@ -1,0 +1,323 @@
+//! Changes as they happen, over broken connections and servers that go.
+
+import std.net
+import std.random.{Rng}
+import std.task.{Atomic, Mutex}
+import std.time
+import pkg.grpc
+import pkg.grpc.pb.{Writer}
+import access
+import access.{Access}
+import clock
+import errors
+import errors.{EtcdError}
+import wire
+import wire.{Ask, Entry, Keys, Raw, putBytes, putInt}
+
+/// Seconds of silence after which the server is asked whether it is still there, and for which it may think about that.
+const QUIET = 3.0
+const PATIENCE = 3.0
+
+/// A change of one key.
+public struct Change {
+    /// What is there now. After a delete, only the key and the revision.
+    public entry: Entry
+    public isDeleted: Bool = false
+    /// It was there already when the watch began.
+    public isOld: Bool = false
+
+    public fun key() -> String = self.entry.key
+}
+
+/// How far a watch has come.
+struct Place {
+    /// All changes before this revision were told.
+    next: Int = 0
+    /// Keys of that revision that were told too: many keys can change at once, and arrive in parts.
+    told: [String: Bool] = [:]
+    /// The keys that are there, with their revision: what is compared after a time away that was too long.
+    known: [String: Int] = [:]
+}
+
+/// Changes of a key, or of all keys that begin with a text. One `run` at a time.
+public class Watch {
+    let access: Access
+    let keys: Keys
+    let isWhole: Bool
+    let place: Mutex[Place] = Mutex(Place())
+    let isRunning: Atomic[Bool] = Atomic(false)
+    let isStopping: Atomic[Bool] = Atomic(false)
+    let line: Mutex[grpc.Client?] = Mutex(nil)
+    /// When the server was heard last, in milliseconds; 0 while nobody listens.
+    let heard: Atomic[Int] = Atomic(0)
+    let isFresh: Atomic[Bool] = Atomic(false)
+
+    /// Tells `f` each change, in the order in which they were made, until `stop`.
+    ///
+    /// None is missed: after a broken connection it goes on where it was, with another server when needed. Only after a time away that is longer than
+    /// what etcd keeps, the state is compared instead: what changed in between is told once, with its last value.
+    ///
+    /// @return after `stop`. An error when the keys may not be read; everything else passes, and it goes on
+    public fun run(f: (Change) -> ()) fails EtcdError {
+        if !self.isRunning.compareSwap(false, true) {
+            return err(.invalid("this watch runs already"))
+        }
+        let r = self.listen(f)
+        self.isFresh.store(false)
+        self.isStopping.store(false)
+        self.isRunning.store(false)
+        r
+    }
+
+    /// Ends `run`, from any task.
+    public fun stop() {
+        self.isStopping.store(true)
+        self.cut()
+    }
+
+    /// Whether the changes come at the moment. While it is false, what was told last may be old.
+    public fun isConnected() -> Bool = self.isFresh.load()
+
+    fun cut() {
+        // without the lock while the connection ends
+        let c = self.line.with { inout l ->
+            let c = l
+            l = nil
+            c
+        }
+        self.heard.store(0)
+        c?.close()
+    }
+
+    fun listen(f: (Change) -> ()) fails EtcdError {
+        var chance = Rng()
+        var tried = 0
+        while !self.isStopping.load() {
+            let began = clock.seconds()
+            let r = self.follow(f)
+            self.isFresh.store(false)
+            self.cut()
+            if self.isStopping.load() {
+                return
+            }
+            let e = when r {
+                ok(_) -> EtcdError.server(code: "UNAVAILABLE", message: "the server ended the watch")
+                err(e) -> e
+            }
+            if e.isCompacted() {
+                self.place.with { inout p -> p.next = 0 }
+                continue
+            }
+            if e.isForbidden() && !e.message().contains("token") {
+                return err(e)
+            }
+            if let .invalid(_) = e {
+                return err(e)
+            }
+            self.access.turnAway()
+            tried = if clock.seconds() - began > 10.0 { 0 } else { tried + 1 }
+            let end = clock.seconds() + (if tried == 0 { 0.0 } else { (0.05 * Double(1 << tried.min(7))).min(5.0) * (0.5 + chance.next()) })
+            while clock.seconds() < end && !self.isStopping.load() {
+                time.sleep((end - clock.seconds()).max(0.0).min(0.05))
+            }
+        }
+    }
+
+    /// Reads what is there, and tells what differs from what is known.
+    internal fun compare(f: (Change) -> ()) fails EtcdError {
+        let (all, revision) = everything(self.access, self.keys, keysOnly: !self.isWhole)?
+        let (known, isFirst) = self.place.with { inout p -> (p.known, p.known.isEmpty && p.next == 0 && !self.isBegun()) }
+        var now: [String: Int] = [:]
+        for e in all {
+            now[e.key] = e.revision
+        }
+        if !isFirst || self.isWhole {
+            for (k, _) in known {
+                if now.get(k) == nil {
+                    f(Change(entry: Entry(key: k, revision: revision), isDeleted: true))
+                }
+            }
+            for e in all.sortedBy({ it.revision }) {
+                if known.get(e.key) != e.revision {
+                    let whole = if self.isWhole { some(e) } else { (wire.found(self.access.call("KV/Range", Ask(keys: .one(e.key), revision: revision).encoded(), repeats: true)?)?).entries.first }
+                    if let w = whole {
+                        f(Change(entry: w, isOld: isFirst))
+                    }
+                }
+            }
+        }
+        self.place.with { inout p -> p = Place(next: revision + 1, known: now) }
+        self.begun.store(true)
+    }
+
+    let begun: Atomic[Bool] = Atomic(false)
+
+    fun isBegun() -> Bool = self.begun.load()
+
+    fun follow(f: (Change) -> ()) fails EtcdError {
+        if self.place.with { inout p -> p.next } == 0 {
+            self.compare(f)?
+        }
+        let from = self.place.with { inout p -> p.next }
+        let token = self.access.token()?
+        let c = self.access.open()?
+        self.line.with { inout l -> l = c }
+        if self.isStopping.load() {
+            return
+        }
+        let s: grpc.BidiStream[Raw, Raw] = c.bidiStream("/etcdserverpb.Watch/Watch", access.options(token, -1.0)).mapErr(errors.fromStatus)?
+        var w = Writer()
+        self.keys.put(&w)
+        putInt(&w, 3, from)
+        // word of a quiet store too, and large answers in parts
+        putInt(&w, 4, 1)
+        putInt(&w, 8, 1)
+        var q = Writer()
+        putBytes(&q, 1, w.buf)
+        s.send(Raw(data: q.buf)).mapErr(errors.fromStatus)?
+        let isOver: Atomic[Bool] = Atomic(false)
+        scope {
+            spawn {
+                // so a connection that died without a word is found out
+                while !isOver.load() {
+                    time.sleep(0.05)
+                    let at = self.heard.load()
+                    if at > 0 && clock.seconds() - Double(at) / 1000.0 > QUIET {
+                        if access.isThere(c, token, PATIENCE) {
+                            self.heard.compareSwap(at, Int(clock.seconds() * 1000.0))
+                        } else if self.heard.load() == at {
+                            self.cut()
+                        }
+                    }
+                }
+            }
+            defer {
+                isOver.store(true)
+                self.heard.store(0)
+            }
+            loop {
+                self.heard.store(Int(clock.seconds() * 1000.0))
+                let a = s.next().mapErr(errors.fromStatus)? ?? return
+                // while `f` works, nobody listens, and that is no silence
+                self.heard.store(0)
+                self.isFresh.store(true)
+                self.hear(a.data, f)?
+            }
+        }
+    }
+
+    /// A `WatchResponse`.
+    fun hear(b: [UInt8], f: (Change) -> ()) fails EtcdError {
+        var revision = 0
+        var compacted = 0
+        var isCanceled = false
+        var reason = ""
+        var isPart = false
+        var isCreated = false
+        var events: [Change] = []
+        for p in wire.parts(b)? {
+            when p.field {
+                1 -> revision = wire.revisionOf(p.data)?
+                3 -> isCreated = p.number != 0
+                4 -> isCanceled = p.number != 0
+                5 -> compacted = p.number
+                6 -> reason = net.text(p.data) ?? ""
+                7 -> isPart = p.number != 0
+                11 -> events.append(change(p.data)?)
+                _ -> {}
+            }
+        }
+        for c in events {
+            if self.isStopping.load() {
+                return
+            }
+            if self.isNew(c) {
+                f(c)
+            }
+        }
+        if compacted > 0 {
+            return err(.server(code: "OUT_OF_RANGE", message: "the changes since then are not kept any more"))
+        }
+        if isCanceled {
+            return err(.server(code: if reason.contains("permission denied") { "PERMISSION_DENIED" } else { "UNAVAILABLE" }, message: reason))
+        }
+        if events.isEmpty && !isCreated && !isPart {
+            // word of a quiet store: all until this revision was told
+            self.place.with { inout p ->
+                if revision >= p.next {
+                    p.next = revision + 1
+                    p.told = [:]
+                }
+            }
+        }
+    }
+
+    /// Notes a change; false when it was told before.
+    fun isNew(c: Change) -> Bool = self.place.with { inout p ->
+        let r = c.entry.revision
+        if r < p.next || (r == p.next && p.told.get(c.entry.key) != nil) {
+            return false
+        }
+        if r > p.next {
+            p.next = r
+            p.told = [:]
+        }
+        p.told[c.entry.key] = true
+        if c.isDeleted {
+            p.known.remove(c.entry.key)
+        } else {
+            p.known[c.entry.key] = r
+        }
+        true
+    }
+}
+
+/// An `Event`.
+fun change(b: [UInt8]) fails EtcdError -> Change {
+    var e = Entry(key: "")
+    var isDeleted = false
+    for p in wire.parts(b)? {
+        when p.field {
+            1 -> isDeleted = p.number == 1
+            2 -> e = wire.entry(p.data)?
+            _ -> {}
+        }
+    }
+    Change(entry: e, isDeleted: isDeleted)
+}
+
+/// All entries, read in parts at one revision, and that revision.
+internal fun everything(access: Access, keys: Keys, keysOnly: Bool = false) fails EtcdError -> ([Entry], Int) {
+    let prefix = when keys {
+        .under(p) -> p
+        _ -> {
+            let f = wire.found(access.call("KV/Range", Ask(keys: keys, keysOnly: keysOnly).encoded(), repeats: true)?)?
+            return (f.entries, f.revision)
+        }
+    }
+    loop {
+        var all: [Entry] = []
+        var revision = 0
+        var ask = Ask(keys: keys, limit: 1000, keysOnly: keysOnly)
+        loop {
+            let r = access.call("KV/Range", ask.encoded(), repeats: true)
+            if let err(e) = r {
+                if e.isCompacted() && revision > 0 {
+                    // it took too long: again, from now
+                    break
+                }
+                return err(e)
+            }
+            let f = wire.found(r?)?
+            revision = if revision == 0 { f.revision } else { revision }
+            all.addAll(f.entries)
+            let last = f.entries.last?.key ?? ""
+            if !f.isMore || last.isEmpty {
+                return (all, revision)
+            }
+            ask = Ask(keys: .from(last + "\0", prefix), limit: 1000, revision: revision, keysOnly: keysOnly)
+        }
+    }
+}
+
+internal fun make(access: Access, keys: Keys, isWhole: Bool) -> Watch = Watch(access: access, keys: keys, isWhole: isWhole)

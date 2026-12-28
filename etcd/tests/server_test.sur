@@ -1,0 +1,310 @@
+//! Against real servers: `ETCD_SERVERS`, as `http://127.0.0.1:2379`. Without it these tests do nothing.
+
+import std.env
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import client
+import client.{Etcd}
+import errors.{EtcdError}
+import watch.{Change}
+
+@derive(Json, Eq, Debug)
+struct Web {
+    port: Int
+    name: String = ""
+}
+
+/// With a clean corner of the store for each test.
+fun tried(name: String, f: (Etcd, String) -> ()) {
+    let servers = env.var("ETCD_SERVERS") ?? return
+    let e = client.connect(servers, timeout: 15.0).unwrap()
+    // (several may run these tests at once)
+    var chance = Rng()
+    let at = "test-{name}-{chance.nextInt(0, 1000000000)}/"
+    e.deleteAll(at).unwrap()
+    f(e, at)
+    e.deleteAll(at).unwrap()
+    e.close()
+    // (tasks that were told to end do so)
+    time.sleep(0.3)
+}
+
+fun refused() fails EtcdError = err(.invalid("no"))
+
+fun soon(why: String, f: () -> Bool) {
+    let end = time.now() + 12.0
+    while !f() {
+        assert(time.now() < end, why)
+        time.sleep(0.02)
+    }
+}
+
+@test
+fun thereAndBack() {
+    tried("keys") { e, at ->
+        let none: Web? = e.get(at + "web").unwrap()
+        assert(none == nil)
+        let r = e.put(at + "web", Web(port: 80, name: "é")).unwrap()
+        let web: Web? = e.get(at + "web").unwrap()
+        assertEq(web, Web(port: 80, name: "é"))
+        let x = e.entry(at + "web").unwrap().unwrap()
+        assertEq((x.revision, x.created, x.version, x.lease), (r, r, 1, 0))
+        assert(!e.create(at + "web", Web(port: 1)).unwrap())
+        assert(e.create(at + "new", Web(port: 1)).unwrap())
+        e.putText(at + "text", "").unwrap()
+        assertEq(e.getText(at + "text").unwrap(), "")
+        e.putBytes(at + "bytes", [0, 255]).unwrap()
+        assertEq(e.entry(at + "bytes").unwrap().unwrap().data, [0, 255])
+        assertEq(e.count(at).unwrap(), 4)
+        assertEq(e.list(at).unwrap().map { it.key }.toList(), ["bytes", "new", "text", "web"].map { at + it }.toList())
+        let bad: Web? fails EtcdError = e.get(at + "text")
+        assert(if let err(.shape(_, _)) = bad { true } else { false })
+        assert(e.delete(at + "web").unwrap())
+        assert(!e.delete(at + "web").unwrap())
+        assertEq(e.deleteAll(at).unwrap(), 3)
+    }
+}
+
+@test
+fun manyKeys() {
+    tried("many") { e, at ->
+        scope {
+            for t in 0..<8 {
+                spawn {
+                    for i in 0..<300 {
+                        e.putText("{at}{t}-{i}", "x").unwrap()
+                    }
+                }
+            }
+        }
+        assertEq(e.list(at).unwrap().count, 2400)
+        // more than 4 MB at once
+        let big = "x".repeat(1400000)
+        for i in 0..<5 {
+            e.putText("{at}big-{i}", big).unwrap()
+        }
+        assertEq(e.list(at + "big").unwrap().map { it.data.count }.toList(), [1400000, 1400000, 1400000, 1400000, 1400000])
+    }
+}
+
+@test
+fun nobodyIsForgotten() {
+    tried("count") { e, at ->
+        scope {
+            for _ in 0..<8 {
+                spawn {
+                    for _ in 0..<10 {
+                        e.update(at + "n") { n: Int? -> (n ?? 0) + 1 }.unwrap()
+                    }
+                }
+            }
+        }
+        let n: Int? = e.get(at + "n").unwrap()
+        assertEq(n, 80)
+        let gone = e.update(at + "n") { _: Int? -> nil }.unwrap()
+        assert(gone == nil && e.count(at).unwrap() == 0)
+    }
+}
+
+@test
+fun severalAsOne() {
+    tried("tx") { e, at ->
+        e.put(at + "a", 100).unwrap()
+        e.put(at + "b", 0).unwrap()
+        scope {
+            for i in 0..<6 {
+                spawn {
+                    for _ in 0..<5 {
+                        e.transact { tx ->
+                            let a: Int = tx.get(at + "a")? ?? 0
+                            let b: Int = tx.get(at + "b")? ?? 0
+                            assertEq(a + b, 100)
+                            tx.put(at + "a", a - i)?
+                            tx.put(at + "b", b + i)?
+                            // what was written is read again
+                            let c: Int? = tx.get(at + "a")?
+                            assertEq(c, a - i)
+                        }.unwrap()
+                    }
+                }
+            }
+        }
+        let b: Int? = e.get(at + "b").unwrap()
+        assertEq(b, 75)
+        // a key that comes into a list that was read
+        let tries = Atomic(0)
+        let n = e.transact { tx ->
+            let n = (tx.list(at)?).count
+            if tries.add(1) == 0 {
+                e.putText(at + "c", "").unwrap()
+            }
+            tx.put(at + "total", n)?
+            n
+        }.unwrap()
+        assertEq((n, tries.load()), (3, 2))
+        // one that goes
+        tries.store(0)
+        let m = e.transact { tx ->
+            let n = (tx.list(at)?).count
+            if tries.add(1) == 0 {
+                e.delete(at + "c").unwrap()
+            }
+            tx.put(at + "total", n)?
+            n
+        }.unwrap()
+        assertEq((m, tries.load()), (3, 2))
+        // when it fails, nothing is written
+        let r: fails = e.transact { tx ->
+            tx.delete(at + "a")?
+            refused()?
+        }
+        assert(r.isErr() && e.entry(at + "a").unwrap() != nil)
+    }
+}
+
+@test
+fun changesInOrder() {
+    tried("watch") { e, at ->
+        e.put(at + "old", 1).unwrap()
+        let seen: Mutex[[String]] = Mutex([])
+        let w = e.watch(at, old: true)
+        scope {
+            let t = spawn w.run { c -> seen.with { inout l -> l.append("{if c.isOld { "old " }}{if c.isDeleted { "-" } else { "+" }}{c.key().replace(at, "")} {c.entry.text()}") } }
+            soon("connected") { w.isConnected() }
+            for i in 0..<50 {
+                e.put(at + "k", i).unwrap()
+            }
+            e.delete(at + "k").unwrap()
+            soon("all") { seen.get().count == 52 }
+            w.stop()
+            t.join().unwrap()
+        }
+        let l = seen.get()
+        assertEq((l[0], l[1], l[50], l[51]), ("old +old 1", "+k 0", "+k 49", "-k "))
+    }
+}
+
+@test
+fun afterTheHistoryIsGone() {
+    tried("compact") { e, at ->
+        for k in ["stays", "goes", "changes"] {
+            e.putText(at + k, "1").unwrap()
+        }
+        let seen: Mutex[[String]] = Mutex([])
+        let w = e.watch(at)
+        let note = { c: Change -> seen.with { inout l -> l.append("{if c.isDeleted { "-" } else { "+" }}{c.key().replace(at, "")} {c.entry.text()}") } }
+        scope {
+            spawn w.run(note)
+            soon("connected") { w.isConnected() }
+            w.stop()
+        }
+        e.delete(at + "goes").unwrap()
+        e.putText(at + "changes", "2").unwrap()
+        let r = e.putText(at + "changes", "3").unwrap()
+        e.putText(at + "new", "1").unwrap()
+        e.compact(r).unwrap()
+        scope {
+            spawn w.run(note)
+            soon("compared") { seen.get().count == 3 }
+            w.stop()
+        }
+        assertEq(seen.get().sorted(), ["+changes 3", "+new 1", "-goes "])
+    }
+}
+
+@test
+fun inMemory() {
+    tried("mirror") { e, at ->
+        e.put(at + "a", Web(port: 1)).unwrap()
+        let told = Atomic(0)
+        let m = e.mirror(at) { _ -> told.add(1) }.unwrap()
+        let a: Web? = m.get(at + "a").unwrap()
+        assertEq(a, Web(port: 1))
+        e.put(at + "b", Web(port: 2)).unwrap()
+        e.delete(at + "a").unwrap()
+        soon("both") { told.load() == 2 }
+        assertEq(m.list().map { it.key }.toList(), [at + "b"])
+        assert(m.isConnected())
+        m.close()
+    }
+}
+
+@test
+fun thereWhileWeLive() {
+    tried("present") { e, at ->
+        let p = e.present(at + "web-1", Web(port: 80), ttl: 2.0).unwrap()
+        let first = e.entry(at + "web-1").unwrap().unwrap()
+        assert(first.lease != 0)
+        // longer than the lease
+        time.sleep(3.5)
+        assertEq(e.entry(at + "web-1").unwrap().unwrap().created, first.created)
+        // changed by a transaction, it still goes with us
+        e.update(at + "web-1") { _: Web? -> Web(port: 81) }.unwrap()
+        assertEq(e.entry(at + "web-1").unwrap().unwrap().lease, first.lease)
+        // a lease that etcd lost
+        e.revoke(first.lease).unwrap()
+        assert(e.entry(at + "web-1").unwrap() == nil)
+        soon("there again") { e.entry(at + "web-1").unwrap() != nil }
+        p.release()
+        assert(e.entry(at + "web-1").unwrap() == nil)
+    }
+}
+
+@test
+fun oneAtATime() {
+    tried("lock") { e, at ->
+        let inside = Atomic(0)
+        let tokens: Mutex[[Int]] = Mutex([])
+        scope {
+            for _ in 0..<8 {
+                spawn {
+                    for _ in 0..<3 {
+                        e.withLock(at + "l") { held ->
+                            assertEq(inside.add(1), 0)
+                            tokens.with { inout l -> l.append(held.token) }
+                            time.sleep(0.01)
+                            inside.add(-1)
+                        }.unwrap()
+                    }
+                }
+            }
+        }
+        let l = tokens.get()
+        assertEq(l.count, 24)
+        assertEq(l, l.sorted())
+        let h = e.hold(at + "l", who: "me").unwrap()
+        assertEq(e.holder(at + "l").unwrap(), "me")
+        assert(if let err(.busy(_)) = e.hold(at + "l", wait: 0.3) { true } else { false })
+        h.release()
+        assert(e.holder(at + "l").unwrap() == nil)
+    }
+}
+
+@test
+fun aLockThatWasLost() {
+    tried("lost") { e, at ->
+        let h = e.hold(at + "l").unwrap()
+        h.transact { tx -> tx.put(at + "a", 1)? }.unwrap()
+        // others have it, and we do not know yet
+        let l = e.list(at + "l/").unwrap()
+        e.revoke(l[0].lease).unwrap()
+        let other = e.hold(at + "l", wait: 5.0).unwrap()
+        assert(h.isHeld())
+        let r = h.transact { tx -> tx.put(at + "a", 2)? }
+        assert(if let err(e) = r { e.message().contains("was lost") } else { false })
+        assert(!h.isHeld())
+        let a: Int? = e.get(at + "a").unwrap()
+        assertEq(a, 1)
+        other.release()
+        // one leads, and then the other
+        let turns: Mutex[[Int]] = Mutex([])
+        scope {
+            for i in 0..<2 {
+                spawn e.lead(at + "boss") { _ -> turns.with { inout l -> l.append(i) } }
+            }
+        }
+        assertEq(turns.get().sorted(), [0, 1])
+    }
+}

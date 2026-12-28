@@ -1,0 +1,319 @@
+//! The connection: one server of the cluster at a time, and another when that one is lost.
+
+import std.net
+import std.random.{Rng}
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.tls
+import pkg.grpc
+import pkg.grpc.pb.{Writer}
+import clock
+import errors
+import errors.{EtcdError}
+import wire
+import wire.{Ask, Raw, putBytes}
+
+/// A connection that several tasks use.
+class Line {
+    let number: Int
+    let client: grpc.Client
+    let users: Atomic[Int] = Atomic(0)
+    let isLost: Atomic[Bool] = Atomic(false)
+    /// When the server answered last, or was asked after a pause: milliseconds.
+    let heard: Atomic[Int] = Atomic(0)
+
+    /// Ends a connection behind which nobody is any more, though it does not say so: then those who wait need not wait for their whole time.
+    fun mind(token: () -> String) {
+        while !self.isLost.load() {
+            time.sleep(0.2)
+            if self.users.load() > 0 && now() - self.heard.load() > QUIET {
+                if isThere(self.client, token(), 2.0) {
+                    self.heard.store(now())
+                } else {
+                    self.isDead.store(true)
+                    self.client.close()
+                    return
+                }
+            }
+        }
+    }
+
+    let isDead: Atomic[Bool] = Atomic(false)
+}
+
+/// Milliseconds without an answer after which a server is asked whether it is there.
+const QUIET = 1500
+
+fun now() -> Int = Int(clock.seconds() * 1000.0)
+
+/// Whether the server behind a connection answers, whatever it says.
+internal fun isThere(c: grpc.Client, token: String, patience: Double) -> Bool {
+    let r: Raw fails grpc.Status = c.unary("/etcdserverpb.KV/Range", Raw(data: Ask(keys: .one("\0"), countOnly: true).encoded()), options(token, patience))
+    if let err(s) = r { s.code != grpc.UNAVAILABLE && s.code != grpc.DEADLINE_EXCEEDED } else { true }
+}
+
+/// What the statuses of a call say about a change.
+enum Fate {
+    /// The servers did nothing.
+    undone
+    /// The pass is too old.
+    stale
+    /// Nobody knows.
+    unclear
+    /// Asking again gives the same.
+    final
+}
+
+fun fate(s: grpc.Status) -> Fate {
+    if s.code == grpc.UNAVAILABLE && (["the connection is closed", "the server sent GOAWAY", "the stream was refused"].contains(s.msg) || s.msg.contains("no leader")) {
+        return .undone
+    }
+    if s.code == grpc.RESOURCE_EXHAUSTED && s.msg.contains("too many requests") {
+        return .undone
+    }
+    if (s.code == grpc.UNAUTHENTICATED && s.msg.contains("invalid auth token")) || (s.code == grpc.INVALID_ARGUMENT && s.msg.contains("auth store is old")) {
+        return .stale
+    }
+    if [grpc.UNAVAILABLE, grpc.DEADLINE_EXCEEDED, grpc.INTERNAL, grpc.CANCELLED, grpc.UNKNOWN].contains(s.code) { .unclear } else { .final }
+}
+
+/// The servers, and who asks.
+internal class Access {
+    internal let servers: [String]
+    internal let tls: tls.Config
+    let user: String
+    let password: String
+    internal let timeout: Double
+    /// Which server it is now, counted on without end.
+    let turn: Atomic[Int]
+    let line: Mutex[Line?] = Mutex(nil)
+    /// nil: not asked for yet.
+    let pass: Mutex[String?] = Mutex(nil)
+    let numbers: Atomic[Int] = Atomic(0)
+    let isClosed: Atomic[Bool] = Atomic(false)
+
+    /// A connection to the first server that answers, from the one whose turn it is.
+    internal fun open() fails EtcdError -> grpc.Client {
+        var last = ""
+        for _ in self.servers {
+            let at = self.servers[self.turn.load() % self.servers.count]
+            when grpc.connect(at, timeout: self.timeout.min(3.0), tlsConfig: self.tls, maxMessage: 2147483647) {
+                ok(c) -> return c
+                err(s) -> last = s.msg
+            }
+            self.turn.add(1)
+        }
+        err(.server(code: "UNAVAILABLE", message: last))
+    }
+
+    /// As `open`, and asks the server whether it works, so that we do not go from one that hangs to the next one that does.
+    fun openWell() fails EtcdError -> grpc.Client {
+        for _ in self.servers {
+            let c = self.open()?
+            // one alone may take its time
+            if self.servers.count == 1 || isThere(c, self.pass.get() ?? "", 1.0) {
+                return c
+            }
+            c.close()
+            self.turnAway()
+        }
+        err(.server(code: "UNAVAILABLE", message: "no server answers"))
+    }
+
+    /// Goes on with the next server.
+    internal fun turnAway() {
+        self.turn.add(1)
+    }
+
+    fun join() fails EtcdError -> Line = self.line.with { inout l ->
+        if self.isClosed.load() {
+            return err(.invalid("this client was closed"))
+        }
+        if let x = l {
+            if x.users.add(1) == 0 {
+                x.heard.store(now())
+            }
+            return x
+        }
+        let x = Line(number: self.numbers.add(1), client: self.openWell()?)
+        x.users.add(1)
+        x.heard.store(now())
+        let pass = self.pass
+        task.spawnDetached { x.mind({ pass.get() ?? "" }) }
+        l = x
+        x
+    }
+
+    /// Gives a connection back. One that is lost goes, when its last call ends.
+    fun leave(x: Line, isLost: Bool) {
+        if !isLost {
+            x.heard.store(now())
+        }
+        if isLost && x.isLost.compareSwap(false, true) {
+            self.turnAway()
+            self.line.with { inout l ->
+                if l?.number == x.number {
+                    l = nil
+                }
+            }
+        }
+        if x.users.add(-1) == 1 && x.isLost.load() {
+            x.client.close()
+        }
+    }
+
+    /// The pass of the user, fetched by one task while the others wait for it.
+    internal fun token() fails EtcdError -> String {
+        if self.user.isEmpty {
+            return ""
+        }
+        self.pass.with { inout p ->
+            if let t = p {
+                return t
+            }
+            var w = Writer()
+            putBytes(&w, 1, self.user.bytes())
+            putBytes(&w, 2, self.password.bytes())
+            let x = self.join()?
+            let r: Raw fails grpc.Status = x.client.unary("/etcdserverpb.Auth/Authenticate", Raw(data: w.buf), options("", self.timeout.min(5.0)))
+            self.leave(x, if let err(s) = r { s.code == grpc.UNAVAILABLE || s.code == grpc.DEADLINE_EXCEEDED } else { false })
+            var token = ""
+            when r {
+                ok(a) -> {
+                    for y in wire.parts(a.data)? {
+                        if y.field == 2 { token = net.text(y.data) ?? "" }
+                    }
+                }
+                // a cluster that asks nobody who they are
+                err(s) -> if !s.msg.contains("authentication is not enabled") {
+                    return err(errors.fromStatus(s))
+                }
+            }
+            p = token
+            token
+        }
+    }
+
+    /// Forgets a pass that was refused.
+    internal fun forget(token: String) {
+        self.pass.with { inout p ->
+            if p == token {
+                p = nil
+            }
+        }
+    }
+
+    /// Runs a call until it is done, or the time is up. What may be done already is run again only where that does no harm.
+    ///
+    /// @param total seconds for all
+    /// @param each seconds for one try of what may be repeated
+    fun run[T](repeats: Bool, total: Double, each: Double, f: (grpc.Client, grpc.CallOptions) fails grpc.Status -> T) fails EtcdError -> T {
+        var chance = Rng()
+        let end = clock.seconds() + total
+        var tried = 0
+        var isRenewed = false
+        loop {
+            let rest = (end - clock.seconds()).max(0.05)
+            var why = EtcdError.answer("")
+            when self.token() {
+                err(e) -> {
+                    if !e.isAway() {
+                        return err(e)
+                    }
+                    why = e
+                }
+                ok(t) -> when self.join() {
+                    err(e) -> {
+                        if !e.isAway() {
+                            return err(e)
+                        }
+                        why = e
+                    }
+                    ok(x) -> when f(x.client, options(t, if repeats { rest.min(each) } else { rest })) {
+                        ok(v) -> {
+                            self.leave(x, false)
+                            return v
+                        }
+                        err(s) -> {
+                            self.leave(x, s.code == grpc.UNAVAILABLE || s.code == grpc.DEADLINE_EXCEEDED)
+                            why = errors.fromStatus(s)
+                            when fate(s) {
+                                .undone -> {}
+                                .stale -> {
+                                    if isRenewed {
+                                        return err(why)
+                                    }
+                                    isRenewed = true
+                                    self.forget(t)
+                                    continue
+                                }
+                                .unclear -> if !repeats {
+                                    return err(.unknown(s.msg))
+                                }
+                                .final -> return err(why)
+                            }
+                        }
+                    }
+                }
+            }
+            tried += 1
+            // the first time after a connection that was closed while nobody used it: at once
+            let pause = if tried == 1 { 0.0 } else { (0.02 * Double(1 << tried.min(6))) * (0.5 + chance.next()) }
+            if clock.seconds() + pause >= end {
+                return err(why)
+            }
+            time.sleep(pause)
+        }
+    }
+
+    /// A call with one answer.
+    ///
+    /// @param method `KV/Range`
+    /// @param repeats whether it does no harm twice
+    internal fun call(method: String, request: [UInt8], repeats: Bool) fails EtcdError -> [UInt8] {
+        let r: Raw = self.run(repeats, self.timeout, self.timeout) { c, o -> c.unary("/etcdserverpb.{method}", Raw(data: request), o) }?
+        r.data
+    }
+
+    /// One question and one answer on a call that could have many.
+    internal fun exchange(method: String, request: [UInt8], total: Double, each: Double) fails EtcdError -> [UInt8] {
+        self.run(true, total, each) { c, o ->
+            let s: grpc.BidiStream[Raw, Raw] = c.bidiStream("/etcdserverpb.{method}", o)?
+            s.send(Raw(data: request))?
+            s.closeSend()
+            let a = s.next()? ?? return err(grpc.status(grpc.UNAVAILABLE, "no answer"))
+            // (the end of the call)
+            let _ = s.next()
+            a.data
+        }
+    }
+
+    internal fun close() {
+        let x = self.line.with { inout l ->
+            self.isClosed.store(true)
+            let x = l
+            l = nil
+            x
+        }
+        if let x = x {
+            x.isLost.store(true)
+            x.client.close()
+        }
+    }
+}
+
+/// @param timeout in seconds; -1 without an end
+internal fun options(token: String, timeout: Double) -> grpc.CallOptions {
+    // a server that has lost the others says so, instead of making us wait
+    var m = [("hasleader", "true")]
+    if !token.isEmpty {
+        m.append(("token", token))
+    }
+    grpc.CallOptions(timeout: timeout, metadata: m)
+}
+
+internal fun make(servers: [String], tls: tls.Config, user: String, password: String, timeout: Double) -> Access {
+    var chance = Rng()
+    Access(servers: servers, tls: tls, user: user, password: password, timeout: timeout, turn: Atomic(chance.nextInt(0, servers.count)))
+}
