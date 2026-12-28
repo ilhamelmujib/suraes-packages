@@ -1,7 +1,7 @@
 <h1 align="center">Suraes + Hugging Face Hub</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.2.3" src="https://img.shields.io/badge/hf-v0.2.3-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.3" src="https://img.shields.io/badge/hf-v0.2.3-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="cache" src="https://img.shields.io/badge/cache-shared%20with%20huggingface__hub-0e1512?style=flat-square">

@@ -1,12 +1,12 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=11">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=11" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=12">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=12" width="100%">
 </picture>
 </p>
 
 <p align="center">
-  <img alt="written in pure Suraes" src="https://img.shields.io/badge/written%20in-pure%20suraes-c9a45c?style=flat-square">
+  <img alt="written in pure Suraes" src="https://img.shields.io/badge/written%20in-pure%20suraes-9fbab4?style=flat-square">
   <img alt="no C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS 1.3" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
   <a href="LICENSE"><img alt="license Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -23,7 +23,7 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-postgres.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-postgres.svg?v=4" width="48" align="left" alt="">
       <h3><a href="postgres/">postgres</a></h3>
       PostgreSQL: rows into your structs, transactions, migrations, pools, pipelines,
       COPY, LISTEN/NOTIFY, TLS 1.3 with SCRAM.
@@ -34,7 +34,7 @@
       <code>v0.5.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mysql.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mysql.svg?v=4" width="48" align="left" alt="">
       <h3><a href="mysql/">mysql</a></h3>
       MySQL: prepared statements, rows into your structs, transactions, migrations, pools,
       pipelines, LOAD DATA, TLS 1.2/1.3, caching_sha2 and native logins, unix sockets.
@@ -47,7 +47,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-redis.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-redis.svg?v=4" width="48" align="left" alt="">
       <h3><a href="redis/">redis</a></h3>
       Redis: every data type, pools, pipelines, transactions, publish/subscribe, Lua
       scripts, scans, TLS and unix sockets.
@@ -72,7 +72,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mcp.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mcp.svg?v=4" width="48" align="left" alt="">
       <h3><a href="mcp/">mcp</a></h3>
       The Model Context Protocol: a server (stdio and HTTP) and a client, for both eras
       of the protocol, tools, resources, prompts, progress, cancellation.
@@ -83,7 +83,7 @@
       <code>v0.3.1</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-web.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-web.svg?v=4" width="48" align="left" alt="">
       <h3><a href="web/">web</a></h3>
       A web framework: routes with parameters, middleware, JSON into your structs, forms and
       uploads, cookies, static files and server-sent events, on its own HTTP/1.1 server.
@@ -96,7 +96,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-websocket.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-websocket.svg?v=4" width="48" align="left" alt="">
       <h3><a href="websocket/">websocket</a></h3>
       WebSocket (RFC 6455): a client for <code>ws://</code> and <code>wss://</code>, and the server
       side on its own or behind <a href="web/">web</a>; pings, fragments, the close handshake,
@@ -107,7 +107,7 @@
       <code>v0.2.2</code> · <a href="websocket/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=4" width="48" align="left" alt="">
       <h3><a href="mongodb/">mongodb</a></h3>
       MongoDB: BSON, typed documents, cursors, bulk writes, aggregation, indexes, sessions and
       transactions, retryable writes, pools, SCRAM logins, TLS.
@@ -121,7 +121,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-yaml.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-yaml.svg?v=4" width="48" align="left" alt="">
       <h3><a href="yaml/">yaml</a></h3>
       YAML 1.2: documents as values or as your <code>@derive(Json)</code> structs, every scalar
       style, anchors and aliases, tags, several documents in one text, and an emitter.
@@ -132,7 +132,7 @@
       <code>v0.1.0</code> · <a href="yaml/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=4" width="48" align="left" alt="">
       <h3><a href="nats/">nats</a></h3>
       NATS, with JetStream and key-value: wildcards, queue groups, headers; request/reply that knows when no one answers; JetStream streams, pull consumers, key-value buckets.
       <br><br>
@@ -143,7 +143,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mqtt.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mqtt.svg?v=4" width="48" align="left" alt="">
       <h3><a href="mqtt/">mqtt</a></h3>
       MQTT 3.1.1 and 5.0, over TCP, TLS and WebSocket: retained messages and last will; shared subscriptions, request/response, topic aliases; backoff on reconnect, and an offline buffer.
       <br><br>
@@ -152,7 +152,7 @@
       <code>v0.2.2</code> · <a href="mqtt/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=4" width="48" align="left" alt="">
       <h3><a href="amqp/">amqp</a></h3>
       RabbitMQ, AMQP 0-9-1, over TCP or TLS: publisher confirms and returned messages; consumers with prefetch and acknowledgements; exchanges, queues, bindings, transactions.
       <br><br>
@@ -163,7 +163,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grpc.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grpc.svg?v=4" width="48" align="left" alt="">
       <h3><a href="grpc/">grpc</a></h3>
       gRPC over HTTP/2, with code from <code>.proto</code> files: unary and streaming calls, deadlines, metadata; status codes and gzip, checked against grpc-go; HTTP/2 flow control and HPACK, no C library.
       <br><br>
@@ -172,7 +172,7 @@
       <code>v0.1.2</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=4" width="48" align="left" alt="">
       <h3><a href="s3/">s3</a></h3>
       AWS S3, MinIO, R2, B2, Ceph: objects, buckets, listings, conditional requests; multipart uploads and downloads in parallel parts; presigned URLs, retries, a keep-alive pool.
       <br><br>
@@ -183,7 +183,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-smtp.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-smtp.svg?v=4" width="48" align="left" alt="">
       <h3><a href="smtp/">smtp</a></h3>
       Any SMTP server, over STARTTLS or TLS: HTML, attachments, inline images, non-ASCII headers; PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 logins; pipelining, chunking, and a pool for many tasks.
       <br><br>
@@ -192,7 +192,7 @@
       <code>v0.2.2</code> · <a href="smtp/#benchmarks">benchmarks</a> · <a href="smtp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jwt.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jwt.svg?v=4" width="48" align="left" alt="">
       <h3><a href="jwt/">jwt</a></h3>
       JSON Web Tokens, HS, RS, PS256/384/512 and ES256/384: an allow-list of algorithms per verifier; <code>none</code> refused; <code>exp</code>, <code>nbf</code>, <code>iss</code>, <code>aud</code> and more checked by default; keys from PEM, DER and JWK; a JWKS client that caches.
       <br><br>
@@ -203,7 +203,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-image.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-image.svg?v=4" width="48" align="left" alt="">
       <h3><a href="image/">image</a></h3>
       Images, PNG, JPEG, GIF, BMP and PPM: every file of PngSuite read as libpng reads it; four resize filters, crops, flips, turns; <code>toTensor</code> for <code>std.ai</code>; limits for hostile files.
       <br><br>
@@ -212,7 +212,7 @@
       <code>v0.1.3</code> · <a href="image/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=4" width="48" align="left" alt="">
       <h3><a href="openai/">openai</a></h3>
       OpenAI and compatible servers (vLLM, llama.cpp, Ollama): streaming that can be cancelled; a tool-calling loop; <code>chatJson[T]</code> into your structs; retries that follow <code>Retry-After</code>, a keep-alive pool.
       <br><br>
@@ -223,7 +223,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-hf.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-hf.svg?v=4" width="48" align="left" alt="">
       <h3><a href="hf/">hf</a></h3>
       The Hugging Face Hub, in Python’s own cache: resumable downloads, parallel parts for big files; SHA-256 checks of every large file; snapshots with allow and ignore patterns.
       <br><br>
@@ -232,7 +232,7 @@
       <code>v0.2.2</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=4" width="48" align="left" alt="">
       <h3><a href="kafka/">kafka</a></h3>
       Apache Kafka: a batching producer with acks, idempotence and gzip/snappy/lz4; consumers alone or in a group with commits; topic admin; TLS, SASL PLAIN and SCRAM.
       <br><br>
@@ -243,7 +243,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-oauth.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-oauth.svg?v=4" width="48" align="left" alt="">
       <h3><a href="oauth/">oauth</a></h3>
       OAuth 2.0 and OpenID Connect clients: the code flow with PKCE, client credentials, refresh tokens that renew once however many tasks ask, the device flow, revocation and introspection; discovery, a key cache that follows rotation, and ID token validation.
       <br><br>
@@ -252,7 +252,7 @@
       <code>v0.1.0</code> · <a href="oauth/#benchmarks">benchmarks</a> · <a href="oauth/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-otel.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-otel.svg?v=4" width="48" align="left" alt="">
       <h3><a href="otel/">otel</a></h3>
       OpenTelemetry: traces and metrics, W3C trace context, samplers, a batch processor that never blocks; OTLP over HTTP in protobuf with retries, Prometheus text, log correlation, and a server span per request.
       <br><br>
@@ -263,7 +263,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-clickhouse.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-clickhouse.svg?v=4" width="48" align="left" alt="">
       <h3><a href="clickhouse/">clickhouse</a></h3>
       ClickHouse over the native TCP protocol: columnar blocks in and out, every common type from <code>Int256</code> to nested <code>Map</code> and <code>Tuple</code>, LZ4 with CityHash checksums, query parameters, a pool for tasks, TLS.
       <br><br>
@@ -272,7 +272,7 @@
       <code>v0.1.0</code> · <a href="clickhouse/#benchmarks">benchmarks</a> · <a href="clickhouse/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-anthropic.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-anthropic.svg?v=4" width="48" align="left" alt="">
       <h3><a href="anthropic/">anthropic</a></h3>
       The Claude API: messages with streaming, tools and a tool loop, <code>messageJson[T]</code> into your structs, adaptive thinking, prompt caching, citations, server-side fallbacks; token counting, models and message batches; retries that follow <code>x-should-retry</code>.
       <br><br>
@@ -283,7 +283,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jobs.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jobs.svg?v=4" width="48" align="left" alt="">
       <h3><a href="jobs/">jobs</a></h3>
       Background jobs in PostgreSQL: retries with backoff, delays and priorities, unique jobs, periodic jobs with cron schedules, and jobs inserted inside your own transaction; LISTEN/NOTIFY wakes an idle runner at once.
       <br><br>
@@ -292,7 +292,7 @@
       <code>v0.1.0</code> · <a href="jobs/#benchmarks">benchmarks</a> · <a href="jobs/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pgvector.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pgvector.svg?v=4" width="48" align="left" alt="">
       <h3><a href="pgvector/">pgvector</a></h3>
       Vector search in PostgreSQL: vector, halfvec, sparsevec and bit types in pgvector's binary form, distance helpers, HNSW and IVFFlat indexes, binary COPY for bulk loads, and reciprocal rank fusion for hybrid search.
       <br><br>
@@ -303,7 +303,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cache.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cache.svg?v=4" width="48" align="left" alt="">
       <h3><a href="cache/">cache</a></h3>
       An in-memory cache with a size limit, shared by tasks: quick_cache's CLOCK-Pro policy over sharded tables, entries that expire, any key with a hash.
       <br><br>
@@ -312,7 +312,7 @@
       <code>v0.1.0</code> · <a href="cache/#benchmarks">benchmarks</a> · <a href="cache/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-templates.svg?v=3" width="48" align="left" alt="">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-templates.svg?v=4" width="48" align="left" alt="">
       <h3><a href="templates/">templates</a></h3>
       HTML templates compiled to Suraes functions: expressions checked by the compiler, HTML escaping, layouts, includes, loops with an empty case, and whitespace control.
       <br><br>
@@ -1067,7 +1067,7 @@ Apache 2.0.
 # oauth
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/oauth-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/oauth-v0.1.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="specs" src="https://img.shields.io/badge/RFC-6749%20%C2%B7%207636%20%C2%B7%208628%20%C2%B7%207009%20%C2%B7%207662-0e1512?style=flat-square">
@@ -1472,7 +1472,7 @@ they pass by doing nothing. They insert 29 column types and compare them with th
 # jobs
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/jobs-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/jobs-v0.1.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-PostgreSQL-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -1671,7 +1671,7 @@ drop and remake the tables.
 # cache
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/cache-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/cache-v0.1.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -1815,7 +1815,7 @@ cache is made with `stats=true`.
 # templates
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/templates-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/templates-v0.1.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -2057,7 +2057,7 @@ the template line.
 # pgvector
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/pgvector-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/pgvector-v0.1.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-PostgreSQL%20%2B%20pgvector-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -2214,7 +2214,7 @@ tables of their own).
 # anthropic
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/anthropic-v0.1.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/anthropic-v0.1.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3%20%C2%B7%201.2-0e1512?style=flat-square">

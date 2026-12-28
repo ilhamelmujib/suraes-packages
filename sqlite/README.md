@@ -1,12 +1,12 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-dark.svg?v=4">
-  <img alt="Suraes + SQLite" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-dark.svg?v=5">
+  <img alt="Suraes + SQLite" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-sqlite-light.svg?v=5" width="100%">
 </picture>
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.5.0" src="https://img.shields.io/badge/sqlite-v0.5.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.5.0" src="https://img.shields.io/badge/sqlite-v0.5.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/libsqlite3-loaded%20at%20run%20time-0e1512?style=flat-square">
   <img alt="no headers" src="https://img.shields.io/badge/sqlite3.h-not%20needed-0e1512?style=flat-square">
@@ -36,8 +36,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-dark.svg?v=6">
-  <img alt="pkg.sqlite against the fastest other client in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-light.svg?v=6" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-dark.svg?v=7">
+  <img alt="pkg.sqlite against the fastest other client in each workload, macOS" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-sqlite-light.svg?v=7" width="100%">
 </picture>
 </p>
 

@@ -1,7 +1,7 @@
 # jwt
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/jwt-v0.2.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/jwt-v0.2.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="algorithms" src="https://img.shields.io/badge/HS%20%C2%B7%20RS%20%C2%B7%20PS%20%C2%B7%20ES-256%2F384-0e1512?style=flat-square">

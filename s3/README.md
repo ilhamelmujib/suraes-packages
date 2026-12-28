@@ -1,7 +1,7 @@
 # s3
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.2.3" src="https://img.shields.io/badge/s3-v0.2.3-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.3" src="https://img.shields.io/badge/s3-v0.2.3-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3%20%C2%B7%201.2-0e1512?style=flat-square">

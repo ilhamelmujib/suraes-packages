@@ -1,7 +1,7 @@
 # oauth
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/oauth-v0.2.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/oauth-v0.2.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="specs" src="https://img.shields.io/badge/RFC-6749%20%C2%B7%207636%20%C2%B7%208628%20%C2%B7%207009%20%C2%B7%207662-0e1512?style=flat-square">

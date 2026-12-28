@@ -1,6 +1,6 @@
 """Makes the README artwork in this folder: banners, package icons, and benchmark charts,
 each in a light and a dark version (`<picture>` in the READMEs picks one). The look
-follows the Suraes website: ink, a brass glow, a fading dot grid, large type.
+follows the Suraes website: ink, a mist glow, a fading dot grid, large type.
 
     python3 assets/make_assets.py
 
@@ -14,12 +14,11 @@ import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-INK, PAPER, BRASS, DARK_BRASS = "#0e1512", "#f2f3ee", "#c9a45c", "#9a7426"
+INK, PAPER, MIST, DARK_MIST = "#0b0d0f", "#f4f5f5", "#9fbab4", "#4f6b65"
 FONT = "'Avenir Next', Avenir, 'Segoe UI', Inter, -apple-system, Helvetica, Arial, sans-serif"
 MONO = "'SF Mono', ui-monospace, Menlo, Consolas, monospace"
 
-MARK_S = "M69 33.5V31A19 19 0 1 0 50 50A20.5 20.5 0 1 1 29.5 70.5V68.0"
-MARK_B = "M15 31H46M54 70.5H86.5"
+MARK = "M59 30A20 20 0 1 0 39 50H61A20 20 0 1 1 41 70"
 
 # brand colour on light, brand colour on dark, path (None: read from <name>-icon.path)
 BRANDS = {
@@ -27,20 +26,20 @@ BRANDS = {
     "redis": ("#FF4438", "#ff6a5f", None),
     "mysql": ("#4479A1", "#6fa3c7", None),
     "mongodb": ("#47A248", "#5cbf5d", None),
-    "kafka": ("#231F20", "#f2f3ee", None),
+    "kafka": ("#231F20", "#f4f5f5", None),
     "amqp": ("#FF6600", "#ff7f2a", None),
     "nats": ("#27AAE1", "#4dbdeb", None),
     "mqtt": ("#660066", "#c07ac0", None),
     "clickhouse": ("#161616", "#FFCC01", None),
-    "openai": ("#101010", "#f2f3ee", None),
-    "anthropic": ("#191919", "#f2f3ee", None),
+    "openai": ("#101010", "#f4f5f5", None),
+    "anthropic": ("#191919", "#f4f5f5", None),
     "hf": ("#FF9D00", "#FFD21E", None),
-    "mcp": ("#101010", "#f2f3ee", None),
+    "mcp": ("#101010", "#f4f5f5", None),
     "otel": ("#425CC7", "#8397ea", None),
     "s3": ("#569A31", "#74bd4d", None),
-    "jwt": ("#101010", "#f2f3ee", None),
+    "jwt": ("#101010", "#f4f5f5", None),
     "yaml": ("#CB171E", "#ee5359", None),
-    "markdown": ("#101010", "#f2f3ee", None),
+    "markdown": ("#101010", "#f4f5f5", None),
     "grpc": ("#244C5A", "#74cbca", None),
     "elasticsearch": ("#005571", "#2fb6c4", None),
     "sqlserver": ("#CC2927", "#ee5a55", None),
@@ -72,7 +71,7 @@ BRANDS = {
 }
 
 # (the strokes of drawn icons, on light and on dark)
-STROKES = {DARK_BRASS: BRASS, "#2f7a55": "#63b98c", "#24544a": "#74b8a8", "#8a4b2a": "#d9966e"}
+STROKES = {DARK_MIST: MIST, "#2f7a55": "#63b98c", "#24544a": "#74b8a8", "#8a4b2a": "#d9966e"}
 
 # the version each package's banner shows
 VERSIONS = {"postgres": "0.2.0", "redis": "0.2.0", "mysql": "0.2.0"}
@@ -85,14 +84,14 @@ def brand_path(name):
 
 def theme(dark):
     if dark:
-        return dict(dark=True, bg="#0e1512", line="#233029", ink=PAPER, soft="#c6ccc5",
-                    muted="#8b958e", s=BRASS, b=BRASS, accent=BRASS, accent2="#e2c27f",
-                    other="#34423b", dot=BRASS, dot_op=0.35, glow_op=0.30,
-                    tile="#ffffff", tile_op=0.035, tile_line=BRASS, tile_line_op=0.28)
-    return dict(dark=False, bg="#fbfaf6", line="#e4e1d6", ink=INK, soft="#2e3833",
-                muted="#6b736d", s=INK, b=DARK_BRASS, accent=DARK_BRASS, accent2="#c9a45c",
-                other="#dedbd0", dot=DARK_BRASS, dot_op=0.30, glow_op=0.22,
-                tile="#ffffff", tile_op=0.9, tile_line=DARK_BRASS, tile_line_op=0.22)
+        return dict(dark=True, bg="#0b0d0f", line="#23282c", ink=PAPER, soft="#c6cacd",
+                    muted="#8d9399", s=PAPER, accent=MIST, accent2="#cddbd8",
+                    other="#353b41", dot=MIST, dot_op=0.22, glow_op=0.08,
+                    tile="#ffffff", tile_op=0.035, tile_line=MIST, tile_line_op=0.28)
+    return dict(dark=False, bg="#fafbfb", line="#dfe2e4", ink=INK, soft="#2f353a",
+                muted="#656b71", s=INK, accent=DARK_MIST, accent2="#9fbab4",
+                other="#d5d9dc", dot=DARK_MIST, dot_op=0.22, glow_op=0.08,
+                tile="#ffffff", tile_op=0.9, tile_line=DARK_MIST, tile_line_op=0.22)
 
 
 def esc(s):
@@ -105,10 +104,9 @@ def write(name, svg):
 
 
 def mark(x, y, h, t):
-    w = h * 78 / 91
-    return (f'<svg x="{x}" y="{y}" width="{w:.1f}" height="{h}" viewBox="12 6 78 91">'
-            f'<g fill="none"><path stroke="{t["s"]}" stroke-width="6" d="{MARK_S}"/>'
-            f'<path stroke="{t["b"]}" stroke-width="4" d="{MARK_B}"/></g></svg>')
+    w = h * 78 / 96
+    return (f'<svg x="{x}" y="{y}" width="{w:.1f}" height="{h}" viewBox="11 2 78 96">'
+            f'<path fill="none" stroke="{t["s"]}" stroke-width="14.2" d="{MARK}"/></svg>')
 
 
 def brand(name, x, y, size, t):
@@ -123,19 +121,19 @@ def brand(name, x, y, size, t):
 
 
 def backdrop(W, H, t, glow_x, glow_y, glow_r):
-    """The card: ink (or paper), a brass glow, and a dot grid that fades out from it."""
+    """The card: ink (or paper), a mist glow, and a dot grid that fades out from it."""
     return [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}">',
         '<defs>',
         f'<radialGradient id="glow" cx="{glow_x}" cy="{glow_y}" r="{glow_r}" gradientUnits="userSpaceOnUse">'
-        f'<stop offset="0" stop-color="{BRASS}" stop-opacity="{t["glow_op"]}"/>'
-        f'<stop offset="1" stop-color="{BRASS}" stop-opacity="0"/></radialGradient>',
+        f'<stop offset="0" stop-color="{MIST}" stop-opacity="{t["glow_op"]}"/>'
+        f'<stop offset="1" stop-color="{MIST}" stop-opacity="0"/></radialGradient>',
         f'<radialGradient id="fade" cx="{glow_x}" cy="{glow_y}" r="{glow_r * 1.2}" gradientUnits="userSpaceOnUse">'
         f'<stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>',
         f'<mask id="dots"><rect width="{W}" height="{H}" fill="url(#fade)"/></mask>',
         f'<pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">'
         f'<circle cx="11" cy="11" r="1.1" fill="{t["dot"]}" fill-opacity="{t["dot_op"]}"/></pattern>',
-        f'<linearGradient id="brass" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="{t["accent2"]}"/>'
+        f'<linearGradient id="mist" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="{t["accent2"]}"/>'
         f'<stop offset="1" stop-color="{t["accent"]}"/></linearGradient>',
         f'<linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{t["tile_line"]}" stop-opacity="{t["tile_line_op"] * 1.6:.2f}"/>'
         f'<stop offset="1" stop-color="{t["tile_line"]}" stop-opacity="{t["tile_line_op"] * 0.4:.2f}"/></linearGradient>',
@@ -164,7 +162,7 @@ def eyebrow(x, y, text, t, anchor="start"):
 def headline(x, y, lines, t, size=66):
     out = []
     for i, line in enumerate(lines):
-        fill = "url(#brass)" if i == len(lines) - 1 else t["ink"]
+        fill = t["ink"]
         out.append(f'<text x="{x}" y="{y}" font-family="{FONT}" font-size="{size}" font-weight="500" letter-spacing="-1.6" '
                    f'fill="{fill}">{esc(line)}</text>')
         y += size * 1.15
@@ -301,7 +299,7 @@ def examples_banner(dark):
 def icon(pkg):
     t = theme(False)
     out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">',
-           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fbfaf6" stroke="#e4e1d6"/>', brand(pkg, 14, 14, 36, t), '</svg>']
+           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fafbfb" stroke="#dfe2e4"/>', brand(pkg, 14, 14, 36, t), '</svg>']
     write(f"icon-{pkg}.svg", "\n".join(out))
 
 
@@ -322,8 +320,8 @@ def chart(pkg, eyebrow_text, title, note, rows, dark):
     out = backdrop(W, H, t, W - 140, 30, 700)
     out.append(eyebrow(64, 74, eyebrow_text, t))
     out.append(f'<text x="62" y="132" font-family="{FONT}" font-size="46" font-weight="500" letter-spacing="-1.2" fill="{t["ink"]}">'
-               f'{esc(title[0])}<tspan fill="url(#brass)">{esc(title[1])}</tspan>{esc(title[2])}</text>')
-    out.append(f'<rect x="64" y="160" width="24" height="7" rx="3.5" fill="url(#brass)"/>')
+               f'{esc(title[0])}<tspan fill="{t["ink"]}">{esc(title[1])}</tspan>{esc(title[2])}</text>')
+    out.append(f'<rect x="64" y="160" width="24" height="7" rx="3.5" fill="url(#mist)"/>')
     out.append(f'<text x="98" y="168" font-family="{FONT}" font-size="16" fill="{t["soft"]}">Suraes</text>')
     out.append(f'<rect x="172" y="160" width="24" height="7" rx="3.5" fill="{t["other"]}"/>')
     out.append(f'<text x="206" y="168" font-family="{FONT}" font-size="16" fill="{t["soft"]}">the fastest client of C, Rust, Go, JavaScript, Python</text>')
@@ -337,7 +335,7 @@ def chart(pkg, eyebrow_text, title, note, rows, dark):
         out.append(f'<line x1="64" y1="{y + row_h - 8}" x2="{W - 64}" y2="{y + row_h - 8}" stroke="{t["line"]}"/>')
         out.append(f'<text x="64" y="{y + 36}" font-family="{FONT}" font-size="21" fill="{t["ink"]}">{esc(work)}</text>')
         b1, b2 = y + 15, y + 35
-        out.append(f'<rect x="{bar_x}" y="{b1}" width="{ms * scale:.1f}" height="8" rx="4" fill="url(#brass)"/>')
+        out.append(f'<rect x="{bar_x}" y="{b1}" width="{ms * scale:.1f}" height="8" rx="4" fill="url(#mist)"/>')
         out.append(f'<text x="{bar_x + ms * scale + 12:.1f}" y="{b1 + 8}" font-family="{FONT}" font-size="15" font-weight="600" fill="{t["ink"]}">{fmt(ms)}</text>')
         out.append(f'<rect x="{bar_x}" y="{b2}" width="{best_ms * scale:.1f}" height="8" rx="4" fill="{t["other"]}"/>')
         out.append(f'<text x="{bar_x + best_ms * scale + 12:.1f}" y="{b2 + 8}" font-family="{FONT}" font-size="15" fill="{t["muted"]}">'

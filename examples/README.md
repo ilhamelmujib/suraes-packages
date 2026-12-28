@@ -1,12 +1,12 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-dark.svg?v=3">
-  <img alt="Suraes examples: real projects, built with Suraes" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-light.svg?v=3" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-dark.svg?v=4">
+  <img alt="Suraes examples: real projects, built with Suraes" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-light.svg?v=4" width="100%">
 </picture>
 </p>
 
 <p align="center">
-  <img alt="projects" src="https://img.shields.io/badge/projects-11-c9a45c?style=flat-square">
+  <img alt="projects" src="https://img.shields.io/badge/projects-11-9fbab4?style=flat-square">
   <img alt="recipes" src="https://img.shields.io/badge/recipes-60-0e1512?style=flat-square">
   <img alt="checked by CI" src="https://img.shields.io/badge/checked%20by-CI-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>

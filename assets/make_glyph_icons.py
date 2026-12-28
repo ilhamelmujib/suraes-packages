@@ -52,7 +52,7 @@ def glyph(pkg, x, y, size, t):
 def icon(pkg):
     t = m.theme(False)
     out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">',
-           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fbfaf6" stroke="#e4e1d6"/>',
+           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fafbfb" stroke="#dfe2e4"/>',
            glyph(pkg, 14, 14, 36, t), '</svg>']
     m.write(f"icon-{pkg}.svg", "\n".join(out))
 

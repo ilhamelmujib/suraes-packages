@@ -1,12 +1,12 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-dark.svg?v=4">
-  <img alt="Suraes + MySQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-dark.svg?v=5">
+  <img alt="Suraes + MySQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-mysql-light.svg?v=5" width="100%">
 </picture>
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.5.1" src="https://img.shields.io/badge/mysql-v0.5.1-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.5.1" src="https://img.shields.io/badge/mysql-v0.5.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.2%20%2B%201.3-0e1512?style=flat-square">
@@ -34,8 +34,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-dark.svg?v=4">
-  <img alt="pkg.mysql against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-dark.svg?v=5">
+  <img alt="pkg.mysql against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-mysql-light.svg?v=5" width="100%">
 </picture>
 </p>
 

@@ -57,7 +57,7 @@ def banner(dark):
 def icon():
     t = m.theme(False)
     out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">',
-           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fbfaf6" stroke="#e4e1d6"/>', glyph(14, 14, 36, t), '</svg>']
+           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fafbfb" stroke="#dfe2e4"/>', glyph(14, 14, 36, t), '</svg>']
     m.write("icon-mcp.svg", "\n".join(out))
 
 
@@ -70,8 +70,8 @@ def chart(rows, dark):
     out = m.backdrop(W, H, t, W - 140, 30, 700)
     out.append(m.eyebrow(64, 74, "benchmark · macOS · median of 5 · modern revision", t))
     out.append(f'<text x="62" y="132" font-family="{m.FONT}" font-size="46" font-weight="500" letter-spacing="-1.2" fill="{t["ink"]}">'
-               f'<tspan fill="url(#brass)">More calls a second</tspan> than every official SDK</text>')
-    out.append(f'<rect x="64" y="160" width="24" height="7" rx="3.5" fill="url(#brass)"/>')
+               f'<tspan fill="url(#mist)">More calls a second</tspan> than every official SDK</text>')
+    out.append(f'<rect x="64" y="160" width="24" height="7" rx="3.5" fill="url(#mist)"/>')
     out.append(f'<text x="98" y="168" font-family="{m.FONT}" font-size="16" fill="{t["soft"]}">Suraes</text>')
     out.append(f'<rect x="172" y="160" width="24" height="7" rx="3.5" fill="{t["other"]}"/>')
     out.append(f'<text x="206" y="168" font-family="{m.FONT}" font-size="16" fill="{t["soft"]}">the fastest official SDK (Rust, Go, TypeScript, Python)</text>')
@@ -85,7 +85,7 @@ def chart(rows, dark):
         out.append(f'<line x1="64" y1="{y + row_h - 8}" x2="{W - 64}" y2="{y + row_h - 8}" stroke="{t["line"]}"/>')
         out.append(f'<text x="64" y="{y + 36}" font-family="{m.FONT}" font-size="21" fill="{t["ink"]}">{m.esc(work)}</text>')
         b1, b2 = y + 15, y + 35
-        out.append(f'<rect x="{bar_x}" y="{b1}" width="{ours * scale:.1f}" height="8" rx="4" fill="url(#brass)"/>')
+        out.append(f'<rect x="{bar_x}" y="{b1}" width="{ours * scale:.1f}" height="8" rx="4" fill="url(#mist)"/>')
         out.append(f'<text x="{bar_x + ours * scale + 12:.1f}" y="{b1 + 8}" font-family="{m.FONT}" font-size="15" font-weight="600" fill="{t["ink"]}">{ours:,.0f}</text>')
         out.append(f'<rect x="{bar_x}" y="{b2}" width="{best * scale:.1f}" height="8" rx="4" fill="{t["other"]}"/>')
         out.append(f'<text x="{bar_x + best * scale + 12:.1f}" y="{b2 + 8}" font-family="{m.FONT}" font-size="15" fill="{t["muted"]}">{best:,.0f} · {m.esc(best_name)}</text>')

@@ -1,12 +1,12 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-dark.svg?v=4">
-  <img alt="Suraes + PostgreSQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-dark.svg?v=5">
+  <img alt="Suraes + PostgreSQL" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-postgres-light.svg?v=5" width="100%">
 </picture>
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.6.0" src="https://img.shields.io/badge/postgres-v0.6.0-c9a45c?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.6.0" src="https://img.shields.io/badge/postgres-v0.6.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3-0e1512?style=flat-square">
@@ -33,8 +33,8 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-dark.svg?v=4">
-  <img alt="pkg.postgres against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-dark.svg?v=5">
+  <img alt="pkg.postgres against the fastest other client in each workload, Linux" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/bench-postgres-light.svg?v=5" width="100%">
 </picture>
 </p>
 
