@@ -1,0 +1,184 @@
+//! The browser.
+
+import std.env
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.process
+import std.task.{Atomic, Mutex}
+import pkg.websocket as ws
+import errors.{ChromeError}
+import page
+import page.{Board, Page}
+import wire.{Wire}
+
+/// Where Chrome is on a computer, and browsers that are Chrome inside.
+const PLACES = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+]
+const NAMES = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "chrome", "chrome-headless-shell", "microsoft-edge"]
+
+/// What it is started with: nothing that asks, fetches, or falls asleep by itself.
+const FLAGS = [
+    "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-breakpad", "--disable-client-side-phishing-detection", "--disable-component-update",
+    "--disable-default-apps", "--disable-extensions", "--disable-hang-monitor", "--disable-ipc-flooding-protection", "--disable-popup-blocking", "--disable-prompt-on-repost",
+    "--disable-search-engine-choice-screen", "--disable-sync", "--metrics-recording-only", "--password-store=basic", "--use-mock-keychain", "--force-color-profile=srgb", "--export-tagged-pdf",
+    "--disable-features=Translate,MediaRouter,OptimizationHints,DialMediaRouteProvider,AcceptCHFrame,HttpsUpgrades",
+]
+
+/// Starts Chrome with a folder of its own, which is gone afterwards. Its line is two pipes, and no port that others could use; when the pipes end, it ends.
+const SCRIPT = "D=\"$SURAES_CHROME_DIR\"; if [ -z \"$D\" ]; then D=$(mktemp -d \"$\{TMPDIR:-/tmp}}/suraes-chrome.XXXXXXXX\") || exit 1; T=\"$D\"; fi; trap : INT TERM HUP; \"$0\" \"--user-data-dir=$D\" \"$@\" 3<&0 4>&1 </dev/null >/dev/null; C=$?; if [ -n \"$T\" ]; then rm -rf \"$T\"; fi; exit $C"
+
+/// A browser. Its pages can be used by different tasks at the same time.
+public class Browser {
+    let wire: Wire
+    let board: Board
+    let limit: Double
+    let size: (Int, Int)?
+    let isOurs: Bool
+    /// What it says it is: `HeadlessChrome/156.0.8078.4`.
+    public let version: String
+
+    /// A new page.
+    ///
+    /// @param isApart with cookies and logins of its own, as a private window has them. Without it, it shares those of the browser
+    public fun page(isApart: Bool = false) fails ChromeError -> Page {
+        var context = ""
+        if isApart {
+            context = (self.wire.ask("", "Target.createBrowserContext", "\{\"disposeOnDetach\":true}}")?).get("browserContextId")?.asStr() ?? ""
+        }
+        let v = self.wire.ask("", "Target.createTarget", "\{\"url\":\"about:blank\"{if !context.isEmpty { ",\"browserContextId\":\"{context}\"" }}}}")?
+        page.attach(self.wire, self.board, v.get("targetId")?.asStr() ?? "", context, self.limit, self.size)
+    }
+
+    /// A new page with this address, loaded.
+    public fun open(address: String, isApart: Bool = false) fails ChromeError -> Page {
+        let p = self.page(isApart)?
+        if let err(e) = p.open(address) {
+            p.close()
+            return err(e)
+        }
+        p
+    }
+
+    /// Whether it still runs.
+    public fun isOpen() -> Bool = self.wire.isOpen()
+
+    /// Ends it. One that was there before is left alone. It ends too when your program does, however that happens.
+    public fun close() {
+        if self.isOurs {
+            self.wire.close()
+        } else {
+            self.wire.leave()
+        }
+    }
+}
+
+/// Starts a Chrome that nobody sees, with nothing of the one that you use.
+///
+/// @param isShown with a window
+/// @param size of the pages, in points
+/// @param timeout the most seconds that anything may take: a page to load, a button to be there
+/// @param path of Chrome. Without it, `CHROME_PATH`, or where it usually is
+/// @param profile a folder that keeps cookies and logins for the next time. Only one browser at a time can use it
+/// @param flags others for Chrome
+/// @param hasSandbox false only where Chrome cannot have one, such as in a container as root, and for pages that you trust
+public fun launch(isShown: Bool = false, size: (Int, Int) = (1280, 800), timeout: Double = 30.0, path: String = "", profile: String = "", flags: [String] = [], hasSandbox: Bool = true) fails ChromeError -> Browser {
+    let program = if path.isEmpty { env.var("CHROME_PATH") ?? found()? } else { path }
+    if !fs.exists(program) {
+        return err(.start("there is no {program}"))
+    }
+    var args = [program] + FLAGS
+    if isShown {
+        args.append("--window-size={size.0},{size.1 + 90}")
+    } else {
+        args.addAll(["--headless", "--hide-scrollbars", "--mute-audio", "--window-size={size.0},{size.1}"])
+    }
+    if !hasSandbox {
+        args.append("--no-sandbox")
+    }
+    args.addAll(flags)
+    args.append("about:blank")
+    if !profile.isEmpty && !fs.exists(profile) {
+        fs.mkdir(profile).mapErr { e -> ChromeError.start("{profile}: {e.message()}") }?
+    }
+    let p = process.start("/bin/sh", ["-c", SCRIPT] + args, env: ["SURAES_CHROME_DIR": profile]).mapErr { e -> ChromeError.start(e.message()) }?
+    let w = Wire(way: .pipe(p))
+    when begun(w, timeout, if isShown { nil } else { size }, true) {
+        ok(b) -> b
+        err(e) -> {
+            let said = w.words()
+            w.close()
+            let hint = if said.contains("sandbox") { " (in a container as root: hasSandbox: false)" } else { "" }
+            err(.start("{program} did not start{hint}: {if said.isEmpty { e.message() } else { said }}"))
+        }
+    }
+}
+
+/// Works with a Chrome that somebody else started with `--remote-debugging-port`, such as one in a container.
+///
+/// @param address `http://localhost:9222`, or the one with `ws://` that it says itself. Whoever reaches it can do everything with that browser
+public fun connect(address: String, timeout: Double = 30.0) fails ChromeError -> Browser {
+    var to = address
+    if !address.startsWith("ws") {
+        // (Chrome answers only to a name that is a number or localhost)
+        let c = http.Client(timeout: timeout)
+        let r = c.send("GET", "{address.removeSuffix("/")}/json/version").mapErr { e -> ChromeError.start("{address}: {e.message()}") }?
+        let v = js.decode[js.Value](r.text().ok() ?? "").ok() ?? js.Value.null
+        to = v.get("webSocketDebuggerUrl")?.asStr() ?? return err(.start("{address} is no Chrome"))
+    }
+    let s = ws.connect(to, timeout: timeout, maxMessage: 1 << 30).mapErr { e -> ChromeError.start("{address}: {e.message()}") }?
+    begun(Wire(way: .socket(s)), timeout, nil, false)
+}
+
+fun begun(w: Wire, timeout: Double, size: (Int, Int)?, isOurs: Bool) fails ChromeError -> Browser {
+    let board = Board()
+    w.listen("", { name, v ->
+        if name == "Target.targetCreated" {
+            let t = v.get("targetInfo")
+            if t?.get("type")?.asStr() == "page" {
+                if let by = t?.get("openerId")?.asStr() {
+                    board.opened.with { inout o -> o.append((t?.get("targetId")?.asStr() ?? "", by)) }
+                }
+            }
+        } else if name == "Target.detachedFromTarget" {
+            w.drop(v.get("sessionId")?.asStr() ?? "")
+        }
+    })
+    w.begin()
+    // (the first start on a computer takes long)
+    let v = w.ask("", "Browser.getVersion", timeout: timeout.max(60.0))?
+    w.ask("", "Target.setDiscoverTargets", "\{\"discover\":true}}")?
+    Browser(wire: w, board: board, limit: timeout, size: size, isOurs: isOurs, version: v.get("product")?.asStr() ?? "")
+}
+
+/// Where Chrome is: installed, or brought by Puppeteer or Playwright.
+fun found() fails ChromeError -> String {
+    for p in PLACES {
+        if fs.exists(p) {
+            return p
+        }
+    }
+    for dir in (env.var("PATH") ?? "").split(":") {
+        for n in NAMES {
+            if !dir.isEmpty && fs.exists("{dir}/{n}") {
+                return "{dir}/{n}"
+            }
+        }
+    }
+    let home = env.var("HOME") ?? ""
+    let inside = ["chrome-headless-shell-mac-arm64/chrome-headless-shell", "chrome-headless-shell-mac-x64/chrome-headless-shell", "chrome-headless-shell-linux64/chrome-headless-shell", "chrome-headless-shell-linux-arm64/chrome-headless-shell",
+        "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-linux64/chrome", "chrome-linux/chrome"]
+    for base in ["{home}/.cache/puppeteer/chrome", "{home}/.cache/puppeteer/chrome-headless-shell", "{home}/Library/Caches/ms-playwright", "{home}/.cache/ms-playwright"] {
+        for v in (fs.listDir(base).ok() ?? []).sorted().reversed() {
+            for i in inside {
+                if fs.exists("{base}/{v}/{i}") {
+                    return "{base}/{v}/{i}"
+                }
+            }
+        }
+    }
+    err(.start("Chrome is not here. Install it, or name it in CHROME_PATH; `npx @puppeteer/browsers install chrome@stable` gets one"))
+}

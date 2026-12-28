@@ -1,0 +1,867 @@
+//! Pages, and what is on them.
+
+import std.base64
+import std.fs
+import std.json as js
+import std.task.{Atomic, Mutex}
+import std.time
+import errors.{ChromeError}
+import keys
+import rows
+import script
+import wire.{Wire}
+
+/// A cookie.
+@derive(Json)
+public struct Cookie {
+    public name: String
+    public value: String
+    public domain: String
+    public path: String = "/"
+    /// When it ends, in seconds since 1970; -1 with the browser.
+    public expires: Double = -1.0
+    @json("httpOnly") public isHttpOnly: Bool = false
+    @json("secure") public isSecure: Bool = false
+    public sameSite: String?
+}
+
+/// What a page is told when it asks something with `alert`, `confirm` or `prompt`.
+public enum Reply {
+    /// "Cancel".
+    no
+    /// "OK".
+    yes
+    /// "OK", with a text for `prompt`.
+    text(String)
+}
+
+/// The size of a sheet of paper.
+public enum Paper {
+    a4, a3, a5, letter, legal
+
+    fun inches() -> (Double, Double) = when self {
+        .a4 -> (8.27, 11.69)
+        .a3 -> (11.69, 16.54)
+        .a5 -> (5.83, 8.27)
+        .letter -> (8.5, 11.0)
+        .legal -> (8.5, 14.0)
+    }
+}
+
+/// An answer that a page gets instead of the one from the net.
+struct Stand {
+    pattern: String
+    /// 0: none, as if the net were down
+    status: Int
+    type: String
+    body: String
+}
+
+struct State {
+    /// The document that is there, and how far it is.
+    loader: String = ""
+    marks: [String] = []
+    /// The world of our script in it.
+    world: Int?
+    /// Since when another document is on its way, and whether Chrome has begun to get it.
+    comingSince: Double?
+    isBegun: Bool = false
+    reply: Reply = .no
+    asked: [String] = []
+    errors: [String] = []
+    stands: [Stand] = []
+    dead: String = ""
+}
+
+/// Windows that pages opened: which, and by whom.
+internal class Board {
+    internal let opened: Mutex[[(String, String)]] = Mutex([])
+}
+
+/// A page of the browser, as a tab is one. Share it by tasks only when they do not act at the same time.
+public class Page {
+    let wire: Wire
+    let board: Board
+    let session: String
+    let target: String
+    /// The cookies it shares with others, or nothing for those of the browser.
+    let context: String
+    /// The most seconds that something may take.
+    let limit: Double
+    let state: Mutex[State]
+
+    // ---------- what happens ----------
+
+    fun hear(name: String, v: js.Value) {
+        let isOurs = v.get("frameId")?.asStr() == self.target
+        when name {
+            "Page.lifecycleEvent" -> {
+                if isOurs {
+                    let loader = v.get("loaderId")?.asStr() ?? ""
+                    let mark = v.get("name")?.asStr() ?? ""
+                    self.state.with { inout s ->
+                        if loader != s.loader && (mark == "init" || s.loader.isEmpty) {
+                            s.loader = loader
+                            s.marks = []
+                            s.world = nil
+                        }
+                        if loader == s.loader {
+                            s.marks.append(mark)
+                        }
+                    }
+                }
+            }
+            "Page.frameNavigated" -> {
+                if v.get("frame")?.get("id")?.asStr() == self.target {
+                    let loader = v.get("frame")?.get("loaderId")?.asStr() ?? ""
+                    self.state.with { inout s ->
+                        if loader != s.loader {
+                            s.loader = loader
+                            s.marks = []
+                        }
+                        s.world = nil
+                        s.comingSince = nil
+                    }
+                }
+            }
+            "Page.frameRequestedNavigation" -> {
+                if isOurs && v.get("disposition")?.asStr() == "currentTab" {
+                    self.state.with { inout s ->
+                        s.comingSince = time.now()
+                        s.isBegun = false
+                    }
+                }
+            }
+            "Page.frameStartedNavigating" -> {
+                if isOurs && !(v.get("navigationType")?.asStr() ?? "").contains("ameDocument") {
+                    self.state.with { inout s ->
+                        s.comingSince = time.now()
+                        s.isBegun = true
+                    }
+                }
+            }
+            "Page.frameStoppedLoading" -> {
+                if isOurs {
+                    self.state.with { inout s -> s.comingSince = nil }
+                }
+            }
+            "Runtime.executionContextsCleared" -> self.state.with { inout s -> s.world = nil }
+            "Page.javascriptDialogOpening" -> {
+                let kind = v.get("type")?.asStr() ?? ""
+                let r = self.state.with { inout s ->
+                    s.asked.append(v.get("message")?.asStr() ?? "")
+                    s.reply
+                }
+                let (isYes, text) = when r {
+                    // (leaving a page that would rather not be left is what was asked for)
+                    .no -> (kind == "beforeunload", "")
+                    .yes -> (true, v.get("defaultPrompt")?.asStr() ?? "")
+                    .text(t) -> (true, t)
+                }
+                self.wire.tell(self.session, "Page.handleJavaScriptDialog", "\{\"accept\":{isYes},\"promptText\":{js.encode(text)}}}")
+            }
+            "Runtime.exceptionThrown" -> self.note(thrown(v.get("exceptionDetails") ?? js.Value.null))
+            "Runtime.consoleAPICalled" -> {
+                if v.get("type")?.asStr() == "error" {
+                    self.note((v.get("args")?.asList() ?? []).map { a -> a.get("value")?.asStr() ?? a.get("description")?.asStr() ?? js.encode(a.get("value") ?? js.Value.null) }.toList().join(" "))
+                }
+            }
+            "Fetch.requestPaused" -> self.stand(v)
+            "Inspector.targetCrashed" -> {
+                self.state.with { inout s -> s.dead = "the page crashed" }
+                self.wire.drop(self.session)
+            }
+            "over" -> self.state.with { inout s ->
+                if s.dead.isEmpty {
+                    s.dead = "the page is closed"
+                }
+            }
+            _ -> {}
+        }
+    }
+
+    fun note(m: String) {
+        self.state.with { inout s ->
+            if s.errors.count < 1000 {
+                s.errors.append(m)
+            }
+        }
+    }
+
+    /// Answers a request in place of the net.
+    fun stand(v: js.Value) {
+        let id = js.encode(v.get("requestId")?.asStr() ?? "")
+        let url = v.get("request")?.get("url")?.asStr() ?? ""
+        let one: Stand? = self.state.with { s -> s.stands.filter { fits(it.pattern, url) }.toList().last }
+        let x = one else {
+            self.wire.tell(self.session, "Fetch.continueRequest", "\{\"requestId\":{id}}}")
+            return
+        }
+        if x.status == 0 {
+            self.wire.tell(self.session, "Fetch.failRequest", "\{\"requestId\":{id},\"errorReason\":\"BlockedByClient\"}}")
+        } else {
+            self.wire.tell(self.session, "Fetch.fulfillRequest", "\{\"requestId\":{id},\"responseCode\":{x.status},\"responseHeaders\":[\{\"name\":\"content-type\",\"value\":{js.encode(x.type)}}},\{\"name\":\"access-control-allow-origin\",\"value\":\"*\"}}],\"body\":\"{base64.encode(x.body.bytes())}\"}}")
+        }
+    }
+
+    // ---------- asking ----------
+
+    fun ask(method: String, params: String = "\{}}", timeout: Double = 0.0) fails ChromeError -> js.Value {
+        self.alive()?
+        self.wire.ask(self.session, method, params, if timeout > 0.0 { timeout } else { self.limit + 5.0 }).mapErr { e ->
+            let dead = self.state.with { s -> s.dead }
+            if !dead.isEmpty { .gone(dead) } else { e }
+        }
+    }
+
+    fun alive() fails ChromeError {
+        let dead = self.state.with { s -> s.dead }
+        if !dead.isEmpty {
+            return err(.gone(dead))
+        }
+    }
+
+    /// Runs a piece of our script; nil when the document went away meanwhile.
+    fun call(code: String) fails ChromeError -> js.Value? {
+        let known = self.state.with { s -> (s.loader, s.world) }
+        var world = known.1 ?? -1
+        if world < 0 {
+            let r = self.ask("Page.createIsolatedWorld", "\{\"frameId\":\"{self.target}\",\"worldName\":\"suraes\"}}")
+            let w: js.Value = when r {
+                ok(v) -> v
+                err(.refused(_)) -> return nil
+                err(e) -> return err(e)
+            }
+            world = w.get("executionContextId")?.asInt() ?? return nil
+            if self.run(script.SCRIPT, world)? == nil {
+                return nil
+            }
+            self.state.with { inout s ->
+                if s.loader == known.0 {
+                    s.world = world
+                }
+            }
+        }
+        self.run(code, world)
+    }
+
+    fun run(code: String, world: Int) fails ChromeError -> js.Value? {
+        when self.ask("Runtime.evaluate", "\{\"expression\":{js.encode(code)},\"contextId\":{world},\"awaitPromise\":true,\"returnByValue\":true}}") {
+            ok(v) -> {
+                if let e = v.get("exceptionDetails") {
+                    let m = thrown(e)
+                    if m.contains("is not a valid selector") {
+                        return err(.invalid(m.split("': ").last ?? m))
+                    }
+                    return err(.script(m))
+                }
+                v.get("result")?.get("value") ?? js.Value.null
+            }
+            // (the context is gone with its document)
+            err(.refused(_)) -> {
+                self.state.with { inout s ->
+                    if s.world == world {
+                        s.world = nil
+                    }
+                }
+                nil
+            }
+            err(e) -> err(e)
+        }
+    }
+
+    /// Runs a piece of our script in whatever document is there in the end.
+    fun surely(code: String) fails ChromeError -> js.Value {
+        let end = time.now() + self.limit
+        loop {
+            self.settle(end)?
+            if let v = self.call(code)? {
+                return v
+            }
+            if time.now() > end {
+                return err(.late("the page went from one document to the next for {self.limit:.0} s"))
+            }
+            time.sleep(0.005)
+        }
+    }
+
+    /// Waits for a document that is on its way.
+    fun settle(end: Double) fails ChromeError {
+        loop {
+            self.alive()?
+            let isComing = self.state.with { inout s ->
+                let since = s.comingSince else {
+                    return false
+                }
+                // (a link to another program is asked for, and never begins)
+                if !s.isBegun && time.now() - since > 0.5 {
+                    s.comingSince = nil
+                    return false
+                }
+                true
+            }
+            if !isComing || time.now() >= end {
+                return ok(())
+            }
+            time.sleep(0.003)
+        }
+    }
+
+    // ---------- going somewhere ----------
+
+    /// Opens an address, and waits until the page is loaded, with its pictures.
+    ///
+    /// @param isQuiet waits too until nothing has been fetched for half a second, for pages that build themselves
+    /// @return the status of the answer, such as 200 or 404; 0 where there is none
+    public fun open(address: String, isQuiet: Bool = false) fails ChromeError -> Int {
+        let r = self.ask("Page.navigate", "\{\"url\":{js.encode(address)}}}").mapErr { e ->
+            if let .refused(m) = e { .page(address: address, reason: m.removePrefix("Page.navigate: ")) } else { e }
+        }?
+        if let why = r.get("errorText")?.asStr() {
+            return err(.page(address: address, reason: why))
+        }
+        self.arrived(address, r.get("loaderId")?.asStr(), isQuiet)
+    }
+
+    /// Waits until the document is there and loaded. One that goes on to another by itself is waited for as well.
+    fun arrived(address: String, loader: String?, isQuiet: Bool) fails ChromeError -> Int {
+        let end = time.now() + self.limit
+        let mark = if isQuiet { "networkIdle" } else { "load" }
+        loop {
+            self.alive()?
+            let isThere = self.state.with { s -> (loader == nil || s.marks.contains("init") || s.loader == loader) && s.marks.contains(mark) && s.comingSince == nil }
+            if isThere {
+                break
+            }
+            if time.now() > end {
+                return err(.late("{address} was not loaded in {self.limit:.0} s"))
+            }
+            time.sleep(0.003)
+        }
+        (self.surely("(performance.getEntriesByType('navigation')[0] || \{}}).responseStatus || 0")?).asInt() ?? 0
+    }
+
+    /// Loads it again.
+    public fun reload() fails ChromeError -> Int {
+        let old = self.state.with { s -> s.loader }
+        self.ask("Page.reload")?
+        self.next(old)
+    }
+
+    fun next(old: String) fails ChromeError -> Int {
+        let end = time.now() + self.limit
+        while self.state.with { s -> s.loader } == old {
+            self.alive()?
+            if time.now() > end {
+                return err(.late("no other page came in {self.limit:.0} s"))
+            }
+            time.sleep(0.003)
+        }
+        self.arrived("the page", nil, false)
+    }
+
+    /// Goes back, as the button of a browser does.
+    ///
+    /// @return false when there is nothing to go back to
+    public fun back() fails ChromeError -> Bool = self.step(-1)
+
+    public fun forward() fails ChromeError -> Bool = self.step(1)
+
+    fun step(n: Int) fails ChromeError -> Bool {
+        let h = self.ask("Page.getNavigationHistory")?
+        let i = (h.get("currentIndex")?.asInt() ?? 0) + n
+        let e = (if i < 0 { nil } else { h.get("entries")?.at(i) }) else {
+            return false
+        }
+        let to = e.get("url")?.asStr() ?? ""
+        self.ask("Page.navigateToHistoryEntry", "\{\"entryId\":{e.get("id")?.asInt() ?? 0}}}")?
+        let end = time.now() + self.limit
+        while self.address()? != to && time.now() < end {
+            time.sleep(0.005)
+        }
+        true
+    }
+
+    /// Shows a page that you have as a text.
+    public fun show(html: String) fails ChromeError {
+        self.ask("Page.setDocumentContent", "\{\"frameId\":\"{self.target}\",\"html\":{js.encode(html)}}}")?
+        self.state.with { inout s -> s.world = nil }
+    }
+
+    public fun address() fails ChromeError -> String = (self.surely("location.href")?).asStr() ?? ""
+
+    public fun title() fails ChromeError -> String = (self.surely("document.title")?).asStr() ?? ""
+
+    /// The page as it is now, as HTML.
+    public fun html() fails ChromeError -> String = (self.surely("document.documentElement.outerHTML")?).asStr() ?? ""
+
+    /// Waits until the address holds this text.
+    public fun reach(part: String) fails ChromeError {
+        let end = time.now() + self.limit
+        loop {
+            let now = self.address()?
+            if now.contains(part) {
+                return ok(())
+            }
+            if time.now() > end {
+                return err(.late("the address is still {now}, without \"{part}\", after {self.limit:.0} s"))
+            }
+            time.sleep(0.02)
+        }
+    }
+
+    // ---------- finding ----------
+
+    /// What fits a selector of CSS, such as `#total` or `table tr`. What is in open shadow roots is found too.
+    public fun find(css: String) -> Element = Element(page: self, steps: [["css", css]])
+
+    /// The button with this name: what stands on it, or what it is called for people who cannot see it.
+    public fun button(name: String) -> Element = Element(page: self, steps: [["button", name]])
+
+    /// The link with this name.
+    public fun link(name: String) -> Element = Element(page: self, steps: [["link", name]])
+
+    /// The field with this label, or this text in it while it is empty.
+    public fun field(label: String) -> Element = Element(page: self, steps: [["field", label]])
+
+    /// What has these words, and nothing smaller that has them.
+    public fun words(text: String) -> Element = Element(page: self, steps: [["text", text]])
+
+    // ---------- keys, scripts ----------
+
+    /// Presses a key where the page has its attention: `Enter`, `Escape`, `ArrowDown`, `a`, `Control+K`.
+    public fun press(key: String) fails ChromeError {
+        let (down, up) = keys.of(key)?
+        self.ask("Input.dispatchKeyEvent", down)?
+        self.ask("Input.dispatchKeyEvent", up).ok()
+        self.surely("suraes.after()")?
+        self.settle(time.now() + self.limit)?
+    }
+
+    /// Runs a script in the page and gives what comes out as a `T`; a promise is waited for.
+    ///
+    /// ```
+    /// let n: Int = page.eval("document.links.length")?
+    /// let u: User = page.eval("fetch('/api/me').then(r => r.json())")?
+    /// ```
+    ///
+    /// Put a value of your own into it with `js.encode(value)`.
+    public fun eval[T: Json](code: String) fails ChromeError -> T {
+        self.settle(time.now() + self.limit)?
+        let v = self.ask("Runtime.evaluate", "\{\"expression\":{js.encode(code)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}}")?
+        if let e = v.get("exceptionDetails") {
+            return err(.script(thrown(e)))
+        }
+        let text = js.encode(v.get("result")?.get("value") ?? js.Value.null)
+        let out: T = js.decode[T](text).mapErr { e -> ChromeError.shape("{e.message()}: {text[:text.count.min(200)]}") }?
+        out
+    }
+
+    // ---------- pictures ----------
+
+    /// A picture of the page, as PNG.
+    ///
+    /// @param to a file; the picture comes back all the same
+    /// @param isWhole with what one would have to scroll to
+    public fun picture(to: String = "", isWhole: Bool = false) fails ChromeError -> [UInt8] {
+        self.settle(time.now() + self.limit)?
+        var clip = ""
+        if isWhole {
+            let m = (self.ask("Page.getLayoutMetrics")?).get("cssContentSize")
+            clip = ",\"captureBeyondViewport\":true,\"clip\":\{\"x\":0,\"y\":0,\"width\":{m?.get("width")?.asDouble() ?? 0.0},\"height\":{m?.get("height")?.asDouble() ?? 0.0},\"scale\":1}}"
+        }
+        self.shot(to, clip)
+    }
+
+    fun shot(to: String, clip: String) fails ChromeError -> [UInt8] =
+        kept(self.ask("Page.captureScreenshot", "\{\"format\":\"png\"{clip}}}")?, to)
+
+    /// The page on paper, as PDF. Not with a window that is shown.
+    ///
+    /// @param margin in centimetres
+    public fun pdf(to: String = "", paper: Paper = .a4, isWide: Bool = false, margin: Double = 1.0, hasBackground: Bool = true) fails ChromeError -> [UInt8] {
+        self.settle(time.now() + self.limit)?
+        let (w, h) = paper.inches()
+        let m = margin / 2.54
+        kept(self.ask("Page.printToPDF", "\{\"landscape\":{isWide},\"printBackground\":{hasBackground},\"paperWidth\":{w},\"paperHeight\":{h},\"marginTop\":{m},\"marginBottom\":{m},\"marginLeft\":{m},\"marginRight\":{m},\"preferCSSPageSize\":true}}", 120.0)?, to)
+    }
+
+    // ---------- around it ----------
+
+    /// What the page is told from now on when it asks something with `alert`, `confirm` or `prompt`. At first it is "Cancel".
+    public fun answer(reply: Reply) {
+        self.state.with { inout s -> s.reply = reply }
+    }
+
+    /// What the page has asked so far.
+    public fun asked() -> [String] = self.state.with { s -> s.asked }
+
+    /// The errors of its scripts so far, and what they wrote with `console.error`.
+    public fun errors() -> [String] = self.state.with { s -> s.errors }
+
+    /// Gives an answer of yours to requests of the page, in place of the net.
+    ///
+    /// @param pattern the address; `*` stands for anything: `*/api/orders*`
+    public fun stub(pattern: String, body: String, status: Int = 200, type: String = "application/json") fails ChromeError {
+        if status < 200 || status > 599 {
+            return err(.invalid("{status} is no status for an answer"))
+        }
+        self.standing(Stand(pattern: pattern, status: status, type: type, body: body))
+    }
+
+    /// Lets requests of the page fail: advertising, pictures, or a server that is down.
+    public fun block(pattern: String) fails ChromeError = self.standing(Stand(pattern: pattern, status: 0, type: "", body: ""))
+
+    fun standing(x: Stand) fails ChromeError {
+        let all = self.state.with { inout s ->
+            s.stands.append(x)
+            s.stands.map { it.pattern }.toList()
+        }
+        self.ask("Fetch.enable", "\{\"patterns\":[{all.map { "\{\"urlPattern\":{js.encode(it)}}}" }.toList().join(",")}]}}")?
+    }
+
+    fun ours() -> String = if self.context.isEmpty { "" } else { ",\"browserContextId\":\"{self.context}\"" }
+
+    /// The cookies of this page and of all that share them.
+    public fun cookies() fails ChromeError -> [Cookie] {
+        let v = self.wire.ask("", "Storage.getCookies", "\{{self.ours()[1.min(self.ours().count):]}}}")?
+        let l: [Cookie] = js.decode[[Cookie]](js.encode(v.get("cookies") ?? js.Value.null)).mapErr { e -> ChromeError.shape(e.message()) }?
+        l
+    }
+
+    /// Puts cookies there, such as those that [cookies] gave the last time: then nobody has to log in again.
+    public fun setCookies(cookies: [Cookie]) fails ChromeError {
+        self.wire.ask("", "Storage.setCookies", "\{\"cookies\":{js.encode(cookies).replace(",\"sameSite\":null", "")}{self.ours()}}}")?
+    }
+
+    /// Runs `f`, which opens a window, and gives that window.
+    public fun window(f: () fails ChromeError -> ()) fails ChromeError -> Page {
+        let old = self.board.opened.with { o -> o.count }
+        f()?
+        let end = time.now() + self.limit
+        loop {
+            let new = self.board.opened.with { o -> o[old.min(o.count):].filter { it.1 == self.target }.map { it.0 }.toList() }
+            if let t = new.first {
+                let p = attach(self.wire, self.board, t, self.context, self.limit)?
+                let _ = p.arrived("the window", nil, false)?
+                return p
+            }
+            self.alive()?
+            if time.now() > end {
+                return err(.late("no window was opened in {self.limit:.0} s"))
+            }
+            time.sleep(0.005)
+        }
+    }
+
+    /// Closes it.
+    public fun close() {
+        let _ = self.wire.ask("", "Target.closeTarget", "\{\"targetId\":\"{self.target}\"}}", 5.0)
+        self.state.with { inout s ->
+            if s.dead.isEmpty {
+                s.dead = "the page is closed"
+            }
+        }
+        self.wire.forget(self.session)
+        if !self.context.isEmpty {
+            // (with its cookies, once its last page is closed)
+            self.wire.tell("", "Target.disposeBrowserContext", "\{\"browserContextId\":\"{self.context}\"}}")
+        }
+    }
+}
+
+/// Something on a page. It is looked for anew whenever it is used, so it may come later, go, and come again.
+///
+/// What acts on it waits until there is exactly one, and until it is to be seen, stands still, is switched on, and is covered by nothing.
+public struct Element {
+    page: Page
+    steps: [[String]]
+
+    fun and(kind: String, arg: String) -> Element = Element(page: self.page, steps: self.steps + [[kind, arg]])
+
+    // ---------- finding ----------
+
+    /// What fits a selector within this.
+    public fun find(css: String) -> Element = self.and("css", css)
+
+    public fun button(name: String) -> Element = self.and("button", name)
+
+    public fun link(name: String) -> Element = self.and("link", name)
+
+    public fun field(label: String) -> Element = self.and("field", label)
+
+    /// Only those that hold these words: `page.find("tr").with("Ann").button("Delete")`.
+    public fun with(text: String) -> Element = self.and("with", text)
+
+    /// One of several, from 0; -1 is the last.
+    public fun nth(i: Int) -> Element = self.and("nth", "{i}")
+
+    /// What it is, for an error.
+    fun said() -> String = self.steps.map { s -> if s[0] == "nth" { "number {s[1]}" } else { "{if s[0] == "css" { "" } else { "{s[0]} " }}\"{s[1]}\"" } }.toList().join(", ")
+
+    // ---------- acting ----------
+
+    /// Waits until it is ready, and does `more` with it in the same breath.
+    fun ready(what: String, how: String, more: String = "") fails ChromeError -> js.Value {
+        let end = time.now() + self.page.limit
+        let steps = js.encode(self.steps)
+        loop {
+            self.page.settle(end)?
+            let left = ((end - time.now()) * 1000.0).max(1.0)
+            let code = "suraes.ready({steps},'{how}',{left:.0}){if !more.isEmpty { ".then(r => r.ok ? Object.assign(r, {more}) : r)" }}"
+            if let v = self.page.call(code)? {
+                if v.get("ok")?.asBool() == true {
+                    if let no = v.get("no")?.asStr() {
+                        return err(.invalid("{what} {self.said()}: {no}"))
+                    }
+                    return v
+                }
+                let why = v.get("why")?.asStr() ?? ""
+                if (v.get("many")?.asInt() ?? 0) > 1 {
+                    return err(.many("{what} {self.said()}: {why}"))
+                }
+                return err(.late("{what} {self.said()}: {why}, for {self.page.limit:.0} s"))
+            }
+            if time.now() > end {
+                return err(.late("{what} {self.said()}: the page went from one document to the next"))
+            }
+            time.sleep(0.005)
+        }
+    }
+
+    fun mouse(type: String, x: Double, y: Double, count: Int) fails ChromeError {
+        let r = self.page.ask("Input.dispatchMouseEvent", "\{\"type\":\"{type}\",\"x\":{x},\"y\":{y}{if count > 0 { ",\"button\":\"left\",\"clickCount\":{count}" }}}}")
+        // (the document may be gone with the press)
+        if let err(e) = r {
+            if let .refused(_) = e {
+                return ok(())
+            }
+            return err(e)
+        }
+    }
+
+    /// Clicks it, as a person does: with the mouse, in its middle. When that leads to another page, that page is waited for.
+    public fun click() fails ChromeError = self.clicked("click", 1)
+
+    public fun doubleClick() fails ChromeError = self.clicked("double click", 2)
+
+    fun clicked(what: String, times: Int) fails ChromeError {
+        let end = time.now() + self.page.limit
+        loop {
+            let v = self.ready(what, "click")?
+            let (x, y) = (v.get("x")?.asDouble() ?? 0.0, v.get("y")?.asDouble() ?? 0.0)
+            self.mouse("mouseMoved", x, y, 0)?
+            for i in 1..=times {
+                self.mouse("mousePressed", x, y, i)?
+                self.mouse("mouseReleased", x, y, i)?
+            }
+            let missed = when self.page.call("suraes.after()") {
+                ok(v) -> v?.get("missed")?.asStr() ?? ""
+                // (what was clicked closed the page)
+                err(.gone(_)) -> return ok(())
+                err(e) -> return err(e)
+            }
+            if missed.isEmpty {
+                return self.page.settle(end)
+            }
+            if time.now() > end {
+                return err(.late("{what} {self.said()}: {missed} got in between, for {self.page.limit:.0} s"))
+            }
+        }
+    }
+
+    /// Moves the mouse over it.
+    public fun hover() fails ChromeError {
+        let v = self.ready("hover over", "hover")?
+        self.mouse("mouseMoved", v.get("x")?.asDouble() ?? 0.0, v.get("y")?.asDouble() ?? 0.0, 0)
+    }
+
+    /// Writes into a field, in place of what is in it. Fields for dates take `2026-12-28`, those for times `14:30`.
+    public fun fill(text: String) fails ChromeError {
+        let v = self.ready("fill", "fill", "suraes.mark({js.encode(text)})")?
+        if v.get("done")?.asBool() != true {
+            self.page.ask("Input.insertText", "\{\"text\":{js.encode(text)}}}")?
+        }
+    }
+
+    /// Presses a key in it: `Enter`, `Escape`, `ArrowDown`, `Control+K`.
+    public fun press(key: String) fails ChromeError {
+        self.ready("press {key} in", "fill")?
+        self.page.press(key)
+    }
+
+    /// Chooses from a list, by what stands there or by the value.
+    public fun choose(option: String) fails ChromeError {
+        self.ready("choose from", "act", "suraes.choose({js.encode(option)})")?
+        self.page.settle(time.now() + self.page.limit)
+    }
+
+    /// Checks a box, or takes the check away. One that is so already is left alone.
+    public fun check(isOn: Bool = true) fails ChromeError {
+        if self.isChecked()? != isOn {
+            self.clicked("check", 1)?
+            if self.isChecked()? != isOn {
+                return err(.refused("check {self.said()}: it was clicked and is still {if isOn { "not checked" } else { "checked" }}"))
+            }
+        }
+    }
+
+    /// Gives files of this computer to a field for files.
+    public fun upload(files: [String]) fails ChromeError {
+        for f in files {
+            if !fs.exists(f) {
+                return err(.invalid("there is no file {f}"))
+            }
+        }
+        self.ready("upload to", "here")?
+        let world = self.page.state.with { s -> s.world } ?? return err(.late("upload to {self.said()}: the page went away"))
+        let o = (self.page.ask("Runtime.evaluate", "\{\"expression\":\"suraes.held\",\"contextId\":{world}}}")?).get("result")?.get("objectId")?.asStr() ?? ""
+        self.page.ask("DOM.setFileInputFiles", "\{\"files\":{js.encode(files)},\"objectId\":{js.encode(o)}}}")?
+    }
+
+    // ---------- looking ----------
+
+    /// Its words, as they are to be seen. It waits until it is there.
+    public fun text() fails ChromeError -> String = (self.ready("read", "here", "suraes.read('text')")?).get("v")?.asStr() ?? ""
+
+    /// What is in a field.
+    public fun value() fails ChromeError -> String = self.attribute("value")? ?? ""
+
+    /// An attribute; nil when it has none. `href` and `src` are whole addresses.
+    public fun attribute(name: String) fails ChromeError -> String? = (self.ready("read", "here", "suraes.read('attribute',{js.encode(name)})")?).get("v")?.asStr()
+
+    public fun html() fails ChromeError -> String = (self.ready("read", "here", "suraes.read('html')")?).get("v")?.asStr() ?? ""
+
+    /// Whether a box is checked.
+    public fun isChecked() fails ChromeError -> Bool = (self.ready("read", "here", "suraes.checked()")?).get("on")?.asBool() ?? false
+
+    /// How many there are now. It does not wait.
+    public fun count() fails ChromeError -> Int = (self.page.surely("suraes.count({js.encode(self.steps)})")?).asInt() ?? 0
+
+    /// Whether one is to be seen now. It does not wait.
+    public fun isShown() fails ChromeError -> Bool = (self.page.surely("suraes.shown({js.encode(self.steps)})")?).asBool() ?? false
+
+    /// The words of all that fit now. It does not wait.
+    public fun texts() fails ChromeError -> [String] = ((self.page.surely("suraes.texts({js.encode(self.steps)})")?).asList() ?? []).map { it.asStr() ?? "" }.toList()
+
+    /// All that fit, each as a struct. It waits until there is one.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Book {
+    ///     title: String
+    ///     price: Double
+    ///     link: String
+    /// }
+    ///
+    /// let books: [Book] = page.find("article").rows(["title": "h3", "price": ".price", "link": "a@href"])?
+    /// ```
+    ///
+    /// @param fields for each field a selector within the element, and after an `@` an attribute, where not the words are meant; `@id` is one of the element itself. A number is the
+    ///   first one in the text: `£1,051.77` is 1051.77. What is not there needs a field that can be nil or has a value of its own
+    public fun rows[T: Json](fields: [String: String]) fails ChromeError -> [T] {
+        let kinds = rows.kinds[T]()?
+        for (name, _) in fields {
+            if kinds.get(name) == nil {
+                return err(.invalid("the struct has no field {name}"))
+            }
+        }
+        let want = fields.values().map { v ->
+            let (css, a) = v.splitOnce("@") ?? (v, "")
+            [css.trim(), a]
+        }.toList()
+        self.wait()?
+        var out: [T] = []
+        for r in (self.page.surely("suraes.rows({js.encode(self.steps)},{js.encode(want)})")?).asList() ?? [] {
+            out.append(rows.read(fields, r.asList() ?? [], kinds)?)
+        }
+        out
+    }
+
+    /// Waits until one is to be seen.
+    public fun wait() fails ChromeError = self.waited(false)
+
+    /// Waits until none is to be seen any more.
+    public fun waitGone() fails ChromeError = self.waited(true)
+
+    fun waited(isGone: Bool) fails ChromeError {
+        let end = time.now() + self.page.limit
+        loop {
+            self.page.settle(end)?
+            let left = ((end - time.now()) * 1000.0).max(1.0)
+            if let v = self.page.call("suraes.wait({js.encode(self.steps)},{isGone},{left:.0})")? {
+                if v.asBool() == true {
+                    return ok(())
+                }
+                return err(.late("{self.said()} is {if isGone { "still" } else { "not" }} to be seen after {self.page.limit:.0} s"))
+            }
+            time.sleep(0.005)
+        }
+    }
+
+    /// A picture of it, as PNG.
+    public fun picture(to: String = "") fails ChromeError -> [UInt8] {
+        let b = (self.ready("take a picture of", "see")?).get("box")
+        let n = { i: Int -> b?.at(i)?.asDouble() ?? 0.0 }
+        self.page.shot(to, ",\"captureBeyondViewport\":true,\"clip\":\{\"x\":{n(0)},\"y\":{n(1)},\"width\":{n(2)},\"height\":{n(3)},\"scale\":1}}")
+    }
+}
+
+/// What a script threw.
+fun thrown(e: js.Value) -> String {
+    let x = e.get("exception")
+    let m = x?.get("description")?.asStr() ?? x?.get("value")?.asStr() ?? e.get("text")?.asStr() ?? "a script failed"
+    m.split("\n    at ").first ?? m
+}
+
+/// The bytes of an answer, also in a file.
+fun kept(v: js.Value, to: String) fails ChromeError -> [UInt8] {
+    let d = base64.decode(v.get("data")?.asStr() ?? "") ?? return err(.refused("Chrome gave no picture"))
+    if !to.isEmpty {
+        fs.writeBytes(to, d).mapErr { e -> ChromeError.invalid("{to}: {e.message()}") }?
+    }
+    d
+}
+
+/// Whether an address fits a pattern with `*` and `?`, as Chrome sees it.
+internal fun fits(pattern: String, text: String) -> Bool {
+    let (p, t) = (pattern.bytes(), text.bytes())
+    var (i, j) = (0, 0)
+    var star = -1
+    var from = 0
+    while j < t.count {
+        if i < p.count && p[i] == 42 {
+            star = i
+            from = j
+            i += 1
+        } else if i < p.count && (p[i] == t[j] || p[i] == 63) {
+            i += 1
+            j += 1
+        } else if star >= 0 {
+            i = star + 1
+            from += 1
+            j = from
+        } else {
+            return false
+        }
+    }
+    while i < p.count && p[i] == 42 {
+        i += 1
+    }
+    i == p.count
+}
+
+/// Begins to work with a page.
+internal fun attach(wire: Wire, board: Board, target: String, context: String, limit: Double, size: (Int, Int)? = nil) fails ChromeError -> Page {
+    let session = (wire.ask("", "Target.attachToTarget", "\{\"targetId\":\"{target}\",\"flatten\":true}}")?).get("sessionId")?.asStr() ?? return err(.refused("no way into the page"))
+    let p = Page(wire: wire, board: board, session: session, target: target, context: context, limit: limit, state: Mutex(State(world: nil, comingSince: nil)))
+    wire.listen(session, { name, v -> p.hear(name, v) })
+    p.ask("Page.enable")?
+    p.ask("Page.setLifecycleEventsEnabled", "\{\"enabled\":true}}")?
+    p.ask("Runtime.enable")?
+    p.ask("Emulation.setFocusEmulationEnabled", "\{\"enabled\":true}}")?
+    if let (w, h) = size {
+        p.ask("Emulation.setDeviceMetricsOverride", "\{\"width\":{w},\"height\":{h},\"deviceScaleFactor\":1,\"mobile\":false}}")?
+    }
+    p
+}

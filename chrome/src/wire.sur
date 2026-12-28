@@ -1,0 +1,256 @@
+//! The line to Chrome: what is asked, what is answered, and what happens meanwhile.
+
+import std.json as js
+import std.net
+import std.process
+import std.process.{Process}
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+import pkg.websocket as ws
+import pkg.websocket.{WebSocket}
+import errors.{ChromeError}
+
+internal enum Way {
+    /// Two pipes to a Chrome that we started. It ends when they do, so also when this program is killed.
+    pipe(Process)
+    socket(WebSocket)
+}
+
+enum Answer {
+    done(js.Value)
+    refused(String)
+    over
+}
+
+/// Who waits for an answer, and in which page.
+struct Waiter {
+    session: String
+    answer: Channel[Answer]
+}
+
+/// Something that wants to know what happens in a page.
+internal class Ear {
+    /// Gets the name of what happened and what is said of it. It is called by the task that reads, so it may not wait.
+    let hear: (String, js.Value) -> ()
+}
+
+/// The line to one browser.
+internal class Wire {
+    internal let way: Way
+    /// One task writes at a time.
+    let turn: Mutex[Int] = Mutex(0)
+    let last: Atomic[Int] = Atomic(0)
+    let waiting: Mutex[[Int: Waiter]] = Mutex([:])
+    /// By session; that of the browser itself has no name.
+    let ears: Mutex[[String: Ear]] = Mutex([:])
+    let isOver: Atomic[Bool] = Atomic(false)
+    let isClosed: Atomic[Int] = Atomic(0)
+    /// The end of what Chrome says of itself.
+    let said: Mutex[String] = Mutex("")
+    /// Hears when a task that reads has ended.
+    let ends: Channel[Int] = Channel(capacity: 2)
+
+    internal fun listen(session: String, hear: (String, js.Value) -> ()) {
+        self.ears.with { inout e ->
+            if !self.isOver.load() {
+                e[session] = Ear(hear: hear)
+            }
+        }
+    }
+
+    internal fun forget(session: String) {
+        self.ears.with { inout e ->
+            let _ = e.remove(session)
+        }
+    }
+
+    internal fun isOpen() -> Bool = !self.isOver.load()
+
+    fun write(text: String) fails ChromeError {
+        let r = self.turn.with { inout _ ->
+            when self.way {
+                .pipe(p) -> p.input.write("{text}\0".bytes()).mapErr { e -> e.message() }
+                .socket(s) -> s.send(text).mapErr { e -> e.message() }
+            }
+        }
+        if r.isErr() {
+            return err(.gone("the browser is closed"))
+        }
+    }
+
+    /// Says something without waiting for an answer. The task that reads may do so.
+    internal fun tell(session: String, method: String, params: String = "\{}}") {
+        let _ = self.write(self.text(self.last.add(1) + 1, session, method, params))
+    }
+
+    fun text(id: Int, session: String, method: String, params: String) -> String =
+        "\{\"id\":{id},{if !session.isEmpty { "\"sessionId\":\"{session}\"," }}\"method\":\"{method}\",\"params\":{params}}}"
+
+    /// Asks, and waits for the answer.
+    internal fun ask(session: String, method: String, params: String = "\{}}", timeout: Double = 60.0) fails ChromeError -> js.Value {
+        let id = self.last.add(1) + 1
+        let c = Channel[Answer](capacity: 1)
+        self.waiting.with { inout w -> w[id] = Waiter(session: session, answer: c) }
+        defer {
+            self.waiting.with { inout w ->
+                let _ = w.remove(id)
+            }
+        }
+        // (the end may have come before this one was there to be told)
+        if self.isOver.load() {
+            return err(.gone("the browser is closed"))
+        }
+        self.write(self.text(id, session, method, params))?
+        when c.receive(timeout: timeout) {
+            .done(v) -> v
+            .refused(m) -> err(.refused("{method}: {m}"))
+            .over -> err(.gone("the browser is closed"))
+            nil -> err(.late("no answer to {method} in {timeout:.0} s"))
+        }
+    }
+
+    fun take(text: String) {
+        let v = js.decode[js.Value](text).ok() ?? return
+        if let id = v.get("id")?.asInt() {
+            let c: Channel[Answer]? = self.waiting.with { w -> w.get(id)?.answer }
+            if let c = c {
+                let _ = c.trySend(if let e = v.get("error") { .refused(e.get("message")?.asStr() ?? "refused") } else { .done(v.get("result") ?? js.Value.null) })
+            }
+            return
+        }
+        let session = v.get("sessionId")?.asStr() ?? ""
+        let ear: Ear? = self.ears.with { e -> e.get(session) }
+        if let e = ear {
+            e.hear(v.get("method")?.asStr() ?? "", v.get("params") ?? js.Value.null)
+        }
+    }
+
+    fun free(which: (String) -> Bool) {
+        let all: [Waiter] = self.waiting.with { w -> w.values().toList() }
+        for w in all {
+            if which(w.session) {
+                let _ = w.answer.trySend(.over)
+            }
+        }
+    }
+
+    /// A page is no more: whoever waits for it hears so.
+    internal fun drop(session: String) {
+        let ear: Ear? = self.ears.with { e -> e.get(session) }
+        if let e = ear {
+            e.hear("over", js.Value.null)
+        }
+        self.free { it == session }
+    }
+
+    fun end() {
+        self.isOver.store(true)
+        let ears: [String] = self.ears.with { e -> e.keys().toList() }
+        for s in ears {
+            self.drop(s)
+        }
+        self.free { _ -> true }
+        // (a page holds this line, and its ear holds the page)
+        self.ears.with { inout e -> e = [:] }
+    }
+
+    /// Reads until the end, in a task of its own.
+    internal fun begin() {
+        let me = self
+        task.spawnDetached {
+            when me.way {
+                .pipe(p) -> {
+                    var got: [UInt8] = []
+                    var seen = 0
+                    loop {
+                        let n = p.out.readInto(&got).ok() ?? 0
+                        if n == 0 {
+                            break
+                        }
+                        var from = 0
+                        while seen < got.count {
+                            if got[seen] == 0 {
+                                me.take(net.text(got[from:seen].toList()) ?? "")
+                                from = seen + 1
+                            }
+                            seen += 1
+                        }
+                        if from > 0 {
+                            got = got[from:].toList()
+                            seen -= from
+                        }
+                    }
+                }
+                .socket(s) -> {
+                    while let ok(m) = s.receive() {
+                        when m {
+                            .text(t) -> me.take(t)
+                            nil -> break
+                            _ -> {}
+                        }
+                    }
+                }
+            }
+            me.end()
+            let _ = me.ends.trySend(1)
+        }
+        if let .pipe(p) = self.way {
+            task.spawnDetached {
+                loop {
+                    let d = p.errors.read(4096).ok() ?? []
+                    if d.isEmpty {
+                        break
+                    }
+                    me.said.with { inout s ->
+                        s += net.text(d) ?? ""
+                        if s.count > 4000 {
+                            s = s[-3000:]
+                        }
+                    }
+                }
+                let _ = me.ends.trySend(1)
+            }
+        }
+    }
+
+    /// What Chrome said last, for an error at its start.
+    internal fun words() -> String = self.said.with { s -> s.trim() }
+
+    /// Asks Chrome to end, and waits until it did.
+    internal fun close() {
+        // (closed before: there is nothing left to wait for)
+        if self.isClosed.add(1) > 0 {
+            return
+        }
+        if !self.isOver.load() {
+            let _ = self.ask("", "Browser.close", timeout: 5.0)
+        }
+        when self.way {
+            .pipe(p) -> {
+                p.input.close()
+                if p.wait(timeout: 5.0).isErr() {
+                    p.stop()
+                    let _ = p.wait(timeout: 2.0)
+                }
+                let _ = self.ends.receive(timeout: 2.0)
+                let _ = self.ends.receive(timeout: 2.0)
+            }
+            .socket(s) -> {
+                let _ = s.close()
+                let _ = self.ends.receive(timeout: 2.0)
+            }
+        }
+    }
+
+    /// Leaves a browser that somebody else started.
+    internal fun leave() {
+        if self.isClosed.add(1) > 0 {
+            return
+        }
+        if let .socket(s) = self.way {
+            let _ = s.close()
+            let _ = self.ends.receive(timeout: 2.0)
+        }
+    }
+}
