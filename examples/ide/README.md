@@ -78,8 +78,12 @@ the rest works.
 - **Changes code by its shape**: Option-Command-V gives the selected value a name on a line before (`let area = one.area()`), with
   both places ready to be typed over; Option-Command-N puts the value back wherever its name stands.
   Option-Command-M makes a function of the selected value or statements, below the one it is in: what it takes, changes (`inout`) and
-  gives gets its type from the language server, called as the file calls it (`ui.Node`). What would then do another thing, such as a `return` from the middle, is refused. *Take Back the Last Rename* in the
-  Go menu brings every file that a rename changed to what it was, but for files changed since.
+  gives gets its type from the language server, called as the file calls it (`ui.Node`) or
+  imported. What would then do another thing, such as a `return` from the middle, is refused. *Take Back the Last Rename* in
+  the Go menu brings every file that a rename changed to what it was, but for files changed since.
+- **Imports what is missing**: Option-Command-I looks for the types that a file names and does not know, in the project, its
+  packages and the language, and imports each from the one module that has it. A type that several modules have is only
+  told of, with their names; a module that itself imports the file is left out, as the two cannot import each other.
 - **Part of a file** is staged from its changes: put the caret in one and press *Stage This Part* (Option-Command-Y); in what is
   staged, it takes that part out again. *Put Changes Aside* is a stash of Git, named by the commit message if there is one, and
   *Changes Put Aside…* brings one back or deletes it.
