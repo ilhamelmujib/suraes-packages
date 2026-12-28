@@ -218,7 +218,7 @@
       <br><br>
       <b>Chat, streaming, tool calls, structured output and embeddings</b> for OpenAI’s API and the servers that speak it.
       <br><br>
-      <code>v0.2.3</code> · <a href="openai/CHANGELOG.md">changes</a>
+      <code>v0.2.4</code> · <a href="openai/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
