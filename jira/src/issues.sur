@@ -1,0 +1,408 @@
+//! Issues: finding, writing and moving them, and what hangs on them.
+
+import std.date
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.time
+import client.{Client, Field, escaped}
+import document.{document}
+import errors.{JiraError}
+import objects.{Attachment, Change, Comment, Issue, Project, User, changesOf, commentOf, attachmentOf, issueOf, projectOf, userOf}
+import paths.{at, flagAt, intAt, listAt, textAt}
+
+/// What goes into a field of a site's own.
+public enum Value {
+    /// A text, a choice, a day as `2026-12-31`, the name of a version or a part, or a person by their email address: the package looks up what the field takes.
+    text(String)
+    number(Double)
+    /// Several: choices, labels, parts, versions, people.
+    list([String])
+    /// As Jira's documentation says, for everything else.
+    json(String)
+    /// Empties it.
+    empty
+}
+
+const COMMON = ["summary", "description", "issuetype", "status", "resolution", "priority", "assignee", "reporter", "labels", "project", "parent", "created", "updated"]
+
+/// Text for a JQL query, in quotes, so that nothing in it counts as a part of the query: `"text ~ {jira.quoted(word)}"`.
+public fun quoted(s: String) -> String {
+    let t = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"{t}\""
+}
+
+/// Fields of a JSON object; those that are nil are left out.
+fun object(fields: [(String, String?)]) -> String {
+    var l: [String] = []
+    for (k, v) in fields {
+        if let v = v {
+            l.append("{js.encode(k)}:{v}")
+        }
+    }
+    "\{{l.join(",")}\}"
+}
+
+fun named(s: String) -> String = object([("name", some(js.encode(s)))])
+
+fun orNil(s: String) -> String? = if s.isEmpty { nil } else { some(js.encode(s)) }
+
+/// The path of an issue.
+fun of(key: String, rest: String = "") fails JiraError -> String {
+    if key.isEmpty || !key.bytes().all { (it >= 48 && it <= 57) || (it >= 65 && it <= 90) || (it >= 97 && it <= 122) || it == 45 || it == 95 } {
+        return err(.invalid("an issue is named OPS-7, not \"{key}\""))
+    }
+    "/issue/{key}{rest}"
+}
+
+extension Client {
+    /// Where people see issues; with an address of api.atlassian.com, Jira's own is taken.
+    fun site(v: js.Value) -> String {
+        if !self.endpoint.contains("/ex/jira/") {
+            return self.endpoint
+        }
+        let own = textAt(v, "self")
+        own.splitOnce("/rest/").map { it.0 } ?? self.endpoint
+    }
+
+    // ---------- finding ----------
+
+    /// Issues that a query in JQL finds, over as many pages as it takes.
+    ///
+    /// What this client has opened or changed itself is found at once, though Jira's index is some seconds behind.
+    ///
+    /// @param jql `project = OPS AND status != Done ORDER BY created DESC`; it has to narrow by something. Put `jira.quoted(…)` around what comes from others.
+    /// @param fields the names of fields of your own that are wanted as well: `Issue.field` gives them
+    public fun search(jql: String, fields: [String] = [], limit: Int = 100) fails JiraError -> [Issue] {
+        var out: [Issue] = []
+        if limit > 0 {
+            self.eachIssue(jql, fields: fields, page: limit) { i ->
+                out.append(i)
+                out.count < limit
+            }?
+        }
+        out
+    }
+
+    /// Goes through all issues that a query finds, without holding them, until `body` returns false.
+    ///
+    /// @param page how many are asked for at a time, up to 100
+    public fun eachIssue(jql: String, fields: [String] = [], page: Int = 100, body: (Issue) -> Bool) fails JiraError {
+        let names = self.ids(fields)?
+        let own = names.map { (_, id) -> id }.toList()
+        let fresh = self.newest()
+        var next = ""
+        loop {
+            let v = self.ask("POST", "/search/jql", object([
+                ("jql", js.encode(jql)),
+                ("maxResults", "{page.max(1).min(100)}"),
+                ("fields", js.encode(COMMON + own)),
+                ("nextPageToken", orNil(next)),
+                ("reconcileIssues", if fresh.isEmpty { nil } else { js.encode(fresh) })
+            ]), repeats: true)?
+            for i in listAt(v, "issues") {
+                if !body(issueOf(i, self.site(i), names)) {
+                    return
+                }
+            }
+            let after = textAt(v, "nextPageToken")
+            if after.isEmpty || after == next || flagAt(v, "isLast") {
+                return
+            }
+            next = after
+        }
+    }
+
+    /// About how many issues a query finds.
+    public fun count(jql: String) fails JiraError -> Int = intAt(self.ask("POST", "/search/approximate-count", object([("jql", js.encode(jql))]), repeats: true)?, "count")
+
+    /// One issue, with its links and files.
+    ///
+    /// @param key `OPS-7`
+    /// @param fields the names of fields of your own that are wanted as well
+    public fun issue(key: String, fields: [String] = []) fails JiraError -> Issue {
+        let names = self.ids(fields)?
+        let own = names.map { (_, id) -> id }.toList()
+        let v = self.ask("GET", of(key, "?fields={escaped((COMMON + ["issuelinks", "attachment"] + own).join(","))}")?)?
+        issueOf(v, self.site(v), names)
+    }
+
+    fun ids(fields: [String]) fails JiraError -> [String: String] {
+        var names: [String: String] = [:]
+        for f in fields {
+            names[f] = (self.field(f)?).id
+        }
+        names
+    }
+
+    // ---------- writing ----------
+
+    /// Opens an issue.
+    ///
+    /// @param project its key: `OPS`
+    /// @param type `Task`, `Bug`, `Story`, … as the project has them
+    /// @param text as Markdown
+    /// @param who takes care of it: an email address, or `User.id`
+    /// @param parent the key of the epic or issue it is a part of
+    /// @param own fields of the site by their names: `["Story Points": .number(5.0)]`
+    /// @return its key
+    public fun open(project: String, type: String, title: String, text: String = "", labels: [String] = [], who: String = "", priority: String = "", parent: String = "", own: [String: Value] = [:]) fails JiraError -> String {
+        var l: [(String, String?)] = [
+            ("project", object([("key", js.encode(project))])),
+            ("issuetype", named(type)),
+            ("summary", js.encode(title)),
+            ("description", if text.isEmpty { nil } else { some(document(text)) }),
+            ("labels", if labels.isEmpty { nil } else { some(js.encode(labels)) }),
+            ("assignee", if who.isEmpty { nil } else { some(self.person(who)?) }),
+            ("priority", if priority.isEmpty { nil } else { some(named(priority)) }),
+            ("parent", if parent.isEmpty { nil } else { some(object([("key", js.encode(parent))])) })
+        ]
+        l.extend(self.owned(own)?)
+        let v = self.ask("POST", "/issue", object([("fields", object(l))]))?
+        self.touched(intAt(v, "id"))
+        textAt(v, "key")
+    }
+
+    /// Changes an issue; what is not named stays. To give it another status, use `move`.
+    ///
+    /// @param text as Markdown, in place of the old description
+    /// @param who an email address or `User.id`; "" for nobody
+    /// @param add labels to add, and `remove` to take away
+    /// @param isQuiet nobody gets an email; it takes the rights of an administrator
+    public fun edit(key: String, title: String? = nil, text: String? = nil, who: String? = nil, priority: String? = nil, parent: String? = nil, add: [String] = [], remove: [String] = [], own: [String: Value] = [:], isQuiet: Bool = false) fails JiraError -> Issue {
+        var l: [(String, String?)] = [
+            ("summary", title.map { js.encode(it) }),
+            ("description", text.map { if it.trim().isEmpty { "null" } else { document(it) } }),
+            ("priority", priority.map(named)),
+            ("parent", parent.map { if it.isEmpty { "null" } else { object([("key", some(js.encode(it)))]) } })
+        ]
+        if let w = who {
+            l.append(("assignee", if w.isEmpty { "null" } else { self.person(w)? }))
+        }
+        l.extend(self.owned(own)?)
+        let labels = add.map { object([("add", js.encode(it))]) }.toList() + remove.map { object([("remove", js.encode(it))]) }.toList()
+        let update: String? = if labels.isEmpty { nil } else { some(object([("labels", "[{labels.join(",")}]")])) }
+        let v = self.ask("PUT", of(key, "?returnIssue=true{if isQuiet { "&notifyUsers=false" } else { "" }}")?, object([("fields", object(l)), ("update", update)]))?
+        self.touched(intAt(v, "id"))
+        if v.isNull() { self.issue(key)? } else { issueOf(v, self.site(v)) }
+    }
+
+    /// Deletes an issue for good. Most teams would rather `move` it.
+    ///
+    /// @param withParts also the issues under it; without, Jira refuses when there are some
+    public fun delete(key: String, withParts: Bool = false) fails JiraError {
+        self.ask("DELETE", of(key, "?deleteSubtasks={withParts}")?)?
+    }
+
+    fun owned(own: [String: Value]) fails JiraError -> [(String, String?)] {
+        var l: [(String, String?)] = []
+        for (name, v) in own {
+            let f = self.field(name)?
+            l.append((f.id, some(self.fitting(f, v)?)))
+        }
+        l
+    }
+
+    /// A value as the field takes it.
+    fun fitting(f: Field, v: Value) fails JiraError -> String = when v {
+        .json(s) -> s
+        .empty -> "null"
+        .number(d) -> if d == d.floor() && d.abs() < 1e15 { "{Int(d)}" } else { js.encode(d) }
+        .text(s) -> if f.type == "array" { "[{self.single(f, f.items, s)?}]" } else { self.single(f, f.type, s)? }
+        .list(l) -> {
+            if f.type != "array" {
+                return err(.invalid("{f.name} takes one value, not several"))
+            }
+            var out: [String] = []
+            for s in l {
+                out.append(self.single(f, f.items, s)?)
+            }
+            "[{out.join(",")}]"
+        }
+    }
+
+    fun single(f: Field, type: String, s: String) fails JiraError -> String = when type {
+        "string" -> if f.custom.endsWith(":textarea") || f.id == "description" || f.id == "environment" { document(s) } else { js.encode(s) }
+        "date" | "datetime" | "any" -> js.encode(s)
+        "number" -> js.encode(s.trim().parseDouble().ok() ?? return err(.invalid("{f.name} takes a number, not \"{s}\"")))
+        "option" -> object([("value", js.encode(s))])
+        "user" -> self.person(s)?
+        "version" | "component" | "group" | "priority" | "resolution" | "issuetype" | "securitylevel" -> named(s)
+        t -> return err(.invalid("{f.name} is a field of the kind \"{t}\": give it as .json(…)"))
+    }
+
+    // ---------- status ----------
+
+    /// Gives an issue another status, along the ways that its project has. When it is there already, nothing happens; when the answer gets lost, the package looks before it tries again.
+    ///
+    /// @param to the name of the status, or of the way there; upper and lower case are the same
+    /// @param comment as Markdown, written together with it
+    /// @param own fields that this way asks for: `["Resolution": .text("Done")]`
+    public fun move(key: String, to: String, comment: String = "", own: [String: Value] = [:]) fails JiraError {
+        let fields = self.owned(own)?
+        var tried = 0
+        loop {
+            tried += 1
+            let v = self.ask("GET", of(key, "?fields=status&expand=transitions")?)?
+            self.touched(intAt(v, "id"))
+            let now = textAt(v, "fields.status.name")
+            if now.lowercased() == to.lowercased() {
+                return
+            }
+            let ways = listAt(v, "transitions")
+            let way = ways.filter({ textAt(it, "to.name").lowercased() == to.lowercased() }).first ?? ways.filter({ textAt(it, "name").lowercased() == to.lowercased() }).first
+            if way == nil {
+                let all = ways.map { textAt(it, "to.name") }.join(", ")
+                return err(.invalid(if all.isEmpty { "{key} is in \"{now}\", and this account can move it nowhere" } else { "{key} is in \"{now}\", and there is no way to \"{to}\" from there, only to {all}" }))
+            }
+            let w = way ?? js.Value.null
+            let said: String? = if comment.isEmpty { nil } else { some(object([("comment", "[{object([("add", object([("body", document(comment))]))])}]")])) }
+            let r = self.ask("POST", of(key, "/transitions")?, object([("transition", object([("id", js.encode(textAt(w, "id")))])), ("fields", if fields.isEmpty { nil } else { some(object(fields)) }), ("update", said)]))
+            let e = r.err() ?? return
+            let isLost = if let .connect(_) = e { true } else { e.status() >= 500 || e.status() == 409 }
+            if !isLost || tried >= 4 {
+                return err(e)
+            }
+            time.sleep(0.3 * Double(tried))
+        }
+    }
+
+    /// The names of the statuses that an issue can be moved to now.
+    public fun ways(key: String) fails JiraError -> [String] = listAt(self.ask("GET", of(key, "/transitions")?)?, "transitions").map { textAt(it, "to.name") }.toList()
+
+    // ---------- comments ----------
+
+    /// Writes a comment.
+    ///
+    /// @param text as Markdown
+    /// @param isInternal in Jira Service Management, only the team sees it, not the customer
+    /// @param role only people with this role in the project see it
+    public fun comment(key: String, text: String, isInternal: Bool = false, role: String = "") fails JiraError -> Comment =
+        commentOf(self.ask("POST", of(key, "/comment")?, object([
+            ("body", document(text)),
+            ("visibility", if role.isEmpty { nil } else { some(object([("type", "\"role\""), ("value", js.encode(role))])) }),
+            ("properties", if isInternal { "[\{\"key\":\"sd.public.comment\",\"value\":\{\"internal\":true\}\}]" } else { nil })
+        ]))?)
+
+    /// The comments of an issue, the oldest first.
+    public fun comments(key: String, limit: Int = 100) fails JiraError -> [Comment] = (self.list(of(key, "/comment?orderBy=created")?, limit: limit)?).map(commentOf).toList()
+
+    /// Changes a comment.
+    ///
+    /// @param id `Comment.id`
+    public fun rewrite(key: String, id: Int, text: String) fails JiraError -> Comment = commentOf(self.ask("PUT", of(key, "/comment/{id}")?, object([("body", document(text))]))?)
+
+    /// Writes one comment that is kept up to date instead of a new one each time, as a bot does with its report.
+    ///
+    /// @param mark a word that finds it again; Jira keeps it with the issue, and nobody sees it
+    public fun report(key: String, mark: String, text: String) fails JiraError -> Comment {
+        if mark.isEmpty || mark.count > 100 || !mark.bytes().all { (it >= 48 && it <= 57) || (it >= 65 && it <= 90) || (it >= 97 && it <= 122) || it == 45 || it == 46 || it == 95 } {
+            return err(.invalid("a mark is a word of letters, digits and - . _"))
+        }
+        let place = of(key, "/properties/suraes.report.{mark}")?
+        when self.ask("GET", place) {
+            ok(v) -> {
+                let r = self.rewrite(key, intAt(v, "value.comment"), text)
+                if r.err()?.isMissing() != some(true) {
+                    return r
+                }
+                // (somebody has deleted it)
+            }
+            err(e) -> if !e.isMissing() {
+                return err(e)
+            }
+        }
+        let c = self.comment(key, text)?
+        self.ask("PUT", place, object([("comment", "{c.id}")]))?
+        c
+    }
+
+    // ---------- links and files ----------
+
+    /// Draws a line from one issue to another: `link("OPS-7", "Blocks", "OPS-9")` says that OPS-7 blocks OPS-9.
+    ///
+    /// @param type the name of the kind of link: `Blocks`, `Relates`, `Duplicate`, …
+    public fun link(key: String, type: String, to: String) fails JiraError {
+        of(key)?
+        of(to)?
+        // (Jira does not make the same link twice)
+        self.ask("POST", "/issueLink", object([("type", named(type)), ("inwardIssue", object([("key", js.encode(key))])), ("outwardIssue", object([("key", js.encode(to))]))]), repeats: true)?
+    }
+
+    /// Links an issue to a page elsewhere; the same address again only changes the title.
+    public fun refer(key: String, address: String, title: String) fails JiraError {
+        // (an id may be 255 letters long)
+        let id: String? = if address.count <= 255 { some(js.encode(address)) } else { nil }
+        self.ask("POST", of(key, "/remotelink")?, object([("globalId", id), ("object", object([("url", js.encode(address)), ("title", js.encode(title))]))]), repeats: id != nil)?
+    }
+
+    /// Adds a file to an issue; it is sent piece by piece.
+    ///
+    /// @param file its path here
+    /// @param name its name there, or that of the file
+    public fun attach(key: String, file: String, name: String = "") fails JiraError -> Attachment {
+        if !fs.exists(file) {
+            return err(.invalid("there is no file {file}"))
+        }
+        let r = self.send("POST", self.address(of(key, "/attachments")?), http.multipartBody([http.filePart("file", file, filename: name)]))?
+        let v = js.decode[js.Value](r.text().ok() ?? "").mapErr { e -> JiraError.answer("the answer is no JSON: {e.message()}") }?
+        attachmentOf((v.asList() ?? []).first ?? return err(.answer("Jira took no file")))
+    }
+
+    /// Fetches a file of an issue to a path here.
+    public fun fetch(file: Attachment, path: String) fails JiraError {
+        self.send("GET", self.address("/attachment/content/{file.id}"), http.Body(), toFile: path)?
+    }
+
+    // ---------- the rest ----------
+
+    /// Notes time that somebody has worked on an issue.
+    ///
+    /// @param started seconds since 1970, or now less the time worked
+    public fun work(key: String, seconds: Int, text: String = "", started: Double = 0.0) fails JiraError {
+        if seconds < 60 {
+            return err(.invalid("Jira counts work in minutes"))
+        }
+        let from = if started > 0.0 { started } else { time.now() - Double(seconds) }
+        let moment = "{date.utc(from).iso()[:19]}.000+0000"
+        self.ask("POST", of(key, "/worklog")?, object([("timeSpentSeconds", "{seconds}"), ("started", js.encode(moment)), ("comment", if text.isEmpty { nil } else { some(document(text)) })]))?
+    }
+
+    /// What has been changed in an issue, the oldest first.
+    public fun changes(key: String, limit: Int = 1000) fails JiraError -> [Change] {
+        var out: [Change] = []
+        if limit > 0 {
+            self.each(of(key, "/changelog")?) { v ->
+                out.extend(changesOf(v, userOf(at(v, "author")), textAt(v, "created")))
+                out.count < limit
+            }?
+        }
+        if out.count > limit { out[:limit] } else { out }
+    }
+
+    /// Projects that this account sees.
+    ///
+    /// @param search what is in their key or name
+    public fun projects(search: String = "", limit: Int = 100) fails JiraError -> [Project] = (self.list("/project/search{if search.isEmpty { "" } else { "?query={escaped(search)}" }}", limit: limit)?).map(projectOf).toList()
+
+    /// Whose token this is.
+    public fun me() fails JiraError -> User = userOf(self.ask("GET", "/myself")?)
+
+    /// People whose name or email address begins with `search`.
+    public fun people(search: String, limit: Int = 20) fails JiraError -> [User] = ((self.ask("GET", "/user/search?query={escaped(search)}&maxResults={limit.clamp(1, 1000)}")?).asList() ?? []).map(userOf).toList()
+
+    /// A person as a field takes them.
+    fun person(who: String) fails JiraError -> String {
+        if !who.contains("@") {
+            return object([("accountId", js.encode(who))])
+        }
+        // (people may hide their address: then the one that Jira finds by it has none)
+        let l = (self.people(who)?).filter { it.email.isEmpty || it.email.lowercased() == who.lowercased() }.toList()
+        let sure = l.filter { !it.email.isEmpty }.toList()
+        let found = if sure.isEmpty { l } else { sure }
+        if found.count != 1 {
+            return err(.invalid(if found.isEmpty { "Jira finds nobody with the address {who}" } else { "Jira finds {found.count} people for {who}: give the id of one, from `people`" }))
+        }
+        object([("accountId", js.encode(found[0].id))])
+    }
+}

@@ -1,0 +1,276 @@
+//! The connection to Jira: who asks, how often, and one page after the other.
+
+import std.base64
+import std.env
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.url
+import std.x509
+import errors
+import errors.{JiraError}
+import paths.{at, flagAt, intAt, listAt, textAt}
+
+/// Jira Cloud, for one account. Share one by all tasks of a program: it keeps its connections. Nothing is sent yet.
+///
+/// Without a token, only what is public can be read.
+///
+/// @param site `example.atlassian.net`; without it, the variable `JIRA_BASE_URL`. With a token of OAuth, or one with scopes: `https://api.atlassian.com/ex/jira/<cloud id>`
+/// @param user the email address that the token belongs to, or `JIRA_USER_EMAIL`; "" for a token of OAuth
+/// @param token an API token, or `JIRA_API_TOKEN`
+/// @param patience how many seconds, at most, a call waits when there were too many requests
+public fun connect(site: String = "", user: String = "", token: String = "", timeout: Double = 60.0, patience: Double = 60.0, roots: [x509.Cert] = []) fails JiraError -> Client {
+    var to = if site.isEmpty { env.var("JIRA_BASE_URL") ?? return err(.invalid("which site? example.atlassian.net")) } else { site }
+    if !to.contains("://") {
+        to = "https://{to}"
+    }
+    while to.endsWith("/") {
+        to = to[:to.count - 1]
+    }
+    let there = url.parse(to).ok() ?? return err(.invalid("\"{to}\" is no address"))
+    if there.host().isEmpty || (there.scheme() != "https" && there.scheme() != "http") {
+        return err(.invalid("a site is example.atlassian.net, not \"{site}\""))
+    }
+    // (what is given counts, and not half of it from elsewhere)
+    let isGiven = !user.isEmpty || !token.isEmpty || !site.isEmpty
+    let who = if isGiven { user } else { env.var("JIRA_USER_EMAIL") ?? "" }
+    let key = if isGiven { token } else { env.var("JIRA_API_TOKEN") ?? "" }
+    if key.isEmpty && !who.isEmpty {
+        return err(.invalid("a user needs a token"))
+    }
+    if (who + key).bytes().any { it <= 32 || it >= 127 } || who.contains(":") {
+        return err(.invalid("this is no user or no token"))
+    }
+    let pass = if key.isEmpty { "" } else if who.isEmpty { "Bearer {key}" } else { "Basic {base64.encode("{who}:{key}".bytes())}" }
+    Client(pass: pass, endpoint: to, patience: patience, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots))
+}
+
+/// What a field is.
+internal struct Field {
+    internal id: String
+    internal name: String
+    /// `string`, `number`, `option`, `array`, …
+    internal type: String
+    /// What is in an array.
+    internal items: String
+    /// Which kind of own field: `…:textarea`
+    internal custom: String
+}
+
+public class Client {
+    let pass: String
+    internal let endpoint: String
+    internal let patience: Double
+    let http: http.Client
+    let known: Mutex[[Field]] = Mutex([])
+    /// The newest issues that were changed here, which a search may not know yet.
+    let fresh: Mutex[[Int]] = Mutex([])
+
+    // ---------- anything ----------
+
+    /// Any request of the API that answers with JSON.
+    ///
+    /// @param path with its query: `/issue/OPS-7/watchers`; that of another API begins with `/rest/`: `/rest/agile/1.0/board`
+    /// @param body as JSON
+    public fun call(method: String, path: String, body: String = "") fails JiraError -> js.Value = self.ask(method, path, body)
+
+    /// What is at a path, as a struct of yours with `@derive(Json)`: name the fields as Jira does, and leave out the others.
+    public fun read[T: Json](path: String) fails JiraError -> T =
+        js.decode[T](js.encode(self.ask("GET", path)?)).mapErr { e -> .answer("{path} is not of the struct asked for: {e.message()}") }
+
+    /// Any list, over as many pages as it takes.
+    public fun list(path: String, limit: Int = 100) fails JiraError -> [js.Value] {
+        var out: [js.Value] = []
+        if limit > 0 {
+            self.each(path, page: limit) { v ->
+                out.append(v)
+                out.count < limit
+            }?
+        }
+        out
+    }
+
+    /// Goes through any list, without holding all of it, until `body` returns false.
+    ///
+    /// @param page how many are asked for at a time, up to 100
+    public fun each(path: String, page: Int = 100, body: (js.Value) -> Bool) fails JiraError {
+        let base = "{path}{if path.contains("?") { "&" } else { "?" }}maxResults={page.max(1).min(100)}"
+        var from = 0
+        var before = ""
+        loop {
+            let v = self.ask("GET", "{base}&startAt={from}")?
+            var l = v.asList()
+            for name in ["values", "comments", "worklogs", "issues", "histories"] {
+                if l == nil {
+                    l = at(v, name).asList()
+                }
+            }
+            let now = l ?? return err(.answer("{path} is no list"))
+            // (some lists know no pages, and give the same again)
+            let first = if v.asList() == nil || now.isEmpty { "" } else { js.encode(now[0]) }
+            if !first.isEmpty && first == before {
+                return
+            }
+            before = first
+            for x in now {
+                if !body(x) {
+                    return
+                }
+            }
+            from += now.count
+            // (a list alone says nothing of its end)
+            let isLast = if v.asList() != nil { false } else { at(v, "isLast").asBool() ?? (from >= intAt(v, "total")) }
+            if now.isEmpty || isLast {
+                return
+            }
+        }
+    }
+
+    // ---------- fields ----------
+
+    /// A field by its name or its id.
+    internal fun field(name: String) fails JiraError -> Field {
+        for isNew in [false, true] {
+            if isNew || self.known.with({ inout l -> l.isEmpty }) {
+                let all = ((self.ask("GET", "/field")?).asList() ?? []).map { f ->
+                    Field(id: textAt(f, "id"), name: textAt(f, "name"), type: textAt(f, "schema.type"), items: textAt(f, "schema.items"), custom: textAt(f, "schema.custom"))
+                }.toList()
+                self.known.with { inout l -> l = all }
+            }
+            let all = self.known.with { inout l -> l }
+            if let f = all.filter({ it.id == name }).first {
+                return f
+            }
+            let same = all.filter { it.name.lowercased() == name.lowercased() }
+            if same.count == 1 {
+                return same[0]
+            }
+            if same.count > 1 {
+                return err(.invalid("there are {same.count} fields named {name}: say which one by its id: {same.map { it.id }.join(", ")}"))
+            }
+        }
+        err(.invalid("there is no field named {name}"))
+    }
+
+    // ---------- requests ----------
+
+    internal fun touched(id: Int) {
+        if id > 0 {
+            self.fresh.with { inout l ->
+                l = (l.filter { it != id }.toList() + [id])
+                if l.count > 50 {
+                    l = l[l.count - 50:]
+                }
+            }
+        }
+    }
+
+    internal fun newest() -> [Int] = self.fresh.with { inout l -> l }
+
+    /// @param repeats whether it may go out again when nobody knows if the first one arrived; what only reads, puts or deletes always may
+    internal fun ask(method: String, path: String, body: String = "", repeats: Bool = false) fails JiraError -> js.Value {
+        let r = self.send(method, self.address(path), if body.isEmpty { http.Body() } else { http.jsonBody(body) }, repeats: repeats)?
+        let text = r.text().mapErr { e -> JiraError.answer("the answer is no text: {e.message()}") }?
+        if text.trim().isEmpty { js.Value.null } else { js.decode[js.Value](text).mapErr { e -> JiraError.answer("the answer is no JSON: {e.message()}") }? }
+    }
+
+    internal fun address(path: String) -> String = if path.startsWith("/rest/") { self.endpoint + path } else { "{self.endpoint}/rest/api/3{path}" }
+
+    /// Whether the token may go to this address.
+    fun isOwn(address: String) -> Bool {
+        let (a, b) = (url.parse(address).ok() ?? return false, url.parse(self.endpoint).ok() ?? return false)
+        a.scheme() == b.scheme() && a.port() == b.port() && a.host() == b.host()
+    }
+
+    /// Sends a request until it is answered for good; an answer that is an error becomes one.
+    ///
+    /// @param toFile where a file goes
+    internal fun send(method: String, address: String, body: http.Body, repeats: Bool = false, toFile: String = "") fails JiraError -> http.Response {
+        let again = repeats || ["GET", "PUT", "DELETE"].contains(method)
+        var there = address
+        var chance = Rng()
+        var tried = 0
+        var hops = 0
+        var waited = 0.0
+        loop {
+            var headers = ["User-Agent": "suraes-jira", "Accept": if toFile.isEmpty { "application/json" } else { "*/*" }]
+            if self.isOwn(there) {
+                if !self.pass.isEmpty {
+                    headers["Authorization"] = self.pass
+                }
+                if !body.parts.isEmpty {
+                    // (Jira wants it for files, or it takes them for an attack)
+                    headers["X-Atlassian-Token"] = "no-check"
+                }
+            }
+            var wait = Double(1 << tried.min(6)) * (0.5 + 0.5 * chance.next())
+            var problem = JiraError.answer("")
+            when self.http.send(method, there, body: body, headers: headers, toFile: toFile) {
+                ok(r) -> {
+                    // with a wrong token, Jira answers as if there were none: lists would just be empty
+                    if !self.pass.isEmpty && (r.headers.get("x-seraph-loginreason") ?? "").contains("AUTHENTICATED_FAILED") {
+                        return err(.server(status: 401, reason: "the user or the token is wrong, or the token has expired"))
+                    }
+                    if r.status < 300 {
+                        return r
+                    }
+                    if r.status < 400 {
+                        // a file lies elsewhere: the token does not go along
+                        let to = whole(r.headers.get("location") ?? "", there)
+                        hops += 1
+                        if hops > 5 || !to.startsWith("http") || method != "GET" || to.startsWith("http://") && there.startsWith("https://") {
+                            return err(.answer("Jira sends the request on, to \"{to.split("?")[0]}\""))
+                        }
+                        there = to
+                        continue
+                    }
+                    if method == "DELETE" && r.status == 404 && tried > 0 {
+                        // the first try did it, and only its answer was lost
+                        return r
+                    }
+                    problem = errors.refused(r.status, r.text().ok() ?? "")
+                    if r.status == 429 {
+                        // Jira did nothing: any request may go out again
+                        wait = (r.headers.get("retry-after")?.parseDouble().ok() ?? 5.0).max(wait)
+                        if waited + wait > self.patience {
+                            return err(.busy(Int(wait) + 1))
+                        }
+                    } else if !(again && r.status >= 500) || tried >= 4 {
+                        return err(problem)
+                    }
+                }
+                err(e) -> {
+                    problem = .connect(e.message())
+                    if !again || tried >= 4 {
+                        return err(problem)
+                    }
+                }
+            }
+            if waited + wait > self.patience {
+                return err(problem)
+            }
+            time.sleep(wait)
+            waited += wait
+            tried += 1
+        }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.http.closeIdle()
+    }
+}
+
+/// An address that is given from the root of a server, with the server.
+fun whole(to: String, from: String) -> String {
+    if !to.startsWith("/") || to.startsWith("//") {
+        return to
+    }
+    let parts = from.split("/")
+    "{parts[0]}//{parts[2]}{to}"
+}
+
+/// For one part of a path or a query.
+internal fun escaped(s: String) -> String = url.percentEncode(s)
