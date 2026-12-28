@@ -44,7 +44,8 @@ the rest works.
   and SVG drawings, as they are while you write. A picture from the web is named only, not fetched, and an address on the web is asked
   about before the browser opens it.
 - **Knows the language**, through `suraes lsp`: errors while you type, completion, what a name is (rest the pointer on
-  it), its definition (F12 or Command-click), its uses (Shift-F12), and a new name everywhere (F2).
+  it), its definition (F12 or Command-click; Option-F12 opens it over the text,
+  where it can be edited too: Escape closes it, F12 goes there), its uses (Shift-F12), and a new name everywhere (F2).
 - **Runs the app where you choose**: beside the Run button is a list of this computer, simulators, emulators, phones and the
   browser (Shift-Command-R). Each save shows in the running app, with its state kept; in the browser the page loads again, at
   the screen it was on. The + at the end of a row adds a device: the app then runs on all of them at once, and each save
