@@ -1,0 +1,264 @@
+//! One GraphQL address of a shop: tokens, points, and trying again.
+
+import std.httpclient as http
+import std.json as js
+import std.random.{Rng}
+import std.task.{Mutex}
+import std.time
+import std.x509
+import errors
+import errors.{ShopifyError}
+import paths.{at, intAt, listAt, textAt}
+
+/// The points that Shopify gives an app for a shop: each question costs some, and they come back by the second.
+struct Points {
+    have: Double = -1.0
+    most: Double = 0.0
+    perSecond: Double = 0.0
+    /// When `have` was right.
+    at: Double = 0.0
+    /// What the questions under way were counted with.
+    open: Double = 0.0
+}
+
+internal struct Token {
+    internal text: String
+    /// When it ends; 0 for never.
+    internal end: Double = 0.0
+}
+
+internal class Graph {
+    internal let endpoint: String
+    /// Where tokens are asked for, or "".
+    let door: String
+    let id: String
+    let secret: String
+    let header: String
+    let patience: Double
+    internal let http: http.Client
+    let token: Mutex[Token]
+    let points: Mutex[Points] = Mutex(Points())
+    /// What each question has cost before.
+    let costs: Mutex[[String: Double]] = Mutex([:])
+
+    /// The data of an answer.
+    ///
+    /// @param variables as JSON
+    /// @param repeats whether it may go out again when nobody knows if the first one was done; a question always may
+    internal fun ask(query: String, variables: String = "", repeats: Bool = false) fails ShopifyError -> js.Value {
+        let isQuestion = !query.trimStart().startsWith("mutation") && !query.trimStart().startsWith("subscription")
+        let again = isQuestion || repeats
+        let body = http.jsonBody("\{\"query\":{js.encode(query)}{if variables.isEmpty { "" } else { ",\"variables\":{variables}" }}\}")
+        var chance = Rng()
+        var tried = 0
+        var isRenewed = false
+        let end = time.now() + self.patience
+        loop {
+            let cost = self.take(query, end)?
+            var wait = Double(1 << tried.min(6)) * (0.5 + 0.5 * chance.next())
+            var problem = ShopifyError.answer("")
+            when self.http.send("POST", self.endpoint, body: body, headers: self.headers()?) {
+                err(e) -> {
+                    self.give(cost, js.Value.null, query)
+                    problem = .connect(e.message())
+                    if !again || tried >= 4 {
+                        return err(problem)
+                    }
+                }
+                ok(r) -> {
+                    let v = js.decode[js.Value](r.text().ok() ?? "").ok() ?? js.Value.null
+                    self.give(cost, at(v, "extensions.cost"), query)
+                    // (some errors come as a bare list)
+                    let wrong = if v.asList() != nil { v } else { at(v, "errors") }
+                    if r.status == 200 && wrong.isNull() {
+                        if at(v, "data").isNull() {
+                            return err(.answer("Shopify answered without data"))
+                        }
+                        return at(v, "data")
+                    }
+                    if r.status == 401 && !self.door.isEmpty && !isRenewed {
+                        // the token has ended early: with a new one, once
+                        isRenewed = true
+                        self.token.with { inout t -> t = Token(text: "") }
+                        continue
+                    }
+                    problem = errors.failure(r.status, if r.status != 200 && wrong.isNull() { at(v, "error") } else { wrong })
+                    if r.status == 429 || problem.has("THROTTLED") {
+                        // nothing was done: any question may go out again
+                        self.learn(query, listAt(v, "errors").first.map { at(it, "extensions") } ?? js.Value.null)
+                        wait = (r.headers.get("retry-after")?.parseDouble().ok() ?? 1.0).max(0.5 * wait)
+                        if time.now() + wait > end {
+                            return err(.busy(Int(wait) + 1))
+                        }
+                    } else if !again || tried >= 4 || !(r.status >= 500 || problem.has("INTERNAL_SERVER_ERROR") || problem.has("TIMEOUT")) {
+                        return err(problem)
+                    }
+                }
+            }
+            if time.now() + wait > end {
+                return err(problem)
+            }
+            time.sleep(wait)
+            tried += 1
+        }
+    }
+
+    // ---------- points ----------
+
+    /// Waits until there are enough points for a question, and counts them as gone.
+    fun take(query: String, end: Double) fails ShopifyError -> Double {
+        // (one that was never asked is let through: Shopify then says what it costs)
+        let cost = self.costs.with({ inout m -> m.get(query) }) ?? 10.0
+        loop {
+            let missing = self.points.with { inout p ->
+                if p.have < 0.0 {
+                    p.open += cost
+                    return 0.0
+                }
+                let now = time.now()
+                p.have = (p.have + (now - p.at) * p.perSecond).min(p.most)
+                p.at = now
+                if p.have >= cost.min(p.most) {
+                    p.have -= cost
+                    p.open += cost
+                    return 0.0
+                }
+                (cost.min(p.most) - p.have) / p.perSecond.max(1.0)
+            }
+            if missing <= 0.0 {
+                return cost
+            }
+            if time.now() + missing > end {
+                return err(.busy(Int(missing) + 1))
+            }
+            time.sleep(missing.max(0.02))
+        }
+    }
+
+    /// Sets the points right after an answer.
+    fun give(cost: Double, told: js.Value, query: String) {
+        let now = time.now()
+        let have = numberAt(told, "throttleStatus.currentlyAvailable")
+        self.points.with { inout p ->
+            p.open = (p.open - cost).max(0.0)
+            if let h = have {
+                // Shopify may not have seen yet what else is under way
+                p.have = (h - p.open).max(0.0)
+                p.most = numberAt(told, "throttleStatus.maximumAvailable") ?? 2000.0
+                p.perSecond = numberAt(told, "throttleStatus.restoreRate") ?? 100.0
+                p.at = now
+            }
+        }
+        if let asked = numberAt(told, "requestedQueryCost") {
+            self.costs.with { inout m ->
+                if m.count > 500 {
+                    m = [:]
+                }
+                m[query] = asked
+            }
+        }
+    }
+
+    fun learn(query: String, extensions: js.Value) {
+        if let c = numberAt(extensions, "cost") {
+            self.costs.with { inout m -> m[query] = c }
+        }
+    }
+
+    // ---------- tokens ----------
+
+    fun headers() fails ShopifyError -> [String: String] {
+        var h = ["User-Agent": "suraes-shopify", "Accept": "application/json"]
+        let t = self.pass()?
+        if !t.isEmpty {
+            h[self.header] = t
+        }
+        h
+    }
+
+    /// The token, a new one when it is about to end.
+    fun pass() fails ShopifyError -> String {
+        if self.door.isEmpty {
+            return self.token.get().text
+        }
+        // (under the lock, so that many tasks ask for one)
+        self.token.with { inout t ->
+            if !t.text.isEmpty && time.now() < t.end - 300.0 {
+                return ok(t.text)
+            }
+            let r = self.http.send("POST", self.door, body: http.formBody([("grant_type", "client_credentials"), ("client_id", self.id), ("client_secret", self.secret)]), headers: ["Accept": "application/json"]).mapErr { e -> ShopifyError.connect(e.message()) }?
+            let v = js.decode[js.Value](r.text().ok() ?? "").ok() ?? js.Value.null
+            let text = textAt(v, "access_token")
+            if r.status != 200 || text.isEmpty {
+                let why = textAt(v, "error_description")
+                return err(.server(status: r.status, code: textAt(v, "error"), reason: if why.isEmpty { "Shopify gives no token for this app and shop" } else { why }))
+            }
+            t = Token(text: text, end: time.now() + Double(intAt(v, "expires_in").max(60)))
+            ok(text)
+        }
+    }
+
+    // ---------- pages ----------
+
+    /// Goes through a list. When Shopify finds a page too costly, it asks for smaller ones.
+    ///
+    /// @param path where the list is in the answer
+    /// @param query takes `$n: Int!` and `$after: String`
+    internal fun pages(query: String, variables: [(String, String)], path: String, page: Int, body: (js.Value) fails ShopifyError -> Bool) fails ShopifyError {
+        var n = page.clamp(1, 250)
+        var after = "null"
+        loop {
+            let v = when self.ask(query, object([("n", "{n}"), ("after", after)] + variables)) {
+                ok(v) -> v
+                err(e) -> {
+                    let isDear = e.has("MAX_COST_EXCEEDED")
+                    if n == 1 || !(isDear || e.has("INTERNAL_SERVER_ERROR") || e.has("TIMEOUT")) {
+                        return err(e)
+                    }
+                    n = (n / (if isDear { 2 } else { 4 })).max(1)
+                    continue
+                }
+            }
+            let l = at(v, path)
+            for x in listAt(l, "nodes") {
+                if !body(x)? {
+                    return
+                }
+            }
+            let next = textAt(l, "pageInfo.endCursor")
+            if at(l, "pageInfo.hasNextPage").asBool() != some(true) || next.isEmpty {
+                return
+            }
+            after = js.encode(next)
+        }
+    }
+}
+
+/// @param door where tokens are asked for with `id` and `secret`, or ""
+internal fun graphAt(endpoint: String, door: String, id: String, secret: String, header: String, token: String, timeout: Double, patience: Double, roots: [x509.Cert]) fails ShopifyError -> Graph {
+    if token.bytes().any { it <= 32 || it >= 127 } {
+        return err(.invalid("this is no token"))
+    }
+    // (a redirect would take the token along)
+    Graph(endpoint: endpoint, door: door, id: id, secret: secret, header: header, patience: patience, http: http.Client(timeout: timeout, maxRedirects: 0, maxIdlePerHost: 16, roots: roots), token: Mutex(Token(text: token)))
+}
+
+fun numberAt(v: js.Value, path: String) -> Double? = at(v, path).asDouble()
+
+/// An object of what is JSON already.
+internal fun object(l: [(String, String)]) -> String = "\{{l.map { (k, v) -> "{js.encode(k)}:{v}" }.join(",")}\}"
+
+/// What of a mutation came out, when Shopify did it.
+internal fun done(data: js.Value) fails ShopifyError -> js.Value {
+    var first = js.Value.null
+    for (_, v) in data.asMap() ?? [:] {
+        let l = errors.refusals(v)
+        if !l.isEmpty {
+            return err(.refused(l))
+        }
+        if first.isNull() {
+            first = v
+        }
+    }
+    first
+}

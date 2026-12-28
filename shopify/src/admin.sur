@@ -1,0 +1,582 @@
+//! What an app or the owner of a shop does: products, stock, orders and customers, and exporting all of it.
+
+import std.decimal.{Decimal}
+import std.env
+import std.file
+import std.fs
+import std.httpclient as http
+import std.json as js
+import std.net
+import std.time
+import std.url
+import std.uuid
+import std.x509
+import errors.{ShopifyError}
+import graph.{Graph, done, graphAt, object}
+import objects
+import objects.{Customer, Location, Order, Product, Stock, customerOf, locationOf, orderOf, productOf}
+import paths.{at, intAt, listAt, textAt}
+
+/// The version of Shopify's API that this package was written for.
+public const VERSION = "2026-10"
+
+/// A shop's `Client`, for one app. Share one by all tasks of a program: they share the points that Shopify gives. Nothing is sent yet.
+///
+/// Either with a token, or with the client id and the secret of an app that is installed in the shop: then the package asks for tokens itself, which last a day.
+///
+/// @param shop `my-shop`, or `my-shop.myshopify.com`
+/// @param token of the Admin API; without anything, the variable `SHOPIFY_ACCESS_TOKEN`
+/// @param patience how many seconds, at most, a call waits for points and for a shop that does not answer
+public fun connect(shop: String, token: String = "", id: String = "", secret: String = "", version: String = VERSION, timeout: Double = 60.0, patience: Double = 60.0, roots: [x509.Cert] = []) fails ShopifyError -> Client {
+    let isApp = !id.isEmpty || !secret.isEmpty
+    if isApp && (id.isEmpty || secret.isEmpty || !token.isEmpty) {
+        return err(.invalid("give a token, or the id and the secret of an app"))
+    }
+    let t = if token.isEmpty && !isApp { env.var("SHOPIFY_ACCESS_TOKEN") ?? "" } else { token }
+    let base = home(shop)?
+    // (an address with a path is one of its own, as a proxy has)
+    let endpoint = if base.split("/").count > 3 { base } else { "{base}/admin/api/{version}/graphql.json" }
+    Client(graph: graphAt(endpoint, if isApp { "{base}/admin/oauth/access_token" } else { "" }, id, secret, "X-Shopify-Access-Token", t, timeout, patience, roots)?, http: http.Client(timeout: 600.0, maxIdlePerHost: 2, roots: roots))
+}
+
+/// The address of a shop.
+internal fun home(shop: String) fails ShopifyError -> String {
+    var s = shop.trim()
+    while s.endsWith("/") {
+        s = s[:s.count - 1]
+    }
+    if s.contains("://") {
+        let u = url.parse(s).ok()
+        if u?.host().isEmpty != some(false) {
+            return err(.invalid("\"{shop}\" is no address"))
+        }
+        return s
+    }
+    let name = if s.contains(".") { s } else { "{s}.myshopify.com" }
+    if s.isEmpty || !name.bytes().all { (it >= 97 && it <= 122) || (it >= 65 && it <= 90) || (it >= 48 && it <= 57) || it == 45 || it == 46 } {
+        return err(.invalid("a shop is named my-shop or my-shop.myshopify.com, not \"{shop}\""))
+    }
+    "https://{name}"
+}
+
+/// A variant to be: what `Client.save` takes.
+public struct NewVariant {
+    /// `["Size": "M"]`; empty for a product that has only one.
+    public options: [String: String] = [:]
+    public price: Decimal
+    public sku: String = ""
+    /// The older, higher price that is shown struck through.
+    public before: Decimal? = nil
+    /// How many there are, by the id of the place; empty leaves it.
+    public stock: [String: Int] = [:]
+}
+
+public class Client {
+    internal let graph: Graph
+    let http: http.Client
+
+    // ---------- anything ----------
+
+    /// Asks for anything, as a struct of yours: its fields are named as in the question.
+    ///
+    /// ```
+    /// @derive(Json)
+    /// struct Answer \{ shop: Shop \}
+    /// sh.query[Answer]("\{ shop \{ name \} \}")?
+    /// ```
+    ///
+    /// @param variables as JSON
+    public fun query[T: Json](query: String, variables: String = "") fails ShopifyError -> T {
+        let v = self.graph.ask(query, variables: variables)?
+        js.decode[T](js.encode(v)).mapErr { e -> .answer("the answer is not of the struct asked for: {e.message()}") }
+    }
+
+    /// Changes anything with a mutation of one or more fields; what Shopify writes into `userErrors` is an error here. Ask for them, with `field` and `message`.
+    ///
+    /// @param repeats whether it may be sent again when the answer got lost: true only for what does the same when it is done twice, or has `@idempotent`
+    /// @return the first field of the answer
+    public fun change(mutation: String, variables: String = "", repeats: Bool = false) fails ShopifyError -> js.Value = done(self.graph.ask(mutation, variables: variables, repeats: repeats)?)
+
+    /// Goes through any list of the shop, page by page, until `body` returns false.
+    ///
+    /// @param list its name: `collections`
+    /// @param fields of each: `id title`
+    /// @param search in [Shopify's notation](https://shopify.dev/docs/api/usage/search-syntax): `updated_at:>2026-12-01`
+    /// @param more arguments, such as `sortKey: UPDATED_AT, reverse: true`
+    public fun each(list: String, fields: String, search: String = "", more: String = "", page: Int = 100, body: (js.Value) -> Bool) fails ShopifyError = self.walk(list, fields, search, more, page) { ok(body(it)) }
+
+    fun walk(list: String, fields: String, search: String, more: String, page: Int, body: (js.Value) fails ShopifyError -> Bool) fails ShopifyError {
+        let q = if search.isEmpty { ("", "") } else { (", $q: String", ", query: $q") }
+        let extra = if more.isEmpty { "" } else { ", {more}" }
+        self.graph.pages("query($n: Int!, $after: String{q.0}) \{ {list}(first: $n, after: $after{q.1}{extra}) \{ nodes \{ {fields} \} pageInfo \{ hasNextPage endCursor \} \} \}",
+            if search.isEmpty { [] } else { [("q", js.encode(search))] }, list, page, body)
+    }
+
+    // ---------- products ----------
+
+    /// Products with all their variants.
+    ///
+    /// @param search `status:active tag:tea`, or words
+    public fun products(search: String = "", limit: Int = 100) fails ShopifyError -> [Product] {
+        var out: [Product] = []
+        if limit > 0 {
+            self.eachProduct(search: search, page: limit) { p ->
+                out.append(p)
+                out.count < limit
+            }?
+        }
+        out
+    }
+
+    /// Goes through products without holding them. For all of a large shop, `export` is faster.
+    public fun eachProduct(search: String = "", page: Int = 50, body: (Product) -> Bool) fails ShopifyError =
+        self.walk("products", "{objects.PRODUCT} variants(first: 50) \{ nodes \{ {objects.VARIANT} \} pageInfo \{ hasNextPage endCursor \} \}", search, "", page.min(50)) { v -> ok(body(self.whole(v)?)) }
+
+    /// A product by its handle or id; nil when there is none.
+    public fun product(name: String) fails ShopifyError -> Product? {
+        let by = if name.startsWith("gid://") { "id" } else { "handle" }
+        let v = self.graph.ask("query($by: ProductIdentifierInput!) \{ productByIdentifier(identifier: $by) \{ {objects.PRODUCT} variants(first: 250) \{ nodes \{ {objects.VARIANT} \} pageInfo \{ hasNextPage endCursor \} \} \} \}",
+            variables: object([("by", object([(by, js.encode(name))]))]))?
+        let p = at(v, "productByIdentifier")
+        if p.isNull() { nil } else { some(self.whole(p)?) }
+    }
+
+    /// With the variants that did not fit in the first answer.
+    fun whole(v: js.Value) fails ShopifyError -> Product {
+        var l = listAt(v, "variants.nodes")
+        if at(v, "variants.pageInfo.hasNextPage").asBool() == some(true) {
+            l = []
+            self.graph.pages("query($id: ID!, $n: Int!, $after: String) \{ product(id: $id) \{ variants(first: $n, after: $after) \{ nodes \{ {objects.VARIANT} \} pageInfo \{ hasNextPage endCursor \} \} \} \}", [("id", js.encode(textAt(v, "id")))], "product.variants", 250) { x ->
+                l.append(x)
+                ok(true)
+            }?
+        }
+        productOf(v, l)
+    }
+
+    /// Makes a product, or changes the one with this handle: what is not given stays, and doing it twice does no harm.
+    ///
+    /// @param handle the name in its address: `warm-tea`
+    /// @param title needed for a new one
+    /// @param text the description, as HTML
+    /// @param status `ACTIVE`, `DRAFT`, `ARCHIVED` or `UNLISTED`; a new one without it is active
+    /// @param tags all of them: others go
+    /// @param variants all of them: **others go**. They need the same options, in the same order.
+    /// @param more other fields of `ProductSetInput`, as JSON: `["seo": …]`
+    public fun save(handle: String, title: String? = nil, text: String? = nil, status: String? = nil, vendor: String? = nil, type: String? = nil, tags: [String]? = nil, variants: [NewVariant]? = nil, more: [String: String] = [:]) fails ShopifyError -> Product {
+        if handle.isEmpty {
+            return err(.invalid("a product needs a handle"))
+        }
+        var l: [(String, String)] = []
+        for (k, v) in [("title", title), ("descriptionHtml", text), ("status", status), ("vendor", vendor), ("productType", type)] {
+            if let v = v {
+                l.append((k, js.encode(v)))
+            }
+        }
+        if let t = tags {
+            l.append(("tags", js.encode(t)))
+        }
+        if let v = variants {
+            l.extend(kinds(v)?)
+        }
+        for (k, v) in more {
+            l.append((k, v))
+        }
+        let v = self.change("mutation($input: ProductSetInput!, $by: ProductSetIdentifiers!) \{ productSet(synchronous: true, input: $input, identifier: $by) \{ product \{ {objects.PRODUCT} variants(first: 250) \{ nodes \{ {objects.VARIANT} \} pageInfo \{ hasNextPage endCursor \} \} \} userErrors \{ field message code \} \} \}",
+            variables: object([("input", object([("handle", js.encode(handle))] + l)), ("by", object([("handle", js.encode(handle))]))]), repeats: true)?
+        self.whole(at(v, "product"))
+    }
+
+    /// Deletes a product for good, with all that belongs to it.
+    ///
+    /// @param id `Product.id`
+    public fun delete(id: String) fails ShopifyError {
+        self.change("mutation($input: ProductDeleteInput!) \{ productDelete(input: $input) \{ deletedProductId userErrors \{ field message \} \} \}", variables: object([("input", object([("id", js.encode(id))]))]))?
+    }
+
+    // ---------- stock ----------
+
+    /// The places where the shop keeps things.
+    public fun locations() fails ShopifyError -> [Location] {
+        var out: [Location] = []
+        self.each("locations", "id name") { v ->
+            out.append(locationOf(v))
+            true
+        }?
+        out
+    }
+
+    /// How much there is of something, at each place.
+    public fun stock(sku: String) fails ShopifyError -> [Stock] {
+        let v = self.graph.ask("query($q: String!) \{ productVariants(first: 3, query: $q) \{ nodes \{ sku inventoryItem \{ id inventoryLevels(first: 100) \{ nodes \{ location \{ id name \} quantities(names: [\"available\", \"on_hand\"]) \{ name quantity \} \} \} \} \} \} \}",
+            variables: object([("q", js.encode("sku:{quoted(sku)}"))]))?
+        // (the search takes what is alike)
+        let l = listAt(v, "productVariants.nodes").filter { textAt(it, "sku") == sku }.toList()
+        if l.count != 1 {
+            return err(.invalid(if l.isEmpty { "there is nothing with the sku {sku}" } else { "there are several things with the sku {sku}" }))
+        }
+        let item = textAt(l[0], "inventoryItem.id")
+        listAt(l[0], "inventoryItem.inventoryLevels.nodes").map { x ->
+            let much = { name: String -> listAt(x, "quantities").filter({ textAt(it, "name") == name }).first.map { intAt(it, "quantity") } ?? 0 }
+            Stock(location: locationOf(at(x, "location")), available: much("available"), there: much("on_hand"), item: item)
+        }.toList()
+    }
+
+    /// Adds to what is available, or takes away: `adjust("TEA-1", -2)`. It is booked exactly once, also when an answer gets lost.
+    ///
+    /// @param by how many more, or fewer
+    /// @param at the name or id of the place; needed when there are several
+    /// @param reason `correction`, `received`, `damaged`, `shrinkage`, …
+    /// @param key the same again does nothing, for a day: give the id of your order or job when your program may do it again itself
+    /// @return how many are available now
+    public fun adjust(sku: String, by: Int, at: String = "", reason: String = "correction", key: String = "") fails ShopifyError -> Int {
+        let s = chosen(self.stock(sku)?, sku, at)?
+        let k = if key.isEmpty { uuid.v4().toString() } else { key }
+        self.book("inventoryAdjustQuantities", "InventoryAdjustQuantitiesInput", k, object([("name", "\"available\""), ("reason", js.encode(reason)), ("changes", "[{object([("inventoryItemId", js.encode(s.item)), ("locationId", js.encode(s.location.id)), ("delta", "{by}"), ("changeFromQuantity", "null")])}]")]))?
+        let now = chosen(self.stock(sku)?, sku, s.location.id)?
+        now.available
+    }
+
+    /// Sets what is available.
+    ///
+    /// @param was what you think there is: when that is wrong, because somebody has bought one meanwhile, nothing changes, and the error has the code `CHANGE_FROM_QUANTITY_STALE`. Without it, their change is lost.
+    public fun setStock(sku: String, to: Int, was: Int? = nil, at: String = "", reason: String = "correction") fails ShopifyError {
+        let s = chosen(self.stock(sku)?, sku, at)?
+        self.book("inventorySetQuantities", "InventorySetQuantitiesInput", uuid.v4().toString(), object([("name", "\"available\""), ("reason", js.encode(reason)), ("quantities", "[{object([("inventoryItemId", js.encode(s.item)), ("locationId", js.encode(s.location.id)), ("quantity", "{to}"), ("changeFromQuantity", was.map { "{it}" } ?? "null")])}]")]))?
+    }
+
+    fun book(name: String, type: String, key: String, input: String) fails ShopifyError {
+        var tried = 0
+        loop {
+            let r = self.change("mutation($input: {type}!, $key: String!) \{ {name}(input: $input) @idempotent(key: $key) \{ userErrors \{ field message code \} \} \}", variables: object([("input", input), ("key", js.encode(key))]), repeats: true)
+            let e = r.err() ?? return
+            // the first one is still at it
+            if !e.has("IDEMPOTENCY_CONCURRENT_REQUEST") || tried >= 6 {
+                return err(e)
+            }
+            tried += 1
+            time.sleep(0.25 * Double(tried))
+        }
+    }
+
+    // ---------- orders ----------
+
+    /// Orders, the newest first. Without the scope `read_all_orders`, Shopify gives those of the last 60 days.
+    ///
+    /// @param search `financial_status:paid fulfillment_status:unfulfilled`
+    public fun orders(search: String = "", limit: Int = 100) fails ShopifyError -> [Order] {
+        var out: [Order] = []
+        if limit > 0 {
+            self.eachOrder(search: search, page: limit) { o ->
+                out.append(o)
+                out.count < limit
+            }?
+        }
+        out
+    }
+
+    /// Goes through orders without holding them, the newest first.
+    public fun eachOrder(search: String = "", page: Int = 25, body: (Order) -> Bool) fails ShopifyError =
+        self.walk("orders", "{objects.ORDER} lineItems(first: 30) \{ nodes \{ {objects.LINE} \} pageInfo \{ hasNextPage endCursor \} \}", search, "sortKey: CREATED_AT, reverse: true", page.min(25)) { v -> ok(body(self.wholeOrder(v)?)) }
+
+    /// An order by its name, `#1001`, or its id; nil when there is none.
+    public fun order(name: String) fails ShopifyError -> Order? {
+        let fields = "{objects.ORDER} lineItems(first: 100) \{ nodes \{ {objects.LINE} \} pageInfo \{ hasNextPage endCursor \} \}"
+        if name.startsWith("gid://") {
+            let v = self.graph.ask("query($id: ID!) \{ order(id: $id) \{ {fields} \} \}", variables: object([("id", js.encode(name))]))?
+            return if at(v, "order").isNull() { ok(nil) } else { ok(some(self.wholeOrder(at(v, "order"))?)) }
+        }
+        let v = self.graph.ask("query($q: String!) \{ orders(first: 5, query: $q) \{ nodes \{ {fields} \} \} \}", variables: object([("q", js.encode("name:{quoted(name)}"))]))?
+        // (the search takes what is alike)
+        let l = listAt(v, "orders.nodes").filter { textAt(it, "name").replace("#", "") == name.replace("#", "") }.toList()
+        if l.isEmpty { nil } else { some(self.wholeOrder(l[0])?) }
+    }
+
+    fun wholeOrder(v: js.Value) fails ShopifyError -> Order {
+        var l = listAt(v, "lineItems.nodes")
+        if at(v, "lineItems.pageInfo.hasNextPage").asBool() == some(true) {
+            l = []
+            self.graph.pages("query($id: ID!, $n: Int!, $after: String) \{ order(id: $id) \{ lineItems(first: $n, after: $after) \{ nodes \{ {objects.LINE} \} pageInfo \{ hasNextPage endCursor \} \} \} \}", [("id", js.encode(textAt(v, "id")))], "order.lineItems", 250) { x ->
+                l.append(x)
+                ok(true)
+            }?
+        }
+        orderOf(v, l)
+    }
+
+    /// Says that all that is still open of an order has been sent. What lies at several places becomes one shipment for each.
+    ///
+    /// @param number to follow the parcel, with the `company` that brings it, or a `link`
+    /// @param tells whether Shopify writes to the customer
+    /// @return the ids of the shipments; none when nothing was open
+    public fun ship(order: Order, number: String = "", company: String = "", link: String = "", tells: Bool = false) fails ShopifyError -> [String] {
+        let v = self.graph.ask("query($id: ID!) \{ order(id: $id) \{ fulfillmentOrders(first: 100) \{ nodes \{ id status supportedActions \{ action \} assignedLocation \{ name location \{ id \} \} \} \} \} \}", variables: object([("id", js.encode(order.id))]))?
+        var places: [String: [String]] = [:]
+        for f in listAt(v, "order.fulfillmentOrders.nodes") {
+            if listAt(f, "supportedActions").any { textAt(it, "action") == "CREATE_FULFILLMENT" } {
+                let place = "{textAt(f, "assignedLocation.location.id")} {textAt(f, "assignedLocation.name")}"
+                places[place] = (places.get(place) ?? []) + [object([("fulfillmentOrderId", js.encode(textAt(f, "id")))])]
+            }
+        }
+        var way: [(String, String)] = []
+        for (k, x) in [("number", number), ("company", company), ("url", link)] {
+            if !x.isEmpty {
+                way.append((k, js.encode(x)))
+            }
+        }
+        var out: [String] = []
+        for (_, l) in places {
+            let input = object([("lineItemsByFulfillmentOrder", "[{l.join(",")}]"), ("notifyCustomer", "{tells}")] + (if way.isEmpty { [] } else { [("trackingInfo", object(way))] }))
+            let f = self.change("mutation($input: FulfillmentInput!) \{ fulfillmentCreate(fulfillment: $input) \{ fulfillment \{ id \} userErrors \{ field message \} \} \}", variables: object([("input", input)]))?
+            out.append(textAt(f, "fulfillment.id"))
+        }
+        out
+    }
+
+    /// Cancels an order, which cannot be undone. Shopify does it a moment later.
+    ///
+    /// @param refunds whether the money goes back the way it came
+    /// @param restocks whether the things count as available again
+    /// @param reason `CUSTOMER`, `DECLINED`, `FRAUD`, `INVENTORY`, `STAFF` or `OTHER`
+    /// @param note for the people of the shop
+    public fun cancel(order: Order, refunds: Bool, restocks: Bool, reason: String = "OTHER", note: String = "", tells: Bool = false) fails ShopifyError {
+        self.change("mutation($id: ID!, $refund: OrderCancelRefundMethodInput, $restock: Boolean!, $reason: OrderCancelReason!, $note: String, $tells: Boolean) \{ orderCancel(orderId: $id, refundMethod: $refund, restock: $restock, reason: $reason, staffNote: $note, notifyCustomer: $tells) \{ job \{ id \} orderCancelUserErrors \{ field message code \} \} \}",
+            variables: object([("id", js.encode(order.id)), ("refund", object([("originalPaymentMethodsRefund", "{refunds}")])), ("restock", "{restocks}"), ("reason", js.encode(reason)), ("note", js.encode(note)), ("tells", "{tells}")]))?
+    }
+
+    // ---------- the rest ----------
+
+    /// Customers.
+    ///
+    /// @param search `email:ann@example.com`, `tag:friend`, or words
+    public fun customers(search: String = "", limit: Int = 100) fails ShopifyError -> [Customer] {
+        var out: [Customer] = []
+        if limit > 0 {
+            self.each("customers", objects.CUSTOMER, search: search, page: limit) { v ->
+                out.append(customerOf(v))
+                out.count < limit
+            }?
+        }
+        out
+    }
+
+    /// Puts tags on a product, an order or a customer, and takes others off.
+    ///
+    /// @param id its id: `Order.id`
+    public fun tag(id: String, add: [String] = [], remove: [String] = []) fails ShopifyError {
+        for (name, l) in [("tagsAdd", add), ("tagsRemove", remove)] {
+            if !l.isEmpty {
+                self.change("mutation($id: ID!, $tags: [String!]!) \{ {name}(id: $id, tags: $tags) \{ userErrors \{ field message \} \} \}", variables: object([("id", js.encode(id)), ("tags", js.encode(l))]), repeats: true)?
+            }
+        }
+    }
+
+    /// Writes a field of your own (a metafield) at a product, an order, …
+    ///
+    /// @param name `custom.origin`
+    /// @param type in [Shopify's words](https://shopify.dev/docs/apps/build/metafields/list-of-data-types), when there is no definition for it yet
+    public fun setField(id: String, name: String, value: String, type: String = "single_line_text_field") fails ShopifyError {
+        let (space, key) = name.splitOnce(".") ?? return err(.invalid("a field is named custom.origin, not \"{name}\""))
+        self.change("mutation($l: [MetafieldsSetInput!]!) \{ metafieldsSet(metafields: $l) \{ userErrors \{ field message code \} \} \}",
+            variables: object([("l", "[{object([("ownerId", js.encode(id)), ("namespace", js.encode(space)), ("key", js.encode(key)), ("value", js.encode(value)), ("type", js.encode(type))])}]")]), repeats: true)?
+    }
+
+    /// Lets Shopify send webhooks to an address; when it does already, nothing happens.
+    ///
+    /// @param topic `ORDERS_CREATE`, …
+    public fun subscribe(topic: String, address: String) fails ShopifyError {
+        var isThere = false
+        let safe = topic.bytes().all { (it >= 65 && it <= 90) || it == 95 || (it >= 48 && it <= 57) }
+        if !safe || topic.isEmpty {
+            return err(.invalid("a topic is written ORDERS_CREATE, not \"{topic}\""))
+        }
+        self.each("webhookSubscriptions", "id uri", more: "topics: [{topic}]") { v ->
+            isThere = textAt(v, "uri") == address
+            !isThere
+        }?
+        if !isThere {
+            self.change("mutation($topic: WebhookSubscriptionTopic!, $input: WebhookSubscriptionInput!) \{ webhookSubscriptionCreate(topic: $topic, webhookSubscription: $input) \{ userErrors \{ field message \} \} \}", variables: object([("topic", js.encode(topic)), ("input", object([("uri", js.encode(address)), ("format", "\"JSON\"")]))]))?
+        }
+    }
+
+    // ---------- all of it ----------
+
+    /// Reads all of a list, however long, which Shopify writes into one file for it: this costs hardly any points. Each thing comes with what is in its own lists.
+    ///
+    /// ```
+    /// sh.export("\{ products \{ edges \{ node \{ id title variants \{ edges \{ node \{ sku price \} \} \} \} \} \} \}") \{ p, variants ->
+    ///     print("\{p.get("title")?.asStr() ?? ""\}: \{variants.count\}")
+    ///     true
+    /// \}?
+    /// ```
+    ///
+    /// @param query without pages, with at most five lists, two deep; each `node` that has lists needs its `id`
+    /// @param timeout for how many seconds it may take; then it is cancelled
+    /// @param body gets each thing, and all that belongs to it in a flat list, until it returns false
+    /// @return how many things there were
+    public fun export(query: String, timeout: Double = 3600.0, body: (js.Value, [js.Value]) -> Bool) fails ShopifyError -> Int {
+        let to = "{env.var("TMPDIR") ?? "/tmp"}/suraes-shopify-{uuid.v4()}"
+        let isSome = self.exportTo(query, to, timeout: timeout)?
+        if !isSome {
+            return 0
+        }
+        defer {
+            let _ = fs.remove(to)
+        }
+        rows(to, body)
+    }
+
+    /// The same as a file with one JSON on each line, as Shopify gives it.
+    ///
+    /// @return false when there was nothing, and so no file
+    public fun exportTo(query: String, path: String, timeout: Double = 3600.0) fails ShopifyError -> Bool {
+        let made = self.change("mutation($query: String!) \{ bulkOperationRunQuery(query: $query, groupObjects: true) \{ bulkOperation \{ id \} userErrors \{ field message code \} \} \}", variables: object([("query", js.encode(query))]))?
+        let id = textAt(made, "bulkOperation.id")
+        let end = time.now() + timeout
+        var every = 0.5
+        loop {
+            let v = at(self.graph.ask("query($id: ID!) \{ bulkOperation(id: $id) \{ status errorCode url \} \}", variables: object([("id", js.encode(id))]))?, "bulkOperation")
+            when textAt(v, "status") {
+                "COMPLETED" -> {
+                    let from = textAt(v, "url")
+                    if from.isEmpty {
+                        return false
+                    }
+                    return self.fetch(from, path)
+                }
+                "CREATED" | "RUNNING" -> {}
+                s -> return err(.server(status: 200, code: textAt(v, "errorCode"), reason: "the export ended as {s.lowercased()}"))
+            }
+            if time.now() + every > end {
+                let _ = self.change("mutation($id: ID!) \{ bulkOperationCancel(id: $id) \{ userErrors \{ field message \} \} \}", variables: object([("id", js.encode(id))]))
+                return err(.busy(Int(timeout)))
+            }
+            time.sleep(every)
+            every = (every * 1.3).min(10.0)
+        }
+    }
+
+    /// Fetches a finished export, which lies elsewhere: no token goes along.
+    fun fetch(from: String, path: String) fails ShopifyError -> Bool {
+        var tried = 0
+        loop {
+            tried += 1
+            let why = when self.http.send("GET", from, toFile: path) {
+                ok(r) -> if r.status == 200 { return true } else { "the export cannot be fetched (HTTP {r.status})" }
+                err(e) -> e.message()
+            }
+            if tried >= 4 {
+                return err(.connect(why))
+            }
+            time.sleep(Double(tried))
+        }
+    }
+
+    /// Closes the connections that nobody uses.
+    public fun close() {
+        self.graph.http.closeIdle()
+        self.http.closeIdle()
+    }
+}
+
+/// Goes through a file of an export: each thing, with those after it that belong to it.
+internal fun rows(path: String, body: (js.Value, [js.Value]) -> Bool) fails ShopifyError -> Int {
+    let f = file.File.open(path, create: false, readOnly: true).mapErr { e -> ShopifyError.answer("the export cannot be read: {e.message()}") }?
+    defer {
+        f.close()
+    }
+    var root = js.Value.null
+    var under: [js.Value] = []
+    var n = 0
+    var at_ = 0
+    var buf: [UInt8] = []
+    loop {
+        let got = f.readAt(at_, 1 << 20).mapErr { e -> ShopifyError.answer("the export cannot be read: {e.message()}") }?
+        at_ += got.count
+        buf.extend(got)
+        if got.isEmpty && !buf.isEmpty {
+            buf.append(10)
+        }
+        var from = 0
+        for i in 0..<buf.count {
+            if buf[i] != 10 {
+                continue
+            }
+            if i > from {
+                let line = net.text(buf[from:i]) ?? return err(.answer("a line of the export is no text"))
+                let v = js.decode[js.Value](line).mapErr { e -> ShopifyError.answer("a line of the export is no JSON: {e.message()}") }?
+                if v.get("__parentId") == nil {
+                    if n > 0 && !body(root, under) {
+                        return n
+                    }
+                    n += 1
+                    root = v
+                    under = []
+                } else {
+                    under.append(v)
+                }
+            }
+            from = i + 1
+        }
+        buf = buf[from:]
+        if got.isEmpty {
+            break
+        }
+    }
+    if n > 0 {
+        body(root, under)
+    }
+    n
+}
+
+/// A word for a search.
+fun quoted(s: String) -> String = "\"{s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+
+/// The place that is meant.
+fun chosen(l: [Stock], sku: String, place: String) fails ShopifyError -> Stock {
+    let found = if place.isEmpty { l } else { l.filter { it.location.id == place || it.location.name == place }.toList() }
+    if found.count == 1 {
+        return found[0]
+    }
+    err(.invalid(if l.isEmpty { "{sku} is kept nowhere" } else { "{sku} is at {l.map { it.location.name }.join(", ")}: say which{if place.isEmpty { "" } else { ", not {place}" }}" }))
+}
+
+/// Variants and the options that they need, as `productSet` takes them.
+fun kinds(l: [NewVariant]) fails ShopifyError -> [(String, String)] {
+    if l.isEmpty {
+        return err(.invalid("a product has at least one variant"))
+    }
+    let names = l[0].options.keys().toList()
+    var values: [String: [String]] = [:]
+    var out: [String] = []
+    for v in l {
+        if v.options.keys().toList() != names {
+            return err(.invalid("all variants need the same options in the same order: {names.join(", ")}"))
+        }
+        if names.isEmpty && l.count > 1 {
+            return err(.invalid("several variants need options that tell them apart"))
+        }
+        var picked: [String] = []
+        for (name, value) in if names.isEmpty { ["Title": "Default Title"] } else { v.options } {
+            let known = values.get(name) ?? []
+            if !known.contains(value) {
+                values[name] = known + [value]
+            }
+            picked.append(object([("optionName", js.encode(name)), ("name", js.encode(value))]))
+        }
+        var o = [("optionValues", "[{picked.join(",")}]"), ("price", js.encode("{v.price}"))]
+        if !v.sku.isEmpty {
+            o.append(("inventoryItem", object([("sku", js.encode(v.sku)), ("tracked", if v.stock.isEmpty { "false" } else { "true" })])))
+        }
+        if let b = v.before {
+            o.append(("compareAtPrice", js.encode("{b}")))
+        }
+        if !v.stock.isEmpty {
+            let q = v.stock.map { (place, n) -> object([("locationId", js.encode(place)), ("name", "\"available\""), ("quantity", "{n}")]) }.toList()
+            o.append(("inventoryQuantities", "[{q.join(",")}]"))
+        }
+        out.append(object(o))
+    }
+    let options = values.map { (name, l) -> object([("name", js.encode(name)), ("values", "[{l.map { object([("name", js.encode(it))]) }.join(",")}]")]) }.toList()
+    [("productOptions", "[{options.join(",")}]"), ("variants", "[{out.join(",")}]")]
+}
