@@ -167,6 +167,9 @@ the rest works.
   and what imports it, and a press opens the file. Modules that import each other in a ring are red.
 - **Draws the graph of the commits** (Shift-Command-Y): all branches as coloured lanes with their names and tags, 500 commits and more as you
   scroll, narrowed by words. A commit shows its files, and each file opens in the comparison.
+- **Sends requests** written in a `.http` file: `GET url`, headers, an empty line, the body, `###` between two, `@name = value` and
+  `{{name}}`, `{{$env NAME}}` for a variable of the environment. The sign beside one, or Control-Option-R in it, sends it; nothing is sent by
+  itself. *Answer* in the lower panel has the status, the time, the body (JSON laid out) or the headers, and the last 20 answers.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
