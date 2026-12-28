@@ -73,6 +73,8 @@ the rest works.
   *Have the Agent Fix What Is Wrong* in the Run menu writes the message for you and leaves the sending to you.
   *Give to the Agent* above what was found, or the uses of a name, sends those lines with your next words. A picture of the preview goes
   too when you turn that on. The clock above the conversation goes on with an earlier one, for agents that keep them.
+- **Says where you are**: above the text stand the folders, the file, and the type and the function that the caret is in. A press on one
+  of these goes to its first line, and on the file to a list of what it has.
 - **Selects by structure**: Control-Shift-Right selects the word, then what is in the brackets, the argument, the call, the
   statement, the function with its comment; Control-Shift-Left goes back.
 - **Changes code by its shape**: Option-Command-V gives the selected value a name on a line before (`let area = one.area()`), with
