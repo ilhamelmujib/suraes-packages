@@ -185,6 +185,16 @@ the rest works.
 - **Sends requests** written in a `.http` file: `GET url`, headers, an empty line, the body, `###` between two, `@name = value` and
   `{{name}}`, `{{$env NAME}}` for a variable of the environment. The sign beside one, or Control-Option-R in it, sends it; nothing is sent by
   itself. *Answer* in the lower panel has the status, the time, the body (JSON laid out) or the headers, and the last 20 answers.
+- **Runs with what you give it** (*Run With…*, Option-Shift-Command-R): arguments, variables, the folder and what the program reads, kept for
+  each project and program; Run and Debug use them too. A variable that holds a secret shows as dots, and none of it is written in the project.
+- **Runs the tasks of a project** (Option-Shift-Command-T, the last one again with Control-Option-T): those of a `tasks.toml`
+  (`run`, `about`, `in`, `after`), of package.json, a Makefile and a justfile.
+- **Has the documentation, without a network** (Shift-F1; F1 for the name at the caret): the standard library, the packages of the project and
+  its own modules, with one field to search them all, back and forward, and *Go to Its Code* for a module of the project.
+- **Opens recent projects** (Option-Command-O) and makes new ones (*New Project…*).
+- **Shows only the text** (Control-Option-Z), in the middle, with the block of the caret bright and the rest dim.
+- **Works on whole lines**: move, duplicate (Option-Shift-Down), delete, join (Control-J), sort, drop doubles, reverse, trim; and writes names
+  in upper, lower, camel or snake case.
 
 What comes next, running on phones and in the browser with hot reload, is in [PLAN.md](PLAN.md).
 
