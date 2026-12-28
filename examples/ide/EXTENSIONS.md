@@ -1,10 +1,10 @@
 # Extensions
 
-An extension adds languages, themes, snippets and commands to the IDE. It is a folder with one file, `extension.json`;
+An extension adds languages, themes, snippets and commands to Surinity, the IDE of this folder. It is a folder with one file, `extension.json`;
 [`extensions/starter`](extensions/starter/extension.json) has one of each.
 
 **To use one:** *File > Extensions…* (Shift-Command-X), *Install from a Folder…*, then turn it on in the list. It is copied to
-`~/Library/Application Support/suraes IDE/extensions`. To write one, change it there: the list reads the folder each
+`~/Library/Application Support/Surinity/extensions`. To write one, change it there: the list reads the folder each
 time it opens.
 
 **What it may do.** Nothing of an extension runs inside the IDE. Its commands are programs of your machine, run with your

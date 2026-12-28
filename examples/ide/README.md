@@ -1,6 +1,8 @@
-# ide
+# Surinity
 
-An editor for Suraes projects, written in Suraes with [ui](../../ui). It is a Mac app; it also compiles for
+<img src="icon.png" alt="The icon of Surinity" width="128">
+
+The IDE for Suraes projects (Suraes and infinity), written in Suraes with [ui](../../ui). It is a Mac app; it also compiles for
 Linux and Windows, where it has not been tried yet.
 
 ```sh
@@ -22,7 +24,7 @@ the rest works.
   (`suraes fmt`).
 - **Keeps versions of each file** (Shift-Command-H), as it saves by itself: one for each minute you worked on it, and what was
   there before another program wrote it, or before changes were discarded. Pick one to see what changed since, and restore it.
-  They are in `~/Library/Application Support/suraes IDE/versions`, for this user only: the last 200 of a file, until 30
+  They are in `~/Library/Application Support/Surinity/versions`, for this user only: the last 200 of a file, until 30
   days after its last change. Files that hold secrets (`.env`, keys) and those over 2 MB are not copied.
 - **Shows the app beside its code** (Option-Command-P, for a project that uses [ui](../../ui)): it runs, on a phone's
   screen, a tablet's or all the room there is, light or dark, and can be clicked and typed into. What you type is
@@ -72,7 +74,7 @@ the rest works.
   listed under the conversation: each file is shown as a comparison, and *Take This Part* and *Refuse This Part* go through it one by one. What
   you write meanwhile stays yours, and goes into the copy before the next message. When it asks for leave, you see the whole command. The copy
   is no wall: an agent is a program that runs as you, and sends what it reads to the service it uses. Files with secrets (`.env`, keys) are
-  not copied. The project has to be in a Git repository. The copies are in `~/Library/Application Support/suraes IDE/agents`. With your words go the file in front,
+  not copied. The project has to be in a Git repository. The copies are in `~/Library/Application Support/Surinity/agents`. With your words go the file in front,
   what is selected in it, and what is wrong in the project (errors, and tests that failed), each only while its switch under the message is on;
   *Have the Agent Fix What Is Wrong* in the Run menu writes the message for you and leaves the sending to you.
   *Give to the Agent* above what was found, or the uses of a name, sends those lines with your next words. A picture of the preview goes
@@ -111,7 +113,7 @@ the rest works.
   [EXTENSIONS.md](EXTENSIONS.md).
 - Folds what is indented under a line (the mark by its number), and wraps long lines if you like (Option-Z; those of prose
   always).
-- Is light or dark as the Mac is, or as you say (the *View* menu).
+- Is dark, in the black of its icon; or light, or as the Mac is (the *View* menu).
 - Makes, renames, moves and trashes files (right click in the tree), and opens each project as you left it, each file at the line you were in.
 
 - **Debugs a program** (Shift-Command-D): press the number of a line, or F9, and the program stops there. *Debugger* in the lower

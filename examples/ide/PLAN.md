@@ -1,7 +1,7 @@
 # Plan: run on every platform, with hot reload
 
-Written on 27 December 2026. The IDE starts the app on Android, iOS, the web and a desktop from one button, and each
-save shows in the running app with its state kept.
+Written on 27 December 2026. Surinity, the IDE of this folder, starts the app on Android, iOS, the web and a desktop from
+one button, and each save shows in the running app with its state kept.
 
 ## What there is
 
