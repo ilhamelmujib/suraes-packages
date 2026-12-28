@@ -75,7 +75,7 @@ From a look at other editors in December 2026, by worth against work. Whose idea
 
 1. **History of a file without Git** (IntelliJ): done on 27 December 2026. A rename is taken back in every file at once since 28 December.
 2. **Run beside each `@test` and `main`** (VS Code): done on 27 December 2026. The line where
-   a test failed is marked in the text. Left: the types the compiler found shown in it (Zed).
+   a test failed is marked in the text; since 28 December why, and the types of the variables in it, stand beside it (Zed).
 3. **Stages 1 to 3 above**, and a tool to press something in the running app and come to its line (Flutter): written for the preview on
    27 December 2026. The caret in code frames its view in the preview. Since
    28 December a press finds code in an app that runs in a window, in the browser, on a simulator or on a phone too, and the
