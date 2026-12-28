@@ -55,7 +55,11 @@ the rest works.
 - **Lists the tests** of the project (Shift-Command-U, or Command-U to run them all): how each went and why one failed. A press goes to
   the line where it failed, and a button runs one test, a file, or again what failed (one test alone, of several their files). *Only Failed* leaves out the others.
 - **Finds**: a file (Command-P), a command (Shift-Command-P), a function or a type of the file (Shift-Command-O) or of the
-  project (Command-T), words in the file (Command-F) or in all of them (Shift-Command-F).
+  project (Command-T), words in the file (Command-F) or in all of them (Shift-Command-F): with small and
+  capital letters told apart, as whole words, or as a pattern (`get(\w+)`).
+- **Replaces in the whole project** (Option-Command-F): each line shows what goes and what comes in its place before anything is
+  done, a line can be left out, and `$1` stands for a group of a pattern. Files that are not open get no tab. What was
+  replaced can be taken back in one step, except in files that were changed since.
 - **Git**: a bar beside each line that is other than in the last commit (Option-F8 goes to the next, Option-Command-Z takes
   one back), who wrote a line, when and why (Option-Command-B), the commits that changed a file
   (Option-Command-H), a letter by each
@@ -96,7 +100,7 @@ the rest works.
   both places ready to be typed over; Option-Command-N puts the value back wherever its name stands.
   Option-Command-M makes a function of the selected value or statements, below the one it is in: what it takes, changes (`inout`) and
   gives gets its type from the language server, called as the file calls it (`ui.Node`) or
-  imported. What would then do another thing, such as a `return` from the middle, is refused. *Take Back the Last Rename* in
+  imported. What would then do another thing, such as a `return` from the middle, is refused. *Take Back the Last Rename or Replace* in
   the Go menu brings every file that a rename changed to what it was, but for files changed since.
 - **Imports what is missing**: Option-Command-I looks for the types that a file names and does not know, in the project, its
   packages and the language, and imports each from the one module that has it. A type that several modules have is only
