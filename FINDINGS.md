@@ -179,8 +179,8 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### zstd
 
-- **Ahead:** Ahead of ruzstd (the other one without C) in compression, and the frames are the size of libzstd's within 1.3%.
-- **Behind:** libzstd is 1.3 to 1.9 times faster at compressing, and libzstd or klauspost at decompressing; small messages take about 1.1 times libzstd's cycles to compress and 1.4 times to decompress.
+- **Ahead:** Ahead of ruzstd (the other one without C) in compression, and the frames are the size of libzstd's within 1.3%. Compressing takes as much processor time as libzstd (0.97 to 1.05 times its cycles on files at levels 1 and 3, 0.94 to 1.03 on small messages; busy machine, 2026-12-29, with the compiler of that day).
+- **Behind:** Decompressing takes 1.0 to 1.3 times libzstd's cycles, and small messages about 1.1 times. With compiler build 2b6ed9b9, level 3 and decompressing take up to 1.3 times. The official run is older than this work.
 - **Measured:** one thread, best times.
 
 ## No comparison yet

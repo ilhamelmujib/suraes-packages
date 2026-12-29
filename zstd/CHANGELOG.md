@@ -10,6 +10,8 @@
   them back are functions of their own that call nothing, so what they work with stays in registers.
   Compressing at level 1 takes about a third less processor time, level 3 and decompressing up to a
   fifth less. Frames are byte for byte as before.
+- Faster reading of small frames: the weights of a Huffman tree are read, and its table is filled, by
+  loops of their own, and the end of a stream loads a new word only when it needs one.
 
 ## 0.2.0
 
