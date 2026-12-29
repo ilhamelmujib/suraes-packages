@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `RightClick(child) { [menuCommand("Rename…", keys: "f2") { … }, menuLine(), menuMore("Git", [ … ])] }`: a menu for the second button of a
+  mouse, with keys, ticks, dim commands and menus in it. On a Mac it is the system's own menu, elsewhere `ui` draws it; Control and a click
+  opens it too. `CodeBuffer.onMenu` says what the menu of a code editor holds, in the text and on its line numbers, and `menuEdits()` stands
+  for Cut, Copy, Paste and Select All. The second button on a field, a code editor or a `ContextMenu` opens such a menu as well.
 - **Fixed:** the font `"serif"` is easy to read on Apple's systems: it was drawn as it is cut for posters, with lines too thin for a text.
 - Leaning text in `"serif"` and `"mono"` is drawn with the font's own leaning letters where the system has them.
 - `Pen.text` and `Pen.measure` take `italic: true`, as `Text` does, for a `Drawing` that sets its own text.
