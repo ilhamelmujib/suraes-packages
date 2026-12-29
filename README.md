@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=75">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=75" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=76">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=76" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The eighty-nine official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The ninety official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -937,7 +937,16 @@
       <br><br>
       <code>v0.1.0</code> · <a href="imap/#readme">guide</a> · <a href="imap/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-barcode.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="barcode/">barcode</a></h3>
+      Makes QR codes, EAN, UPC, Code 128, Code 39 and ITF as SVG or PNG, and reads them out of pictures. For products, tickets, payments and stock.
+      <br><br>
+      <b>Reads the code on a photo that is crumpled, slanted or not sharp.</b> 25 photos that zxing-cpp cannot read;
+      not yet tried with the camera of a phone.
+      <br><br>
+      <code>v0.1.0</code> · <a href="barcode/#readme">guide</a> · <a href="barcode/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
