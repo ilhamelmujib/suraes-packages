@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Fixed:** with two `Ui` in one process (two windows, or a test with two devices) work that finished was shown only by the one that
+  took it from the queue; the other kept its old screen until something else happened to it.
 - `RightClick(child) { [menuCommand("Rename…", keys: "f2") { … }, menuLine(), menuMore("Git", [ … ])] }`: a menu for the second button of a
   mouse, with keys, ticks, dim commands and menus in it. On a Mac it is the system's own menu, elsewhere `ui` draws it; Control and a click
   opens it too. `CodeBuffer.onMenu` says what the menu of a code editor holds, in the text and on its line numbers, and `menuEdits()` stands
