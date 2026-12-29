@@ -10,6 +10,8 @@ Writes that evict take about a tenth to two fifths less time than in 0.1.1, with
   shifted out. Ghosts take a quarter of the memory.
 - The table is at most half full (three quarters before), so searches and removals are shorter.
 - The path of a hit is compiled into the caller.
+- The table, the links of the rings and the ghosts are read and written at their addresses,
+  with no check of the index (it is a slot or masked), and a new entry is written in one step.
 
 ## 0.1.1
 
