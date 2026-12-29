@@ -6,6 +6,10 @@
   work (the weights are no longer read back after writing, the sort, merge and code passes
   are branch-free, tables of the sequences are only built when they can beat the default),
   and the decoder builds its Huffman table by weight class. Frames are byte for byte as before.
+- Faster on files: the loops that find matches (levels 1 to 4), that write the sequences and that read
+  them back are functions of their own that call nothing, so what they work with stays in registers.
+  Compressing at level 1 takes about a third less processor time, level 3 and decompressing up to a
+  fifth less. Frames are byte for byte as before.
 
 ## 0.2.0
 
