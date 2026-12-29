@@ -14,6 +14,9 @@ Faster, with the same pages byte for byte:
 - Paragraph, blank, table and fenced lines and headings skip the search for block starts they
   cannot have, plain runs of text are scanned four bytes at a time, and neighbouring texts are
   one node (as is a line break inside plain text, when the page is written as HTML).
+- The stacks of emphasis delimiters and link openers are kept in their text nodes, with no lists of
+  their own; the HTML writer looks once for each node whether its tags fit; a block is made and
+  linked to its parent in one step.
 
 ## 0.2.0
 
