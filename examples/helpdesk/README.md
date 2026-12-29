@@ -203,6 +203,7 @@ helpdesk/
 │   ├── 003_row_level_security.up.sql
 │   ├── 004_knowledge.up.sql     articles, chunks (vector + tsvector), RLS
 │   └── 005_jobs_and_attachments.up.sql
+├── tools/queries.sur            writes each repository.sur out of its repository.sql
 ├── seed/articles/               demo articles (Markdown)
 ├── eval/questions.tsv           eval set: customer message → the article that should be found
 ├── public/                      inbox, articles, widget demo (plain HTML + JS)
@@ -219,12 +220,13 @@ helpdesk/
 │   │   ├── errors.sur           AppError and its mapping to HTTP
 │   │   ├── db.sur               Db.tenant / Db.system (transaction + RLS)
 │   │   ├── auth.sur             tokens, roles, middleware, Caller
+│   │   ├── routes.sur           what the modules make their routes with
 │   │   ├── events.sur           Event, Bus, Hub, MemoryBus
 │   │   ├── redis_bus.sur        Bus over Redis pub/sub
 │   │   ├── llm.sur              Llm port (embed, answer) + FakeLlm
 │   │   ├── openai_llm.sur       Llm through pkg.openai
 │   │   ├── text.sur             words and vectors
-│   │   ├── jobs.sur             job queue in PostgreSQL (outbox)
+│   │   ├── jobs.sql, jobs.sur   job queue in PostgreSQL (outbox)
 │   │   ├── mail.sur             Mailer port + LogMailer, MemoryMailer
 │   │   ├── smtp_mailer.sur      Mailer through pkg.smtp
 │   │   ├── files.sur            Files port + DiskFiles, MemoryFiles
@@ -249,14 +251,15 @@ helpdesk/
 └── smoke.sh
 ```
 
-This is a **modular monolith**: one program and one database, divided by business area (`modules/`), not by technical layer. Each module has four files with fixed roles:
+This is a **modular monolith**: one program and one database, divided by business area (`modules/`), not by technical layer. Each module has files with fixed roles:
 
 | File | Contents | May know about |
 |---|---|---|
 | `model.sur` | Types and pure rules (status, validation) | no I/O |
-| `repository.sur` | This module's SQL; functions that take a `postgres.Client` | the database |
+| `repository.sql` | This module's SQL, each query under a line with its name | the database |
+| `repository.sur` | Its functions, written by [`tools/queries.sur`](tools/queries.sur) and checked against the migrations | the database |
 | `service.sur` | Use cases: permissions, transactions, events | model, repository, platform |
-| `routes.sur` | HTTP ↔ service | web, service |
+| `routes.sur` | HTTP ↔ service: what each route takes and gives, which is also its description at `/api/docs` | openapi, service |
 
 A module does not read another module's tables. `conversations` calls `Accounts`, not the `agents` queries directly. `knowledge` gets the customer's message through `Conversations.thread`, so the same permissions apply. If one module ever has to become a service of its own, the boundary is already there.
 

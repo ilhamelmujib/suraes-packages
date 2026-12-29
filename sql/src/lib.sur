@@ -1,0 +1,226 @@
+//! SQL files that become typed functions, checked against your migrations before the program runs.
+//!
+//!     -- openTodos(owner) -> many
+//!     select id, title from todo where owner = :owner and not done
+//!
+//! becomes `queries.openTodos(db, 7)`, which gives a list of rows with an `id` and a `title`. The checking is
+//! done by PostgreSQL itself, in a database made for it and dropped again.
+import code
+import code.{Checked, Field}
+import nulls
+import nulls.{Outer}
+import scan
+import source
+import source.{Param, Query, Source}
+import std.crypto
+import std.fs
+import pkg.postgres
+import pkg.postgres.{Client, Description, PgError, Value}
+
+public enum SqlError: Error {
+    /// A file that cannot be read or written.
+    file(String)
+    /// The server cannot be reached, or a migration does not run.
+    database(String)
+    /// What is wrong with the queries, each with its file and line.
+    wrong([String])
+
+    fun message() -> String = when self {
+        .file(why) -> why
+        .database(why) -> why
+        .wrong(all) -> all.join("\n")
+    }
+}
+
+/// `url` with another database.
+fun inDatabase(url: String, name: String) fails SqlError -> String {
+    let (head, options) = url.splitOnce("?") ?? (url, "")
+    let (scheme, rest) = head.splitOnce("://") ?? return err(.database("not an address of PostgreSQL: it begins with postgres://"))
+    let host = rest.split("/")[0]
+    "{scheme}://{host}/{name}{if options == "" { "" } else { "?{options}" }}"
+}
+
+/// A database with the tables of the migrations and nothing in it. `close` drops it.
+public class Checker {
+    let server: Client
+    let db: Client
+    let name: String
+
+    /// Writes the functions of the `.sql` files in `dir` to the module `out`; how many there are. When one is
+    /// wrong, `out` stays as it was.
+    public fun write(dir: String, out: String) fails SqlError -> Int {
+        let (text, n) = self.module(dir)?
+        fs.writeText(out, text).mapErr { e -> SqlError.file("{out}: {e.message()}") }?
+        n
+    }
+
+    /// The module as text, and how many functions it has.
+    public fun module(dir: String) fails SqlError -> (String, Int) {
+        let names = fs.listDir(dir).mapErr { e -> SqlError.file("{dir}: {e.message()}") }?
+        var s = Source()
+        for name in names.filter({ n -> n.endsWith(".sql") }).sorted() {
+            let path = "{dir}/{name}"
+            source.read(&s, path, fs.readText(path).mapErr { e -> SqlError.file("{path}: {e.message()}") }?)
+        }
+        var faults = s.faults
+        var all: [Checked] = []
+        for q in s.queries {
+            when self.checked(q, s.parts) {
+                .ok(c) -> all.push(c)
+                .err(.server(_, why)) -> faults.push(q.fault(why))
+                .err(.decode(why)) -> faults.push(q.fault(why))
+                .err(e) -> return err(.database(e.message()))
+            }
+        }
+        if faults.isEmpty && all.isEmpty {
+            return err(.file("{dir}: there are no queries in it"))
+        }
+        if !faults.isEmpty {
+            return err(.wrong(faults))
+        }
+        let text = code.module(dir, s.imports, all).mapErr { l -> SqlError.wrong(l) }?
+        (text, all.count)
+    }
+
+    public fun close() {
+        self.db.close()
+        let _ = self.server.batch("drop database if exists {self.name} with (force)")
+        self.server.close()
+    }
+
+    /// `.decode` says what this package finds wrong, `.server` what PostgreSQL does.
+    fun checked(q: Query, parts: [String: String]) fails PgError -> Checked {
+        let s = scan.scan(q.body, parts).mapErr { why -> PgError.decode(why) }?
+        for n in s.names {
+            if !q.params.any({ p -> p.name == n }) {
+                return err(.decode(":{n} is not among its parameters"))
+            }
+        }
+        for p in q.params {
+            if !s.names.contains(p.name) {
+                return err(.decode("the parameter {p.name} is not used"))
+            }
+            if p.name == "db" {
+                return err(.decode("a parameter cannot be called db: that is the connection"))
+            }
+        }
+        let d = self.db.describe(s.sql)?
+        var params: [(Param, String)] = []
+        for k in 0..<s.names.count {
+            let p = q.params.filter { x -> x.name == s.names[k] }[0]
+            params.push((p, self.paramType(d.params[k])?))
+        }
+        let givesRows = q.gives != .nothing && q.gives != .count
+        if givesRows && d.columns.isEmpty {
+            return err(.decode("it gives no rows: leave the -> out, or write -> count for how many it changed"))
+        }
+        if !givesRows && !d.columns.isEmpty {
+            return err(.decode("it gives rows: say how many, with -> many, -> one or -> maybe"))
+        }
+        Checked(query: q, sql: s.sql, params: params, fields: self.fields(q, d, nulls.outer(s.words))?)
+    }
+
+    fun fields(q: Query, d: Description, outer: Outer) fails PgError -> [Field] {
+        var out: [Field] = []
+        var tables: Set[Int] = Set()
+        var isAll = when outer {
+            .all -> true
+            else -> false
+        }
+        if let .tables(names) = outer {
+            for n in names {
+                // (a name that is no table is a function, or so: nothing is known of it)
+                let oid = (self.db.queryRow("select coalesce(to_regclass($1)::oid::int8, 0) as oid", [Value.text(n)])?).int("oid")?
+                isAll = isAll || oid == 0
+                tables.insert(oid)
+            }
+        }
+        for c in d.columns {
+            // `as "score!"`: never NULL, and `as "score?"`: perhaps, where the server cannot know
+            let isSaid = c.name != "?column?" && (c.name.endsWith("!") || c.name.endsWith("?"))
+            let name = code.camel(if isSaid { c.name[:c.name.count - 1] } else { c.name })
+            if !scan.isName(name) && (d.columns.count > 1 || q.type != "") {
+                return err(.decode("column {out.count + 1} needs a name that a field can have: add \"as …\""))
+            }
+            if out.any({ f -> f.name == name }) {
+                return err(.decode("two columns are called {name}"))
+            }
+            let isOptional = if isSaid { c.name.endsWith("?") } else { isAll || tables.contains(c.table) || !self.isNeverNull(c.table, c.number)? }
+            out.push(Field(name: name, type: rowType(c.type), isOptional: isOptional))
+        }
+        out
+    }
+
+    fun isNeverNull(table: Int, number: Int) fails PgError -> Bool {
+        if table == 0 || number < 1 {
+            return false
+        }
+        let rows = self.db.query("select attnotnull from pg_attribute where attrelid = $1::int8::oid and attnum = $2", [Value.int(table), Value.int(number)])?
+        let r = rows.first() else { return false }
+        r.boolAt(0)
+    }
+
+    fun paramType(oid: Int) fails PgError -> String {
+        when oid {
+            1005 | 1007 | 1016 -> return "[Int]"
+            1009 | 1015 -> return "[String]"
+            else -> {}
+        }
+        // below 16384 are the types of PostgreSQL itself
+        if oid < 16384 {
+            return rowType(oid)
+        }
+        // a domain is the type it is made of
+        let t = self.db.queryRow("select typname::text as name, typbasetype::int8 as base from pg_type where oid = $1::int8::oid", [Value.int(oid)])?
+        let base = t.int("base")?
+        if base != 0 {
+            return self.paramType(base)
+        }
+        if t.text("name")? == "vector" { "[Double]" } else { "String" }
+    }
+}
+
+/// What the type `oid` is in Suraes. What is not a number, a yes or no, or bytes comes as text: a date, a
+/// `uuid`, `json`, and `numeric` too, whose digits a Double would not keep.
+fun rowType(oid: Int) -> String = when oid {
+    16 -> "Bool"
+    17 -> "[UInt8]"
+    20 | 21 | 23 -> "Int"
+    700 | 701 -> "Double"
+    else -> "String"
+}
+
+/// Makes a database of its own on the server at `url` and runs the migrations of the folder `migrations` in it.
+/// The databases that are there are not touched. The role of `url` must be allowed to create one.
+public fun open(url: String, migrations: String = "migrations") fails SqlError -> Checker {
+    let name = "sql_check_{crypto.hex(crypto.randomBytes(8))}"
+    let own = inDatabase(url, name)?
+    let server = postgres.connectUrl(url).mapErr { e -> SqlError.database(e.message()) }?
+    server.batch("create database {name}").mapErr { e -> SqlError.database(e.message()) }?
+    when migrated(own, migrations) {
+        .ok(db) -> Checker(server: server, db: db, name: name)
+        .err(e) -> {
+            let _ = server.batch("drop database if exists {name} with (force)")
+            server.close()
+            err(.database(e.message()))
+        }
+    }
+}
+
+fun migrated(url: String, migrations: String) fails PgError -> Client {
+    let db = postgres.connectUrl(url)?
+    if let .err(e) = db.migrate(migrations) {
+        db.close()
+        return err(e)
+    }
+    db
+}
+
+/// Writes the functions of the `.sql` files in `dir` to the module `out`, checked against `migrations` on the
+/// server at `url`; how many there are. For several folders, `open` once and `write` each.
+public fun generate(url: String, migrations: String = "migrations", dir: String = "queries", out: String = "src/queries.sur") fails SqlError -> Int {
+    let c = open(url, migrations)?
+    let r = c.write(dir, out)
+    c.close()
+    r
+}

@@ -1,0 +1,309 @@
+//! The client: what is sent, with which token, and what is done when that does not work.
+import errors.{ApiError}
+import addresses
+import std.fs
+import std.httpclient as hc
+import std.json
+import std.time
+
+/// A request as a pretend server gets it.
+public struct Asked {
+    public method: String
+    /// with the query: `/posts?page=2`
+    public path: String
+    /// JSON, or "" without a body
+    public body: String = ""
+    /// "" when nobody is signed in
+    public token: String = ""
+    /// the parts of an upload
+    public parts: [hc.Part] = []
+}
+
+/// What the server answered.
+public struct Answer {
+    public status: Int = 200
+    public body: String = ""
+    /// with names in small letters
+    public headers: [String: String] = [:]
+
+    /// The body as a `T`.
+    public fun read[T: Json]() fails ApiError -> T =
+        json.decode[T](self.body).mapErr { e -> .broken("the answer is not of the type asked for: {e.message()}") }
+}
+
+/// Stands in for the server in tests; nil is no connection.
+public typealias Pretend = (Asked) -> Answer?
+
+/// Gets the token that no longer works and gives a new one; nil when the session is over.
+public typealias Renew = (String) fails ApiError -> String?
+
+/// Waits longer than this are the caller's business (seconds).
+const LONGEST_WAIT = 5.0
+
+/// Who is signed in. `number` changes with each sign-in and sign-out, but not when a token is renewed.
+struct Session {
+    token: String = ""
+    number: Int = 0
+}
+
+/// One request, and where its bytes go.
+struct Job {
+    asked: Asked
+    headers: [String: String] = [:]
+    call: hc.Call? = nil
+    toFile: String = ""
+    onSent: ((Double) -> ())? = nil
+    onReceived: ((Double) -> ())? = nil
+}
+
+/// One JSON API. Share it by all tasks of a program: it keeps its connections and the session.
+public class Api {
+    /// The address that all paths are added to, without a slash at the end.
+    public let base: String
+    let http: hc.Client
+    let headers: [String: String]
+    let retries: Int
+    let renew: Renew?
+    let onSignedOut: (() -> ())?
+    let pretend: Pretend?
+    let session: Mutex[Session] = Mutex(Session())
+    /// held while a token is renewed, so that one request does it for all
+    let renewing: Mutex[Int] = Mutex(0)
+
+    // ---------- the session ----------
+
+    /// Sends `token` along from now on.
+    public fun signIn(token: String) {
+        self.session.with { inout s -> s = Session(token: token, number: s.number + 1) }
+    }
+
+    /// Sends no token any more.
+    public fun signOut() {
+        self.signIn("")
+    }
+
+    /// The token as it is now, "" when nobody is signed in: for a WebSocket beside the API.
+    public fun token() -> String = self.now().token
+
+    fun now() -> Session = self.session.with { s -> s }
+
+    // ---------- requests ----------
+
+    public fun get[T: Json](path: [String], query: [(String, String?)] = [], call: hc.Call? = nil) fails ApiError -> T =
+        self.act("GET", path, query: query, call: call)
+
+    public fun post[B: Json, T: Json](path: [String], body: B, call: hc.Call? = nil) fails ApiError -> T =
+        self.with("POST", path, body, call)
+
+    public fun put[B: Json, T: Json](path: [String], body: B, call: hc.Call? = nil) fails ApiError -> T =
+        self.with("PUT", path, body, call)
+
+    public fun patch[B: Json, T: Json](path: [String], body: B, call: hc.Call? = nil) fails ApiError -> T =
+        self.with("PATCH", path, body, call)
+
+    public fun delete(path: [String], query: [(String, String?)] = [], call: hc.Call? = nil) fails ApiError {
+        self.ask("DELETE", path, query: query, call: call)?
+    }
+
+    /// A request without a body that answers with a `T`: `act("PUT", ["posts", id, "like"])`.
+    public fun act[T: Json](method: String, path: [String], query: [(String, String?)] = [], call: hc.Call? = nil) fails ApiError -> T {
+        let a = self.ask(method, path, query: query, call: call)?
+        a.read()
+    }
+
+    /// Any request, and the answer as it came: for one without JSON, or whose headers matter.
+    ///
+    /// @param body JSON, as `json.encode` writes it
+    /// @param headers for this request only
+    public fun ask(method: String, path: [String], query: [(String, String?)] = [], body: String = "", headers: [String: String] = [:], call: hc.Call? = nil) fails ApiError -> Answer {
+        let at = addresses.address(path, query)?
+        self.done(Job(asked: Asked(method: method, path: at, body: body), headers: headers, call: call))
+    }
+
+    /// Sends a form with files, read from the disk as they go out (`hc.filePart`, `hc.field`).
+    ///
+    /// @param onSent hears how much has gone, from 0.0 to 1.0, on the task of the upload
+    public fun upload[T: Json](path: [String], parts: [hc.Part], method: String = "POST", call: hc.Call? = nil, onSent: ((Double) -> ())? = nil) fails ApiError -> T {
+        let at = addresses.address(path, [])?
+        let a = self.done(Job(asked: Asked(method: method, path: at, parts: parts), call: call, onSent: onSent))?
+        a.read()
+    }
+
+    /// Puts what is at `path` into `file`, whole or not at all.
+    ///
+    /// @param onReceived hears how much has come, from 0.0 to 1.0; 0.0 while the server does not say how much there is
+    public fun download(path: [String], file: String, query: [(String, String?)] = [], call: hc.Call? = nil, onReceived: ((Double) -> ())? = nil) fails ApiError {
+        let at = addresses.address(path, query)?
+        let part = "{file}.part"
+        let r = self.done(Job(asked: Asked(method: "GET", path: at), call: call, toFile: part, onReceived: onReceived))
+        if let .err(e) = r {
+            let _ = fs.remove(part)
+            return err(e)
+        }
+        fs.rename(part, file).mapErr { e -> .broken(e.message()) }
+    }
+
+    fun with[B: Json, T: Json](method: String, path: [String], body: B, call: hc.Call?) fails ApiError -> T {
+        let a = self.ask(method, path, body: json.encode(body), call: call)?
+        a.read()
+    }
+
+    // ---------- how they are sent ----------
+
+    /// Sends `job`; when its token ran out, once more with a new one.
+    fun done(job: Job) fails ApiError -> Answer {
+        let had = self.now()
+        let a = self.patient(job, had.token)?
+        // without a token, 401 is an answer like others: a wrong password, say
+        if a.status != 401 || had.token == "" {
+            return checked(a)
+        }
+        if let t = self.renewed(had)? {
+            let again = self.patient(job, t)?
+            if again.status == 401 {
+                self.end(had)
+            }
+            return checked(again)
+        }
+        self.end(had)
+        checked(a)
+    }
+
+    /// The token that came after that of `had`, asked for unless another request already did. nil when there
+    /// is none, also when somebody else signed in meanwhile: the request was not theirs.
+    fun renewed(had: Session) fails ApiError -> String? {
+        let f = self.renew ?? return nil
+        self.renewing.with { _ ->
+            let s = self.now()
+            if s.number != had.number {
+                return ok(nil)
+            }
+            if s.token != had.token {
+                return ok(some(s.token))
+            }
+            when f(had.token) {
+                .ok(t) -> ok(if let x = t { self.replaced(had, x) })
+                // the server does not take the renewal itself; anything else may pass
+                .err(.status(c, _)) if c >= 400 && c < 500 && c != 408 && c != 429 -> ok(nil)
+                .err(e) -> err(e)
+            }
+        }
+    }
+
+    /// Keeps the new token, unless the session ended while it was asked for.
+    fun replaced(had: Session, token: String) -> String? = self.session.with { inout s ->
+        if s.number == had.number && token != "" {
+            s.token = token
+            some(token)
+        } else {
+            nil
+        }
+    }
+
+    /// Ends the session of `had`, once however many requests find out.
+    fun end(had: Session) {
+        let isOurs = self.session.with { inout s ->
+            let same = s.number == had.number
+            if same {
+                s = Session(number: s.number + 1)
+            }
+            same
+        }
+        if isOurs {
+            if let f = self.onSignedOut {
+                f()
+            }
+        }
+    }
+
+    /// Asks a `GET` again when the server was not reached or is busy. Nothing else: the server may have done it.
+    fun patient(job: Job, token: String) fails ApiError -> Answer {
+        var left = if job.asked.method == "GET" { self.retries } else { 0 }
+        var pause = 0.3
+        loop {
+            let began = time.now()
+            let r = self.once(job, token)
+            if left == 0 {
+                return r
+            }
+            let wait = when r {
+                .ok(a) -> if [429, 502, 503, 504].contains(a.status) { pauseOf(a) ?? pause } else { return r }
+                // (one that took long has used up the user's patience)
+                .err(.offline(_)) -> if time.now() - began > LONGEST_WAIT { return r } else { pause }
+                .err(_) -> return r
+            }
+            if wait > LONGEST_WAIT {
+                return r
+            }
+            if self.pretend == nil {
+                rest(wait, job.call)?
+            }
+            left -= 1
+            pause *= 3.0
+        }
+    }
+
+    fun once(job: Job, token: String) fails ApiError -> Answer {
+        if job.call?.isCancelled() ?? false {
+            return err(.cancelled)
+        }
+        let q = job.asked.with(token: token)
+        if let p = self.pretend {
+            let a = p(q) ?? return err(.offline("pretended"))
+            if job.toFile != "" {
+                fs.writeText(job.toFile, a.body).mapErr { e -> ApiError.broken(e.message()) }?
+            }
+            return a
+        }
+        var headers = self.headers
+        for (k, v) in job.headers {
+            headers[k] = v
+        }
+        if token != "" {
+            headers["authorization"] = "Bearer {token}"
+        }
+        let body = if !q.parts.isEmpty { hc.multipartBody(q.parts) } else if q.body == "" { hc.Body() } else { hc.jsonBody(q.body) }
+        let r = self.http.send(q.method, self.base + q.path, body: body, headers: headers, call: job.call, toFile: job.toFile, onUpload: shares(job.onSent), onDownload: shares(job.onReceived))
+        when r {
+            .ok(a) -> {
+                if a.isSuccess() && job.toFile == "" {
+                    let text = a.text().mapErr { e -> ApiError.broken(e.message()) }?
+                    return Answer(status: a.status, body: text, headers: a.headers)
+                }
+                // what a server says with its no went to the file too
+                let text = if a.isSuccess() { "" } else if job.toFile != "" { fs.readText(job.toFile).ok() ?? "" } else { a.text().ok() ?? "" }
+                Answer(status: a.status, body: text, headers: a.headers)
+            }
+            .err(e) -> err(if job.call?.isCancelled() ?? false { .cancelled } else { .offline(e.message()) })
+        }
+    }
+}
+
+fun checked(a: Answer) fails ApiError -> Answer =
+    if a.status >= 200 && a.status < 300 { a } else { err(.status(a.status, a.body)) }
+
+/// How long the server asks to wait, when it says so in seconds.
+fun pauseOf(a: Answer) -> Double? {
+    let s = a.headers.get("retry-after") ?? return nil
+    let n = s.trim().parseInt().ok() ?? return nil
+    Double(n.max(0))
+}
+
+/// Waits, but not after the call was cancelled.
+fun rest(seconds: Double, call: hc.Call?) fails ApiError {
+    let end = time.now() + seconds
+    while time.now() < end {
+        if call?.isCancelled() ?? false {
+            return err(.cancelled)
+        }
+        time.sleep(0.05)
+    }
+}
+
+fun shares(f: ((Double) -> ())?) -> ((Int, Int) -> ())? {
+    let g = f ?? return nil
+    some({ n: Int, all: Int -> g(if all > 0 { Double(n) / Double(all) } else { 0.0 }) })
+}
+
+internal fun make(base: String, http: hc.Client, headers: [String: String], retries: Int, renew: Renew?, onSignedOut: (() -> ())?, pretend: Pretend?) -> Api =
+    Api(base: base, http: http, headers: headers, retries: retries, renew: renew, onSignedOut: onSignedOut, pretend: pretend)

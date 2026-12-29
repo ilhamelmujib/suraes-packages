@@ -70,7 +70,7 @@ feature/          the screens: a folder for each, with contract, reducer, store 
 domain/           what the app is about: its types and rules, and what the screens may ask for (protocols)
 data/             the repositories that answer them: the API first, SQLite for when it does not
 core/contract/    what the app and the server say to each other, written once
-core/network/     the HTTP client and the errors a screen has to know
+core/network/     where the server is, and what its errors mean to a screen (over [api](../../api))
 core/platform/    one player for many clips, files fetched when first seen
 core/design/      the looks the screens share
 server/           the API, the sign-in, the live comments

@@ -1,5 +1,9 @@
 # Changelog
 
+## Not released yet
+
+- `describe(sql)` on a client: the types of a statement's parameters and its columns, without running it.
+
 ## 0.6.0
 
 - Runs on Suraes 0.7 too.

@@ -187,6 +187,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 | Package | What it does better, by design |
 |---|---|
+| api | A typed client for a JSON API, one line for each thing the server does. Requests that find their token expired wait for one renewal and go out again, never in the name of somebody else who signed in meanwhile. The client of `examples/voice-feed` went from 151 lines to 60 with it. Not yet tried against a server on the internet. |
 | auth | Signing in with a password and a second step: passwords stored with Argon2id, the six digits of authenticator apps, and codes on paper for when the phone is gone. No service, no C library, no other package. |
 | azblob | A file that is sent again sends only what is not there yet: Azure Blob Storage with your own structs, large files that go on after a break, and writes of which no answer can get lost unnoticed. |
 | barcode | Codes made and read by one package without a C library: 279 of 298 photos of the zxing-cpp tests are read right (zxing-cpp: 294), and 25 more that it cannot read; it gave three wrong numbers, this package none. Fitting the lens to the fixed dots reads crumpled codes. Behind zxing-cpp: about five times its processor time, and no Data Matrix, Aztec or PDF417. |
@@ -222,6 +223,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | neo4j | A client for Neo4j, and for Memgraph, which speaks the same protocol. Nodes come back as your structs, and a transaction is tried again when that is safe. |
 | notion | The pages of a Notion database as your own structs, and what is written in them as Markdown: read all of them, look for some, change those with a key, and hear when people change something. |
 | ollama | A client for Ollama: language models on your own computer, without a key, and without your texts going anywhere. |
+| openapi | The description of an API out of its routes (OpenAPI 3.1), with a page to read and try them that loads nothing from elsewhere. A route takes and gives your structs, so the description cannot part from what the program does. `examples/helpdesk` describes its API with it. |
 | parquet | Apache Parquet files as lists of your own structs. Write a table that Pandas, DuckDB, Spark and BigQuery read, or read theirs. Only the columns that your struct has are read from the file. |
 | passkeys | Signing in without a password: a fingerprint, a face or a PIN on the person's own device. This is the server's part of passkeys (WebAuthn), with the few lines the page needs. |
 | pdf | PDF documents: invoices, receipts, reports, tickets. You say what is in them, and the package lays it out on as many pages as it takes. No browser, no C library, no template language. |
@@ -231,6 +233,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | push | Push notifications to phones, from a server. Apple's service (APNs) directly, and Firebase Cloud Messaging (FCM, the HTTP v1 API) for Android and, if you like, for iPhones too. One `Message` for both, many at once over one HTTP/2 connection, and errors that say what to do: delete the token, wait so many seconds, or look at the settings. |
 | qdrant | A client for Qdrant, the vector database: search by meaning, by words, or by both at once, among things that are structs of yours. |
 | ratelimit | So many in so much time: for each caller of a server, or for the calls a program makes. In memory, or in [Redis](redis/) for all servers together, and as middleware for the [web](web/) package with the 429 and the header fields that clients understand. |
+| remote | Lists that come page after page: asked for once, old answers dropped, what is there kept when the next page fails, and only the refused change taken back. The same list is a value for a reducer or asks by itself. The feed's reducer in `examples/voice-feed` lost 28 lines to it. |
 | saml | Signs people in through their company (SAML 2.0). Who somebody is comes only from the bytes that were signed, read anew: the wrapping and two-parser holes of samlify (CVE-2025-47949), ruby-saml (CVE-2025-25291, 25292) and xml-crypto (CVE-2025-29774, 29775) have no place here. 63 forged and wrong answers refused, the same signed form as lxml for 20,000 documents, signing in and out with Keycloak 26.8.4 in a browser. A finding on the way: lxml (libxml2) leaves `&` unescaped in namespace addresses, against the standard. Speed not measured. Behind: no encrypted assertions, not being a provider, no other provider tried, not reviewed by anybody else. |
 | scene | A canvas that moves and zooms without a GPU, the same on every system: 10,000 shapes at 2560 × 1600 move in 1.7 ms a picture and are drawn anew in 88 ms (its own `bench`, a busy Apple M5, 2026-12-30). Not compared with Skia or Blend2D. |
 | sentry | What goes wrong in a program that runs, told to Sentry: errors with what led to them, panics and crashes with the functions they happened in, and jobs that did not run. |
@@ -238,6 +241,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | sheets | Google Sheets as a table of your structs: read the rows, add some, change those with a key, while people work in the same spreadsheet. |
 | shopify | A shop without writing GraphQL: products, stock that is booked exactly once, orders from paid to sent, exports of everything, carts for customers, and webhooks whose signature is checked. |
 | slack | Apps for Slack: they send messages and files, and answer mentions, commands and buttons. It uses the package [websocket](websocket/). |
+| sql | SQL files that become typed functions, checked by PostgreSQL itself against your migrations before the program runs. A column that may be NULL is optional in the code, also on the far side of an outer join. The hand-written queries of `examples/helpdesk` went from 302 lines to 186. PostgreSQL only. |
 | sqlserver | A client for Microsoft SQL Server: queries into your structs, bulk loads, transactions and a pool, with no ODBC driver to install. No other package. |
 | ssh | Other computers over SSH: commands, files, tunnels. It does what Paramiko and Go's `x/crypto/ssh` do, reads `~/.ssh/config` as `ssh` does, and needs neither OpenSSH nor OpenSSL on this computer. |
 | stripe | A client for Stripe: checkout pages, payments, refunds, subscriptions and webhooks. No other package. |
@@ -245,6 +249,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | surrealdb | Your structs are the records, and a broken connection never does anything twice: SurrealDB with transactions that are tried again when that is safe, relations, and live queries that say when they missed something. |
 | telegram | Bots for Telegram: they answer messages and buttons, and send texts, pictures and files. No other package. |
 | temporal | A function that comes to its end, whatever happens to the program that runs it: Temporal workflows and activities as plain functions with your own structs. And you may change the program while workflows run: steps are found by their names, not by their order. |
+| validate | Rules for what people type, written once beside the type: the form shows what is wrong under each field, and the server refuses the same. Used by all three helpdesk examples. |
 | vault | Passwords that never end while you use them: HashiCorp Vault and OpenBao, with secrets as your own structs, accounts that are renewed and replaced in time, encryption and certificates. |
 | vector | Shapes are combined with their curves kept: the union of two circles has at most eight curves. Random pairs are checked by area and by points in the tests. Not compared with Skia's PathOps or Clipper. |
 | webhooks | Webhooks, both ways: checks those that come in ([Standard Webhooks](https://www.standardwebhooks.com), GitHub, Stripe, Slack, Shopify), and signs and sends your own, without letting anybody reach into your network. |
