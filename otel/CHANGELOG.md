@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Spans of many threads at once no longer hold each other up: an ended span waits in the queue of its
+  thread group as it is, and the task of the processor makes the data to export. A sampled span
+  takes about a third less processor time in a program that ends spans on eight threads.
+- A change to a span after `end` does nothing, as the specification asks (events, links, the status and
+  the name were still changed).
 - A sampled span takes about a sixth less: its locks and counters are read directly, and a span
   without events or links keeps no lists for them.
 - Faster instruments: a counter without attributes no longer builds an empty list on each call, series

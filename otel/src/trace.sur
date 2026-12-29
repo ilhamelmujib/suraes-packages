@@ -82,7 +82,8 @@ fun ratioDecision(fraction: Double, traceLo: Int) -> Bool {
 /// The most attributes, events and links a span keeps; more are counted as dropped.
 public const SPAN_LIMIT = 128
 
-struct SpanState {
+/// What changes in a span until it ends (an object: a change under the lock touches only its field).
+class SpanState {
     name: String
     attrs: [Attr] = NO_ATTRS
     // nil until there is one: most spans have no events and no links
@@ -94,24 +95,37 @@ struct SpanState {
     droppedEvents: Int = 0
     droppedLinks: Int = 0
     ended: Bool = false
+    endNs: Int = 0
+    /// where the span goes when it ends; let go of then, so that a waiting span does not keep the
+    /// processor it waits in
+    door: Door? = nil
 
-    mutating fun add(a: Attr) {
-        if attrs.isEmpty {
-            // a list of its own, with room for a few
-            attrs = []
-            attrs.append(a)
-            return
+    /// Where the attribute `key` is: its index, -1 when there is none, -2 when nothing may be added
+    /// (the span ended).
+    @inline(never)
+    fun place(key: String) -> Int {
+        if ended {
+            return -2
         }
         for i in 0..<attrs.count {
-            if attrs[i].key == a.key {
-                attrs[i] = a
-                return
+            if attrs[i].key == key {
+                return i
             }
         }
-        if attrs.count >= SPAN_LIMIT {
-            droppedAttrs += 1
-        } else {
-            attrs.append(a)
+        -1
+    }
+
+    @inline
+    fun add(a: Attr) {
+        let i = place(a.key)
+        if i >= 0 {
+            attrs[i] = a
+        } else if i == -1 {
+            if attrs.count < SPAN_LIMIT {
+                attrs.append(a)
+            } else {
+                droppedAttrs += 1
+            }
         }
     }
 }
@@ -122,7 +136,6 @@ class SpanRec {
     let parentId: Int
     let kind: SpanKind
     let startNs: Int
-    let provider: TracerProvider
     let lib: Scope
     let st: Mutex[SpanState]
 }
@@ -195,6 +208,9 @@ public struct Span {
         if let r = rec {
             let t = nowNs()
             r.st.with { inout s ->
+                if s.ended {
+                    return
+                }
                 var l = s.events ?? []
                 s.events = nil
                 if l.count >= SPAN_LIMIT {
@@ -218,7 +234,7 @@ public struct Span {
     public fun setStatus(code: StatusCode, message: String = "") {
         if let r = rec {
             r.st.with { inout s ->
-                if s.status == .ok {
+                if s.ended || s.status == .ok {
                     return
                 }
                 if code == .error {
@@ -235,7 +251,11 @@ public struct Span {
     /// Renames the span (a route is often known only after the request is routed).
     public fun updateName(name: String) {
         if let r = rec {
-            r.st.with { inout s -> s.name = name }
+            r.st.with { inout s ->
+                if !s.ended {
+                    s.name = name
+                }
+            }
         }
     }
 
@@ -243,6 +263,9 @@ public struct Span {
     public fun addLink(link: Link) {
         if let r = rec {
             r.st.with { inout s ->
+                if s.ended {
+                    return
+                }
                 var l = s.links ?? []
                 s.links = nil
                 if l.count >= SPAN_LIMIT {
@@ -274,18 +297,64 @@ public struct Span {
 }
 
 fun finish(r: SpanRec, endNs: Int) {
-    let d: SpanData? = r.st.with { inout s ->
+    let door: Door? = r.st.with { inout s ->
         if s.ended {
-            nil
-        } else {
-            s.ended = true
-            some(SpanData(name=s.name, context=r.ctx, parentSpanId=r.parentId, kind=r.kind, startNs=r.startNs, endNs=endNs,
-                attrs=s.attrs, events=s.events ?? NO_EVENTS, links=s.links ?? NO_LINKS, status=s.status, statusMessage=s.statusMessage,
-                droppedAttrs=s.droppedAttrs, droppedEvents=s.droppedEvents, droppedLinks=s.droppedLinks, lib=r.lib))
+            return nil
+        }
+        s.ended = true
+        s.endNs = endNs
+        let d = s.door
+        s.door = nil
+        d
+    }
+    if let d = door {
+        d.deliver(r)
+    }
+}
+
+/// The way of ended spans to the processors. Every lane has one of its own: threads that end spans
+/// at once do not count references on the same object.
+class Door {
+    let batches: [BatchProcessor]
+    let processors: [SpanProcessor]
+
+    fun deliver(r: SpanRec) {
+        if batches.count == 1 && processors.count == 1 {
+            batches[0].take(r)
+            return
+        }
+        for p in processors {
+            if let b = p.batch {
+                b.take(r)
+            } else {
+                p.onEnd(dataOf(r))
+            }
         }
     }
-    if let data = d {
-        r.provider.deliver(data)
+}
+
+fun makeDoors(processors: [SpanProcessor]) -> [Door] {
+    let batches = processors.compactMap { it.batch }
+    var out: [Door] = []
+    for _ in 0..<LANES {
+        out.append(Door(batches=batches, processors=processors))
+    }
+    out
+}
+
+/// The record of a span that came as its data.
+fun recordOf(d: SpanData) -> SpanRec {
+    let s = SpanState(name=d.name, attrs=d.attrs, events=d.events, links=d.links, status=d.status, statusMessage=d.statusMessage,
+        droppedAttrs=d.droppedAttrs, droppedEvents=d.droppedEvents, droppedLinks=d.droppedLinks, ended=true, endNs=d.endNs)
+    SpanRec(ctx=d.context, parentId=d.parentSpanId, kind=d.kind, startNs=d.startNs, lib=d.lib, st=Mutex(s))
+}
+
+/// What an ended span leaves to export (nothing changes the record any more).
+fun dataOf(r: SpanRec) -> SpanData {
+    r.st.with { s ->
+        SpanData(name=s.name, context=r.ctx, parentSpanId=r.parentId, kind=r.kind, startNs=r.startNs, endNs=s.endNs,
+            attrs=s.attrs, events=s.events ?? NO_EVENTS, links=s.links ?? NO_LINKS, status=s.status, statusMessage=s.statusMessage,
+            droppedAttrs=s.droppedAttrs, droppedEvents=s.droppedEvents, droppedLinks=s.droppedLinks, lib=r.lib)
     }
 }
 
@@ -297,6 +366,8 @@ public struct SpanProcessor {
     public flush: (Double) -> Bool
     /// Flushes, stops, and closes the exporter; false if it did not finish in the time.
     public shutdown: (Double) -> Bool
+    /// takes the record of a span in place of `onEnd`, and makes its data when it is exported
+    batch: BatchProcessor? = nil
 }
 
 /// Sends spans to somewhere: OTLP ([otlpTraces]), memory ([InMemoryExporter]), or your own.
@@ -328,11 +399,13 @@ fun makeQueues() -> [Mutex[Queue]] {
 }
 
 class Queue {
-    items: [SpanData] = []
-    head: Int = 0
-    dropped: Int = 0
+    items: [SpanRec] = []
+}
 
-    fun count() -> Int = items.count - head
+/// The spans the task of a processor took out of the queues; those before `at` are exported.
+struct Taken {
+    items: [SpanRec] = []
+    at: Int = 0
 }
 
 /// The state and the task of a [BatchProcessor].
@@ -370,7 +443,7 @@ class BatchCore {
     fun failed() -> Int = failedCount.load()
 
     /// Queues a finished span.
-    fun onEnd(d: SpanData) {
+    fun onEnd(d: SpanRec) {
         if stopped.load() {
             droppedCount.add(1)
             return
@@ -388,36 +461,14 @@ class BatchCore {
         }
     }
 
-    /// Takes up to `max` spans, lane by lane.
-    fun pull(max: Int) -> [SpanData] {
-        var out: [SpanData] = []
+    /// Takes every waiting span, lane by lane.
+    fun pull() -> [SpanRec] {
+        var out: [SpanRec] = []
         for mq in queues {
-            let room = max - out.count
-            if room <= 0 {
-                break
-            }
-            let part: [SpanData] = mq.with { inout q ->
-                let n = q.count()
-                if n == 0 {
-                    return []
-                }
-                if q.head == 0 && n <= room {
-                    let all = q.items
-                    q.items = []
-                    all
-                } else {
-                    let k = if n < room { n } else { room }
-                    let part = q.items[q.head:q.head + k]
-                    q.head += k
-                    if q.head >= q.items.count {
-                        q.items = []
-                        q.head = 0
-                    } else if q.head >= 8192 && q.head * 2 >= q.items.count {
-                        q.items = q.items[q.head:]
-                        q.head = 0
-                    }
-                    part
-                }
+            let part: [SpanRec] = mq.with { inout q ->
+                let all = q.items
+                q.items = []
+                all
             }
             if out.isEmpty {
                 out = part
@@ -425,19 +476,26 @@ class BatchCore {
                 out.extend(part)
             }
         }
-        if !out.isEmpty {
-            waitingCount.add(-out.count)
-        }
         out
     }
 
     fun waiting() -> Int = waitingCount.load()
 
-    fun exportOne(deadline: Double) {
-        let batch = pull(cfg.maxBatch)
-        if batch.isEmpty {
+    fun exportOne(inout t: Taken, deadline: Double) {
+        if t.at == t.items.count {
+            t = Taken(items=pull())
+        }
+        let end = (t.at + cfg.maxBatch).min(t.items.count)
+        if end == t.at {
             return
         }
+        var batch: [SpanData] = []
+        batch.reserveCapacity(end - t.at)
+        for i in t.at..<end {
+            batch.append(dataOf(t.items[i]))
+        }
+        t.at = end
+        waitingCount.add(-batch.count)
         when exporter.export(resource, batch, deadline) {
             ok(_) -> {
                 exportedCount.add(batch.count)
@@ -449,9 +507,9 @@ class BatchCore {
         }
     }
 
-    fun drainAll(deadline: Double) {
+    fun drainAll(inout t: Taken, deadline: Double) {
         while waiting() > 0 && time.now() < deadline {
-            exportOne(deadline)
+            exportOne(&t, deadline)
         }
     }
 
@@ -468,28 +526,29 @@ class BatchCore {
 
     fun run() {
         var next = time.now() + cfg.delay
+        var t = Taken()
         loop {
             let wait = (next - time.now()).max(0.0)
             let cmd = wake.receive(timeout=wait)
             if let c = cmd {
                 if c == 2 {
                     let dl = Double(finalDeadline.load()) / 1000000.0
-                    drainAll(dl)
+                    drainAll(&t, dl)
                     answer()
                     done.send(true)
                     return
                 } else if c == 1 {
-                    drainAll(time.now() + cfg.exportTimeout)
+                    drainAll(&t, time.now() + cfg.exportTimeout)
                     answer()
                     next = time.now() + cfg.delay
                 } else {
                     while waiting() >= cfg.maxBatch {
-                        exportOne(time.now() + cfg.exportTimeout)
+                        exportOne(&t, time.now() + cfg.exportTimeout)
                     }
                     next = time.now() + cfg.delay
                 }
             } else {
-                drainAll(time.now() + cfg.exportTimeout)
+                drainAll(&t, time.now() + cfg.exportTimeout)
                 next = time.now() + cfg.delay
             }
         }
@@ -539,6 +598,8 @@ class BatchCore {
 /// wake the task at once. When the last reference to the processor goes away (the provider
 /// is gone, and so is your variable) it shuts down by itself, so the spans still waiting
 /// are exported and the task ends.
+// (no cycle: a record lets go of its `door` before it waits in the queue)
+@allow(cycle)
 public class BatchProcessor: Drop {
     let core: BatchCore
 
@@ -557,7 +618,11 @@ public class BatchProcessor: Drop {
 
     /// Queues a finished span.
     public fun onEnd(d: SpanData) {
-        core.onEnd(d)
+        core.onEnd(recordOf(d))
+    }
+
+    fun take(r: SpanRec) {
+        core.onEnd(r)
     }
 
     /// Exports every span queued so far; false if it was not finished within `timeout` seconds.
@@ -569,7 +634,7 @@ public class BatchProcessor: Drop {
 
     /// The processor as a [SpanProcessor] (for [TracerProvider.make]).
     public fun asProcessor() -> SpanProcessor {
-        SpanProcessor(onEnd={ d -> self.onEnd(d) }, flush={ t -> self.flush(t) }, shutdown={ t -> self.shutdown(t) })
+        SpanProcessor(onEnd={ d -> self.onEnd(d) }, flush={ t -> self.flush(t) }, shutdown={ t -> self.shutdown(t) }, batch=self)
     }
 
     fun drop() {
@@ -635,24 +700,15 @@ public class TracerProvider {
     public let sampler: Sampler
     let ids: IdGen
     let processors: [SpanProcessor]
+    let doors: [Door]
     let off: Atomic[Bool] = Atomic(false)
 
     /// A provider with the given processors (see [BatchProcessor], [simpleProcessor]).
     public static fun make(resource: Resource, processors: [SpanProcessor], sampler: Sampler = Sampler.following(.alwaysOn), ids: IdGen = IdGen.random()) -> TracerProvider =
-        TracerProvider(resource=resource, sampler=sampler, ids=ids, processors=processors)
+        TracerProvider(resource=resource, sampler=sampler, ids=ids, processors=processors, doors=makeDoors(processors))
 
     /// A tracer for the library or program `name`.
     public fun tracer(name: String = "suraes", version: String = "") -> Tracer = Tracer(provider=self, lib=Scope(name, version))
-
-    fun deliver(d: SpanData) {
-        if processors.count == 1 {
-            processors[0].onEnd(d)
-            return
-        }
-        for p in processors {
-            p.onEnd(d)
-        }
-    }
 
     /// Exports what the processors hold; false if one did not finish in `timeout` seconds.
     public fun forceFlush(timeout: Double = 30.0) -> Bool {
@@ -679,20 +735,9 @@ public class TracerProvider {
         }
         all
     }
-}
 
-/// Starts spans. Cheap to copy; made by [TracerProvider.tracer].
-public struct Tracer {
-    provider: TracerProvider
-    lib: Scope
-
-    /// Starts a span.
-    ///
-    /// @param parent the context of the parent span (`span.ctx`, or what [extract] read from
-    ///   a request); `nil`, or an invalid context, starts a new trace.
-    /// @param startNs the start time in nanoseconds since 1970; 0 is now.
-    public fun start(name: String, parent: SpanContext? = nil, kind: SpanKind = .internal, attrs: [Attr]? = nil, links: [Link]? = nil, startNs: Int = 0) -> Span {
-        let p = provider
+    /// [Tracer.start]: here, where the provider is `self`, no reference is taken on it.
+    fun begin(lib: Scope, name: String, parent: SpanContext?, kind: SpanKind, attrs: [Attr]?, links: [Link]?, startNs: Int) -> Span {
         var hi = 0
         var lo = 0
         var pid = 0
@@ -707,19 +752,19 @@ public struct Tracer {
         }
         var sid = 0
         if pid == 0 {
-            let base = p.ids.reserve(3)
-            hi = p.ids.at(base, 1)
-            lo = p.ids.at(base, 2)
-            sid = p.ids.at(base, 3)
+            let base = ids.reserve(3)
+            hi = ids.at(base, 1)
+            lo = ids.at(base, 2)
+            sid = ids.at(base, 3)
         } else {
-            sid = p.ids.next()
+            sid = ids.next()
         }
-        let sampled = p.sampler.shouldSample(parent, lo)
+        let sampled = sampler.shouldSample(parent, lo)
         let ctx = SpanContext(traceHi=hi, traceLo=lo, spanId=sid, flags=if sampled { 1 } else { 0 }, traceState=ts, remote=false)
-        if !sampled || p.processors.isEmpty || p.off.load() {
+        if !sampled || processors.isEmpty || off.load() {
             return Span(ctx=ctx, rec=nil)
         }
-        var st = SpanState(name=name)
+        let st = SpanState(name=name, door=some(doors[laneNow()]))
         if let l = links {
             st.links = l
         }
@@ -729,8 +774,23 @@ public struct Tracer {
             }
         }
         let t = if startNs == 0 { nowNs() } else { startNs }
-        let rec = SpanRec(ctx=ctx, parentId=pid, kind=kind, startNs=t, provider=p, lib=lib, st=Mutex(st))
+        let rec = SpanRec(ctx=ctx, parentId=pid, kind=kind, startNs=t, lib=lib, st=Mutex(st))
         Span(ctx=ctx, rec=rec)
+    }
+}
+
+/// Starts spans. Cheap to copy; made by [TracerProvider.tracer].
+public struct Tracer {
+    provider: TracerProvider
+    lib: Scope
+
+    /// Starts a span.
+    ///
+    /// @param parent the context of the parent span (`span.ctx`, or what [extract] read from
+    ///   a request); `nil`, or an invalid context, starts a new trace.
+    /// @param startNs the start time in nanoseconds since 1970; 0 is now.
+    public fun start(name: String, parent: SpanContext? = nil, kind: SpanKind = .internal, attrs: [Attr]? = nil, links: [Link]? = nil, startNs: Int = 0) -> Span {
+        provider.begin(lib, name, parent, kind, attrs, links, startNs)
     }
 }
 
