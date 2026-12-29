@@ -179,9 +179,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### zstd
 
-- **Ahead:** Ahead of ruzstd (the other one without C) in compression, and the frames are the size of libzstd's within 1.3%. Compressing takes as much processor time as libzstd (0.97 to 1.05 times its cycles on files at levels 1 and 3, 0.94 to 1.03 on small messages; busy machine, 2026-12-29, with the compiler of that day).
-- **Behind:** Decompressing takes 1.0 to 1.3 times libzstd's cycles, and small messages about 1.1 times. With compiler build 2b6ed9b9, level 3 and decompressing take up to 1.3 times. The official run is older than this work.
-- **Measured:** one thread, best times.
+- **Ahead:** Decompressing is ahead of libzstd on every file (0.88 to 0.99 of its cycles) and on small messages (0.97), and ahead of klauspost/compress (Go) on every file. Compressing at level 1 is level with libzstd (0.91 to 1.04) and takes 0.55 to 0.9 of Go's time; small messages 0.93. Far ahead of ruzstd, the other one without C. The frames are the size of libzstd's within 1.3%.
+- **Behind:** Level 3 on files takes 1.05 to 1.12 times libzstd's cycles (Go is ahead there on numbers only, by 1.16). Go reads its own small frames faster, which are 11% larger. The official run is older than this work.
+- **Measured:** busy machine, least cycles of alternating runs, 2026-12-29, with the compiler of that day.
 
 ## No comparison yet
 

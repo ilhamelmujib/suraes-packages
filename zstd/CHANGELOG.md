@@ -10,6 +10,11 @@
   them back are functions of their own that call nothing, so what they work with stays in registers.
   Compressing at level 1 takes about a third less processor time, level 3 and decompressing up to a
   fifth less. Frames are byte for byte as before.
+- **Decompressing is ahead of libzstd**: 10 to 15% fewer cycles than before on files and small frames. The three
+  tables of a block share one block of memory, the Huffman streams keep a mark in the word instead of a count of
+  its bits, and tables are built with half the work.
+- **Compressing at level 3 takes about a tenth less**: the search looks the next position up one step ahead.
+  Frames of level 3 are a little smaller, and no longer byte for byte as before; those of level 1 are.
 - Faster reading of small frames: the weights of a Huffman tree are read, and its table is filled, by
   loops of their own, and the end of a stream loads a new word only when it needs one.
 
