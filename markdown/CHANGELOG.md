@@ -11,6 +11,9 @@ Faster, with the same pages byte for byte:
   `Doc.refIndex` and `Doc.noteIndex` are now optional (`refGet`, `noteGet`).
 - Nodes are written in place when the list has room; table rows are cut into cells without a
   list; lines end where the first byte below 14 is, found eight bytes at a time.
+- Paragraph, blank, table and fenced lines and headings skip the search for block starts they
+  cannot have, plain runs of text are scanned four bytes at a time, and neighbouring texts are
+  one node (as is a line break inside plain text, when the page is written as HTML).
 
 ## 0.2.0
 
