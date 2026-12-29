@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 - Reading a key set (JWKS) takes about a third of the cycles it did: the document is scanned once
   and the keys are read where they stand in it, without a tree of JSON values. The check that an
   EC key is a point of its curve takes about half the cycles.

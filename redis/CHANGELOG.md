@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
+
 ## 0.4.0
 
 Needs Suraes 0.6.

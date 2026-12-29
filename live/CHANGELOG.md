@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
+
 ## 0.1.1
 
 - The bus over Redis listens with `redis.listener` (redis 0.4.0) in place of a loop of its own: it is back a tenth

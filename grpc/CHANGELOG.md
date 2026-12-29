@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
+
 ## 0.2.2
 
 - `connect(tlsConfig:)` keeps all of what it is given: the client's certificate (`identity`) and the `fingerprint` were

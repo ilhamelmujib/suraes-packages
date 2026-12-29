@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A sampled span takes about a sixth less: its locks and counters are read directly, and a span
+  without events or links keeps no lists for them.
 - Faster instruments: a counter without attributes no longer builds an empty list on each call, series
   are kept per lane (one cell per thread group, added together at collection) so threads that add to
   one series do not fight over a cache line, and the attribute hash reads the values only.

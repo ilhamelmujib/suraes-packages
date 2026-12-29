@@ -120,7 +120,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### otel
 
 - **Ahead:** A counter that 8 threads add to at once: 0.59 s for 8 million adds with 3 attributes, Rust 1.38, Go 3.5 (each lane has cells of its own). A span that is not sampled (39.6 ns, Rust 40.8, Go 125); bytes per exported span; memory of an export (98 MB, Rust 215).
-- **Behind:** Sampled spans (587 ns, Rust 104.5), counters and histograms with attributes on one thread (about 1.4 to 1.6 times Rust's cycles); a counter without attributes is level.
+- **Behind:** Sampled spans (587 ns, Rust 104.5, in that run; since 2026-12-29 about 1.8 times Rust's cycles: each attribute's value is an object of its own), counters and histograms with attributes on one thread (about 1.4 to 1.6 times Rust's cycles); a counter without attributes is level.
 - **Measured:** OpenTelemetry Go 1.48 and Rust 0.33, medians of 5; counters and histograms again on 2026-12-29, on a busy machine.
 
 ### pgvector
@@ -196,7 +196,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | consul | Services that find each other, also while Consul is away: HashiCorp Consul with a list of healthy instances in memory, programs that register again when the agent forgot them, your own structs under keys, and locks where Consul itself refuses the write of one who lost them. |
 | discord | Apps for Discord: slash commands, buttons, menus and forms, messages with embeds and files, and what happens on a server. It uses the package [websocket](websocket/). |
 | docker | Containers that are ready when you get them, and gone when you are done: a real database for a test, a tool that runs in its own box, images, logs and events. |
-| docx | Word templates filled in with structs, however Word has cut the names in them, and an error that names every place where a template and the values do not fit. New documents that pass Microsoft's checker. No Word, no other package. |
+| docx | A colleague writes the letter in Word, your program fills it in: Word documents (`.docx`) out of templates, new ones out of code, and the text of any. A template that asks for something you did not give is an error that names every place, not a letter with a hole. No Word, no C library, no other package. |
 | dynamodb | A client for Amazon DynamoDB: your structs are the items, and conditions, updates and transactions are written in Suraes, not in JSON. No AWS SDK, no other package. |
 | elasticsearch | A client for Elasticsearch and OpenSearch: your structs in, your structs back, and queries without writing JSON. No other package. |
 | embed | Vectors for sentences, made in your own program: texts that mean the same lie close together, also when they are in different languages. For search by meaning, topics, duplicates and suggestions. No service is asked, and no text leaves the machine. |
