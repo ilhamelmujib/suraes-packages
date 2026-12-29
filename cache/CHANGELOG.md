@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Reads of a cache from numbers to numbers (`Int` or `Double`, without `ttl` and `stats`) take no
+lock. Eight tasks reading the same hot keys take about a tenth of the time, and with a quarter of
+writes about two fifths. A shard has a version, odd while entries move: a reader looks at it before
+and after, and asks again behind the lock if it changed. Such a cache makes its tables at their
+full size when it is created, and `clear()` keeps their memory.
+
 Writes that evict take about a tenth to two fifths less time than in 0.1.1, with the same hit ratio:
 
 - A new entry in a full shard takes the slot of the entry it evicts, and with it its place in

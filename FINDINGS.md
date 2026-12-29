@@ -17,15 +17,15 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### anthropic
 
-- **Ahead:** Long streams and tool input take 0.6 to 0.9 of the Rust crate's cycles. One request at a time (32,751/s, the Rust crate 27,358), time to the first text (35 µs against 52), start (3.1 ms), and the least memory.
-- **Behind:** Batch lines: the Rust crate needs about 0.85 of the cycles.
-- **Measured:** Suraes 0.6.0, mock server; long streams, tool input and batches again on 2026-12-29, on a busy machine.
+- **Ahead:** Against the Rust crate, cycles: batch lines 0.91, long streams 0.60, tool input 0.57, one request at a time 0.67, 64 at a time 0.50. Time to the first text (35 µs against 52), start (3.1 ms), and the least memory.
+- **Behind:** No row of the last run.
+- **Measured:** Suraes 0.6.0, mock server; the rows against Rust again on 2026-12-29, cycles on a busy machine.
 
 ### cache
 
-- **Ahead:** Ahead of moka in every row and of otter (Go) in all but the many-task rows; 1,000,000 entries in 58 MB (quick_cache 61, otter 138); hit ratio level with quick_cache. One task: writes take 0.6 of the cycles of quick_cache (Rust), reads slightly less than it.
-- **Behind:** A trace of 100,000 entries is a tie with quick_cache. Eight tasks reading: otter, whose reads take no lock.
-- **Measured:** Suraes 0.6; one task again on 2026-12-29 with the unreleased table, on a busy machine.
+- **Ahead:** Reads of numbers take no lock: 8 tasks read in 0.06 to 0.08 of the time of quick_cache (Rust) and 0.25 of otter's (Go), and with a quarter of writes in 0.5 and 0.6. One task: level with quick_cache or up to 10% ahead in reads, writes and both replays. 1,000,000 entries in 58 MB (quick_cache 61, otter 138); hit ratio level with quick_cache.
+- **Behind:** Keys or values that are not numbers are read behind the lock of their shard: there otter is ahead when many tasks read the same keys.
+- **Measured:** 2026-12-29, the bench's own clock, least of 5 to 8 alternating runs on a busy machine; memory and hit ratio from the official run of 0.1.1.
 
 ### clickhouse
 
@@ -71,7 +71,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### markdown
 
-- **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer). Against pulldown-cmark (Rust), the fastest one we know: 0.94 to 0.95 of its cycles on small and long documents and on a page full of inline marks. The stacks of emphasis and links live in the text nodes themselves, so a document costs no lists of its own for them.
+- **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer). Against pulldown-cmark (Rust), the fastest one we know: 0.97 of its cycles on small documents, 0.89 on long ones and 0.81 on a page full of inline marks. The stacks of emphasis and links live in the text nodes themselves, so a document costs no lists of its own for them.
 - **Behind:** Nothing we have measured. The rows against pulldown-cmark need the compiler of 2026-12-29 or later (with an older one small documents take about 1.2 times its cycles), and have not been run officially.
 - **Measured:** official run; pulldown-cmark on 2026-12-29, least cycles of alternating runs on a busy machine.
 
@@ -119,8 +119,8 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### otel
 
-- **Ahead:** A counter that 8 threads add to at once takes 0.2 of Rust's cycles (each lane has cells of its own), one with attributes 0.7, a histogram 0.8, a counter without attributes 0.8, a span that is not sampled 0.5; sampled spans from 8 threads 0.5 to 0.9. Memory of an export: 108 MB, Rust 194.
-- **Behind:** Sampled spans on one thread: about twice Rust's cycles (five blocks of memory for a span with three attributes, freed on another thread). Exporting is a tie.
+- **Ahead:** A counter that 8 threads add to at once takes 0.2 of Rust's cycles (each lane has cells of its own), counters on one thread 0.5 to 0.65, a histogram 0.63, a span that is not sampled 0.39, exporting a batch 0.73. Sampled spans on one thread: about 1,650 cycles for each span that is exported, Rust about 2,000. Memory of an export: 108 MB, Rust 194.
+- **Behind:** The sampled-span row looks 2.3 times dearer than Rust's as a whole, because Rust's processor drops 128,406 of the 200,000 spans when its queue is full and this one drops 269: compare per exported span.
 - **Measured:** OpenTelemetry Go 1.48 and Rust 0.33, medians of 5; against Rust again on 2026-12-29 with the compiler of that day, cycles on a busy machine.
 
 ### pgvector

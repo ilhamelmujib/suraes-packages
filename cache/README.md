@@ -69,17 +69,17 @@ them; [bench/RESULTS.md](bench/RESULTS.md) has every table.
 | CPU per operation, 8 tasks with writes (ns) | **46.0** | 115.5 | 136.0 | 1,134.2 |
 | peak memory, 1,000,000 entries (MB) | **58** | 138 | 61 | 247 |
 
-Where it is behind: quick_cache is 2.3 times as fast in one task (5.4 ns a read against
-12.3) and 1.6 times as fast at writes (and at the replays and inserts of
-[bench/RESULTS.md](bench/RESULTS.md)). Each operation here takes a shard's `Mutex` and calls
-a method of the shard; the lock, its call and the checks of every array access are most of
-the time, and they cost more than quick_cache's read lock and inlined table. otter reads 2.5
-times as fast from 8 tasks (213 M a second against 85) and is 14% ahead with a quarter of
-writes. Its reads take no lock, so tasks that read the same hot keys never wait for each
-other, while here they wait for that key's shard. Suraes is ahead of otter in one task, on
-every write and replay row, and in memory. It is ahead of quick_cache from 8 tasks, in
-memory, and in CPU per operation, and of moka on every row. Its hit ratio is level with
-quick_cache's (0.03 points either way) and above otter's and moka's.
+The table is the official run of 0.1.1. Much has changed since (see
+[CHANGELOG.md](CHANGELOG.md)): reads of numbers take no lock now, and writes that evict cost
+less. On a busy machine, by the least time of 5 to 8 alternating runs, 8 tasks read in 0.06 to
+0.08 of the time of quick_cache and 0.25 of otter's; with a quarter of writes it is 0.5 and 0.6.
+One task is level with quick_cache or up to 10% ahead (reads, writes and both replays), and far
+ahead of otter. The official run has not been repeated.
+
+Keys or values that are not numbers are read behind the lock of their shard, so there tasks that
+read the same hot keys still wait for each other, and otter, whose reads take no lock, is ahead
+from 8 tasks. The hit ratio is level with quick_cache's (0.03 points either way) and above
+otter's and moka's.
 
 ## Guides
 
@@ -103,7 +103,10 @@ let tiles = cache.create[Tile, [UInt8]](capacity=1000)
 ### Capacity and shards
 
 The keys are split over shards by their hash, each with its own lock, so tasks that use
-different keys seldom wait for each other. A cache has 64 shards, fewer when it is small (each
+different keys seldom wait for each other. When keys and values are both `Int` or `Double`
+(and the cache has no `ttl` and no `stats`), `get` takes no lock at all: it checks a version of
+the shard before and after, and asks again behind the lock if an entry moved meanwhile. The
+table of such a cache is made at its full size at once. A cache has 64 shards, fewer when it is small (each
 holds at least 32 entries), and the capacity is rounded up to a multiple of their number:
 `capacity()` says what it became. Each shard evicts on its own when it is full, so the cache
 may evict while it holds slightly less than its capacity. `shards=` sets the number (a power

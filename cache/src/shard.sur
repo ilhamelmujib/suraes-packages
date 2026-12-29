@@ -12,6 +12,18 @@
 //! addresses (`tp`, `lp`, `gp`): each index is a slot or is masked, so it is in range,
 //! and no list of a shard is ever shared. The addresses are taken again wherever a list is
 //! made or may grow.
+//!
+//! A shard whose keys and values are numbers (`words`) is also read without its lock, by
+//! `peekAt`. For that it has a head, a line of memory of its own: a version, which is odd
+//! while a writer moves entries, and the addresses of the table and the slab, which are made
+//! at their full size and stay where they are as long as the shard lives. A reader takes the
+//! version, reads the entry, and takes the version again: if it is the same and even, no entry
+//! moved meanwhile, and what was read is true. If not, it asks again behind the lock.
+//!
+//! The processor may do reads in another order than written, except that a read whose address
+//! was computed from the result of another comes after it. So every address here has the
+//! result of the read before it mixed in, `& zero`: a word that is always 0, which only the
+//! compiler cannot know.
 import std.unsafe as mem
 
 /// `Slot.meta` bits: 0–1 how often the entry was read since the hand passed (0–2), 2 in
@@ -29,11 +41,27 @@ const HIGH32: Int = -4294967296
 const ONES: Int = 0x0001000100010001
 const TOPS: Int = -9223231297218904064
 
-struct Slot[K, V] {
+public struct Slot[K, V] {
     key: K
     val: V
     meta: Int
 }
+
+/// The words of a head, and its size in bytes (a line of the caches of Apple's processors, two
+/// of others): the version, the table's mask and address, the slab's address, a 0, and from
+/// `H_LIST` on the head of a list of all the slots, as the runtime has it (length, capacity,
+/// address, kind, count of references). Its count is 0, which is never changed: to read it
+/// writes nothing, so no two readers wait for each other.
+const H_VERSION: Int = 0
+const H_MASK: Int = 1
+const H_TABLE: Int = 2
+const H_SLAB: Int = 3
+const H_ZERO: Int = 4
+const H_LIST: Int = 5
+public const HEAD: Int = 128
+public const HEAD_BITS: Int = 7
+/// The bytes of a slot whose key and value are numbers.
+const SLOT: Int = 24
 
 public class Shard[K: Equatable, V] {
     public capacity: Int
@@ -67,9 +95,51 @@ public class Shard[K: Equatable, V] {
     tp: Int = 0
     lp: Int = 0
     gp: Int = 0
+    /// the address of the head, or 0: only behind the lock
+    head: Int = 0
     public hits: Int = 0
     public misses: Int = 0
     public evictions: Int = 0
+
+    /// Makes the shard one that is read without its lock, with its head at `head` (all 0).
+    public fun open(head: Int) {
+        var size = 16
+        while size < self.capacity * 2 {
+            size *= 2
+        }
+        self.table = List.filled(size, 0)
+        self.tp = elems(self.table)
+        self.tmask = size - 1
+        self.reserve()
+        put(head, H_MASK, self.tmask)
+        put(head, H_TABLE, self.tp)
+        let slots = elems(self.slab)
+        put(head, H_SLAB, slots)
+        put(head, H_LIST, self.capacity)
+        put(head, H_LIST + 1, self.capacity)
+        put(head, H_LIST + 2, slots)
+        self.head = head
+    }
+
+    /// Before entries move: readers without the lock no longer trust what they read.
+    @inline
+    fun begin() {
+        if self.head != 0 {
+            unsafe {
+                let _ = atomicAdd(self.head - 8, 1)
+            }
+        }
+    }
+
+    /// After entries moved.
+    @inline
+    fun end() {
+        if self.head != 0 {
+            unsafe {
+                atomicStore(self.head - 8, word(self.head, H_VERSION) + 1)
+            }
+        }
+    }
 
     /// The slot of `key`; if it is not there, `-1 - p` with `p` the empty place in the
     /// table that ended the search (-1 before there is a table).
@@ -196,6 +266,14 @@ public class Shard[K: Equatable, V] {
             }
             return
         }
+        self.begin()
+        self.add(key, value, h, now, -1 - s)
+        self.end()
+    }
+
+    /// Adds `key`, which is not there; `p` is its place in the table if it is full.
+    @inline
+    fun add(key: K, value: V, h: Int, now: Double, p: Int) {
         let hot = self.ghostTake(h) || self.numHot < self.targetHot
         if !hot && self.numHot + self.numCold == self.capacity && self.ttl <= 0.0 {
             // a full cache: the new entry takes the slot of the one the cold hand evicts,
@@ -205,7 +283,7 @@ public class Shard[K: Equatable, V] {
                 c = self.coldHead
             }
             if c >= 0 && self.numHot + self.numCold == self.capacity {
-                self.swap(c, key, value, h, -1 - s)
+                self.swap(c, key, value, h, p)
                 return
             }
         }
@@ -280,7 +358,9 @@ public class Shard[K: Equatable, V] {
         }
         let v = self.slab[s].val
         let live = self.ttl <= 0.0 || self.expires[s] > now
+        self.begin()
         self.drop(s)
+        self.end()
         if live { some(v) } else { nil }
     }
 
@@ -341,6 +421,29 @@ public class Shard[K: Equatable, V] {
     }
 
     public fun clear() {
+        if self.head != 0 {
+            // the memory stays, for a reader may be in it: every slot becomes a free one
+            self.begin()
+            for i in 0..=self.tmask {
+                put(self.tp, i, 0)
+            }
+            self.free = -1
+            for i in 0..<self.slab.count {
+                self.slab[i].meta = 0
+                put(self.lp, i, self.free)
+                self.free = i
+            }
+            for i in 0..<self.ghosts.count {
+                put(self.gp, i, 0)
+            }
+            self.used = 0
+            self.hotHead = -1
+            self.coldHead = -1
+            self.numHot = 0
+            self.numCold = 0
+            self.end()
+            return
+        }
         self.table = []
         self.tmask = -1
         self.used = 0
@@ -411,6 +514,18 @@ public class Shard[K: Equatable, V] {
         true
     }
 
+    /// The memory of the slab, the links and the ghosts: no list grows after this, for a
+    /// shard never holds more than `capacity` entries.
+    fun reserve() {
+        if self.ghostCap > 0 {
+            self.ghosts = List.filled((self.ghostCap * GHOST_NUM / GHOST_DEN + 3) / 4, 0)
+            self.gp = elems(self.ghosts)
+        }
+        self.slab.reserveCapacity(self.capacity)
+        self.links.reserveCapacity(self.capacity)
+        self.lp = elems(self.links)
+    }
+
     fun alloc(key: K, value: V, h: Int, now: Double) -> Int {
         let exp = if self.ttl > 0.0 { now + self.ttl } else { 0.0 }
         let s = self.free
@@ -426,15 +541,8 @@ public class Shard[K: Equatable, V] {
             }
             return s
         }
-        if self.slab.count == 0 {
-            if self.ghostCap > 0 {
-                self.ghosts = List.filled((self.ghostCap * GHOST_NUM / GHOST_DEN + 3) / 4, 0)
-                self.gp = elems(self.ghosts)
-            }
-            self.slab.reserveCapacity(self.capacity)
-            self.links.reserveCapacity(self.capacity)
-            // no list grows after this: a shard never holds more than `capacity` entries
-            self.lp = elems(self.links)
+        if self.slab.count == 0 && self.head == 0 {
+            self.reserve()
         }
         let slot = Slot(key=key, val=value, meta=0)
         self.slab.append(slot)
@@ -520,6 +628,107 @@ public class Shard[K: Equatable, V] {
     }
 }
 
+/// Reads `key`, a number, without the lock of the shard whose head is at `head`: many tasks
+/// may be here while one changes the shard. Whether the answer can be trusted, and the value.
+/// Like [Shard.read], it looks at the first place only, in the code of the caller; `seekAt`
+/// does the rest.
+@inline
+public fun peekAt[K: Equatable, V](head: Int, slots: [Slot[K, V]], key: K, h: Int) -> (Bool, V?) {
+    let v = word(head, H_VERSION)
+    let zero = word(head, H_ZERO)
+    let at = head.wrappingAdd(v & zero)
+    let e = word(word(at, H_TABLE), h & word(at, H_MASK))
+    if e == 0 {
+        // not there, unless a writer is at work
+        if (word(head.wrappingAdd(e & zero), H_VERSION) ^ v) | (v & 1) == 0 {
+            return (true, nil)
+        }
+    } else if (e ^ (h << 32)) & HIGH32 == 0 {
+        let i = (e & LOW32).wrappingSub(1)
+        let slot = slots[i]
+        let (m, w) = again(at, i)
+        let now = word(head.wrappingAdd(w & zero), H_VERSION)
+        if (now ^ v) | (v & 1) | ((m & 2) ^ 2) == 0 && slot.key == key {
+            return (true, some(slot.val))
+        }
+    }
+    seekAt(head, slots, key, h)
+}
+
+/// `peekAt`, through all the places `key` may be in; counts the read.
+@inline(never)
+fun seekAt[K: Equatable, V](head: Int, slots: [Slot[K, V]], key: K, h: Int) -> (Bool, V?) {
+    let v = word(head, H_VERSION)
+    if v & 1 != 0 {
+        return (false, nil)
+    }
+    let zero = word(head, H_ZERO)
+    let at = head.wrappingAdd(v & zero)
+    let mask = word(at, H_MASK)
+    let table = word(at, H_TABLE)
+    let tag = h << 32
+    var p = h & mask
+    // a table that changes under the search may have no end
+    for _ in 0..=mask {
+        let e = word(table, p)
+        if e == 0 {
+            return (word(head.wrappingAdd(e & zero), H_VERSION) == v, nil)
+        }
+        if e & HIGH32 == tag {
+            let i = (e & LOW32) - 1
+            let slot = slots[i]
+            let (m, w) = again(at, i)
+            if word(head.wrappingAdd(w & zero), H_VERSION) != v {
+                return (false, nil)
+            }
+            if slot.key == key {
+                if m & 2 == 0 {
+                    // a count lost to another reader is no loss; if a writer gave the slot to
+                    // another entry, `meta` is another
+                    unsafe {
+                        let _ = atomicCas(word(at, H_SLAB) + i * SLOT + 8, m, m + 1)
+                    }
+                }
+                return (true, some(slot.val))
+            }
+        }
+        p = (p + 1) & mask
+    }
+    (false, nil)
+}
+
+/// The slots of the shard whose head is at `head`, for `peekAt`.
+public fun slotsAt[K, V](head: Int) -> [Slot[K, V]] {
+    let l = head + H_LIST * 8
+    unsafe { mem.transmute[[Slot[K, V]]](l) }
+}
+
+/// The words of slot `i` once more: its `meta`, and all of them in one. A second read of an
+/// address sees nothing older than the first: if these are true, what was read first is.
+@inline
+fun again(at: Int, i: Int) -> (Int, Int) {
+    let s = word(at, H_SLAB).wrappingAdd(i.wrappingMul(SLOT))
+    let m = word(s, 2)
+    (m, word(s, 0) | word(s, 1) | m)
+}
+
+/// Room for `n` heads: the list that owns it and the address of the first.
+public fun heads(n: Int) -> ([Int], Int) {
+    let l = List.filled((n + 1) * HEAD / 8, 0)
+    let p = elems(l)
+    (l, (p + HEAD - 1) / HEAD * HEAD)
+}
+
+// These take the address of the word less 8.
+@extern("sr_atomic_add")
+unsafe fun atomicAdd(p: Int, n: Int) -> Int
+
+@extern("sr_atomic_store")
+unsafe fun atomicStore(p: Int, v: Int)
+
+@extern("sr_atomic_cas")
+unsafe fun atomicCas(p: Int, old: Int, new: Int) -> Bool
+
 /// The address of the first element of `l`.
 fun elems[T](l: [T]) -> Int {
     unsafe {
@@ -535,9 +744,9 @@ unsafe fun listRelease(p: Int) -> Bool
 
 /// The word `i` of those at `p`.
 @inline
-fun word(p: Int, i: Int) -> Int = unsafe { mem.ptr[Int](p + i * 8).read() }
+fun word(p: Int, i: Int) -> Int = unsafe { mem.ptr[Int](p.wrappingAdd(i << 3)).read() }
 
 @inline
 fun put(p: Int, i: Int, v: Int) {
-    unsafe { mem.ptr[Int](p + i * 8).write(v) }
+    unsafe { mem.ptr[Int](p.wrappingAdd(i << 3)).write(v) }
 }
