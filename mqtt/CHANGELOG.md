@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The task that watched the time limits of waiting calls is gone: they wait with a limit of their own. A program that
+  connects, publishes once and closes takes 1 ms less, and `close()` waits for nothing but the broker. Needs Suraes 0.6.
 - A login in a URL may have letters outside ASCII as they are: `ü` in the name or the password made the password wrong.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 

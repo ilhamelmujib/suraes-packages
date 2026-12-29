@@ -84,14 +84,14 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### mongodb
 
 - **Ahead:** Inserts, single reads, and rows into flat structs (6.0 ms for 10,000, Rust 8.4) or documents; BSON encoding and decoding of documents.
-- **Behind:** Login (15 ms of SCRAM hashing). Nested structs lost officially; since 2026-12-26 they are ahead of Rust on a loaded machine (14.6 ms against 16.9).
+- **Behind:** Login lost officially for 15 ms of SCRAM hashing; that hashing takes 1.6 ms now, as in OpenSSL, but the row has not been run again. Nested structs lost officially; since 2026-12-26 they are ahead of Rust on a loaded machine (14.6 ms against 16.9).
 - **Measured:** MongoDB 7.0, medians of 3.
 
 ### mqtt
 
-- **Ahead:** Publishing at every QoS: 2.44M messages/s at QoS 0 (mqtt.js 1.05M, rumqttc 0.80M), 1.69M at QoS 1 (rumqttc 0.63M), with a small part of the CPU.
-- **Behind:** Publish and receive at QoS 1: rumqttc is 2 to 5% ahead. First connection 0.84 ms (rumqttc 0.28).
-- **Measured:** rumqttd 0.20, medians of 3.
+- **Ahead:** Publishing at every QoS: 2.44M messages/s at QoS 0 (mqtt.js 1.05M, rumqttc 0.80M), 1.69M at QoS 1 (rumqttc 0.63M), with a small part of the CPU. A whole program that connects, publishes at QoS 1 and closes: 1.96 ms, rumqttc 2.76 (with the compiler after 2026-12-29).
+- **Behind:** Publish and receive at QoS 1: rumqttc is 2 to 5% ahead (up to 12% with mosquitto). The broker is at 100% of a core there, so the row says what each client costs the broker, not the client: ours uses less CPU itself at 16 bytes.
+- **Measured:** rumqttd 0.20, medians of 3; startup again on 2026-12-29, medians of 100 alternating runs on a busy machine.
 
 ### mysql
 
@@ -101,9 +101,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### nats
 
-- **Ahead:** 1 KB publishing (5.83M/s, nats.go 4.87M), publish and receive, and requests (p50 57 µs, async-nats 65); CPU per message the least or level.
-- **Behind:** Small publishing ties nats.go; the first connection takes 1.2 ms (nats.go 0.5).
-- **Measured:** nats-server 2.15, medians of 5.
+- **Ahead:** 1 KB publishing (5.83M/s, nats.go 4.87M), publish and receive, and requests (p50 57 µs, async-nats 65); CPU per message the least or level. A whole program that connects, flushes and closes: 2.2 ms, nats.go 3.9, async-nats 4.2 (with the compiler after 2026-12-29).
+- **Behind:** Small publishing ties nats.go, and so does the first connection (about 0.5 ms both).
+- **Measured:** nats-server 2.15, medians of 5; startup again on 2026-12-29, medians of 80 alternating runs on a busy machine.
 
 ### oauth
 
@@ -150,8 +150,8 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### smtp
 
 - **Ahead:** 2 times the messages per second of the next client on one connection and in a pool (62,783/s, lettre 31,336).
-- **Behind:** Building rich messages lost to lettre officially (0.66 times); level or ahead since 2026-12-25, not measured officially. First message: 0.47 ms, 0.36.
-- **Measured:** own sink, medians of 3.
+- **Behind:** Building rich messages lost to lettre officially (0.66 times); level or ahead since 2026-12-25, not measured officially. The first message ties lettre at 0.37 ms, and the whole program is ahead (1.98 ms, 2.25; with the compiler after 2026-12-29).
+- **Measured:** own sink, medians of 3; startup again on 2026-12-29, medians of 60 alternating runs on a busy machine.
 
 ### sqlite
 

@@ -1090,18 +1090,6 @@ fun unsubPacket(id: Int, filter: String, v5: Bool) -> [UInt8] {
 
 // ---------- subscriptions ----------
 
-/// Someone waiting on a channel, with the time it gives up.
-struct Waiter {
-    let ch: Channel[Int]
-    deadline: Double
-}
-
-/// Someone waiting for a batch from a subscription.
-struct BWaiter {
-    let ch: Channel[[Msg]]
-    deadline: Double
-}
-
 /// The one subscription that carries the replies of every request.
 class Mux {
     prefix: String = ""
@@ -1780,8 +1768,9 @@ public class Client {
     let subsVer: Atomic[Int] = Atomic(0)
     let subSeq: Atomic[Int] = Atomic(0)
     let mux: Mutex[Mux] = Mutex(Mux())
-    let waiters: Mutex[[Int: Waiter]] = Mutex([:])
-    let bwaiters: Mutex[[Int: BWaiter]] = Mutex([:])
+    /// the channels someone waits on, told when the client closes
+    let waiters: Mutex[[Int: Channel[Int]]] = Mutex([:])
+    let bwaiters: Mutex[[Int: Channel[[Msg]]]] = Mutex([:])
     let waitSeq: Atomic[Int] = Atomic(0)
     let reqSeq: Atomic[Int] = Atomic(0)
     /// who waits for each `PINGRESP` still to come: a channel for a flush, a spare for a keep-alive
@@ -1795,9 +1784,6 @@ public class Client {
     let lastErr: Mutex[StrBox] = Mutex(StrBox())
     /// the publishers waiting for room in the window are woken through this
     let room: Channel[Int] = Channel()
-    let timerWake: Channel[Bool] = Channel()
-    let timerIdle: Atomic[Int] = Atomic(0)
-    let timerOn: Atomic[Bool] = Atomic(false)
     let writerOn: Atomic[Bool] = Atomic(false)
     let msgsIn: Atomic[Int] = Atomic(0)
     let bytesIn: Atomic[Int] = Atomic(0)
@@ -1805,7 +1791,7 @@ public class Client {
     /// the reader task has ended
     let readerDone: Atomic[Bool] = Atomic(false)
     let readerEnded: Channel[Bool] = Channel()
-    /// the client's tasks (reader, writer, timer), joined by [Client.close]
+    /// the client's tasks (reader, writer), joined by [Client.close]
     let tasks: Mutex[[Task[()]]] = Mutex([])
     let respBase: String
     /// the messages no subscription took (see [messages]); at most one in the list
@@ -2253,22 +2239,6 @@ public class Client {
 
     // ----- waiting -----
 
-    /// Starts the task that gives up on waiters whose time has run out.
-    fun startTimer() {
-        if self.timerOn.compareSwap(false, true) {
-            let t = task.spawnDetached { self.timerRun() }
-            self.tasks.with { inout l -> l.append(t) }
-        }
-    }
-
-    /// Wakes the timer task when it sleeps without a waiter.
-    fun nudgeTimer() {
-        self.startTimer()
-        if self.timerIdle.compareSwap(1, 0) {
-            self.timerWake.send(true)
-        }
-    }
-
     /// Waits for a note on `ch`, at most `timeout` seconds (negative: for ever); `CTL_TIMEOUT` when
     /// it did not come.
     fun waitNote(ch: Channel[Int], timeout: Double) -> Int {
@@ -2293,18 +2263,10 @@ public class Client {
             return ch.receive() ?? CTL_CLOSED
         }
         let id = self.waitSeq.add(1) + 1
-        self.waiters.with { inout m -> m[id] = Waiter(ch=ch, deadline=time.now() + timeout) }
-        self.nudgeTimer()
-        let n = ch.receive() ?? CTL_CLOSED
-        var took = false
-        if let some(_) = self.waiters.with({ inout x -> x.remove(id) }) {
-            took = true
-        }
-        if !took && n != CTL_TIMEOUT {
-            // the timer took the entry first and a timeout note is on its way
-            ch.receive()
-        }
-        n
+        self.waiters.with { inout m -> m[id] = ch }
+        let n = ch.receive(timeout: timeout)
+        self.waiters.with { inout m -> m.remove(id) }
+        n ?? (if ch.isClosed() { CTL_CLOSED } else { CTL_TIMEOUT })
     }
 
     /// Waits for a batch from a subscription's channel, at most `timeout` seconds (negative: for ever).
@@ -2313,87 +2275,10 @@ public class Client {
             return ch.receive() ?? [Msg(topic="", ctl=CTL_CLOSED)]
         }
         let id = self.waitSeq.add(1) + 1
-        self.bwaiters.with { inout m -> m[id] = BWaiter(ch=ch, deadline=time.now() + timeout) }
-        self.nudgeTimer()
-        let b = ch.receive() ?? [Msg(topic="", ctl=CTL_CLOSED)]
-        var took = false
-        if let some(_) = self.bwaiters.with({ inout x -> x.remove(id) }) {
-            took = true
-        }
-        if !took && b[0].ctl != CTL_TIMEOUT {
-            ch.receive()
-        }
-        b
-    }
-
-    /// The task that gives up on waiters whose time has run out. With none waiting it sleeps on
-    /// its channel, so an idle client costs no wake-ups.
-    fun timerRun() {
-        var quiet = 0
-        loop {
-            if self.state.load() == CLOSED {
-                return
-            }
-            let idle = self.waiters.with { m -> m.isEmpty } && self.bwaiters.with { m -> m.isEmpty }
-            if idle {
-                quiet += 1
-                // right after a wait another often follows: keep looking for a few milliseconds, so
-                // that the next one need not wake this task
-                if quiet < 20 {
-                    time.sleep(0.001)
-                    continue
-                }
-                self.timerIdle.store(1)
-                let still = self.waiters.with { m -> m.isEmpty } && self.bwaiters.with { m -> m.isEmpty }
-                if still {
-                    let k = self.timerWake.receive()
-                    if k == nil {
-                        return
-                    }
-                } else {
-                    self.timerIdle.compareSwap(1, 0)
-                }
-                quiet = 0
-                continue
-            }
-            quiet = 0
-            time.sleep(0.001)
-            let now = time.now()
-            let due = self.waiters.with { inout m ->
-                var d: [Waiter] = []
-                var ks: [Int] = []
-                for (k, v) in m {
-                    if v.deadline <= now {
-                        d.append(v)
-                        ks.append(k)
-                    }
-                }
-                for k in ks {
-                    m.remove(k)
-                }
-                d
-            }
-            let bdue = self.bwaiters.with { inout m ->
-                var d: [BWaiter] = []
-                var ks: [Int] = []
-                for (k, v) in m {
-                    if v.deadline <= now {
-                        d.append(v)
-                        ks.append(k)
-                    }
-                }
-                for k in ks {
-                    m.remove(k)
-                }
-                d
-            }
-            for w in bdue {
-                w.ch.send([Msg(topic="", ctl=CTL_TIMEOUT)])
-            }
-            for w in due {
-                w.ch.send(CTL_TIMEOUT)
-            }
-        }
+        self.bwaiters.with { inout m -> m[id] = ch }
+        let b = ch.receive(timeout: timeout)
+        self.bwaiters.with { inout m -> m.remove(id) }
+        b ?? [Msg(topic="", ctl=if ch.isClosed() { CTL_CLOSED } else { CTL_TIMEOUT })]
     }
 
     // ----- what the broker sends -----
@@ -2709,7 +2594,6 @@ public class Client {
             i.close()
         }
         self.kick.send(false)
-        self.timerWake.send(false)
         self.room.close()
         let all = self.subs.with { inout m ->
             var l: [Sub] = []
@@ -2724,7 +2608,7 @@ public class Client {
             s.ch.send([Msg(topic="", ctl=CTL_CLOSED)])
         }
         let ws = self.waiters.with { inout m ->
-            var l: [Waiter] = []
+            var l: [Channel[Int]] = []
             for (_, w) in m {
                 l.append(w)
             }
@@ -2732,10 +2616,10 @@ public class Client {
             l
         }
         for w in ws {
-            w.ch.send(CTL_CLOSED)
+            w.send(CTL_CLOSED)
         }
         let bws = self.bwaiters.with { inout m ->
-            var l: [BWaiter] = []
+            var l: [Channel[[Msg]]] = []
             for (_, w) in m {
                 l.append(w)
             }
@@ -2743,7 +2627,7 @@ public class Client {
             l
         }
         for w in bws {
-            w.ch.send([Msg(topic="", ctl=CTL_CLOSED)])
+            w.send([Msg(topic="", ctl=CTL_CLOSED)])
         }
         // tokens and requests that wait for the broker
         let (toks, reqs) = self.core.with { inout o ->

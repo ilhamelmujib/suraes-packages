@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `close()` is told by the reader that it ended, in place of looking every millisecond: 1.2 ms less.
 - A login in a URL may have letters outside ASCII as they are: `ü` in the name or the password made the password wrong.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 
