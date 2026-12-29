@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Batch results are read about 20% faster (a block, a message and a result are filled in place, not copied on the way out; common words such as `assistant` and `succeeded` are not made into strings again), and `Message.text()` gives a single text block as it is.
+- Streams use less CPU and memory: the SSE parser no longer makes a list for each field name, and moves what is left of an event to the front of its buffer, so the buffer does not grow.
+
 ## 0.1.1
 
 - Runs on Suraes 0.7 too.

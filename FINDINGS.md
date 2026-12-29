@@ -17,9 +17,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### anthropic
 
-- **Ahead:** One request at a time (32,751/s, the Rust crate 27,358), time to the first text (35 µs against 52), start (3.1 ms), and the least memory.
-- **Behind:** Long streams, tool input and batch lines: the Rust crate parses 2.4 to 2.7 times faster in that run. Improved since, not measured officially.
-- **Measured:** Suraes 0.6.0, mock server.
+- **Ahead:** Long streams and tool input take 0.6 to 0.9 of the Rust crate's cycles. One request at a time (32,751/s, the Rust crate 27,358), time to the first text (35 µs against 52), start (3.1 ms), and the least memory.
+- **Behind:** Batch lines: the Rust crate needs about 0.85 of the cycles.
+- **Measured:** Suraes 0.6.0, mock server; long streams, tool input and batches again on 2026-12-29, on a busy machine.
 
 ### cache
 
@@ -29,9 +29,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### clickhouse
 
-- **Ahead:** Ping, plain `UInt64` scans and mixed scans with LZ4 (0.099 s, ch-go 0.132); least memory on every scan.
-- **Behind:** Inserts with LZ4: ch-go is 26% faster. `SELECT 1`: klickhouse by 6%.
-- **Measured:** ClickHouse 26.12, medians of 5.
+- **Ahead:** Inserts with LZ4: 0.6 to 0.8 of ch-go's cycles. Ping, plain `UInt64` scans and mixed scans with LZ4 (0.099 s, ch-go 0.132); least memory on every scan.
+- **Behind:** `SELECT 1`: klickhouse by 6%.
+- **Measured:** ClickHouse 26.12, medians of 5; inserts with LZ4 again on 2026-12-29, on a busy machine.
 
 ### grpc
 
@@ -42,8 +42,8 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### hf
 
 - **Ahead:** Start (3 ms), cached lookups (2 µs, Rust 10, Python 40), 61 small files (14 ms, Rust 31), and it checks the SHA-256 of what it downloads.
-- **Behind:** One 300 MB file with that check on: 1.18 s, Rust 0.13 s.
-- **Measured:** a Hub on the loopback.
+- **Behind:** One 300 MB file: with that check on 1.8 times the cycles of the Rust crate, which does not check (0.9 with the check off).
+- **Measured:** a Hub on the loopback; the 300 MB file again on 2026-12-29, on a busy machine.
 
 ### image
 
@@ -113,9 +113,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### openai
 
-- **Ahead:** Streams (796,465 tokens/s, async-openai 663,266), time to the first token (38 µs, 53), least memory.
-- **Behind:** Embeddings as float: 93 ms, async-openai 53. 64 requests at a time: 12% behind.
-- **Measured:** mock server on the loopback.
+- **Ahead:** Embeddings as text of numbers are level with async-openai (856 and 877 million cycles), as base64 0.7 of its cycles, 64 requests at a time 0.7. Streams (796,465 tokens/s, async-openai 663,266), time to the first token (38 µs, 53), least memory.
+- **Behind:** No row of the last run.
+- **Measured:** mock server on the loopback; embeddings and 64 requests at a time again on 2026-12-29, on a busy machine.
 
 ### otel
 
@@ -161,7 +161,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### templates
 
-- **Ahead:** Escaping takes 0.8 of sailfish's cycles; far ahead of templ and html/template (Go) in the official run.
+- **Ahead:** Escaping takes 0.8 of sailfish's cycles (0.7 with the next compiler); far ahead of templ and html/template (Go) in the official run.
 - **Behind:** sailfish is ahead on a table of numbers (1.4 times) and by 6% on a small page.
 - **Measured:** 2026-12-29, least cycles of 3 alternating runs.
 

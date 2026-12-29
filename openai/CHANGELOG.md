@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Embeddings as JSON numbers are read about 20% faster: the digits of a number are found and added up a word at a time, with no branch on the number of digits.
+
 ## 0.2.4
 
 - Embeddings in the base64 form are right with Suraes builds that keep a `[Float]` in 4 bytes per number. With such a

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The SHA-256 of a download is made by `std.crypto.Hasher` (the SHA2 instructions) in place of the package's own portable code, which is removed.
+- Needs Suraes 0.7 (its `crypto.Hasher`).
+
 ## 0.2.3
 
 - Works with Suraes 0.7 too (`suraes = ">=0.4, <0.8"`). No change in the code.
