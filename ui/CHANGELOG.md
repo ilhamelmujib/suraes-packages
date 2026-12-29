@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `@preview("Empty list", width: 300)` over a function that gives a `Component`, a `Node` or a list of either: `app preview` shows it by
+  itself, one of them, those of a file or all, with `--only` or the line `show` on stdin. One that panics is passed over.
 - `shapeText(systemText(), "Hello", 24.0)` gives a text as shapes: where each glyph stands, not rounded, and its outline; `shapedCarets` where a
   caret goes. For a program that draws text by itself, such as a design tool, or one that writes SVG or PDF.
 - **Fixed:** a `Drawing` with `onCanvas` that has the keyboard no longer has the window painted twice a second.

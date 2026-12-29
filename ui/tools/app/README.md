@@ -36,7 +36,7 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app devices [--json]                        where the app can run from here
     app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
-    app preview [--size 390x844]                the app with no window, for another program to show (macOS)
+    app preview [--size 390x844] [--only WHAT]  the app with no window, for another program to show (macOS), or components of it
 
 Output goes to `<project>/build/app/{ios-sim,ios-device,android,macos,linux,web}`.
 
@@ -72,6 +72,21 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   screen from stdin, a line each; `ui/src/preview.sur` has the list. The code is built again at each save. Lines of
   stderr that begin with `preview: ` tell how that goes: `starting` (the host is built, about 10 seconds; it is
   kept in `build/app/preview` until the compiler or the `ui` package changes), `building`, `ready MS` and `broken "WHY"`. It ends when stdin does.
+* **One component by itself** (`preview` again): a function under `@preview` gives a component with the data that it needs.
+
+  ```suraes
+  @preview("Empty list")
+  fun emptyList() -> Component = notesList([])
+
+  @preview("Many notes", width: 300)
+  fun manyNotes() -> Node = notesList(sample(200))
+  ```
+
+  It takes no parameters and gives a `Component`, a `Node`, or a list of either; `width` and `height` are the room it gets,
+  in points. After each build a line of stdout, `previews JSON`, tells which there are (`title`, `key`, `place`). `show KEY` on
+  stdin, or `--only KEY`, shows one; `show FILE` those of a file, `show *` all of them, and `show` the app. One that panics is passed
+  over and says so; the others stay. What is built from is a copy of the code in `build/app/preview/tree` (each line at its place).
+  These functions are in no other build of the app.
 * **Hot reload** (`dev`): builds a dev host once, the ui package with the whole runtime
   (bundle id `<id>.dev`, so it sits beside the app), and the app's own code on its own
   (`suraes build --lib`) into a library the host loads. It then watches `src/`: each save
