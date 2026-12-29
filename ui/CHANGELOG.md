@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `soundOutput(rate:, channels:)` plays sound the app makes itself: samples written to it, with `play`, `pause`, `clear`, `setSpeed` (the pitch
+  kept), and what has been heard and what waits. iOS and macOS so far; elsewhere its `error` says there is none.
 - **Fixed:** with two `Ui` in one process (two windows, or a test with two devices) work that finished was shown only by the one that
   took it from the queue; the other kept its old screen until something else happened to it.
 - `RightClick(child) { [menuCommand("Rename…", keys: "f2") { … }, menuLine(), menuMore("Git", [ … ])] }`: a menu for the second button of a
