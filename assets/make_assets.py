@@ -88,7 +88,7 @@ BRANDS = {
 }
 
 # (the strokes of drawn icons, on light and on dark)
-STROKES = {DARK_MIST: MIST, "#2f7a55": "#63b98c", "#24544a": "#74b8a8", "#8a4b2a": "#d9966e"}
+STROKES = {DARK_MIST: MIST, "#2f7a55": "#63b98c", "#24544a": "#74b8a8", "#8a4b2a": "#d9966e", "#3a5f95": "#8fb3e6"}
 
 # the version each package's banner shows
 VERSIONS = {"postgres": "0.2.0", "redis": "0.2.0", "mysql": "0.2.0"}
@@ -224,7 +224,7 @@ ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "sqlserver", "mongodb",
                  "otel", "sentry", "grpc", "jwt", "yaml", "markdown",
                  "web", "websocket", "session", "auth", "passkeys", "oauth", "webhooks", "live", "ratelimit",
                  "templates", "ui", "smtp", "push", "jobs", "lease", "cache", "pgvector", "embed",
-                 "pdf", "xlsx", "image", "zstd"]
+                 "pdf", "docx", "xlsx", "image", "zstd"]
 
 
 def package_glyph(pkg, x, y, size, t):
@@ -249,7 +249,7 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">Suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Eighty-six packages,", "written in Suraes."], t, size=60)
+    words, y = headline(76, 234, ["Eighty-seven packages,", "written in Suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')

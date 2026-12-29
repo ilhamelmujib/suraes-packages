@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=70">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=70" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=71">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=71" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The eighty-six official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The eighty-seven official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -903,6 +903,19 @@
       <br><br>
       <code>v0.1.0</code> · <a href="pulsar/#readme">guide</a> · <a href="pulsar/CHANGELOG.md">changes</a>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-docx.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="docx/">docx</a></h3>
+      Word documents: templates that people write in Word, filled in with your structs, new documents out of code, and the text of any. No Word and no other package.
+      <br><br>
+      <b>A template that asks for something you did not give is an error that names every place.</b> Passes Microsoft's own checker;
+      not yet tried in Word itself.
+      <br><br>
+      <code>v0.1.0</code> · <a href="docx/#readme">guide</a> · <a href="docx/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
   </tr>
 </table>
 

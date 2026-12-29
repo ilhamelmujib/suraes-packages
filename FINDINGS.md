@@ -196,6 +196,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | consul | Services that find each other, also while Consul is away: HashiCorp Consul with a list of healthy instances in memory, programs that register again when the agent forgot them, your own structs under keys, and locks where Consul itself refuses the write of one who lost them. |
 | discord | Apps for Discord: slash commands, buttons, menus and forms, messages with embeds and files, and what happens on a server. It uses the package [websocket](websocket/). |
 | docker | Containers that are ready when you get them, and gone when you are done: a real database for a test, a tool that runs in its own box, images, logs and events. |
+| docx | Word templates filled in with structs, however Word has cut the names in them, and an error that names every place where a template and the values do not fit. New documents that pass Microsoft's checker. No Word, no other package. |
 | dynamodb | A client for Amazon DynamoDB: your structs are the items, and conditions, updates and transactions are written in Suraes, not in JSON. No AWS SDK, no other package. |
 | elasticsearch | A client for Elasticsearch and OpenSearch: your structs in, your structs back, and queries without writing JSON. No other package. |
 | embed | Vectors for sentences, made in your own program: texts that mean the same lie close together, also when they are in different languages. For search by meaning, topics, duplicates and suggestions. No service is asked, and no text leaves the machine. |
