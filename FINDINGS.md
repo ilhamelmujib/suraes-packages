@@ -143,9 +143,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### s3
 
-- **Ahead:** Small objects (32,897 GETs/s with 32 tasks, Rust 18,866), multipart upload (2,261 MB/s, Rust 2,150), start, and CPU per operation.
-- **Behind:** Downloading 100 MB to a file: Rust 5,494 MB/s, Suraes 2,499 (Rust takes 212 MB of memory for it, Suraes 30).
-- **Measured:** one machine, best of the runs.
+- **Ahead:** Small objects (32,897 GETs/s with 32 tasks, Rust 18,866), multipart upload (2,261 MB/s, Rust 2,150), start, and CPU per operation. Downloading 100 MB to a file, until the file is closed: 21.7 ms in 6 MB of memory, the Rust SDK 27.0 ms in 202 MB, with a fifth of its cycles.
+- **Behind:** Nothing, once the Rust program waits for its file as the others do. The official run has Rust ahead there (5,494 MB/s against 2,499), but that program stopped the clock before its last write and the closing of the file (about 7 ms of 20).
+- **Measured:** one machine, best of the runs; the download again on 2026-12-29, medians of 40 alternating runs against a small S3 server in memory, on a busy machine.
 
 ### smtp
 

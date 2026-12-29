@@ -127,6 +127,10 @@ async fn download(c: Arc<Client>, key: &str, path: &str) {
                 f.seek(std::io::SeekFrom::Start(from)).await.unwrap();
                 f.write_all(&data).await.unwrap();
             }
+            // the last write done, and the file closed: tokio leaves both to another thread
+            // otherwise, and the other clients wait for them
+            f.flush().await.unwrap();
+            drop(f.into_std().await);
         }));
     }
     for h in hs {

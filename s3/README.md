@@ -75,17 +75,12 @@ CPU time per operation (milliseconds of user+sys, lower is better) and memory:
 | list 2,000 keys | 0.001 | 0.004 | 0.006 | **0.000** |
 | peak memory, MB (smallest / largest workload) | 2 / 30 | 15 / 25 | 14 / 27 | 16 / 212 |
 
-Where it does not win: **downloading a large object to a file**, where the Rust SDK is
-faster: twice as fast in this run, and about 10% in the quietest runs we made (22 ms
-against 19 ms for 100 MB; this table's best-of-7 came from a busier machine). Profiling
-shows the time in `pwrite` and `close` of the file. The `PUT` rows are limited by MinIO syncing each object to
-disk, so every client is within a few percent of the others and the differences are noise
-(the order changed between runs); the CPU rows show what each client spends to get there.
-`GET`, start-up, CPU and memory were ahead of the others in every run we made; the 100 MB
-upload and the listing are level with the Rust SDK (ahead in some runs, a few percent
-behind in others) and ahead of the Go clients. The other clients were given the settings that help
-them most (a larger idle-connection pool, no extra checksums, the same parts and
-concurrency); the Suraes client sends `UNSIGNED-PAYLOAD`, as every client does over TLS.
+**Downloading a large object to a file** has the Rust SDK ahead in this table, but its program
+stopped the clock before its last write was done and its file closed, which the others wait for.
+With that put right (2026-12-29, medians of 40 alternating runs against a small S3 server in
+memory, on a busy machine) the same 100 MB take 21.7 ms here in 6 MB of memory and 27.0 ms in
+the Rust SDK in 202 MB: this package writes the parts as they arrive, the Rust program keeps each
+in memory until it is whole.
 
 Not measured: boto3 (not installed on the test machine), AWS S3 itself (the numbers come from
 a local MinIO, so they say how much each client costs, not how fast a network is), and TLS

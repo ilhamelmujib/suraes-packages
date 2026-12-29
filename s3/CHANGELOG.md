@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Downloads to a file are written in pieces of 512 KB (4 MB before): a download of 100 MB takes 6 MB of memory.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 
 ## 0.2.3
