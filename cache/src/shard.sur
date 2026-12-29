@@ -19,6 +19,9 @@ const LOW32: Int = 0xffffffff
 const GHOST_NUM: Int = 12
 const GHOST_DEN: Int = 10
 const HIGH32: Int = -4294967296
+/// The lowest and the highest bit of each of a ghost bucket's four marks.
+const ONES: Int = 0x0001000100010001
+const TOPS: Int = -9223231297218904064
 
 struct Slot[K, V] {
     key: K
@@ -33,8 +36,6 @@ public class Shard[K: Equatable, V] {
     public ttl: Double
     /// whether reads count hits and misses (a write to the shard on every read)
     public counting: Bool
-    /// no expiry and no counts: reads take the short path
-    public plain: Bool = false
     /// the table: `(hash << 32) | (slot + 1)` (the low 32 bits of the hash, which also say
     /// where the entry belongs, so no entry is read to move one); 0 is empty
     table: [Int] = []
@@ -52,17 +53,16 @@ public class Shard[K: Equatable, V] {
     coldHead: Int = -1
     numHot: Int = 0
     numCold: Int = 0
-    /// ghosts: the hashes of recently evicted entries, in buckets of four (0 is empty); a
-    /// new ghost takes an empty place in its bucket, or the place of an older one
+    /// ghosts: marks of recently evicted entries. A bucket is one word with the marks of
+    /// four of them, 16 bits each, the newest lowest (0 is empty): to add one shifts the
+    /// oldest out, and all four are compared at once
     ghosts: [Int] = []
-    gmask: Int = -1
-    ghostAt: Int = 0
-    ghostUsed: Int = 0
     public hits: Int = 0
     public misses: Int = 0
     public evictions: Int = 0
 
-    /// The slot of `key`, or -1.
+    /// The slot of `key`; if it is not there, `-1 - p` with `p` the empty place in the
+    /// table that ended the search (-1 before there is a table).
     fun find(key: K, h: Int) -> Int {
         let mask = self.tmask
         if mask < 0 {
@@ -73,7 +73,7 @@ public class Shard[K: Equatable, V] {
         loop {
             let e = self.table[p]
             if e == 0 {
-                return -1
+                return -1 - p
             }
             if e & HIGH32 == tag {
                 let s = (e & LOW32) - 1
@@ -85,26 +85,11 @@ public class Shard[K: Equatable, V] {
         }
     }
 
-    /// The value of `key` if it is there and not expired; counts the read. (`find` is
-    /// written out here: this is the path of nearly every operation.)
+    /// The value of `key` if it is there and not expired; counts the read.
     public fun get(key: K, h: Int, now: Double) -> V? {
-        let mask = self.tmask
-        if mask >= 0 {
-            let tag = h << 32
-            var p = h & mask
-            loop {
-                let e = self.table[p]
-                if e == 0 {
-                    break
-                }
-                if e & HIGH32 == tag {
-                    let s = (e & LOW32) - 1
-                    if self.slab[s].key == key {
-                        return self.hit(s, now)
-                    }
-                }
-                p = (p + 1) & mask
-            }
+        let s = self.find(key, h)
+        if s >= 0 {
+            return self.hit(s, now)
         }
         if self.counting {
             self.misses += 1
@@ -112,16 +97,54 @@ public class Shard[K: Equatable, V] {
         nil
     }
 
+    /// `get` with no expiry and no counts, the path of nearly every operation. Most keys
+    /// are at the first place they may be: that is looked at here, in the code of the
+    /// caller, and only a key that had to move over goes on to `readOn`.
+    @inline
+    public fun read(key: K, h: Int) -> V? {
+        let mask = self.tmask
+        if mask < 0 {
+            return nil
+        }
+        let p = h & mask
+        let e = self.table[p]
+        if e & HIGH32 == h << 32 && e != 0 {
+            let s = (e & LOW32) - 1
+            if self.slab[s].key == key {
+                let m = self.slab[s].meta
+                if m & 2 == 0 {
+                    self.touch(s)
+                }
+                return some(self.slab[s].val)
+            }
+        }
+        if e == 0 {
+            return nil
+        }
+        self.readOn(key, h)
+    }
+
+    /// The rest of `read`: the places after the first.
+    @inline(never)
+    fun readOn(key: K, h: Int) -> V? {
+        let s = self.find(key, h)
+        if s < 0 {
+            return nil
+        }
+        if self.slab[s].meta & 2 == 0 {
+            self.touch(s)
+        }
+        some(self.slab[s].val)
+    }
+
+    /// Counts a read of the entry in slot `s` (it has fewer than two).
+    @inline(never)
+    fun touch(s: Int) {
+        self.slab[s].meta += 1
+    }
+
     /// The read of the entry in slot `s`.
     fun hit(s: Int, now: Double) -> V? {
-        if self.plain {
-            let m = self.slab[s].meta
-            if m & 2 == 0 {
-                self.slab[s].meta = m + 1
-            }
-            let v = self.slab[s].val
-            return some(v)
-        }
         if self.ttl > 0.0 && self.expires[s] <= now {
             self.drop(s)
             if self.counting {
@@ -164,6 +187,18 @@ public class Shard[K: Equatable, V] {
             return
         }
         let hot = self.ghostTake(h) || self.numHot < self.targetHot
+        if !hot && self.numHot + self.numCold == self.capacity && self.ttl <= 0.0 {
+            // a full cache: the new entry takes the slot of the one the cold hand evicts,
+            // and with it its place in the ring, which is the last once the hand moves on
+            var c = self.coldHead
+            while c >= 0 && self.slab[c].meta & REFS != 0 && self.advanceCold() {
+                c = self.coldHead
+            }
+            if c >= 0 && self.numHot + self.numCold == self.capacity {
+                self.swap(c, key, value, h, -1 - s)
+                return
+            }
+        }
         while self.numHot + self.numCold >= self.capacity && self.advanceCold() {}
         var n = self.free
         if n >= 0 && self.ttl <= 0.0 {
@@ -196,16 +231,37 @@ public class Shard[K: Equatable, V] {
             self.slab[n].meta = (h << 32) | LIVE
             self.numCold += 1
         }
-        if (self.used + 1) * 4 > (self.tmask + 1) * 3 {
+        if (self.used + 1) * 2 > self.tmask + 1 {
             self.grow()
         }
+        self.place(h, n)
+        self.used += 1
+    }
+
+    /// Evicts the entry in slot `c`, the first of the cold ring, for a new one, whose
+    /// place in the table is `p`.
+    @inline
+    fun swap(c: Int, key: K, value: V, h: Int, p: Int) {
+        let old = self.slab[c].meta >> 32
+        self.ghostAdd(old)
+        self.table[p] = (h << 32) | (c + 1)
+        self.untable(old, c)
+        self.slab[c].key = key
+        self.slab[c].val = value
+        self.slab[c].meta = (h << 32) | LIVE
+        self.coldHead = self.links[c] & LOW32
+        self.evictions += 1
+    }
+
+    /// Writes slot `s` into the table, for hash `h`.
+    @inline
+    fun place(h: Int, s: Int) {
         let mask = self.tmask
         var p = h & mask
         while self.table[p] != 0 {
             p = (p + 1) & mask
         }
-        self.table[p] = (h << 32) | (n + 1)
-        self.used += 1
+        self.table[p] = (h << 32) | (s + 1)
     }
 
     /// Removes `key`; its value, if it was there.
@@ -238,11 +294,22 @@ public class Shard[K: Equatable, V] {
         self.release(s)
     }
 
-    /// Takes slot `s` out of the table (shifting back the entries after it) and frees it.
+    /// Takes slot `s` out of the table and frees it.
     fun release(s: Int) {
+        self.untable(self.slab[s].meta >> 32, s)
+        self.used -= 1
+        self.slab[s].meta = 0
+        self.links[s] = self.free
+        self.free = s
+    }
+
+    /// Takes slot `s`, whose hash is `h`, out of the table, shifting back the entries
+    /// after it.
+    fun untable(h: Int, s: Int) {
         let mask = self.tmask
-        var i = (self.slab[s].meta >> 32) & mask
-        while self.table[i] & LOW32 != s + 1 {
+        let own = (h << 32) | (s + 1)
+        var i = h & mask
+        while self.table[i] != own {
             i = (i + 1) & mask
         }
         var j = i
@@ -252,17 +319,13 @@ public class Shard[K: Equatable, V] {
             if e == 0 {
                 break
             }
-            let home = (e >> 32) & mask
-            if (j > i && (home <= i || home > j)) || (j < i && home <= i && home > j) {
+            // an entry at least as far from where it belongs as from the hole moves there
+            if (j - (e >> 32)) & mask >= (j - i) & mask {
                 self.table[i] = e
                 i = j
             }
         }
         self.table[i] = 0
-        self.used -= 1
-        self.slab[s].meta = 0
-        self.links[s] = self.free
-        self.free = s
     }
 
     public var count: Int {
@@ -282,9 +345,6 @@ public class Shard[K: Equatable, V] {
         self.numHot = 0
         self.numCold = 0
         self.ghosts = []
-        self.gmask = -1
-        self.ghostAt = 0
-        self.ghostUsed = 0
     }
 
     /// Moves the cold hand one entry: promotes it to hot if it was read, else evicts it
@@ -359,6 +419,9 @@ public class Shard[K: Equatable, V] {
             return s
         }
         if self.slab.count == 0 {
+            if self.ghostCap > 0 {
+                self.ghosts = List.filled((self.ghostCap * GHOST_NUM / GHOST_DEN + 3) / 4, 0)
+            }
             self.slab.reserveCapacity(self.capacity)
             self.links.reserveCapacity(self.capacity)
         }
@@ -413,56 +476,34 @@ public class Shard[K: Equatable, V] {
         }
     }
 
-    /// Remembers hash `h` as a ghost. Its key is the low 32 bits plus one, so that it is
-    /// never 0.
+    /// Remembers hash `h` as a ghost (its low 32 bits say all that is used of it).
+    @inline
     fun ghostAdd(h: Int) {
-        if self.ghostCap == 0 {
-            return
-        }
-        if self.gmask < 0 {
-            let nb = (self.ghostCap * GHOST_NUM / GHOST_DEN + 3) / 4
-            self.ghosts = List.filled(nb * 4, 0)
-            self.gmask = nb
-        }
-        let g = (h & LOW32) + 1
-        let b = (((h & LOW32) * self.gmask) >> 32) << 2
-        if self.ghosts[b] == 0 {
-            self.ghosts[b] = g
-            self.ghostUsed += 1
-        } else if self.ghosts[b + 1] == 0 {
-            self.ghosts[b + 1] = g
-            self.ghostUsed += 1
-        } else if self.ghosts[b + 2] == 0 {
-            self.ghosts[b + 2] = g
-            self.ghostUsed += 1
-        } else if self.ghosts[b + 3] == 0 {
-            self.ghosts[b + 3] = g
-            self.ghostUsed += 1
-        } else {
-            self.ghosts[b + (self.ghostAt & 3)] = g
-            self.ghostAt += 1
+        let n = self.ghosts.count
+        if n > 0 {
+            let b = ((h & LOW32) * n) >> 32
+            self.ghosts[b] = (self.ghosts[b] << 16) | (h & 0xffff) | 1
         }
     }
 
-    /// Whether `h` was a ghost; it is one no longer.
+    /// Whether `h` was a ghost; it is one no longer. (One in about 8000 hashes that never
+    /// were is taken for a ghost: that key starts in the hot ring.)
+    @inline
     fun ghostTake(h: Int) -> Bool {
-        if self.ghostUsed == 0 {
+        let n = self.ghosts.count
+        if n == 0 {
             return false
         }
-        let g = (h & LOW32) + 1
-        let b = (((h & LOW32) * self.gmask) >> 32) << 2
-        if self.ghosts[b] == g {
-            self.ghosts[b] = 0
-        } else if self.ghosts[b + 1] == g {
-            self.ghosts[b + 1] = 0
-        } else if self.ghosts[b + 2] == g {
-            self.ghosts[b + 2] = 0
-        } else if self.ghosts[b + 3] == g {
-            self.ghosts[b + 3] = 0
-        } else {
+        let b = ((h & LOW32) * n) >> 32
+        let w = self.ghosts[b]
+        // the marks that are equal become 0; the lowest 0 is the lowest set bit of `z`
+        let x = w ^ ((h & 0xffff) | 1).wrappingMul(ONES)
+        let z = x.wrappingSub(ONES) & ~x & TOPS
+        if z == 0 {
             return false
         }
-        self.ghostUsed -= 1
+        let low = z & 0.wrappingSub(z)
+        self.ghosts[b] = w & ~(low.wrappingSub((low >> 15) & ONES) | low)
         true
     }
 }

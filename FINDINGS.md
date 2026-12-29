@@ -24,8 +24,8 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### cache
 
 - **Ahead:** Ahead of moka in every row and of otter (Go) in all but the many-task rows; 1,000,000 entries in 58 MB (quick_cache 61, otter 138); hit ratio level with quick_cache.
-- **Behind:** One task: quick_cache (Rust) is still ahead. Eight tasks reading: otter, whose reads take no lock.
-- **Measured:** Suraes 0.6; work of 2026-12-29 below.
+- **Behind:** One task: quick_cache (Rust) is still ahead, by about a fifth on a trace of 100,000 entries and by half on writes only. Eight tasks reading: otter, whose reads take no lock.
+- **Measured:** Suraes 0.6; one task again on 2026-12-29 with the unreleased write path, on a busy machine.
 
 ### clickhouse
 
@@ -72,7 +72,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### markdown
 
 - **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer).
-- **Behind:** pulldown-cmark (Rust) needs half the cycles, on small texts a third.
+- **Behind:** pulldown-cmark (Rust) needs about half the cycles (1.7 to 2.2 times fewer).
 - **Measured:** 2026-12-29, least cycles of 3 alternating runs.
 
 ### mcp
@@ -119,9 +119,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### otel
 
-- **Ahead:** A span that is not sampled (39.6 ns, Rust 40.8, Go 125); bytes per exported span; memory of an export (98 MB, Rust 215).
-- **Behind:** Sampled spans (587 ns, Rust 104.5), counters and histograms (about 2 times Rust's time or more).
-- **Measured:** OpenTelemetry Go 1.48 and Rust 0.33, medians of 5.
+- **Ahead:** A counter that 8 threads add to at once: 0.59 s for 8 million adds with 3 attributes, Rust 1.38, Go 3.5 (each lane has cells of its own). A span that is not sampled (39.6 ns, Rust 40.8, Go 125); bytes per exported span; memory of an export (98 MB, Rust 215).
+- **Behind:** Sampled spans (587 ns, Rust 104.5), counters and histograms with attributes on one thread (about 1.4 to 1.6 times Rust's cycles); a counter without attributes is level.
+- **Measured:** OpenTelemetry Go 1.48 and Rust 0.33, medians of 5; counters and histograms again on 2026-12-29, on a busy machine.
 
 ### pgvector
 
@@ -180,7 +180,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### zstd
 
 - **Ahead:** Ahead of ruzstd (the other one without C) in compression, and the frames are the size of libzstd's within 1.3%.
-- **Behind:** libzstd is 1.3 to 1.9 times faster at compressing, and libzstd or klauspost at decompressing; small messages are the widest gap.
+- **Behind:** libzstd is 1.3 to 1.9 times faster at compressing, and libzstd or klauspost at decompressing; small messages take about 1.1 times libzstd's cycles to compress and 1.4 times to decompress.
 - **Measured:** one thread, best times.
 
 ## No comparison yet
@@ -221,6 +221,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | pdf | PDF documents: invoices, receipts, reports, tickets. You say what is in them, and the package lays it out on as many pages as it takes. No browser, no C library, no template language. |
 | prometheus | The labels of a metric are a struct, so a wrong one does not compile: metrics for Prometheus, queries whose answers are structs too, and metrics of jobs that are over in a moment. |
 | pubsub | A message is yours for as long as you work on it: Google Cloud Pub/Sub with your own structs, sending that groups by itself, order by key, and a stop that loses nothing. |
+| pulsar | What a broken connection interrupts is neither lost nor done twice. A client for Apache Pulsar in its own binary protocol, without Java and without a C library. |
 | push | Push notifications to phones, from a server. Apple's service (APNs) directly, and Firebase Cloud Messaging (FCM, the HTTP v1 API) for Android and, if you like, for iPhones too. One `Message` for both, many at once over one HTTP/2 connection, and errors that say what to do: delete the token, wait so many seconds, or look at the settings. |
 | qdrant | A client for Qdrant, the vector database: search by meaning, by words, or by both at once, among things that are structs of yours. |
 | ratelimit | So many in so much time: for each caller of a server, or for the calls a program makes. In memory, or in [Redis](redis/) for all servers together, and as middleware for the [web](web/) package with the 429 and the header fields that clients understand. |

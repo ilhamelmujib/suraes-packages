@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Faster instruments: a counter without attributes no longer builds an empty list on each call, series
+  are kept per lane (one cell per thread group, added together at collection) so threads that add to
+  one series do not fight over a cache line, and the attribute hash reads the values only.
+- Faster spans: shared empty lists, one atomic step for the three ids of a root span, and a span queue
+  with one list per lane (the bound on the queue is still on all spans together).
+- `Counter.add`, `UpDownCounter.add`, `Gauge.set`, `Histogram.record` take `attrs: [Attr]? = nil`
+  (a list still works as before).
+
 ## 0.1.1
 
 - Runs on Suraes 0.7 too.

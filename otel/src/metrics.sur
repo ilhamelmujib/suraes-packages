@@ -6,7 +6,7 @@ import std.task
 import std.task.{Mutex, RwLock, Channel, Atomic}
 import std.time
 import std.unsafe as mem
-import model.{NO_ATTRS, Attr, AttrValue, Resource, Scope, flag}
+import model.{LANES, NO_ATTRS, Attr, AttrValue, Resource, Scope, flag, laneNow}
 import trace.{nowNs}
 
 /// What an instrument measures, and so how it is sent.
@@ -79,17 +79,42 @@ struct Hist {
     buckets: [Int] = []
 }
 
+/// One series as one lane sees it. Every lane has cells of its own, so tasks that run on
+/// other threads do not fight over one cache line; collection adds the lanes together.
 class Cell {
     let attrs: [Attr]
-    let startNs: Int
+    /// The next cell of the same lane with the same hash.
+    let next: Cell? = nil
     v: Atomic[Int] = Atomic(0)
     h: Mutex[Hist]
 }
 
-struct Index {
-    map: [Int: [Cell]] = [:]
-    count: Int = 0
+/// A series: the same attributes, whichever lane adds to it.
+struct SeriesRec {
+    attrs: [Attr]
+    startNs: Int
+    /// The next series with the same hash (-1: none).
+    next: Int
+    /// The cell of each lane, `nil` while no task of that lane has used the series.
+    cells: [Cell?]
+}
+
+/// Every series of an instrument, found by their attributes. Only a lane's first use of a
+/// series, and the sets of attributes past the limit, come here.
+struct SeriesTable {
+    map: [Int: Int] = [:]
+    list: [SeriesRec] = []
+    overflow: SeriesRec? = nil
+}
+
+struct LaneIndex {
+    map: [Int: Cell] = [:]
     overflow: Cell? = nil
+}
+
+class Lane {
+    let plain: Cell
+    index: RwLock[LaneIndex] = RwLock(LaneIndex())
 }
 
 fun toBits(x: Double) -> Int = unsafe { mem.transmute[Int](x) }
@@ -110,18 +135,32 @@ fun hashValue(v: AttrValue) -> Int = when v {
     }
 }
 
-/// A hash of a set of attributes that does not depend on their order.
+/// A hash of a set of attributes that does not depend on their order. It reads the values
+/// only: keys are the same in nearly every call, and sets that differ only in a key share a
+/// bucket, where the comparison tells them apart.
 fun hashAttrs(attrs: [Attr]) -> Int {
     var h = 0
     for a in attrs {
-        h = h.wrappingAdd((a.key.hash().wrappingMul(31).wrappingAdd(hashValue(a.value))).wrappingMul(-7723592293110705685))
+        h = h.wrappingAdd(hashValue(a.value).wrappingMul(-7723592293110705685))
     }
     h
 }
 
 fun sameAttrs(a: [Attr], b: [Attr]) -> Bool {
-    if a.count != b.count {
+    let n = a.count
+    if n != b.count {
         return false
+    }
+    // the same attributes in the same order, as a caller gives them each time
+    var i = 0
+    while i < n {
+        if a[i].key != b[i].key || a[i].value != b[i].value {
+            break
+        }
+        i += 1
+    }
+    if i == n {
+        return true
     }
     for x in a {
         var found = false
@@ -148,61 +187,162 @@ public class Instrument {
     let bounds: [Double]
     let lib: Scope
     let startNs: Int
-    let plain: Cell
+    let lanes: [Lane]
+    let plains: [Cell]
     let observe: (() -> [Observation])?
     plainUsed: Atomic[Bool] = Atomic(false)
-    index: RwLock[Index] = RwLock(Index())
+    table: RwLock[SeriesTable] = RwLock(SeriesTable())
 
-    fun newCell(attrs: [Attr]) -> Cell = Cell(attrs=attrs, startNs=nowNs(), h=Mutex(Hist(buckets=List.filled(bounds.count + 1, 0))))
-
-    fun cell(attrs: [Attr]) -> Cell {
-        if attrs.isEmpty {
-            if !plainUsed.load() {
-                plainUsed.store(true)
-            }
-            return plain
+    static fun make(name: String, description: String, unit: String, kind: MetricKind, isDouble: Bool, bounds: [Double], lib: Scope, observe: (() -> [Observation])?) -> Instrument {
+        let now = nowNs()
+        var ls: [Lane] = []
+        var ps: [Cell] = []
+        for _ in 0..<LANES {
+            let c = blankCell([], bounds.count)
+            ps.append(c)
+            ls.append(Lane(plain=c))
         }
+        Instrument(name=name, description=description, unit=unit, kind=kind, isDouble=isDouble, bounds=bounds, lib=lib, startNs=now, lanes=ls, plains=ps, observe=observe)
+    }
+
+    /// The lane for this call: gauges use one, as the last value set has to win.
+    fun lane() -> Int = if kind == .gauge { 0 } else { laneNow() }
+
+    fun touch() {
+        if !plainUsed.load() {
+            plainUsed.store(true)
+        }
+    }
+
+    /// The cell of a set of attributes, in the lane of the thread.
+    fun series(attrs: [Attr]) -> Cell {
+        let li = lane()
+        let l = lanes[li]
         let h = hashAttrs(attrs)
-        let found: Cell? = index.read { m ->
-            if let l = m.map.get(h) {
-                for c in l {
-                    if sameAttrs(c.attrs, attrs) {
-                        return some(c)
-                    }
+        let found: Cell? = l.index.read { m ->
+            var at = m.map.get(h)
+            while let c = at {
+                if sameAttrs(c.attrs, attrs) {
+                    return some(c)
                 }
+                at = c.next
             }
             nil
         }
         if let c = found {
             return c
         }
-        index.write { inout m ->
-            if let l = m.map.get(h) {
-                for c in l {
-                    if sameAttrs(c.attrs, attrs) {
-                        return c
+        firstUse(li, attrs, h)
+    }
+
+    /// The first use of a series by a lane (or of a set past the limit): find or make the
+    /// series, then the lane's cell.
+    fun firstUse(li: Int, attrs: [Attr], h: Int) -> Cell {
+        let l = lanes[li]
+        let known: (Int, [Attr], Int)? = table.read { t ->
+            var at = t.map.get(h) ?? -1
+            while at >= 0 {
+                let r = t.list[at]
+                if sameAttrs(r.attrs, attrs) {
+                    return some((at, r.attrs, r.startNs))
+                }
+                at = r.next
+            }
+            nil
+        }
+        var idx = -1
+        var key = attrs
+        var kh = h
+        if let k = known {
+            idx = k.0
+            key = k.1
+        } else {
+            let made: (Int, [Attr], Int) = table.write { inout t ->
+                var at = t.map.get(h) ?? -1
+                while at >= 0 {
+                    if sameAttrs(t.list[at].attrs, attrs) {
+                        return (at, t.list[at].attrs, t.list[at].startNs)
+                    }
+                    at = t.list[at].next
+                }
+                if t.list.count >= CARDINALITY_LIMIT {
+                    if t.overflow == nil {
+                        t.overflow = SeriesRec(attrs=[flag("otel.metric.overflow", true)], startNs=nowNs(), next=-1, cells=List.filled(LANES, nil))
+                    }
+                    if let o = t.overflow {
+                        return (-1, o.attrs, o.startNs)
                     }
                 }
+                let at0 = t.list.count
+                let now = nowNs()
+                t.list.append(SeriesRec(attrs=attrs, startNs=now, next=t.map.get(h) ?? -1, cells=List.filled(LANES, nil)))
+                t.map[h] = at0
+                return (at0, attrs, now)
             }
-            if m.count >= CARDINALITY_LIMIT {
+            idx = made.0
+            key = made.1
+            if idx < 0 {
+                kh = hashAttrs(key)
+            }
+        }
+        let cell: Cell = l.index.write { inout m ->
+            if idx < 0 {
                 if let o = m.overflow {
                     return o
                 }
-                let o = newCell([flag("otel.metric.overflow", true)])
-                m.overflow = o
-                return o
+            } else {
+                var at = m.map.get(kh)
+                while let c = at {
+                    if sameAttrs(c.attrs, key) {
+                        return c
+                    }
+                    at = c.next
+                }
             }
-            let c = newCell(attrs)
-            var l = m.map.get(h) ?? []
-            l.append(c)
-            m.map[h] = l
-            m.count += 1
+            let c = Cell(attrs=key, next=if idx < 0 { nil } else { m.map.get(kh) }, h=Mutex(Hist(buckets=List.filled(bounds.count + 1, 0))))
+            if idx < 0 {
+                m.overflow = c
+            } else {
+                m.map[kh] = c
+            }
             c
         }
+        table.write { inout t ->
+            if idx < 0 {
+                if var o = t.overflow {
+                    if o.cells[li] == nil {
+                        o.cells[li] = some(cell)
+                        t.overflow = o
+                    }
+                }
+            } else if t.list[idx].cells[li] == nil {
+                t.list[idx].cells[li] = some(cell)
+            }
+        }
+        cell
     }
 
     fun addInt(n: Int, attrs: [Attr]) {
-        let c = cell(attrs)
+        if attrs.isEmpty {
+            addPlain(n)
+            return
+        }
+        addCell(series(attrs), n)
+    }
+
+    fun addPlain(n: Int) {
+        // a counter that has added more than nothing shows in its value; the others are marked
+        if n == 0 || kind != .counter {
+            touch()
+        }
+        if isDouble {
+            addBits(plains[lane()], Double(n))
+        } else {
+            plains[lane()].v.add(n)
+        }
+    }
+
+    fun addCell(c: Cell, n: Int) {
         if isDouble {
             addBits(c, Double(n))
         } else {
@@ -217,6 +357,14 @@ public class Instrument {
         } else {
             c.v.add(Int(x))
         }
+    }
+
+    fun cell(attrs: [Attr]) -> Cell {
+        if attrs.isEmpty {
+            touch()
+            return plains[lane()]
+        }
+        series(attrs)
     }
 
     fun addBits(c: Cell, x: Double) {
@@ -241,7 +389,18 @@ public class Instrument {
         if x != x {
             return
         }
-        let c = cell(attrs)
+        recordIn(cell(attrs), x)
+    }
+
+    fun recordPlain(x: Double) {
+        if x != x {
+            return
+        }
+        touch()
+        recordIn(plains[lane()], x)
+    }
+
+    fun recordIn(c: Cell, x: Double) {
         let b = bucketOf(x)
         c.h.with { inout h ->
             if h.count == 0 {
@@ -277,17 +436,42 @@ public class Instrument {
         lo
     }
 
-    fun point(c: Cell, now: Int) -> Point {
+    /// The values of one series: its cells, one for each lane that used it, added together.
+    fun point(attrs: [Attr], start: Int, cells: [Cell], now: Int) -> Point {
         if kind == .histogram {
-            let h = c.h.with { inout h -> h }
-            return Point(attrs=c.attrs, startNs=c.startNs, timeNs=now, count=h.count, sum=h.sum, min=h.min, max=h.max,
-                hasMinMax=h.count > 0, buckets=h.buckets)
+            var tot = Hist(buckets=List.filled(bounds.count + 1, 0))
+            for c in cells {
+                let h = c.h.with { inout h -> h }
+                if h.count == 0 {
+                    continue
+                }
+                if tot.count == 0 || h.min < tot.min {
+                    tot.min = h.min
+                }
+                if tot.count == 0 || h.max > tot.max {
+                    tot.max = h.max
+                }
+                tot.count += h.count
+                tot.sum += h.sum
+                for i in 0..<h.buckets.count {
+                    tot.buckets[i] += h.buckets[i]
+                }
+            }
+            return Point(attrs=attrs, startNs=start, timeNs=now, count=tot.count, sum=tot.sum, min=tot.min, max=tot.max,
+                hasMinMax=tot.count > 0, buckets=tot.buckets)
         }
-        let raw = c.v.load()
         if isDouble {
-            return Point(attrs=c.attrs, startNs=c.startNs, timeNs=now, doubleValue=if kind == .gauge || true { fromBits(raw) } else { 0.0 })
+            var d = 0.0
+            for c in cells {
+                d += fromBits(c.v.load())
+            }
+            return Point(attrs=attrs, startNs=start, timeNs=now, doubleValue=d)
         }
-        Point(attrs=c.attrs, startNs=c.startNs, timeNs=now, intValue=raw)
+        var n = 0
+        for c in cells {
+            n = n.wrappingAdd(c.v.load())
+        }
+        Point(attrs=attrs, startNs=start, timeNs=now, intValue=n)
     }
 
     /// The values of every series now.
@@ -299,43 +483,72 @@ public class Instrument {
                 pts.append(Point(attrs=o.attrs, startNs=startNs, timeNs=now, doubleValue=o.value, intValue=Int(o.value)))
             }
         } else {
-            if plainUsed.load() {
-                pts.append(point(plain, now))
-            }
-            let cells: [Cell] = index.read { m ->
-                var all: [Cell] = []
-                for (_, l) in m.map {
-                    all.extend(l)
+            var shown = plainUsed.load()
+            if !shown && kind == .counter {
+                for c in plains {
+                    if c.v.load() != 0 {
+                        shown = true
+                    }
                 }
-                if let o = m.overflow {
-                    all.append(o)
-                }
-                all
             }
-            for c in cells {
-                pts.append(point(c, now))
+            if shown {
+                pts.append(point([], startNs, plains, now))
+            }
+            let all: [(([Attr], Int), [Cell])] = table.read { t ->
+                var out: [(([Attr], Int), [Cell])] = []
+                for r in t.list {
+                    var cs: [Cell] = []
+                    for c in r.cells {
+                        if let x = c {
+                            cs.append(x)
+                        }
+                    }
+                    out.append(((r.attrs, r.startNs), cs))
+                }
+                if let o = t.overflow {
+                    var cs: [Cell] = []
+                    for c in o.cells {
+                        if let x = c {
+                            cs.append(x)
+                        }
+                    }
+                    out.append(((o.attrs, o.startNs), cs))
+                }
+                out
+            }
+            for (k, cs) in all {
+                pts.append(point(k.0, k.1, cs, now))
             }
         }
         MetricData(name=name, description=description, unit=unit, kind=kind, isDouble=isDouble, bounds=bounds, points=pts, lib=lib)
     }
 }
 
+fun blankCell(attrs: [Attr], bucketCount: Int) -> Cell = Cell(attrs=attrs, h=Mutex(Hist(buckets=List.filled(bucketCount + 1, 0))))
+
 /// A sum that goes up: requests, bytes, errors.
 public struct Counter {
     inst: Instrument
 
     /// Adds `n` (a negative `n` is ignored: a counter only goes up).
-    public fun add(n: Int, attrs: [Attr] = NO_ATTRS) {
+    public fun add(n: Int, attrs: [Attr]? = nil) {
         if n >= 0 {
-            inst.addInt(n, attrs)
+            if let a = attrs {
+                inst.addInt(n, a)
+            } else if inst.isDouble || n == 0 {
+                inst.addPlain(n)
+            } else {
+                // the common case, written out: a counter shows by its value once it has added more than nothing
+                inst.plains[laneNow()].v.add(n)
+            }
         }
     }
 
     /// Adds a number (for a counter made with `double=true`; on an integer counter the
     /// fraction is dropped).
-    public fun addDouble(x: Double, attrs: [Attr] = NO_ATTRS) {
+    public fun addDouble(x: Double, attrs: [Attr]? = nil) {
         if x >= 0.0 {
-            inst.addDouble(x, attrs)
+            inst.addDouble(x, attrs ?? NO_ATTRS)
         }
     }
 }
@@ -345,13 +558,17 @@ public struct UpDownCounter {
     inst: Instrument
 
     /// Adds `n`, which may be negative.
-    public fun add(n: Int, attrs: [Attr] = NO_ATTRS) {
-        inst.addInt(n, attrs)
+    public fun add(n: Int, attrs: [Attr]? = nil) {
+        if let a = attrs {
+            inst.addInt(n, a)
+        } else {
+            inst.addPlain(n)
+        }
     }
 
     /// Adds a number.
-    public fun addDouble(x: Double, attrs: [Attr] = NO_ATTRS) {
-        inst.addDouble(x, attrs)
+    public fun addDouble(x: Double, attrs: [Attr]? = nil) {
+        inst.addDouble(x, attrs ?? NO_ATTRS)
     }
 }
 
@@ -360,8 +577,8 @@ public struct Gauge {
     inst: Instrument
 
     /// Sets the value.
-    public fun set(x: Double, attrs: [Attr] = NO_ATTRS) {
-        inst.setValue(x, attrs)
+    public fun set(x: Double, attrs: [Attr]? = nil) {
+        inst.setValue(x, attrs ?? NO_ATTRS)
     }
 }
 
@@ -370,8 +587,12 @@ public struct Histogram {
     inst: Instrument
 
     /// Records a measurement (NaN is ignored).
-    public fun record(x: Double, attrs: [Attr] = NO_ATTRS) {
-        inst.record(x, attrs)
+    public fun record(x: Double, attrs: [Attr]? = nil) {
+        if let a = attrs {
+            inst.record(x, a)
+        } else {
+            inst.recordPlain(x)
+        }
     }
 }
 
@@ -464,12 +685,8 @@ public struct Meter {
     provider: MeterProvider
     lib: Scope
 
-    fun make(name: String, description: String, unit: String, kind: MetricKind, isDouble: Bool, bounds: [Double], observe: (() -> [Observation])?) -> Instrument {
-        let now = nowNs()
-        let i = Instrument(name=name, description=description, unit=unit, kind=kind, isDouble=isDouble, bounds=bounds, lib=lib,
-            startNs=now, plain=Cell(attrs=[], startNs=now, h=Mutex(Hist(buckets=List.filled(bounds.count + 1, 0)))), observe=observe)
-        provider.register(i)
-    }
+    fun make(name: String, description: String, unit: String, kind: MetricKind, isDouble: Bool, bounds: [Double], observe: (() -> [Observation])?) -> Instrument =
+        provider.register(Instrument.make(name, description, unit, kind, isDouble, bounds, lib, observe))
 
     /// A counter. `double=true` for fractional amounts.
     public fun counter(name: String, description: String = "", unit: String = "", double: Bool = false) -> Counter =

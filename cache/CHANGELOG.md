@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Writes that evict take about a tenth to two fifths less time than in 0.1.1, with the same hit ratio:
+
+- A new entry in a full shard takes the slot of the entry it evicts, and with it its place in
+  the ring, so no links are written.
+- The four ghosts of a bucket are one word: all are compared at once, and the oldest is
+  shifted out. Ghosts take a quarter of the memory.
+- The table is at most half full (three quarters before), so searches and removals are shorter.
+- The path of a hit is compiled into the caller.
+
 ## 0.1.1
 
 - Runs on Suraes 0.7 too.

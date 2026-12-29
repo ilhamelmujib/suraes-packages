@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Faster small frames: the Huffman tree of a block is built and described with far less
+  work (the weights are no longer read back after writing, the sort, merge and code passes
+  are branch-free, tables of the sequences are only built when they can beat the default),
+  and the decoder builds its Huffman table by weight class. Frames are byte for byte as before.
+
 ## 0.2.0
 
 - **Levels 5 to 12**: libzstd's greedy (5), lazy (6, 7) and lazy2 (8 to 12) match finders,

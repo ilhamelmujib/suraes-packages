@@ -115,7 +115,7 @@ A new key enters the cold ring. A read only marks an entry (up to twice), which 
 reordering. When a shard is full, its clock hand goes round the cold ring: an entry read since
 the hand last passed is promoted to the hot ring, one that was not is evicted, and its hash is
 kept as a ghost (in a table of small buckets that holds about as many ghosts as half the shard's
-capacity: a new ghost may take the place of an older one in its bucket). A key set again while
+capacity: a new ghost takes the place of the oldest in its bucket). A key set again while
 its ghost is still there goes straight to hot. The hot
 ring holds most of the entries (97%), and its hand evicts what has not been read for a full
 turn. This is quick_cache's policy; on a Zipf workload it keeps as many hits as theirs, and a

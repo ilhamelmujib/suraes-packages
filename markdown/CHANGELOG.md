@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Faster, with the same pages byte for byte:
+
+- The HTML writer writes short tags as one word and keeps the output's address, and reads the
+  nodes by address.
+- A render makes about half as many allocations (the two maps of a document are made when the
+  first reference or footnote is read, empty lists are not cleared, short texts reserve less).
+  `Doc.refIndex` and `Doc.noteIndex` are now optional (`refGet`, `noteGet`).
+- Nodes are written in place when the list has room; table rows are cut into cells without a
+  list; lines end where the first byte below 14 is, found eight bytes at a time.
+
 ## 0.2.0
 
 New, each off until its option is set, so pages come out as before:

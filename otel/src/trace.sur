@@ -6,7 +6,7 @@ import std.log
 import std.task
 import std.task.{Mutex, Channel, Atomic}
 import std.time
-import model.{idHex, valueText, NO_ATTRS, NO_EVENTS, NO_LINKS, Attr, AttrValue, Event, IdGen, Link, Resource, Scope, SpanContext, SpanData, SpanKind, StatusCode, text, integer, number, flag}
+import model.{LANES, laneNow, idHex, valueText, NO_ATTRS, NO_EVENTS, NO_LINKS, Attr, AttrValue, Event, IdGen, Link, Resource, Scope, SpanContext, SpanData, SpanKind, StatusCode, text, integer, number, flag}
 
 /// Decides which traces are recorded. A decision is made once, when a trace starts (at its
 /// root span); with [parentBased] the spans below it follow the root's decision.
@@ -82,11 +82,16 @@ fun ratioDecision(fraction: Double, traceLo: Int) -> Bool {
 /// The most attributes, events and links a span keeps; more are counted as dropped.
 public const SPAN_LIMIT = 128
 
+// Shared empty lists: a span that has no events or links never makes its own.
+static let NO_ATTRS_LIST: [Attr] = []
+static let NO_EVENTS_LIST: [Event] = []
+static let NO_LINKS_LIST: [Link] = []
+
 struct SpanState {
     name: String
-    attrs: [Attr] = NO_ATTRS
-    events: [Event] = NO_EVENTS
-    links: [Link] = NO_LINKS
+    attrs: [Attr] = NO_ATTRS_LIST
+    events: [Event] = NO_EVENTS_LIST
+    links: [Link] = NO_LINKS_LIST
     status: StatusCode = .unset
     statusMessage: String = ""
     droppedAttrs: Int = 0
@@ -308,6 +313,14 @@ public struct BatchConfig {
     public exportTimeout: Double = 30.0
 }
 
+fun makeQueues() -> [Mutex[Queue]] {
+    var qs: [Mutex[Queue]] = []
+    for _ in 0..<LANES {
+        qs.append(Mutex(Queue()))
+    }
+    qs
+}
+
 class Queue {
     items: [SpanData] = []
     head: Int = 0
@@ -321,7 +334,9 @@ class BatchCore {
     let cfg: BatchConfig
     let resource: Resource
     let exporter: SpanExporter
-    queue: Mutex[Queue] = Mutex(Queue())
+    /// The waiting spans: one list for each lane, and `waitingCount` is how many there are in all.
+    let queues: [Mutex[Queue]] = makeQueues()
+    waitingCount: Atomic[Int] = Atomic(0)
     wake: Channel[Int] = Channel()
     waiters: Mutex[[Channel[Bool]]] = Mutex([])
     done: Channel[Bool] = Channel()
@@ -354,44 +369,63 @@ class BatchCore {
             droppedCount.add(1)
             return
         }
-        let n = queue.with { inout q ->
-            if q.count() >= cfg.maxQueue {
-                q.dropped += 1
-                -1
-            } else {
-                q.items.append(d)
-                q.count()
-            }
-        }
-        if n < 0 {
+        // the bound is on all lanes together: one atomic step decides, then the span goes to the list of its lane
+        let n = waitingCount.add(1) + 1
+        if n > cfg.maxQueue {
+            waitingCount.add(-1)
             droppedCount.add(1)
-        } else if n == cfg.maxBatch {
+            return
+        }
+        queues[laneNow()].with { inout q -> q.items.append(d) }
+        if n == cfg.maxBatch {
             wake.send(0)
         }
     }
 
-    fun pull(max: Int) -> [SpanData] = queue.with { inout q ->
-        let n = q.count()
-        if q.head == 0 && n <= max {
-            let all = q.items
-            q.items = []
-            all
-        } else {
-            let k = if n < max { n } else { max }
-            let part = q.items[q.head:q.head + k]
-            q.head += k
-            if q.head >= q.items.count {
-                q.items = []
-                q.head = 0
-            } else if q.head >= 8192 && q.head * 2 >= q.items.count {
-                q.items = q.items[q.head:]
-                q.head = 0
+    /// Takes up to `max` spans, lane by lane.
+    fun pull(max: Int) -> [SpanData] {
+        var out: [SpanData] = []
+        for mq in queues {
+            let room = max - out.count
+            if room <= 0 {
+                break
             }
-            part
+            let part: [SpanData] = mq.with { inout q ->
+                let n = q.count()
+                if n == 0 {
+                    return []
+                }
+                if q.head == 0 && n <= room {
+                    let all = q.items
+                    q.items = []
+                    all
+                } else {
+                    let k = if n < room { n } else { room }
+                    let part = q.items[q.head:q.head + k]
+                    q.head += k
+                    if q.head >= q.items.count {
+                        q.items = []
+                        q.head = 0
+                    } else if q.head >= 8192 && q.head * 2 >= q.items.count {
+                        q.items = q.items[q.head:]
+                        q.head = 0
+                    }
+                    part
+                }
+            }
+            if out.isEmpty {
+                out = part
+            } else {
+                out.extend(part)
+            }
         }
+        if !out.isEmpty {
+            waitingCount.add(-out.count)
+        }
+        out
     }
 
-    fun waiting() -> Int = queue.with { inout q -> q.count() }
+    fun waiting() -> Int = waitingCount.load()
 
     fun exportOne(deadline: Double) {
         let batch = pull(cfg.maxBatch)
@@ -665,11 +699,15 @@ public struct Tracer {
                 ts = pc.traceState
             }
         }
+        var sid = 0
         if pid == 0 {
-            hi = p.ids.next()
-            lo = p.ids.next()
+            let base = p.ids.reserve(3)
+            hi = p.ids.at(base, 1)
+            lo = p.ids.at(base, 2)
+            sid = p.ids.at(base, 3)
+        } else {
+            sid = p.ids.next()
         }
-        let sid = p.ids.next()
         let sampled = p.sampler.shouldSample(parent, lo)
         let ctx = SpanContext(traceHi=hi, traceLo=lo, spanId=sid, flags=if sampled { 1 } else { 0 }, traceState=ts, remote=false)
         if !sampled || p.processors.isEmpty || p.off.load() {
