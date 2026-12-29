@@ -71,8 +71,8 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### markdown
 
-- **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer). A page full of inline marks takes 0.97 of the cycles of pulldown-cmark (Rust), the fastest one we know.
-- **Behind:** pulldown-cmark on long documents (1.06 times its cycles) and on small ones (1.2 times).
+- **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer). Against pulldown-cmark (Rust), the fastest one we know: 0.94 to 0.95 of its cycles on small and long documents and on a page full of inline marks. The stacks of emphasis and links live in the text nodes themselves, so a document costs no lists of its own for them.
+- **Behind:** Nothing we have measured. The rows against pulldown-cmark need the compiler of 2026-12-29 or later (with an older one small documents take about 1.2 times its cycles), and have not been run officially.
 - **Measured:** official run; pulldown-cmark on 2026-12-29, least cycles of alternating runs on a busy machine.
 
 ### mcp
