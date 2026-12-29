@@ -207,7 +207,7 @@ ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "sqlserver", "mongodb",
                  "amqp", "nats", "mqtt", "s3", "azblob", "gcs", "bigquery", "stripe", "shopify", "wordpress", "cloudflare", "keycloak", "telegram", "slack", "sheets", "notion", "discord", "github", "gitlab", "jira", "docker", "kubernetes", "etcd", "consul", "temporal", "vault", "ssh", "parquet", "whatsapp", "cassandra", "neo4j", "qdrant", "openai", "ollama", "gemini", "anthropic", "hf", "mcp",
                  "otel", "sentry", "grpc", "jwt", "yaml", "markdown",
                  "web", "websocket", "session", "auth", "passkeys", "oauth", "webhooks", "live", "ratelimit",
-                 "templates", "ui", "smtp", "push", "jobs", "lease", "cache", "pgvector", "embed",
+                 "templates", "ui", "smtp", "imap", "push", "jobs", "lease", "cache", "pgvector", "embed",
                  "pdf", "docx", "xlsx", "calendar", "image", "zstd"]
 
 
@@ -229,7 +229,7 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">Suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Eighty-eight packages,", "written in Suraes."], t, size=60)
+    words, y = headline(76, 234, ["Eighty-nine packages,", "written in Suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')

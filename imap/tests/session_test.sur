@@ -1,0 +1,192 @@
+//! The client against a small server written here, for what a good server does not do: it breaks off, numbers its mails
+//! anew, cannot `IDLE`, or has somebody in the middle.
+
+import lib as imap
+import lib.{Account}
+import std.base64
+import std.net
+import std.task.{Atomic, Mutex}
+import std.time
+
+/// What the server has and does; the tests change it while it runs.
+struct State {
+    mails: [(Int, String)] = []
+    next: Int = 1
+    validity: Int = 7
+    can: String = "IMAP4rev1 AUTH=PLAIN SASL-IR"
+    /// the connection breaks after so many mails were sent, once
+    breakAfter: Int = -1
+    /// what came from the clients
+    heard: [String] = []
+    logins: Int = 0
+    greeting: String = "* OK ready\r\n"
+}
+
+class Server {
+    let state: Mutex[State] = Mutex(State())
+    let stopped: Atomic[Bool] = Atomic(false)
+    let port: Atomic[Int] = Atomic(0)
+
+    fun account(token: (() -> Result[String, Error])? = nil) -> Account = Account(server: "127.0.0.1:{self.port.load()}", username: "ann", password: "se\"cret", token: token, timeout: 5.0)
+
+    fun put(subject: String) {
+        self.state.with { inout s ->
+            s.mails.append((s.next, "Subject: {subject}\r\n\r\nx\r\n"))
+            s.next += 1
+        }
+    }
+
+    fun change(f: (inout State) -> ()) {
+        self.state.with { inout s -> f(&s) }
+    }
+
+    fun heard() -> [String] = self.state.with { inout s -> s.heard }
+
+    /// Serves until stopped, one client after another.
+    fun run(l: net.Listener) {
+        while !self.stopped.load() {
+            if let .ok(c) = l.accept() {
+                self.serve(c)
+                c.close()
+            }
+        }
+    }
+
+    fun serve(c: net.Conn) {
+        c.setTimeout(20.0)
+        let _ = c.writeText(self.state.with { inout s -> s.greeting })
+        var rest = ""
+        loop {
+            while !rest.contains("\r\n") {
+                let b = c.read().ok() ?? return
+                if b.isEmpty {
+                    return
+                }
+                rest = rest + (net.text(b) ?? "")
+            }
+            let (line, more) = rest.splitOnce("\r\n") ?? return
+            rest = more
+            self.change { inout s -> s.heard.append(line) }
+            let (tag, command) = line.splitOnce(" ") ?? (line, "")
+            let word = command.split(" ")[0]
+            var out = ""
+            let s = self.state.with { inout s -> s }
+            if line.endsWith("\}") && !line.endsWith("+\}") {
+                // a text of a given length comes next, after our word
+                if c.writeText("+ go on\r\n").isErr() {
+                    return
+                }
+                continue
+            }
+            if command.startsWith("CAPABILITY") {
+                out = "* CAPABILITY {s.can}\r\n"
+            } else if command.startsWith("SELECT") {
+                out = "* {s.mails.count} EXISTS\r\n* OK [UIDVALIDITY {s.validity}] ok\r\n* OK [UIDNEXT {s.next}] ok\r\n"
+            } else if command.startsWith("UID SEARCH") {
+                out = "* SEARCH {s.mails.map { "{it.0}" }.join(" ")}\r\n"
+            } else if command.startsWith("UID FETCH") {
+                let from = command.split(" ")[2].split(":")[0].parseInt().unwrapOr(0)
+                let to = (command.split(" ")[2].split(":").last() ?? "").parseInt().unwrapOr(0)
+                var n = 0
+                for (uid, m) in s.mails {
+                    if uid < from || uid > to {
+                        continue
+                    }
+                    if s.breakAfter >= 0 && n == s.breakAfter {
+                        self.change { inout s -> s.breakAfter = -1 }
+                        let _ = c.writeText("{out}* 9 FETCH (UID {uid} BODY[] \{500\}\r\nhalf a ma")
+                        return
+                    }
+                    out = "{out}* 1 FETCH (UID {uid} FLAGS () INTERNALDATE \"{uid:02}-Mar-2027 09:00:00 +0000\" RFC822.SIZE {m.byteCount()} BODY[]<0> \{{m.byteCount()}\}\r\n{m})\r\n"
+                    n += 1
+                }
+            } else if command.startsWith("AUTHENTICATE XOAUTH2") || command.startsWith("LOGIN") || command.startsWith("AUTHENTICATE PLAIN") {
+                self.change { inout s -> s.logins += 1 }
+            } else if command.startsWith("IDLE") {
+                let _ = c.writeText("+ idling\r\n* BYE too long\r\n")
+                return
+            } else if word == "NOOP" {
+                out = "* {s.mails.count} EXISTS\r\n"
+            }
+            if c.writeText("{out}{tag} OK done\r\n").isErr() {
+                return
+            }
+        }
+    }
+}
+
+/// Runs `test` with a server.
+fun withServer(test: (Server) -> ()) {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let s = Server()
+    s.port.store((l.address.split(":").last() ?? "").parseInt().unwrap())
+    scope {
+        spawn { s.run(l) }
+        test(s)
+        s.stopped.store(true)
+        // the last `accept` waits for somebody
+        let _ = net.connect("127.0.0.1:{s.port.load()}")
+    }
+}
+
+@test(timeout: 60) fun aBrokenConnection() {
+    withServer { s ->
+        for i in 1..<6 {
+            s.put("mail {i}")
+        }
+        s.change { inout x -> x.breakAfter = 2 }
+        let feed = s.account().follow(all: true)
+        assertEq((0..<5).map { _ -> feed.next(seconds: 10.0).unwrap().unwrap().mail.subject }.toList(), ["mail 1", "mail 2", "mail 3", "mail 4", "mail 5"])
+        assert(s.state.with { inout x -> x.logins } == 2)
+        assertEq(feed.place.split(".")[1], "5")
+    }
+}
+
+@test(timeout: 60) fun newNumbers() {
+    withServer { s ->
+        for i in 1..<6 {
+            s.put("mail {i}")
+        }
+        // the third was done, at 9 on 3 March; then the server numbered anew
+        let feed = s.account().follow(after: "6.91.1804064400")
+        assertEq((0..<3).map { _ -> feed.next(seconds: 10.0).unwrap().unwrap().mail.subject }.toList(), ["mail 3", "mail 4", "mail 5"])
+    }
+}
+
+@test(timeout: 60) fun aServerThatEndsTheIdling() {
+    withServer { s ->
+        s.change { inout x -> x.can = "IMAP4rev1 AUTH=PLAIN SASL-IR IDLE" }
+        let feed = s.account().follow()
+        assertEq(feed.next(seconds: 0.1).unwrap() == nil, true)
+        s.put("while nobody was there")
+        assertEq(feed.next(seconds: 10.0).unwrap().unwrap().mail.subject, "while nobody was there")
+    }
+}
+
+@test(timeout: 60) fun logins() {
+    withServer { s ->
+        // without a way of its own the password goes as a value, with its signs kept
+        s.change { inout x -> x.can = "IMAP4rev1" }
+        s.account().connect().unwrap().close()
+        assert(s.heard().any { it.endsWith("LOGIN \"ann\" \"se\\\"cret\"") })
+        s.change { inout x -> x.can = "IMAP4rev1 AUTH=XOAUTH2 SASL-IR" }
+        s.account(token: some({ ok("t1") })).connect().unwrap().close()
+        assert(s.heard().any { it.endsWith("AUTHENTICATE XOAUTH2 {base64.encode("user=ann\u{1}auth=Bearer t1\u{1}\u{1}".bytes())}") })
+        s.change { inout x -> x.can = "IMAP4rev1 LOGINDISABLED" }
+        assertEq(s.account().connect().err().unwrap().message(), "imap: not logged in: the server takes no password here")
+        s.change { inout x -> x.greeting = "* BYE too many\r\n" }
+        assertEq(s.account().connect().err().unwrap().message(), "imap: the server does not take us now: too many")
+        s.change { inout x -> x.greeting = "220 mail ESMTP\r\n" }
+        assertEq(s.account().connect().err().unwrap().message(), "imap: this is not an IMAP server")
+    }
+}
+
+@test(timeout: 60) fun nothingBeforeTheEncryption() {
+    withServer { s ->
+        var a = s.account()
+        a.security = .starttls
+        // a server, or somebody in front of it, that does not offer it: the password stays here
+        assertEq(a.connect().err().unwrap().message(), "imap: TLS: the server does not offer STARTTLS, so nothing was sent to it")
+        assert(!s.heard().any { it.contains("LOGIN") || it.contains("AUTH") })
+    }
+}

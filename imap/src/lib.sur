@@ -1,0 +1,1028 @@
+//! Reads mailboxes over IMAP: finds, reads, marks and moves mails, and follows a folder so that each new mail comes
+//! once, also when the connection breaks. [parse] takes a mail apart that came from somewhere else.
+//!
+//! ```suraes
+//! import pkg.imap
+//! import std.env
+//!
+//! fun main() fails {
+//!     let box = imap.connect("imap.example.com", "ann@example.com", env.var("IMAP_PASSWORD") ?? "")?
+//!     let _ = box.open("INBOX")?
+//!     for l in box.letters(box.find(isRead: false)?)? {
+//!         print("{l.mail.subject}: {l.mail.words()}")
+//!     }
+//! }
+//! ```
+
+import charset
+import mail as mails
+import std.base64
+import std.crypto
+import std.date
+import std.fs
+import std.log
+import std.net
+import std.task.{Atomic}
+import std.time
+import std.tls
+import std.x509
+import wire.{Item, follows, items, sets}
+public import errors.{ImapError}
+public import mail.{Address, File, Mail, parse}
+
+/// How the connection is encrypted.
+public enum Security {
+    /// By the port: 993 is TLS from the start, any other must take `STARTTLS`, except on this computer.
+    auto
+    /// TLS from the first byte.
+    tls
+    /// `STARTTLS`, and an error where the server does not offer it.
+    starttls
+    /// None. A password is then only sent to this computer.
+    plain
+}
+
+/// What a folder is for, as the server says (RFC 6154).
+public enum Role {
+    inbox
+    sent
+    drafts
+    trash
+    junk
+    archive
+    /// Every mail there is.
+    all
+    flagged
+    /// None of these, or the server does not say.
+    other
+}
+
+/// A folder of a mailbox.
+public struct Folder {
+    /// Its name, with the folders it lies in: `Work/Invoices`.
+    public name: String
+    public role: Role = .other
+    /// What stands between the names of folders in each other, often `/` or `.`.
+    public separator: String = "/"
+    /// It holds mail; some only hold other folders.
+    public hasMail: Bool = true
+}
+
+/// What the server said about the folder that was opened.
+public struct Opened {
+    public name: String
+    /// How many mails are in it.
+    public count: Int = 0
+    /// The number that the next mail will have.
+    public next: Int = 0
+    /// Changes when the server has numbered the mails anew; the numbers from before then mean nothing.
+    public validity: Int = 0
+    public isReadOnly: Bool = false
+}
+
+/// A mail in a folder.
+public struct Letter {
+    /// Its number in the folder. It never changes, and later mails have higher ones.
+    public uid: Int
+    public mail: Mail
+    public isRead: Bool = false
+    public isFlagged: Bool = false
+    public isAnswered: Bool = false
+    /// All its flags, also those that programs made up, as `$Forwarded`.
+    public flags: [String] = []
+    /// When it came into the folder, in seconds since 1970.
+    public arrived: Int = 0
+    /// Its size in bytes, also when only a part was read.
+    public size: Int = 0
+    /// Where it is, for [Account.follow]: keep the one of the last mail that is done.
+    public place: String = ""
+}
+
+/// A mailbox and how to log in to it. Nothing is connected before [Account.connect] or [Account.follow].
+public struct Account {
+    /// `imap.example.com`, or with a port: `imap.example.com:143`. The usual one is 993.
+    public server: String
+    public username: String
+    public password: String = ""
+    /// Gives an OAuth 2 access token, for the servers that want one instead of a password (Gmail, Outlook). It is
+    /// asked at every connection, since tokens end after an hour.
+    public token: (() -> Result[String, Error])? = nil
+    public security: Security = .auto
+    /// How long an answer may take, in seconds.
+    public timeout: Double = 30.0
+    /// A PEM file with the certificates to trust, instead of those of the system.
+    public roots: String = ""
+
+    /// Connects and logs in.
+    public fun connect() -> Result[Client, ImapError] = begin(self)
+
+    /// Every mail that comes into a folder, one after another, also when the connection breaks in between.
+    ///
+    /// `after` is the `place` of the last mail that is done, from an earlier run of the program; without one it begins
+    /// with the mails that come from now on, and with `all: true` with the first in the folder.
+    ///
+    /// ```
+    /// let feed = account.follow("INBOX", after: saved)
+    /// loop {
+    ///     let letter = feed.next()?
+    ///     handle(letter)
+    ///     save(letter.place)
+    /// }
+    /// ```
+    public fun follow(folder: String = "INBOX", after: String? = nil, all: Bool = false) -> Feed = Feed(account: self, folder: folder, place: after ?? "", all: all)
+}
+
+/// Connects and logs in with a password: [Account.connect] has more to choose.
+public fun connect(server: String, username: String, password: String) -> Result[Client, ImapError] = Account(server: server, username: username, password: password).connect()
+
+fun hostOf(server: String) -> (String, Int) {
+    if server.startsWith("[") {
+        let (h, rest) = server[1:].splitOnce("]") ?? (server, "")
+        return (h, rest.replace(":", "").parseInt().ok() ?? 993)
+    }
+    let (h, p) = server.splitOnce(":") ?? (server, "993")
+    (h, p.parseInt().ok() ?? 0)
+}
+
+fun isHere(host: String) -> Bool = host == "localhost" || host == "::1" || host.startsWith("127.")
+
+fun begin(a: Account) -> Result[Client, ImapError] {
+    let (host, port) = hostOf(a.server)
+    if port <= 0 || port > 65535 || host.isEmpty {
+        return err(.invalid("\"{a.server}\" is not a server and a port"))
+    }
+    let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+    let conn = when net.connect(addr, timeout: a.timeout) {
+        ok(c) -> c
+        err(e) -> return err(.connect("{addr}: {e.message()}"))
+    }
+    conn.setTimeout(a.timeout)
+    let c = Client(account: a, host: host, conn: conn)
+    if let err(e) = c.greet(port) {
+        c.close()
+        return err(e)
+    }
+    ok(c)
+}
+
+/// A part of a command: as it is, or a value of the program, which the server must not take for anything else.
+enum Part {
+    raw(String)
+    value([UInt8])
+}
+
+fun value(s: String) -> Part = .value(s.bytes())
+
+fun named(name: String) -> Part = .value(charset.toFolder(if name.lowercased() == "inbox" { "INBOX" } else { name }).bytes())
+
+/// One connection to a mailbox. It does one thing at a time: for several tasks, connect several times.
+public class Client: Drop {
+    let account: Account
+    let host: String
+    let conn: net.Conn
+    sec: tls.TlsConn? = nil
+    buf: [UInt8] = []
+    pos: Int = 0
+    number: Int = 0
+    can: Set[String] = Set()
+    broken: String = ""
+    goodbye: String = ""
+    opened: Opened = Opened(name: "")
+    /// something came into the folder, or was said to have, since this was last asked
+    hasNews: Bool = false
+
+    fun drop() {
+        self.close()
+    }
+
+    /// Closes the connection at once. A client that is no longer used closes by itself.
+    public fun close() {
+        if self.broken.isEmpty {
+            self.broken = "the connection was closed"
+        }
+        if let t = self.sec {
+            t.close()
+        } else {
+            self.conn.close()
+        }
+    }
+
+    // ---------- bytes ----------
+
+    fun fail(why: String) -> ImapError {
+        let m = if self.goodbye.isEmpty { why } else { "{why}; the server said: {self.goodbye}" }
+        self.broken = m
+        self.close()
+        ImapError.io(m)
+    }
+
+    fun nonsense(why: String) -> ImapError {
+        self.broken = "the connection is not usable after an answer that is not IMAP"
+        self.close()
+        ImapError.protocol(why)
+    }
+
+    fun send(b: [UInt8]) -> Result[(), ImapError] {
+        let r = if let t = self.sec { t.write(b) } else { self.conn.write(b) }
+        if let err(e) = r {
+            return err(self.fail(e.message()))
+        }
+        ok(())
+    }
+
+    /// Reads more onto the end of the buffer.
+    fun fill() -> Result[(), ImapError] {
+        if self.pos > 0 && self.pos * 2 >= self.buf.count {
+            self.buf = self.buf[self.pos:].toList()
+            self.pos = 0
+        }
+        let r = if let t = self.sec { t.readInto(&self.buf, max: 65536) } else { self.conn.readInto(&self.buf, max: 65536) }
+        when r {
+            ok(0) -> err(self.fail("the server closed the connection"))
+            ok(_) -> ok(())
+            err(e) -> err(self.fail(e.message()))
+        }
+    }
+
+    /// Whether something came within `seconds`.
+    fun isWaiting(seconds: Double) -> Result[Bool, ImapError] {
+        if self.pos < self.buf.count {
+            return ok(true)
+        }
+        let r = if let t = self.sec { t.wait(read: true, write: false, seconds: seconds) } else { self.conn.wait(read: true, write: false, seconds: seconds) }
+        when r {
+            ok((is, _)) -> ok(is)
+            err(e) -> err(self.fail(e.message()))
+        }
+    }
+
+    /// The next answer: a line, with the texts of a given length in it. Where it begins and ends in the buffer.
+    fun line() -> Result[(Int, Int), ImapError] {
+        // places are counted from `pos`, since `fill` moves the buffer
+        var scan = 0
+        var from = 0
+        loop {
+            while self.pos + scan < self.buf.count && self.buf[self.pos + scan] != 10 {
+                scan += 1
+            }
+            if self.pos + scan >= self.buf.count {
+                if scan - from > 10_000_000 {
+                    return err(self.nonsense("a line of more than 10 MB"))
+                }
+                self.fill()?
+                continue
+            }
+            var end = scan
+            if end > from && self.buf[self.pos + end - 1] == 13 {
+                end -= 1
+            }
+            if let n = follows(self.buf, self.pos + from, self.pos + end) {
+                if n > 1_000_000_000 {
+                    return err(self.nonsense("a text of {n} bytes"))
+                }
+                scan += 1 + n
+                from = scan
+                while self.pos + scan > self.buf.count {
+                    self.fill()?
+                }
+                continue
+            }
+            let start = self.pos
+            self.pos += scan + 1
+            return ok((start, start + end))
+        }
+    }
+
+    // ---------- commands ----------
+
+    /// Sends a command and reads until its answer. `each` gets the things that come before it.
+    fun run(parts: [Part], isSecret: Bool = false, each: ([Item]) -> () = { _ -> () }) -> Result[(String, String), ImapError] {
+        if !self.broken.isEmpty {
+            return err(.io(self.broken))
+        }
+        self.number += 1
+        let tag = "S{self.number}"
+        var name = ""
+        var out = "{tag} ".bytes()
+        for p in parts {
+            when p {
+                .raw(s) -> {
+                    if name.isEmpty {
+                        name = s.trim()
+                    }
+                    for x in s.bytes() {
+                        out.append(x)
+                    }
+                }
+                .value(b) -> {
+                    if b.any { it == 0 } {
+                        return err(.invalid("a value with a zero byte in it"))
+                    }
+                    if b.count < 1000 && b.all { it >= 32 && it < 127 } {
+                        out.append(34)
+                        for x in b {
+                            if x == 34 || x == 92 {
+                                out.append(92)
+                            }
+                            out.append(x)
+                        }
+                        out.append(34)
+                        continue
+                    }
+                    let isQuick = self.can.contains("LITERAL+") || b.count <= 4096 && self.can.contains("LITERAL-")
+                    for x in "\{{b.count}{if isQuick { "+" } else { "" }}\}\r\n".bytes() {
+                        out.append(x)
+                    }
+                    if !isQuick {
+                        self.send(out)?
+                        out = []
+                        if let some(r) = self.until(tag, name, each)? {
+                            return ok(r)
+                        }
+                    }
+                    for x in b {
+                        out.append(x)
+                    }
+                }
+            }
+        }
+        out.append(13)
+        out.append(10)
+        self.send(out)?
+        loop {
+            if let some(r) = self.until(tag, name, each)? {
+                return ok(r)
+            }
+            // a question in the middle of a login: an empty answer ends it, and the reason comes
+            if !isSecret {
+                return err(self.nonsense("the server waits for more after {name}"))
+            }
+            self.send([13, 10])?
+        }
+    }
+
+    /// Reads answers until that of `tag`: its code and its words; nil when the server waits for more.
+    fun until(tag: String, name: String, each: ([Item]) -> ()) -> Result[(String, String)?, ImapError] {
+        loop {
+            let (from, to) = self.line()?
+            if to > from && self.buf[from] == 43 {
+                return ok(nil)
+            }
+            if to - from > 2 && self.buf[from] == 42 && self.buf[from + 1] == 32 {
+                self.untagged(from + 2, to, each)?
+                continue
+            }
+            let s = net.text(self.buf, from, to) ?? net.anyText(self.buf, from, to)
+            let (t, rest) = s.splitOnce(" ") ?? (s, "")
+            if t != tag {
+                return err(self.nonsense("an answer to another command: {s.chars().take(80).map { "{it}" }.join("")}"))
+            }
+            let (kind, code, words) = status(rest)
+            if kind == "OK" {
+                return ok(some((code, words)))
+            }
+            return err(.refused(name, code.split(" ")[0], words))
+        }
+    }
+
+    /// Takes in an answer that belongs to no command, and gives the rest to `each`.
+    fun untagged(from: Int, to: Int, each: ([Item]) -> ()) -> Result[(), ImapError] {
+        // words for people can hold anything: only the code in front of them is read
+        let head = net.text(self.buf, from, (from + 9).min(to)) ?? ""
+        let first = head.split(" ")[0].uppercased()
+        if first == "OK" || first == "NO" || first == "BAD" || first == "BYE" || first == "PREAUTH" {
+            let (kind, code, words) = status(net.text(self.buf, from, to) ?? net.anyText(self.buf, from, to))
+            if kind == "BYE" {
+                self.goodbye = words
+            }
+            let c = code.split(" ")
+            when c[0].uppercased() {
+                "CAPABILITY" -> { self.can = Set(c[1:].toList().map { it.uppercased() }) }
+                "UIDVALIDITY" -> { self.opened.validity = codeNumber(c) }
+                "UIDNEXT" -> { self.opened.next = codeNumber(c) }
+                "READ-ONLY" -> { self.opened.isReadOnly = true }
+                else -> {}
+            }
+            return ok(())
+        }
+        let xs = items(self.buf, from, to) ?? return err(self.nonsense("an answer that cannot be read"))
+        if xs.count > 1 && xs[0].string().uppercased() == "CAPABILITY" {
+            self.can = Set(xs[1:].toList().map { it.string().uppercased() })
+        } else if xs.count == 2 && xs[1].string().uppercased() == "EXISTS" {
+            let n = xs[0].number() ?? 0
+            self.hasNews = self.hasNews || n > self.opened.count
+            self.opened.count = n
+        } else if xs.count == 2 && xs[1].string().uppercased() == "EXPUNGE" {
+            self.opened.count = (self.opened.count - 1).max(0)
+        } else {
+            each(xs)
+        }
+        ok(())
+    }
+
+    /// The greeting, the encryption and the login.
+    fun greet(port: Int) -> Result[(), ImapError] {
+        let a = self.account
+        let isTls = a.security == .tls || a.security == .auto && port == 993
+        if isTls {
+            self.encrypt()?
+        }
+        let (from, to) = self.line()?
+        let s = net.text(self.buf, from, to) ?? ""
+        let (kind, code, words) = status(if s.startsWith("* ") { s[2:] } else { "" })
+        if kind == "BYE" {
+            return err(.connect("the server does not take us now: {words}"))
+        }
+        if kind != "OK" && kind != "PREAUTH" {
+            return err(.connect("this is not an IMAP server"))
+        }
+        if code.uppercased().startsWith("CAPABILITY ") {
+            self.can = Set(code.uppercased().split(" ")[1:].toList())
+        } else {
+            let _ = self.run([.raw("CAPABILITY")])?
+        }
+        if !isTls && a.security != .plain {
+            if self.can.contains("STARTTLS") && kind == "OK" {
+                let _ = self.run([.raw("STARTTLS")])?
+                // what came with the answer was sent before the encryption, perhaps by somebody in the middle
+                if self.pos < self.buf.count {
+                    return err(self.nonsense("more came with the answer to STARTTLS"))
+                }
+                self.encrypt()?
+                self.can = Set()
+                let _ = self.run([.raw("CAPABILITY")])?
+            } else if a.security == .starttls || !isHere(self.host) {
+                return err(.tls("the server does not offer STARTTLS, so nothing was sent to it"))
+            }
+        }
+        if kind == "OK" {
+            self.login()?
+        }
+        ok(())
+    }
+
+    fun encrypt() -> Result[(), ImapError] {
+        var roots: [x509.Cert] = []
+        if !self.account.roots.isEmpty {
+            let text = when fs.readText(self.account.roots) {
+                ok(t) -> t
+                err(e) -> return err(.tls("{self.account.roots}: {e.message()}"))
+            }
+            roots = x509.parsePem(text)
+            if roots.isEmpty {
+                return err(.tls("{self.account.roots}: there are no certificates in it"))
+            }
+        }
+        when tls.client(self.conn, tls.Config(serverName: self.host, roots: roots)) {
+            ok(t) -> { self.sec = some(t) }
+            err(e) -> return err(.tls(e.message()))
+        }
+        ok(())
+    }
+
+    fun login() -> Result[(), ImapError] {
+        let a = self.account
+        if self.sec == nil && !isHere(self.host) {
+            return err(.tls("the password would go over the network for everyone to read"))
+        }
+        var name = "AUTHENTICATE PLAIN"
+        var secret = ""
+        if let get = a.token {
+            let t = get() else { e -> return err(.login("no token: {e.message()}")) }
+            name = "AUTHENTICATE XOAUTH2"
+            secret = base64.encode("user={a.username}\u{1}auth=Bearer {t}\u{1}\u{1}".bytes())
+        } else {
+            secret = base64.encode("\0{a.username}\0{a.password}".bytes())
+        }
+        let kind = "AUTH={name.split(" ")[1]}"
+        var r: Result[(String, String), ImapError] = ok(("", ""))
+        if a.token == nil && !self.can.contains(kind) {
+            if self.can.contains("LOGINDISABLED") {
+                return err(.login("the server takes no password here"))
+            }
+            r = self.run([.raw("LOGIN "), value(a.username), .raw(" "), value(a.password)])
+        } else if self.can.contains("SASL-IR") {
+            r = self.run([.raw("{name} {secret}")], isSecret: true)
+        } else {
+            r = self.steps(name, secret)
+        }
+        when r {
+            ok(_) -> {}
+            // (the name of the command would hold the password)
+            err(.refused(_, code, words)) -> return err(.login("{words}{if code.isEmpty { "" } else { " ({code})" }}"))
+            err(e) -> return err(e)
+        }
+        // what a server can do often changes with the login
+        let _ = self.run([.raw("CAPABILITY")])?
+        if self.can.contains("ID") {
+            // (some, in China above all, let nobody read who does not say a name)
+            if let err(.io(m)) = self.run([.raw("ID (\"name\" \"suraes\")")]) {
+                return err(.io(m))
+            }
+        }
+        ok(())
+    }
+
+    /// A login where the server first wants to hear the way, and then the secret.
+    fun steps(name: String, secret: String) -> Result[(String, String), ImapError] {
+        self.number += 1
+        let tag = "S{self.number}"
+        self.send("{tag} {name}\r\n".bytes())?
+        if let some(r) = self.until(tag, name, { _ -> () })? {
+            return ok(r)
+        }
+        self.send("{secret}\r\n".bytes())?
+        loop {
+            if let some(r) = self.until(tag, name, { _ -> () })? {
+                return ok(r)
+            }
+            self.send([13, 10])?
+        }
+    }
+
+    // ---------- folders ----------
+
+    /// All folders.
+    public fun folders() -> Result[[Folder], ImapError] {
+        var out: [Folder] = []
+        let more = if self.can.contains("SPECIAL-USE") && self.can.contains("LIST-EXTENDED") { " RETURN (SPECIAL-USE)" } else { "" }
+        let _ = self.run([.raw("LIST \"\" \"*\"{more}")]) { x ->
+            if x.count >= 4 && x[0].string().uppercased() == "LIST" {
+                let flags = x[1].items().map { it.string().lowercased() }.toList()
+                let name = x[3].string()
+                out.append(Folder(name: if name.uppercased() == "INBOX" { "INBOX" } else { charset.utf7(name.bytes(), '&') }, role: role(name, flags), separator: x[2].string(), hasMail: !flags.contains("\\noselect") && !flags.contains("\\nonexistent")))
+            }
+        }?
+        ok(out)
+    }
+
+    /// The folder for something: where sent mail lies is called `Sent`, `Sent Items` or `Gesendet`.
+    public fun folder(role: Role) -> Result[Folder?, ImapError] = ok((self.folders()?).find { it.role == role })
+
+    /// Opens a folder: what is done with mails is done in the one that is open. With `readOnly`, reading changes nothing.
+    public fun open(name: String = "INBOX", readOnly: Bool = false) -> Result[Opened, ImapError] {
+        self.opened = Opened(name: name)
+        self.hasNews = false
+        let r = self.run([.raw(if readOnly { "EXAMINE " } else { "SELECT " }), named(name)]) else { e ->
+            self.opened = Opened(name: "")
+            return err(e)
+        }
+        if r.0.uppercased() == "READ-ONLY" {
+            self.opened.isReadOnly = true
+        }
+        self.hasNews = false
+        ok(self.opened)
+    }
+
+    public fun create(name: String) -> Result[(), ImapError] = self.say([.raw("CREATE "), named(name)])
+
+    public fun rename(name: String, to: String) -> Result[(), ImapError] = self.say([.raw("RENAME "), named(name), .raw(" "), named(to)])
+
+    /// Removes a folder and all mail in it.
+    public fun remove(folderName: String) -> Result[(), ImapError] = self.say([.raw("DELETE "), named(folderName)])
+
+    /// (some servers say that all went well, and change nothing)
+    fun canChange() -> Result[(), ImapError] = if self.opened.isReadOnly { err(.invalid("the folder \"{self.opened.name}\" is open only for reading")) } else { ok(()) }
+
+    fun say(parts: [Part]) -> Result[(), ImapError] {
+        let _ = self.run(parts)?
+        ok(())
+    }
+
+    // ---------- mails ----------
+
+    /// The numbers of the mails in the open folder that fit all that is given, the oldest first.
+    ///
+    /// `since` and `before` are days in the form `2027-03-26`, of when a mail came; `above` leaves out the numbers up to
+    /// that one. Mails that are marked as deleted are left out. Servers look for words in their own way: most find parts of words, some only whole ones.
+    public fun find(isRead: Bool? = nil, isFlagged: Bool? = nil, isAnswered: Bool? = nil, from: String = "", to: String = "", subject: String = "", text: String = "", id: String = "", since: String = "", before: String = "", above: Int = 0) -> Result[[Int], ImapError] {
+        var parts: [Part] = []
+        let isWide = [from, to, subject, text, id].any { s -> s.bytes().any { it > 127 } }
+        parts.append(.raw(if isWide { "UID SEARCH CHARSET UTF-8 " } else { "UID SEARCH " }))
+        var words = ["UID {above + 1}:* UNDELETED"]
+        for (is, name) in [(isRead, "SEEN"), (isFlagged, "FLAGGED"), (isAnswered, "ANSWERED")] {
+            if let x = is {
+                words.append(if x { name } else { "UN{name}" })
+            }
+        }
+        for (day, name) in [(since, "SINCE"), (before, "BEFORE")] {
+            if !day.isEmpty {
+                words.append("{name} {dayOf(day) ?? return err(.invalid("\"{day}\" is not a day like 2027-03-26"))}")
+            }
+        }
+        parts.append(.raw(words.join(" ")))
+        for (s, name) in [(from, "FROM"), (to, "TO"), (subject, "SUBJECT"), (text, "TEXT"), (id, "HEADER MESSAGE-ID")] {
+            if !s.isEmpty {
+                parts.append(.raw(" {name} "))
+                parts.append(value(s))
+            }
+        }
+        var out: [Int] = []
+        let _ = self.run(parts) { x ->
+            if !x.isEmpty && x[0].string().uppercased() == "SEARCH" {
+                for y in x[1:].toList() {
+                    // (`5:*` always has the last mail in it, also when its number is lower)
+                    if let n = y.number() {
+                        if n > above {
+                            out.append(n)
+                        }
+                    }
+                }
+            }
+        }?
+        ok(out.sorted())
+    }
+
+    /// A mail, or nil when it is no longer there. Of one with more than `most` bytes only the first ones are read.
+    public fun letter(uid: Int, most: Int = 100_000_000) -> Result[Letter?, ImapError] = ok((self.letters([uid], most: most)?).first())
+
+    /// The mails of these numbers, the oldest first, without those that are no longer there. Reading does not mark them
+    /// as read. All of them are in memory at once: take many in parts.
+    public fun letters(uids: [Int], most: Int = 100_000_000) -> Result[[Letter], ImapError] = self.fetch(uids, "BODY.PEEK[]<0.{most.max(1)}>") { mails.parse(it) }
+
+    /// The same, but only from whom, to whom, about what and when: without the texts and the files.
+    public fun heads(uids: [Int]) -> Result[[Letter], ImapError] = self.fetch(uids, "BODY.PEEK[HEADER]") { b -> mails.envelope(mails.headersOf(b, 0, b.count).0) }
+
+    /// The mail as it was sent, for an `.eml` file.
+    public fun source(uid: Int) -> Result[[UInt8]?, ImapError] {
+        var out: [UInt8]? = nil
+        let _ = self.fetch([uid], "BODY.PEEK[]") { b ->
+            out = some(b)
+            Mail()
+        }?
+        ok(out)
+    }
+
+    fun fetch(uids: [Int], what: String, read: ([UInt8]) -> Mail) -> Result[[Letter], ImapError] {
+        var out: [Letter] = []
+        let validity = self.opened.validity
+        let wanted = Set(uids)
+        for s in sets(uids) {
+            let _ = self.run([.raw("UID FETCH {s} (UID FLAGS INTERNALDATE RFC822.SIZE {what})")]) { x ->
+                if x.count == 3 && x[1].string().uppercased() == "FETCH" {
+                    if let l = letterOf(x[2].items(), validity, read) {
+                        // (servers also tell of changes to other mails here)
+                        if wanted.contains(l.uid) {
+                            out.append(l)
+                        }
+                    }
+                }
+            }?
+        }
+        ok(out.sortedBy { it.uid }.toList())
+    }
+
+    /// Marks mails: only what is given is changed.
+    public fun mark(uids: [Int], isRead: Bool? = nil, isFlagged: Bool? = nil, isAnswered: Bool? = nil) -> Result[(), ImapError] {
+        for (is, name) in [(isRead, "\\Seen"), (isFlagged, "\\Flagged"), (isAnswered, "\\Answered")] {
+            if let x = is {
+                self.store(uids, x, name)?
+            }
+        }
+        ok(())
+    }
+
+    /// Puts a flag of your own on mails, as `$Imported`, or takes it off.
+    public fun flag(uids: [Int], name: String, isOn: Bool = true) -> Result[(), ImapError] {
+        let isWord = !name.isEmpty && name.bytes().all { it > 32 && it < 127 && it != 34 && it != 40 && it != 41 && it != 37 && it != 42 && it != 92 && it != 93 && it != 123 }
+        if !isWord {
+            return err(.invalid("\"{name}\" cannot be the name of a flag"))
+        }
+        self.store(uids, isOn, name)
+    }
+
+    fun store(uids: [Int], isOn: Bool, flag: String) -> Result[(), ImapError] {
+        self.canChange()?
+        for s in sets(uids) {
+            self.say([.raw("UID STORE {s} {if isOn { "+" } else { "-" }}FLAGS.SILENT ({flag})")])?
+        }
+        ok(())
+    }
+
+    public fun copy(uids: [Int], to: String) -> Result[(), ImapError] {
+        for s in sets(uids) {
+            self.say([.raw("UID COPY {s} "), named(to)])?
+        }
+        ok(())
+    }
+
+    /// Moves mails into another folder.
+    public fun move(uids: [Int], to: String) -> Result[(), ImapError] {
+        if !self.can.contains("MOVE") {
+            self.copy(uids, to)?
+            return self.delete(uids)
+        }
+        self.canChange()?
+        for s in sets(uids) {
+            self.say([.raw("UID MOVE {s} "), named(to)])?
+        }
+        ok(())
+    }
+
+    /// Deletes mails for good; to put them into the bin, [Client.move] them there.
+    ///
+    /// A server that cannot delete single mails (one without `UIDPLUS`) only marks them: they go when somebody cleans
+    /// the folder up. This does not do it, since it would also take mails that other programs have marked.
+    public fun delete(uids: [Int]) -> Result[(), ImapError] {
+        self.store(uids, true, "\\Deleted")?
+        if self.can.contains("UIDPLUS") || self.can.contains("IMAP4REV2") {
+            for s in sets(uids) {
+                self.say([.raw("UID EXPUNGE {s}")])?
+            }
+        }
+        ok(())
+    }
+
+    /// Puts a mail into a folder, for example a sent one: smtp's `encode()` gives its bytes.
+    public fun add(folderName: String, bytes: [UInt8], isRead: Bool = true) -> Result[(), ImapError] =
+        self.say([.raw("APPEND "), named(folderName), .raw(if isRead { " (\\Seen) " } else { " " }), .value(bytes)])
+
+    /// Waits until there is new mail in the open folder, at most `seconds`; whether there is.
+    ///
+    /// The server tells it at once (`IDLE`); one that cannot is asked every 15 seconds.
+    public fun wait(seconds: Double) -> Result[Bool, ImapError] = self.waitOr(seconds, Atomic(false))
+
+    fun waitOr(seconds: Double, stopped: Atomic[Bool]) -> Result[Bool, ImapError] {
+        let end = time.now() + seconds
+        while !self.hasNews && !stopped.load() && time.now() < end {
+            // connections that are quiet for long are cut somewhere on the way: after 9 minutes it begins anew
+            let part = (end - time.now()).min(if self.can.contains("IDLE") { 540.0 } else { 15.0 })
+            if self.can.contains("IDLE") {
+                self.idle(time.now() + part, stopped)?
+            } else {
+                let until = time.now() + part
+                while !stopped.load() && time.now() < until {
+                    if self.isWaiting((until - time.now()).max(0.0).min(0.5))? {
+                        break
+                    }
+                }
+                self.say([.raw("NOOP")])?
+            }
+        }
+        let had = self.hasNews
+        self.hasNews = false
+        ok(had)
+    }
+
+    fun idle(until: Double, stopped: Atomic[Bool]) -> Result[(), ImapError] {
+        if !self.broken.isEmpty {
+            return err(.io(self.broken))
+        }
+        self.number += 1
+        let tag = "S{self.number}"
+        self.send("{tag} IDLE\r\n".bytes())?
+        if self.until(tag, "IDLE", { _ -> () })? != nil {
+            return ok(())
+        }
+        while !self.hasNews && !stopped.load() && time.now() < until {
+            if self.isWaiting((until - time.now()).max(0.0).min(0.5))? {
+                let (from, to) = self.line()?
+                if to - from > 2 && self.buf[from] == 42 {
+                    self.untagged(from + 2, to, { _ -> () })?
+                }
+                if !self.goodbye.isEmpty {
+                    return err(self.fail("the server ended the connection"))
+                }
+            }
+        }
+        self.send("DONE\r\n".bytes())?
+        let _ = self.until(tag, "IDLE", { _ -> () })?
+        ok(())
+    }
+
+    /// Whether the server says that it can do something, as `IDLE` or `MOVE`.
+    public fun has(capability: String) -> Bool = self.can.contains(capability.uppercased())
+}
+
+fun codeNumber(code: [String]) -> Int = if code.count > 1 { code[1].parseInt().ok() ?? 0 } else { 0 }
+
+/// `OK [CODE …] words` in its three parts.
+fun status(s: String) -> (String, String, String) {
+    let (kind, rest) = s.splitOnce(" ") ?? (s, "")
+    if rest.startsWith("[") {
+        if let (code, words) = rest[1:].splitOnce("]") {
+            return (kind.uppercased(), code, words.trim())
+        }
+    }
+    (kind.uppercased(), "", rest.trim())
+}
+
+fun role(name: String, flags: [String]) -> Role {
+    if name.uppercased() == "INBOX" {
+        return .inbox
+    }
+    for f in flags {
+        when f {
+            "\\sent" -> return .sent
+            "\\drafts" -> return .drafts
+            "\\trash" -> return .trash
+            "\\junk" -> return .junk
+            "\\archive" -> return .archive
+            "\\all" -> return .all
+            "\\flagged" -> return .flagged
+            else -> {}
+        }
+    }
+    .other
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `2027-03-26` as `26-Mar-2027`.
+fun dayOf(day: String) -> String? {
+    let p = day.split("-")
+    if p.count != 3 || p[0].count != 4 {
+        return nil
+    }
+    let y = p[0].parseInt().ok()?
+    let m = p[1].parseInt().ok()?
+    let d = p[2].parseInt().ok()?
+    if y < 1900 || m < 1 || m > 12 || d < 1 || d > 31 { nil } else { some("{d}-{MONTHS[m - 1]}-{y}") }
+}
+
+/// `17-Jul-2027 02:44:25 -0700`, whose first spaces are lines.
+fun arrivalOf(s: String) -> Int {
+    let (day, rest) = s.trim().splitOnce(" ") ?? return 0
+    mails.time("{day.replace("-", " ")} {rest}") ?? 0
+}
+
+fun letterOf(xs: [Item], validity: Int, read: ([UInt8]) -> Mail) -> Letter? {
+    var uid = 0
+    var flags: [String] = []
+    var arrived = 0
+    var size = 0
+    var body: [UInt8]? = nil
+    var i = 0
+    while i + 1 < xs.count {
+        let v = xs[i + 1]
+        let name = xs[i].string().uppercased()
+        if name == "UID" {
+            uid = v.number() ?? 0
+        } else if name == "FLAGS" {
+            flags = v.items().map { it.string() }.toList()
+        } else if name == "INTERNALDATE" {
+            arrived = arrivalOf(v.string())
+        } else if name == "RFC822.SIZE" {
+            size = v.number() ?? 0
+        } else if name.startsWith("BODY[") {
+            body = some(if let .text(b) = v { b } else { v.string().bytes() })
+        }
+        i += 2
+    }
+    // (what tells only of new flags has no text)
+    let b = body?
+    let low = flags.map { it.lowercased() }.toList()
+    some(Letter(uid: uid, mail: read(b), isRead: low.contains("\\seen"), isFlagged: low.contains("\\flagged"), isAnswered: low.contains("\\answered"), flags: flags, arrived: arrived, size: size, place: "{validity}.{uid}.{arrived}"))
+}
+
+/// The mails that come into a folder, one after another. Made by [Account.follow]; used by one task.
+///
+/// When the connection breaks it is made again, and it goes on after the last mail that [Feed.next] gave: what came in
+/// between is not lost. A program that starts again goes on after the `place` it kept. If it stopped before it could
+/// keep one, that mail comes once more; so handle a mail twice without harm, or look at its `mail.id`.
+public class Feed {
+    let account: Account
+    let folder: String
+    /// Where it is: the `place` of the last mail that was given. Also right before the first mail, once there was a
+    /// connection.
+    public place: String
+    all: Bool
+    client: Client? = nil
+    /// the numbers of mails that are there and were not read yet
+    pending: [Int] = []
+    ready: [Letter] = []
+    validity: Int = 0
+    last: Int = 0
+    /// after the server numbered anew: mails up to `oldUpTo` that came before `oldBefore` were given already
+    oldUpTo: Int = 0
+    oldBefore: Int = 0
+    wasIn: Bool = false
+    pause: Double = 0.5
+    /// Ends the waiting of [Feed.next] from another task: `let s = feed.stopper; spawn { s.stop() }`.
+    public let stopper: Stopper = Stopper()
+
+    /// The next mail: waits for it as long as it takes, or at most `seconds`; nil when none came, or after `stopper.stop()`.
+    ///
+    /// An error is one that trying again does not help against: a wrong password, a folder that is not there, or, at
+    /// the first connection, a server that cannot be reached.
+    public fun next(seconds: Double? = nil) -> Result[Letter?, ImapError] {
+        let end = if let s = seconds { time.now() + s } else { 1.0e18 }
+        while !self.stopper.stopped.load() {
+            if !self.ready.isEmpty {
+                let l = self.ready.remove(0)
+                self.last = l.uid
+                self.place = l.place
+                return ok(some(l))
+            }
+            let left = end - time.now()
+            if left <= 0.0 && self.client != nil && self.pending.isEmpty {
+                return ok(nil)
+            }
+            when self.step(left.max(0.0).min(3600.0)) {
+                ok(_) -> { self.pause = 0.5 }
+                err(e) -> {
+                    self.client?.close()
+                    self.client = nil
+                    self.pending = []
+                    if !self.wasIn || isLasting(e) {
+                        return err(e)
+                    }
+                    if time.now() >= end {
+                        return ok(nil)
+                    }
+                    log.warn().str("error", e.message()).msg("imap: connecting again")
+                    let until = (time.now() + self.pause * (0.75 + Double(crypto.randomBytes(1)[0]) / 512.0)).min(end)
+                    while !self.stopper.stopped.load() && time.now() < until {
+                        time.sleep((until - time.now()).max(0.0).min(0.05))
+                    }
+                    self.pause = (self.pause * 2.0).min(60.0)
+                }
+            }
+        }
+        ok(nil)
+    }
+
+    /// Connects, or reads mails that are there, or waits for new ones.
+    fun step(seconds: Double) -> Result[(), ImapError] {
+        let c = when self.client {
+            some(c) -> c
+            nil -> return self.begin()
+        }
+        if !self.pending.isEmpty {
+            let some = self.pending.take(8).toList()
+            // (counted in bytes a few mails can be much: big ones one by one)
+            for l in c.letters(some)? {
+                if l.uid > self.oldUpTo || l.arrived >= self.oldBefore {
+                    self.ready.append(l)
+                }
+            }
+            self.pending = self.pending[some.count:].toList()
+            return ok(())
+        }
+        if c.waitOr(seconds, self.stopper.stopped)? {
+            self.pending = c.find(above: self.last)?
+        }
+        ok(())
+    }
+
+    fun begin() -> Result[(), ImapError] {
+        let c = self.account.connect()?
+        let o = c.open(self.folder)?
+        let p = self.place.split(".").map { it.parseInt().ok() ?? 0 }.toList()
+        if p.count != 3 {
+            // from now on, or all
+            self.validity = o.validity
+            self.last = if self.all { 0 } else if o.next > 0 { o.next - 1 } else { (c.find()?).last() ?? 0 }
+            self.place = "{o.validity}.{self.last}.{if self.all { 0 } else { Int(time.now()) }}"
+            self.pending = if self.all { c.find()? } else { [] }
+        } else if p[0] == o.validity {
+            self.validity = o.validity
+            self.last = p[1]
+            self.pending = c.find(above: self.last)?
+        } else {
+            // the server has numbered the mails anew: what came since the last one is found by its time
+            log.warn().str("folder", self.folder).msg("imap: the mails have new numbers; going on by their time")
+            self.validity = o.validity
+            self.last = 0
+            self.oldBefore = p[2]
+            self.pending = c.find(since: dayBefore(p[2]))?
+            self.oldUpTo = self.pending.last() ?? 0
+        }
+        self.client = some(c)
+        self.wasIn = true
+        ok(())
+    }
+
+    /// Does something with the connection of this feed, whose folder is open: marks a mail as read, or moves it away.
+    ///
+    /// ```
+    /// feed.use { it.move([letter.uid], "Done") }?
+    /// ```
+    public fun use(work: (Client) -> Result[(), ImapError]) -> Result[(), ImapError] {
+        if self.client == nil {
+            self.begin()?
+        }
+        let c = self.client ?? return err(.io("there is no connection"))
+        work(c)
+    }
+
+}
+
+/// Ends a [Feed]; every task may have it.
+public class Stopper {
+    let stopped: Atomic[Bool] = Atomic(false)
+
+    public fun stop() {
+        self.stopped.store(true)
+    }
+}
+
+fun isLasting(e: ImapError) -> Bool = when e {
+    .login(m) -> m.contains("AUTHENTICATIONFAILED") || m.contains("AUTHORIZATIONFAILED") || m.contains("EXPIRED")
+    .refused(command, _, _) -> command == "SELECT"
+    .protocol(_) | .invalid(_) -> true
+    else -> false
+}
+
+/// The day before the one of a time, as servers count days in zones of their own.
+fun dayBefore(t: Int) -> String = date.utc(Double(t.max(86400) - 86400)).day()

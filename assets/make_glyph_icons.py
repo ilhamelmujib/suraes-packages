@@ -44,6 +44,8 @@ GLYPHS = {
     # a page of a calendar, with days and the one that comes back: repeating events
     "calendar": '<path d="M12 20H88V88H12ZM32 10V28M68 10V28"/>'
                 '<path d="M12 40H88M28 56H36M46 56H54M28 72H36" stroke-opacity="0.55"/><circle cx="68" cy="67" r="9"/>',
+    # a tray, and a letter that comes down into it: a mailbox that is read
+    "imap": '<path d="M10 56H32L38 68H62L68 56H90V88H10Z"/><path d="M26 44V12H74V44M26 14L50 34L74 14" stroke-opacity="0.55"/>',
     # The owners of these products want permission for any use of their logo (read on
     # 2026-12-29), so what the package does is drawn instead, in nothing like the logo.
     # a table with a key column: SQL Server
