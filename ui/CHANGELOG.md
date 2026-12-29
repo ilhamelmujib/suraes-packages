@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Fixed:** the font `"serif"` is easy to read on Apple's systems: it was drawn as it is cut for posters, with lines too thin for a text.
+- Leaning text in `"serif"` and `"mono"` is drawn with the font's own leaning letters where the system has them.
 - `Pen.text` and `Pen.measure` take `italic: true`, as `Text` does, for a `Drawing` that sets its own text.
 - A large picture that is drawn at another size than its own is drawn on all cores (not on the web): two to four times faster for a whole window.
 - **Fixed:** a `Checkbox` or `Radio` without a label or a description takes only the room of its mark, not the rest of the `Row` it is in.
