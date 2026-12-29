@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=71">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=71" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=72">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=72" width="100%">
 </picture>
 </p>
 
@@ -132,7 +132,7 @@
       <code>v0.1.0</code> · <a href="yaml/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://nats.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=5" width="48" align="left" alt=""></a>
+      <a href="https://nats.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=6" width="48" align="left" alt=""></a>
       <h3><a href="nats/">nats</a></h3>
       NATS, with JetStream and key-value: wildcards, queue groups, headers; request/reply that knows when no one answers; JetStream streams, pull consumers, key-value buckets.
       <br><br>
@@ -163,7 +163,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://grpc.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grpc.svg?v=5" width="48" align="left" alt=""></a>
+      <a href="https://grpc.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grpc.svg?v=6" width="48" align="left" alt=""></a>
       <h3><a href="grpc/">grpc</a></h3>
       gRPC over HTTP/2, with code from <code>.proto</code> files: unary and streaming calls, deadlines, metadata; status codes and gzip, checked against grpc-go; HTTP/2 flow control and HPACK, no C library.
       <br><br>
@@ -232,7 +232,7 @@
       <code>v0.2.3</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://kafka.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=5" width="48" align="left" alt=""></a>
+      <a href="https://kafka.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=6" width="48" align="left" alt=""></a>
       <h3><a href="kafka/">kafka</a></h3>
       Apache Kafka: a batching producer with acks, idempotence and gzip/snappy/lz4/zstd; consumers alone or in a group with commits; topic admin; TLS, SASL PLAIN and SCRAM.
       <br><br>
@@ -252,7 +252,7 @@
       <code>v0.2.0</code> · <a href="oauth/#benchmarks">benchmarks</a> · <a href="oauth/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://opentelemetry.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-otel.svg?v=5" width="48" align="left" alt=""></a>
+      <a href="https://opentelemetry.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-otel.svg?v=6" width="48" align="left" alt=""></a>
       <h3><a href="otel/">otel</a></h3>
       OpenTelemetry: traces and metrics, W3C trace context, samplers, a batch processor that never blocks; OTLP over HTTP in protobuf with retries, Prometheus text, log correlation, and a server span per request.
       <br><br>
@@ -523,7 +523,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://cassandra.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cassandra.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://cassandra.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cassandra.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="cassandra/">cassandra</a></h3>
       Apache Cassandra and ScyllaDB: rows as your structs, pages, batches, conditions, vectors, TLS, and thousands of statements over one connection.
       <br><br>
@@ -541,7 +541,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://discord.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-discord.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://discord.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-discord.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="discord/">discord</a></h3>
       Apps for Discord: slash commands, buttons, menus and forms, messages with embeds and files, and events over a connection that goes on where it broke.
       <br><br>
@@ -573,7 +573,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://github.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-github.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://github.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-github.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="github/">github</a></h3>
       GitHub from a program: issues, pull requests, files, releases and workflows, as a person or as an app, and webhooks.
       <br><br>
@@ -648,7 +648,7 @@
       <code>v0.1.0</code> · <a href="docker/#readme">guide</a> · <a href="docker/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://kubernetes.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kubernetes.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://kubernetes.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kubernetes.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="kubernetes/">kubernetes</a></h3>
       Kubernetes, also as your own structs: manifests applied, a roll-out that says why it does not get ready with the
       container's last lines, logs, commands in a pod, and a watch that goes on after a lost connection and tells nothing
@@ -686,7 +686,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://etcd.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-etcd.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://etcd.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-etcd.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="etcd/">etcd</a></h3>
       etcd: your own structs under keys, transactions, settings in memory that stay up to date, and services that find each
       other.
@@ -697,7 +697,7 @@
       <code>v0.1.0</code> · <a href="etcd/#readme">guide</a> · <a href="etcd/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://supabase.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-supabase.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://supabase.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-supabase.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="supabase/">supabase</a></h3>
       Supabase: tables as your own structs, people who stay signed in, files, rooms, and rows in memory that change when the
       table does.
@@ -742,7 +742,7 @@
       <code>v0.1.0</code> · <a href="gcs/#readme">guide</a> · <a href="gcs/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://prometheus.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-prometheus.svg?v=1" width="48" align="left" alt=""></a>
+      <a href="https://prometheus.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-prometheus.svg?v=2" width="48" align="left" alt=""></a>
       <h3><a href="prometheus/">prometheus</a></h3>
       Prometheus: metrics whose labels are structs, PromQL whose answers are structs too, and metrics of jobs that are over in a moment.
       <br><br>
@@ -775,7 +775,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://parquet.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-parquet.svg?v=1" width="48" align="left" alt=""></a>
+      <a href="https://parquet.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-parquet.svg?v=2" width="48" align="left" alt=""></a>
       <h3><a href="parquet/">parquet</a></h3>
       Apache Parquet files as lists of your own structs: written for Pandas, DuckDB and Spark, and read from them.
       <br><br>
@@ -872,7 +872,7 @@
       <code>v0.1.0</code> · <a href="surrealdb/#readme">guide</a> · <a href="surrealdb/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://www.keycloak.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-keycloak.svg?v=1" width="48" align="left" alt=""></a>
+      <a href="https://www.keycloak.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-keycloak.svg?v=2" width="48" align="left" alt=""></a>
       <h3><a href="keycloak/">keycloak</a></h3>
       Keycloak: tokens checked without asking it each time, signing in and out, and users, groups, roles and apps.
       <br><br>
@@ -894,7 +894,7 @@
       <code>v0.1.0</code> · <a href="grafana/#readme">guide</a> · <a href="grafana/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://pulsar.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pulsar.svg?v=1" width="48" align="left" alt=""></a>
+      <a href="https://pulsar.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pulsar.svg?v=2" width="48" align="left" alt=""></a>
       <h3><a href="pulsar/">pulsar</a></h3>
       Apache Pulsar in its own protocol: sending in order, four kinds of consumers, work with retries, reading from any place.
       <br><br>

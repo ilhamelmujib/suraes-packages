@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-dark.svg?v=4">
-  <img alt="Suraes examples: real projects, built with Suraes" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-light.svg?v=4" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-dark.svg?v=5">
+  <img alt="Suraes examples: real projects, built with Suraes" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-examples-light.svg?v=5" width="100%">
 </picture>
 </p>
 

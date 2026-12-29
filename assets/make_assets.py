@@ -5,12 +5,12 @@ follows the Suraes website: ink, a mist glow, a fading dot grid, large type.
     python3 assets/make_assets.py
 
 The Suraes mark is Suraes's own (docs/design/logo.md in the Suraes repository). The
-logos of products (BRANDS) are from Simple Icons (CC0), that of gRPC from the artwork of the
-CNCF; the names and logos are trademarks of their owners, used here only to say what each
+logos of products (BRANDS) are from Simple Icons (CC0); those in OFFICIAL are the owners' own files,
+unchanged; the names and logos are trademarks of their owners, used here only to say what each
 package talks to.
 """
+import base64
 import os
-import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -20,75 +20,70 @@ MONO = "'SF Mono', ui-monospace, Menlo, Consolas, monospace"
 
 MARK = "M59 30A20 20 0 1 0 39 50H61A20 20 0 1 1 41 70"
 
-# brand colour on light, brand colour on dark, path (None: read from <name>-icon.path)
+# the owner's colour; the path is in <name>-icon.path. Always drawn on a light tile, never in another colour
 BRANDS = {
-    "postgres": ("#4169E1", "#7f9cf5", None),
-    "redis": ("#FF4438", "#ff6a5f", None),
-    "mysql": ("#4479A1", "#6fa3c7", None),
-    "mongodb": ("#47A248", "#5cbf5d", None),
-    "kafka": ("#231F20", "#f4f5f5", None),
-    "amqp": ("#FF6600", "#ff7f2a", None),
-    "nats": ("#27AAE1", "#4dbdeb", None),
-    "mqtt": ("#660066", "#c07ac0", None),
-    "clickhouse": ("#161616", "#FFCC01", None),
-    "openai": ("#101010", "#f4f5f5", None),
-    "anthropic": ("#191919", "#f4f5f5", None),
-    "hf": ("#FF9D00", "#FFD21E", None),
-    "mcp": ("#101010", "#f4f5f5", None),
-    "otel": ("#425CC7", "#8397ea", None),
-    "s3": ("#569A31", "#74bd4d", None),
-    "jwt": ("#101010", "#f4f5f5", None),
-    "yaml": ("#CB171E", "#ee5359", None),
-    "markdown": ("#101010", "#f4f5f5", None),
-    "grpc": ("#244C5A", "#74cbca", None),
-    "elasticsearch": ("#005571", "#2fb6c4", None),
-    "sqlserver": ("#CC2927", "#ee5a55", None),
-    "pulsar": ("#188FFF", "#5AB0FF", None),
-    "grafana": ("#F46800", "#F46800", None),
-    "keycloak": ("#4D4D4D", "#c9c9c9", None),
-    "surrealdb": ("#FF00A0", "#FF5CC4", None),
-    "cloudflare": ("#F38020", "#F38020", None),
-    "wordpress": ("#21759B", "#3FA3CE", None),
-    "shopify": ("#7AB55C", "#95BF47", None),
-    "jira": ("#0052CC", "#2684FF", None),
-    "gitlab": ("#fc6d26", "#fca326", None),
-    "consul": ("#f24c53", "#ff7a80", None),
-    "bigquery": ("#669df6", "#8ab4f8", None),
-    "parquet": ("#50ABF1", "#7cc3f7", None),
-    "ssh": ("#C49A00", "#F2CA30", None),
-    "chrome": ("#4285F4", "#8ab4f8", None),
-    "prometheus": ("#E6522C", "#ff7a52", None),
-    "gcs": ("#4285F4", "#8ab4f8", None),
-    "temporal": ("#000000", "#ffffff", None),
-    "azblob": ("#0078D4", "#4aa3e8", None),
-    "supabase": ("#3ecf8e", "#3fcf8e", None),
-    "etcd": ("#419eda", "#7cc0ea", None),
-    "pubsub": ("#4285f4", "#aecbfa", None),
-    "vault": ("#1a1a1a", "#ffec6e", None),
-    "kubernetes": ("#326ce5", "#7aa5f5", None),
-    "docker": ("#2496ED", "#4fb0f5", None),
-    "firestore": ("#DD2C00", "#ff7a52", None),
-    "notion": ("#000000", "#ffffff", None),
-    "sentry": ("#362D59", "#a79bd9", None),
-    "sheets": ("#34A853", "#6fcf8a", None),
-    "influxdb": ("#22ADF6", "#5cc4f9", None),
-    "ollama": ("#000000", "#f2f2f2", None),
-    "meilisearch": ("#FF5CAA", "#ff8cc4", None),
-    "github": ("#181717", "#f5f5f0", None),
-    "whatsapp": ("#25D366", "#5fe08f", None),
-    "qdrant": ("#DC244C", "#f0708c", None),
-    "neo4j": ("#4581C3", "#8fb8e6", None),
-    "discord": ("#5865F2", "#8f98f7", None),
-    "gemini": ("#8E75B2", "#c3aee3", None),
-    "cassandra": ("#1287B1", "#7cc7e2", None),
-    "slack": ("#4A154B", "#d9a5dc", None),
-    "telegram": ("#26A5E4", "#5cc0f0", None),
-    "dynamodb": ("#4053D6", "#8a97f5", None),
-    "stripe": ("#635BFF", "#9a95ff", None),
+    "postgres": "#4169E1",
+    "redis": "#FF4438",
+    "mysql": "#4479A1",
+    "mongodb": "#47A248",
+    "amqp": "#FF6600",
+    "mqtt": "#660066",
+    "clickhouse": "#161616",
+    "openai": "#101010",
+    "anthropic": "#191919",
+    "hf": "#FF9D00",
+    "mcp": "#101010",
+    "s3": "#569A31",
+    "jwt": "#101010",
+    "yaml": "#CB171E",
+    "markdown": "#101010",
+    "elasticsearch": "#005571",
+    "sqlserver": "#CC2927",
+    "grafana": "#F46800",
+    "surrealdb": "#FF00A0",
+    "cloudflare": "#F38020",
+    "wordpress": "#21759B",
+    "shopify": "#7AB55C",
+    "jira": "#0052CC",
+    "gitlab": "#fc6d26",
+    "consul": "#f24c53",
+    "bigquery": "#669df6",
+    "ssh": "#C49A00",
+    "chrome": "#4285F4",
+    "gcs": "#4285F4",
+    "temporal": "#000000",
+    "azblob": "#0078D4",
+    "supabase": "#3ecf8e",
+    "pubsub": "#4285f4",
+    "vault": "#1a1a1a",
+    "docker": "#2496ED",
+    "firestore": "#DD2C00",
+    "notion": "#000000",
+    "sentry": "#362D59",
+    "sheets": "#34A853",
+    "influxdb": "#22ADF6",
+    "ollama": "#000000",
+    "meilisearch": "#FF5CAA",
+    "github": "#000000",
+    "whatsapp": "#25D366",
+    "qdrant": "#DC244C",
+    "neo4j": "#4581C3",
+    "discord": "#5865F2",
+    "gemini": "#8E75B2",
+    "slack": "#4A154B",
+    "telegram": "#26A5E4",
+    "dynamodb": "#4053D6",
+    "stripe": "#635BFF",
 }
 
-# (the strokes of drawn icons, on light and on dark)
-STROKES = {DARK_MIST: MIST, "#2f7a55": "#63b98c", "#24544a": "#74b8a8", "#8a4b2a": "#d9966e", "#3a5f95": "#8fb3e6"}
+# Logos whose owners forbid other colours: the official file, unchanged, always on a light tile.
+# From the CNCF's artwork (github.com/cncf/artwork) and from apache.org/logos; name: (width, height) in the 64-wide tile.
+OFFICIAL = {
+    "kubernetes": (38, 38), "etcd": (36, 36), "prometheus": (38, 38), "grpc": (50, 24), "nats": (36, 36),
+    "otel": (38, 38), "keycloak": (38, 36),
+    "kafka": (56, 28), "cassandra": (52, 36), "parquet": (54, 24), "pulsar": (54, 24),
+}
+
 
 # the version each package's banner shows
 VERSIONS = {"postgres": "0.2.0", "redis": "0.2.0", "mysql": "0.2.0"}
@@ -126,15 +121,17 @@ def mark(x, y, h, t):
             f'<path fill="none" stroke="{t["s"]}" stroke-width="14.2" d="{MARK}"/></svg>')
 
 
-def brand(name, x, y, size, t):
-    color = BRANDS[name][1] if t["dark"] else BRANDS[name][0]
-    if name == "grpc":
-        # (a wide logo of many pieces)
-        body = open(os.path.join(HERE, "grpc-logo.part.svg")).read().strip()
-        return (f'<svg x="{x - 3}" y="{y - 3}" width="{size + 6}" height="{size + 6}" viewBox="-3 103 366 157">'
-                f'<g fill="{color}">{body}</g></svg>')
+def brand(name, x, y, size):
+    color = BRANDS[name]
     return (f'<svg x="{x}" y="{y}" width="{size}" height="{size}" viewBox="0 0 24 24">'
             f'<path fill="{color}" d="{brand_path(name)}"/></svg>')
+
+
+def official(name):
+    w, h = OFFICIAL[name]
+    data = base64.b64encode(open(os.path.join(HERE, "official", f"{name}.svg"), "rb").read()).decode()
+    return (f'<image x="{32 - w / 2:g}" y="{32 - h / 2:g}" width="{w}" height="{h}" '
+            f'href="data:image/svg+xml;base64,{data}"/>')
 
 
 def backdrop(W, H, t, glow_x, glow_y, glow_r):
@@ -205,9 +202,9 @@ def package_banner(pkg, product, lines, sub, dark):
     s = 168
     x1, x2, ty = 812, 1032, 138
     out.append(tile(x1, ty, s, t))
-    out.append(tile(x2, ty, s, t))
+    out.append(tile(x2, ty, s, theme(False)))
     out.append(mark(x1 + 38, ty + 26, 116, t))
-    out.append(brand(pkg, x2 + 34, ty + 34, 100, t))
+    out.append(brand(pkg, x2 + 34, ty + 34, 100))
     cy, cx = ty + s / 2, (x1 + s + x2) / 2
     out.append(f'<path d="M{x1 + s + 10} {cy}H{x2 - 10}" stroke="{t["accent"]}" stroke-opacity="0.6" stroke-width="1.5" stroke-dasharray="1 6" stroke-linecap="round"/>')
     out.append(f'<circle cx="{cx}" cy="{cy}" r="10" fill="{t["accent"]}" fill-opacity="0.16"/>')
@@ -227,16 +224,12 @@ ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "sqlserver", "mongodb",
                  "pdf", "docx", "xlsx", "image", "zstd"]
 
 
-def package_glyph(pkg, x, y, size, t):
+def package_glyph(pkg, x, y, size):
     """The inside of a package's icon (icon-<pkg>.svg, from make_glyph_icons.py and
-    icon()), without its own tile."""
+    icon()), without its own tile: put it on a light one."""
     src = open(os.path.join(HERE, f"icon-{pkg}.svg")).read()
     body = src.split(">", 1)[1].rsplit("</svg>", 1)[0]
     lines = [l for l in body.strip().splitlines() if not l.startswith("<rect")]
-    if t["dark"]:
-        light, dark, _ = BRANDS.get(pkg, ("", "", None))
-        swaps = {light: dark} if light else STROKES
-        lines = [re.sub("#[0-9a-zA-Z]{6}", lambda m: swaps.get(m.group(), m.group()), l) for l in lines]
     return (f'<svg x="{x}" y="{y}" width="{size}" height="{size}" viewBox="0 0 64 64">'
             + "".join(lines) + "</svg>")
 
@@ -260,8 +253,8 @@ def root_banner(dark):
     for i, pkg in enumerate(ROOT_PACKAGES):
         x = x0 + (i % n) * (s + gap)
         yy = y0 + (i // n) * (s + gap)
-        out.append(tile(x, yy, s, t))
-        out.append(package_glyph(pkg, x + 5, yy + 5, s - 10, t))
+        out.append(tile(x, yy, s, theme(False)))
+        out.append(package_glyph(pkg, x + 5, yy + 5, s - 10))
     out.append('</svg>')
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
@@ -308,7 +301,9 @@ def examples_banner(dark):
                    f'fill="{t["muted"]}">{esc(what)}</text>')
         g = 30
         for k, pkg in enumerate(reversed(pkgs)):
-            out.append(package_glyph(pkg, x0 + rw - 14 - (k + 1) * (g + 2), yy + (rh - 9 - g) / 2, g, t))
+            if dark:
+                out.append(tile(x0 + rw - 14 - (k + 1) * (g + 2), yy + (rh - 9 - g) / 2, g, theme(False)))
+            out.append(package_glyph(pkg, x0 + rw - 14 - (k + 1) * (g + 2), yy + (rh - 9 - g) / 2, g))
     out.append('</svg>')
     write(f"banner-examples-{'dark' if dark else 'light'}.svg", "\n".join(out))
 
@@ -316,7 +311,7 @@ def examples_banner(dark):
 def icon(pkg):
     t = theme(False)
     out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">',
-           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fafbfb" stroke="#dfe2e4"/>', brand(pkg, 14, 14, 36, t), '</svg>']
+           '<rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="#fafbfb" stroke="#dfe2e4"/>', official(pkg) if pkg in OFFICIAL else brand(pkg, 14, 14, 36), '</svg>']
     write(f"icon-{pkg}.svg", "\n".join(out))
 
 
@@ -401,7 +396,7 @@ MYSQL_LINUX = [
 ]
 
 if __name__ == "__main__":
-    for name in BRANDS:
+    for name in [*BRANDS, *OFFICIAL]:
         icon(name)
     for dark in (False, True):
         root_banner(dark)

@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-dark.svg?v=5">
-  <img alt="Suraes + Redis" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-light.svg?v=5" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-dark.svg?v=6">
+  <img alt="Suraes + Redis" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-redis-light.svg?v=6" width="100%">
 </picture>
 </p>
 
