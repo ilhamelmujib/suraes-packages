@@ -50,6 +50,8 @@ GLYPHS = {
     "barcode": '<path d="M10 30V10H30M70 10H90V30M90 70V90H70M30 90H10V70"/><path d="M28 30V70M42 30V70M56 30V70M72 30V70" stroke-opacity="0.55"/>',
     # html: a tag, with its slash
     "html": '<path d="M32 26L10 50L32 74M68 26L90 50L68 74"/><path d="M58 18L42 82" stroke-opacity="0.55"/>',
+    # ldap: a badge with somebody on it
+    "ldap": '<rect x="20" y="22" width="60" height="66" rx="10"/><path d="M50 10V30" stroke-opacity="0.55"/><circle cx="50" cy="48" r="9"/><path d="M34 74C35 60 65 60 66 74"/>',
     # The owners of these products want permission for any use of their logo (read on
     # 2026-12-29), so what the package does is drawn instead, in nothing like the logo.
     # a table with a key column: SQL Server

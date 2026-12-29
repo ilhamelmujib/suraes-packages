@@ -1,0 +1,292 @@
+//! One connection to a server, and the messages that go over it (RFC 4511).
+
+import ber
+import ber.{Tlv}
+import errors.{Denied, LdapError}
+import std.fs
+import std.net
+import std.time
+import std.tls
+import std.x509
+
+/// Where a server is and how to talk to it.
+internal struct Address {
+    internal host: String
+    internal port: Int
+    /// `ldaps`: encrypted from the first byte.
+    internal isTls: Bool
+}
+
+internal const STARTTLS = "1.3.6.1.4.1.1466.20037"
+const DISCONNECTED = "1.3.6.1.4.1.1466.20036"
+const PASSWORD_POLICY = "1.3.6.1.4.1.42.2.27.8.5.1"
+
+/// An answer: places in the buffer of the connection, good until the next one is read.
+internal struct Message {
+    internal op: Tlv
+    internal controls: Tlv?
+}
+
+/// How something ended (LDAPResult).
+internal struct Outcome {
+    internal code: Int
+    internal dn: String
+    internal words: String
+    internal referral: String = ""
+    /// number and value of the controls that came with it
+    internal controls: [(String, [UInt8])] = []
+}
+
+internal fun isHere(host: String) -> Bool = host == "localhost" || host == "::1" || host.startsWith("127.")
+
+internal class Link {
+    let conn: net.Conn
+    let host: String
+    sec: tls.TlsConn? = nil
+    internal buf: [UInt8] = []
+    pos: Int = 0
+    number: Int = 0
+    broken: String = ""
+    internal used: Double = 0.0
+
+    internal fun isOpen() -> Bool = self.broken.isEmpty
+
+    internal fun close() {
+        if self.broken.isEmpty {
+            self.broken = "the connection was closed"
+        }
+        if let t = self.sec {
+            t.close()
+        } else {
+            self.conn.close()
+        }
+    }
+
+    fun fail(why: String) -> LdapError {
+        self.close()
+        self.broken = why
+        LdapError.io(why)
+    }
+
+    internal fun nonsense(why: String) -> LdapError {
+        self.close()
+        self.broken = "the connection is not usable after an answer that is not LDAP"
+        LdapError.protocol(why)
+    }
+
+    /// Whether the server closed it, or said that it will, while nobody used it.
+    internal fun isStale() -> Bool {
+        if self.pos < self.buf.count {
+            return true
+        }
+        let r = if let t = self.sec { t.wait(read: true, write: false, seconds: 0.0) } else { self.conn.wait(read: true, write: false, seconds: 0.0) }
+        when r {
+            ok((is, _)) -> is
+            err(_) -> true
+        }
+    }
+
+    fun fill() -> Result[(), LdapError] {
+        if self.pos > 0 && self.pos * 2 >= self.buf.count {
+            self.buf = self.buf[self.pos:].toList()
+            self.pos = 0
+        }
+        let r = if let t = self.sec { t.readInto(&self.buf, max: 65536) } else { self.conn.readInto(&self.buf, max: 65536) }
+        when r {
+            ok(0) -> err(self.fail("the server closed the connection"))
+            ok(_) -> ok(())
+            err(e) -> err(self.fail(e.message()))
+        }
+    }
+
+    /// Sends a request, and gives the number that its answers will have.
+    internal fun send(op: [UInt8], controls: [[UInt8]] = []) -> Result[Int, LdapError] {
+        if !self.broken.isEmpty {
+            return err(.io(self.broken))
+        }
+        self.number = if self.number >= 2_000_000_000 { 1 } else { self.number + 1 }
+        var parts = [ber.whole(self.number), op]
+        if !controls.isEmpty {
+            parts.append(ber.seq(controls, 0xa0))
+        }
+        let b = ber.seq(parts)
+        let r = if let t = self.sec { t.write(b) } else { self.conn.write(b) }
+        if let err(e) = r {
+            return err(self.fail(e.message()))
+        }
+        ok(self.number)
+    }
+
+    /// The next answer to request `id`.
+    internal fun next(id: Int) -> Result[Message, LdapError] {
+        loop {
+            var from = 0
+            var n = 0
+            loop {
+                if let (f, k) = ber.header(self.buf, self.pos, self.buf.count) {
+                    from = f
+                    n = k
+                    break
+                }
+                self.fill()?
+            }
+            if n < 0 || n > 1 << 30 || self.buf[self.pos] != 0x30 {
+                return err(self.nonsense("this is not an LDAP server"))
+            }
+            // (`fill` moves the buffer)
+            let head = from - self.pos
+            while self.buf.count - self.pos < head + n {
+                self.fill()?
+            }
+            var at = self.pos
+            let end = self.pos + head + n
+            let all = ber.element(self.buf, &at, end) ?? return err(self.nonsense("a message that cannot be read"))
+            self.pos = end
+            let parts = ber.inside(self.buf, all) ?? return err(self.nonsense("a message that cannot be read"))
+            if parts.count < 2 || parts[0].tag != 2 {
+                return err(self.nonsense("a message without a number"))
+            }
+            let whose = ber.number(self.buf, parts[0])
+            let m = Message(op: parts[1], controls: if parts.count > 2 && parts[2].tag == 0xa0 { some(parts[2]) } else { nil })
+            if whose == id {
+                return ok(m)
+            }
+            if whose == 0 {
+                let o = self.outcome(m)?
+                return err(self.fail("the server ends the connection: {o.words}"))
+            }
+            // (an answer to something that was given up)
+        }
+    }
+
+    internal fun outcome(m: Message) -> Result[Outcome, LdapError] {
+        let xs = ber.inside(self.buf, m.op) ?? []
+        if xs.count < 3 || xs[0].tag != 10 {
+            return err(self.nonsense("an answer that cannot be read"))
+        }
+        var o = Outcome(code: ber.number(self.buf, xs[0]), dn: ber.text(self.buf, xs[1]), words: ber.text(self.buf, xs[2]).replace("\0", "").trim())
+        for x in xs[3:] {
+            if x.tag == 0xa3 {
+                o.referral = (ber.inside(self.buf, x) ?? []).map { ber.text(self.buf, it) }.join(", ")
+            }
+        }
+        if let c = m.controls {
+            for x in ber.inside(self.buf, c) ?? [] {
+                let ps = ber.inside(self.buf, x) ?? []
+                if !ps.isEmpty {
+                    let last = ps[ps.count - 1]
+                    o.controls.append((ber.text(self.buf, ps[0]), if ps.count > 1 && last.tag == 4 { ber.bytes(self.buf, last) } else { [] }))
+                }
+            }
+        }
+        ok(o)
+    }
+
+    /// Asks something that has one answer.
+    internal fun ask(op: [UInt8], controls: [[UInt8]] = []) -> Result[Outcome, LdapError] {
+        let id = self.send(op, controls)?
+        let m = self.next(id)?
+        self.outcome(m)
+    }
+
+    // ---------- beginning ----------
+
+    internal fun encrypt(roots: String) -> Result[(), LdapError] {
+        var own: [x509.Cert] = []
+        if !roots.isEmpty {
+            let text = fs.readText(roots) else { e -> return err(.tls("{roots}: {e.message()}")) }
+            own = x509.parsePem(text)
+            if own.isEmpty {
+                return err(.tls("{roots}: there are no certificates in it"))
+            }
+        }
+        when tls.client(self.conn, tls.Config(serverName: self.host, roots: own)) {
+            ok(t) -> { self.sec = some(t) }
+            err(e) -> return err(.tls(e.message()))
+        }
+        ok(())
+    }
+
+    internal fun startTls(roots: String) -> Result[(), LdapError] {
+        let o = self.ask(ber.seq([ber.octets(STARTTLS, 0x80)], 0x77))?
+        if o.code != 0 {
+            return err(.tls("the server does not offer STARTTLS, so no password was sent to it: {o.words}"))
+        }
+        // what came with the answer was sent before the encryption, perhaps by somebody in the middle
+        if self.pos < self.buf.count {
+            return err(self.nonsense("more came with the answer to STARTTLS"))
+        }
+        self.encrypt(roots)
+    }
+
+    /// Says who we are. An empty password never goes out: servers take it for a guest and say yes.
+    internal fun bind(dn: String, password: String) -> Result[(), LdapError] {
+        if password.isEmpty {
+            return err(.denied(.wrong))
+        }
+        let o = self.ask(ber.seq([ber.whole(3), ber.octets(dn), ber.octets(password, 0x80)], 0x60), [ber.seq([ber.octets(PASSWORD_POLICY)])])?
+        let policy = policyOf(o.controls)
+        if o.code == 0 {
+            return if policy == 2 { err(.denied(.mustChange)) } else { ok(()) }
+        }
+        if o.code == 49 {
+            return err(.denied(reason(o.words, policy)))
+        }
+        if o.code == 8 || o.code == 13 {
+            return err(.tls("the server takes a password only over an encrypted connection: {o.words}"))
+        }
+        // (a name that is none, or an entry without a password)
+        if o.code == 34 || o.code == 48 || o.code == 32 {
+            return err(.denied(.wrong))
+        }
+        err(.refused("signing in", o.code, o.words))
+    }
+}
+
+/// The error of the password policy (draft-behera-ldap-password-policy), -1 for none.
+fun policyOf(controls: [(String, [UInt8])]) -> Int {
+    for (oid, v) in controls {
+        if oid == PASSWORD_POLICY {
+            var at = 0
+            let all = ber.element(v, &at, v.count) ?? continue
+            for x in ber.inside(v, all) ?? [] {
+                if x.tag == 0x81 {
+                    return ber.number(v, x)
+                }
+            }
+        }
+    }
+    -1
+}
+
+/// Active Directory says in its words why: `… AcceptSecurityContext error, data 775, v2580`.
+fun reason(words: String, policy: Int) -> Denied {
+    let (_, rest) = words.splitOnce(", data ") ?? ("", "")
+    when rest.split(",")[0].trim().lowercased() {
+        "532" -> .expired
+        "773" -> .mustChange
+        "775" -> .locked
+        "533" -> .disabled
+        "701" -> .ended
+        "530" | "531" -> .notNow
+        else -> when policy {
+            0 -> .expired
+            1 -> .locked
+            2 -> .mustChange
+            else -> .wrong
+        }
+    }
+}
+
+internal fun open(a: Address, isPlain: Bool, roots: String, timeout: Double) -> Result[Link, LdapError] {
+    let addr = if a.host.contains(":") { "[{a.host}]:{a.port}" } else { "{a.host}:{a.port}" }
+    let conn = net.connect(addr, timeout: timeout) else { e -> return err(.connect("{addr}: {e.message()}")) }
+    conn.setTimeout(timeout)
+    let l = Link(conn: conn, host: a.host, used: time.steady())
+    let r = if a.isTls { l.encrypt(roots) } else if isPlain { ok(()) } else { l.startTls(roots) }
+    if let err(e) = r {
+        l.close()
+        return err(e)
+    }
+    ok(l)
+}

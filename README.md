@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=77">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=77" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=78">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=78" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The ninety-one official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The ninety-two official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -959,7 +959,16 @@
       <br><br>
       <code>v0.1.0</code> · <a href="html/#readme">guide</a> · <a href="html/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ldap.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="ldap/">ldap</a></h3>
+      Lets people sign in with the account they have at work, and finds people and groups in Active Directory, OpenLDAP and others, also in groups of groups.
+      <br><br>
+      <b>An empty password is never right, and what somebody types is never read as a part of a search.</b> Gives the
+      same results as OpenLDAP's own tools; tried with Samba as the domain, not yet with Microsoft's own server.
+      <br><br>
+      <code>v0.1.0</code> · <a href="ldap/#readme">guide</a> · <a href="ldap/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 

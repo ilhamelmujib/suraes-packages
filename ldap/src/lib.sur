@@ -1,0 +1,594 @@
+//! Signs people in with their office account and finds people and groups, over LDAP: Active Directory, OpenLDAP and
+//! others.
+//!
+//! ```suraes
+//! import pkg.ldap
+//! import std.env
+//!
+//! fun main() fails {
+//!     let dir = ldap.connect("ldaps://dc1.example.com", user: "app@example.com", password: env.var("LDAP_PASSWORD") ?? "")?
+//!     let ann = dir.signIn("ann", "what Ann typed")?
+//!     print("{ann["displayName"] ?? ann.dn} is in {(dir.groups(ann.dn)?).count} groups")
+//! }
+//! ```
+
+import ber
+import entry.{Entry}
+import errors.{Denied, LdapError}
+import filter.{Filter, isName}
+import link
+import link.{Address, Link, Message, Outcome}
+import names
+import pool.{Pool, pool}
+import std.task.{Atomic, Mutex}
+public import entry.{Entry}
+public import errors.{Denied, LdapError}
+public import filter.{Filter, escape, filter}
+public import names.{escapeName, isSame, isUnder, name, parts}
+
+/// How the connection is encrypted.
+public enum Security {
+    /// Always: `ldaps://` from the first byte, `ldap://` with STARTTLS, or an error. Only a server on this computer
+    /// (`ldap://localhost`) is spoken to without.
+    auto
+    /// `ldap://` stays unencrypted. Passwords then go over the network for everyone on the way to read.
+    unencrypted
+}
+
+/// Where to look, from the entry that a search begins at.
+public enum Scope {
+    /// It and everything under it.
+    tree
+    /// Only what lies directly under it.
+    children
+    /// Only the entry itself.
+    own
+}
+
+/// What to do with an attribute ([Directory.change]).
+public enum Change {
+    /// Its values are these from now on; with none, it is gone.
+    set(String, [String])
+    /// The same with bytes, for photos.
+    setBytes(String, [[UInt8]])
+    /// These come to the ones it has.
+    add(String, [String])
+    /// These go; with none, all of them.
+    remove(String, [String])
+}
+
+const AD = "1.2.840.113556.1.4.800"
+/// The rule of Active Directory that looks through groups in groups.
+const IN_CHAIN = "1.2.840.113556.1.4.1941"
+const PAGED = "1.2.840.113556.1.4.319"
+const SET_PASSWORD = "1.3.6.1.4.1.4203.1.11.1"
+/// Active Directory gives no more than 1,000 entries at once.
+const PAGE = 500
+const USUAL = ["*", "memberOf", "entryUUID", "nsUniqueId"]
+
+struct Settings {
+    servers: [Address]
+    user: String
+    password: String
+    security: Security
+    roots: String
+    timeout: Double
+    people: Filter
+    signInBy: [String]
+    signInAs: String
+}
+
+/// What is known of the server after the first look.
+struct About {
+    base: String = ""
+    isAd: Bool = false
+}
+
+/// A directory. Its tasks can share it: each request takes one of its connections, which are opened as they are needed
+/// and made again when they broke.
+public class Directory {
+    let settings: Settings
+    let about: Mutex[About]
+    /// connections of the program's own account
+    let own: Pool
+    /// connections that people sign in over
+    let door: Pool
+
+    /// Where searches begin when nothing else is said: `dc=example,dc=com`.
+    public fun base() -> String = self.about.with { it.base }
+
+    /// Whether it is Active Directory, or Samba in its place.
+    public fun isActiveDirectory() -> Bool = self.about.with { it.isAd }
+
+    /// Closes the connections. They are opened again when something is asked.
+    public fun close() {
+        self.own.close()
+        self.door.close()
+    }
+
+    // ---------- signing in ----------
+
+    /// Checks a name and a password that somebody typed, and gives their entry.
+    ///
+    /// The name may be any of `signInBy`. `err(.denied(why))` when they may not come in: with `.wrong` nothing is said
+    /// about whether the name exists. When several people have the name, nobody is let in. Nothing in the name is taken
+    /// for a part of the search, and an empty password is never right.
+    public fun signIn(name: String, password: String) -> Result[Entry, LdapError] {
+        let s = self.settings
+        let who = name.trim()
+        if who.isEmpty || password.isEmpty || who.contains("\0") {
+            return err(.denied(.wrong))
+        }
+        if !s.signInAs.isEmpty {
+            let isDn = s.signInAs.contains("=")
+            let dn = s.signInAs.replace("?", if isDn { names.escapeName(who) } else { who })
+            return self.door.use({ true }) { l ->
+                l.bind(dn, password)?
+                let found = if isDn { self.gather(l, .has("objectClass"), dn, .own, USUAL, 1)? } else { self.gather(l, .any([.equals("userPrincipalName", dn), .equals("sAMAccountName", who)]), self.base(), .tree, USUAL, 2)? }
+                if found.count == 1 { ok(found[0]) } else { err(.missing("one entry of {dn}")) }
+            }
+        }
+        let f: Filter = .all([s.people, .any(s.signInBy.map { a -> Filter.equals(a, who) }.toList())])
+        let found = self.find(f, most: 2)?
+        if found.count != 1 || found[0].dn.isEmpty {
+            return err(.denied(.wrong))
+        }
+        self.door.use({ true }) { l -> l.bind(found[0].dn, password) }?
+        ok(found[0])
+    }
+
+    // ---------- finding ----------
+
+    /// The entries that fit, all of them: servers give them in portions, which are put together here.
+    ///
+    /// ```
+    /// let staff = dir.find(.all([.equals("objectClass", "person"), .startsWith("sn", typed)]), attributes: ["cn", "mail"])?
+    /// ```
+    ///
+    /// @param base where to begin, instead of [Directory.base].
+    /// @param within the whole tree under it, or only a part.
+    /// @param attributes which to bring; without, all that a person would want to see. `["*", "+"]` brings also those
+    ///   that the server keeps for itself, `["1.1"]` none.
+    /// @param most no more than so many.
+    public fun find(filter: Filter, base: String = "", within: Scope = .tree, attributes: [String] = [], most: Int = 0) -> Result[[Entry], LdapError] = self.own.use({ true }) { l -> self.gather(l, filter, if base.isEmpty { self.base() } else { base }, within, attributes, most) }
+
+    /// The same one by one, for directories that are too big to be held at once. `each` must not ask the directory for
+    /// something else when it was made with `connections: 1`.
+    public fun each(filter: Filter, base: String = "", within: Scope = .tree, attributes: [String] = [], each: (Entry) -> ()) -> Result[(), LdapError] {
+        var isBegun = false
+        self.own.use({ !isBegun }) { l ->
+            self.search(l, filter, if base.isEmpty { self.base() } else { base }, within, attributes, 0) { e ->
+                isBegun = true
+                each(e)
+            }
+        }
+    }
+
+    /// The entry with this name, nil when there is none.
+    public fun entry(dn: String, attributes: [String] = []) -> Result[Entry?, LdapError] {
+        when self.own.use({ true }) { l -> self.gather(l, .has("objectClass"), dn, .own, attributes, 1) } {
+            ok(xs) -> ok(xs.first())
+            err(.missing(_)) -> ok(nil)
+            err(e) -> err(e)
+        }
+    }
+
+    // ---------- groups ----------
+
+    /// The groups that an entry is in, also through other groups, and in Active Directory also its primary one
+    /// ("Domain Users"), which `memberOf` leaves out.
+    public fun groups(dn: String, attributes: [String] = ["cn", "description"]) -> Result[[Entry], LdapError] {
+        if self.isActiveDirectory() {
+            return self.adGroups(dn, attributes)
+        }
+        let uid = (self.entry(dn, attributes: ["uid"])? ?? return err(.missing(dn)))["uid"] ?? ""
+        var out: [Entry] = []
+        var seen: Set[String] = Set([dn.lowercased()])
+        var here = [dn]
+        while !here.isEmpty {
+            var next: [String] = []
+            var k = 0
+            while k < here.count {
+                var any: [Filter] = []
+                for d in here[k:(k + 50).min(here.count)] {
+                    any.append(.equals("member", d))
+                    any.append(.equals("uniqueMember", d))
+                }
+                if out.isEmpty && k == 0 && !uid.isEmpty {
+                    any.append(.equals("memberUid", uid))
+                }
+                for g in self.find(.any(any), attributes: attributes)? {
+                    if !seen.contains(g.dn.lowercased()) {
+                        seen.insert(g.dn.lowercased())
+                        next.append(g.dn)
+                        out.append(g)
+                    }
+                }
+                k += 50
+            }
+            here = next
+        }
+        ok(out)
+    }
+
+    fun adGroups(dn: String, attributes: [String]) -> Result[[Entry], LdapError] {
+        let e = self.entry(dn, attributes: ["objectSid", "primaryGroupID"])? ?? return err(.missing(dn))
+        var any: [Filter] = [.rule("member", IN_CHAIN, e.dn)]
+        let sid = e.bytes("objectSid") ?? []
+        if let rid = (e["primaryGroupID"] ?? "").parseInt().ok() {
+            if sid.count >= 12 {
+                var g = sid[:sid.count - 4].toList()
+                for i in 0..<4 {
+                    g.append(UInt8(rid >> 8 * i & 255))
+                }
+                any.append(.equalsBytes("objectSid", g))
+                if let some(p) = (self.find(.equalsBytes("objectSid", g), attributes: ["1.1"], most: 1)?).first() {
+                    any.append(.rule("member", IN_CHAIN, p.dn))
+                }
+            }
+        }
+        self.find(.any(any), attributes: attributes)
+    }
+
+    /// Whether an entry is in a group, directly or through others.
+    public fun isIn(dn: String, group: String) -> Result[Bool, LdapError] = ok((self.groups(dn, attributes: ["1.1"])?).any { names.isSame(it.dn, group) })
+
+    // ---------- changing ----------
+
+    /// Makes an entry: `dir.add(dn, ["objectClass": ["inetOrgPerson"], "cn": ["Ann"], "sn": ["Smith"]])`.
+    public fun add(dn: String, values: [String: [String]]) -> Result[(), LdapError] {
+        var attrs: [[UInt8]] = []
+        for k in values.keys().toList().sorted() {
+            let vs = values.get(k) ?? []
+            if !vs.isEmpty {
+                attrs.append(attribute(k, vs.map { it.bytes() }.toList())?)
+            }
+        }
+        self.write("adding", dn, ber.seq([ber.octets(dn), ber.seq(attrs)], 0x68))
+    }
+
+    /// Changes attributes, all of them or none: `dir.change(dn, [.set("mail", ["ann@example.com"])])`. To put somebody
+    /// into a group, `[.add("member", [person.dn])]` on the group.
+    public fun change(dn: String, changes: [Change]) -> Result[(), LdapError] {
+        var ops: [[UInt8]] = []
+        for c in changes {
+            let (op, a) = when c {
+                .add(n, vs) -> (0, attribute(n, vs.map { it.bytes() }.toList())?)
+                .remove(n, vs) -> (1, attribute(n, vs.map { it.bytes() }.toList())?)
+                .set(n, vs) -> (2, attribute(n, vs.map { it.bytes() }.toList())?)
+                .setBytes(n, vs) -> (2, attribute(n, vs)?)
+            }
+            ops.append(ber.seq([ber.whole(op, 10), a]))
+        }
+        if ops.isEmpty {
+            return ok(())
+        }
+        self.write("changing", dn, ber.seq([ber.octets(dn), ber.seq(ops)], 0x66))
+    }
+
+    /// Renames an entry, or moves it with all that lies under it.
+    public fun move(dn: String, to: String) -> Result[(), LdapError] {
+        let (own, parent) = names.cut(to)
+        let (_, old) = names.cut(dn)
+        var parts = [ber.octets(dn), ber.octets(own), ber.flag(true)]
+        if !names.isSame(old, parent) {
+            parts.append(ber.octets(parent, 0x80))
+        }
+        self.write("moving", dn, ber.seq(parts, 0x6c))
+    }
+
+    /// Removes an entry. One with others under it stays, and that is an error.
+    public fun remove(dn: String) -> Result[(), LdapError] = self.write("removing", dn, ber.octets(dn, 0x4a))
+
+    /// Gives somebody a new password. With `old` it is changed as by themselves, so that the rules of the server for
+    /// new passwords hold; without, it is set by the program's account, which needs the right to do so.
+    public fun setPassword(dn: String, new: String, old: String = "") -> Result[(), LdapError] {
+        if new.isEmpty {
+            return err(.invalid("an empty password"))
+        }
+        if self.isActiveDirectory() {
+            let ops = if old.isEmpty {
+                [ber.seq([ber.whole(2, 10), attribute("unicodePwd", [quoted(new)])?])]
+            } else {
+                [ber.seq([ber.whole(1, 10), attribute("unicodePwd", [quoted(old)])?]), ber.seq([ber.whole(0, 10), attribute("unicodePwd", [quoted(new)])?])]
+            }
+            return self.write("setting the password of", dn, ber.seq([ber.octets(dn), ber.seq(ops)], 0x66))
+        }
+        var v = [ber.octets(dn, 0x80)]
+        if !old.isEmpty {
+            v.append(ber.octets(old, 0x81))
+        }
+        v.append(ber.octets(new, 0x82))
+        let op = ber.seq([ber.octets(SET_PASSWORD, 0x80), ber.tlv(0x81, ber.seq(v))], 0x77)
+        if old.isEmpty {
+            return self.write("setting the password of", dn, op)
+        }
+        let o = self.door.use({ false }) { l ->
+            // (who must change the password may do just that)
+            when l.bind(dn, old) {
+                ok(_) | err(.denied(.mustChange)) -> l.ask(op)
+                err(e) -> err(e)
+            }
+        }?
+        if o.code == 0 { ok(()) } else { err(failed("setting the password of", dn, o)) }
+    }
+
+    fun write(what: String, dn: String, op: [UInt8]) -> Result[(), LdapError] {
+        // (not twice: when the connection breaks, nobody knows whether it was done)
+        let o = self.own.use({ false }) { l -> l.ask(op) }?
+        if o.code == 0 { ok(()) } else { err(failed(what, dn, o)) }
+    }
+
+    // ---------- the search itself ----------
+
+    fun gather(l: Link, f: Filter, base: String, within: Scope, attributes: [String], most: Int) -> Result[[Entry], LdapError] {
+        var out: [Entry] = []
+        self.search(l, f, base, within, attributes, most) { e -> out.append(e) }?
+        ok(out)
+    }
+
+    fun search(l: Link, f: Filter, base: String, within: Scope, attributes: [String], most: Int, each: (Entry) -> ()) -> Result[(), LdapError] {
+        let want = if attributes.isEmpty { USUAL } else { attributes }
+        var cookie: [UInt8] = []
+        var got = 0
+        loop {
+            let size = if most > 0 { PAGE.min(most - got) } else { PAGE }
+            let page = ber.seq([ber.octets(PAGED), ber.tlv(4, ber.seq([ber.whole(size), ber.tlv(4, cookie)]))])
+            let id = l.send(request(f, base, within, want, most), if within == .own { [] } else { [page] })?
+            var here: [Entry] = []
+            let o = loop {
+                let m = l.next(id)?
+                if m.op.tag == 0x64 {
+                    here.append(read(l, m)?)
+                } else if m.op.tag == 0x65 {
+                    break l.outcome(m)?
+                } else if m.op.tag != 0x73 {
+                    return err(l.nonsense("an answer to something else"))
+                }
+            }
+            for e in here {
+                if most > 0 && got >= most {
+                    break
+                }
+                each(whole(l, e)?)
+                got += 1
+            }
+            cookie = cookieOf(o)
+            let isFull = most > 0 && got >= most
+            if o.code != 0 && !(o.code == 4 && isFull) {
+                return err(failed("searching", base, o))
+            }
+            if cookie.isEmpty {
+                return ok(())
+            }
+            if isFull {
+                // tells the server that nobody will come for the rest
+                let end = ber.seq([ber.octets(PAGED), ber.tlv(4, ber.seq([ber.whole(0), ber.tlv(4, cookie)]))])
+                let id = l.send(request(f, base, within, want, most), [end])?
+                while (l.next(id)?).op.tag != 0x65 {}
+                return ok(())
+            }
+        }
+    }
+}
+
+fun request(f: Filter, base: String, within: Scope, attributes: [String], most: Int) -> [UInt8] {
+    let s = when within {
+        .own -> 0
+        .children -> 1
+        .tree -> 2
+    }
+    ber.seq([ber.octets(base), ber.whole(s, 10), ber.whole(0, 10), ber.whole(most), ber.whole(0), ber.flag(false), f.encode(), ber.seq(attributes.map { ber.octets(it) }.toList())], 0x63)
+}
+
+fun read(l: Link, m: Message) -> Result[Entry, LdapError] {
+    let bad = "an entry that cannot be read"
+    let xs = ber.inside(l.buf, m.op) ?? []
+    if xs.count < 2 {
+        return err(l.nonsense(bad))
+    }
+    var e = Entry(dn: ber.text(l.buf, xs[0]))
+    for a in ber.inside(l.buf, xs[1]) ?? return err(l.nonsense(bad)) {
+        let nv = ber.inside(l.buf, a) ?? []
+        if nv.count < 2 {
+            return err(l.nonsense(bad))
+        }
+        var vs: [[UInt8]] = []
+        for v in ber.inside(l.buf, nv[1]) ?? return err(l.nonsense(bad)) {
+            vs.append(ber.bytes(l.buf, v))
+        }
+        e.values.append((ber.text(l.buf, nv[0]), vs))
+    }
+    ok(e)
+}
+
+/// `member;range=0-1499`: the name, the place of the first value, and the one after the last, -1 when that was all.
+fun ranged(name: String) -> (String, Int, Int)? {
+    let (own, r) = name.splitOnce(";range=")?
+    let (first, last) = r.splitOnce("-")?
+    some((own, first.parseInt().ok()?, if last == "*" { -1 } else { last.parseInt().ok()? + 1 }))
+}
+
+/// Active Directory gives only the first 1,500 members of a group. This fetches the others.
+fun whole(l: Link, e: Entry) -> Result[Entry, LdapError] {
+    if !e.values.any { (k, _) -> k.contains(";range=") } {
+        return ok(e)
+    }
+    var out = Entry(dn: e.dn)
+    for (k, v) in e.values {
+        // (next to the portion there is an empty one with the plain name)
+        if ranged(k) == nil && (!v.isEmpty || !e.values.any { (o, _) -> o.startsWith("{k};range=") }) {
+            out.values.append((k, v))
+        }
+        let (own, _, start) = ranged(k) ?? continue
+        var all = v
+        var next = start
+        while next >= 0 {
+            let id = l.send(request(.has("objectClass"), e.dn, .own, ["{own};range={next}-*"], 0))?
+            var more = -1
+            loop {
+                let m = l.next(id)?
+                if m.op.tag == 0x64 {
+                    for (n, vs) in (read(l, m)?).values {
+                        if let (_, first, after) = ranged(n) {
+                            if first != next || after >= 0 && after <= next {
+                                return err(l.nonsense("the wrong part of {own} of {e.dn}"))
+                            }
+                            all.addAll(vs)
+                            more = after
+                        }
+                    }
+                } else if m.op.tag == 0x65 {
+                    let o = l.outcome(m)?
+                    if o.code != 0 {
+                        return err(failed("reading the rest of {own} of", e.dn, o))
+                    }
+                    break
+                }
+            }
+            next = more
+        }
+        out.values.append((own, all))
+    }
+    ok(out)
+}
+
+fun cookieOf(o: Outcome) -> [UInt8] {
+    for (oid, v) in o.controls {
+        if oid == PAGED {
+            var at = 0
+            let xs = ber.inside(v, ber.element(v, &at, v.count) ?? return []) ?? []
+            return if xs.count > 1 { ber.bytes(v, xs[1]) } else { [] }
+        }
+    }
+    []
+}
+
+fun attribute(name: String, values: [[UInt8]]) -> Result[[UInt8], LdapError] {
+    if !isName(name, false) {
+        return err(.invalid("\"{name}\" is no name of an attribute"))
+    }
+    ok(ber.seq([ber.octets(name), ber.seq(values.map { ber.tlv(4, it) }.toList(), 0x31)]))
+}
+
+/// The password as Active Directory wants it: in quotes, in UTF-16.
+fun quoted(p: String) -> [UInt8] {
+    var out: [UInt8] = []
+    for c in "\"{p}\"".chars() {
+        let n = Int(c)
+        for u in if n < 0x10000 { [n] } else { [0xd800 + (n - 0x10000 >> 10), 0xdc00 + (n - 0x10000 & 1023)] } {
+            out.append(UInt8(u & 255))
+            out.append(UInt8(u >> 8))
+        }
+    }
+    out
+}
+
+fun failed(what: String, dn: String, o: Outcome) -> LdapError = when o.code {
+    32 -> .missing(if o.dn.isEmpty { dn } else { "{dn} (there is {o.dn})" })
+    68 -> .exists(dn)
+    50 -> .forbidden("{what} {dn}{if o.words.isEmpty { "" } else { ": {o.words}" }}")
+    10 -> .refused("{what} {dn}", 10, "this is held by another server: {o.referral}")
+    else -> .refused("{what} {dn}", o.code, o.words)
+}
+
+/// Connects to a directory and looks what it is.
+///
+/// @param server `ldaps://dc1.example.com`, or `ldap://…`, which is then encrypted with STARTTLS. Several with commas
+///   between them: the next one is taken when one cannot be reached.
+/// @param user the program's own account, which looks people up: its name in the directory
+///   (`cn=app,ou=services,dc=example,dc=com`), in Active Directory also `app@example.com`. Empty: a guest.
+/// @param base where searches begin; empty: what the server says.
+/// @param roots a PEM file with the certificates to trust instead of those of the system, for a company's own.
+/// @param people who may sign in at all, for example `.equals("memberOf", "cn=staff,ou=groups,dc=example,dc=com")`.
+/// @param signInBy the attributes that the name at [Directory.signIn] is looked for in.
+/// @param signInAs without an account for the program: how the name that somebody typed becomes the one the server
+///   wants, `uid=?,ou=people,dc=example,dc=com` or `?@example.com`.
+/// @param timeout how long an answer may take, in seconds.
+/// @param connections no more than so many at once, and as many for signing in.
+public fun connect(server: String, user: String = "", password: String = "", base: String = "", security: Security = .auto, roots: String = "",
+    people: Filter = .has("objectClass"), signInBy: [String] = ["uid", "sAMAccountName", "userPrincipalName", "mail"], signInAs: String = "", timeout: Double = 10.0, connections: Int = 4) -> Result[Directory, LdapError] {
+    if !user.isEmpty && password.isEmpty {
+        return err(.invalid("no password for {user}: a server would take it for a guest"))
+    }
+    if connections < 1 {
+        return err(.invalid("{connections} connections"))
+    }
+    for a in signInBy {
+        if !isName(a, false) {
+            return err(.invalid("\"{a}\" is no name of an attribute"))
+        }
+    }
+    var servers: [Address] = []
+    for s in server.split(",") {
+        servers.append(address(s.trim())?)
+    }
+    let s = Settings(servers: servers, user: user, password: password, security: security, roots: roots, timeout: timeout, people: people, signInBy: signInBy, signInAs: signInAs)
+    // the server that answered last, so that a dead one costs its time only once
+    let good = Atomic(0)
+    let d = Directory(settings: s, about: Mutex(About()), own: pool(connections, { begin(s, good, true) }), door: pool(connections, { begin(s, good, false) }))
+    d.look(base)?
+    ok(d)
+}
+
+extension Directory {
+    fun look(base: String) -> Result[(), LdapError] {
+        let root = (self.entry("", attributes: ["defaultNamingContext", "namingContexts", "supportedCapabilities"])?) ?? Entry(dn: "")
+        let own = root["defaultNamingContext"] ?? root.all("namingContexts").find { !it.isEmpty } ?? ""
+        self.about.with { inout a ->
+            a.isAd = root.all("supportedCapabilities").contains(AD)
+            a.base = if base.isEmpty { own } else { base }
+        }
+        ok(())
+    }
+}
+
+fun address(s: String) -> Result[Address, LdapError] {
+    let (kind, rest) = s.splitOnce("://") ?? return err(.invalid("\"{s}\" is not a server: ldaps://name or ldap://name"))
+    let isTls = kind.lowercased() == "ldaps"
+    if !isTls && kind.lowercased() != "ldap" {
+        return err(.invalid("\"{s}\": only ldaps:// and ldap://"))
+    }
+    let spot = if rest.endsWith("/") { rest[:rest.count - 1] } else { rest }
+    let usual = if isTls { "636" } else { "389" }
+    var host = spot
+    var port = usual
+    if spot.startsWith("[") {
+        let (h, p) = spot[1:].splitOnce("]") ?? (spot, "")
+        host = h
+        port = if p.isEmpty { usual } else { p.replace(":", "") }
+    } else if let (h, p) = spot.splitOnce(":") {
+        host = h
+        port = p
+    }
+    let n = port.parseInt().ok() ?? 0
+    if host.isEmpty || host.contains("/") || n < 1 || n > 65535 {
+        return err(.invalid("\"{s}\" is not a server and a port"))
+    }
+    ok(Address(host: host, port: n, isTls: isTls))
+}
+
+/// A connection to the first server that can be reached, for the program's account (`isOwn`) or for somebody to sign in.
+fun begin(s: Settings, good: Atomic[Int], isOwn: Bool) -> Result[Link, LdapError] {
+    let first = good.load()
+    var last: LdapError = .connect("no server")
+    for k in 0..<s.servers.count {
+        let i = (first + k) % s.servers.count
+        let a = s.servers[i]
+        let r = link.open(a, s.security == .unencrypted || link.isHere(a.host), s.roots, s.timeout)
+        when r {
+            ok(l) -> {
+                good.store(i)
+                if isOwn && !s.user.isEmpty {
+                    if let err(e) = l.bind(s.user, s.password) {
+                        l.close()
+                        return err(e)
+                    }
+                }
+                return ok(l)
+            }
+            err(e) -> { last = e }
+        }
+    }
+    err(last)
+}
