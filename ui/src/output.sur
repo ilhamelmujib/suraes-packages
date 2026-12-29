@@ -9,12 +9,18 @@
 //! that plays goes (headphones pulled out), the system stops the engine: the next `write` or
 //! `position` starts it again on the device that is there, from the sample it had come to.
 //!
-//! Not yet on Android, Linux, Windows and the web: there `error` says so, and samples are dropped.
+//! On Android an `AudioTrack` takes about a second of samples ahead, and changes the speed itself. What is written beyond
+//! that goes to it when the app writes or asks (`position`, `waiting`), so ask a few times a second. Its position leaves
+//! out the way from the mixer to the speaker, some hundredths of a second (more through Bluetooth).
+//!
+//! Not yet on Linux, Windows and the web: there `error` says so, and samples are dropped.
 //!
 //! With `device.recordOnly()` (tests) each call is only noted, and `fakeHeard` says how much has
 //! been heard.
+import android
 import device
 import host
+import jni
 import objc as oc
 import photo.{floatBits}
 import std.unsafe as mem
@@ -52,6 +58,11 @@ public class SoundOutput {
     format: Int = 0
     /// the frame that is the node's sample 0
     base: Int = 0
+    /// Android (`node` is the AudioTrack): the frames it was given, how many it holds, and where it stood when it last
+    /// had nothing to play
+    fed: Int = 0
+    room: Int = 0
+    mark: Int = 0
     fake: Int = 0
 
     /// Plays `samples` after what waits already. With two channels they are left and right in turn;
@@ -398,30 +409,246 @@ unsafe fun platformClose(o: SoundOutput) {
     oc.call0(p, "release")
 }
 
+// ------------------------------------------------------------------ Android
+
+/// Milliseconds a track is given ahead; the rest waits here, and goes to it as it plays.
+const TRACK_MS = 1000
+
+/// Runs `f` with the Java side ready and its references freed after it; false when the app is not running.
+@cfg("android")
+unsafe fun java(f: () -> ()) -> Bool {
+    let a = android.activity()
+    if a == 0 {
+        return false
+    }
+    jni.setEnv(host.word(a, 2))
+    jni.pushFrame()
+    f()
+    let _ = jni.failed()
+    jni.popFrame()
+    true
+}
+
+@cfg("android")
+unsafe fun trackMethod(name: String, sig: String) -> Int = jni.method(jni.findClass("android/media/AudioTrack"), name, sig)
+
+/// Calls a method of the track that takes nothing or one number; what it answers does not matter.
+@cfg("android")
+unsafe fun tell(o: SoundOutput, name: String, sig: String = "()V", args: [Int] = []) {
+    if o.node == 0 {
+        return
+    }
+    jni.callVoid(o.node, trackMethod(name, sig), args)
+    let _ = jni.failed()
+}
+
+/// Makes the track: 16-bit samples, played as media, no louder or quieter than other sound.
+@cfg("android")
+unsafe fun openTrack(o: SoundOutput) {
+    // AudioFormat.CHANNEL_OUT_MONO or _STEREO, and ENCODING_PCM_16BIT
+    let mask = if o.channels == 1 { 4 } else { 12 }
+    let c = jni.findClass("android/media/AudioTrack")
+    let least = jni.callStaticInt(c, jni.staticMethod(c, "getMinBufferSize", "(III)I"), [o.rate, mask, 2])
+    o.room = (o.rate * TRACK_MS / 1000).max(least / (2 * o.channels))
+    // AudioManager.STREAM_MUSIC, and AudioTrack.MODE_STREAM
+    let t = jni.newObject(c, jni.method(c, "<init>", "(IIIIII)V"), [3, o.rate, mask, 2, o.room * 2 * o.channels, 1])
+    // (STATE_INITIALIZED)
+    if t == 0 || jni.failed() || jni.callInt(t, jni.method(c, "getState", "()I"), []) != 1 {
+        o.error = "no sound output"
+        return
+    }
+    o.node = jni.globalRef(t)
+    o.base = o.heard
+    o.fed = o.heard
+    o.mark = 0
+}
+
+@cfg("android")
+unsafe fun platformOpen(o: SoundOutput) {
+    if !java({ unsafe { openTrack(o) } }) {
+        o.error = "the app is not running"
+    }
+}
+
+/// How many frames the track has played since it was made or emptied.
+@cfg("android")
+unsafe fun head(o: SoundOutput) -> Int = if o.node == 0 { 0 } else { jni.callInt(o.node, trackMethod("getPlaybackHeadPosition", "()I"), []) & 0xffffffff }
+
+/// How much the track holds before it begins, and at most.
+@cfg("android")
+unsafe fun setSize(o: SoundOutput, frames: Int) {
+    let _ = jni.callInt(o.node, trackMethod("setBufferSizeInFrames", "(I)I"), [frames])
+    let _ = jni.failed()
+}
+
+/// Gives the track what it has room for.
+@cfg("android")
+unsafe fun feed(o: SoundOutput) {
+    if o.node == 0 {
+        return
+    }
+    let at = head(o)
+    // a track begins only when it is full: until it has, it is full with what there is
+    let begun = at > o.mark
+    setSize(o, o.room)
+    for c in o.chunks {
+        let end = c.at + c.samples.count / o.channels
+        if end <= o.fed {
+            continue
+        }
+        let n = (end - o.fed).min(o.room - (o.fed - o.base - at))
+        if n <= 0 {
+            break
+        }
+        let from = (o.fed - c.at) * o.channels
+        var b: [UInt8] = []
+        for x in c.samples[from:from + n * o.channels] {
+            let v = Int(x.max(-1.0).min(1.0) * 32767.0)
+            b.append(UInt8(v & 255))
+            b.append(UInt8((v >> 8) & 255))
+        }
+        // (WRITE_NON_BLOCKING)
+        let took = jni.callInt(o.node, trackMethod("write", "([BIII)I"), [jni.byteArray(b), 0, b.count, 1])
+        if jni.failed() || took < 0 {
+            // the sound service was started again: a new track goes on where this one was
+            release(o)
+            openTrack(o)
+            if o.error == "" {
+                levels(o)
+                if o.playing { tell(o, "play") }
+            }
+            return
+        }
+        o.fed += took / (2 * o.channels)
+        if took < b.count {
+            break
+        }
+    }
+    let waits = o.fed - o.base - at
+    if !begun && waits > 0 {
+        setSize(o, waits)
+    }
+}
+
+@cfg("android")
+unsafe fun platformWrite(o: SoundOutput, c: Chunk, skip: Int) {
+    let _ = java({ unsafe { feed(o) } })
+}
+
+@cfg("android")
+unsafe fun platformPlay(o: SoundOutput) {
+    let _ = java({
+        unsafe {
+            o.mark = head(o)
+            feed(o)
+            tell(o, "play")
+        }
+    })
+}
+
+@cfg("android")
+unsafe fun platformPause(o: SoundOutput) {
+    let _ = java({ unsafe { tell(o, "pause") } })
+}
+
+@cfg("android")
+unsafe fun platformClear(o: SoundOutput) {
+    let _ = java({
+        unsafe {
+            // (only a track that stands still can be emptied)
+            tell(o, "pause")
+            tell(o, "flush")
+            o.base = 0
+            o.fed = 0
+            o.mark = 0
+            if o.playing { tell(o, "play") }
+        }
+    })
+}
+
+@cfg("android")
+unsafe fun levels(o: SoundOutput) {
+    let _ = jni.callInt(o.node, trackMethod("setVolume", "(F)I"), [floatBits(o.volume)])
+    let _ = jni.failed()
+    let pc = jni.findClass("android/media/PlaybackParams")
+    let p = jni.newObject(pc, jni.method(pc, "<init>", "()V"), [])
+    let _ = jni.callObject(p, jni.method(pc, "setSpeed", "(F)Landroid/media/PlaybackParams;"), [floatBits(o.speed)])
+    let _ = jni.callObject(p, jni.method(pc, "setPitch", "(F)Landroid/media/PlaybackParams;"), [floatBits(1.0)])
+    if !jni.failed() {
+        tell(o, "setPlaybackParams", "(Landroid/media/PlaybackParams;)V", [p])
+    }
+}
+
+@cfg("android")
+unsafe fun platformLevels(o: SoundOutput) {
+    let _ = java({ unsafe { levels(o) } })
+}
+
+/// The frame that is heard now. Asking also hands on what waits.
+@cfg("android")
+unsafe fun platformHeard(o: SoundOutput) -> Int {
+    var now = o.heard
+    let _ = java({
+        unsafe {
+            let at = head(o)
+            now = o.base + at
+            if now >= o.fed {
+                // it has played all it had, and begins anew with what comes next
+                o.mark = at
+            }
+            o.heard = now.max(o.heard).min(o.written)
+            feed(o)
+        }
+    })
+    now
+}
+
+@cfg("android")
+unsafe fun release(o: SoundOutput) {
+    if o.node != 0 {
+        tell(o, "release")
+        jni.dropGlobal(o.node)
+        o.node = 0
+    }
+}
+
+@cfg("android")
+unsafe fun platformClose(o: SoundOutput) {
+    let _ = java({ unsafe { release(o) } })
+}
+
 // ------------------------------------------------------------------ elsewhere
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformOpen(o: SoundOutput) {
     o.error = "no sound output on this system yet"
 }
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformWrite(o: SoundOutput, c: Chunk, skip: Int) {}
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformPlay(o: SoundOutput) {}
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformPause(o: SoundOutput) {}
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformClear(o: SoundOutput) {}
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformLevels(o: SoundOutput) {}
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformHeard(o: SoundOutput) -> Int = 0
 
 @cfg("!macos")
+@cfg("!android")
 unsafe fun platformClose(o: SoundOutput) {}
