@@ -23,9 +23,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### cache
 
-- **Ahead:** Ahead of moka in every row and of otter (Go) in all but the many-task rows; 1,000,000 entries in 58 MB (quick_cache 61, otter 138); hit ratio level with quick_cache.
-- **Behind:** One task: quick_cache (Rust) is still ahead, by about a fifth on a trace of 100,000 entries and by half on writes only. Eight tasks reading: otter, whose reads take no lock.
-- **Measured:** Suraes 0.6; one task again on 2026-12-29 with the unreleased write path, on a busy machine.
+- **Ahead:** Ahead of moka in every row and of otter (Go) in all but the many-task rows; 1,000,000 entries in 58 MB (quick_cache 61, otter 138); hit ratio level with quick_cache. One task: writes take 0.6 of the cycles of quick_cache (Rust), reads slightly less than it.
+- **Behind:** A trace of 100,000 entries is a tie with quick_cache. Eight tasks reading: otter, whose reads take no lock.
+- **Measured:** Suraes 0.6; one task again on 2026-12-29 with the unreleased table, on a busy machine.
 
 ### clickhouse
 
@@ -71,9 +71,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### markdown
 
-- **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer).
-- **Behind:** pulldown-cmark (Rust) needs about half the cycles (1.7 to 2.2 times fewer).
-- **Measured:** 2026-12-29, least cycles of 3 alternating runs.
+- **Ahead:** Ahead of comrak and goldmark in every row of the official run, with the same bytes as comrak (GitHub's renderer). A page full of inline marks takes 0.97 of the cycles of pulldown-cmark (Rust), the fastest one we know.
+- **Behind:** pulldown-cmark on long documents (1.06 times its cycles) and on small ones (1.2 times).
+- **Measured:** official run; pulldown-cmark on 2026-12-29, least cycles of alternating runs on a busy machine.
 
 ### mcp
 
@@ -119,9 +119,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### otel
 
-- **Ahead:** A counter that 8 threads add to at once: 0.59 s for 8 million adds with 3 attributes, Rust 1.38, Go 3.5 (each lane has cells of its own). A span that is not sampled (39.6 ns, Rust 40.8, Go 125); bytes per exported span; memory of an export (98 MB, Rust 215).
-- **Behind:** Sampled spans (587 ns, Rust 104.5, in that run; since 2026-12-29 about 1.8 times Rust's cycles: each attribute's value is an object of its own), counters and histograms with attributes on one thread (about 1.4 to 1.6 times Rust's cycles); a counter without attributes is level.
-- **Measured:** OpenTelemetry Go 1.48 and Rust 0.33, medians of 5; counters and histograms again on 2026-12-29, on a busy machine.
+- **Ahead:** A counter that 8 threads add to at once takes 0.2 of Rust's cycles (each lane has cells of its own), one with attributes 0.7, a histogram 0.8, a counter without attributes 0.8, a span that is not sampled 0.5; sampled spans from 8 threads 0.5 to 0.9. Memory of an export: 108 MB, Rust 194.
+- **Behind:** Sampled spans on one thread: about twice Rust's cycles (five blocks of memory for a span with three attributes, freed on another thread). Exporting is a tie.
+- **Measured:** OpenTelemetry Go 1.48 and Rust 0.33, medians of 5; against Rust again on 2026-12-29 with the compiler of that day, cycles on a busy machine.
 
 ### pgvector
 
