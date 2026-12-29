@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Messages of a stream that wait to be sent share a DATA frame, up to its largest size, in place of
+  one frame each. The peer has much less to do: a stream of 2,000,000 small messages reaches a
+  grpc-go client in about 0.4 of the time.
+- A message is encoded straight behind the head of its frame: one buffer and one copy less.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 
 ## 0.2.2

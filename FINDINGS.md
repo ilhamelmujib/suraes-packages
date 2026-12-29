@@ -35,9 +35,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### grpc
 
-- **Ahead:** Unary client (134,891 calls/s, grpc-go 126,976, tonic 42,417) and client streams (2.18M messages/s, grpc-go 1.32M); a server with the least CPU per call and a third of the memory.
-- **Behind:** Server streams: tonic 2.35M messages/s, Suraes 1.47M.
-- **Measured:** ghz and own clients, a loaded machine.
+- **Ahead:** Unary client (134,891 calls/s, grpc-go 126,976, tonic 42,417) and client streams (2.18M messages/s, grpc-go 1.32M); a server with the least CPU per call and a third of the memory. Server streams: 2,000,000 messages in 0.51 s with 0.28 s of CPU, tonic 0.55 and 0.32: messages that wait share one DATA frame.
+- **Behind:** A server on one CPU ties tonic in calls per second.
+- **Measured:** ghz and own clients, a loaded machine; server streams again on 2026-12-29, least of 4 alternating runs on a busy machine.
 
 ### hf
 

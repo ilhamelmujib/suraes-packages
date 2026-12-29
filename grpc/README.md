@@ -91,7 +91,7 @@ Median of three runs of every workload in [bench/](bench/), Apple M5, macOS, loo
 | tonic, every core | 69,924 | 6.4 ms | 28.6 ms | 16.7 MB |
 | grpc-go, every core | 70,313 | 6.7 ms | 25.1 ms | 39.7 MB |
 
-Client, 300,000 unary calls from 100 tasks over one connection to a grpc-go server: Suraes 134,891 calls/s (18 MB), grpc-go 126,976 (35 MB), tonic 42,417. Receiving 2,000,000 streamed replies: Suraes 2,176,446 msgs/s in 6 MB, grpc-go 1,318,697 in 24 MB (tonic's client is turned away by grpc-go there). Server streaming is not ahead of tonic in these runs.
+Client, 300,000 unary calls from 100 tasks over one connection to a grpc-go server: Suraes 134,891 calls/s (18 MB), grpc-go 126,976 (35 MB), tonic 42,417. Receiving 2,000,000 streamed replies: Suraes 2,176,446 msgs/s in 6 MB, grpc-go 1,318,697 in 24 MB (tonic's client is turned away by grpc-go there). In these runs tonic was ahead in server streaming. Since then messages that wait share a frame: on a busy machine (2026-12-29, least of 4 alternating runs) the same 2,000,000 messages take 0.51 s from Suraes and 0.55 s from tonic, with 0.28 and 0.32 s of the server's CPU time.
 <!-- bench:end -->
 
 ## What it does
