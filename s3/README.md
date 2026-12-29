@@ -82,6 +82,15 @@ memory, on a busy machine) the same 100 MB take 21.7 ms here in 6 MB of memory a
 the Rust SDK in 202 MB: this package writes the parts as they arrive, the Rust program keeps each
 in memory until it is whole.
 
+The `PUT` rows are limited by MinIO syncing each object to
+disk, so every client is within a few percent of the others and the differences are noise
+(the order changed between runs); the CPU rows show what each client spends to get there.
+`GET`, start-up, CPU and memory were ahead of the others in every run we made; the 100 MB
+upload and the listing are level with the Rust SDK (ahead in some runs, a few percent
+behind in others) and ahead of the Go clients. The other clients were given the settings that help
+them most (a larger idle-connection pool, no extra checksums, the same parts and
+concurrency); the Suraes client sends `UNSIGNED-PAYLOAD`, as every client does over TLS.
+
 Not measured: boto3 (not installed on the test machine), AWS S3 itself (the numbers come from
 a local MinIO, so they say how much each client costs, not how fast a network is), and TLS
 (the TLS handshake and record layer are `std.tls`'s, not this package's).
