@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `shapeText(systemText(), "Hello", 24.0)` gives a text as shapes: where each glyph stands, not rounded, and its outline; `shapedCarets` where a
+  caret goes. For a program that draws text by itself, such as a design tool, or one that writes SVG or PDF.
+- **Fixed:** a `Drawing` with `onCanvas` that has the keyboard no longer has the window painted twice a second.
 - `pastedPicture()` gives the picture on the clipboard as a PNG file (on a Mac), and Command-V with a picture and no text reaches
   `CodeBuffer.onKey` and `FieldRef.onKey` as "cmd+v".
 - **Fixed:** Escape reaches a `KeyShortcut` at once when the field that had the keyboard is not on the screen any more; it took two presses.
