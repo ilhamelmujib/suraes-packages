@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Reading a key set (JWKS) takes about a third of the cycles it did: the document is scanned once
-  and the keys are read where they stand in it, without a tree of JSON values.
+  and the keys are read where they stand in it, without a tree of JSON values. The check that an
+  EC key is a point of its curve takes about half the cycles.
 - Verifying a token takes fewer cycles: the scan of the claims works on local variables, 8
   bytes of a text at a time, and no list of names is made for each token.
 - An RSA key whose exponent is empty is refused as an invalid key (it stopped the program, so

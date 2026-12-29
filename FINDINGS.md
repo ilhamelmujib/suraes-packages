@@ -60,7 +60,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 ### jwt
 
 - **Ahead:** ES256 verify in half the cycles of Rust and Go, ES256 sign 1.4 times ahead of Rust, HS256 sign 1.2 times.
-- **Behind:** HS256 verify and RS256 are level with Rust; key sets take 1.35 times Rust's cycles; RS256 signing is behind OpenSSL (Node, Python).
+- **Behind:** HS256 verify, RS256 and key sets are level with Rust (a key set of 6 keys: 13,700 cycles, Rust 13,800 without checking the EC points, which this package does; with the compiler after 2026-12-29); RS256 signing is behind OpenSSL (Node, Python).
 - **Measured:** 2026-12-29, least cycles of 2 to 3 alternating runs on a loaded machine; not the official run.
 
 ### kafka
