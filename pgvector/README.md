@@ -153,3 +153,8 @@ words, product names and codes that embeddings blur. Run both and merge their id
 `suraes test` runs the codec tests on their own. With `PG_URL` set to a database where
 pgvector can be created, it also runs the tests against that server (they make and drop
 tables of their own).
+
+## Trademarks
+
+This is an independent client for [pgvector](https://github.com/pgvector/pgvector), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the pgvector project. Postgres, PostgreSQL and the Slonik Logo are trademarks or registered trademarks of the PostgreSQL Community Association of Canada.

@@ -131,3 +131,8 @@ After a broken connection, a live query begins again by itself. SurrealDB does n
 - An encrypted connection, with a certificate of our own.
 
 **Not tried:** SurrealDB Cloud, and a cluster of several servers.
+
+## Trademarks
+
+This is an independent client for [SurrealDB](https://surrealdb.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by SurrealDB Ltd. SurrealDB is a trademark of SurrealDB Ltd.

@@ -144,3 +144,8 @@ The tests run against a server of our own. It holds tables in memory, and refuse
 of the API 2026-12-01. The signature was checked with the example of Notion's guide. **It was not tried with a real Notion account yet.**
 
 Files cannot be sent yet.
+
+## Trademarks
+
+This is an independent client for [Notion](https://www.notion.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Notion. Notion is a trademark of Notion Labs, Inc.

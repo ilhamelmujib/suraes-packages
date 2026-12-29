@@ -97,3 +97,8 @@ print(new.address())
 
 The tests run against a server of our own. It holds a table in memory, checks the signature of the account, and refuses each request that does not fit Google's own description of the API
 (revision 20261216). **It was not tried with a real Google account yet.**
+
+## Trademarks
+
+This is an independent client for [Google Sheets](https://workspace.google.com/products/sheets/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Google. Google Sheets is a trademark of Google LLC.

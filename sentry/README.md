@@ -95,3 +95,8 @@ Sentry makes the monitor by itself, and tells you when the job did not run, took
 Events were checked against the schema that Sentry publishes, and sent to a real [GlitchTip](https://glitchtip.com) 7.0.3, which speaks the same protocol; it stored and grouped them. Panics and a
 bad memory access were tried on macOS (arm64) and Linux (arm64). **It was not tried with sentry.io yet,** and GlitchTip has no monitors for jobs. Traces are not part of this package: Sentry
 takes those of [`otel`](../otel).
+
+## Trademarks
+
+This is an independent client for [Sentry](https://sentry.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Sentry. Sentry is a registered trademark of Functional Software, Inc.

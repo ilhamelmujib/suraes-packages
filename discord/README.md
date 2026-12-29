@@ -130,3 +130,8 @@ Every request was compared with the OpenAPI file that Discord publishes: paths, 
 guide: it ended with and without a code, stayed silent, lost its session and asked for a new one, and each message that it sent arrived once.
 
 **Not tried: Discord itself**, with a real app.
+
+## Trademarks
+
+This is an independent client for [Discord](https://discord.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Discord. Discord is a trademark of Discord Inc.

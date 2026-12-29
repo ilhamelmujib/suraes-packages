@@ -124,3 +124,8 @@ Every function was sent to a server written for this, which compares each reques
 (Bot API 10.5). A Telegram that is busy, breaks off, or says no was played by the tests.
 
 **Not tried: Telegram itself**, with a real bot.
+
+## Trademarks
+
+This is an independent client for [Telegram](https://telegram.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Telegram. Telegram is a trademark of Telegram FZ-LLC.

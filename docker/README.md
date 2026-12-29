@@ -110,3 +110,8 @@ Images are built by the older of Docker's two builders: `RUN --mount` and other 
 
 The tests run against Docker 29.8 on a Mac (Docker Desktop), on macOS and from Linux, over the socket and over TLS with a certificate of the client, with a registry that asks for a
 password. **Podman, Colima and Windows were not tried.** Named pipes of Windows are not possible: there, let Docker listen on `tcp://`.
+
+## Trademarks
+
+This is an independent client for [Docker](https://www.docker.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Docker, Inc.. Docker and the Docker logo are trademarks or registered trademarks of Docker, Inc. in the United States and/or other countries.

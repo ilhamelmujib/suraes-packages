@@ -120,3 +120,8 @@ in one step.
 The same tests ran against Elasticsearch 9.6.0 and OpenSearch 3.10.1, each a single server on one machine: every query and group above, 10,000 documents
 written by four tasks and read while others changed them. What happens when a server is busy or hangs up was tried with one played by the tests. Not tried:
 a cluster of several nodes, TLS, API keys, Elasticsearch 8. The speed was not measured.
+
+## Trademarks
+
+This is an independent client for [Elasticsearch](https://www.elastic.co/elasticsearch), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Elastic. Elasticsearch is a trademark of elasticsearch B.V., registered in the U.S. and in other countries.

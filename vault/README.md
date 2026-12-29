@@ -107,3 +107,8 @@ tls.server(conn, tls.ServerConfig(identity: cert.identity()?))?
 
 The tests run against Vault 2.2.3 and OpenBao 2.7.4, with accounts of PostgreSQL, and against a server of our own for what goes wrong. `.kubernetes`, `.jwt` and `.certificate` were checked only by the requests they send, and
 **HCP Vault, namespaces and clusters of several servers were not tried.**
+
+## Trademarks
+
+This is an independent client for [HashiCorp Vault](https://www.hashicorp.com/products/vault), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by HashiCorp. Vault and the Vault logo are trademarks of HashiCorp.

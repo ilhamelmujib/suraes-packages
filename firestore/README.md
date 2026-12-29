@@ -149,3 +149,8 @@ The tests run against Google's own emulator (1.23.0), and against a small server
 neither were the three ways to an account beyond the exchange of the pass, nor the limits of the real service.
 
 Searching by vectors is missing, and so are the newer pipelines.
+
+## Trademarks
+
+This is an independent client for [Cloud Firestore](https://firebase.google.com/products/firestore), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Google. Firebase and Cloud Firestore are trademarks of Google LLC.

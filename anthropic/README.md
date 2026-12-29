@@ -198,3 +198,8 @@ it worked.
 streams cut at any byte, tools, batches and the wire format of every block. The tests in
 `tests/live_test.sur` call the real API, and only when `ANTHROPIC_LIVE=1` and a key are set
 (`ANTHROPIC_MODEL` defaults to `claude-haiku-5-5`).
+
+## Trademarks
+
+This is an independent client for [the Claude API](https://www.anthropic.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Anthropic. Claude and Anthropic are trademarks of Anthropic PBC.

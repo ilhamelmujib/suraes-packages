@@ -487,3 +487,7 @@ What a page gives a database file:
 - **No hidden work.** The query log, and the count of changed rows for a statement that is not an
   `insert`, `update` or `delete`, cost nothing when they are not asked for.
 
+## Trademarks
+
+This is an independent client for [SQLite](https://sqlite.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the SQLite project. SQLite is a trademark of Hipp, Wyrick & Company, Inc.

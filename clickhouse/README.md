@@ -147,3 +147,8 @@ they pass by doing nothing. They insert 29 column types and compare them with th
 `toString`. The TLS test also needs `CLICKHOUSE_TLS_ADDR` (the server's port 9440) and
 `CLICKHOUSE_TLS_CA` (a PEM file of the certificate it trusts); see the header of
 [tests/live_test.sur](tests/live_test.sur).
+
+## Trademarks
+
+This is an independent client for [ClickHouse](https://clickhouse.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by ClickHouse, Inc.. ClickHouse is a registered trademark of ClickHouse, Inc.

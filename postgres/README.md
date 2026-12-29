@@ -357,6 +357,11 @@ for one).
 
 The live tests use temporary tables only and leave the database's own tables alone.
 
+## Trademarks
+
+This is an independent client for [PostgreSQL](https://www.postgresql.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the PostgreSQL project. Postgres, PostgreSQL and the Slonik Logo are trademarks or registered trademarks of the PostgreSQL Community Association of Canada.
+
 ## License
 
 Apache 2.0.

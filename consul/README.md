@@ -116,3 +116,8 @@ The command `consul lock jobs` and `c.hold("jobs/.lock")` stand before the same 
 The tests run against Consul 2.1.1, and against a server of our own for lost answers and an index that goes back. Then, for 50 seconds, four tasks counted, three wanted the same lock and a mirror looked on, while of three servers one was killed, one frozen, and the agent of the program itself killed and started again. 1207 counts were made and 1207 were there; nobody was in the lock beside another; the mirror had the last value; the longest wait was under 6 seconds. TLS with certificates of clients, tokens that are not allowed to, and `consul lock` were tried by hand.
 
 Its speed is not measured. Not there: sockets of Unix (`unix://`), the mesh with its proxies and intentions, prepared queries, events, and what operators do; `consul` itself is for those.
+
+## Trademarks
+
+This is an independent client for [HashiCorp Consul](https://www.hashicorp.com/products/consul), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by HashiCorp. Consul and the Consul logo are trademarks of HashiCorp.

@@ -111,3 +111,8 @@ instruction). Details in [bench/RESULTS.md](bench/RESULTS.md).
 by doing nothing). TLS, SASL and a 3-broker cluster (leader moves while producing and consuming)
 are tested when `KAFKA_TLS_ADDR`, `KAFKA_SASL_ADDR`, `KAFKA_SASL_TLS_ADDR` or `KAFKA_CLUSTER_ADDR` are
 set; see the header of each file in [tests/](tests/).
+
+## Trademarks
+
+This is an independent client for [Apache Kafka](https://kafka.apache.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Apache Software Foundation. Apache Kafka is either a registered trademark or a trademark of the Apache Software Foundation in the United States and/or other countries.

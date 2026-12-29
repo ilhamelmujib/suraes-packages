@@ -136,3 +136,8 @@ fields. Files, vectors and models follow Google's guides. One name differs betwe
 the middle, and failed after they began.
 
 **Not tried: Google itself**, with a real key. Its speed was not measured.
+
+## Trademarks
+
+This is an independent client for [Gemini](https://ai.google.dev/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Google. Gemini is a trademark of Google LLC.

@@ -100,3 +100,8 @@ Not tried: InfluxDB 3 Enterprise and InfluxDB Cloud. Its speed is not measured y
 ```sh
 INFLUX_URL=http://127.0.0.1:8181 INFLUX_TOKEN=… suraes test     # without them, only the tests that need no server run
 ```
+
+## Trademarks
+
+This is an independent client for [InfluxDB](https://www.influxdata.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by InfluxData. InfluxDB is a trademark owned by InfluxData, which is not affiliated with, and does not endorse, this package.

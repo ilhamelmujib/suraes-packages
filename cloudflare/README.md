@@ -152,3 +152,8 @@ Turnstile was asked for real, with Cloudflare's keys for tests.
 The 21 kinds of requests in the tests fit [Cloudflare's description](https://github.com/cloudflare/api-schemas) of its API, and none of them is deprecated. DNS, the cache, queues and Workers AI ran against a server of our own.
 
 **Not tried: a real account.** So no real domain, queue or model was used, and it is not proven that the real D1 undoes a failed batch as the simulator and the documentation say.
+
+## Trademarks
+
+This is an independent client for [Cloudflare](https://www.cloudflare.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Cloudflare. Cloudflare, the Cloudflare logo, and Cloudflare Workers are trademarks and/or registered trademarks of Cloudflare, Inc. in the United States and other jurisdictions.

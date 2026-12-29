@@ -101,3 +101,8 @@ Everything here ran **with a real WordPress 7.2** on this machine: posts, pages,
 The 652 examples of the CommonMark specification and some of our own became blocks, and **WordPress's own editor found all of them in order**. The other way, 462 texts of WordPress's own tests and patterns and 3000 random ones went to Markdown and back: each said the same afterwards.
 
 Losing answers, too many requests and pictures that a server cannot finish ran against a server of our own. **Not tried**: a site with MySQL (the test uses SQLite), very old versions, and plugins.
+
+## Trademarks
+
+This is an independent client for [WordPress](https://wordpress.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the WordPress Foundation. WordPress® is a registered trademark of the WordPress Foundation.

@@ -230,6 +230,11 @@ then `MCP_INTEROP=1 suraes test tests/interop_test.sur` runs our server against 
 TypeScript SDK 2.6.0 and 1.32.3 and the Python SDK 2.3.0 as clients, and our client against them
 as servers, in both eras, over stdio and HTTP.
 
+## Trademarks
+
+This is an independent client for [Model Context Protocol](https://modelcontextprotocol.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Model Context Protocol project. Model Context Protocol® is a registered trademark of LF Projects, LLC.
+
 ## License
 
 Apache 2.0 (`../LICENSE`).

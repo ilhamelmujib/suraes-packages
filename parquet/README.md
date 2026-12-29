@@ -110,3 +110,8 @@ Structs with numbers of 16 or 17 digits (`0.1 + 0.2`) are written about six time
 **Not read:** Brotli and LZO, encrypted files, tables whose columns are spread over several files, pages of more than 1 GB, the ALP encoding, and the bit-packed levels of files from before 2014. Checksums of pages and bloom filters are not looked at. It was not tried with Spark or BigQuery themselves.
 
 Apache Parquet is a trademark of The Apache Software Foundation, which has nothing to do with this package.
+
+## Trademarks
+
+This is an independent client for [Apache Parquet](https://parquet.apache.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Apache Software Foundation. Apache Parquet is either a registered trademark or a trademark of the Apache Software Foundation in the United States and/or other countries.

@@ -109,3 +109,8 @@ It was tested with Chrome 156 (headless and the full one, with its window hidden
 ## Licence
 
 Apache 2.0. Google Chrome is a trademark of Google LLC, which has nothing to do with this package.
+
+## Trademarks
+
+This is an independent client for [Google Chrome](https://www.google.com/chrome/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Google. Google Chrome is a trademark of Google LLC.

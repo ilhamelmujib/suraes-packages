@@ -247,6 +247,11 @@ exporters: { file/traces: { path: /out/traces.json }, file/metrics: { path: /out
 service: { pipelines: { traces: { receivers: [otlp], exporters: [file/traces] }, metrics: { receivers: [otlp], exporters: [file/metrics] } } }
 ```
 
+## Trademarks
+
+This is an independent client for [OpenTelemetry](https://opentelemetry.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the OpenTelemetry project. OpenTelemetry is a trademark of The Linux Foundation.
+
 ## License
 
 Apache 2.0.

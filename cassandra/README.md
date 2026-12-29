@@ -119,3 +119,8 @@ Not tried: several datacenters, several nodes of Cassandra, and hosted services 
 ```sh
 CASSANDRA_HOSTS=127.0.0.1:9042 suraes test        # without it, only the tests that need no server run
 ```
+
+## Trademarks
+
+This is an independent client for [Apache Cassandra](https://cassandra.apache.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Apache Software Foundation. Apache Cassandra is either a registered trademark or a trademark of the Apache Software Foundation in the United States and/or other countries.

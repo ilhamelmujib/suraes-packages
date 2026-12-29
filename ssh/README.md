@@ -111,3 +111,8 @@ Tested against OpenSSH 10.3 on macOS (arm64 and x86-64), and passwords against s
 ## Licence
 
 Apache 2.0. OpenSSH is made by the OpenBSD project, which has nothing to do with this package.
+
+## Trademarks
+
+This is an independent client for [OpenSSH](https://www.openssh.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the OpenBSD project. OpenSSH and its fish Puffy belong to the OpenBSD project.

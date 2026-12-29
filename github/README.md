@@ -149,3 +149,8 @@ Every request was compared with the [OpenAPI file that GitHub publishes](https:/
 were the answers. Reading was tried **with GitHub itself**: a repository, files, commits, issues over several pages, and a file of a release.
 
 **Not tried: writing at GitHub itself**, and a real app; the bot above ran with played webhooks.
+
+## Trademarks
+
+This is an independent client for [GitHub](https://github.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by GitHub. GitHub and the GitHub logos are trademarks of GitHub, Inc.

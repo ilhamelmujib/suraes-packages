@@ -182,6 +182,11 @@ addresses. `live_test.sur`, `live_v5_test.sur` and `live_net_test.sur` (TLS, Web
 and a proxy that cuts and freezes connections to test reconnecting) run against a broker and
 pass without doing anything when none answers; [tests/broker/](tests/broker/) says how to start one.
 
+## Trademarks
+
+This is an independent client for [MQTT](https://mqtt.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by OASIS. MQTT is an OASIS standard; its name and logo belong to their owner.
+
 ## License
 
 Apache 2.0.

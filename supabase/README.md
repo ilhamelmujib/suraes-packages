@@ -115,3 +115,8 @@ The tests run against the servers that Supabase itself publishes, started in Doc
 Not tried: a project on supabase.com and its new `sb_` keys, `signInWith`, the codes by mail (`sendCode`, `signInWithCode`, `recover`), `invoke`, and private rooms.
 
 Its speed is not measured yet. Multi-factor login, signing in on a web page of a provider, pictures made smaller by the server and vector buckets are not there.
+
+## Trademarks
+
+This is an independent client for [Supabase](https://supabase.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Supabase. Supabase and the Supabase logo are trademarks of Supabase Inc.

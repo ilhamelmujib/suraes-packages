@@ -123,3 +123,8 @@ by the tests. TLS was tried with a certificate signed by our own authority, with
 
 Not tried: `encryption: .strict` (TDS 8.0) beyond its TLS handshake, since the server in the container refuses it from Microsoft's own client too; Azure SQL;
 SQL Server 2019 and older; a load by many clients. The speed was not measured.
+
+## Trademarks
+
+This is an independent client for [Microsoft SQL Server](https://www.microsoft.com/sql-server), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Microsoft. Microsoft, Azure and SQL Server are trademarks of the Microsoft group of companies.

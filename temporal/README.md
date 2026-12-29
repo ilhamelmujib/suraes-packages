@@ -121,3 +121,8 @@ Not tried: Temporal Cloud, a server with TLS, and a cluster of several servers.
 
 A worker gets the whole history for each step, and keeps none in memory. In one trial against the development server, a workflow of 100 steps took 9.1 seconds; with the Python library it took 10.1, and 21.3 without its memory. Nearly all of that is the time of the server. Long histories cost more: use `again` when `isLong()` says so.
 Updates, schedules, Nexus, search attributes, versions of workers and encrypted values are not there.
+
+## Trademarks
+
+This is an independent client for [Temporal](https://temporal.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Temporal Technologies. Temporal is a trademark of Temporal Technologies Inc.

@@ -116,3 +116,8 @@ The tests run against Prometheus 3.17 on macOS (arm64 and x86-64): it asks a pro
 Not tried: Mimir, Thanos and VictoriaMetrics, which speak as Prometheus does, and one behind TLS. That a password goes along was tried by hand.
 
 Not there: native histograms (they are said to be there, and not read), summaries, exemplars, the text of OpenMetrics, the Pushgateway, and writing rules. What is told of the process (memory, time, open files) is told only on Linux, but for its start. For traces, and metrics that go to an OpenTelemetry Collector, there is the package [otel](../otel).
+
+## Trademarks
+
+This is an independent client for [Prometheus](https://prometheus.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Prometheus project. Prometheus is a trademark of The Linux Foundation.

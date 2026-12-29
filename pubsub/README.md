@@ -88,3 +88,8 @@ The account of Pub/Sub itself has to be allowed to write to the `failed:` topic 
 
 The tests run against Google's emulator (0.8.38), and against a server of our own for broken connections and messages that come twice. **It was not tried with a real Google project**, and `isExactlyOnce` was not tested.
 Its speed is not measured yet. Schemas, snapshots and subscriptions that push are not there.
+
+## Trademarks
+
+This is an independent client for [Google Cloud Pub/Sub](https://cloud.google.com/pubsub), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Google. Google Cloud and Google Cloud Pub/Sub are trademarks of Google LLC.

@@ -141,3 +141,8 @@ Not tried: a model that sees, `think` with levels, Windows and Linux, and the mo
 ```sh
 OLLAMA_TEST=http://127.0.0.1:11434 suraes test     # without it, only the tests that need no Ollama run
 ```
+
+## Trademarks
+
+This is an independent client for [Ollama](https://ollama.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Ollama. Ollama is a trademark of Ollama Inc.

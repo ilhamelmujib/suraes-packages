@@ -121,3 +121,8 @@ A `Cluster` is shared by all tasks of a program. A request that did nothing, or 
 
 The tests run against Kubernetes 1.37 (k3s) with P-256 and RSA certificates, and from a pod with its own account; failures of the network against a server of our own. **The clusters of the big clouds, and
 older versions, were not tried.** `exec` needs Kubernetes 1.30 or newer. Port forwarding and copying files are not there yet.
+
+## Trademarks
+
+This is an independent client for [Kubernetes](https://kubernetes.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Kubernetes project. Kubernetes® is a registered trademark of LF Projects, LLC.

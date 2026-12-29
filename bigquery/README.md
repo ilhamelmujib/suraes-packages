@@ -110,3 +110,8 @@ Everything is tried up to six times, with pauses. Each query and each load has a
 The emulator loads only into a table that is there, does not know `wouldRead`, and takes lists of numbers, bytes and decimals for text.
 
 Not there: the Storage Read and Write APIs, making datasets, exports to Cloud Storage and loads from there (`run("export data …")` and `run("load data …")` do both in SQL), values that are structs, and stopping a query that runs.
+
+## Trademarks
+
+This is an independent client for [Google BigQuery](https://cloud.google.com/bigquery), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Google. Google Cloud and BigQuery are trademarks of Google LLC.

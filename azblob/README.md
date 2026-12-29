@@ -110,3 +110,8 @@ The tests run against Azurite 3.38, the server that Microsoft publishes for test
 Not tried: an account in Azure itself, with its logins, the identity of a virtual machine, and `az login`. The answer to a wrong clock is tried only against a server of our own.
 
 Its speed is not measured yet. Snapshots, versions, tags, page blobs, blobs of folders with rights of their own (Data Lake), queues and tables are not there.
+
+## Trademarks
+
+This is an independent client for [Azure Blob Storage](https://azure.microsoft.com/products/storage/blobs), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Microsoft. Microsoft and Azure are trademarks of the Microsoft group of companies.

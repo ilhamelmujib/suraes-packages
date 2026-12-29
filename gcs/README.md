@@ -100,3 +100,8 @@ With Google's real service only reading was tried, from a public bucket: lists, 
 Not tried: an account in Google's cloud, so no write to the real service, and none of the logins there. Its speed is not measured yet.
 
 Not there: logins of other clouds (workload identity federation) and in the name of another account, old versions and deleted objects, keys of your own, notifications, adding to the end of an object, and locks: Google Cloud Storage has none of its own; the package [lease](../lease) has them.
+
+## Trademarks
+
+This is an independent client for [Google Cloud Storage](https://cloud.google.com/storage), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Google. Google Cloud and Google Cloud Storage are trademarks of Google LLC.

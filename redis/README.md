@@ -391,6 +391,11 @@ socket, tests `unix://` URLs; `REDIS_TLS_ADDR` (the server's `tls-port`) and
 `REDIS_TLS_ROOTS` (the root that signed its certificate, made for `127.0.0.1`) test TLS.
 The live tests use keys that start with `suraesTest:` and remove their own.
 
+## Trademarks
+
+This is an independent client for [Redis](https://redis.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Redis Ltd.. Redis is a registered trademark of Redis Ltd. Any rights therein are reserved to Redis Ltd.
+
 ## License
 
 Apache 2.0.

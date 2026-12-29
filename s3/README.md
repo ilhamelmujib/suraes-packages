@@ -217,3 +217,8 @@ S3_ENDPOINT=http://127.0.0.1:9000 S3_ACCESS_KEY=… S3_SECRET_KEY=… suraes tes
 The live tests make a bucket of their own for each test and remove it; without
 `S3_ENDPOINT`, or when nothing answers there, they pass without doing anything. They were
 run against MinIO.
+
+## Trademarks
+
+This is an independent client for [Amazon S3](https://aws.amazon.com/s3/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Amazon. Amazon Web Services, AWS and Amazon S3 are trademarks of Amazon.com, Inc. or its affiliates.

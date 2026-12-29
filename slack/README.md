@@ -117,3 +117,8 @@ Every function was sent to a server written for this, which compares each reques
 example in Slack's documentation. Connections that end, a busy Slack and wrong tokens were played by the tests.
 
 **Not tried: Slack itself**, with a real workspace.
+
+## Trademarks
+
+This is an independent client for [Slack](https://slack.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Slack. Slack is a trademark of Slack Technologies, LLC, a Salesforce company.

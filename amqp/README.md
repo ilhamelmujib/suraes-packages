@@ -225,6 +225,11 @@ AMQPS_URL=amqps://guest:guest@localhost:35671/ AMQP_CA=/tmp/amqp-tls/ca.pem sura
 
 The tests pass without doing anything when no broker answers.
 
+## Trademarks
+
+This is an independent client for [RabbitMQ](https://www.rabbitmq.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Broadcom. RabbitMQ is a trademark of Broadcom, Inc. in the U.S. and other countries.
+
 ## License
 
 Apache 2.0.

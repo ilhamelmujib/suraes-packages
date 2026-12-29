@@ -134,3 +134,8 @@ Reading was tried **with a real shop**, the demo that Shopify's documentation as
 All 30 kinds of requests in the tests fit [Shopify's schema](https://shopify.dev/docs/api/admin-graphql/2026-10) for version 2026-10, and none uses anything deprecated. Lost answers, missing points, tokens that end early and an export of 60 000 lines ran against a server of our own.
 
 **Not tried: changing anything in a real shop**, a real export, a token for an app, and a webhook that Shopify signed. All of these need an account.
+
+## Trademarks
+
+This is an independent client for [Shopify](https://www.shopify.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Shopify. Shopify is a trademark of Shopify Inc.

@@ -115,3 +115,8 @@ The example ran with a real Prometheus, and its dashboard was looked at in a bro
 A server of our own loses every second answer.
 
 **Not tried:** Grafana Cloud, mail and Slack, and queries to Loki and to SQL databases.
+
+## Trademarks
+
+This is an independent client for [Grafana](https://grafana.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Grafana Labs or its affiliates. Grafana is a trademark of Grafana Labs.

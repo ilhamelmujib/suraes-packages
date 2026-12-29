@@ -161,3 +161,8 @@ that file (user ids, link buttons, asking for a place) was compared with the doc
 with played webhooks: signed, wrongly signed, and sent twice.
 
 **Not tried: WhatsApp itself**, with a real number.
+
+## Trademarks
+
+This is an independent client for [WhatsApp](https://www.whatsapp.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by WhatsApp or Meta. WhatsApp is a trademark of WhatsApp LLC.

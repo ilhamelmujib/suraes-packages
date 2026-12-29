@@ -111,3 +111,8 @@ The tests run against a cluster of three servers of etcd 3.7.5, and against smal
 killed, frozen and started again one after the other: no count was lost or made twice, the watch missed none, and the longest wait was under 4 seconds. TLS, certificates of clients and accounts were tried by hand.
 
 Its speed is not measured yet. Members, snapshots, alarms and accounts are for `etcdctl`.
+
+## Trademarks
+
+This is an independent client for [etcd](https://etcd.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the etcd project. etcd is a trademark of The Linux Foundation.

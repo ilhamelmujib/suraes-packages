@@ -318,6 +318,11 @@ method. `tests/unix_test.sur` needs `MYSQL_SOCKET`, the server's socket file (an
 
 The live tests use temporary tables only, and a database of their own for migrations.
 
+## Trademarks
+
+This is an independent client for [MySQL](https://www.mysql.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Oracle. MySQL is a registered trademark of Oracle and/or its affiliates.
+
 ## License
 
 Apache 2.0.

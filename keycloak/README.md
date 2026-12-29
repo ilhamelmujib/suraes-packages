@@ -129,3 +129,8 @@ boss.letManage("admin-tool", ["manage-users"])?
 A server of our own signs false tokens, loses answers and goes away in the middle.
 
 **Not tried:** Keycloak behind a load balancer or with several nodes, users from LDAP, a real mail server, and https with a certificate of your own.
+
+## Trademarks
+
+This is an independent client for [Keycloak](https://www.keycloak.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Keycloak project. Keycloak is a trademark of The Linux Foundation.

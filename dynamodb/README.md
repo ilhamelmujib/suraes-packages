@@ -131,3 +131,8 @@ again from the request as it arrived. A busy server, broken connections and answ
 The places keys come from in EC2 and ECS were played by a small server.
 
 **Not tried: DynamoDB in AWS itself**, and a real machine or container there. The speed was not measured.
+
+## Trademarks
+
+This is an independent client for [Amazon DynamoDB](https://aws.amazon.com/dynamodb/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Amazon. Amazon Web Services, AWS and Amazon DynamoDB are trademarks of Amazon.com, Inc. or its affiliates.

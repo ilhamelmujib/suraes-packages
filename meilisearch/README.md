@@ -137,3 +137,8 @@ Not tried: Meilisearch Cloud, and embedders that ask a model somewhere else. Its
 ```sh
 MEILI_URL=http://127.0.0.1:7700 MEILI_KEY=… suraes test     # without them, only the tests that need no server run
 ```
+
+## Trademarks
+
+This is an independent client for [Meilisearch](https://www.meilisearch.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Meilisearch. Meilisearch is a trademark of Meili SAS.

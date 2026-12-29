@@ -135,3 +135,8 @@ Not tried: a real cluster, and Aura. Its speed is not measured yet.
 ```sh
 NEO4J_URL=neo4j://localhost NEO4J_USER=neo4j NEO4J_PASSWORD=… suraes test     # without it, only the tests that need no server run
 ```
+
+## Trademarks
+
+This is an independent client for [Neo4j](https://neo4j.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Neo4j, Inc.. Neo4j® and Cypher® are trademarks of Neo4j, Inc.

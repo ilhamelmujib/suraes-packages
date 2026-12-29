@@ -137,3 +137,8 @@ Reading was tried **with gitlab.com itself**, without an account: projects, issu
 Every kind of request that the package makes, 37 in all, was compared with the [description that GitLab publishes](https://docs.gitlab.com/api/openapi/openapi_interactive/): paths, parameters, fields, types and values. Changing files ran against a server of our own that keeps commits as GitLab does, with somebody else being faster and with lost answers. The webhooks are the examples of GitLab's documentation.
 
 **Not tried: writing at a real GitLab**, a job's log and artifacts there, and a webhook that a real GitLab signed.
+
+## Trademarks
+
+This is an independent client for [GitLab](https://about.gitlab.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by GitLab. GitLab is a registered trademark of GitLab Inc.

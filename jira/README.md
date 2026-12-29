@@ -130,3 +130,8 @@ Reading was tried **with a real Jira Cloud**, the public one of the Hibernate pr
 All 24 kinds of requests in the tests were compared with [Atlassian's description](https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json) of the API. Lost answers and moves ran against a server of our own. The webhooks are the examples of Atlassian's documentation.
 
 **Not tried: writing at a real Jira**, which needs an account, and a webhook that a real Jira signed.
+
+## Trademarks
+
+This is an independent client for [Jira](https://www.atlassian.com/software/jira), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Atlassian. Jira is a trademark of Atlassian.

@@ -258,3 +258,8 @@ streams (and cancelling them), retries with `Retry-After`, timeouts, kept connec
 the tool loop, structured output, embeddings, models, moderations, legacy completions and the Responses API.
 The live tests do nothing unless `OPENAI_BASE_URL` is set, and they never call api.openai.com
 unless `OPENAI_LIVE=1` says that money may be spent.
+
+## Trademarks
+
+This is an independent client for [the OpenAI API](https://openai.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by OpenAI. OpenAI and GPT are trademarks of OpenAI.

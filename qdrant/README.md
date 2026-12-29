@@ -123,3 +123,8 @@ Not tried: Qdrant Cloud, and a cluster. Its speed is not measured yet.
 ```sh
 QDRANT_URL=http://localhost:6333 suraes test     # without it, only the tests that need no server run
 ```
+
+## Trademarks
+
+This is an independent client for [Qdrant](https://qdrant.tech/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Qdrant. Qdrant is a trademark of Qdrant Solutions GmbH.

@@ -177,6 +177,11 @@ NATS_URL=nats://127.0.0.1:4222 NATS_JS_URL=nats://127.0.0.1:4223 suraes test
 switch on the tests of the logins and of TLS; the file says how to start those servers (the NKey and
 JWT ones from `tests/data/nkey.conf` and `jwt.conf`).
 
+## Trademarks
+
+This is an independent client for [NATS](https://nats.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the NATS project. NATS is a trademark of The Linux Foundation.
+
 ## License
 
 Apache 2.0.

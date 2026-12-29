@@ -198,3 +198,8 @@ HF_NET_TESTS=1 suraes test              # and a few small files of huggingface.c
 ```
 
 `bench/` has the programs and the harness of the benchmarks above, how to run them, and `bench/results/` the measurements.
+
+## Trademarks
+
+This is an independent client for [the Hugging Face Hub](https://huggingface.co/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Hugging Face. Hugging Face is a trademark of Hugging Face, Inc.

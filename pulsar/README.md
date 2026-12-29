@@ -119,3 +119,8 @@ Transactions, schemas, encryption of messages, OAuth and Kerberos, subscriptions
 - **With Pulsar's own tools in Java:** their messages with LZ4, Snappy, zlib and zstd, one of 12 MB in chunks, and the parts that they choose for keys; and they read what this package sends with zstd and zlib.
 - **Speed**, on a laptop with a lot of other work, client and server on the same machine: 360,000 messages of 100 bytes per second sent, 460,000 received, and 55,000 sent when each has another key.
 - **Not tried:** a cluster of several brokers, so redirects between them and the proxy of Pulsar were written after the protocol only; Pulsar versions before 5; hosted offers of Pulsar.
+
+## Trademarks
+
+This is an independent client for [Apache Pulsar](https://pulsar.apache.org/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the Apache Software Foundation. Apache Pulsar is either a registered trademark or a trademark of the Apache Software Foundation in the United States and/or other countries.

@@ -260,6 +260,11 @@ they use databases of their own (`suraes_t_…`) and drop them. `MONGO_URL_SHA1`
 SCRAM-SHA-1), `MONGO_TLS_URL` and `MONGO_TLS_CA` (a server with TLS) turn on the login and TLS tests. The
 transaction tests need a replica set: start `mongod --replSet rs0` and run `rs.initiate()`.
 
+## Trademarks
+
+This is an independent client for [MongoDB](https://www.mongodb.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by MongoDB, Inc.. MongoDB® is a registered trademark of MongoDB, Inc.
+
 ## License
 
 Apache 2.0.

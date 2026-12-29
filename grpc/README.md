@@ -146,3 +146,8 @@ zero), extensions and groups; the JSON mapping of messages.
 without TLS, then with TLS) and a grpc-go client against the Suraes server, each through
 every kind of call: metadata, a 200 KB message, gzip, error statuses, an unknown method,
 a deadline, 20,000 streamed messages, all four kinds, and 1,600 calls from 8 tasks at once.
+
+## Trademarks
+
+This is an independent client for [gRPC](https://grpc.io/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by the gRPC project. gRPC® is a registered trademark of LF Projects, LLC.

@@ -127,3 +127,8 @@ Every function was sent to [stripe-mock](https://github.com/stripe/stripe-mock) 
 specification of the API. Signatures of webhooks were computed by another program. Broken connections, a busy server and refused cards were played by the tests.
 
 **Not tried: Stripe itself**, in a sandbox or live. Try your flow in a sandbox before you take money.
+
+## Trademarks
+
+This is an independent client for [Stripe](https://stripe.com/), written by the Suraes project. It is not made by,
+affiliated with, endorsed or sponsored by Stripe. Stripe is a trademark of Stripe, LLC.
