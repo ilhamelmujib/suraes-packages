@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A login in a URL may have letters outside ASCII as they are: `ü` in the name or the password made the password wrong.
+
 ## 0.2.3
 
 - Runs on Suraes 0.7 too.
