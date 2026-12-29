@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `pastedPicture()` gives the picture on the clipboard as a PNG file (on a Mac), and Command-V with a picture and no text reaches
+  `CodeBuffer.onKey` and `FieldRef.onKey` as "cmd+v".
+- **Fixed:** Escape reaches a `KeyShortcut` at once when the field that had the keyboard is not on the screen any more; it took two presses.
 - `soundOutput(rate:, channels:)` plays sound the app makes itself: samples written to it, with `play`, `pause`, `clear`, `setSpeed` (the pitch
   kept), and what has been heard and what waits. iOS, macOS and Android (not yet tried on a phone); elsewhere its `error` says there is none.
 - **Fixed:** with two `Ui` in one process (two windows, or a test with two devices) work that finished was shown only by the one that
