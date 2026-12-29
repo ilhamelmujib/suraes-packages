@@ -1,4 +1,5 @@
-"""Makes the README icons of the packages that stand for no product: a plain glyph in the accent colour on the tile of make_assets.py.
+"""Makes the README icons of the packages that stand for no product, and of
+those whose product's owner wants permission for any use of the logo: a plain glyph in the accent colour on the tile of make_assets.py.
 
     python3 assets/make_glyph_icons.py
 """
@@ -40,6 +41,38 @@ GLYPHS = {
     # a phone with a title, lines of text and a button: a UI Suraes draws itself
     "ui": '<path d="M32 6H68Q78 6 78 16V84Q78 94 68 94H32Q22 94 22 84V16Q22 6 32 6Z" stroke-opacity="0.55"/>'
           '<path d="M34 24H58M34 40H66M34 52H60" /><path d="M34 70H66V80H34Z"/>',
+    # The owners of these products want permission for any use of their logo (read on
+    # 2026-12-29), so what the package does is drawn instead, in nothing like the logo.
+    # a table with a key column: SQL Server
+    "sqlserver": '<path d="M12 18H88V82H12Z"/><path d="M12 38H88" /><path d="M40 38V82M12 60H88" stroke-opacity="0.55"/>',
+    # files in a tray: Azure Blob Storage
+    "azblob": '<path d="M10 56H32L38 68H62L68 56H90V86H10Z"/><path d="M24 44V14H60L76 30V44M40 34H60" stroke-opacity="0.55"/>',
+    # a closed box: objects in S3
+    "s3": '<path d="M50 10L86 28V70L50 90L14 70V28Z"/><path d="M14 28L50 48L86 28M50 48V90" stroke-opacity="0.55"/>',
+    # a key and the item it leads to: DynamoDB
+    "dynamodb": '<circle cx="24" cy="30" r="13"/><path d="M37 30H70M58 30V42M70 30V42"/>'
+                '<path d="M12 62H88V86H12ZM38 62V86" stroke-opacity="0.55"/>',
+    # a glass over lines of text: Elasticsearch
+    "elasticsearch": '<path d="M12 18H88M12 40H34M12 62H30M12 84H46" stroke-opacity="0.55"/>'
+                     '<circle cx="60" cy="54" r="18"/><path d="M73 67L90 84"/>',
+    # a measured line over time: InfluxDB
+    "influxdb": '<path d="M12 12V88H90" stroke-opacity="0.55"/><path d="M24 66L40 44L54 56L68 26L86 38"/>',
+    # one place that knows where the others are: Consul
+    "consul": '<path d="M50 38V24M40 58L26 70M60 58L74 70" stroke-opacity="0.55"/><circle cx="50" cy="50" r="12"/>'
+              '<path d="M40 8H60V24H40ZM10 70H30V88H10ZM70 70H90V88H70Z"/>',
+    # a key: secrets in Vault
+    "vault": '<circle cx="32" cy="68" r="20"/><path d="M46 54L86 14M70 30L84 44"/><path d="M58 42L68 52" stroke-opacity="0.55"/>',
+    # messages that wait in a line and leave it: RabbitMQ
+    "amqp": '<path d="M10 34H26V66H10ZM34 34H50V66H34Z"/><path d="M60 50H90M78 36L90 50L78 64" stroke-opacity="0.55"/>',
+    # two people writing: WhatsApp
+    "whatsapp": '<path d="M10 14H64V48H34L22 60V48H10Z"/><path d="M76 38H90V74H80V86L68 74H42V62" stroke-opacity="0.55"/>',
+    # servers near everyone: Cloudflare
+    "cloudflare": '<path d="M36 14H64V34H36ZM10 66H38V86H10ZM62 66H90V86H62Z"/>'
+                  '<path d="M44 34L28 66M56 34L72 66M38 76H62" stroke-opacity="0.55"/>',
+    # a model on your own computer: Ollama
+    "ollama": '<path d="M20 18H80V66H20ZM8 82H92"/><path d="M50 28V56M36 42H64" stroke-opacity="0.55"/>',
+    # a question and its answer: the OpenAI API
+    "openai": '<path d="M12 14H88V70H48L30 88V70H12Z"/><path d="M28 34H72M28 50H56" stroke-opacity="0.55"/>',
 }
 
 

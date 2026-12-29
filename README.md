@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=72">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=72" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=73">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=73" width="100%">
 </picture>
 </p>
 
@@ -152,7 +152,7 @@
       <code>v0.2.3</code> · <a href="mqtt/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://www.rabbitmq.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=5" width="48" align="left" alt=""></a>
+      <a href="https://www.rabbitmq.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=6" width="48" align="left" alt=""></a>
       <h3><a href="amqp/">amqp</a></h3>
       RabbitMQ, AMQP 0-9-1, over TCP or TLS: publisher confirms and returned messages; consumers with prefetch and acknowledgements; exchanges, queues, bindings, transactions.
       <br><br>
@@ -172,7 +172,7 @@
       <code>v0.2.2</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://aws.amazon.com/s3/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=5" width="48" align="left" alt=""></a>
+      <a href="https://aws.amazon.com/s3/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=6" width="48" align="left" alt=""></a>
       <h3><a href="s3/">s3</a></h3>
       AWS S3, MinIO, R2, B2, Ceph: objects, buckets, listings, conditional requests; multipart uploads and downloads in parallel parts; presigned URLs, retries, a keep-alive pool.
       <br><br>
@@ -212,7 +212,7 @@
       <code>v0.1.4</code> · <a href="image/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://openai.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=5" width="48" align="left" alt=""></a>
+      <a href="https://openai.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openai.svg?v=6" width="48" align="left" alt=""></a>
       <h3><a href="openai/">openai</a></h3>
       OpenAI and compatible servers (vLLM, llama.cpp, Ollama): streaming that can be cancelled; a tool-calling loop; <code>chatJson[T]</code> into your structs; retries that follow <code>Retry-After</code>, a keep-alive pool.
       <br><br>
@@ -463,7 +463,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://www.elastic.co/elasticsearch"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-elasticsearch.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://www.elastic.co/elasticsearch"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-elasticsearch.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="elasticsearch/">elasticsearch</a></h3>
       Elasticsearch and OpenSearch: your structs in, your structs back, with queries, groups and highlights that need no JSON. No other package.
       <br><br>
@@ -472,7 +472,7 @@
       <code>v0.1.0</code> · <a href="elasticsearch/#readme">guide</a> · <a href="elasticsearch/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://www.microsoft.com/sql-server"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlserver.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://www.microsoft.com/sql-server"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlserver.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="sqlserver/">sqlserver</a></h3>
       Microsoft SQL Server: queries into your structs, bulk loads, transactions and a pool. No other package.
       <br><br>
@@ -483,7 +483,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://aws.amazon.com/dynamodb/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-dynamodb.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://aws.amazon.com/dynamodb/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-dynamodb.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="dynamodb/">dynamodb</a></h3>
       Amazon DynamoDB: your structs are the items, with conditions, updates, transactions and batches that need no JSON. No other package.
       <br><br>
@@ -564,7 +564,7 @@
       <code>v0.1.0</code> · <a href="qdrant/#readme">guide</a> · <a href="qdrant/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://www.whatsapp.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-whatsapp.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://www.whatsapp.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-whatsapp.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="whatsapp/">whatsapp</a></h3>
       WhatsApp for your business: messages, buttons, menus, files and templates, and what people write back, also from those whose number is hidden.
       <br><br>
@@ -589,14 +589,14 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://ollama.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ollama.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://ollama.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ollama.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="ollama/">ollama</a></h3>
       Ollama: language models on your own computer, with answers as your own structs, your functions as tools, and an error instead of a conversation cut short.
       <br><br>
       <code>v0.1.0</code> · <a href="ollama/#readme">guide</a> · <a href="ollama/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://www.influxdata.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-influxdb.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://www.influxdata.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-influxdb.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="influxdb/">influxdb</a></h3>
       InfluxDB 3, for measurements with their time: rows as your own structs, SQL, and a writer that stores them in the background.
       <br><br>
@@ -662,7 +662,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://www.hashicorp.com/products/vault"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-vault.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://www.hashicorp.com/products/vault"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-vault.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="vault/">vault</a></h3>
       HashiCorp Vault and OpenBao: secrets as your own structs, accounts of databases that are renewed and replaced before they
       end, encryption with keys that stay there, and certificates.
@@ -710,7 +710,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://azure.microsoft.com/products/storage/blobs"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-azblob.svg?v=2" width="48" align="left" alt=""></a>
+      <a href="https://azure.microsoft.com/products/storage/blobs"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-azblob.svg?v=3" width="48" align="left" alt=""></a>
       <h3><a href="azblob/">azblob</a></h3>
       Azure Blob Storage: your own structs, large files, links, and locks that Azure itself guards.
       <br><br>
@@ -796,7 +796,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="https://www.hashicorp.com/products/consul"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-consul.svg?v=1" width="48" align="left" alt=""></a>
+      <a href="https://www.hashicorp.com/products/consul"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-consul.svg?v=2" width="48" align="left" alt=""></a>
       <h3><a href="consul/">consul</a></h3>
       HashiCorp Consul: services that find each other, your own structs under keys, and locks.
       <br><br>
@@ -850,7 +850,7 @@
       <code>v0.1.0</code> · <a href="wordpress/#readme">guide</a> · <a href="wordpress/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
-      <a href="https://www.cloudflare.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cloudflare.svg?v=1" width="48" align="left" alt=""></a>
+      <a href="https://www.cloudflare.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cloudflare.svg?v=2" width="48" align="left" alt=""></a>
       <h3><a href="cloudflare/">cloudflare</a></h3>
       Cloudflare: DNS, the cache, KV, D1, queues, Workers AI and Turnstile. It can run again and again.
       <br><br>
