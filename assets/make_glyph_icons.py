@@ -41,6 +41,9 @@ GLYPHS = {
     # a phone with a title, lines of text and a button: a UI Suraes draws itself
     "ui": '<path d="M32 6H68Q78 6 78 16V84Q78 94 68 94H32Q22 94 22 84V16Q22 6 32 6Z" stroke-opacity="0.55"/>'
           '<path d="M34 24H58M34 40H66M34 52H60" /><path d="M34 70H66V80H34Z"/>',
+    # a page of a calendar, with days and the one that comes back: repeating events
+    "calendar": '<path d="M12 20H88V88H12ZM32 10V28M68 10V28"/>'
+                '<path d="M12 40H88M28 56H36M46 56H54M28 72H36" stroke-opacity="0.55"/><circle cx="68" cy="67" r="9"/>',
     # The owners of these products want permission for any use of their logo (read on
     # 2026-12-29), so what the package does is drawn instead, in nothing like the logo.
     # a table with a key column: SQL Server

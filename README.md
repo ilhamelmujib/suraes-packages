@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=73">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=73" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=74">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=74" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The eighty-seven official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The eighty-eight official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -915,7 +915,16 @@
       <br><br>
       <code>v0.1.0</code> · <a href="docx/#readme">guide</a> · <a href="docx/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-calendar.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="calendar/">calendar</a></h3>
+      Events that repeat, time zones and calendar files (<code>.ics</code>), read and written: what takes place this week, when somebody is free, and invitations for a mail.
+      <br><br>
+      <b>"Every last Friday at 9 in Berlin" stays at 9 when the clocks change.</b> The same times as Python's dateutil for 1,500 random rules;
+      not yet tried in a real calendar app.
+      <br><br>
+      <code>v0.1.0</code> · <a href="calendar/#readme">guide</a> · <a href="calendar/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 
