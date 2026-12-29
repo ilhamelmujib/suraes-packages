@@ -65,9 +65,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### kafka
 
-- **Ahead:** Small messages out (7.07M records/s, franz-go 6.79M, librdkafka 3.48M) in 6 MB of memory (franz-go 52), and the lowest latency (p50 183 µs, p99 246).
-- **Behind:** Consuming: franz-go is 1.7 times faster on small records and 1.2 times on 1 KiB ones. Producing 1 KiB: 2 to 5% behind.
-- **Measured:** Kafka 3.9, medians of 5.
+- **Ahead:** Every row. Small messages out (7.07M records/s, franz-go 6.79M, librdkafka 3.48M) in 6 MB of memory (franz-go 52), and the lowest latency (p50 183 µs, p99 246). Reading 2 million small records: 53 ms, franz-go 98, with a third of its CPU. 1 KiB records with the compiler after 2026-12-29 (CRC-32C by the processor, three parts at once): reading 300,000 in 102 ms (franz-go 118), writing them in 82 to 85 (franz-go 87 to 88), with 0.6 of its CPU.
+- **Behind:** Nothing in those runs. With an older compiler the checksums come from tables and reading 1 KiB records takes 1.7 times as long as with franz-go. The rows of 2026-12-29 have not been run against Apache Kafka.
+- **Measured:** Kafka 3.9, medians of 5; consuming and 1 KiB again on 2026-12-29 against franz-go's in-memory broker (kfake), medians of 7 to 11 alternating runs on a busy machine.
 
 ### markdown
 

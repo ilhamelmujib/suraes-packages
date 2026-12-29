@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Fixed:** after an idempotent producer dropped a batch (one the broker found too large, for
+  example), the next records of that partition could fail with `OUT_OF_ORDER_SEQUENCE_NUMBER`
+  until their delivery timeout. The producer now takes a new producer id, as the Java client does.
+- Reading small records takes less than half the time: the list of records gets its room once,
+  and a record without headers costs no list.
+- The checksums use the CRC instructions of the processor (with a compiler that has them: 0.7
+  after 2026-12-29), which makes reading and writing 1 KiB records about twice as fast.
+- A batch of 16 KiB or more is sent from where its records are, without copying them into the
+  request first.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 
 ## 0.3.1

@@ -39,7 +39,7 @@ import errors
 import errors.{retriableCode, movedCode}
 import proto
 import wire
-import wire.{put8, put16, put32, put64, putStr, putBytes, putRecord, putBatch, reader, partitionOf, decodeBatches, Unpacker, CODEC_ZSTD}
+import wire.{put8, put16, put32, put64, putStr, putBytes, putRecord, putBatch, set32, reader, partitionOf, decodeBatches, Unpacker, CODEC_NONE, CODEC_ZSTD}
 
 /// What went wrong: an enum (`.connect`, `.io`, `.protocol`, `.broker(code, what)`, `.timeout`,
 /// `.closed`, `.unsupported`, `.auth`, `.config`); see [errors.KafkaError].
@@ -856,9 +856,18 @@ class Acc {
     }
 }
 
+/// From this size on the records of a batch are sent from where they are.
+const APART_BYTES = 16384
+
+/// A Produce request: its first bytes, and what follows them (see [Wire.submitParts]).
+struct Request {
+    head: [UInt8]
+    rest: [[UInt8]] = []
+}
+
 struct Building {
-    task: Task[[UInt8]]?
-    frame: [UInt8]
+    task: Task[Request]?
+    frame: Request
     batches: [Batch]
     wire: Wire
 }
@@ -1268,7 +1277,7 @@ public class Producer {
                     }
                     if bytes >= 32768 && self.cfg.maxInFlight > 1 {
                         let t = task.spawnDetached { self.buildRequest(w, batches) }
-                        building.append(Building(task: t, frame: [], batches: batches, wire: w))
+                        building.append(Building(task: t, frame: Request(head: []), batches: batches, wire: w))
                     } else {
                         building.append(Building(task: nil, frame: self.buildRequest(w, batches), batches: batches, wire: w))
                     }
@@ -1283,12 +1292,12 @@ public class Producer {
                 }
                 if self.cfg.acks == 0 {
                     // the broker does not answer: written is as good as it gets
-                    next.wire.submitOneWay(&frame)
+                    next.wire.submitOneWay(&frame.head, frame.rest)
                     self.finish(next.batches, -1)
                     self.requests.add(1)
                     continue
                 }
-                let ch = next.wire.submit(&frame)
+                let (_, ch) = next.wire.submitParts(&frame.head, frame.rest)
                 self.requests.add(1)
                 s.inflight.add(1)
                 s.flights.send(Flight(ch: ch, deadline: time.now() + self.cfg.requestTimeout, batches: next.batches, wire: next.wire, noReply: false))
@@ -1299,11 +1308,16 @@ public class Producer {
         }
     }
 
-    fun buildRequest(w: Wire, batches: [Batch]) -> [UInt8] {
+    /// The Produce request of `batches`. The records of a big batch that is not compressed are
+    /// not copied: they follow its header as a part of their own.
+    fun buildRequest(w: Wire, batches: [Batch]) -> Request {
+        let whole = if self.codec == CODEC_NONE { APART_BYTES } else { Int.MAX }
         var total = 0
         for b in batches {
-            total += b.records.count + 80
+            total += if b.records.count >= whole { 80 } else { b.records.count + 80 }
         }
+        var head: [UInt8] = []
+        var rest: [[UInt8]] = []
         var f = w.begin(proto.API_PRODUCE, proto.V_PRODUCE)
         f.reserveCapacity(f.count + total + 256)
         // zstd: the batches are compressed first, with one of the producer's compressors,
@@ -1348,19 +1362,28 @@ public class Producer {
                 let at = f.count
                 put32(&f, 0)
                 let zipped: [UInt8]? = if packed.isEmpty { nil } else { packed[j] }
-                if self.idempotent {
-                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, pid, epoch, b.baseSeq, self.codec, self.cfg.compressionLevel, false, packed: zipped)
-                } else {
-                    putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, -1, -1, -1, self.codec, self.cfg.compressionLevel, false, packed: zipped)
+                let apart = b.records.count >= whole
+                let (id, ep, seq) = if self.idempotent { (pid, epoch, b.baseSeq) } else { (-1, -1, -1) }
+                putBatch(&f, b.records, b.count, b.firstTs, b.maxTs, id, ep, seq, self.codec, self.cfg.compressionLevel, false, packed: zipped, apart: apart)
+                set32(&f, at, f.count - at - 4 + if apart { b.records.count } else { 0 })
+                if apart {
+                    if rest.isEmpty {
+                        head = f
+                    } else {
+                        rest.append(f)
+                    }
+                    rest.append(b.records)
+                    f = []
                 }
-                let n = f.count - at - 4
-                f[at] = UInt8((n >> 24) & 255)
-                f[at + 1] = UInt8((n >> 16) & 255)
-                f[at + 2] = UInt8((n >> 8) & 255)
-                f[at + 3] = UInt8(n & 255)
             }
         }
-        f
+        if rest.isEmpty {
+            return Request(head: f)
+        }
+        if !f.isEmpty {
+            rest.append(f)
+        }
+        Request(head: head, rest: rest)
     }
 
     /// Takes the responses of a sender's requests in the order they were sent.
@@ -1467,6 +1490,11 @@ public class Producer {
 
     /// A batch cannot be sent: its records are dropped and the error is kept for [flush].
     fun fail(b: Batch, code: Int, text: String) {
+        if self.idempotent && b.baseSeq >= 0 {
+            // its sequence numbers will never come, and the broker refuses the batches after
+            // a gap: a new producer id starts them again at 0
+            self.reinit.store(true)
+        }
         self.acc.with { inout a -> a.done(b.topic, b.partition) }
         for w in b.waiters {
             w.ch.send(AckResult(partition: b.partition, offset: -1, code: if code == 0 { -1 } else { code }, error: text))
