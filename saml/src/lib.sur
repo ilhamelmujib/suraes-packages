@@ -1,0 +1,386 @@
+//! Lets people sign in with the account of their company, over SAML 2.0: Microsoft Entra, Okta, Google Workspace, Keycloak,
+//! AD FS and others.
+//!
+//! ```suraes
+//! import pkg.saml
+//! import std.fs
+//!
+//! fun main() fails {
+//!     let app = saml.service(entity: "https://app.example.com/saml", acs: "https://app.example.com/saml/acs")?
+//!     let idp = saml.provider(fs.readText("provider.xml")?)?
+//!     let go = app.signIn(idp)
+//!     print("send the browser to {go.url}, and remember {go.id} for it")
+//! }
+//! ```
+
+import errors.{SamlError}
+import key.{Key, keyOf}
+import person.{Attribute, Person}
+import provider.{MD, Provider, REDIRECT, isWeb, time}
+import sign
+import std.base64
+import std.compress
+import std.crypto
+import std.crypto.{Digest}
+import std.crypto.rsa
+import std.date
+import std.net
+import std.task.{Mutex}
+import std.time as clock
+import std.url
+import tree
+import tree.{Tag, quote}
+public import errors.{SamlError}
+public import person.{Attribute, Person}
+public import provider.{Provider, provider}
+
+const ASSERTION = "urn:oasis:names:tc:SAML:2.0:assertion"
+const PROTOCOL = "urn:oasis:names:tc:SAML:2.0:protocol"
+const POST = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+const BEARER = "urn:oasis:names:tc:SAML:2.0:cm:bearer"
+const SUCCESS = "urn:oasis:names:tc:SAML:2.0:status:Success"
+const RSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+/// The longest answer that is read, in bytes of base64. Real ones have some ten thousand.
+const LONGEST = 2_000_000
+
+/// Where to send the browser now.
+public struct Trip {
+    public url: String
+    /// The name of this request. Keep it for this browser alone, and give it to [Service.accept] with the answer.
+    public id: String
+}
+
+/// Why the provider sent a browser to the address for signing out ([Service.signedOut]).
+public enum SignedOut {
+    /// The person is back from [Service.signOut], with its `relay`: read it with [localPath].
+    back(String)
+    /// They signed out elsewhere.
+    asked(Leaving)
+}
+
+/// Somebody who signed out at the provider: end their sessions here, then send the browser on to `reply`.
+public struct Leaving {
+    /// Their [Person.id].
+    public id: String
+    /// Which of their sessions, as in [Person.session]; when it is empty, all of them.
+    public sessions: [String]
+    /// Where the provider waits to hear that it is done.
+    public reply: String
+}
+
+/// This program, as the provider knows it. One for all requests.
+public class Service {
+    let entity: String
+    let acs: String
+    /// where a browser comes back to after signing out; empty when there is no such place
+    let out: String
+    let key: Key?
+    /// Seconds that the clocks of the provider and of this computer may differ.
+    let skew: Double
+    let used: Mutex[Used] = Mutex(Used())
+
+    /// Begins a sign-in. `relay` comes back with the answer as `RelayState`, for example the page that the person wanted;
+    /// everyone can write it, so read it with [localPath]. With `again` they must show anew who they are, even when they are
+    /// signed in at the provider.
+    public fun signIn(idp: Provider, relay: String = "", again: Bool = false) -> Trip {
+        let id = newId()
+        let force = if again { " ForceAuthn=\"true\"" } else { "" }
+        let xml = "<samlp:AuthnRequest xmlns:samlp=\"{PROTOCOL}\" xmlns:saml=\"{ASSERTION}\" ID=\"{id}\" Version=\"2.0\" IssueInstant=\"{iso(clock.now())}\" Destination=\"{quote(idp.signIn)}\"{force} ProtocolBinding=\"{POST}\" AssertionConsumerServiceURL=\"{quote(self.acs)}\"><saml:Issuer>{quote(self.entity)}</saml:Issuer></samlp:AuthnRequest>"
+        Trip(url: self.address(idp.signIn, xml, relay), id: id)
+    }
+
+    /// Signs the person out at the provider too, and so of the other programs that it tells. End the session here first.
+    /// Nil when the provider has no address for it.
+    public fun signOut(idp: Provider, person: Person, relay: String = "") -> Trip? {
+        if idp.signOut.isEmpty {
+            return nil
+        }
+        let id = newId()
+        let format = if person.format.isEmpty { "" } else { " Format=\"{quote(person.format)}\"" }
+        let session = if person.session.isEmpty { "" } else { "<samlp:SessionIndex>{quote(person.session)}</samlp:SessionIndex>" }
+        let xml = "<samlp:LogoutRequest xmlns:samlp=\"{PROTOCOL}\" xmlns:saml=\"{ASSERTION}\" ID=\"{id}\" Version=\"2.0\" IssueInstant=\"{iso(clock.now())}\" Destination=\"{quote(idp.signOut)}\"><saml:Issuer>{quote(self.entity)}</saml:Issuer><saml:NameID{format}>{quote(person.id)}</saml:NameID>{session}</samlp:LogoutRequest>"
+        some(Trip(url: self.address(idp.signOut, xml, relay), id: id))
+    }
+
+    /// What the provider sends a browser to the address `signedOut` for. `query` is the part of that address after the `?`,
+    /// exactly as it came.
+    ///
+    /// Either the person is back from [Service.signOut], or they signed out at the provider or in another program, and this
+    /// one should end their session too.
+    public fun signedOut(idp: Provider, query: String, at: Double? = nil) fails SamlError -> SignedOut {
+        let (t, relay) = sign.fromQuery(query, idp.certs).mapErr { e -> SamlError.untrusted(e) }?
+        let issuer = t.one(ASSERTION, "Issuer") ?? return err(.unreadable("it does not say who sent it"))
+        if trimmed(issuer) != idp.entity {
+            return err(.refused("it is from \"{trimmed(issuer)}\", not from \"{idp.entity}\""))
+        }
+        if t.attribute("Destination") != some(self.out) || self.out.isEmpty {
+            return err(.refused("it was sent to \"{t.attribute("Destination") ?? ""}\", not to \"{self.out}\""))
+        }
+        if t.is(PROTOCOL, "LogoutResponse") {
+            return ok(.back(relay))
+        }
+        if !t.is(PROTOCOL, "LogoutRequest") {
+            return err(.unreadable("it is not about signing out"))
+        }
+        let now = at ?? clock.now()
+        self.inTime(t, now)?
+        let made = time(t.attribute("IssueInstant") ?? "") ?? return err(.unreadable("it does not say when it was sent"))
+        if (made - now).abs() > 300.0 + self.skew {
+            return err(.refused("it is old: look at the clocks of both computers"))
+        }
+        let name = t.one(ASSERTION, "NameID") ?? return err(.unreadable("it does not say who signs out"))
+        let sessions = t.all(PROTOCOL, "SessionIndex").map { trimmed(it) }
+        let xml = "<samlp:LogoutResponse xmlns:samlp=\"{PROTOCOL}\" xmlns:saml=\"{ASSERTION}\" ID=\"{newId()}\" Version=\"2.0\" IssueInstant=\"{iso(now)}\" Destination=\"{quote(idp.signOut)}\" InResponseTo=\"{quote(t.attribute("ID") ?? "")}\"><saml:Issuer>{quote(self.entity)}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"{SUCCESS}\"/></samlp:Status></samlp:LogoutResponse>"
+        ok(.asked(Leaving(id: trimmed(name), sessions: sessions, reply: self.address(idp.signOut, xml, relay, kind: "SAMLResponse"))))
+    }
+
+    fun address(to: String, xml: String, relay: String, kind: String = "SAMLRequest") -> String {
+        let field = { s: String -> url.percentEncode(s) }
+        var query = "{kind}={field(base64.encode(compress.deflate(xml.bytes())))}"
+        if !relay.isEmpty {
+            query += "&RelayState={field(relay)}"
+        }
+        if let k = self.key {
+            query += "&SigAlg={field(RSA_SHA256)}"
+            if let made = rsa.signPkcs1(k.secret, Digest.sha256, crypto.sha256(query.bytes())) {
+                query += "&Signature={field(base64.encode(made))}"
+            }
+        }
+        "{to}{if to.contains("?") { "&" } else { "?" }}{query}"
+    }
+
+    /// What the provider wants to know about this program, as XML: show it at an address, or upload it there.
+    public fun metadata() -> String {
+        var cert = ""
+        if let k = self.key {
+            cert = "<md:KeyDescriptor use=\"signing\"><ds:KeyInfo xmlns:ds=\"{sign.DS}\"><ds:X509Data><ds:X509Certificate>{k.cert}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>"
+        }
+        let out = if self.out.isEmpty { "" } else { "<md:SingleLogoutService Binding=\"{REDIRECT}\" Location=\"{quote(self.out)}\"/>" }
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<md:EntityDescriptor xmlns:md=\"{MD}\" entityID=\"{quote(self.entity)}\"><md:SPSSODescriptor AuthnRequestsSigned=\"{self.key != nil}\" WantAssertionsSigned=\"true\" protocolSupportEnumeration=\"{PROTOCOL}\">{cert}{out}<md:AssertionConsumerService Binding=\"{POST}\" Location=\"{quote(self.acs)}\" index=\"0\" isDefault=\"true\"/></md:SPSSODescriptor></md:EntityDescriptor>\n"
+    }
+
+    /// Who came back from the provider. `answer` is the field `SAMLResponse` of the form that the browser posts to `acs`,
+    /// `to` the [Trip.id] that was kept for this browser.
+    ///
+    /// Without `to` it accepts an answer that nobody asked for, as when people start from the page of their provider. Then
+    /// somebody can also bring another person's browser into an account of their own: allow it only where that does no harm.
+    public fun accept(idp: Provider, answer: String, to: String?, at: Double? = nil) fails SamlError -> Person {
+        if to == some("") {
+            return err(.refused("this browser has no request that it could belong to"))
+        }
+        if answer.byteCount() > LONGEST {
+            return err(.unreadable("it is too long"))
+        }
+        let raw = base64.decodeBytes(answer.bytes(), skipSpace: true) ?? return err(.unreadable("it is not base64"))
+        var top = tree.read(raw).mapErr { e -> SamlError.unreadable(e) }?
+        if !top.is(PROTOCOL, "Response") || top.attribute("Version") != some("2.0") {
+            return err(.unreadable("it is not a SAML 2.0 response"))
+        }
+        let whole = sign.isSigned(top)
+        if whole {
+            top = sign.verified(top, idp.certs).mapErr { e -> SamlError.untrusted(e) }?
+        }
+        self.checkFrame(top, idp, to)?
+        if !top.all(ASSERTION, "EncryptedAssertion").isEmpty {
+            return err(.unreadable("it is encrypted: turn off the encryption of assertions at the provider, https keeps them secret"))
+        }
+        var said = top.one(ASSERTION, "Assertion") ?? return err(.unreadable("there is not exactly one assertion in it"))
+        if !whole {
+            // from here on `said` is only what was signed
+            said = sign.verified(said, idp.certs).mapErr { e -> SamlError.untrusted(e) }?
+        }
+        self.checkAssertion(said, idp, to, at ?? clock.now())
+    }
+
+    /// The outer part. It may be unsigned: nothing here lets anyone in, it only gives better reasons to refuse.
+    fun checkFrame(t: Tag, idp: Provider, to: String?) -> Result[(), SamlError] {
+        if let place = t.attribute("Destination") {
+            if place != self.acs {
+                return err(.refused("it was sent to \"{place}\", not to \"{self.acs}\""))
+            }
+        }
+        if let issuer = t.one(ASSERTION, "Issuer") {
+            if trimmed(issuer) != idp.entity {
+                return err(.refused("it is from \"{trimmed(issuer)}\", not from \"{idp.entity}\""))
+            }
+        }
+        if t.attribute("InResponseTo") != to {
+            return err(.refused("it does not belong to the request of this browser"))
+        }
+        let status = t.one(PROTOCOL, "Status") ?? return err(.unreadable("it has no status"))
+        let code = status.one(PROTOCOL, "StatusCode") ?? return err(.unreadable("it has no status"))
+        if code.attribute("Value") != some(SUCCESS) {
+            // the second code says more than the first
+            let inner = code.one(PROTOCOL, "StatusCode")
+            let word = (inner ?? code).attribute("Value") ?? ""
+            let text = status.one(PROTOCOL, "StatusMessage")
+            return err(.denied(word.split(":").last ?? "", if let m = text { trimmed(m) } else { "" }))
+        }
+        ok(())
+    }
+
+    fun checkAssertion(t: Tag, idp: Provider, to: String?, now: Double) -> Result[Person, SamlError] {
+        let issuer = t.one(ASSERTION, "Issuer") ?? return err(.unreadable("the assertion does not say who made it"))
+        if trimmed(issuer) != idp.entity {
+            return err(.refused("it is from \"{trimmed(issuer)}\", not from \"{idp.entity}\""))
+        }
+        if t.attribute("Version") != some("2.0") {
+            return err(.unreadable("the assertion is not one of SAML 2.0"))
+        }
+
+        let limits = t.one(ASSERTION, "Conditions") ?? return err(.refused("it does not say for whom it is"))
+        self.inTime(limits, now)?
+        var isForUs = false
+        for c in limits.elements() {
+            if c.is(ASSERTION, "AudienceRestriction") {
+                // one of each: every restriction must hold
+                if !c.all(ASSERTION, "Audience").any({ trimmed(it) == self.entity }) {
+                    return err(.refused("it is for another program, not for \"{self.entity}\""))
+                }
+                isForUs = true
+            } else if !c.is(ASSERTION, "OneTimeUse") && !c.is(ASSERTION, "ProxyRestriction") {
+                return err(.refused("it has the condition \"{c.name}\", which is not known here"))
+            }
+        }
+        if !isForUs {
+            return err(.refused("it does not say for whom it is"))
+        }
+
+        let subject = t.one(ASSERTION, "Subject") ?? return err(.unreadable("the assertion is about nobody"))
+        let until = self.confirmed(subject, to, now)?
+        let name = subject.one(ASSERTION, "NameID") ?? return err(.unreadable("the person has no NameID, or an encrypted one"))
+        let id = trimmed(name)
+        if id.isEmpty {
+            return err(.unreadable("the person has an empty NameID"))
+        }
+
+        let login = t.all(ASSERTION, "AuthnStatement").first ?? return err(.refused("it does not say that the person signed in"))
+        let ends = login.attribute("SessionNotOnOrAfter")
+        let expires = time(ends ?? "")
+        if ends != nil && (expires ?? 0.0) + self.skew <= now {
+            return err(.refused("the session at the provider has ended"))
+        }
+
+        // last, so that an answer refused for another reason is not used up
+        let key = t.attribute("ID") ?? ""
+        let isNew = self.used.with { inout u -> u.take(idp.entity, key, until + self.skew, now) }
+        if !isNew {
+            return err(.refused("it was used before"))
+        }
+        ok(Person(provider: idp.entity, id: id, format: name.attribute("Format") ?? "", attributes: attributes(t),
+            session: login.attribute("SessionIndex") ?? "", signedInAt: time(login.attribute("AuthnInstant") ?? ""), expires: expires))
+    }
+
+    fun inTime(t: Tag, now: Double) -> Result[(), SamlError] {
+        if let from = t.attribute("NotBefore") {
+            if (time(from) ?? return err(.unreadable("\"{from}\" is not a time"))) - self.skew > now {
+                return err(.refused("it is not valid yet: look at the clocks of both computers"))
+            }
+        }
+        if let end = t.attribute("NotOnOrAfter") {
+            if (time(end) ?? return err(.unreadable("\"{end}\" is not a time"))) + self.skew <= now {
+                return err(.refused("it is no longer valid: look at the clocks of both computers"))
+            }
+        }
+        ok(())
+    }
+
+    /// Whoever brings the assertion is the person: only here, only for this request, only for a short time. Until when.
+    fun confirmed(subject: Tag, to: String?, now: Double) -> Result[Double, SamlError] {
+        var why = SamlError.refused("it does not say that whoever brings it is the person")
+        for c in subject.all(ASSERTION, "SubjectConfirmation") {
+            if c.attribute("Method") != some(BEARER) {
+                continue
+            }
+            let d = c.one(ASSERTION, "SubjectConfirmationData") ?? continue
+            let end = time(d.attribute("NotOnOrAfter") ?? "") ?? continue
+            if d.attribute("Recipient") != some(self.acs) {
+                why = .refused("it is to be brought to \"{d.attribute("Recipient") ?? ""}\", not to \"{self.acs}\"")
+            } else if d.attribute("InResponseTo") != to {
+                why = .refused("it does not belong to the request of this browser")
+            } else {
+                when self.inTime(d, now) {
+                    ok(_) -> return ok(end)
+                    err(e) -> why = e
+                }
+            }
+        }
+        err(why)
+    }
+}
+
+/// The assertions that let somebody in and are still valid.
+class Used {
+    until: [String: Double] = [:]
+    /// when to look through them again
+    sweep: Double = 0.0
+
+    mutating fun take(entity: String, id: String, end: Double, now: Double) -> Bool {
+        if now >= self.sweep {
+            var left: [String: Double] = [:]
+            for (k, e) in self.until {
+                if e > now {
+                    left[k] = e
+                }
+            }
+            self.until = left
+            self.sweep = now + 60.0
+        }
+        let key = "{entity} {id}"
+        if self.until.containsKey(key) {
+            return false
+        }
+        self.until[key] = end
+        true
+    }
+}
+
+/// This program for the providers: `entity` is the name that it goes by there, usually an address, and `acs` the address
+/// that the browser posts the answers to, written exactly as at the provider.
+///
+/// `identity` is a certificate with its RSA key as PEM, when the provider wants signed requests. One that nobody vouches
+/// for is what is usual here.
+///
+/// `signedOut` is the address where browsers come back to after signing out at the provider ([Service.signedOut]).
+public fun service(entity: String, acs: String, identity: String = "", signedOut: String = "", skew: Double = 60.0) fails SamlError -> Service {
+    if entity.isEmpty || entity != entity.trim() {
+        return err(.setup("a service needs a name"))
+    }
+    if !isWeb(acs) {
+        return err(.setup("\"{acs}\" is not an address that a browser can post to"))
+    }
+    if !signedOut.isEmpty && !isWeb(signedOut) {
+        return err(.setup("\"{signedOut}\" is not an address that a browser can open"))
+    }
+    let key = if identity.isEmpty { nil } else { some(keyOf(identity)?) }
+    Service(entity: entity, acs: acs, out: signedOut, key: key, skew: skew)
+}
+
+/// `relay` when it is a path of this site, such as `/reports?year=2026`; `/` for everything else. Everyone can write what
+/// comes back as `RelayState`: a redirect to it unchecked sends people who have just signed in to a stranger's page.
+public fun localPath(relay: String) -> String {
+    let b = relay.bytes()
+    let isLocal = b.count > 0 && b[0] == 47 && !(b.count > 1 && (b[1] == 47 || b[1] == 92)) && !b.any { it <= 32 || it == 127 }
+    if isLocal { relay } else { "/" }
+}
+
+fun trimmed(t: Tag) -> String = (t.text() ?? "").trim()
+
+fun attributes(t: Tag) -> [Attribute] {
+    var out: [Attribute] = []
+    for s in t.all(ASSERTION, "AttributeStatement") {
+        for a in s.all(ASSERTION, "Attribute") {
+            let values = a.all(ASSERTION, "AttributeValue").map { v -> v.text() ?? deep(v) }
+            out.append(Attribute(name: a.attribute("Name") ?? "", friendly: a.attribute("FriendlyName") ?? "", values: values))
+        }
+    }
+    out
+}
+
+/// The text of a value that is written with elements of its own, as some identifiers are.
+fun deep(t: Tag) -> String = t.elements().map { e -> trimmed(e) }.join(" ").trim()
+
+/// Unguessable, and a name in XML: those do not begin with a digit.
+fun newId() -> String = "_{crypto.hex(crypto.randomBytes(20))}"
+
+fun iso(t: Double) -> String = date.utc(t).iso()

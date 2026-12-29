@@ -52,6 +52,8 @@ GLYPHS = {
     "html": '<path d="M32 26L10 50L32 74M68 26L90 50L68 74"/><path d="M58 18L42 82" stroke-opacity="0.55"/>',
     # ldap: a badge with somebody on it
     "ldap": '<rect x="20" y="22" width="60" height="66" rx="10"/><path d="M50 10V30" stroke-opacity="0.55"/><circle cx="50" cy="48" r="9"/><path d="M34 74C35 60 65 60 66 74"/>',
+    # saml: through the door of another house, with an arrow
+    "saml": '<path d="M44 18H76Q82 18 82 24V76Q82 82 76 82H44"/><path d="M18 50H58"/><path d="M44 35L59 50L44 65"/><circle cx="69" cy="50" r="2.5" stroke-opacity="0.55"/>',
     # The owners of these products want permission for any use of their logo (read on
     # 2026-12-29), so what the package does is drawn instead, in nothing like the logo.
     # a table with a key column: SQL Server

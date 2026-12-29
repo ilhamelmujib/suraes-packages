@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=78">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=78" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=79">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=79" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The ninety-two official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The ninety-three official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -969,6 +969,20 @@
       <br><br>
       <code>v0.1.0</code> · <a href="ldap/#readme">guide</a> · <a href="ldap/CHANGELOG.md">changes</a>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-saml.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="saml/">saml</a></h3>
+      Lets the people of a company sign in to your program with their account there (single sign-on, SAML 2.0). Who somebody
+      is gets read only from the very bytes that the company signed.
+      <br><br>
+      <b>63 forged and wrong answers, all refused,</b> among them the eight known ways to wrap a signature. Tried with
+      Keycloak in a browser, not yet with Entra, Okta or Google. No encrypted assertions yet.
+      <br><br>
+      <code>v0.1.0</code> · <a href="saml/#readme">guide</a> · <a href="saml/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
   </tr>
 </table>
 
