@@ -48,6 +48,8 @@ GLYPHS = {
     "imap": '<path d="M10 56H32L38 68H62L68 56H90V88H10Z"/><path d="M26 44V12H74V44M26 14L50 34L74 14" stroke-opacity="0.55"/>',
     # barcode: a small code between the corners of a viewfinder
     "barcode": '<path d="M10 30V10H30M70 10H90V30M90 70V90H70M30 90H10V70"/><path d="M28 30V70M42 30V70M56 30V70M72 30V70" stroke-opacity="0.55"/>',
+    # html: a tag, with its slash
+    "html": '<path d="M32 26L10 50L32 74M68 26L90 50L68 74"/><path d="M58 18L42 82" stroke-opacity="0.55"/>',
     # The owners of these products want permission for any use of their logo (read on
     # 2026-12-29), so what the package does is drawn instead, in nothing like the logo.
     # a table with a key column: SQL Server

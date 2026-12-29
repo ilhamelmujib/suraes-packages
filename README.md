@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=76">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=76" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=77">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=77" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The ninety official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The ninety-one official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -947,6 +947,19 @@
       <br><br>
       <code>v0.1.0</code> · <a href="barcode/#readme">guide</a> · <a href="barcode/CHANGELOG.md">changes</a>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-html.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="html/">html</a></h3>
+      Reads any page of the web as a browser does: CSS selectors, text, Markdown for a language model, changes, and HTML from strangers made safe to show.
+      <br><br>
+      <b>All 3,890 page tests that browsers are tested with pass.</b> Selectors as fast as those of lexbor, a C library;
+      <code>clean</code> held against 375 known attacks, but nobody else has reviewed it yet.
+      <br><br>
+      <code>v0.1.0</code> · <a href="html/#readme">guide</a> · <a href="html/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top"></td>
   </tr>
 </table>
 
