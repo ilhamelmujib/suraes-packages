@@ -11,8 +11,8 @@ by older versions keep working.
   render asked for, so a page is not made larger again each time. On one machine: teams
   111 ns to 58 ns, bigtable 30 µs to 23 µs, escape 3.4 µs to 3.0 µs. `nameTo(&out, …)` writes
   to a list as before.
-- **The end of a text is escaped as one word** instead of a byte at a time, and the digits of
-  a number below 10000 are written with the same steps for one digit as for four.
+- **The end of a text is escaped as one word** instead of a byte at a time, and a
+  number below 10000 is written without a loop.
 - A `Render` type of your own that writes bytes that are not UTF-8 now leaves out that value;
   before, the whole page was empty.
 

@@ -161,9 +161,9 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 ### templates
 
-- **Ahead:** Escaping takes 0.8 of sailfish's cycles (0.7 with the next compiler); far ahead of templ and html/template (Go) in the official run.
-- **Behind:** sailfish is ahead on a table of numbers (1.4 times) and by 6% on a small page.
-- **Measured:** 2026-12-29, least cycles of 3 alternating runs.
+- **Ahead:** Ahead of sailfish, the fastest Rust engine, on all three pages: 0.85 of its cycles on a table of numbers, 0.69 on a small page, 0.58 on escaping (with the compiler after 2b6ed9b9). Far ahead of templ and html/template (Go) in the official run.
+- **Behind:** The official run is older than this work.
+- **Measured:** 2026-12-29, least cycles of 30 alternating runs, busy machine.
 
 ### ui
 
