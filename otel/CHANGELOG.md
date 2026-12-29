@@ -9,6 +9,7 @@
   with one list per lane (the bound on the queue is still on all spans together).
 - `Counter.add`, `UpDownCounter.add`, `Gauge.set`, `Histogram.record` take `attrs: [Attr]? = nil`
   (a list still works as before).
+- Needs Suraes 0.7 (`static let`).
 
 ## 0.1.1
 
