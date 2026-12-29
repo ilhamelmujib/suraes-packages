@@ -17,6 +17,7 @@ Faster, with the same pages byte for byte:
 - The stacks of emphasis delimiters and link openers are kept in their text nodes, with no lists of
   their own; the HTML writer looks once for each node whether its tags fit; a block is made and
   linked to its parent in one step.
+- Runs of plain text go straight to their node; the HTML writer takes blocks and inlines apart first.
 
 ## 0.2.0
 
