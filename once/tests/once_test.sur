@@ -1,0 +1,110 @@
+import inpostgres
+import inredis
+import lib as once
+import lib.{Answer, Found, Store}
+import pkg.postgres
+import pkg.redis
+import pkg.web
+import std.env
+import std.task.{Atomic}
+import std.time
+
+fun app(store: any Store, paid: Atomic[Int], mayRunAgain: Bool = false) -> web.App {
+    var a = web.App()
+    a.use(once.requests(store, by: { req -> req.header("user") ?? "" }, mayRunAgain: mayRunAgain))
+    a.post("/pay") { req ->
+        let what = req.text()?
+        if what == "nothing" { return err(req.fail(422, "pay what?")) }
+        let n = paid.add(1) + 1
+        if what == "slow" { time.sleep(0.2) }
+        if what == "broken" { return err(Error.msg("the bank is away")) }
+        var r = web.json(["number": n], status: 201)
+        r.headers.append(("Set-Cookie", "a=b"))
+        r
+    }
+    a
+}
+
+fun pay(a: web.App, what: String, key: String, user: String = "ana") -> web.Response =
+    a.handle(web.request("POST", "/pay", body: what, headers: if key == "" { ["user": user] } else { ["user": user, "idempotency-key": key] }))
+
+@test fun theSameRequestIsDoneOnce() {
+    let paid = Atomic(0)
+    let a = app(once.memory(), paid)
+    let first = pay(a, "10", "k1")
+    let second = pay(a, "10", "k1")
+    assertEq((first.status, first.text(), first.get("Idempotent-Replayed")), (201, "\{\"number\":1\}", nil))
+    assertEq((second.status, second.text(), second.get("Idempotent-Replayed"), second.get("Set-Cookie")), (201, "\{\"number\":1\}", "true", nil))
+    assertEq(second.get("Content-Type"), first.get("Content-Type"))
+    // another person with the same key, another key, and none
+    assertEq([pay(a, "10", "k1", user: "budi"), pay(a, "10", "k2"), pay(a, "10", ""), pay(a, "10", "")].map { it.text() }, (2..=5).map { "\{\"number\":{it}\}" })
+    assertEq(pay(a, "11", "k1").status, 422)
+    // what was refused may be put right and sent again
+    assertEq((pay(a, "nothing", "k3").status, pay(a, "10", "k3").status), (422, 201))
+}
+
+@test fun afterAFailureNobodyGuesses() {
+    let paid = Atomic(0)
+    let a = app(once.memory(), paid)
+    assertEq((pay(a, "broken", "k").status, pay(a, "broken", "k").status, paid.load()), (500, 500, 1))
+    let b = app(once.memory(), paid, mayRunAgain: true)
+    assertEq((pay(b, "broken", "k").status, pay(b, "broken", "k").status, paid.load()), (500, 500, 3))
+}
+
+@test fun twoAtTheSameMoment() {
+    let paid = Atomic(0)
+    let a = app(once.memory(), paid)
+    let all = (0..<4).toList().parMap { _ -> pay(a, "slow", "k").status }.sorted()
+    assertEq((all, paid.load()), ([201, 409, 409, 409], 1))
+}
+
+/// What every store has to do.
+fun checks(s: any Store) -> Result[(), Error] {
+    let key = "test-{time.now()}"
+    let a = Answer(status: 201, headers: [("A", "b \"c\"")], body: "aGFsbw==")
+    assertEq(s.claim(key, "m", 60)?, Found.new)
+    assertEq((s.claim(key, "m", 60)?, s.claim(key, "x", 60)?), (Found.busy, Found.other))
+    s.finish(key, a, 60)?
+    assertEq((s.claim(key, "m", 60)?, s.claim(key, "x", 60)?), (Found.done(a), Found.other))
+    s.free(key)?
+    assertEq(s.claim(key, "x", 1)?, Found.new)
+    time.sleep(1.1)
+    assertEq(s.claim(key, "m", 60)?, Found.new)
+    let won = (0..<8).toList().parMap { _ -> s.claim(key + "/race", "m", 60).unwrap() }.filter { it == Found.new }.count
+    assertEq(won, 1)
+    ok(())
+}
+
+@test fun theStores() -> Result[(), Error] {
+    checks(once.memory())?
+    if let some(addr) = env.var("REDIS_ADDR") { checks(inredis.store(redis.pool(addr)?))? }
+    if let some(url) = env.var("PG_URL") { checks(inpostgres.store(postgres.poolUrl(url, size: 8)?, table: "once_a")?)? }
+    ok(())
+}
+
+@test fun workInATransaction() -> Result[(), Error] {
+    let pool = postgres.poolUrl(env.var("PG_URL") ?? return ok(()), size: 8)?
+    pool.with { c ->
+        c.batch("drop table if exists once_b, once_paid; create table once_paid (n int)")?
+        inpostgres.install(c, table: "once_b")
+    }?
+    let pay = { key: String, mark: String, fails: Bool ->
+        pool.transaction { c ->
+            inpostgres.run(c, key: key, mark: mark, table: "once_b") { c ->
+                c.execute("insert into once_paid values (1)")?
+                c.batch("select pg_sleep(0.05)")?
+                if fails { c.batch("select 1 / 0")? }
+                (c.queryRow("select count(*) from once_paid")?).intAt(0)
+            }
+        }
+    }
+    assert(pay("e1", "", true).err() != nil)
+    // eight at the same moment: one works, the others wait and get what it gave
+    let all = (0..<8).toList().parMap { _ -> pay("e1", "", false).unwrap() }
+    assertEq(all.filter { if let .new(_) = it { true } else { false } }.count, 1)
+    assertEq(all.filter { if let .again(n) = it { n == 1 } else { false } }.count, 7)
+    if let .other = pay("e1", "other work", false)? {} else { panic("the key was used for other work") }
+    assertEq((pool.with { c -> c.queryRow("select count(*) from once_paid") }?).intAt(0)?, 1)
+    pool.with { c -> c.batch("drop table if exists once_a, once_b, once_paid") }.ok()
+    ok(())
+}

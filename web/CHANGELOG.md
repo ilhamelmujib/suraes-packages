@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `Request.bytes` gives the whole body or an error, and `Request.failure` the status that an error will have: for middleware.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 
 ## 0.7.0
