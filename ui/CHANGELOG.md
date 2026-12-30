@@ -4,6 +4,12 @@
 
 - `ui.colorProfile(.srgb)` or `.displayP3` says what the numbers of the app's colours mean on a Mac: without it a screen of many colours shows
   them stronger than a browser does. `ui.pickScreenColor { … }` gives the colour of any place on the screen, with the system's loupe.
+- `faultsOf(u)` finds what is wrong with a screen for the people who use it: words that do not fit or leave the screen, texts over each other,
+  too little contrast (measured in the picture), something too small to press, a control or picture without words for a screen reader, layers read in
+  another order than they are seen, words missing in the language. `assertEq(faultsOf(u), [])` in a test is enough. `Accept(view, .contrast, because: "…")` says in the
+  code that something is meant to be so. `app preview` tells the same of each look (the lines `faults` and `checked`), with the line of code that makes the view.
+- A look of `app preview` can be seen with eyes that tell fewer colours apart (`sight`).
+- **Fixed:** `PasswordField` has its label for a screen reader, and a `Button` that is not enabled or that loads says so.
 - `app preview` draws the app in many looks at once, beside the one that is used: sizes, dark, text sizes, languages, contrast and less
   motion (the lines `looks` and `wear` on stdin). Nine of a small screen took 26 ms, in the same process.
 - **Fixed:** more contrast (`ui` and the system's setting) reaches the code of an app under hot reload.
