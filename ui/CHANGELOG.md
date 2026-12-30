@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `app preview` draws the app in many looks at once, beside the one that is used: sizes, dark, text sizes, languages, contrast and less
+  motion (the lines `looks` and `wear` on stdin). Nine of a small screen took 26 ms, in the same process.
+- **Fixed:** more contrast (`ui` and the system's setting) reaches the code of an app under hot reload.
 - **Fixed:** `app ios dev --device` in a project never built for an iPhone before failed at the signing. With the phone locked it said that
   the app was ready; now it waits until the phone is unlocked, and says so.
 - `@preview("Empty list", width: 300)` over a function that gives a `Component`, a `Node` or a list of either: `app preview` shows it by
