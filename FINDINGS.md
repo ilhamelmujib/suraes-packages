@@ -234,6 +234,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | parquet | Apache Parquet files as lists of your own structs. Write a table that Pandas, DuckDB, Spark and BigQuery read, or read theirs. Only the columns that your struct has are read from the file. |
 | passkeys | Signing in without a password: a fingerprint, a face or a PIN on the person's own device. This is the server's part of passkeys (WebAuthn), with the few lines the page needs. |
 | pdf | PDF documents: invoices, receipts, reports, tickets. You say what is in them, and the package lays it out on as many pages as it takes. No browser, no C library, no template language. |
+| pretend | An HTTP server for tests that answers as told, slowly, in pieces, half or not at all, and plays back a recording that never holds a header of a request. A real server, so the program under test runs as it is. 86 files in this repository open a server of their own; the tests of `examples/uptime` no longer do. |
 | prometheus | The labels of a metric are a struct, so a wrong one does not compile: metrics for Prometheus, queries whose answers are structs too, and metrics of jobs that are over in a moment. |
 | pubsub | A message is yours for as long as you work on it: Google Cloud Pub/Sub with your own structs, sending that groups by itself, order by key, and a stop that loses nothing. |
 | pulsar | What a broken connection interrupts is neither lost nor done twice. A client for Apache Pulsar in its own binary protocol, without Java and without a C library. |

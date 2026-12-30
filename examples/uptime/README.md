@@ -2,7 +2,7 @@
 
 A command-line monitor for websites and services. It tells you when something goes down and when it comes back: a shop, an API, a database port. One binary, no extra server. History is kept in SQLite, and alerts are printed or sent by email. Uses the [`yaml`](../../yaml), [`sqlite`](../../sqlite) and [`smtp`](../../smtp) packages.
 
-Requires **Suraes 0.4 or newer**.
+Requires **Suraes 0.7 or newer**.
 
 ## What it shows
 
@@ -47,7 +47,7 @@ uptime/
 │   └── alert.sur     # protocol Alerter: print, email, memory (for tests)
 └── tests/
     ├── state_test.sur    # rules and configuration validation, no network
-    └── monitor_test.sur  # a small HTTP server on a free port; down, up, restart
+    └── monitor_test.sur  # against a pretend server (pkg.pretend); down, up, restart
 ```
 
 The layout is flat: one file per role. The most important rule, when a target counts as down, lives in `state.sur` as the pure function `next(state, up, reason, failures) -> (State, Change?)`.

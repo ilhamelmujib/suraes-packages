@@ -1,0 +1,311 @@
+//! The server: reads requests, looks up what to answer, and remembers what it was asked.
+import reply
+import reply.{Reply}
+import std.json as js
+import std.net
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.url
+
+/// A request that came.
+public struct Asked {
+    public method: String
+    /// Without the query, as it came: a `/` within a part is `%2F` still.
+    public path: String
+    /// As it came, without the `?`.
+    public query: String = ""
+    /// The names in small letters.
+    public headers: [String: String] = [:]
+    public body: [UInt8] = []
+    /// Set for the closure that answers: `:id` of `GET /orders/:id`.
+    params: [String: String] = [:]
+
+    public fun text() -> String = net.anyText(self.body)
+
+    public fun json[T: Json]() fails Error -> T = js.decode[T](self.text())
+
+    /// The value of `:name` in the path; empty when there is none.
+    public fun param(name: String) -> String = self.params.get(name) ?? ""
+
+    /// The value of `name` in the query; empty when there is none.
+    public fun value(name: String) -> String = (url.parseQuery(self.query, lenient: true) ?? []).find { p -> p.0 == name }.map { p -> p.1 } ?? ""
+
+    public fun header(name: String) -> String = self.headers.get(name.lowercased()) ?? ""
+}
+
+struct Rule {
+    what: String
+    /// How often it still answers; -1 for ever.
+    left: Int
+    answer: (Asked) -> Reply
+}
+
+/// A server on this computer. It is told what to answer, also while it runs.
+public class Server {
+    let listener: net.Listener
+    /// Where it is: `http://127.0.0.1:51234`.
+    public let url: String
+    let isOver: Atomic[Bool] = Atomic(false)
+    let rules: Mutex[[Rule]] = Mutex([])
+    let turns: Mutex[[Rule]] = Mutex([])
+    let log: Mutex[[Asked]] = Mutex([])
+    let lost: Mutex[[String]] = Mutex([])
+
+    /// Answers `what` with what `answer` makes of the request. The last one told counts.
+    ///
+    /// @param what the method and the path: `GET /orders/:id`; `*` as the method is any, and at the end of a path all below it
+    public fun on(what: String, answer: (Asked) -> Reply) =
+        self.rules.with { inout l -> l.push(Rule(what: checked(what), left: -1, answer: answer)) }
+
+    /// The next `times` requests for `what` get `reply`, before what `on` says.
+    public fun next(what: String, reply: Reply, times: Int = 1) =
+        self.turns.with { inout l -> l.push(Rule(what: checked(what), left: times, answer: { _ -> reply })) }
+
+    /// What came so far for `what`, in order; all when it is empty.
+    public fun asked(what: String = "") -> [Asked] = self.log.get().filter { a -> what.isEmpty || matched(what, a) != nil }
+
+    /// The requests that nothing was told about, as `GET /oders`. They got a 404 that says so.
+    public fun unknown() -> [String] = self.lost.get()
+
+    /// Forgets what came.
+    public fun forget() {
+        self.log.with { inout l -> l.clear() }
+        self.lost.with { inout l -> l.clear() }
+    }
+
+    fun answerTo(a: Asked) -> Reply {
+        self.log.with { inout l -> l.push(a) }
+        for (box, isTurns) in [(self.turns, true), (self.rules, false)] {
+            let found: (Rule, Asked)? = box.with { inout l ->
+                for k in 0..<l.count {
+                    // turns go in order; of the rules the last one told counts
+                    let i = if isTurns { k } else { l.count - 1 - k }
+                    let r = l[i]
+                    let params = matched(r.what, a) ?? continue
+                    if r.left > 1 {
+                        l[i].left -= 1
+                    } else if r.left == 1 {
+                        l.remove(i)
+                    }
+                    return some((r, a.with(params: params)))
+                }
+                nil
+            }
+            // (outside of the lock: the closure may tell the server more)
+            if let (r, known) = found {
+                return (r.answer)(known)
+            }
+        }
+        self.lost.with { inout l -> l.push("{a.method} {a.path}") }
+        reply.text("pretend: nothing was told about {a.method} {a.path}\n", status: 404)
+    }
+
+    fun accepts() {
+        scope {
+            while let ok(c) = self.listener.accept() {
+                if self.isOver.load() {
+                    c.close()
+                    break
+                }
+                spawn {
+                    self.serves(c)
+                    c.close()
+                }
+            }
+        }
+    }
+
+    fun serves(c: net.Conn) {
+        var buf: [UInt8] = []
+        while let some(a) = heard(c, &buf) {
+            let r = self.answerTo(a)
+            if !said(c, a, r) || a.header("connection").lowercased() == "close" {
+                return
+            }
+        }
+    }
+}
+
+fun checked(what: String) -> String {
+    let (method, path) = what.splitOnce(" ") ?? ("", "")
+    if method.isEmpty || !path.startsWith("/") {
+        panic("pretend: \"{what}\" is not a method and a path, as GET /orders/:id")
+    }
+    what
+}
+
+/// The values of the `:names` when `a` is what `what` says, else nil.
+fun matched(what: String, a: Asked) -> [String: String]? {
+    let (method, path) = what.splitOnce(" ") ?? return nil
+    if method != "*" && method != a.method {
+        return nil
+    }
+    let want = path.split("/")
+    let have = a.path.split("/")
+    var params: [String: String] = [:]
+    for i in 0..<want.count {
+        if want[i] == "*" && i == want.count - 1 && have.count > i {
+            return params
+        }
+        if i >= have.count {
+            return nil
+        }
+        if want[i].startsWith(":") && !have[i].isEmpty {
+            params[want[i][1:]] = url.percentDecode(have[i]) ?? have[i]
+        } else if want[i] != have[i] {
+            return nil
+        }
+    }
+    if want.count == have.count { params } else { nil }
+}
+
+/// The next line, without its end, and nil when the client is gone.
+fun line(c: net.Conn, inout buf: [UInt8]) -> String? {
+    var i = 0
+    loop {
+        while i < buf.count {
+            if buf[i] == 10 {
+                let l = net.anyText(buf, from: 0, to: if i > 0 && buf[i - 1] == 13 { i - 1 } else { i })
+                buf = buf[i + 1:]
+                return l
+            }
+            i += 1
+        }
+        if (c.readInto(&buf).ok() ?? 0) == 0 {
+            return nil
+        }
+    }
+}
+
+fun taken(c: net.Conn, inout buf: [UInt8], n: Int) -> [UInt8]? {
+    while buf.count < n {
+        if (c.readInto(&buf).ok() ?? 0) == 0 {
+            return nil
+        }
+    }
+    let out = buf[:n]
+    buf = buf[n:]
+    out
+}
+
+fun heard(c: net.Conn, inout buf: [UInt8]) -> Asked? {
+    let first = line(c, &buf) ?? return nil
+    let words = first.split(" ")
+    if words.count < 2 {
+        return nil
+    }
+    var headers: [String: String] = [:]
+    loop {
+        let l = line(c, &buf) ?? return nil
+        if l.isEmpty {
+            break
+        }
+        let (name, value) = l.splitOnce(":") ?? continue
+        let n = name.lowercased()
+        headers[n] = if let old = headers.get(n) { "{old}, {value.trim()}" } else { value.trim() }
+    }
+    if (headers.get("expect") ?? "").lowercased() == "100-continue" {
+        let _ = c.writeText("HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    var body: [UInt8] = []
+    if (headers.get("transfer-encoding") ?? "").lowercased().contains("chunked") {
+        loop {
+            let l = line(c, &buf) ?? return nil
+            let n = hexIn((l.splitOnce(";") ?? (l, "")).0.trim()) ?? return nil
+            if n == 0 {
+                while let some(rest) = line(c, &buf) {
+                    if rest.isEmpty {
+                        break
+                    }
+                }
+                break
+            }
+            body += taken(c, &buf, n) ?? return nil
+            let _ = line(c, &buf)
+        }
+    } else {
+        body = taken(c, &buf, (headers.get("content-length") ?? "0").parseInt().ok() ?? 0) ?? return nil
+    }
+    let (path, query) = words[1].splitOnce("?") ?? (words[1], "")
+    Asked(method: words[0], path: path, query: query, headers: headers, body: body)
+}
+
+fun hexIn(s: String) -> Int? {
+    var n = 0
+    for c in s.lowercased().chars() {
+        let at = "0123456789abcdef".find("{c}") ?? return nil
+        n = n * 16 + at
+    }
+    if s.isEmpty || s.count > 8 { nil } else { n }
+}
+
+/// Sends the answer; whether the connection can go on.
+fun said(c: net.Conn, a: Asked, r: Reply) -> Bool {
+    if r.wait > 0.0 {
+        time.sleep(r.wait)
+    }
+    if r.breaksAt == -2 {
+        return false
+    }
+    let hasBody = r.status >= 200 && r.status != 204 && r.status != 304
+    var head = "HTTP/1.1 {r.status} {if r.status < 400 { "OK" } else { "No" }}\r\n"
+    for (name, value) in r.headers {
+        head += "{name}: {value}\r\n"
+    }
+    if r.isOpenEnded {
+        head += "Transfer-Encoding: chunked\r\n"
+    } else if hasBody {
+        head += "Content-Length: {r.pieces.fold(0) { s, p -> s + p.count }}\r\n"
+    }
+    if c.writeText("{head}\r\n").isErr() {
+        return false
+    }
+    if !hasBody || a.method == "HEAD" {
+        return true
+    }
+    var sent = 0
+    for i in 0..<r.pieces.count {
+        if r.breaksAt >= 0 && sent >= r.breaksAt {
+            return false
+        }
+        if i > 0 && r.pause > 0.0 {
+            time.sleep(r.pause)
+        }
+        let all = r.pieces[i]
+        let p = if r.breaksAt >= 0 { all[:all.count.min(r.breaksAt - sent)] } else { all }
+        let framed = if r.isOpenEnded { "{hexOf(all.count)}\r\n".bytes() + p + if p.count == all.count { "\r\n".bytes() } else { [] } } else { p }
+        if c.write(framed).isErr() {
+            return false
+        }
+        sent += p.count
+    }
+    if r.breaksAt >= 0 {
+        return false
+    }
+    !r.isOpenEnded || c.writeText("0\r\n\r\n").isOk()
+}
+
+fun hexOf(n: Int) -> String = if n < 16 { "0123456789abcdef"[n:n + 1] } else { hexOf(n / 16) + hexOf(n % 16) }
+
+/// Runs `use` with a server, which is gone when it returns.
+public fun served[T](use: (Server) -> T) -> T {
+    let l = net.listen("127.0.0.1:0").unwrap()
+    let s = Server(listener: l, url: "http://{l.address}")
+    let out = scope {
+        let running = spawn s.accepts()
+        let out = use(s)
+        s.isOver.store(true)
+        // wakes the task that waits for a connection; one that is still in the middle of an answer is stopped
+        if let ok(c) = net.connect(l.address, timeout: 1.0) {
+            c.close()
+        }
+        running.cancel()
+        out
+    }
+    l.close()
+    // a closure that uses the server is kept by the server: without this neither would ever go
+    s.rules.with { inout r -> r.clear() }
+    s.turns.with { inout r -> r.clear() }
+    out
+}
