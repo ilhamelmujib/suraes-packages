@@ -40,6 +40,9 @@ let mine = shelf.within("customer 7")                               // sees only
 
 - **A piece keeps its heading.** Markdown is cut at its headings, and each piece begins with those it stands under:
   `Returns — Deadline: Within 7 days.` Plain text is cut at its paragraphs.
+- **A piece has 800 characters at most.** Models for vectors read a set number of tokens and drop the rest without a word; 800
+  characters of Japanese are more than the 512 that many of them take. With [`tokens`](../tokens/) a piece is as long as the model
+  allows: `rag.open(ai, cut: { text, title -> rag.cut(text, title: title, most: 400, size: { s -> t.count(s) }) })`.
 - **The search goes by meaning and by words together**, so it finds "send it back" for "return", and also `SKU-4471`.
 - **"Not in here" is an answer.** When nothing is near enough, the model is not asked. When the model reads the pieces
   and does not find it, it says so. Both times `a.isFound` is false and `a.text` is your `notFound`.

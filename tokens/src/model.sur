@@ -1,0 +1,578 @@
+//! A tokenizer from its file to the numbers of a text.
+
+import std.base64
+import std.crypto
+import std.json
+import std.json.{Value}
+import std.net
+import std.unicode
+import chars.{MARKS, among, small}
+import charsmap.{Charsmap}
+import pairs.{Pairs, Work}
+import rules.{Cut, Eye, OLD, ruleOf}
+import trie.{Trie}
+import unigram.{Unigram, width}
+import wordpiece.{WordPiece}
+
+public enum Model {
+    pairs(Pairs)
+    unigram(Unigram)
+    wordPiece(WordPiece)
+}
+
+/// What is done to a text before it is cut.
+public enum Step {
+    nfc
+    nfd
+    nfkc
+    nfkd
+    small
+    noAccents
+    replace(String, String)
+    /// runs of spaces become one
+    oneSpace
+    front(String)
+    map(Charsmap)
+}
+
+/// `▁` or a space in front of a text that has none.
+public enum Front {
+    never
+    first
+    always
+}
+
+public struct Engine {
+    model: Model
+    eye: Eye
+    steps: [Step] = []
+    cuts: [Cut] = []
+    /// spaces are written `▁`, and whether one stands in front
+    lines: Bool = false
+    front: Front = .never
+    /// a text starts with a space (RoBERTa's `add_prefix_space`)
+    space: Bool = false
+    /// tokens that are found in every text, and those a program has to ask for
+    always: Trie? = nil
+    marks: Trie? = nil
+    /// marks that take the white space before or after them along
+    left: Set[Int] = Set[Int]()
+    right: Set[Int] = Set[Int]()
+    /// spaces come back from `▁`, and one in front was not in the text
+    public marksSpaces: Bool = false
+    public addsSpace: Bool = false
+    /// what stands around every text
+    public before: [Int] = []
+    public after: [Int] = []
+    /// the text of the tokens that are not in the model itself
+    public added: [Int: String] = [:]
+    /// the words, by number, of a model that does not keep them itself
+    public words: [String] = []
+
+    /// The tokens of `b` in the order of the text.
+    public fun encode(b: [UInt8], marks: Bool, inout out: [Int]) {
+        var w = Work()
+        let tree = if marks { self.marks } else { self.always }
+        let t = tree else {
+            self.plain(b, true, &out, &w)
+            return
+        }
+        var from = 0
+        var i = 0
+        while i < b.count {
+            let (id, to) = t.longest(b, i)
+            if id < 0 {
+                i += width(b[i])
+                continue
+            }
+            var end = i
+            if self.left.contains(id) {
+                while end > from && isBlank(b[end - 1]) {
+                    end -= 1
+                }
+            }
+            self.plain(if from == 0 && end == b.count { b } else { b[from:end] }, from == 0, &out, &w)
+            out.append(id)
+            i = to
+            if self.right.contains(id) {
+                while i < b.count && isBlank(b[i]) {
+                    i += 1
+                }
+            }
+            from = i
+        }
+        self.plain(if from == 0 { b } else { b[from:] }, from == 0, &out, &w)
+    }
+
+    fun plain(text: [UInt8], isFirst: Bool, inout out: [Int], inout w: Work) {
+        if text.isEmpty {
+            return
+        }
+        let b = self.normal(text)
+        when self.model {
+            .wordPiece(p) -> p.encode(net.anyText(b), &out)
+            .unigram(u) -> {
+                if self.cuts.isEmpty {
+                    self.waved(u, b, &out)
+                } else {
+                    var pieces: [Int] = []
+                    self.eye.cut(.spaces, b, 0, b.count, &pieces)
+                    for p in pieces {
+                        self.waved(u, b[p >> 32:p & 0xffffffff], &out)
+                    }
+                }
+            }
+            .pairs(p) -> {
+                var c = b
+                if self.space && c[0] != 32 {
+                    c = [32]
+                    c.addAll(b)
+                }
+                if self.lines {
+                    c = lined(c, when self.front {
+                        .never -> false
+                        .first -> isFirst
+                        .always -> true
+                    })
+                }
+                if self.cuts.isEmpty {
+                    p.encode(c, 0, c.count, &out, &w)
+                    return
+                }
+                var pieces: [Int] = []
+                self.eye.cut(self.cuts[0], c, 0, c.count, &pieces)
+                for k in 1..<self.cuts.count.max(1) {
+                    var more: [Int] = []
+                    for x in pieces {
+                        self.eye.cut(self.cuts[k], c, x >> 32, x & 0xffffffff, &more)
+                    }
+                    pieces = more
+                }
+                for x in pieces {
+                    p.encode(c, x >> 32, x & 0xffffffff, &out, &w)
+                }
+            }
+        }
+    }
+
+    fun normal(text: [UInt8]) -> [UInt8] {
+        var b = text
+        var plain = b.all { c -> c < 128 }
+        for s in self.steps {
+            when s {
+                .nfc -> if !plain { b = net.anyText(b).nfc().bytes() }
+                .nfd -> if !plain { b = net.anyText(b).nfd().bytes() }
+                .nfkc -> if !plain { b = net.anyText(b).nfkc().bytes() }
+                .nfkd -> if !plain { b = net.anyText(b).nfkd().bytes() }
+                .small -> b = joined(net.anyText(b).chars().map { c -> Char(small(Int(c))) })
+                .noAccents -> if !plain { b = joined(net.anyText(b).chars().filter { c -> !among(MARKS, Int(c)) }) }
+                .replace(from, to) -> {
+                    b = net.anyText(b).replace(from, to).bytes()
+                    plain = false
+                }
+                .oneSpace -> {
+                    var c: [UInt8] = []
+                    for i in 0..<b.count {
+                        if b[i] != 32 || i == 0 || b[i - 1] != 32 {
+                            c.append(b[i])
+                        }
+                    }
+                    b = c
+                }
+                .front(what) -> {
+                    var c = what.bytes()
+                    c.addAll(b)
+                    b = c
+                }
+                .map(m) -> b = m.normalize(net.anyText(b))
+            }
+        }
+        b
+    }
+
+    /// The text with `▁`, each piece from one to the next on its own.
+    fun waved(u: Unigram, b: [UInt8], inout out: [Int]) {
+        if b.isEmpty {
+            return
+        }
+        let t = lined(b, true)
+        var from = 0
+        for i in 1..<t.count {
+            if isLine(t, i) {
+                u.encode(t, from, i, &out)
+                from = i
+            }
+        }
+        u.encode(t, from, t.count, &out)
+    }
+
+    /// What token `id` stands for.
+    public fun put(id: Int, inout out: [UInt8]) {
+        if let s = self.added.get(id) {
+            out.addAll(s.bytes())
+            return
+        }
+        when self.model {
+            .pairs(p) -> p.put(id, &out)
+            _ -> if id >= 0 && id < self.words.count { out.addAll(self.words[id].bytes()) }
+        }
+    }
+
+    public fun count() -> Int {
+        var n = when self.model {
+            .pairs(p) -> p.count()
+            _ -> self.words.count
+        }
+        for i in self.added.keys() {
+            n = n.max(i + 1)
+        }
+        n
+    }
+
+    /// The bytes a token of the form `<0x41>` stands for are single ones.
+    public fun byteOf(id: Int) -> Int? = when self.model {
+        .pairs(p) -> if p.chars { p.bytes.indexOf(id) } else { nil }
+        _ -> nil
+    }
+
+    public fun joinsWords() -> Bool = when self.model {
+        .wordPiece(_) -> true
+        _ -> false
+    }
+
+    mutating fun know(tokens: [(String, Int, Bool)]) {
+        let plain = tokens.filter { t -> !t.2 }.map { t -> (t.0, t.1) }
+        if !plain.isEmpty {
+            always = Trie.numbered(plain)
+        }
+        if !tokens.isEmpty {
+            marks = Trie.numbered(tokens.map { t -> (t.0, t.1) })
+        }
+        for (s, i, _) in tokens {
+            added[i] = s
+        }
+    }
+}
+
+fun isBlank(c: UInt8) -> Bool = c == 32 || (c >= 9 && c <= 13)
+
+fun isLine(b: [UInt8], i: Int) -> Bool = i + 2 < b.count && b[i] == 0xe2 && b[i + 1] == 0x96 && b[i + 2] == 0x81
+
+/// `▁` for each space, and one in front if asked for and not there.
+fun lined(b: [UInt8], front: Bool) -> [UInt8] {
+    var t: [UInt8] = []
+    t.reserveCapacity(b.count + b.count / 2 + 3)
+    if front && b[0] != 32 && !isLine(b, 0) {
+        t.addAll([0xe2, 0x96, 0x81])
+    }
+    for c in b {
+        if c == 32 { t.addAll([0xe2, 0x96, 0x81]) } else { t.append(c) }
+    }
+    t
+}
+
+fun joined(cs: [Char]) -> [UInt8] = cs.map { c -> "{c}" }.join("").bytes()
+
+fun fail(what: String) -> Error = Error.msg("tokens: {what}")
+
+fun field(v: Value, key: String) -> String? = v.get(key)?.asStr()
+
+fun isOn(v: Value, key: String, none: Bool) -> Bool = v.get(key)?.asBool() ?? none
+
+/// The steps of a `Sequence`, or the one step there is.
+fun parts(v: Value?, key: String) -> [Value] {
+    let x = v else { return [] }
+    if x.isNull() {
+        return []
+    }
+    if field(x, "type") == "Sequence" { x.get(key)?.asList() ?? [] } else { [x] }
+}
+
+/// OpenAI's files: a token in base64 and its number in each line.
+public fun ofRanks(data: [UInt8], cut: Cut, marks: [(String, Int)]) fails -> Engine {
+    var texts: [[UInt8]] = []
+    texts.reserveCapacity(200000)
+    for line in net.anyText(data).split("\n") {
+        if line.isEmpty {
+            continue
+        }
+        let at = line.find(" ") else { return err(fail("a line without a number in the vocabulary")) }
+        let (some(t), some(n)) = (base64.decode(line[:at]), line[at + 1:].trim().parseInt().ok()) else { return err(fail("a line of the vocabulary is not understood: {line}")) }
+        if n < texts.count || n > texts.count + 1000 {
+            return err(fail("the numbers of the vocabulary are not in order"))
+        }
+        while texts.count < n {
+            texts.append([])
+        }
+        texts.append(t)
+    }
+    var p = Pairs.of(texts)
+    p.whole = true
+    p.bytes = [p.find([UInt8(i)], 0, 1) for i in 0..<256]
+    if p.bytes.contains(-1) {
+        return err(fail("a vocabulary without all single bytes"))
+    }
+    var e = Engine(model: .pairs(p), eye: Eye.open(), cuts: [cut])
+    e.know(marks.map { m -> (m.0, m.1, true) })
+    e
+}
+
+/// A `tokenizer.json`, as Hugging Face's `tokenizers` writes it.
+public fun ofJson(text: String) fails -> Engine {
+    let v = json.decode[Value](text)?
+    let m = v.get("model") else { return err(fail("no `model` in the file")) }
+    var tokens: [(String, Int, Bool)] = []
+    var ids: [String: Int] = [:]
+    var left = Set[Int]()
+    var right = Set[Int]()
+    for t in v.get("added_tokens")?.asList() ?? [] {
+        if let (some(c), some(i)) = (field(t, "content"), t.get("id")?.asInt()) {
+            tokens.append((c, i, isOn(t, "special", false)))
+            ids[c] = i
+            if isOn(t, "lstrip", false) {
+                left.insert(i)
+            }
+            if isOn(t, "rstrip", false) {
+                right.insert(i)
+            }
+        }
+    }
+    var steps: [Step] = []
+    var piece = if m.get("max_input_chars_per_word") != nil { some(wordPiece(m)?) } else { nil }
+    for n in parts(v.get("normalizer"), "normalizers") {
+        when field(n, "type") ?? "" {
+            "NFC" -> steps.append(.nfc)
+            "NFD" -> steps.append(.nfd)
+            "NFKC" -> steps.append(.nfkc)
+            "NFKD" -> steps.append(.nfkd)
+            "Lowercase" -> steps.append(.small)
+            "StripAccents" -> steps.append(.noAccents)
+            "Prepend" -> steps.append(.front(field(n, "prepend") ?? ""))
+            "Precompiled" -> {
+                let map = Charsmap.of(base64.decode(field(n, "precompiled_charsmap") ?? "") ?? []) else { return err(fail("a broken `precompiled_charsmap`")) }
+                steps.append(.map(map))
+            }
+            "Replace" -> {
+                let to = field(n, "content") ?? ""
+                if let from = n.get("pattern")?.get("String")?.asStr() {
+                    steps.append(.replace(from, to))
+                } else if n.get("pattern")?.get("Regex")?.asStr() == " \{2,\}" && to == " " {
+                    steps.append(.oneSpace)
+                } else {
+                    return err(fail("a `Replace` that is not known: {n}"))
+                }
+            }
+            "BertNormalizer" -> {
+                var w = piece else { return err(fail("a BertNormalizer without WordPiece")) }
+                w.clean = isOn(n, "clean_text", true)
+                w.chinese = isOn(n, "handle_chinese_chars", true)
+                w.lower = isOn(n, "lowercase", true)
+                w.accents = isOn(n, "strip_accents", w.lower)
+                piece = w
+            }
+            other -> return err(fail("the normalizer `{other}` is not known"))
+        }
+    }
+    let spaced = steps.any { s -> if let .replace(" ", _) = s { true } else { false } }
+    var cuts: [Cut] = []
+    var lines = false
+    var overBytes = false
+    var space = false
+    var front = Front.never
+    for p in parts(v.get("pre_tokenizer"), "pretokenizers") {
+        when field(p, "type") ?? "" {
+            "BertPreTokenizer" -> if piece == nil { return err(fail("a BertPreTokenizer without WordPiece")) }
+            "WhitespaceSplit" -> cuts.append(.spaces)
+            "Digits" -> {
+                let one = isOn(p, "individual_digits", false)
+                cuts.append(if overBytes { .digitsOfBytes(one: one) } else { .digits(if one { 1 } else { 0 }) })
+            }
+            "Punctuation" -> {
+                if field(p, "behavior") != "Contiguous" {
+                    return err(fail("a `Punctuation` that is not known: {p}"))
+                }
+                cuts.append(.signs)
+            }
+            "ByteLevel" -> {
+                overBytes = true
+                space = isOn(p, "add_prefix_space", false)
+                if isOn(p, "use_regex", true) {
+                    cuts.append(OLD)
+                }
+            }
+            "Metaspace" -> {
+                lines = true
+                front = when field(p, "prepend_scheme") ?? if isOn(p, "add_prefix_space", true) { "always" } else { "never" } {
+                    "always" -> .always
+                    "first" -> .first
+                    _ -> .never
+                }
+                if isOn(p, "split", true) && m.get("merges") != nil {
+                    cuts.append(.lines)
+                }
+            }
+            "Split" -> {
+                let one = p.get("pattern")?.get("String")?.asStr()
+                if one == " " && spaced {
+                    // the steps before leave no space
+                    continue
+                }
+                let r = p.get("pattern")?.get("Regex")?.asStr() ?? ""
+                let rule = ruleOf(r) else { return err(fail("the pattern the text is split by is not known: {one ?? r}")) }
+                cuts.append(rule)
+            }
+            other -> return err(fail("the pre-tokenizer `{other}` is not known"))
+        }
+    }
+    var words: [String] = []
+    let model = if let w = piece {
+        words = byNumber(m)?
+        Model.wordPiece(w)
+    } else if m.get("merges") != nil {
+        Model.pairs(bytePairs(m, ids, overBytes)?)
+    } else if m.get("unk_id") != nil {
+        if front == .first || !lines {
+            return err(fail("a unigram model with other spaces than are known"))
+        }
+        Model.unigram(unigram(m, &words)?)
+    } else {
+        return err(fail("a tokenizer of the kind `{field(m, "type") ?? "?"}` is not known (BPE, WordPiece and Unigram are)"))
+    }
+    var e = Engine(model: model, eye: Eye.open(), steps: steps, cuts: cuts, lines: lines, front: front, space: space, left: left, right: right, words: words)
+    e.marksSpaces = lines || spaced
+    e.addsSpace = space || lines && front != .never || steps.any { s -> if let .front(_) = s { true } else { false } }
+    e.know(tokens)
+    around(v.get("post_processor"), ids, &e)
+    e
+}
+
+/// The tokens around every text.
+fun around(post: Value?, ids: [String: Int], inout e: Engine) {
+    for p in parts(post, "processors") {
+        var inside = false
+        for x in p.get("single")?.asList() ?? [] {
+            if x.get("Sequence") != nil {
+                inside = true
+            } else if let i = ids.get(x.get("SpecialToken")?.get("id")?.asStr() ?? "") {
+                if inside { e.after.append(i) } else { e.before.append(i) }
+            }
+        }
+        // {"cls": ["[CLS]", 101], "sep": ["[SEP]", 102]}
+        if let (some(c), some(s)) = (p.get("cls")?.at(1)?.asInt(), p.get("sep")?.at(1)?.asInt()) {
+            e.before = [c]
+            e.after = [s]
+        }
+    }
+}
+
+fun byNumber(m: Value) fails -> [String] {
+    var out: [String] = []
+    for (w, i) in m.get("vocab")?.asMap() ?? [:] {
+        let n = i.asInt() ?? -1
+        if n < 0 || n > 1 << 24 {
+            return err(fail("a token without a number"))
+        }
+        while out.count <= n {
+            out.append("")
+        }
+        out[n] = w
+    }
+    out
+}
+
+fun wordPiece(m: Value) fails -> WordPiece {
+    var words: [String: Int] = [:]
+    for (w, i) in m.get("vocab")?.asMap() ?? [:] {
+        words[w] = i.asInt() ?? 0
+    }
+    let u = words.get(field(m, "unk_token") ?? "[UNK]") else { return err(fail("a vocabulary without its unknown token")) }
+    WordPiece.of(words, u, mark: field(m, "continuing_subword_prefix") ?? "##", longest: m.get("max_input_chars_per_word")?.asInt() ?? 100)
+}
+
+fun unigram(m: Value, inout names: [String]) fails -> Unigram {
+    var words: [(String, Double)] = []
+    for w in m.get("vocab")?.asList() ?? [] {
+        let (some(s), some(p)) = (w.at(0)?.asStr(), w.at(1)?.asDouble()) else { return err(fail("the vocabulary is not understood")) }
+        words.append((s, p))
+        names.append(s)
+    }
+    Unigram.of(words, m.get("unk_id")?.asInt() ?? 0)
+}
+
+fun bytePairs(m: Value, added: [String: Int], overBytes: Bool) fails -> Pairs {
+    if !(field(m, "continuing_subword_prefix") ?? "").isEmpty || !(field(m, "end_of_word_suffix") ?? "").isEmpty {
+        return err(fail("byte-pair encoding with marks at parts of words is not known"))
+    }
+    let names = byNumber(m)?
+    let back = letters()
+    var texts: [[UInt8]] = []
+    texts.reserveCapacity(names.count)
+    for s in names {
+        texts.append(if overBytes { plainBytes(s, back) } else { s.bytes() })
+    }
+    var p = Pairs.of(texts)
+    var learnt: [(Int, Int, Int)] = []
+    for x in m.get("merges")?.asList() ?? [] {
+        var (a, b) = ("", "")
+        if let s = x.asStr() {
+            let at = s.find(" ") else { return err(fail("a pair is not understood: {s}")) }
+            a = s[:at]
+            b = s[at + 1:]
+        } else {
+            a = x.at(0)?.asStr() ?? ""
+            b = x.at(1)?.asStr() ?? ""
+        }
+        let l = if overBytes { plainBytes(a, back) } else { a.bytes() }
+        let r = if overBytes { plainBytes(b, back) } else { b.bytes() }
+        var both = l
+        both.addAll(r)
+        let (i, j, k) = (p.find(l, 0, l.count), p.find(r, 0, r.count), p.find(both, 0, both.count))
+        if i < 0 || j < 0 || k < 0 {
+            return err(fail("a pair that is not in the vocabulary: {a} {b}"))
+        }
+        learnt.append((i, j, k))
+    }
+    p.learn(learnt)
+    p.whole = isOn(m, "ignore_merges", false)
+    if overBytes {
+        p.bytes = [p.find([UInt8(i)], 0, 1) for i in 0..<256]
+    } else {
+        p.chars = true
+        if isOn(m, "byte_fallback", false) {
+            for i in 0..<256 {
+                let s = "<0x{crypto.hex([UInt8(i)]).uppercased()}>".bytes()
+                p.bytes.append(p.find(s, 0, s.count))
+            }
+        }
+        if let u = field(m, "unk_token") {
+            let s = u.bytes()
+            p.unknown = p.find(s, 0, s.count)
+            p.fuse = isOn(m, "fuse_unk", false)
+        }
+    }
+    p
+}
+
+/// GPT-2 writes each byte as a letter that can be seen: the byte of every such letter.
+fun letters() -> [Int] {
+    var out: [Int] = List.filled(400, -1)
+    var next = 256
+    for b in 0..<256 {
+        if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 {
+            out[b] = b
+        } else {
+            out[next] = b
+            next += 1
+        }
+    }
+    out
+}
+
+fun plainBytes(s: String, back: [Int]) -> [UInt8] {
+    var out: [UInt8] = []
+    for c in s.chars() {
+        let n = Int(c)
+        if n < 400 && back[n] >= 0 { out.append(UInt8(back[n])) } else { out.addAll("{c}".bytes()) }
+    }
+    out
+}
