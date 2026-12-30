@@ -1,0 +1,190 @@
+//! Work that waits for others, several pieces at a time and not more.
+//!
+//! ```
+//! import pkg.parallel
+//! import pkg.parallel.{Queue}
+//!
+//! let pages = parallel.all(addresses, atOnce: 8) { fetch(it) }?     // the first failure stops the rest
+//!
+//! let pictures = Queue[String, Picture](atOnce: 4)                 // one for the whole app
+//! let p = pictures.run(address) { load(address) }                  // waits for its turn
+//! ```
+//!
+//! For work that never fails, or where each failure is looked at by itself, the standard library has
+//! `channel.map(xs, atOnce: 8)`; for work that computes in place of waiting, `xs.parMap(f)`.
+
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+
+/// `f` of each of `xs`, at most `atOnce` at the same time: the results in the order of `xs`, or the error that came first.
+///
+/// After an error nothing new is begun, and what is on its way is stopped at the next place where it waits.
+///
+/// ```
+/// let sizes = parallel.all(files, atOnce: 4) { upload(it) }?
+/// ```
+public fun all[T, U, E](xs: [T], atOnce: Int = 8, f: (T) -> Result[U, E]) -> Result[[U], E] {
+    assert(atOnce > 0, "parallel.all: atOnce is {atOnce}")
+    let next = Atomic(0)
+    let hands = atOnce.min(xs.count)
+    // the first error, and a word from each hand that has nothing more to do
+    let wrong: Mutex[E?] = Mutex(nil)
+    let ended = Channel[Bool](capacity: hands.max(1))
+    var out: [U?] = List.filled(xs.count, nil)
+    scope {
+        let workers = (0..<hands).map { _ ->
+            spawn hand(xs, next, wrong, ended, f)
+        }
+        for _ in 0..<hands {
+            if ended.receive() != true {
+                for w in workers { w.cancel() }
+                break
+            }
+        }
+        if wrong.with({ w -> w == nil }) {
+            for w in workers {
+                for (i, y) in w.join() { out[i] = some(y) }
+            }
+        }
+    }
+    if let some(e) = wrong.get() { return err(e) }
+    ok(out.compactMap { it })
+}
+
+/// One of those that work side by side: takes the next of `xs` until there is none, or one has failed.
+fun hand[T, U, E](xs: [T], next: Atomic[Int], wrong: Mutex[E?], ended: Channel[Bool], f: (T) -> Result[U, E]) -> [(Int, U)] {
+    // (also when `f` panics, so that nobody waits for this one)
+    var isWell = false
+    defer { let _ = ended.trySend(isWell) }
+    var mine: [(Int, U)] = []
+    var i = next.add(1)
+    while i < xs.count {
+        when f(xs[i]) {
+            .ok(y) -> mine.append((i, y))
+            .err(e) -> {
+                wrong.with { inout w -> if w == nil { w = some(e) } }
+                next.store(xs.count)
+                return mine
+            }
+        }
+        i = next.add(1)
+    }
+    isWell = true
+    mine
+}
+
+/// A line that work waits in, for a whole program: at most `atOnce` pieces go on at the same time, whoever asks.
+///
+/// ```
+/// let pictures = Queue[String, Picture](atOnce: 4)
+/// let p = pictures.run(address, rank: 1.0) { load(address) }
+/// ```
+///
+/// Work with the same key goes on once: who asks for it meanwhile gets the same result.
+public class Queue[K: Hashable, V] {
+    /// How many pieces of work go on at the same time.
+    public let atOnce: Int
+    let state: Mutex[State[K, V]] = Mutex(State())
+
+    /// Waits for its turn, does the work, and gives its result.
+    ///
+    /// Of those that wait, the one with the highest `rank` goes first, and of the same rank the one that came first. Asked
+    /// for again with a higher rank, work that still waits moves ahead: a picture that has come into view, say.
+    ///
+    /// A task that is cancelled while it waits leaves the line. One that is cancelled during the work passes it on to the
+    /// next who asked for the same.
+    public fun run(key: K, rank: Double = 0.0, f: () -> V) -> V {
+        loop {
+            let turn = state.with { inout s -> s.enter(key, rank, atOnce) }
+            when turn {
+                .share(answer) -> {
+                    // no answer: the one who did it was stopped, so ask again
+                    if let some(some(v)) = answer.receive() { return v }
+                }
+                .go(place) -> return work(key, place, nil, f)
+                .wait(place, call) -> return work(key, place, some(call), f)
+            }
+        }
+    }
+
+    /// How many pieces of work wait for their turn.
+    public var waiting: Int { state.with { s -> s.line.count } }
+
+    /// How many go on now.
+    public var running: Int { state.with { s -> s.running } }
+
+    fun work(key: K, place: Int, call: Channel[Bool]?, f: () -> V) -> V {
+        var result: V? = nil
+        // (also when the task is cancelled, or `f` panics)
+        defer { state.with { inout s -> s.leave(key, place, result) } }
+        if let some(c) = call { let _ = c.receive() }
+        let v = f()
+        result = some(v)
+        v
+    }
+}
+
+enum Turn[V] {
+    /// Its turn has come.
+    go(Int)
+    /// It is called when its turn has come.
+    wait(Int, Channel[Bool])
+    /// Somebody does it already, and tells the result.
+    share(Channel[V?])
+}
+
+struct Waiting[K] {
+    key: K
+    place: Int
+    rank: Double
+    call: Channel[Bool]
+}
+
+struct State[K: Hashable, V] {
+    running: Int = 0
+    places: Int = 0
+    line: [Waiting[K]] = []
+    /// Who wants to hear the result of the work that waits or goes on.
+    sharers: [K: [Channel[V?]]] = [:]
+
+    mutating fun enter(key: K, rank: Double, atOnce: Int) -> Turn[V] {
+        assert(atOnce > 0, "Queue: atOnce is {atOnce}")
+        if sharers.contains(key) {
+            let answer = Channel[V?](capacity: 1)
+            sharers[key].append(answer)
+            if let some(i) = line.firstIndex { it.key == key } {
+                line[i].rank = line[i].rank.max(rank)
+            }
+            return .share(answer)
+        }
+        sharers[key] = []
+        places += 1
+        if running < atOnce {
+            running += 1
+            return .go(places)
+        }
+        let call = Channel[Bool](capacity: 1)
+        line.append(Waiting(key: key, place: places, rank: rank, call: call))
+        Turn.wait(places, call)
+    }
+
+    mutating fun leave(key: K, place: Int, result: V?) {
+        for s in sharers.remove(key) ?? [] { let _ = s.trySend(result) }
+        if let some(i) = line.firstIndex { it.place == place } {
+            // it never had its turn
+            let _ = line.remove(i)
+            return
+        }
+        // the turn goes to the next one
+        var best = -1
+        for i in 0..<line.count {
+            if best < 0 || line[i].rank > line[best].rank { best = i }
+        }
+        if best < 0 {
+            running -= 1
+            return
+        }
+        let next = line.remove(best)
+        let _ = next.call.trySend(true)
+    }
+}
