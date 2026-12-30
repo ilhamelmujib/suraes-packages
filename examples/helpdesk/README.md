@@ -10,7 +10,7 @@ A multi-tenant helpdesk with AI reply drafts: a shared inbox for the support tea
 - An agent's reply is emailed to a customer who has left the page, with a link back to the conversation. Customers and agents can send images, and a *worker* makes the thumbnails in the background.
 - One tenant's data is never visible to another. This is enforced in two layers: filters in the queries and PostgreSQL *row-level security*.
 
-Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`openai`](../../openai), [`smtp`](../../smtp), [`s3`](../../s3), [`image`](../../image), and [`mcp`](../../mcp).
+Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`openai`](../../openai), [`mail`](../../mail), [`files`](../../files), [`config`](../../config), [`image`](../../image), and [`mcp`](../../mcp).
 
 - Needs **Suraes 0.4 or newer** and **PostgreSQL with pgvector**. Redis is optional.
 - **Runs without an API key.** The default mode uses a deterministic fake model.
@@ -50,7 +50,7 @@ Without an email server, emails are printed to the log. To see them as in a real
 
 ```sh
 docker compose -f ../compose.yaml up -d mailpit
-HELPDESK_SMTP_URL='smtp://127.0.0.1:1025?starttls=none' HELPDESK_EMAIL_DELAY=5 suraes run
+HELPDESK_MAIL='smtp://127.0.0.1:1025?starttls=none' HELPDESK_EMAIL_DELAY=5 suraes run
 # emails are visible at http://127.0.0.1:8025
 ```
 
@@ -82,7 +82,7 @@ suraes run -- worker &       # more than one is fine: the same job is never take
 | `HELPDESK_CHAT_MODEL`, `HELPDESK_EMBED_MODEL` | `gpt-4o-mini`, `text-embedding-3-small` | |
 | `HELPDESK_MIN_SCORE` | `0.15` (fake), `0.3` (openai) | Minimum similarity for a message to count as answerable |
 | `HELPDESK_WORKER` | `inline` | `inline`: `serve` also runs the worker; `off`: only `helpdesk worker` does |
-| `HELPDESK_SMTP_URL` | empty: printed to the log | `smtp://user:pass@host:587` |
+| `HELPDESK_MAIL` | `print:`: in the log | `folder:./mails` for pages to look at, `smtp://user:pass@host:587` to send |
 | `HELPDESK_MAIL_FROM` | `Helpdesk <helpdesk@localhost>` | |
 | `HELPDESK_EMAIL_DELAY` | `60` | Seconds before an agent's reply is emailed |
 | `HELPDESK_PUBLIC_URL` | `http://` + `HELPDESK_ADDR` | Base of the links in emails |
@@ -225,9 +225,7 @@ helpdesk/
 │   │   ├── llm.sur              Llm port (embed, answer) + FakeLlm
 │   │   ├── openai_llm.sur       Llm through pkg.openai
 │   │   ├── text.sur             words and vectors
-│   │   ├── jobs.sql, jobs.sur   job queue in PostgreSQL (outbox)
-│   │   ├── mail.sur             Mailer port + LogMailer, MemoryMailer
-│   │   └── smtp_mailer.sur      Mailer through pkg.smtp
+│   │   └── jobs.sql, jobs.sur   job queue in PostgreSQL (outbox)
 │   └── modules/                 one folder per business area
 │       ├── accounts/            model · repository · service · routes
 │       ├── conversations/       model · repository · service · routes · jobs (reply email)
@@ -243,7 +241,6 @@ helpdesk/
 │   ├── knowledge_test.sur       eval set, drafts, widget, article isolation
 │   ├── openai_test.sur          the OpenAI adapter against the pkg.openai mock
 │   ├── jobs_test.sur            email, retry, lease, attachments + thumbnails
-│   ├── adapters_test.sur        real SMTP
 │   └── assistant_test.sur       MCP client → MCP server → real API; load test
 └── smoke.sh
 ```
@@ -356,7 +353,6 @@ To stay readable, v1 does not have:
 suraes test                                                      # pure rules only
 PG_URL=postgres://postgres@127.0.0.1:5432/postgres suraes test   # + flows, tenants, live
 PG_URL=… REDIS_ADDR=127.0.0.1:6379 suraes test                   # + Redis between instances
-SMTP_URL='smtp://127.0.0.1:1025?starttls=none' suraes test        # + real SMTP
 HELPDESK_DATABASE_URL=… sh smoke.sh                              # the real binary + curl
 ```
 
