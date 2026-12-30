@@ -86,6 +86,8 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   in points. After each build a line of stdout, `previews JSON`, tells which there are (`title`, `key`, `place`). `show KEY` on
   stdin, or `--only KEY`, shows one; `show FILE` those of a file, `show *` all of them, and `show` the app. One that panics is passed
   over, and its place tells what it said and where; the others stay. What is built from is a copy of the code in `build/app/preview/tree` (each line at its place).
+  With `run` or `dev` on a phone, a simulator, an emulator, in the browser or on a Mac, `--only KEY` puts that in place of the app: for the
+  feel of one component under a real finger (`app ios dev --only src/list.sur:emptyList`). A panic ends it there, as it would the app.
   These functions are in no other build of the app.
 * **Hot reload** (`dev`): builds a dev host once, the ui package with the whole runtime
   (bundle id `<id>.dev`, so it sits beside the app), and the app's own code on its own
