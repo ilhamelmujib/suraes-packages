@@ -10,7 +10,7 @@ A multi-tenant helpdesk with AI reply drafts: a shared inbox for the support tea
 - An agent's reply is emailed to a customer who has left the page, with a link back to the conversation. Customers and agents can send images, and a *worker* makes the thumbnails in the background.
 - One tenant's data is never visible to another. This is enforced in two layers: filters in the queries and PostgreSQL *row-level security*.
 
-Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`llm`](../../llm), [`rag`](../../rag), [`mail`](../../mail), [`files`](../../files), [`config`](../../config), [`image`](../../image), and [`mcp`](../../mcp).
+Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`llm`](../../llm), [`rag`](../../rag), [`evals`](../../evals), [`mail`](../../mail), [`files`](../../files), [`config`](../../config), [`image`](../../image), and [`mcp`](../../mcp).
 
 - Needs **Suraes 0.4 or newer** and **PostgreSQL with pgvector**. Redis is optional.
 - **Runs without an API key.** The default mode uses a deterministic fake model.

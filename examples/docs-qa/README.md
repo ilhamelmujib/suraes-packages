@@ -4,7 +4,7 @@ Question answering over your own documents (RAG, retrieval-augmented generation)
 
 The service finds the passages of the documents that are relevant to a question, then a language model writes the answer from those passages only. The answer is streamed to the browser word by word. A question the documents cannot answer is refused, not guessed. The sample documents are the help center of an online store: shipping, returns, payments, and accounts.
 
-Packages used: [`web`](../../web), [`rag`](../../rag), [`llm`](../../llm), and [`postgres`](../../postgres) with pgvector.
+Packages used: [`web`](../../web), [`rag`](../../rag), [`evals`](../../evals), [`llm`](../../llm), and [`postgres`](../../postgres) with pgvector.
 
 - Needs **Suraes 0.7 or newer**.
 - **Runs offline without an API key.** The default mode uses a fake model and an in-memory store.
