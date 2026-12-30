@@ -1,0 +1,1308 @@
+//! The document itself: pieces of text and values, each with a name that no other device gives, in the order that all
+//! devices agree on. The rules and the bytes are those of Yjs (YATA), so a document can be shared with programs that use it.
+//!
+//! All pieces lie in one list and speak of each other by their place in it; what they say lies in one row of bytes. A piece
+//! is as long as what was written in one go, however long that is.
+import std.bytes.{Writer}
+import std.crypto
+import std.net
+import value.{MergeError, Source, isPlain}
+
+// The kinds of pieces, by their numbers in the bytes.
+internal const GONE = 0         // was within something that is deleted
+internal const DELETED = 1
+internal const JSON = 2         // values as JSON, from old versions of Yjs
+internal const BYTES = 3
+internal const TEXT = 4
+internal const EMBED = 5
+internal const MARK = 6
+internal const BRANCH = 7
+internal const ANY = 8
+internal const DOC = 9
+const SKIP = 10
+
+/// At most so many pieces hang on one leaf.
+const LEAF = 32
+/// Values are kept in pieces of at most so many, so that one of them is found soon.
+const RUN = 256
+/// Pieces that do not lie next to each other are put together up to so many bytes.
+const JOIN = 1024
+const LARGEST = 9007199254740991
+
+internal struct Item {
+    /// Who made it, as a place in `clients`, and the number of its first letter or value.
+    internal client: Int
+    internal clock: Int
+    /// In the units of Yjs: a letter beyond U+FFFF counts twice.
+    internal len: Int
+    internal kind: Int
+    internal isGone: Bool = false
+    /// How many letters or values are seen; 0 when it is deleted or a mark.
+    internal seen: Int = 0
+    /// Where what it says lies in `pool`.
+    internal at: Int = 0
+    internal size: Int = 0
+    /// What was on its left and on its right when it was made: client and clock, or -1.
+    internal leftBy: Int = -1
+    internal leftAt: Int = 0
+    internal rightBy: Int = -1
+    internal rightAt: Int = 0
+    internal left: Int = -1
+    internal right: Int = -1
+    /// Where it stands: a branch, and there under a key or (-1) in the row.
+    internal branch: Int = -1
+    internal key: Int = -1
+    leaf: Int = -1
+    /// The branch it is.
+    internal inner: Int = -1
+
+    /// Whether it counts in the row.
+    internal var counts: Bool { kind != MARK && kind != DELETED && kind != GONE }
+}
+
+/// Up to `LEAF` pieces in a row, with how much is seen in them.
+struct Leaf {
+    items: Int = 0
+    seen: Int = 0
+    marks: Int = 0
+    first: Int = -1
+    prev: Int = -1
+    next: Int = -1
+}
+
+/// A text, a list, a map or an element.
+internal class Branch {
+    /// The piece it is; -1 for one that has a name in the document.
+    internal item: Int = -1
+    internal name: String = ""
+    /// As in Yjs: 0 list, 1 map, 2 text, 3 element, 4 fragment, 6 text in an element; -1 when nobody has said yet.
+    internal kind: Int = -1
+    internal first: Int = -1
+    /// The newest piece under each key.
+    internal map: [Int: Int] = [:]
+    internal count: Int = 0
+    internal marks: Int = 0
+    internal isGone: Bool = false
+    leaves: [Leaf] = []
+    free: [Int] = []
+    head: Int = -1
+    /// The leaf that was used last, and how much is seen before it.
+    near: Int = -1
+    nearAt: Int = 0
+}
+
+/// A piece that came from elsewhere and is not in its place yet.
+struct Block {
+    client: Int
+    clock: Int
+    len: Int
+    kind: Int
+    at: Int = 0
+    size: Int = 0
+    letters: Int = 0
+    leftBy: Int = -1
+    leftAt: Int = 0
+    rightBy: Int = -1
+    rightAt: Int = 0
+    /// Its parent when it has no neighbours: the branch with a name, or the piece (client, clock).
+    root: Int = -1
+    parentBy: Int = -1
+    parentAt: Int = 0
+    key: Int = -1
+}
+
+/// `len` letters or values of a client, from `clock` on.
+internal struct Range {
+    internal client: Int
+    internal clock: Int
+    internal len: Int
+}
+
+struct Listener {
+    id: Int
+    tell: ([UInt8], String) -> ()
+}
+
+/// A place in the row of a branch.
+internal struct Spot {
+    internal left: Int
+    internal right: Int
+}
+
+/// A document that several devices change at the same time. All that have seen the same changes have the same document,
+/// in whatever order they came.
+///
+/// It is not made for several tasks at once: keep it in a `Mutex` or with one task when more than one uses it.
+public class Doc {
+    /// This copy: two that change something at the same time must not have the same number. A new one for each start of
+    /// the program is right; do not keep it.
+    public id: Int = newId()
+    /// Whether what is deleted stays readable, for `at(version)`, until `forget()`.
+    public keeps: Bool = false
+
+    internal clients: [Int] = []
+    internal placeOf: [Int: Int] = [:]
+    /// The next number of each client.
+    internal next: [Int] = []
+    /// The pieces of each client by their numbers.
+    internal ids: [[Int]] = []
+    internal items: [Item] = []
+    free: [Int] = []
+    internal pool: [UInt8] = []
+    waste: Int = 0
+    internal names: [String] = []
+    internal nameAt: [String: Int] = [:]
+    internal branches: [Branch] = []
+    internal roots: [String: Int] = [:]
+    // what came too early
+    late: [[Block]] = []
+    lateGone: [Range] = []
+    // the edit that is going on
+    depth: Int = 0
+    from: String = ""
+    fresh: [Int: Int] = [:]
+    gone: [Range] = []
+    internal touched: [(Int, Int)] = []
+    listeners: [Listener] = []
+    listenerIds: Int = 0
+
+    // ---- edits
+
+    /// All that `f` changes goes out as one update.
+    public fun edit(f: () -> ()) {
+        self.begin()
+        f()
+        self.end()
+    }
+
+    internal fun begin() { depth += 1 }
+
+    internal fun end() {
+        depth -= 1
+        if depth > 0 { return }
+        if fresh.isEmpty && gone.isEmpty {
+            from = ""
+            return
+        }
+        let update = if listeners.isEmpty { [] } else { self.news() }
+        if !keeps { self.dropGone(gone) }
+        self.tidy()
+        let by = from
+        fresh = [:]
+        gone = []
+        from = ""
+        for l in listeners { l.tell(update, by) }
+    }
+
+    /// Calls `f` with each change, to send it or to keep it, and with the `from` of `apply` it came with ("" for changes
+    /// made here). The number is for `off`. `f` should not hold the document itself: neither would be freed
+    /// before `off`.
+    public fun onUpdate(f: ([UInt8], String) -> ()) -> Int {
+        listenerIds += 1
+        listeners.append(Listener(id: listenerIds, tell: f))
+        listenerIds
+    }
+
+    public fun off(listener: Int) { listeners = listeners.filter({ it.id != listener }) }
+
+    /// Whether changes came that build on others which have not come yet. They are kept, and take their place when those do.
+    public var isWaiting: Bool { !lateGone.isEmpty || late.any({ !it.isEmpty }) }
+
+    // ---- names
+
+    internal fun client(id: Int) -> Int {
+        if let c = placeOf.get(id) { return c }
+        placeOf[id] = clients.count
+        clients.append(id)
+        next.append(0)
+        ids.append([])
+        late.append([])
+        clients.count - 1
+    }
+
+    internal fun name(s: String) -> Int {
+        if let n = nameAt.get(s) { return n }
+        nameAt[s] = names.count
+        names.append(s)
+        names.count - 1
+    }
+
+    /// The branch with a name in the document.
+    internal fun root(name: String, kind: Int) -> Int {
+        if let b = roots.get(name) {
+            if branches[b].kind < 0 { branches[b].kind = kind }
+            return b
+        }
+        branches.append(Branch(name: name, kind: kind))
+        roots[name] = branches.count - 1
+        branches.count - 1
+    }
+
+    // ---- pieces by their numbers
+
+    /// Where in `ids[c]` the piece with this number is.
+    internal fun find(c: Int, clock: Int) -> Int {
+        var (lo, hi) = (0, ids[c].count - 1)
+        if items[ids[c][hi]].clock <= clock { return hi }
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if items[ids[c][mid]].clock <= clock { lo = mid } else { hi = mid - 1 }
+        }
+        lo
+    }
+
+    /// The piece that begins with this number, which is made to if it does not.
+    internal fun startAt(c: Int, clock: Int) -> Int {
+        let i = ids[c][self.find(c, clock)]
+        if items[i].clock == clock || items[i].kind == GONE { i } else { self.split(i, clock - items[i].clock) }
+    }
+
+    /// The piece that ends with this number.
+    internal fun endAt(c: Int, clock: Int) -> Int {
+        let i = ids[c][self.find(c, clock)]
+        if items[i].clock + items[i].len - 1 != clock && items[i].kind != GONE { let _ = self.split(i, clock + 1 - items[i].clock) }
+        i
+    }
+
+    fun newItem(it: Item) -> Int {
+        if let i = free.pop() {
+            items[i] = it
+            return i
+        }
+        items.append(it)
+        items.count - 1
+    }
+
+    fun add(it: Item) -> Int {
+        let i = self.newItem(it)
+        ids[it.client].append(i)
+        if !fresh.contains(it.client) { fresh[it.client] = it.clock }
+        next[it.client] = it.clock + it.len
+        i
+    }
+
+    /// Cuts a piece before its unit `n`; gives the right part.
+    internal fun split(i: Int, n: Int) -> Int {
+        let a = items[i]
+        var b = a
+        b.clock = a.clock + n
+        b.len = a.len - n
+        b.leftBy = a.client
+        b.leftAt = b.clock - 1
+        b.left = i
+        items[i].len = n
+        if a.kind == TEXT {
+            let (bytes, letters, isHalf) = cut(pool, a.at, a.size, a.len, n)
+            items[i].size = bytes
+            b.at = a.at + bytes
+            b.size = a.size - bytes
+            if isHalf {
+                // between the halves of a letter: both become the sign for a letter that is broken, as in Yjs
+                let (x, y) = (a.at, a.at + bytes)
+                items[i].at = pool.count
+                items[i].size = bytes + 3
+                pool += pool[x:y] + BROKEN
+                b.at = pool.count
+                b.size = a.size - bytes - 4 + 3
+                pool += BROKEN + pool[y + 4:a.at + a.size]
+                waste += a.size
+            }
+            if !a.isGone {
+                items[i].seen = letters + if isHalf { 1 } else { 0 }
+                b.seen = a.seen - letters
+                if isHalf { self.grow(i, 1) }
+            }
+        } else if a.kind == ANY || a.kind == JSON {
+            var s = Source(b: pool, at: a.at, to: a.at + a.size)
+            for _ in 0..<n { let _ = (if a.kind == ANY { s.pass() } else { s.passText() }) }
+            items[i].size = s.at - a.at
+            b.at = s.at
+            b.size = a.at + a.size - s.at
+            if !a.isGone {
+                items[i].seen = n
+                b.seen = a.len - n
+            }
+        }
+        let j = self.newItem(b)
+        items[i].right = j
+        if b.right >= 0 { items[b.right].left = j } else if b.key >= 0 && b.branch >= 0 { branches[b.branch].map[b.key] = j }
+        ids[a.client].insert(self.find(a.client, a.clock) + 1, j)
+        if a.leaf >= 0 {
+            let br = branches[a.branch]
+            br.leaves[a.leaf].items += 1
+            self.trim(br, a.leaf)
+        }
+        touched.append((b.client, b.clock))
+        j
+    }
+
+    // ---- places in a row
+
+    /// Counts `n` more that are seen at piece `i`.
+    fun grow(i: Int, n: Int) {
+        let br = branches[items[i].branch]
+        let l = items[i].leaf
+        if l < 0 { return }
+        br.count += n
+        br.leaves[l].seen += n
+        if br.near != l { self.home(br) }
+    }
+
+    fun home(br: Branch) {
+        br.near = br.head
+        br.nearAt = 0
+    }
+
+    /// Hangs a new piece, which is linked already, on a leaf.
+    fun hang(i: Int) {
+        let it = items[i]
+        let br = branches[it.branch]
+        var l = -1
+        if it.left >= 0 { l = items[it.left].leaf } else if it.right >= 0 {
+            l = items[it.right].leaf
+            br.leaves[l].first = i
+        } else {
+            br.leaves = [Leaf(first: i)]
+            br.free = []
+            l = 0
+            br.head = 0
+            self.home(br)
+        }
+        items[i].leaf = l
+        br.leaves[l].items += 1
+        if it.kind == MARK {
+            br.leaves[l].marks += 1
+            br.marks += 1
+        }
+        if it.seen > 0 { self.grow(i, it.seen) }
+        self.trim(br, l)
+    }
+
+    /// Makes two leaves of one that has too many pieces.
+    fun trim(br: Branch, l: Int) {
+        if br.leaves[l].items <= LEAF { return }
+        var right = Leaf(prev: l, next: br.leaves[l].next, items: br.leaves[l].items - LEAF / 2)
+        var i = br.leaves[l].first
+        for _ in 0..<LEAF / 2 { i = items[i].right }
+        right.first = i
+        let r = br.free.pop() ?? br.leaves.count
+        for _ in 0..<right.items {
+            items[i].leaf = r
+            right.seen += items[i].seen
+            if items[i].kind == MARK && !items[i].isGone { right.marks += 1 }
+            i = items[i].right
+        }
+        br.leaves[l].items = LEAF / 2
+        br.leaves[l].seen -= right.seen
+        br.leaves[l].marks -= right.marks
+        br.leaves[l].next = r
+        if r == br.leaves.count { br.leaves.append(right) } else { br.leaves[r] = right }
+        if right.next >= 0 { br.leaves[right.next].prev = r }
+    }
+
+    /// The piece in which the `n`th that is seen ends or goes on (`n` from 1), and how much of it is before that.
+    internal fun reach(br: Branch, n: Int) -> (Int, Int) {
+        var (l, at) = (br.near, br.nearAt)
+        if n <= at / 2 { (l, at) = (br.head, 0) }
+        while n <= at {
+            l = br.leaves[l].prev
+            at -= br.leaves[l].seen
+        }
+        while n > at + br.leaves[l].seen {
+            at += br.leaves[l].seen
+            l = br.leaves[l].next
+        }
+        br.near = l
+        br.nearAt = at
+        var i = br.leaves[l].first
+        while n > at + items[i].seen {
+            at += items[i].seen
+            i = items[i].right
+        }
+        (i, n - at)
+    }
+
+    /// The place behind the first `n` that are seen.
+    internal fun spot(b: Int, n: Int) -> Spot {
+        let br = branches[b]
+        let k = n.min(br.count)
+        if k <= 0 { return Spot(left: -1, right: br.first) }
+        let (i, part) = self.reach(br, k)
+        if part < items[i].seen { let _ = self.split(i, self.unitsOf(i, part)) }
+        Spot(left: i, right: items[i].right)
+    }
+
+    /// The place behind what was written there last and is deleted: letters that are typed, taken back and typed anew are
+    /// one piece then. (Not behind other deleted pieces: what others wrote there would come in between.)
+    internal fun pastOwn(s: Spot) -> Spot {
+        let me = placeOf.get(id) ?? return s
+        var (left, right) = (s.left, s.right)
+        for _ in 0..<16 {
+            if right < 0 || !items[right].isGone || items[right].client != me { return s }
+            left = right
+            right = items[right].right
+            if items[left].clock + items[left].len == next[me] { return Spot(left: left, right: right) }
+        }
+        s
+    }
+
+    /// How many units the first `n` letters of a piece are.
+    internal fun unitsOf(i: Int, n: Int) -> Int {
+        let it = items[i]
+        if it.kind != TEXT || it.size == it.len { return n }
+        var (p, left, units) = (it.at, n, 0)
+        while left > 0 {
+            let w = width(pool[p])
+            units += if w == 4 { 2 } else { 1 }
+            p += w
+            left -= 1
+        }
+        units
+    }
+
+    /// How many letters begin before unit `n` of a piece.
+    internal fun lettersOf(i: Int, n: Int) -> Int {
+        let it = items[i]
+        if it.kind != TEXT { n } else { cut(pool, it.at, it.size, it.len, n).1 }
+    }
+
+    /// How much is seen before a piece.
+    internal fun before(i: Int) -> Int {
+        let br = branches[items[i].branch]
+        var n = 0
+        var j = br.leaves[items[i].leaf].first
+        while j != i {
+            n += items[j].seen
+            j = items[j].right
+        }
+        var l = br.leaves[items[i].leaf].prev
+        while l >= 0 {
+            n += br.leaves[l].seen
+            l = br.leaves[l].prev
+        }
+        n
+    }
+
+    /// The marks that hold behind the piece `left`, the pieces that make them, in order.
+    internal fun marksBefore(b: Int, left: Int) -> [Int] {
+        let br = branches[b]
+        if br.marks == 0 || left < 0 { return [] }
+        var found: [Int] = []
+        var l = br.head
+        let last = items[left].leaf
+        loop {
+            if br.leaves[l].marks > 0 {
+                var i = br.leaves[l].first
+                for _ in 0..<br.leaves[l].items {
+                    if items[i].kind == MARK && !items[i].isGone { found.append(i) }
+                    if i == left { return found }
+                    i = items[i].right
+                }
+            }
+            if l == last { return found }
+            l = br.leaves[l].next
+        }
+    }
+
+    // ---- changes made here
+
+    /// Puts a new piece between two that are neighbours. What it says is at the end of `pool`, from `at` on.
+    internal fun put(b: Int, key: Int, s: Spot, kind: Int, len: Int, seen: Int, at: Int) -> Int {
+        let me = self.client(id)
+        var it = Item(client: me, clock: next[me], len: len, kind: kind, seen: seen, at: at, size: pool.count - at, branch: b, key: key)
+        if s.left >= 0 {
+            it.leftBy = items[s.left].client
+            it.leftAt = items[s.left].clock + items[s.left].len - 1
+        }
+        if s.right >= 0 {
+            it.rightBy = items[s.right].client
+            it.rightAt = items[s.right].clock
+        }
+        it.left = s.left
+        self.link(it)
+    }
+
+    /// Writes letters behind a place. What is typed on and on becomes one piece at once.
+    internal fun write(b: Int, s: Spot, text: String) -> Int {
+        let at = pool.count
+        pool += text.bytes()
+        let (units, letters) = measure(pool, at, pool.count)
+        let me = self.client(id)
+        if s.left >= 0 {
+            let l = items[s.left]
+            let isSame = if s.right < 0 { l.rightBy < 0 } else { l.rightBy == items[s.right].client && l.rightAt == items[s.right].clock }
+            if isSame && l.kind == TEXT && !l.isGone && l.client == me && l.clock + l.len == next[me] && l.at + l.size == at {
+                if !fresh.contains(me) { fresh[me] = next[me] }
+                next[me] += units
+                items[s.left].len += units
+                items[s.left].size = pool.count - l.at
+                items[s.left].seen += letters
+                self.grow(s.left, letters)
+                return s.left
+            }
+        }
+        let i = self.put(b, -1, s, TEXT, units, letters, at)
+        touched.append((me, items[i].clock))
+        i
+    }
+
+    /// Takes away `count` that are seen, from `s` on.
+    internal fun erase(b: Int, s: Spot, count: Int) {
+        let br = branches[b]
+        let (near, nearAt) = (br.near, br.nearAt)
+        var (i, left) = (s.right, count)
+        while left > 0 && i >= 0 {
+            let n = items[i].seen
+            if n > 0 {
+                if n > left { let _ = self.split(i, self.unitsOf(i, left)) }
+                left -= items[i].seen
+                self.delete(i)
+            }
+            i = items[i].right
+        }
+        // (nothing before the place has changed)
+        br.near = near
+        br.nearAt = nearAt
+    }
+
+    /// Links a piece behind `left`, whatever is there now, and looks after all that follows from it.
+    fun link(new: Item) -> Int {
+        var it = new
+        let br = branches[it.branch]
+        if it.left >= 0 { it.right = items[it.left].right } else if it.key >= 0 { it.right = self.firstOf(br, it.key) } else { it.right = br.first }
+        let i = self.add(it)
+        if it.left >= 0 { items[it.left].right = i } else if it.key < 0 { br.first = i }
+        if it.right >= 0 { items[it.right].left = i } else if it.key >= 0 {
+            br.map[it.key] = i
+            if it.left >= 0 { self.delete(it.left) }
+        }
+        if it.key < 0 { self.hang(i) }
+        if it.kind == BRANCH {
+            let (kind, name) = self.branchKind(it)
+            branches.append(Branch(item: i, name: name, kind: kind))
+            items[i].inner = branches.count - 1
+        }
+        if br.item >= 0 && items[br.item].isGone || it.key >= 0 && it.right >= 0 { self.delete(i) }
+        i
+    }
+
+    fun branchKind(it: Item) -> (Int, String) {
+        var s = Source(b: pool, at: it.at, to: it.at + it.size)
+        let kind = s.number().ok() ?? 0
+        (kind, if kind == 3 || kind == 5 { s.text().ok() ?? "" } else { "" })
+    }
+
+    fun firstOf(br: Branch, key: Int) -> Int {
+        var i = br.map.get(key) ?? return -1
+        while items[i].left >= 0 { i = items[i].left }
+        i
+    }
+
+    /// Takes a piece away, and all that is in it.
+    internal fun delete(i: Int) {
+        var all = [i]
+        while let k = all.pop() {
+            let it = items[k]
+            if it.isGone { continue }
+            items[k].isGone = true
+            gone.append(Range(client: it.client, clock: it.clock, len: it.len))
+            if it.leaf >= 0 {
+                if it.kind == MARK {
+                    branches[it.branch].leaves[it.leaf].marks -= 1
+                    branches[it.branch].marks -= 1
+                }
+                if it.seen > 0 { self.grow(k, -it.seen) }
+            }
+            items[k].seen = 0
+            if it.kind == BRANCH {
+                let br = branches[it.inner]
+                br.isGone = true
+                var c = br.first
+                while c >= 0 {
+                    if !items[c].isGone { all.append(c) }
+                    c = items[c].right
+                }
+                for (_, m) in br.map { all.append(m) }
+            }
+        }
+    }
+
+    // ---- after an edit
+
+    /// Lets go of what deleted pieces said. That they were there stays, for what was put next to them.
+    internal fun dropGone(ranges: [Range]) {
+        for r in ranges {
+            var k = self.find(r.client, r.clock)
+            while k < ids[r.client].count && items[ids[r.client][k]].clock < r.clock + r.len {
+                self.drop(ids[r.client][k])
+                k += 1
+            }
+        }
+    }
+
+    fun drop(i: Int) {
+        let it = items[i]
+        if !it.isGone || it.kind == GONE || it.kind == DELETED { return }
+        touched.append((it.client, it.clock))
+        touched.append((it.client, it.clock + it.len))
+        waste += it.size
+        items[i].size = 0
+        items[i].kind = DELETED
+        if it.kind != BRANCH { return }
+        var branch = [it.inner]
+        items[i].inner = -1
+        while let b = branch.pop() {
+            let br = branches[b]
+            var row: [Int] = [br.first]
+            for (_, m) in br.map { row.append(self.firstOf(br, items[m].key)) }
+            for start in row {
+                var c = start
+                while c >= 0 {
+                    let x = items[c]
+                    if x.inner >= 0 { branch.append(x.inner) }
+                    waste += x.size
+                    items[c] = Item(client: x.client, clock: x.clock, len: x.len, kind: GONE, isGone: true)
+                    touched.append((x.client, x.clock))
+                    c = x.right
+                }
+            }
+            branches[b] = Branch(item: -1, kind: br.kind, name: br.name, isGone: true)
+        }
+    }
+
+    /// Puts pieces together that say one thing after the other.
+    internal fun tidy() {
+        if touched.count > 1000 {
+            for c in 0..<ids.count {
+                let all = ids[c]
+                var kept: [Int] = []
+                for i in all { if kept.isEmpty || !self.join(kept[-1], i) { kept.append(i) } }
+                ids[c] = kept
+            }
+        } else {
+            for (c, clock) in touched {
+                if clock >= next[c] { continue }
+                let k = self.find(c, clock)
+                if k > 0 && self.join(ids[c][k - 1], ids[c][k]) { ids[c].removeAt(k) }
+            }
+        }
+        touched = []
+        if waste > 65536 && waste > pool.count / 2 { self.pack() }
+    }
+
+    /// Whether `j` became a part of `i`, which is the one before it of the same client.
+    fun join(i: Int, j: Int) -> Bool {
+        let (a, b) = (items[i], items[j])
+        if a.kind != b.kind || a.isGone != b.isGone { return false }
+        if a.kind != GONE {
+            if a.right != j || b.leftBy != a.client || b.leftAt != b.clock - 1 || a.rightBy != b.rightBy || a.rightBy >= 0 && a.rightAt != b.rightAt { return false }
+            if a.kind != DELETED {
+                if a.kind != TEXT && a.kind != ANY && a.kind != JSON || a.kind != TEXT && a.len + b.len > RUN { return false }
+                if a.at + a.size != b.at {
+                    if a.size + b.size > JOIN { return false }
+                    let at = pool.count
+                    pool += pool[a.at:a.at + a.size]
+                    pool += pool[b.at:b.at + b.size]
+                    waste += a.size + b.size
+                    items[i].at = at
+                }
+                items[i].size = a.size + b.size
+            }
+            items[i].right = b.right
+            if b.right >= 0 { items[b.right].left = i } else if b.key >= 0 { branches[b.branch].map[b.key] = i }
+            if a.leaf >= 0 { self.unhang(i, j) }
+            items[i].seen += b.seen
+        }
+        items[i].len += b.len
+        if j == items.count - 1 { let _ = items.pop() } else {
+            items[j].kind = GONE
+            free.append(j)
+        }
+        true
+    }
+
+    /// Takes `j` from its leaf, and counts it at that of `i`, its left neighbour.
+    fun unhang(i: Int, j: Int) {
+        let (l, r, seen) = (items[i].leaf, items[j].leaf, items[j].seen)
+        let br = branches[items[i].branch]
+        br.leaves[r].items -= 1
+        if l == r { return }
+        br.leaves[l].seen += seen
+        br.leaves[r].seen -= seen
+        br.leaves[r].first = items[j].right
+        if br.near == r { br.nearAt += seen }
+        if br.leaves[r].items > 0 { return }
+        let next = br.leaves[r].next
+        br.leaves[l].next = next
+        if next >= 0 { br.leaves[next].prev = l }
+        br.free.append(r)
+        if br.near == r { self.home(br) }
+    }
+
+    /// Makes the row of bytes anew, without what nobody speaks of any more.
+    fun pack() {
+        var kept: [UInt8] = []
+        kept.reserveCapacity((pool.count - waste).max(0) + 1024)
+        for c in 0..<ids.count {
+            for i in ids[c] {
+                let it = items[i]
+                if it.size == 0 { continue }
+                items[i].at = kept.count
+                kept += pool[it.at:it.at + it.size]
+            }
+            for k in 0..<late[c].count {
+                let x = late[c][k]
+                late[c][k].at = kept.count
+                kept += pool[x.at:x.at + x.size]
+            }
+        }
+        pool = kept
+        waste = 0
+    }
+
+    /// Lets go of all that is deleted, in a document with `keeps`: versions from before cannot be seen any more.
+    public fun forget() {
+        self.dropGone(self.deleted())
+        self.tidy()
+        self.pack()
+    }
+
+    // ---- what comes from others
+
+    /// Takes in an update of another copy; one that is here already changes nothing. `from` is told to `onUpdate`.
+    ///
+    /// The bytes may come from anybody: when they are no update, nothing is changed.
+    public fun apply(update: [UInt8], from: String = "") fails MergeError {
+        let known = branches.count
+        let (blocks, ranges) = self.read(update) else { e ->
+            // (names that only the broken bytes had)
+            while branches.count > known { if let b = branches.pop() { roots.remove(b.name) } }
+            return err(e)
+        }
+        self.begin()
+        if depth == 1 { self.from = from }
+        for x in blocks {
+            if x.clock + x.len <= next[x.client] {
+                waste += x.size
+                continue
+            }
+            if late[x.client].isEmpty || late[x.client][-1].clock < x.clock { late[x.client].append(x) } else {
+                var k = late[x.client].count
+                while k > 0 && late[x.client][k - 1].clock > x.clock { k -= 1 }
+                late[x.client].insert(k, x)
+            }
+            if clients[x.client] == id { self.id = newId() }
+        }
+        self.settle()
+        let waiting = lateGone + ranges
+        lateGone = []
+        for r in waiting { self.deleteRange(r) }
+        self.end()
+    }
+
+    fun deleteRange(r: Range) {
+        let to = (r.clock + r.len).min(next[r.client])
+        if to < r.clock + r.len {
+            let start = to.max(r.clock)
+            lateGone.append(Range(client: r.client, clock: start, len: r.clock + r.len - start))
+        }
+        if r.clock >= to { return }
+        var k = self.find(r.client, r.clock)
+        while k < ids[r.client].count {
+            var i = ids[r.client][k]
+            if items[i].clock >= to { return }
+            if !items[i].isGone {
+                if items[i].clock < r.clock {
+                    i = self.split(i, r.clock - items[i].clock)
+                    k += 1
+                }
+                if items[i].clock + items[i].len > to { let _ = self.split(i, to - items[i].clock) }
+                self.delete(i)
+            }
+            k += 1
+        }
+    }
+
+    /// Puts all that waits in its place, as far as what it builds on is there.
+    fun settle() {
+        var at: [Int] = late.map({ _ -> 0 })
+        loop {
+            var isIdle = true
+            for c in 0..<late.count {
+                // who waits for whom, and for which number
+                var stack: [(Int, Int)] = [(c, LARGEST)]
+                while !stack.isEmpty {
+                    let (t, until) = stack[-1]
+                    if at[t] == late[t].count || next[t] > until {
+                        let _ = stack.pop()
+                        // (what waits for a client that has no more to say waits on)
+                        if next[t] <= until && !stack.isEmpty { break }
+                        continue
+                    }
+                    let x = late[t][at[t]]
+                    if x.clock > next[t] { break }
+                    if let (by, clock) = self.missing(x) {
+                        if stack.any({ s -> s.0 == by }) { break }
+                        stack.append((by, clock))
+                        continue
+                    }
+                    self.take(x)
+                    at[t] += 1
+                    isIdle = false
+                }
+            }
+            if isIdle { break }
+        }
+        for c in 0..<late.count { if at[c] > 0 { late[c] = late[c][at[c]:] } }
+    }
+
+    fun missing(x: Block) -> (Int, Int)? {
+        if x.leftBy >= 0 && x.leftAt >= next[x.leftBy] { return (x.leftBy, x.leftAt) }
+        if x.rightBy >= 0 && x.rightAt >= next[x.rightBy] { return (x.rightBy, x.rightAt) }
+        if x.parentBy >= 0 && x.parentAt >= next[x.parentBy] { return (x.parentBy, x.parentAt) }
+        nil
+    }
+
+    /// Finds the place of a piece, by the rules that give the same one on every device.
+    fun take(x: Block) {
+        let skip = next[x.client] - x.clock
+        if skip >= x.len {
+            waste += x.size
+            return
+        }
+        var it = Item(client: x.client, clock: x.clock, len: x.len, kind: x.kind, seen: x.letters, at: x.at, size: x.size, leftBy: x.leftBy, leftAt: x.leftAt, rightBy: x.rightBy, rightAt: x.rightAt)
+        if skip > 0 {
+            // a part of it is here already
+            it.clock += skip
+            it.len -= skip
+            it.leftBy = it.client
+            it.leftAt = it.clock - 1
+            if it.kind == TEXT {
+                let (bytes, letters, isHalf) = cut(pool, x.at, x.size, x.len, skip)
+                it.at += bytes
+                it.size -= bytes
+                it.seen -= letters
+                if isHalf {
+                    let rest = pool[it.at + 4:it.at + it.size]
+                    it.at = pool.count
+                    pool += BROKEN + rest
+                    it.size -= 1
+                }
+            } else if it.kind == ANY || it.kind == JSON {
+                var s = Source(b: pool, at: x.at, to: x.at + x.size)
+                for _ in 0..<skip { let _ = (if it.kind == ANY { s.pass() } else { s.passText() }) }
+                it.at = s.at
+                it.size = x.at + x.size - s.at
+                it.seen = it.len
+            }
+        }
+        let left = if it.leftBy >= 0 { self.endAt(it.leftBy, it.leftAt) } else { -1 }
+        let right = if it.rightBy >= 0 { self.startAt(it.rightBy, it.rightAt) } else { -1 }
+        if it.kind != GONE && !(left >= 0 && items[left].kind == GONE || right >= 0 && items[right].kind == GONE) {
+            if left >= 0 {
+                it.branch = items[left].branch
+                it.key = items[left].key
+            } else if right >= 0 {
+                it.branch = items[right].branch
+                it.key = items[right].key
+            } else if x.root >= 0 {
+                it.branch = x.root
+                it.key = x.key
+            } else {
+                it.branch = items[ids[x.parentBy][self.find(x.parentBy, x.parentAt)]].inner
+                it.key = x.key
+            }
+        }
+        touched.append((it.client, it.clock))
+        if it.branch < 0 {
+            waste += it.size
+            let _ = self.add(Item(client: it.client, clock: it.clock, len: it.len, kind: GONE, isGone: true))
+            return
+        }
+        if it.kind == DELETED {
+            it.isGone = true
+            it.seen = 0
+        }
+        it.left = self.place(it, left, right)
+        let _ = self.link(it)
+        if it.kind == DELETED { gone.append(Range(client: it.client, clock: it.clock, len: it.len)) }
+    }
+
+    /// Behind which piece `it` goes, when others were put between the same two (YATA).
+    fun place(it: Item, left: Int, right: Int) -> Int {
+        let br = branches[it.branch]
+        var o = if left >= 0 { items[left].right } else if it.key >= 0 { self.firstOf(br, it.key) } else { br.first }
+        if o < 0 || o == right { return left }
+        var after = left
+        var seen: Set[Int] = []
+        var rivals: Set[Int] = []
+        let me = clients[it.client]
+        while o >= 0 && o != right {
+            seen.insert(o)
+            rivals.insert(o)
+            let x = items[o]
+            if x.leftBy == it.leftBy && (x.leftBy < 0 || x.leftAt == it.leftAt) {
+                if clients[x.client] < me {
+                    after = o
+                    rivals = []
+                } else if x.rightBy == it.rightBy && (x.rightBy < 0 || x.rightAt == it.rightAt) { break }
+            } else if x.leftBy >= 0 {
+                let from = ids[x.leftBy][self.find(x.leftBy, x.leftAt)]
+                if !seen.contains(from) { break }
+                if !rivals.contains(from) {
+                    after = o
+                    rivals = []
+                }
+            } else { break }
+            o = x.right
+        }
+        after
+    }
+
+    // ---- bytes
+
+    /// Reads an update without changing the document. What the pieces say is put at the end of `pool`.
+    fun read(update: [UInt8]) fails MergeError -> ([Block], [Range]) {
+        var s = Source(b: update, to: update.count)
+        let base = pool.count
+        var blocks: [Block] = []
+        var said = 0
+        for _ in 0..<s.number()? {
+            let count = s.number()?
+            let c = self.client(s.number()?)
+            var clock = s.number()?
+            for _ in 0..<count {
+                let info = s.byte()?
+                let kind = info & 31
+                if kind == GONE || kind == SKIP {
+                    let len = s.number()?
+                    if len == 0 { return err(.bytes(s.at, "a piece of nothing")) }
+                    if kind == GONE { blocks.append(Block(client: c, clock: clock, len: len, kind: GONE)) }
+                    clock += len
+                    if clock > LARGEST { return err(.bytes(s.at, "a number that is too large")) }
+                    continue
+                }
+                var x = Block(client: c, clock: clock, len: 1, kind: kind)
+                if info & 128 != 0 {
+                    x.leftBy = self.client(s.number()?)
+                    x.leftAt = s.number()?
+                }
+                if info & 64 != 0 {
+                    x.rightBy = self.client(s.number()?)
+                    x.rightAt = s.number()?
+                }
+                if info & 192 == 0 {
+                    if s.number()? == 1 { x.root = self.root(s.text()?, -1) } else {
+                        x.parentBy = self.client(s.number()?)
+                        x.parentAt = s.number()?
+                    }
+                    if info & 32 != 0 { x.key = self.name(s.text()?) }
+                }
+                if x.leftBy == c && x.leftAt >= clock || x.rightBy == c && x.rightAt >= clock || x.parentBy == c && x.parentAt >= clock {
+                    return err(.bytes(s.at, "a piece that builds on a later one"))
+                }
+                self.say(&s, &x)?
+                if x.len == 0 { return err(.bytes(s.at, "a piece of nothing")) }
+                clock += x.len
+                if clock > LARGEST { return err(.bytes(s.at, "a number that is too large")) }
+                x.at += base
+                said += x.size
+                blocks.append(x)
+                if (kind == ANY || kind == JSON) && x.len > RUN {
+                    let _ = blocks.pop()
+                    self.inRuns(update, base, x, &blocks)
+                }
+            }
+        }
+        var ranges: [Range] = []
+        for _ in 0..<s.number()? {
+            let c = self.client(s.number()?)
+            for _ in 0..<s.number()? {
+                let clock = s.number()?
+                let len = s.number()?
+                if clock + len > LARGEST { return err(.bytes(s.at, "a number that is too large")) }
+                if len > 0 { ranges.append(Range(client: c, clock: clock, len: len)) }
+            }
+        }
+        if said > 0 {
+            pool += update
+            waste += update.count - said
+        }
+        (blocks, ranges)
+    }
+
+    /// Reads what a piece says.
+    fun say(inout s: Source, inout x: Block) fails MergeError {
+        x.at = s.at
+        when x.kind {
+            1 -> {
+                x.len = s.number()?
+                x.at = 0
+                return
+            }
+            2 | 8 -> {
+                x.len = s.number()?
+                x.at = s.at
+                for _ in 0..<x.len { if x.kind == ANY { s.pass()? } else { s.passText()? } }
+                x.letters = x.len
+            }
+            3 -> {
+                let n = s.number()?
+                s.skip(n)?
+                x.letters = 1
+            }
+            4 -> {
+                let n = s.number()?
+                x.at = s.at
+                s.skip(n)?
+                (x.len, x.letters) = measure(s.b, x.at, s.at)
+                if !isPlain(s.b, x.at, s.at) && net.text(s.b, from: x.at, to: s.at) == nil { return err(.bytes(x.at, "a text that is not UTF-8")) }
+            }
+            5 -> {
+                s.passText()?
+                x.letters = 1
+            }
+            6 -> {
+                s.passText()?
+                s.passText()?
+            }
+            7 -> {
+                let kind = s.number()?
+                if kind > 6 { return err(.bytes(s.at, "a branch of a kind that is not known")) }
+                if kind == 3 || kind == 5 { s.passText()? }
+                x.letters = 1
+            }
+            9 -> {
+                s.passText()?
+                s.pass()?
+                x.letters = 1
+            }
+            else -> return err(.bytes(s.at, "a piece of a kind that is not known"))
+        }
+        x.size = s.at - x.at
+    }
+
+    /// Makes pieces of `RUN` values of a longer one.
+    fun inRuns(b: [UInt8], base: Int, x: Block, inout blocks: [Block]) {
+        var s = Source(b: b, at: x.at - base, to: b.count)
+        var from = 0
+        while from < x.len {
+            let n = RUN.min(x.len - from)
+            let at = s.at
+            for _ in 0..<n { let _ = (if x.kind == ANY { s.pass() } else { s.passText() }) }
+            var y = x
+            y.clock = x.clock + from
+            y.len = n
+            y.letters = n
+            y.at = at + base
+            y.size = s.at - at
+            if from > 0 {
+                y.leftBy = x.client
+                y.leftAt = y.clock - 1
+            }
+            blocks.append(y)
+            from += n
+        }
+    }
+
+    /// What this copy has seen: for `update(since:)` of another one.
+    public fun state() -> [UInt8] {
+        var w = Writer()
+        self.putState(&w)
+        w.data
+    }
+
+    internal fun putState(inout w: Writer) {
+        let all = self.byId().filter({ next[it] > 0 })
+        w.varint(all.count)
+        for c in all {
+            w.varint(clients[c])
+            w.varint(next[c])
+        }
+    }
+
+    /// The clients, the highest number first, as Yjs has them.
+    fun byId() -> [Int] = (0..<clients.count).toList().sortedBy({ -clients[it] })
+
+    /// All of the document, or what a copy with that `state` does not have.
+    public fun update(since: [UInt8] = []) fails MergeError -> [UInt8] {
+        var s = Source(b: since, to: since.count)
+        let has = if since.isEmpty { [:] } else { readState(&s)? }
+        var from: [Int: Int] = [:]
+        for c in 0..<clients.count {
+            let n = has.get(clients[c]) ?? 0
+            if n < next[c] { from[c] = n }
+        }
+        self.encode(from, self.deleted())
+    }
+
+    /// What this edit changed.
+    fun news() -> [UInt8] = self.encode(fresh, inRow(gone))
+
+    /// All that is deleted.
+    internal fun deleted() -> [Range] {
+        var all: [Range] = []
+        for c in 0..<ids.count {
+            for i in ids[c] {
+                if !items[i].isGone { continue }
+                let it = items[i]
+                if !all.isEmpty && all[-1].client == c && all[-1].clock + all[-1].len == it.clock { all[-1].len += it.len } else {
+                    all.append(Range(client: c, clock: it.clock, len: it.len))
+                }
+            }
+        }
+        all
+    }
+
+    /// The pieces of each client from a number on, and what is deleted.
+    internal fun encode(from: [Int: Int], ranges: [Range], to: [Int: Int]? = nil) -> [UInt8] {
+        var w = Writer()
+        let all = self.byId().filter({ from.contains(it) })
+        w.varint(all.count)
+        for c in all {
+            let start = from.get(c) ?? 0
+            let k = self.find(c, start)
+            let end = if let t = to { self.find(c, (t.get(c) ?? 1) - 1) + 1 } else { ids[c].count }
+            w.varint(end - k)
+            w.varint(clients[c])
+            w.varint(start)
+            for n in k..<end { self.putItem(&w, ids[c][n], if n == k { start - items[ids[c][k]].clock } else { 0 }) }
+        }
+        self.putRanges(&w, ranges)
+        w.data
+    }
+
+    /// The ranges of a client must be next to each other, and in order.
+    internal fun putRanges(inout w: Writer, ranges: [Range]) {
+        // where those of each client begin, and how many there are
+        var by: [Int: (Int, Int)] = [:]
+        var n = 0
+        while n < ranges.count {
+            let from = n
+            while n < ranges.count && ranges[n].client == ranges[from].client { n += 1 }
+            by[ranges[from].client] = (from, n)
+        }
+        w.varint(by.count)
+        for c in self.byId() {
+            let (from, to) = by.get(c) ?? continue
+            w.varint(clients[c])
+            w.varint(to - from)
+            for r in from..<to {
+                w.varint(ranges[r].clock)
+                w.varint(ranges[r].len)
+            }
+        }
+    }
+
+    fun putItem(inout w: Writer, i: Int, skip: Int) {
+        let it = items[i]
+        if it.kind == GONE {
+            w.uint8(0)
+            w.varint(it.len - skip)
+            return
+        }
+        let hasLeft = it.leftBy >= 0 || skip > 0
+        w.uint8(it.kind | (if hasLeft { 128 } else { 0 }) | (if it.rightBy >= 0 { 64 } else { 0 }) | (if it.key >= 0 { 32 } else { 0 }))
+        if skip > 0 {
+            w.varint(clients[it.client])
+            w.varint(it.clock + skip - 1)
+        } else if it.leftBy >= 0 {
+            w.varint(clients[it.leftBy])
+            w.varint(it.leftAt)
+        }
+        if it.rightBy >= 0 {
+            w.varint(clients[it.rightBy])
+            w.varint(it.rightAt)
+        }
+        if !hasLeft && it.rightBy < 0 {
+            let br = branches[it.branch]
+            if br.item < 0 {
+                w.varint(1)
+                w.varint(br.name.byteCount())
+                w.text(br.name)
+            } else {
+                w.varint(0)
+                w.varint(clients[items[br.item].client])
+                w.varint(items[br.item].clock)
+            }
+            if it.key >= 0 {
+                w.varint(names[it.key].byteCount())
+                w.text(names[it.key])
+            }
+        }
+        var (at, isHalf) = (it.at, false)
+        if it.kind == TEXT {
+            if skip > 0 {
+                let (bytes, _, half) = cut(pool, it.at, it.size, it.len, skip)
+                at += if half { bytes + 4 } else { bytes }
+                isHalf = half
+            }
+            w.varint(it.at + it.size - at + if isHalf { 3 } else { 0 })
+            if isHalf { w.bytes(BROKEN) }
+        } else if it.kind == DELETED { w.varint(it.len - skip) } else if it.kind == ANY || it.kind == JSON {
+            w.varint(it.len - skip)
+            if skip > 0 {
+                var s = Source(b: pool, at: it.at, to: it.at + it.size)
+                for _ in 0..<skip { let _ = (if it.kind == ANY { s.pass() } else { s.passText() }) }
+                at = s.at
+            }
+        }
+        if it.at + it.size > at { w.bytes(pool[at:it.at + it.size]) }
+    }
+}
+
+static let BROKEN: [UInt8] = [239, 191, 189]
+
+fun newId() -> Int {
+    let b = crypto.randomBytes(4)
+    Int(b[0]) << 24 | Int(b[1]) << 16 | Int(b[2]) << 8 | Int(b[3])
+}
+
+internal fun readState(inout s: Source) fails MergeError -> [Int: Int] {
+    var all: [Int: Int] = [:]
+    for _ in 0..<s.number()? {
+        let c = s.number()?
+        all[c] = s.number()?
+    }
+    all
+}
+
+/// Ranges in order, those that touch as one.
+fun inRow(ranges: [Range]) -> [Range] {
+    var all: [Range] = []
+    for r in ranges.sortedBy({ r -> (r.client, r.clock) }) {
+        if !all.isEmpty && all[-1].client == r.client && all[-1].clock + all[-1].len >= r.clock {
+            all[-1].len = all[-1].len.max(r.clock + r.len - all[-1].clock)
+        } else { all.append(r) }
+    }
+    all
+}
+
+/// How many bytes the letter that begins with `b` has.
+internal fun width(b: UInt8) -> Int = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+
+/// The units and the letters of a text.
+internal fun measure(b: [UInt8], from: Int, to: Int) -> (Int, Int) {
+    var (letters, large) = (0, 0)
+    for i in from..<to {
+        let c = b[i]
+        if c < 128 || c > 191 { letters += 1 }
+        if c > 239 { large += 1 }
+    }
+    (letters + large, letters)
+}
+
+/// Where unit `n` of a text begins: how many bytes and how many letters are before it, and whether it is the second half
+/// of a letter (then that letter is not counted).
+fun cut(b: [UInt8], at: Int, size: Int, len: Int, n: Int) -> (Int, Int, Bool) {
+    if size == len { return (n, n, false) }
+    var (p, units, letters) = (at, 0, 0)
+    while units < n {
+        let w = width(b[p])
+        if w == 4 && units + 1 == n { return (p - at, letters, true) }
+        units += if w == 4 { 2 } else { 1 }
+        letters += 1
+        p += w
+    }
+    (p - at, letters, false)
+}
