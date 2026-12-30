@@ -55,7 +55,7 @@ src/
   app.sur            what is made once, and the screens by their names
   helpdesk.sur       the one source of conversations; it says which of them it changed
   keeper.sur         what stays on the device
-  signin.sur         signing in: a form, so its state is a few signals
+  signin.sur         signing in: one `Form` of [form](../../form) in a signal
   inbox/             contract · reducer · store · view
   conversation/      contract · reducer · store · view
   parts.sur          what the screens share
