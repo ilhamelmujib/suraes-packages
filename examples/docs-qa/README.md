@@ -4,7 +4,7 @@ Question answering over your own documents (RAG, retrieval-augmented generation)
 
 The service finds the passages of the documents that are relevant to a question, then a language model writes the answer from those passages only. The answer is streamed to the browser word by word. A question the documents cannot answer is refused, not guessed. The sample documents are the help center of an online store: shipping, returns, payments, and accounts.
 
-Packages used: [`web`](../../web), [`openai`](../../openai), and [`postgres`](../../postgres) with pgvector.
+Packages used: [`web`](../../web), [`llm`](../../llm), and [`postgres`](../../postgres) with pgvector.
 
 - Needs **Suraes 0.4 or newer**.
 - **Runs offline without an API key.** The default mode uses a fake model and an in-memory store.
@@ -15,7 +15,7 @@ Packages used: [`web`](../../web), [`openai`](../../openai), and [`postgres`](..
 - Hybrid search: pgvector nearest-neighbour (HNSW) plus keyword search (`tsvector`, GIN), merged with reciprocal rank fusion.
 - Refusing instead of guessing: a similarity threshold stops the model from being called at all.
 - Server-sent events with `web.events`: sources first, then the answer piece by piece.
-- Two ports with two implementations each (`Llm`: fake or OpenAI; `PassageRepository`: memory or Postgres), tested with one shared contract.
+- Two parts that can be exchanged (the model: fake or real; `PassageRepository`: memory or Postgres).
 - An eval set that fails the build when retrieval gets worse.
 - Migrations with `pgvector` types, embedded in the store.
 
@@ -37,12 +37,12 @@ With a real model and PostgreSQL:
 
 ```sh
 docker compose -f ../compose.yaml up -d postgres    # image pgvector/pgvector:pg17
-DOCSQA_LLM=openai OPENAI_API_KEY=sk-… \
+DOCSQA_LLM='openai:gpt-4o-mini?embed=text-embedding-3-small' OPENAI_API_KEY=sk-… \
 DOCSQA_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres \
 suraes run
 ```
 
-Any server that speaks the OpenAI API works too, such as Ollama, llama.cpp, vLLM, or `suraes serve`: set `OPENAI_BASE_URL=http://127.0.0.1:11434/v1`, plus `DOCSQA_CHAT_MODEL` and `DOCSQA_EMBED_MODEL`. The embedding model must support `dimensions=256`. If it does not, change `DIM` and `vector(256)` in the migration.
+Any model of [`llm`](../../llm) works, such as `ollama:qwen3?embed=embeddinggemma`, or a server that speaks the OpenAI API: `openai:<model>?embed=<model>&at=http://127.0.0.1:8080/v1`. The embedding model must support `dimensions=256`. If it does not, change `DIM` and `vector(256)` in the migration.
 
 ## Project structure
 
@@ -55,8 +55,7 @@ docs-qa/
 │   ├── main.sur             # picks model and store from env, loads docs/, serves
 │   ├── app.sur              # routes, SSE, page
 │   ├── rag.sur              # chunk → embed → hybrid search → refuse or write
-│   ├── llm.sur              # protocol Llm + FakeLlm
-│   ├── openai_llm.sur       # Llm through pkg.openai
+│   ├── writer.sur           # vectors and answers from the model, through pkg.llm; the fake
 │   ├── repository.sur       # protocol PassageRepository + MemoryPassages
 │   ├── postgres_repository.sur # the same on PostgreSQL + pgvector
 │   └── chunk.sur, words.sur, vectors.sur
@@ -86,11 +85,11 @@ docs-qa/
 4. **Refuse when far.** If the nearest passage is less similar than `DOCSQA_MIN_SCORE`, the answer is "could not find it" and the model is not called at all.
 5. **Write.** The model receives the passages with the instruction to answer only from the documents and name its sources. The answer is streamed over SSE.
 
-`protocol` appears only in the two places that really have two implementations: the model (`Llm`: fake or OpenAI) and the passages (`PassageRepository`: memory or Postgres). Everything else is plain functions.
+`protocol` appears only where there really are two implementations: the passages (`PassageRepository`: memory or Postgres). The model is an `Ai` of [`llm`](../../llm), whichever it is. Everything else is plain functions.
 
 ### The fake model
 
-`FakeLlm` (`llm.sur`) builds vectors from the words of a text. Each word lands on one of the 256 numbers, so texts that share words are near each other. Its answer is the sentence from the passages that shares the most words with the question. It finds documents **by words, not by meaning**, so a paraphrase with no shared word will not be found. A real model can. Even so, the fake model is enough for tests, CI, and demos without a network, and its results are always the same.
+The fake (`writer.sur`, with `llm.fake`) builds vectors from the words of a text. Each word lands on one of the 256 numbers, so texts that share words are near each other. Its answer is the sentence from the passages that shares the most words with the question. It finds documents **by words, not by meaning**, so a paraphrase with no shared word will not be found. A real model can. Even so, the fake model is enough for tests, CI, and demos without a network, and its results are always the same.
 
 ### Eval set
 
@@ -108,7 +107,7 @@ sh smoke.sh                                                  # run it, then chec
 |---|---|
 | `tests/eval_test.sur` | The eval set: retrieval and refusal |
 | `tests/repository_test.sur` | **One contract** for every `PassageRepository`: memory, and Postgres when `PG_URL` is set |
-| `tests/openai_test.sur` | The OpenAI adapter against the mock server of `pkg.openai` (embeddings and stream) |
+| `tests/openai_test.sur` | The model through OpenAI's API, against the mock server of `pkg.openai` (embeddings and stream) |
 | `tests/api_test.sur` | Routes through `app.handle`, without a socket |
 | `tests/parts_test.sur` | Words, vectors, document chunking |
 
@@ -117,10 +116,9 @@ sh smoke.sh                                                  # run it, then chec
 | Env | Default | |
 |---|---|---|
 | `DOCSQA_ADDR` | `127.0.0.1:8080` | |
-| `DOCSQA_LLM` | `fake` | `fake` or `openai` |
+| `DOCSQA_LLM` | `fake` | `fake`, or the address of a model: `openai:gpt-4o-mini?embed=text-embedding-3-small` with `OPENAI_API_KEY` |
 | `DOCSQA_DATABASE_URL` | empty: memory | `postgres://…` (needs pgvector) |
-| `DOCSQA_CHAT_MODEL`, `DOCSQA_EMBED_MODEL` | `gpt-4o-mini`, `text-embedding-3-small` | |
-| `DOCSQA_MIN_SCORE` | `0.15` (fake), `0.3` (openai) | Minimum similarity for a question to count as answerable |
+| `DOCSQA_MIN_SCORE` | `0.15` (fake), `0.3` (a real model) | Minimum similarity for a question to count as answerable |
 | `DOCSQA_DOCS` | `docs` | Loaded at start when the store is empty |
 
 ## Next steps

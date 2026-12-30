@@ -10,7 +10,7 @@ A multi-tenant helpdesk with AI reply drafts: a shared inbox for the support tea
 - An agent's reply is emailed to a customer who has left the page, with a link back to the conversation. Customers and agents can send images, and a *worker* makes the thumbnails in the background.
 - One tenant's data is never visible to another. This is enforced in two layers: filters in the queries and PostgreSQL *row-level security*.
 
-Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`openai`](../../openai), [`mail`](../../mail), [`files`](../../files), [`config`](../../config), [`image`](../../image), and [`mcp`](../../mcp).
+Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`llm`](../../llm), [`mail`](../../mail), [`files`](../../files), [`config`](../../config), [`image`](../../image), and [`mcp`](../../mcp).
 
 - Needs **Suraes 0.4 or newer** and **PostgreSQL with pgvector**. Redis is optional.
 - **Runs without an API key.** The default mode uses a deterministic fake model.
@@ -40,11 +40,11 @@ suraes run                # = serve (with the worker inside)
 With a real model:
 
 ```sh
-HELPDESK_LLM=openai OPENAI_API_KEY=sk-… suraes run -- seed
-HELPDESK_LLM=openai OPENAI_API_KEY=sk-… suraes run
+HELPDESK_LLM='openai:gpt-4o-mini?embed=text-embedding-3-small' OPENAI_API_KEY=sk-… suraes run -- seed
+HELPDESK_LLM='openai:gpt-4o-mini?embed=text-embedding-3-small' OPENAI_API_KEY=sk-… suraes run
 ```
 
-Vectors from the fake model and from a real model cannot be mixed. If you switch models, start from an empty database, or write the articles again. Other servers that speak the OpenAI API work too (Ollama, vLLM, `suraes serve`): set `OPENAI_BASE_URL`, `HELPDESK_CHAT_MODEL`, and `HELPDESK_EMBED_MODEL`. The embedding model must support `dimensions=256`.
+Vectors from the fake model and from a real model cannot be mixed. If you switch models, start from an empty database, or write the articles again. Any model of [`llm`](../../llm) works, such as `ollama:qwen3?embed=embeddinggemma`, or a server that speaks the OpenAI API: `openai:<model>?embed=<model>&at=http://127.0.0.1:8080/v1`. The embedding model must support `dimensions=256`.
 
 Without an email server, emails are printed to the log. To see them as in a real inbox, use Mailpit:
 
@@ -78,9 +78,8 @@ suraes run -- worker &       # more than one is fine: the same job is never take
 | `HELPDESK_DB_POOL` | `16` | Connections per instance |
 | `HELPDESK_REDIS_URL` | empty: a single instance | `redis://…` for several instances |
 | `HELPDESK_TOKEN_TTL` | `43200` | Token lifetime, in seconds |
-| `HELPDESK_LLM` | `fake` | `fake` or `openai` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`) |
-| `HELPDESK_CHAT_MODEL`, `HELPDESK_EMBED_MODEL` | `gpt-4o-mini`, `text-embedding-3-small` | |
-| `HELPDESK_MIN_SCORE` | `0.15` (fake), `0.3` (openai) | Minimum similarity for a message to count as answerable |
+| `HELPDESK_LLM` | `fake` | `fake`, or the address of a model: `openai:gpt-4o-mini?embed=text-embedding-3-small` with `OPENAI_API_KEY` |
+| `HELPDESK_MIN_SCORE` | `0.15` (fake), `0.3` (a real model) | Minimum similarity for a message to count as answerable |
 | `HELPDESK_WORKER` | `inline` | `inline`: `serve` also runs the worker; `off`: only `helpdesk worker` does |
 | `HELPDESK_MAIL` | `print:`: in the log | `folder:./mails` for pages to look at, `smtp://user:pass@host:587` to send |
 | `HELPDESK_MAIL_FROM` | `Helpdesk <helpdesk@localhost>` | |
@@ -222,8 +221,7 @@ helpdesk/
 │   │   ├── routes.sur           what the modules make their routes with
 │   │   ├── events.sur           Event, Bus, Hub, MemoryBus
 │   │   ├── redis_bus.sur        Bus over Redis pub/sub
-│   │   ├── llm.sur              Llm port (embed, answer) + FakeLlm
-│   │   ├── openai_llm.sur       Llm through pkg.openai
+│   │   ├── writer.sur           vectors and drafts from the model, through pkg.llm; the fake
 │   │   ├── text.sur             words and vectors
 │   │   └── jobs.sql, jobs.sur   job queue in PostgreSQL (outbox)
 │   └── modules/                 one folder per business area
@@ -239,7 +237,7 @@ helpdesk/
 │   ├── tenancy_test.sur         tenant isolation, including RLS
 │   ├── live_test.sur            WebSocket end to end, Redis between instances
 │   ├── knowledge_test.sur       eval set, drafts, widget, article isolation
-│   ├── openai_test.sur          the OpenAI adapter against the pkg.openai mock
+│   ├── openai_test.sur          the model through OpenAI's API, against the pkg.openai mock
 │   ├── jobs_test.sur            email, retry, lease, attachments + thumbnails
 │   └── assistant_test.sur       MCP client → MCP server → real API; load test
 └── smoke.sh
@@ -357,7 +355,7 @@ HELPDESK_DATABASE_URL=… sh smoke.sh                              # the real bi
 ```
 
 - Tests that need a database create their own schemas (`hd_flow`, `hd_rls`, `hd_live`, `hd_eval`, …) and touch no other data. The PostgreSQL must have pgvector.
-- `openai_test.sur` tests the OpenAI adapter against the mock from `pkg.openai`, with no network and no key.
+- `openai_test.sur` tests the model through OpenAI's API against the mock from `pkg.openai`, with no network and no key.
 - `live_test.sur` runs the server on a random port and opens real WebSockets as an agent and a customer.
 - Without `PG_URL`, those tests do nothing, so `suraes test` stays green on a laptop without Postgres.
 
