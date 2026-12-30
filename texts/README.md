@@ -38,6 +38,8 @@ The files are the same as those of an app made with [`ui`](../ui), so both can s
 - **Numbers, money, dates and times** follow the region: `1,234.50`, `1.234,50`, `١٬٢٣٤٫٥٠`; `$5.00`, `5,00 €`; `3:05 PM`,
   `15.05`. The table is from [CLDR](https://cldr.unicode.org) 48, for 105 languages and regions. Another language is written
   as English is.
+- **What people typed** is read the same way: `t.read("1.234,5")` is 1234.5 in Indonesian, and nil when it is not sure. `t.price` writes an exact
+  amount; for more with money, see [`money`](../money). `texts.plain("id")` gives the ways of a language without any texts.
 - `t.locale.language` and `t.isFromRight` are for `<html lang="ar" dir="rtl">`.
 
 ## Texts that were forgotten

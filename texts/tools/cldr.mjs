@@ -79,6 +79,6 @@ for (const r of rows) {
 }
 out += ']\n\nstatic let SIGNS: [String: String] = [\n' + money.filter(c => common[c] !== c).map(c => `    "${c}": "${esc(common[c])}",\n`).join('') + ']\n\n'
 out += 'static let DIGITS: [String: Int] = [\n' + money.map(c => [c, c === 'IDR' ? 0 : new Intl.NumberFormat('en', { style: 'currency', currency: c }).resolvedOptions().maximumFractionDigits]).filter(x => x[1] !== 2).map(([c, n]) => `    "${c}": ${n},\n`).join('') + ']\n\n'
-out += '/// How many digits behind the mark a price has. (None for the rupiah, as prices are written.)\ninternal fun digitsOf(currency: String) -> Int = DIGITS.get(currency) ?? 2\n\ninternal fun wayOf(tag: String) -> String? = WAYS.get(tag)\n\ninternal fun signOf(currency: String) -> String? = SIGNS.get(currency)\n'
+out += '/// How many digits behind the mark a price has. (None for the rupiah, as prices are written.)\ninternal fun digitsOf(currency: String) -> Int = DIGITS.get(currency) ?? 2\n\ninternal fun tags() -> [String] = WAYS.keys()\n\ninternal fun wayOf(tag: String) -> String? = WAYS.get(tag)\n\ninternal fun signOf(currency: String) -> String? = SIGNS.get(currency)\n'
 fs.writeFileSync('src/data.sur', out)
 console.log(rows.length, out.length)
