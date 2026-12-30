@@ -23,7 +23,7 @@ WORK=$(mktemp -d)
 export HELPDESK_ADDR="${HELPDESK_ADDR:-127.0.0.1:18090}"
 export HELPDESK_JWT_SECRET="${HELPDESK_JWT_SECRET:-smoke-secret-smoke-secret-smoke-secret}"
 # attachments in a folder of its own; e-mails printed to the log, at once
-export HELPDESK_FILES="$WORK/files" HELPDESK_EMAIL_DELAY=0
+export HELPDESK_FILES="file:$WORK/files" HELPDESK_EMAIL_DELAY=0
 PID=
 WPID=
 trap '[ -n "$PID" ] && kill $PID 2>/dev/null; [ -n "$WPID" ] && kill $WPID 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT

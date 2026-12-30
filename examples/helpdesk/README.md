@@ -56,13 +56,13 @@ HELPDESK_SMTP_URL='smtp://127.0.0.1:1025?starttls=none' HELPDESK_EMAIL_DELAY=5 s
 
 For several instances behind a load balancer:
 - Set `HELPDESK_REDIS_URL`. Events then travel through Redis, so an agent on instance A sees a message that arrived at instance B.
-- Store attachments in S3 (`HELPDESK_S3_BUCKET`), not in a local folder.
+- Store attachments in a bucket (`HELPDESK_FILES=s3://…`), not in a local folder.
 - Run the worker as a separate process:
 
 ```sh
 docker compose -f ../compose.yaml up -d s3
-export HELPDESK_REDIS_URL=redis://127.0.0.1:6379 HELPDESK_S3_BUCKET=helpdesk HELPDESK_WORKER=off
-export S3_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio123
+export HELPDESK_REDIS_URL=redis://127.0.0.1:6379 HELPDESK_WORKER=off
+export HELPDESK_FILES='s3://helpdesk?endpoint=http://127.0.0.1:9000' AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio123
 HELPDESK_ADDR=127.0.0.1:8081 suraes run &
 HELPDESK_ADDR=127.0.0.1:8082 suraes run &
 suraes run -- worker &       # more than one is fine: the same job is never taken twice
@@ -86,8 +86,7 @@ suraes run -- worker &       # more than one is fine: the same job is never take
 | `HELPDESK_MAIL_FROM` | `Helpdesk <helpdesk@localhost>` | |
 | `HELPDESK_EMAIL_DELAY` | `60` | Seconds before an agent's reply is emailed |
 | `HELPDESK_PUBLIC_URL` | `http://` + `HELPDESK_ADDR` | Base of the links in emails |
-| `HELPDESK_FILES` | `files` | Attachment folder when there is no bucket |
-| `HELPDESK_S3_BUCKET` | empty: folder | Attachment bucket; plus `S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| `HELPDESK_FILES` | `file:files` | Where attachments are: `file:<folder>`, or `s3://<bucket>?endpoint=…` with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
 
 Settings come from the environment, and on a laptop also from a `.env` file here, which Git ignores. What is missing or wrong is named all at once when the program starts. The same build runs on a laptop and in production, and secrets are never stored in the repository.
 
@@ -228,9 +227,7 @@ helpdesk/
 │   │   ├── text.sur             words and vectors
 │   │   ├── jobs.sql, jobs.sur   job queue in PostgreSQL (outbox)
 │   │   ├── mail.sur             Mailer port + LogMailer, MemoryMailer
-│   │   ├── smtp_mailer.sur      Mailer through pkg.smtp
-│   │   ├── files.sur            Files port + DiskFiles, MemoryFiles
-│   │   └── s3_files.sur         Files through pkg.s3
+│   │   └── smtp_mailer.sur      Mailer through pkg.smtp
 │   └── modules/                 one folder per business area
 │       ├── accounts/            model · repository · service · routes
 │       ├── conversations/       model · repository · service · routes · jobs (reply email)
@@ -246,7 +243,7 @@ helpdesk/
 │   ├── knowledge_test.sur       eval set, drafts, widget, article isolation
 │   ├── openai_test.sur          the OpenAI adapter against the pkg.openai mock
 │   ├── jobs_test.sur            email, retry, lease, attachments + thumbnails
-│   ├── adapters_test.sur        one Files contract (memory, folder, S3) + SMTP
+│   ├── adapters_test.sur        real SMTP
 │   └── assistant_test.sur       MCP client → MCP server → real API; load test
 └── smoke.sh
 ```
@@ -359,8 +356,7 @@ To stay readable, v1 does not have:
 suraes test                                                      # pure rules only
 PG_URL=postgres://postgres@127.0.0.1:5432/postgres suraes test   # + flows, tenants, live
 PG_URL=… REDIS_ADDR=127.0.0.1:6379 suraes test                   # + Redis between instances
-S3_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio123 \
-SMTP_URL='smtp://127.0.0.1:1025?starttls=none' suraes test        # + real S3 and SMTP
+SMTP_URL='smtp://127.0.0.1:1025?starttls=none' suraes test        # + real SMTP
 HELPDESK_DATABASE_URL=… sh smoke.sh                              # the real binary + curl
 ```
 
