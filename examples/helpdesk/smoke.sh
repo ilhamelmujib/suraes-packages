@@ -134,7 +134,7 @@ code=$(curl -s -o "$WORK/out" -w '%{http_code}' -X POST "$API/attachments" -H "a
 [ "$code" = 201 ] || fail "upload: status $code: $(cat "$WORK/out")"
 grep -q '"width":2' "$WORK/out" || fail "upload: $(cat "$WORK/out")"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/attachments" -H "authorization: Bearer $CUSTOMER" -F "file=@smoke.sh;type=image/png")
-[ "$code" = 422 ] || fail "a script sent as an image: status $code"
+[ "$code" = 415 ] || fail "a script sent as an image: status $code"
 TOKEN=$AGENT
 wait_for "/attachments?conversation=$ID" '"ready":true'
 curl -sf "$API/attachments/$(printf '%s' "$OUT" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)/thumb?token=$AGENT" -o "$WORK/thumb" || fail "no thumbnail"

@@ -1,0 +1,163 @@
+//! Sends a file in pieces to a server of tus 1.0, and goes on after a break. A module of its own, for apps.
+import std.base64
+import std.file.{File}
+import std.httpclient as hc
+import std.time
+
+/// Why a file did not get there.
+public enum SendError: Error {
+    /// The connection did not come back while it was tried.
+    offline(String)
+    cancelled
+    /// The server said no.
+    refused(status: Int, message: String)
+    /// The file cannot be read.
+    unreadable(String)
+
+    public fun message() -> String = when self {
+        .offline(w) -> w
+        .cancelled -> "cancelled"
+        .refused(s, m) -> if m.isEmpty { "the server answered {s}" } else { m }
+        .unreadable(w) -> w
+    }
+}
+
+/// How it is sent.
+public struct Way {
+    /// For each request: `["authorization": "Bearer …"]`
+    public headers: [String: String] = [:]
+    /// What the file is called for the server; without it, the last part of its path.
+    public name: String = ""
+    /// The address that `onStarted` told, to go on with an upload of before; "" begins one.
+    public goOn: String = ""
+    /// In bytes. After a break at most so much is sent again.
+    public piece: Int = 4194304
+    /// How often it is tried again without getting further, with pauses of 1, 2, 4 … 30 seconds.
+    public tries: Int = 6
+    public call: hc.Call? = nil
+}
+
+/// Sends the file at `path` to the uploads at `address` (`https://api.test/v1/uploads`). It blocks: use a task.
+///
+/// @param onStarted hears the address of the upload: keep it, to go on after the app was closed
+/// @param onSent hears how much has gone, from 0.0 to 1.0
+/// @return the id of the upload, for your request that uses it
+public fun send(address: String, path: String, way: Way = Way(), onStarted: (String) -> () = { _ -> () }, onSent: (Double) -> () = { _ -> () }) fails SendError -> String {
+    let f = File.open(path, readOnly: true).mapErr { e -> SendError.unreadable(e.message()) }?
+    let r = sendFile(address, f, path, way, onStarted, onSent)
+    f.close()
+    r
+}
+
+fun sendFile(address: String, f: File, path: String, way: Way, onStarted: (String) -> (), onSent: (Double) -> ()) fails SendError -> String {
+    let size = f.size().mapErr { e -> SendError.unreadable(e.message()) }?
+    let client = hc.Client()
+    var at = way.goOn
+    // where it goes on; -1: the server has to be asked
+    var have = if at.isEmpty { 0 } else { -1 }
+    var failed = 0
+    loop {
+        if way.call?.isCancelled() ?? false {
+            return err(.cancelled)
+        }
+        let r: Result[Int, SendError] = if at.isEmpty {
+            when begin(client, address, size, way, path) {
+                .ok(a) -> {
+                    at = a
+                    onStarted(a)
+                    0
+                }
+                .err(e) -> err(e)
+            }
+        } else if have < 0 {
+            asked(client, at, way)
+        } else {
+            let data = f.readAt(have, way.piece.min(size - have)).mapErr { e -> SendError.unreadable(e.message()) }?
+            let from = have
+            piece(client, at, from, data, way) { n -> onSent(Double(from + n) / Double(size)) }
+        }
+        when r {
+            .ok(n) -> {
+                if n > have {
+                    failed = 0
+                }
+                have = n
+                if have >= size {
+                    onSent(1.0)
+                    return at.split("/").last ?? ""
+                }
+            }
+            .err(e) -> {
+                let again = when e {
+                    .offline(_) -> true
+                    // (409: another place than was thought; 5xx: later)
+                    .refused(s, _) -> s == 409 || s == 429 || s >= 500
+                    else -> false
+                }
+                failed += 1
+                if !again || failed > way.tries {
+                    return err(e)
+                }
+                have = if at.isEmpty { 0 } else { -1 }
+                pause(failed, way.call)
+            }
+        }
+    }
+}
+
+fun pause(failed: Int, call: hc.Call?) {
+    var left = 1.0
+    for _ in 1..<failed {
+        left = (left * 2.0).min(30.0)
+    }
+    while left > 0.0 && !(call?.isCancelled() ?? false) {
+        time.sleep(0.1)
+        left -= 0.1
+    }
+}
+
+fun asking(way: Way, more: [String: String]) -> [String: String] {
+    var h = way.headers
+    h["tus-resumable"] = "1.0.0"
+    for (k, v) in more {
+        h[k] = v
+    }
+    h
+}
+
+fun begin(client: hc.Client, address: String, size: Int, way: Way, path: String) fails SendError -> String {
+    let name = if way.name.isEmpty { path.replace("\\", "/").split("/").last ?? "" } else { way.name }
+    let r = answered(client.send("POST", address, headers: asking(way, ["upload-length": "{size}", "upload-metadata": "filename {base64.encode(name.bytes())}"]), call: way.call), way)?
+    let to = r.headers.get("location") ?? return err(.refused(status: r.status, message: "the server named no address for the upload"))
+    if to.startsWith("http://") || to.startsWith("https://") {
+        return to
+    }
+    if to.startsWith("/") {
+        let (scheme, rest) = address.splitOnce("://") ?? ("", address)
+        return "{scheme}://{rest.split("/")[0]}{to}"
+    }
+    "{address.removeSuffix("/")}/{to}"
+}
+
+fun asked(client: hc.Client, at: String, way: Way) fails SendError -> Int {
+    let r = answered(client.send("HEAD", at, headers: asking(way, [:]), call: way.call), way)?
+    placeIn(r)
+}
+
+fun piece(client: hc.Client, at: String, from: Int, data: [UInt8], way: Way, onSent: (Int) -> ()) fails SendError -> Int {
+    let r = answered(client.send("PATCH", at, body: hc.body(data, contentType: "application/offset+octet-stream"), headers: asking(way, ["upload-offset": "{from}"]), call: way.call, onUpload: { n, _ -> onSent(n) }), way)?
+    placeIn(r)
+}
+
+fun placeIn(r: hc.Response) fails SendError -> Int = (r.headers.get("upload-offset") ?? "").parseInt().mapErr { _ -> .refused(status: r.status, message: "the server did not say how much it has") }
+
+fun answered(r: Result[hc.Response, Error], way: Way) fails SendError -> hc.Response {
+    if way.call?.isCancelled() ?? false {
+        return err(.cancelled)
+    }
+    let a = r.mapErr { e -> SendError.offline(e.message()) }?
+    if !a.isSuccess() {
+        return err(.refused(status: a.status, message: a.text().unwrapOr("")))
+    }
+    a
+}

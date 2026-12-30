@@ -1,0 +1,246 @@
+//! Large files in pieces that go on after a break: the protocol tus 1.0, which clients exist for in many
+//! languages. The pieces are kept in the same place as the files, so any of your servers can go on with any upload.
+import kinds
+import kinds.{Kind}
+import pkg.files.{Files}
+import pkg.web
+import pkg.web.{Request, Response}
+import rules as limits
+import rules.{Rules, Taken, UploadError}
+import std.base64
+import std.crypto
+import std.json
+import std.net
+import std.time
+
+/// A piece is kept when it is this large, so that no more is in memory, or lost at a break.
+const PIECE = 8388608
+/// With this many bytes the kind is known well enough to refuse a wrong one.
+const HEAD = 4096
+
+@derive(Json)
+struct About {
+    owner: String
+    length: Int
+    name: String
+    began: Double
+}
+
+/// Uploads in pieces. One object serves all requests.
+public class Resumable {
+    let store: Files
+    let rules: Rules
+    let folder: String
+    let who: (Request) -> String
+
+    /// The routes of tus, for `app.mount("/uploads", …)`. Mount them where only signed-in people come.
+    public fun routes() -> web.App {
+        let me = self
+        var app = web.App()
+        app.route("OPTIONS", "/") { _ ->
+            told(web.status(204)).header("Tus-Version", "1.0.0").header("Tus-Extension", "creation,termination").header("Tus-Max-Size", "{me.rules.most}")
+        }
+        app.post("/") { req ->
+            answer {
+                let length = (req.header("upload-length") ?? "").parseInt().ok() ?? return err(.broken(status: 400, why: "Upload-Length is missing"))
+                let id = me.begin(me.who(req), length, nameIn(req.header("upload-metadata") ?? ""))?
+                told(web.status(201)).header("Location", "{req.path.removeSuffix("/")}/{id}")
+            }
+        }
+        app.get("/:id") { req ->
+            answer {
+                let (have, of) = me.stand(req.param("id"), me.who(req))?
+                told(web.status(200)).header("Upload-Offset", "{have}").header("Upload-Length", "{of}").header("Cache-Control", "no-store")
+            }
+        }
+        app.patch("/:id") { req ->
+            answer {
+                if req.header("content-type") != "application/offset+octet-stream" {
+                    return err(.broken(status: 415, why: "the type of a piece is application/offset+octet-stream"))
+                }
+                let at = (req.header("upload-offset") ?? "").parseInt().ok() ?? return err(.broken(status: 400, why: "Upload-Offset is missing"))
+                let now = me.add(req.param("id"), me.who(req), at, req)?
+                told(web.status(204)).header("Upload-Offset", "{now}")
+            }
+        }
+        app.delete("/:id") { req ->
+            answer {
+                me.forget(req.param("id"), me.who(req))?
+                told(web.status(204))
+            }
+        }
+        app
+    }
+
+    /// The file of the upload `id`, when all of it is here. It stays until `forget`, so that a request that failed
+    /// halfway can be made again.
+    ///
+    /// @param owner who sent it, as `who` says it
+    public fun take(id: String, owner: String) fails UploadError -> Taken {
+        let a = self.about(id, owner)?
+        var all: [UInt8] = []
+        loop {
+            let next = self.pieceAt(id, all.count)? ?? break
+            all.addAll(next)
+        }
+        if all.count != a.length {
+            return err(.unfinished(have: all.count, of: a.length))
+        }
+        limits.check(all, a.name, self.rules)
+    }
+
+    /// Drops the upload `id` and its pieces: after `take`, when what it was for is written down.
+    public fun forget(id: String, owner: String) fails UploadError {
+        let _ = self.about(id, owner)?
+        self.drop(id)?
+    }
+
+    /// Drops what was begun more than `hours` ago and never taken. Call it now and then, as once an hour.
+    ///
+    /// @return how many
+    public fun sweep(hours: Int = 24) fails UploadError -> Int {
+        let old = time.now() - Double(hours) * 3600.0
+        var n = 0
+        for f in self.store.list("{self.folder}/")? {
+            if f.key.endsWith("/about") {
+                let id = f.key.removePrefix("{self.folder}/").removeSuffix("/about")
+                let a = json.decode[About](textOf(self.store.get(f.key)?)).ok()
+                if (a?.began ?? 0.0) < old {
+                    self.drop(id)?
+                    n += 1
+                }
+            }
+        }
+        n
+    }
+
+    internal fun begin(owner: String, length: Int, name: String) fails UploadError -> String {
+        if length < 1 {
+            return err(.empty)
+        }
+        if length > self.rules.most {
+            return err(.tooLarge(self.rules.most))
+        }
+        let id = crypto.hex(crypto.randomBytes(16))
+        let a = About(owner: owner, length: length, name: name, began: time.now())
+        self.store.put("{self.folder}/{id}/about", json.encode(a).bytes(), type: "application/json")?
+        id
+    }
+
+    fun about(id: String, owner: String) fails UploadError -> About {
+        if id.count != 32 || !id.chars().all { c -> c >= '0' && c <= '9' || c >= 'a' && c <= 'f' } {
+            return err(.notFound)
+        }
+        let r = self.store.get("{self.folder}/{id}/about")
+        if let .err(e) = r {
+            return err(if e.isNotFound() { .notFound } else { e.into() })
+        }
+        let a = json.decode[About](textOf(r?)).mapErr { e -> UploadError.failed(e.message()) }?
+        if a.owner != owner {
+            return err(.notFound)
+        }
+        a
+    }
+
+    /// How much is here, and how much it will be. A piece is named by the place where it begins.
+    internal fun stand(id: String, owner: String) fails UploadError -> (Int, Int) {
+        let a = self.about(id, owner)?
+        let begins = "{self.folder}/{id}/at-"
+        var sizes: [Int: Int] = [:]
+        for f in self.store.list(begins)? {
+            sizes[f.key.removePrefix(begins).parseInt().ok() ?? -1] = f.size
+        }
+        var have = 0
+        loop {
+            have += sizes.get(have) ?? break
+        }
+        (have, a.length)
+    }
+
+    fun pieceAt(id: String, at: Int) fails UploadError -> [UInt8]? {
+        let r = self.store.get("{self.folder}/{id}/at-{at}")
+        when r {
+            .ok(b) -> some(b)
+            .err(e) -> if e.isNotFound() { nil } else { err(e.into()) }
+        }
+    }
+
+    /// Adds what comes with `req`. What came before a break stays.
+    fun add(id: String, owner: String, at: Int, req: Request) fails UploadError -> Int {
+        let (have, of) = self.stand(id, owner)?
+        if at != have {
+            return err(.broken(status: 409, why: "the upload goes on at {have}"))
+        }
+        req.maxBody = of - have
+        var now = have
+        var buf: [UInt8] = []
+        var trouble: Error? = nil
+        loop {
+            let r = req.read()
+            if let .err(e) = r {
+                trouble = some(e)
+            }
+            let piece = r.unwrapOr([])
+            buf.addAll(piece)
+            if piece.isEmpty || buf.count >= PIECE {
+                if now == 0 && !buf.isEmpty && (buf.count >= HEAD || buf.count == of) {
+                    self.checkHead(id, buf, isWhole: buf.count == of)?
+                }
+                if !buf.isEmpty {
+                    self.store.put("{self.folder}/{id}/at-{now}", buf)?
+                    now += buf.count
+                    buf = []
+                }
+            }
+            if piece.isEmpty {
+                break
+            }
+        }
+        if let e = trouble {
+            return err(.broken(status: if e.message().contains("too large") { 413 } else { 400 }, why: e.message()))
+        }
+        now
+    }
+
+    fun checkHead(id: String, head: [UInt8], isWhole: Bool) fails UploadError {
+        let can = kinds.guesses(head, isWhole)
+        if !can.any { k -> self.rules.kinds.contains(k) } {
+            self.drop(id)?
+            return err(.wrongKind(self.rules.kinds))
+        }
+    }
+
+    fun drop(id: String) fails UploadError {
+        // (`about` goes last: without it nobody would find the pieces again)
+        for f in self.store.list("{self.folder}/{id}/at-")? {
+            self.store.delete(f.key)?
+        }
+        self.store.delete("{self.folder}/{id}/about")?
+    }
+}
+
+fun textOf(b: [UInt8]) -> String = net.text(b) ?? ""
+
+fun told(r: Response) -> Response = r.header("Tus-Resumable", "1.0.0")
+
+fun answer(make: () fails UploadError -> Response) -> Response = when make() {
+    .ok(r) -> r
+    .err(e) -> told(web.text(e.message(), status: e.status()))
+}
+
+/// The `filename` of `filename cGhvdG8ucG5n,filetype …`.
+fun nameIn(metadata: String) -> String {
+    for pair in metadata.split(",") {
+        let (k, v) = pair.trim().splitOnce(" ") ?? continue
+        if k == "filename" || k == "name" {
+            return textOf(base64.decode(v.trim()) ?? [])
+        }
+    }
+    ""
+}
+
+/// Large files in pieces, kept in `store` until they are taken.
+///
+/// @param who the one who asks, as your sign-in knows them: an upload is there for nobody else
+/// @param folder where in `store` the pieces are
+public fun resumable(store: Files, rules: Rules, folder: String = "uploads", who: (Request) -> String) -> Resumable = Resumable(store: store, rules: rules, folder: folder, who: who)
