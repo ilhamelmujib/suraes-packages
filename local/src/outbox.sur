@@ -1,0 +1,184 @@
+//! What is to be sent, and waits for the network.
+import disk.{Disk, LocalError}
+import std.json
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.uuid
+
+struct Waiting[T] {
+    key: String
+    about: String
+    item: T
+}
+
+enum Went[E] {
+    sent
+    refused(E)
+    waits
+}
+
+/// Things to send, one at a time and in order. Each is on the disk before it is sent, and leaves it when the
+/// server has it or refuses it. It may be used from several tasks at once.
+///
+/// One may reach the server twice: when the answer is lost, nobody knows whether it was done. Both times it has the
+/// same key, so give the key to the server and let it do the thing once.
+public class Outbox[T, E] {
+    let disk: Disk
+    let name: String
+    let encode: (T) -> String
+    let deliver: (T, String) fails E -> ()
+    let isRefused: (E) -> Bool
+    let onRefused: (T, E) -> ()
+    let first: Double
+    let longest: Double
+    let list: Mutex[[Waiting[T]]]
+    /// one is sent at a time
+    let turn: Mutex[Int] = Mutex(0)
+    let isRunning: Atomic[Bool] = Atomic(false)
+    let bell: Channel[Int] = Channel[Int](capacity: 1)
+
+    /// What was not sent yet, the oldest first: show it as if it was done.
+    public fun waiting() -> [T] = self.list.with { inout l -> l.map { it.item } }
+
+    /// Keeps `item` and sends it soon, on a task of its own.
+    ///
+    /// @param about what it is about, as `like 7`: one about the same that still waits is dropped, for it would
+    ///   only be undone
+    public fun add(item: T, about: String = "") fails LocalError {
+        let kept = self.keep(item, about)
+        self.start()
+        kept.1?
+    }
+
+    /// Sends `item` now, on this task, and keeps it for later when the server cannot be reached.
+    ///
+    /// @return whether the server has it; `err` when it refused, and then nothing is kept
+    public fun send(item: T, about: String = "") fails E -> Bool {
+        let (w, _) = self.keep(item, about)
+        let went = self.turn.with { inout _ -> self.attempt(w) }
+        when went {
+            .sent -> {
+                // (the server is there: what waited can go, too)
+                self.wake()
+                true
+            }
+            .refused(e) -> err(e)
+            .waits -> {
+                self.start()
+                false
+            }
+        }
+    }
+
+    /// Tries again now: when the network is back, or the app comes to the front.
+    public fun wake() {
+        self.start()
+        let _ = self.bell.trySend(1)
+    }
+
+    /// Forgets all that waits, as when somebody else signs in.
+    public fun clear() {
+        self.list.with { inout l -> l = [] }
+        let name = self.name
+        let _ = self.disk.write { db ->
+            let _ = db.execute("DELETE FROM local_waiting WHERE box = ?", [.text(name)])?
+        }
+    }
+
+    fun keep(item: T, about: String) -> (Waiting[T], Result[(), LocalError]) {
+        let w = Waiting[T](key: uuid.v4().toString(), about: about, item: item)
+        let (name, body) = (self.name, (self.encode)(item))
+        let written = self.list.with { inout l ->
+            if !about.isEmpty {
+                l = l.filter { x -> x.about != about }
+            }
+            l.push(w)
+            self.disk.write { db ->
+                if !about.isEmpty {
+                    let _ = db.execute("DELETE FROM local_waiting WHERE box = ? AND about = ?", [.text(name), .text(about)])?
+                }
+                let _ = db.execute("INSERT INTO local_waiting(box, key, about, body) VALUES (?, ?, ?, ?)", [.text(name), .text(w.key), .text(about), .text(body)])?
+            }
+        }
+        (w, written)
+    }
+
+    /// @return whether it was still there: a newer one about the same may have taken its place
+    fun forget(key: String) -> Bool = self.list.with { inout l ->
+        let n = l.count
+        l = l.filter { x -> x.key != key }
+        let _ = self.disk.write { db ->
+            let _ = db.execute("DELETE FROM local_waiting WHERE key = ?", [.text(key)])?
+        }
+        l.count < n
+    }
+
+    fun attempt(w: Waiting[T]) -> Went[E] {
+        when (self.deliver)(w.item, w.key) {
+            .ok(_) -> {
+                let _ = self.forget(w.key)
+                return .sent
+            }
+            .err(e) -> {
+                if (self.isRefused)(e) {
+                    if self.forget(w.key) { .refused(e) } else { .sent }
+                } else {
+                    .waits
+                }
+            }
+        }
+    }
+
+    fun start() {
+        if self.isRunning.compareSwap(false, true) {
+            let me = self
+            task.spawnDetached { me.run() }
+        }
+    }
+
+    fun run() {
+        var pause = self.first
+        loop {
+            // (looked at and said under one lock, so that one added meanwhile starts this again)
+            let next = self.list.with { inout l ->
+                if l.isEmpty {
+                    self.isRunning.store(false)
+                }
+                l.first
+            }
+            let w = next ?? return
+            if self.disk.isClosed() {
+                return
+            }
+            when self.turn.with({ inout _ -> self.stillThere(w) }) {
+                .sent -> pause = self.first
+                .refused(e) -> {
+                    pause = self.first
+                    (self.onRefused)(w.item, e)
+                }
+                .waits -> {
+                    let isWoken = self.bell.receive(timeout: pause) != nil
+                    pause = if isWoken { self.first } else { (pause * 2.0).min(self.longest) }
+                }
+            }
+        }
+    }
+
+    /// `w`, unless it went while this one waited for its turn.
+    fun stillThere(w: Waiting[T]) -> Went[E] = if self.list.with({ inout l -> l.any { x -> x.key == w.key } }) { self.attempt(w) } else { .sent }
+}
+
+public fun outbox[T: Json, E](disk: Disk, name: String, isRefused: (E) -> Bool, onRefused: (T, E) -> (), pause: Double, longest: Double, deliver: (T, String) fails E -> ()) -> Outbox[T, E] {
+    var l: [Waiting[T]] = []
+    for r in disk.rows("SELECT key, about, body FROM local_waiting WHERE box = ? ORDER BY number", name, ["key", "about", "body"]) {
+        if let .ok(x) = json.decode[T](r[2]) {
+            l.push(Waiting[T](key: r[0], about: r[1], item: x))
+        }
+    }
+    let o = Outbox[T, E](disk: disk, name: name, encode: { x -> json.encode(x) }, deliver: deliver, isRefused: isRefused, onRefused: onRefused, first: pause, longest: longest, list: Mutex(l))
+    disk.ringAtClose(o.bell)
+    if !l.isEmpty {
+        o.start()
+    }
+    o
+}
