@@ -1,0 +1,269 @@
+//! The format of `age` (age-encryption.org/v1): a head that hands out the key of the file, and the file in pieces.
+import keys.{PublicKey, SecretKey}
+import scrypt.{scrypt}
+import std.base64
+import std.crypto
+import std.crypto.chacha
+import std.crypto.x25519 as curve
+
+const INTRO = "age-encryption.org/v1"
+const PIECE = 65536
+const TAG = 16
+/// Nobody makes a longer head.
+public const LONGEST_HEAD = 1 << 20
+
+/// Why something does not open.
+public enum Trouble: Error + Equatable {
+    /// It is none of these files.
+    notSealed
+    /// Something in it was changed, or a part is missing.
+    damaged
+    wrongPassword
+    /// It was sealed for others, or with a password.
+    notForThisKey
+    /// Trying the password would take too much time and memory.
+    tooHard
+    /// The file could not be read or written.
+    disk(String)
+
+    public fun message() -> String = when self {
+        .notSealed -> "This is not a sealed file."
+        .damaged -> "The sealed file is damaged or was changed."
+        .wrongPassword -> "That is not the password."
+        .notForThisKey -> "It was not sealed for this key."
+        .tooHard -> "It asks for more work than allowed."
+        .disk(why) -> why
+    }
+}
+
+/// How something is sealed: with a password, or for the owners of keys, any of whom can open it.
+public enum Lock {
+    password(String)
+    keys([PublicKey])
+}
+
+/// What opens it: the password, or one of these keys.
+public enum Opener {
+    password(String)
+    keys([SecretKey])
+}
+
+struct Stanza {
+    args: [String]
+    body: [UInt8]
+}
+
+public struct Head {
+    stanzas: [Stanza]
+    /// What the seal at the end of the head is for.
+    signed: [UInt8]
+    mac: [UInt8]
+    /// Where the pieces begin.
+    public end: Int
+}
+
+fun b64(b: [UInt8]) -> String = base64.encode(b, pad: false)
+
+/// Only the one way to write it, so that nobody can change a file without breaking its seal.
+fun unb64(text: String) -> [UInt8]? {
+    let b = base64.decode(text)?
+    if b64(b) == text { some(b) } else { nil }
+}
+
+fun hkdf(key: [UInt8], salt: [UInt8], info: String) -> [UInt8] = crypto.hkdfExpand(.sha256, crypto.hkdfExtract(.sha256, salt, key), info.bytes(), 32)
+
+fun zeros(n: Int) -> [UInt8] = List.filled(n, UInt8(0))
+
+// MARK: the head
+
+/// The head for a new file key.
+public fun head(fileKey: [UInt8], lock: Lock, work: Int) -> [UInt8] {
+    var out = "{INTRO}\n"
+    when lock {
+        .password(p) -> {
+            let salt = crypto.randomBytes(16)
+            let key = scrypt(p.bytes(), "{INTRO}/scrypt".bytes() + salt, work)
+            out += written(["scrypt", b64(salt), "{work}"], chacha.seal(key, zeros(12), [], fileKey))
+        }
+        .keys(all) -> {
+            if all.isEmpty { panic("seal: nobody could open it: `.keys([])` names no key") }
+            for k in all {
+                let own = crypto.randomBytes(32)
+                let share = curve.x25519Base(own)
+                let key = hkdf(curve.x25519(own, k.bytes), share + k.bytes, "{INTRO}/X25519")
+                out += written(["X25519", b64(share)], chacha.seal(key, zeros(12), [], fileKey))
+            }
+        }
+    }
+    out += "---"
+    (out + " {b64(crypto.hmacSha256(hkdf(fileKey, [], "header"), out.bytes()))}\n").bytes()
+}
+
+fun written(args: [String], body: [UInt8]) -> String {
+    let text = b64(body)
+    var out = "-> {args.join(" ")}\n"
+    var at = 0
+    while text.count - at >= 64 {
+        out += "{text[at:at + 64]}\n"
+        at += 64
+    }
+    out + "{text[at:]}\n"
+}
+
+/// Reads the head at the front of `data`.
+public fun readHead(data: [UInt8]) fails Trouble -> Head {
+    var at = 0
+    // (the next line; nothing but plain letters stands in a head)
+    var line = ""
+    var start = 0
+    let limit = data.count.min(LONGEST_HEAD)
+    if !starts(data, "{INTRO}\n") { return err(.notSealed) }
+    var stanzas: [Stanza] = []
+    at = INTRO.count + 1
+    var args: [String]? = nil
+    var body = ""
+    loop {
+        start = at
+        while at < limit && data[at] != 10 {
+            if data[at] < 32 || data[at] > 126 { return err(.damaged) }
+            at += 1
+        }
+        if at >= limit { return err(.damaged) }
+        line = text(data[start:at])
+        at += 1
+        if let some(a) = args {
+            if line.count > 64 { return err(.damaged) }
+            body += line
+            if line.count < 64 {
+                stanzas.push(Stanza(args: a, body: unb64(body) ?? return err(.damaged)))
+                args = nil
+                body = ""
+            }
+        } else if line.startsWith("-> ") {
+            let parts = line[3:].split(" ")
+            if parts.any({ it.isEmpty }) { return err(.damaged) }
+            args = some(parts)
+        } else {
+            if !line.startsWith("--- ") || stanzas.isEmpty { return err(.damaged) }
+            let mac = unb64(line[4:]) ?? return err(.damaged)
+            if mac.count != 32 { return err(.damaged) }
+            return Head(stanzas: stanzas, signed: data[:start + 3], mac: mac, end: at)
+        }
+    }
+}
+
+public fun starts(data: [UInt8], with: String) -> Bool = data.count >= with.count && data[:with.count] == with.bytes()
+
+public fun text(b: [UInt8]) -> String = b.map { Char(Int(it)).toString() }.join("")
+
+/// The key of the file, for one who has the password or a key.
+public fun fileKey(h: Head, opener: Opener, most: Int) fails Trouble -> [UInt8] {
+    let hasPassword = h.stanzas.any { it.args[0] == "scrypt" }
+    if hasPassword && h.stanzas.count > 1 { return err(.damaged) }
+    var found: [UInt8]? = nil
+    when opener {
+        .password(p) -> {
+            if !hasPassword { return err(.wrongPassword) }
+            found = some(byPassword(h.stanzas[0], p, most)?)
+        }
+        .keys(all) -> {
+            for k in all {
+                for s in h.stanzas {
+                    if found == nil && s.args[0] == "X25519" { found = byKey(s, k)? }
+                }
+            }
+        }
+    }
+    let key = found ?? return err(.notForThisKey)
+    if !crypto.equal(crypto.hmacSha256(hkdf(key, [], "header"), h.signed), h.mac) { return err(.damaged) }
+    key
+}
+
+fun byPassword(s: Stanza, password: String, most: Int) fails Trouble -> [UInt8] {
+    if s.args.count != 3 || s.body.count != 32 { return err(.damaged) }
+    let salt = unb64(s.args[1]) ?? return err(.damaged)
+    let work = s.args[2]
+    if salt.count != 16 || work.startsWith("0") || !work.chars().all { it.isAsciiDigit() } { return err(.damaged) }
+    if work.count > 2 || work.parseInt().unwrap() > most { return err(.tooHard) }
+    let key = scrypt(password.bytes(), "{INTRO}/scrypt".bytes() + salt, work.parseInt().unwrap())
+    chacha.open(key, zeros(12), [], s.body) ?? return err(.wrongPassword)
+}
+
+fun byKey(s: Stanza, k: SecretKey) fails Trouble -> [UInt8]? {
+    if s.args.count != 2 { return err(.damaged) }
+    let share = unb64(s.args[1]) ?? return err(.damaged)
+    if share.count != 32 || s.body.count != 32 { return err(.damaged) }
+    let shared = curve.x25519(k.bytes, share)
+    // (a share that gives this key to everybody)
+    if shared == zeros(32) { return err(.damaged) }
+    let key = hkdf(shared, share + k.publicKey().bytes, "{INTRO}/X25519")
+    ok(chacha.open(key, zeros(12), [], s.body))
+}
+
+// MARK: the pieces
+
+/// Seals `size` bytes, piece by piece.
+public fun sealAll[E: Error](fileKey: [UInt8], size: Int, read: (Int, Int) -> Result[[UInt8], E], write: ([UInt8]) -> Result[(), E]) -> Result[(), E] {
+    let nonce = crypto.randomBytes(16)
+    write(nonce)?
+    let key = hkdf(fileKey, nonce, "payload")
+    let count = ((size + PIECE - 1) / PIECE).max(1)
+    for i in 0..<count {
+        write(chacha.seal(key, turn(i, i == count - 1), [], read(i * PIECE, PIECE.min(size - i * PIECE))?))?
+    }
+    ok(())
+}
+
+/// Opens `size` bytes, which are all that follows the head. What `write` got is true, but not whole until this ends well.
+public fun openAll(fileKey: [UInt8], size: Int, read: (Int, Int) -> Result[[UInt8], Trouble], write: ([UInt8]) -> Result[(), Trouble]) fails Trouble {
+    if size < 16 + TAG { return err(.damaged) }
+    let key = hkdf(fileKey, read(0, 16)?, "payload")
+    let left = size - 16
+    let count = (left + PIECE + TAG - 1) / (PIECE + TAG)
+    for i in 0..<count {
+        let at = i * (PIECE + TAG)
+        let piece = read(16 + at, (PIECE + TAG).min(left - at))?
+        let plain = chacha.open(key, turn(i, i == count - 1), [], piece) ?? return err(.damaged)
+        if plain.isEmpty && i > 0 { return err(.damaged) }
+        write(plain)?
+    }
+}
+
+/// The number of a piece, and whether it is the last: pieces cannot change places, and none can be left out at the end.
+fun turn(i: Int, isLast: Bool) -> [UInt8] {
+    var n = zeros(12)
+    for k in 0..<8 {
+        n[10 - k] = UInt8(i >> (8 * k) & 255)
+    }
+    if isLast { n[11] = 1 }
+    n
+}
+
+// MARK: as text
+
+const FROM = "-----BEGIN AGE ENCRYPTED FILE-----"
+const TO = "-----END AGE ENCRYPTED FILE-----"
+
+public fun toText(data: [UInt8]) -> String {
+    let all = base64.encode(data)
+    var out = "{FROM}\n"
+    var at = 0
+    while at < all.count {
+        out += "{all[at:(at + 64).min(all.count)]}\n"
+        at += 64
+    }
+    "{out}{TO}\n"
+}
+
+/// `nil` when it is not written that way.
+public fun fromText(armored: String) -> [UInt8]? {
+    let lines = armored.trim().split("\n").map { it.removeSuffix("\r") }
+    if lines.count < 3 || lines[0] != FROM || lines[lines.count - 1] != TO { return nil }
+    let body = lines[1:lines.count - 1]
+    for (i, l) in body.enumerate() {
+        if l.count > 64 || l.isEmpty || (l.count < 64 && i < body.count - 1) { return nil }
+    }
+    let all = body.join("")
+    let data = base64.decode(all)?
+    if base64.encode(data) == all { some(data) } else { nil }
+}
