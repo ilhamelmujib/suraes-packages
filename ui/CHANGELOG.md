@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `code.showsUnseen` shows spaces and tabs in a `CodeEditor`. Letters that only look like a space or like nothing (a no-break space, one without
+  width, one that turns the direction of the text round) are always outlined: they change what a program means, and nobody sees them.
+- `KeyShortcut("shift shift")` hears a modifier pressed twice by itself, on a Mac, Linux, Windows and in a browser.
 - A program that starts an app in development can ask it things: `app dev --lines` and `app preview` tell a port when `SURAES_APP_SECRET` holds a
   secret for that run, and answer there, one JSON object a line, only to who says it. The first questions: `views`, all that is on the screen with its
   box and the line of code that makes it, and `view`, what one was given (`src/appline.sur`). On a Mac so far; a release has nothing of it.
