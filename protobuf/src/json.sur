@@ -1,0 +1,751 @@
+//! Messages as JSON and back, by the rules of protobuf: `userId` for `user_id`, 64 bits in quotes, bytes in base64, and
+//! forms of their own for times, wrappers, `Struct` and `Any`.
+//!
+//! It goes from bytes to JSON and from JSON to bytes, so that it also works for types that have no generated code.
+import make.{wireType}
+import std.base64
+import std.date
+import std.json as js
+import text
+import text.{Json, JsonError}
+import types.{Enum, Field, Message, Types}
+import wire
+import wire.{Reader, Writer}
+
+const GOOGLE = "google.protobuf."
+const WRAPPERS = ["DoubleValue": "double", "FloatValue": "float", "Int64Value": "int64", "UInt64Value": "uint64", "Int32Value": "int32", "UInt32Value": "uint32", "BoolValue": "bool", "StringValue": "string", "BytesValue": "bytes"]
+
+fun wrong[T](m: String) fails JsonError -> T = err(.invalid(m))
+
+fun bad[T](r: T fails wire.ProtoError) fails JsonError -> T = r.mapErr { e -> .invalid(e.message().removePrefix("protobuf: ")) }
+
+/// A value as it came: a number (for float and double its bits), or bytes.
+enum Raw {
+    number(Int)
+    bytes([UInt8])
+}
+
+fun numberOf(r: Raw) -> Int = if let .number(n) = r { n } else { 0 }
+fun bytesOf(r: Raw) -> [UInt8] = if let .bytes(b) = r { b } else { [] }
+
+public struct Codec {
+    public types: Types
+    public ignoresUnknown: Bool = false
+
+    fun fieldsOf(m: Message) -> [Field] = m.fields + (types.extensions.get(m.name) ?? [])
+
+    fun message(name: String) fails JsonError -> Message = types.messages.get(name).okOr(.invalid("the message `{name}` is not known"))
+
+    // ---------- bytes to JSON ----------
+
+    /// The values of each field, by its number.
+    fun gather(m: Message, b: [UInt8]) fails JsonError -> [Int: [Raw]] {
+        var r = wire.reader(b)
+        var out: [Int: [Raw]] = [:]
+        let fields = fieldsOf(m)
+        while r.more() {
+            let (number, wt) = bad(r.tag())?
+            if m.isSet && number == 1 && wt == wire.GROUP {
+                let (id, data) = item(&r)?
+                out[id] = [.bytes(data)]
+                continue
+            }
+            let f = fields.find { x -> x.number == number } else {
+                bad(r.skip(wt, field: number))?
+                continue
+            }
+            let isMessage = f.kind == .message || f.type == "map"
+            let own = if isMessage { if f.isGroup { wire.GROUP } else { wire.LEN } } else { wireType(f.type) }
+            if f.isRepeated && wt == wire.LEN && own != wire.LEN && own != wire.GROUP {
+                let old = bad(r.enter())?
+                while r.more() {
+                    let v = one(&r, own, number)?
+                    if isValue(f, v) {
+                        out[number] = (out.get(number) ?? []) + [v]
+                    }
+                }
+                r.leave(old)
+                continue
+            }
+            if wt != own {
+                bad(r.skip(wt, field: number))?
+                continue
+            }
+            let v = one(&r, own, number)?
+            if !isValue(f, v) {
+                continue
+            }
+            if f.oneof >= 0 {
+                for x in m.fields {
+                    if x.oneof == f.oneof && x.number != number {
+                        out.remove(x.number)
+                    }
+                }
+            }
+            let before = out.get(number) ?? []
+            if f.isRepeated {
+                out[number] = before + [v]
+            } else if isMessage && !before.isEmpty {
+                // the two halves of a message, one behind the other, are the whole
+                out[number] = [.bytes(bytesOf(before[0]) + bytesOf(v))]
+            } else {
+                out[number] = [v]
+            }
+        }
+        out
+    }
+
+    /// A closed enum has no other numbers than its own.
+    fun isValue(f: Field, v: Raw) -> Bool {
+        if f.kind != .enumeration || f.type == "map" {
+            return true
+        }
+        let e = types.enums.get(f.type) ?? return true
+        !e.isClosed || e.values.any { x -> x.1 == wire.toInt32(numberOf(v)) }
+    }
+
+    fun one(inout r: Reader, wt: Int, number: Int) fails JsonError -> Raw = when wt {
+        0 -> .number(bad(r.varint())?)
+        1 -> .number(bad(r.fixed64())?)
+        5 -> .number(bad(r.fixed32())?)
+        3 -> {
+            let old = bad(r.enterGroup(number))?
+            let b = r.buf[r.pos:r.end]
+            r.leaveGroup(number, old)
+            Raw.bytes(b)
+        }
+        else -> .bytes(bad(r.bytes())?)
+    }
+
+    /// An item of a message set: which extension, and its bytes.
+    fun item(inout r: Reader) fails JsonError -> (Int, [UInt8]) {
+        let old = bad(r.enterGroup(1))?
+        var id = 0
+        var data: [UInt8] = []
+        while r.more() {
+            let (f, wt) = bad(r.tag())?
+            when (f, wt) {
+                (2, 0) -> id = bad(r.varint())?
+                (3, 2) -> data = bad(r.bytes())?
+                else -> bad(r.skip(wt, field: f))?
+            }
+        }
+        r.leaveGroup(1, old)
+        (id, data)
+    }
+
+    public fun toJson(name: String, b: [UInt8], depth: Int = 0) fails JsonError -> String {
+        if depth > wire.DEEPEST {
+            return wrong("messages are more than {wire.DEEPEST} deep in each other")
+        }
+        if isSpecial(name) {
+            return specialToJson(name, b, depth)
+        }
+        "\{" + (members(name, b, depth)?).join(",") + "\}"
+    }
+
+    fun members(name: String, b: [UInt8], depth: Int) fails JsonError -> [String] {
+        let m = message(name)?
+        let values = gather(m, b)?
+        var out: [String] = []
+        for f in fieldsOf(m) {
+            let l = values.get(f.number) ?? continue
+            let key = js.encode(f.json) + ":"
+            if f.type == "map" {
+                out.append(key + mapToJson(f, l, depth)?)
+            } else if f.isRepeated {
+                var items: [String] = []
+                for v in l {
+                    items.append(valueToJson(f.type, v, depth)?)
+                }
+                out.append("{key}[{items.join(",")}]")
+            } else if f.hasPresence || !isZero(l[0]) {
+                out.append(key + valueToJson(f.type, l[0], depth)?)
+            }
+        }
+        out
+    }
+
+    fun isZero(r: Raw) -> Bool = when r {
+        .number(n) -> n == 0
+        .bytes(b) -> b.isEmpty
+    }
+
+    fun mapToJson(f: Field, entries: [Raw], depth: Int) fails JsonError -> String {
+        let entry = Message(name: "", fields: [
+            Field(name: "key", number: 1, type: f.key),
+            Field(name: "value", number: 2, type: f.value, kind: f.kind),
+        ])
+        var out: [String: String] = [:]
+        for e in entries {
+            let v = gather(entry, bytesOf(e))?
+            let empty = { t: String -> if t == "string" || t == "bytes" || types.messages.contains(t) { Raw.bytes([]) } else { Raw.number(0) } }
+            let value = v.get(2).map { l -> l[0] } ?? empty(f.value)
+            if f.kind == .enumeration && !isValue(entry.fields[1], value) {
+                continue
+            }
+            let k = valueToJson(f.key, v.get(1).map { l -> l[0] } ?? empty(f.key), depth)?
+            out[if k.startsWith("\"") { k } else { "\"{k}\"" }] = valueToJson(f.value, value, depth)?
+        }
+        "\{" + out.map { (k, v) -> k + ":" + v }.join(",") + "\}"
+    }
+
+    fun valueToJson(type: String, r: Raw, depth: Int) fails JsonError -> String {
+        let n = numberOf(r)
+        when type {
+            "int32" | "sfixed32" -> "{wire.toInt32(n)}"
+            "uint32" | "fixed32" -> "{wire.toUInt32(n)}"
+            "sint32" -> "{wire.unzigzag(wire.toUInt32(n))}"
+            "int64" | "sfixed64" -> "\"{n}\""
+            "sint64" -> "\"{wire.unzigzag(n)}\""
+            "uint64" | "fixed64" -> "\"{unsigned(n)}\""
+            "bool" -> "{n != 0}"
+            "float" -> {
+                let v = Float.fromBits(n)
+                if Double(v).isFinite() { shorter("{v}") } else { odd(Double(v)) }
+            }
+            "double" -> {
+                let v = Double.fromBits(n)
+                if v.isFinite() { shorter("{v}") } else { odd(v) }
+            }
+            "string" -> js.encode(utf8(bytesOf(r))?)
+            "bytes" -> "\"" + base64.encode(bytesOf(r)) + "\""
+            "google.protobuf.NullValue" -> "null"
+            else -> if let e = types.enums.get(type) {
+                let k = wire.toInt32(n)
+                if let v = e.values.find { x -> x.1 == k } { "\"{v.0}\"" } else { "{k}" }
+            } else {
+                toJson(type, bytesOf(r), depth + 1)?
+            }
+        }
+    }
+
+    fun isSpecial(name: String) -> Bool {
+        if !name.startsWith(GOOGLE) {
+            return false
+        }
+        let n = name[GOOGLE.count:]
+        WRAPPERS.contains(n) || ["Any", "Timestamp", "Duration", "FieldMask", "Struct", "Value", "ListValue"].contains(n)
+    }
+
+    fun specialToJson(name: String, b: [UInt8], depth: Int) fails JsonError -> String {
+        let short = name[GOOGLE.count:]
+        if let type = WRAPPERS.get(short) {
+            let m = Message(name: "", fields: [Field(name: "value", number: 1, type: type)])
+            let empty = if type == "string" || type == "bytes" { Raw.bytes([]) } else { Raw.number(0) }
+            return valueToJson(type, (gather(m, b)?).get(1).map { l -> l[0] } ?? empty, depth)
+        }
+        let values = gather(message(name)?, b)?
+        let number = { k: Int -> values.get(k).map { l -> numberOf(l[0]) } ?? 0 }
+        when short {
+            "Timestamp" -> timeToJson(number(1), wire.toInt32(number(2)))
+            "Duration" -> spanToJson(number(1), wire.toInt32(number(2)))
+            "FieldMask" -> {
+                var paths: [String] = []
+                for p in values.get(1) ?? [] {
+                    paths.append(camel(utf8(bytesOf(p))?)?)
+                }
+                js.encode(paths.join(","))
+            }
+            "Struct" -> {
+                let m = message(name)?
+                if let l = values.get(1) { mapToJson(m.fields[0], l, depth) } else { "\{\}" }
+            }
+            "ListValue" -> {
+                var out: [String] = []
+                for v in values.get(1) ?? [] {
+                    out.append(toJson("google.protobuf.Value", bytesOf(v), depth + 1)?)
+                }
+                "[{out.join(",")}]"
+            }
+            "Value" -> {
+                let f = (message(name)?).fields.find { f -> values.contains(f.number) } ?? return wrong("a `Value` without anything in it")
+                let v = values.get(f.number).map { l -> l[0] } ?? Raw.number(0)
+                if f.type == "double" && !Double.fromBits(numberOf(v)).isFinite() {
+                    return wrong("a `Value` cannot be NaN or infinite")
+                }
+                valueToJson(f.type, v, depth)
+            }
+            else -> {
+                // Any
+                let url = utf8(values.get(1).map { l -> bytesOf(l[0]) } ?? [])?
+                let data = values.get(2).map { l -> bytesOf(l[0]) } ?? []
+                if url == "" {
+                    return if data.isEmpty { "\{\}" } else { wrong("an `Any` without a type") }
+                }
+                let type = typeIn(url)?
+                let head = "\{\"@type\":" + js.encode(url)
+                if isSpecial(type) {
+                    return head + ",\"value\":" + toJson(type, data, depth + 1)? + "\}"
+                }
+                ([head] + members(type, data, depth + 1)?).join(",") + "\}"
+            }
+        }
+    }
+
+    fun typeIn(url: String) fails JsonError -> String {
+        let parts = url.split("/")
+        if parts.count < 2 || parts.last() == "" {
+            return wrong("`{url}` names no type")
+        }
+        let name = parts[parts.count - 1]
+        message(name)?
+        name
+    }
+
+    // ---------- JSON to bytes ----------
+
+    public fun fromJson(name: String, v: Json, depth: Int = 0) fails JsonError -> [UInt8] {
+        if depth > wire.DEEPEST {
+            return wrong("messages are more than {wire.DEEPEST} deep in each other")
+        }
+        if isSpecial(name) {
+            return specialFromJson(name, v, depth)
+        }
+        let .object(l) = v else { return wrong("an object was expected for `{name}`") }
+        fromMembers(name, l, depth)
+    }
+
+    fun fromMembers(name: String, l: [(String, Json)], depth: Int) fails JsonError -> [UInt8] {
+        let m = message(name)?
+        let fields = fieldsOf(m)
+        var w = Writer()
+        var seen: Set[Int] = Set()
+        var chosen: Set[Int] = Set()
+        for (key, v) in l {
+            let f = fields.find { x -> x.json == key } ?? fields.find { x -> x.name == key } else {
+                if ignoresUnknown {
+                    continue
+                }
+                return wrong("`{name}` has no field `{key}`")
+            }
+            if !seen.insert(f.number) {
+                return wrong("`{key}` is there twice, under two names")
+            }
+            let isNull = if let .null = v { true } else { false }
+            // null is no value, but where it is one of the values
+            if isNull && (f.isRepeated || (f.type != "google.protobuf.Value" && f.type != "google.protobuf.NullValue")) {
+                continue
+            }
+            if f.oneof >= 0 && !chosen.insert(f.oneof) {
+                return wrong("two of `{m.oneofs[f.oneof]}` are there, and only one can be")
+            }
+            field(&w, m, f, v, depth).mapErr { e -> if said(e).contains("`{key}`") { e } else { .invalid("`{key}`: {said(e)}") } }?
+        }
+        w.buf
+    }
+
+    fun said(e: JsonError) -> String = when e {
+        .invalid(m) -> m
+    }
+
+    fun field(inout w: Writer, m: Message, f: Field, v: Json, depth: Int) fails JsonError {
+        if f.type == "map" {
+            let .object(l) = v else { return wrong("an object was expected") }
+            for (k, x) in l {
+                let value = valueFromJson(f.value, x, depth)? else {
+                    continue
+                }
+                var e = Writer()
+                let key = if f.key == "string" { Json.text(k) } else if k == "true" { Json.bool(true) } else if k == "false" { Json.bool(false) } else { Json.text(k) }
+                put(&e, 1, f.key, valueFromJson(f.key, key, depth)? ?? Raw.number(0), false)
+                put(&e, 2, f.value, value, false)
+                w.tag(f.number, wire.LEN)
+                w.bytes(e.buf)
+            }
+        } else if f.isRepeated {
+            let .list(l) = v else { return wrong("a list was expected") }
+            var values: [Raw] = []
+            for x in l {
+                if let .null = x && f.type != "google.protobuf.Value" && f.type != "google.protobuf.NullValue" {
+                    return wrong("null cannot be in the list")
+                }
+                if let r = valueFromJson(f.type, x, depth)? {
+                    values.append(r)
+                }
+            }
+            if f.isPacked && !values.isEmpty {
+                var p = Writer()
+                for r in values {
+                    bare(&p, f.type, r)
+                }
+                w.tag(f.number, wire.LEN)
+                w.bytes(p.buf)
+            } else {
+                for r in values {
+                    put(&w, f.number, f.type, r, f.isGroup)
+                }
+            }
+        } else if let r = valueFromJson(f.type, v, depth)? {
+            if m.isSet {
+                w.tag(1, wire.GROUP)
+                w.tag(2, wire.VARINT)
+                w.varint(f.number)
+                w.tag(3, wire.LEN)
+                w.bytes(bytesOf(r))
+                w.tag(1, wire.END)
+            } else if f.hasPresence || !isZero(r) {
+                put(&w, f.number, f.type, r, f.isGroup)
+            }
+        }
+    }
+
+    fun put(inout w: Writer, number: Int, type: String, r: Raw, isGroup: Bool) {
+        if isGroup {
+            w.tag(number, wire.GROUP)
+            w.buf.addAll(bytesOf(r))
+            w.tag(number, wire.END)
+            return
+        }
+        w.tag(number, if types.messages.contains(type) { wire.LEN } else { wireType(type) })
+        bare(&w, type, r)
+    }
+
+    fun bare(inout w: Writer, type: String, r: Raw) {
+        when r {
+            .bytes(b) -> w.bytes(b)
+            .number(n) -> when wireType(type) {
+                1 -> w.fixed64(n)
+                5 -> w.fixed32(n)
+                else -> w.varint(n)
+            }
+        }
+    }
+
+    /// A value; `nil` for the name of an enum value that is not known, when such things are to be passed over.
+    fun valueFromJson(type: String, v: Json, depth: Int) fails JsonError -> Raw? {
+        when type {
+            "int32" | "sfixed32" -> .number(whole(v, "-2147483648", "2147483647")?)
+            "sint32" -> .number(wire.zigzag(whole(v, "-2147483648", "2147483647")?))
+            "uint32" | "fixed32" -> .number(whole(v, "0", "4294967295")?)
+            "int64" | "sfixed64" -> .number(whole(v, "-9223372036854775808", "9223372036854775807")?)
+            "sint64" -> .number(wire.zigzag(whole(v, "-9223372036854775808", "9223372036854775807")?))
+            "uint64" | "fixed64" -> .number(whole(v, "0", "18446744073709551615")?)
+            "bool" -> if let .bool(b) = v { .number(if b { 1 } else { 0 }) } else { wrong("true or false was expected")? }
+            "double" -> .number((real(v)?).toBits())
+            "float" -> {
+                let d = real(v)?
+                let f = Float(d)
+                if d.isFinite() && !Double(f).isFinite() {
+                    return wrong("the number is too large for a float")
+                }
+                .number(Int(f.toBits()))
+            }
+            "string" -> if let .text(s) = v { .bytes(s.bytes()) } else { wrong("a text was expected")? }
+            "bytes" -> {
+                let .text(s) = v else { return wrong("a text in base64 was expected") }
+                let b = fromBase64(s) ?? return wrong("the text is not base64")
+                .bytes(b)
+            }
+            else -> {
+                let e = types.enums.get(type) ?? return some(.bytes(fromJson(type, v, depth + 1)?))
+                when v {
+                    .text(s) -> {
+                        if let x = e.values.find { x -> x.0 == s } {
+                            return some(.number(x.1))
+                        }
+                        if ignoresUnknown {
+                            return nil
+                        }
+                        wrong("`{s}` is no value of `{type}`")?
+                    }
+                    .null if type == "google.protobuf.NullValue" -> .number(0)
+                    .number(_) -> .number(whole(v, "-2147483648", "2147483647")?)
+                    else -> wrong("the name of a value of `{type}` was expected")?
+                }
+            }
+        }
+    }
+
+    fun specialFromJson(name: String, v: Json, depth: Int) fails JsonError -> [UInt8] {
+        let short = name[GOOGLE.count:]
+        var w = Writer()
+        if let type = WRAPPERS.get(short) {
+            let r = valueFromJson(type, v, depth)? ?? Raw.number(0)
+            if !isZero(r) {
+                put(&w, 1, type, r, false)
+            }
+            return w.buf
+        }
+        when short {
+            "Timestamp" | "Duration" -> {
+                let .text(s) = v else { return wrong("a text was expected for `{name}`") }
+                let (seconds, nanos) = (if short == "Timestamp" { timeFromJson(s) } else { spanFromJson(s) })?
+                if seconds != 0 {
+                    put(&w, 1, "int64", .number(seconds), false)
+                }
+                if nanos != 0 {
+                    put(&w, 2, "int32", .number(nanos), false)
+                }
+            }
+            "FieldMask" -> {
+                let .text(s) = v else { return wrong("a text was expected for `{name}`") }
+                for p in s.split(",").filter { p -> p != "" } {
+                    put(&w, 1, "string", .bytes((snake(p)?).bytes()), false)
+                }
+            }
+            "Struct" -> field(&w, message(name)?, (message(name)?).fields[0], v, depth)?
+            "ListValue" -> field(&w, message(name)?, (message(name)?).fields[0], v, depth)?
+            "Value" -> when v {
+                .null -> put(&w, 1, "int32", .number(0), false)
+                .number(_) -> put(&w, 2, "double", .number((real(v)?).toBits()), false)
+                .text(s) -> put(&w, 3, "string", .bytes(s.bytes()), false)
+                .bool(b) -> put(&w, 4, "bool", .number(if b { 1 } else { 0 }), false)
+                .object(_) -> put(&w, 5, "google.protobuf.Struct", .bytes(fromJson("google.protobuf.Struct", v, depth + 1)?), false)
+                .list(_) -> put(&w, 6, "google.protobuf.ListValue", .bytes(fromJson("google.protobuf.ListValue", v, depth + 1)?), false)
+            }
+            else -> {
+                // Any
+                let .object(l) = v else { return wrong("an object was expected for `{name}`") }
+                if l.isEmpty {
+                    return []
+                }
+                let url = if let some((_, .text(s))) = l.find { x -> x.0 == "@type" } { s } else { return wrong("an `Any` needs its `@type`") }
+                let type = typeIn(url)?
+                let rest = l.filter { x -> x.0 != "@type" }
+                let data = if isSpecial(type) {
+                    let value = rest.find { x -> x.0 == "value" } ?? return wrong("the `value` of `{type}` is missing")
+                    fromJson(type, value.1, depth + 1)?
+                } else {
+                    fromMembers(type, rest, depth + 1)?
+                }
+                put(&w, 1, "string", .bytes(url.bytes()), false)
+                put(&w, 2, "bytes", .bytes(data), false)
+            }
+        }
+        w.buf
+    }
+}
+
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Both alphabets, with or without `=` at the end, and with bits left over.
+fun fromBase64(s: String) -> [UInt8]? {
+    var plain = s.replace("-", "+").replace("_", "/")
+    while plain.endsWith("=") {
+        plain = plain[:plain.count - 1]
+    }
+    let over = plain.count % 4
+    if over > 1 {
+        let last = LETTERS.find(plain[plain.count - 1:]) ?? return nil
+        let kept = last & (if over == 2 { 0x30 } else { 0x3c })
+        plain = plain[:plain.count - 1] + LETTERS[kept:kept + 1] + "=".repeat(4 - over)
+    }
+    base64.decode(plain)
+}
+
+// ---------- numbers ----------
+
+/// The bits of `n` as a number without a sign.
+fun unsigned(n: Int) -> String {
+    if n >= 0 {
+        return "{n}"
+    }
+    let tenth = ((n >> 1) & Int.MAX) / 5
+    "{tenth}{n.wrappingSub(tenth.wrappingMul(10))}"
+}
+
+/// `1.0` as `1`.
+fun shorter(s: String) -> String = if s.endsWith(".0") { s[:s.count - 2] } else { s }
+
+fun odd(d: Double) -> String = if d != d { "\"NaN\"" } else if d > 0.0 { "\"Infinity\"" } else { "\"-Infinity\"" }
+
+/// The text of a number, which may also stand in quotes.
+fun numeral(v: Json) fails JsonError -> String {
+    when v {
+        .number(s) -> s
+        .text(s) if text.numberEnd(s.bytes(), 0) == s.byteCount() -> s
+        else -> wrong("a number was expected")
+    }
+}
+
+/// A whole number, exactly, also when it is written as `1.5e3`; one above `Int.MAX` becomes the `Int` with its bits.
+fun whole(v: Json, least: String, most: String) fails JsonError -> Int {
+    let s = numeral(v)?
+    let isNegative = s.startsWith("-")
+    let (body, e) = (s.removePrefix("-").lowercased().splitOnce("e")) ?? (s.removePrefix("-"), "0")
+    let (front, back) = body.splitOnce(".") ?? (body, "")
+    let power = (e.removePrefix("+").parseInt().ok() ?? return wrong("the number {s}")) - back.count
+    var digits = front + back
+    while digits.startsWith("0") {
+        digits = digits[1:]
+    }
+    if digits == "" {
+        return 0
+    }
+    if power > 30 || digits.count > 400 {
+        return wrong("{s} is too large")
+    }
+    if power >= 0 {
+        digits += "0".repeat(power)
+    } else {
+        let cut = -power
+        if cut >= digits.count || digits[digits.count - cut:].chars().any { c -> c != '0' } {
+            return wrong("{s} is not a whole number")
+        }
+        digits = digits[:digits.count - cut]
+    }
+    let limit = if isNegative { least } else { most }
+    if isNegative != limit.startsWith("-") {
+        return wrong("{s} is below 0")
+    }
+    let edge = limit.removePrefix("-")
+    if digits.count > edge.count || (digits.count == edge.count && digits > edge) {
+        return wrong("{s} is out of range")
+    }
+    var n = 0
+    for c in digits.bytes() {
+        n = n.wrappingMul(10).wrappingAdd(Int(c) - 48)
+    }
+    if isNegative { 0.wrappingSub(n) } else { n }
+}
+
+fun real(v: Json) fails JsonError -> Double {
+    if let .text(s) = v {
+        when s {
+            "NaN" -> return 0.0 / 0.0
+            "Infinity" -> return 1.0 / 0.0
+            "-Infinity" -> return -1.0 / 0.0
+            else -> {}
+        }
+    }
+    let s = numeral(v)?
+    let d = s.parseDouble().ok() ?? return wrong("the number {s}")
+    if d.isFinite() { d } else { wrong("{s} is too large") }
+}
+
+fun utf8(b: [UInt8]) fails JsonError -> String {
+    let s = wire.textOf(b) ?? return wrong("a text is not UTF-8")
+    s
+}
+
+// ---------- times ----------
+
+const FIRST_SECOND = -62135596800
+const LAST_SECOND = 253402300799
+
+fun two(n: Int) -> String = if n < 10 { "0{n}" } else { "{n}" }
+
+/// `.5` for half a second: none, three, six or nine digits.
+fun fraction(nanos: Int) -> String {
+    if nanos == 0 {
+        return ""
+    }
+    var s = "{1000000000 + nanos}"[1:]
+    while s.endsWith("000") {
+        s = s[:s.count - 3]
+    }
+    ".{s}"
+}
+
+fun timeToJson(seconds: Int, nanos: Int) fails JsonError -> String {
+    if seconds < FIRST_SECOND || seconds > LAST_SECOND || nanos < 0 || nanos > 999999999 {
+        return wrong("a time is outside of the years 1 to 9999")
+    }
+    let days = (seconds - FIRST_SECOND) / 86400 + FIRST_SECOND / 86400
+    let rest = (seconds - FIRST_SECOND) % 86400
+    let (y, m, d) = date.civilFromDays(days)
+    let year = "{10000 + y}"[1:]
+    "\"{year}-{two(m)}-{two(d)}T{two(rest / 3600)}:{two(rest / 60 % 60)}:{two(rest % 60)}{fraction(nanos)}Z\""
+}
+
+fun digits(s: String) -> Int? = if s != "" && s.count < 16 && s.chars().all { c -> c.isAsciiDigit() } { s.parseInt().ok() } else { nil }
+
+/// The nanoseconds of `5` in `.5`.
+fun nanosOf(s: String) -> Int? = if s.count > 9 { nil } else { digits(s + "0".repeat(9 - s.count)) }
+
+fun timeFromJson(s: String) fails JsonError -> (Int, Int) {
+    let bad = JsonError.invalid("`{s}` is no time like 2026-12-30T08:15:00Z")
+    // 2026-12-30T08:15:00, then a fraction, then Z or +07:00
+    if s.count < 20 || s.byteCount() != s.count || s[4:5] + s[7:8] + s[10:11] + s[13:14] + s[16:17] != "--T::" {
+        return err(bad)
+    }
+    let at = { a: Int, b: Int -> digits(s[a:b]) ?? -1 }
+    let (y, m, d, h, min, sec) = (at(0, 4), at(5, 7), at(8, 10), at(11, 13), at(14, 16), at(17, 19))
+    if y < 1 || date.parseDay(s[0:10]) == nil || h < 0 || h > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
+        return err(bad)
+    }
+    var rest = s[19:]
+    var nanos = 0
+    if rest.startsWith(".") {
+        let n = rest[1:].chars().toList().firstIndex { c -> !c.isAsciiDigit() } ?? return err(bad)
+        nanos = nanosOf(rest[1:n + 1]) ?? return err(bad)
+        if n == 0 {
+            return err(bad)
+        }
+        rest = rest[n + 1:]
+    }
+    var offset = 0
+    if rest != "Z" {
+        if rest.count != 6 || rest[3:4] != ":" || !(rest.startsWith("+") || rest.startsWith("-")) {
+            return err(bad)
+        }
+        let (oh, om) = (digits(rest[1:3]) ?? 99, digits(rest[4:6]) ?? 99)
+        if oh > 23 || om > 59 {
+            return err(bad)
+        }
+        offset = (oh * 3600 + om * 60) * (if rest.startsWith("-") { -1 } else { 1 })
+    }
+    let t = date.daysFromCivil(y, m, d) * 86400 + h * 3600 + min * 60 + sec - offset
+    if t < FIRST_SECOND || t > LAST_SECOND {
+        return err(bad)
+    }
+    (t, nanos)
+}
+
+const LONGEST = 315576000000
+
+fun spanToJson(seconds: Int, nanos: Int) fails JsonError -> String {
+    if seconds > LONGEST || seconds < -LONGEST || nanos.abs() > 999999999 || (seconds > 0 && nanos < 0) || (seconds < 0 && nanos > 0) {
+        return wrong("a duration is out of range")
+    }
+    let sign = if seconds < 0 || nanos < 0 { "-" } else { "" }
+    "\"{sign}{seconds.abs()}{fraction(nanos.abs())}s\""
+}
+
+fun spanFromJson(s: String) fails JsonError -> (Int, Int) {
+    let bad = JsonError.invalid("`{s}` is no duration like 1.5s")
+    if !s.endsWith("s") {
+        return err(bad)
+    }
+    let isNegative = s.startsWith("-")
+    let body = s[if isNegative { 1 } else { 0 }:s.count - 1]
+    let (front, back) = body.splitOnce(".") ?? (body, "0")
+    let (seconds, nanos) = (digits(front) ?? return err(bad), if back == "" { return err(bad) } else { nanosOf(back) ?? return err(bad) })
+    if seconds > LONGEST {
+        return err(bad)
+    }
+    if isNegative { (-seconds, -nanos) } else { (seconds, nanos) }
+}
+
+// ---------- names in a FieldMask ----------
+
+/// `user.first_name` as `user.firstName`; an error when it does not come back the same.
+fun camel(path: String) fails JsonError -> String {
+    var out = ""
+    var isUp = false
+    for c in path.chars() {
+        let isSmall = c >= 'a' && c <= 'z'
+        if (c >= 'A' && c <= 'Z') || (isUp && !isSmall) {
+            return wrong("the path `{path}` has no form in JSON")
+        }
+        if c == '_' {
+            isUp = true
+        } else {
+            out += if isUp { "{c.uppercased()}" } else { "{c}" }
+            isUp = false
+        }
+    }
+    if isUp { wrong("the path `{path}` has no form in JSON") } else { out }
+}
+
+fun snake(path: String) fails JsonError -> String {
+    var out = ""
+    for c in path.chars() {
+        if !c.isAsciiAlphanumeric() && c != '.' {
+            return wrong("`{path}` is no path of fields")
+        }
+        out += if c >= 'A' && c <= 'Z' { "_{c.lowercased()}" } else { "{c}" }
+    }
+    out
+}

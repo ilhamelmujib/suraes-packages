@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
+Not released yet. It needs Suraes 0.7 and `protobuf`, which it brings along.
+
+- The code from `.proto` files is made by [`protobuf`](../protobuf): fields that the code does not know are kept and go
+  out again, a message that comes in two parts is put together, and proto2 groups and edition 2023 are read. Code made
+  by an older version goes on working. The module `pkg.grpc.proto` is gone: use `protobuf.read`.
+- A field that is written in another way than its type is no longer an error: it is kept as one that is not known.
+- `GenOptions(jsonImport: "pkg.protobuf")` for messages that also go to JSON.
 - Messages of a stream that wait to be sent share a DATA frame, up to its largest size, in place of
   one frame each. The peer has much less to do: a stream of 2,000,000 small messages reaches a
   grpc-go client in about 0.4 of the time.

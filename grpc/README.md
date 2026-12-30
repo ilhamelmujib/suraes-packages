@@ -12,7 +12,7 @@
 suraes add grpc               # or grpc@0.2.2
 ```
 
-It needs Suraes 0.4.
+It needs Suraes 0.7 from version 0.3 on, which is not released yet; 0.2.2 needs Suraes 0.4.
 
 ## Quick start
 
@@ -96,8 +96,8 @@ Client, 300,000 unary calls from 100 tasks over one connection to a grpc-go serv
 
 ## What it does
 
-**Code from `.proto` files.** proto3 and proto2, with imports (the well-known types
-`empty`, `timestamp`, `duration`, `wrappers` and `any` come built in). Each message becomes a
+**Code from `.proto` files.** By [`protobuf`](../protobuf): proto3, proto2 and edition 2023,
+with imports (the files of `google/protobuf` come built in). Each message becomes a
 struct (a class when it holds itself), with `encode()`, `decode(bytes)` and a field for each
 field: `oneof` as an enum, `map<K, V>` as a map, `optional` as `T?`, repeated fields as lists
 (packed or not, read either way). Each enum becomes an enum with `value()` and
@@ -137,8 +137,8 @@ roots and checks through `tlsConfig`). Any number of tasks may call over one con
 **Not in this version:** TLS on the server; metadata that a server handler sends back
 (headers or trailers of its own); cancelling a call from the client before its deadline;
 keep-alive pings, retries, load balancing and name resolution (`dns:///`); the reflection
-and health services; compression other than gzip; proto2 default values (fields start at
-zero), extensions and groups; the JSON mapping of messages.
+and health services; compression other than gzip. What code from `.proto` files leaves out
+is in the README of [`protobuf`](../protobuf).
 
 ## Interop
 
