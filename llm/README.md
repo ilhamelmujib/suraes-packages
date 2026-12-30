@@ -56,7 +56,8 @@ let v = ai.embed(["returns", "shipping"], size: 256)?      // for a search by me
 - With Gemini, `store` is off: the conversation is not kept at Google to go on from.
 
 `askAs` holds OpenAI, Anthropic, Gemini and Ollama to the form of the struct. Another server with OpenAI's API may not
-know how; there the form is also said in words, and a small model can still get it wrong: then the error is `.answer`.
+know how; there the form is also said in words, and a small model can get it wrong. An answer that does not fit is asked for once more, with what was wrong; when that
+does not fit either, the error is `.answer`.
 
 ## In tests
 

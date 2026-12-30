@@ -43,7 +43,8 @@ worse: 1
 
 - **`.that(name, isGood)`** is a check in code. Use it wherever code can tell. `why:` says more about what went wrong.
 - **`.by(ai, claim)`** lets a model of [`llm`](../llm) judge what code cannot see. It costs a question to that model, and
-  a judge can be wrong too: read some of its judgements before you trust it.
+  a judge can be wrong too: a local model of 2B judged 2 of 4 easy cases wrongly. Take a good one, and read some of its
+  judgements before you trust it.
 - `q.want` is a word that your own checks understand: the name of a page, a number, a phrase.
 - When your program fails on a question, that one is not good, and the others go on.
 - An answer without any check is not good either, so a forgotten check is seen.
