@@ -187,6 +187,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 
 | Package | What it does better, by design |
 |---|---|
+| access | Who may do what in one place: asked by the server, sent to the app for its buttons, and written as the `where` of a query, so all three agree. 3,000 random sets of rules gave the same rows in SQLite as in the program. What a person lacks is never the same as what a thing lacks: somebody without a team does not get everything without one. In a copy of helpdesk it took over the checks of four use cases, and its 23 tests passed. |
 | api | A typed client for a JSON API, one line for each thing the server does. Requests that find their token expired wait for one renewal and go out again, never in the name of somebody else who signed in meanwhile. The client of `examples/voice-feed` went from 151 lines to 60 with it. Not yet tried against a server on the internet. |
 | auth | Signing in with a password and a second step: passwords stored with Argon2id, the six digits of authenticator apps, and codes on paper for when the phone is gone. No service, no C library, no other package. |
 | azblob | A file that is sent again sends only what is not there yet: Azure Blob Storage with your own structs, large files that go on after a break, and writes of which no answer can get lost unnoticed. |
