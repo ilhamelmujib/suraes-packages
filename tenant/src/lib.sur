@@ -1,0 +1,165 @@
+//! Many customers in one database, and none sees another's rows, also when a query forgets to ask.
+//!
+//! ```
+//! import pkg.tenant
+//!
+//! let shops = tenant.open(pool)
+//! shops.guard()?                                                   // after the migrations
+//!
+//! shops.within(7) { c -> c.query("select title from article") }?     // only those of shop 7
+//! ```
+
+public import names.{isName, nameIn}
+import pkg.postgres.{Client, PgError, Pool, Row, Value, quoteIdent, quoteLiteral}
+
+/// The tenants of a database: every table with rows of theirs has a column that says whose they are.
+public class Tenants {
+    let pool: Pool
+    let column: String
+    let role: String
+    let shared: [String]
+    let itself: String?
+
+    /// A transaction in which only the rows of this tenant are there. They are the only ones that can be read, changed or removed,
+    /// and a new row belongs to it by itself: an `insert` need not name the column.
+    ///
+    /// PostgreSQL sees to it, not the queries: the transaction runs as a role that the rules of [guard] hold for.
+    public fun within[Id, T](id: Id, body: (Client) -> Result[T, PgError]) -> Result[T, PgError] = pool.transaction { c ->
+        self.enter(c, id)?
+        body(c)
+    }
+
+    /// The same for a transaction that is open already, from here to its end.
+    public fun enter[Id](c: Client, id: Id) fails PgError {
+        let name = "{id}"
+        assert(name != "", "tenant: an empty id")
+        assert(c.inTransaction(), "tenant: `enter` is for an open transaction")
+        c.query("select set_config('app.tenant', $1, true), set_config('role', $2, true)", [.text(name), .text(role)])?
+    }
+
+    /// A transaction in which all rows are there: for signing up, for finding out who somebody is, and for work on all tenants.
+    /// The name is long so that it is seen when somebody reads the code.
+    public fun acrossAllTenants[T](body: (Client) -> Result[T, PgError]) -> Result[T, PgError] = pool.transaction(body)
+
+    /// Writes the rules for every table that has the column. Call it after the migrations, at each start: it adds what is
+    /// missing, and leaves the rest.
+    ///
+    /// The role of [within] can read and write these tables, and read the `shared` ones. To all others it has no access, so a
+    /// table that somebody forgot fails at the first query, and shows nothing.
+    public fun guard() fails PgError {
+        pool.transaction { c ->
+            // (several servers may start at once)
+            c.query("select pg_advisory_xact_lock(hashtextextended('suraes tenant', 0))")?
+            c.batch(self.sql())
+        }?
+    }
+
+    /// The SQL of [guard], for a project where only migrations change the database.
+    public fun sql() -> String = """
+        do $guard$
+        declare
+            t record;
+            whose text;
+        begin
+            if not exists (select from pg_roles where rolname = {quoteLiteral(role)}) then
+                create role {quoteIdent(role)} nologin;
+            end if;
+            if not pg_has_role(current_user, {quoteLiteral(role)}, 'member') then
+                execute format('grant {quoteIdent(role)} to %I', current_user);
+            end if;
+            execute format('grant usage on schema %I to {quoteIdent(role)}', current_schema());
+            execute format('grant usage, select on all sequences in schema %I to {quoteIdent(role)}', current_schema());
+            for t in select * from {tables(column)} loop
+                whose := format('nullif(current_setting(''app.tenant'', true), '''')::%s', t.type);
+                execute format('grant select, insert, update, delete on %s to {quoteIdent(role)}', t.name);
+                if not t.guarded then
+                    execute format('alter table %s enable row level security', t.name);
+                end if;
+                if not t.ruled then
+                    execute format('create policy tenant_only on %s to {quoteIdent(role)} using ({quoteIdent(column)} = %s) with check ({quoteIdent(column)} = %s)', t.name, whose, whose);
+                end if;
+                if not t.filled then
+                    execute format('alter table %s alter column {quoteIdent(column)} set default %s', t.name, whose);
+                end if;
+            end loop;
+            {self.ownRow()}
+            {shared.map { "grant select on {quoteIdent(it)} to {quoteIdent(role)};" }.join("\n            ")}
+        end
+        $guard$;
+        """
+
+    /// The rule of the table of the tenants: each reads its own row.
+    fun ownRow() -> String {
+        let name = quoteIdent(itself ?? return "")
+        """
+            grant select on {name} to {quoteIdent(role)};
+            alter table {name} enable row level security;
+            if not exists (select from pg_policy where polrelid = {quoteLiteral(name)}::regclass and polname = 'tenant_only') then
+                execute format('create policy tenant_only on {name} for select to {quoteIdent(role)} using (id = nullif(current_setting(''app.tenant'', true), '''')::%s)',
+                    (select format_type(atttypid, atttypmod) from pg_attribute where attrelid = {quoteLiteral(name)}::regclass and attname = 'id'));
+            end if;
+            """
+    }
+
+    /// What could let one tenant see another's rows, for a test: tables without the rules, and tables that the role can read
+    /// though they belong to nobody and are not `shared`. Empty when all is well.
+    public fun faults(c: Client) fails PgError -> [String] {
+        var out: [String] = []
+        for r in (c.query("select name, guarded and ruled from {tables(column)} order by name")?).rows() {
+            if !r.boolAt(1)? { out.append("the table {r.textAt(0)?} has no rule for tenants: call guard()") }
+        }
+        for r in (c.query("""
+            select c.relname from pg_class c join pg_roles r on r.rolname = $1 where c.relnamespace = current_schema()::regnamespace and c.relkind in ('r', 'p', 'v', 'm', 'f')
+              and has_table_privilege(r.oid, c.oid, 'select, insert, update, delete')
+              and not exists (select from pg_attribute a where a.attrelid = c.oid and a.attname = $2 and not a.attisdropped and c.relkind in ('r', 'p'))
+            order by 1
+            """, [.text(role), .text(column)])?).rows() {
+            let name = r.textAt(0)?
+            if !shared.contains(name) && itself != some(name) { out.append("every tenant can reach all of {name}, which has no column `{column}`") }
+        }
+        // rules of others for the same role add up, so one that is wider opens the table
+        for r in (c.query("""
+            select distinct tablename, policyname from pg_policies where schemaname = current_schema() and policyname <> 'tenant_only'
+              and permissive = 'PERMISSIVE' and (roles @> array[$1::name] or roles = '\{public\}')
+              and tablename in (select relname from pg_class c join pg_attribute a on a.attrelid = c.oid and a.attname = $2 where c.relnamespace = current_schema()::regnamespace)
+            order by 1, 2
+            """, [.text(role), .text(column)])?).rows() {
+            out.append("the policy {r.textAt(1)?} of {r.textAt(0)?} may show more than the rows of a tenant")
+        }
+        out
+    }
+
+    /// Foreign keys by which a row can point to one of another tenant. PostgreSQL checks a key without the rules, so a tenant could
+    /// find out that a number exists, or hang a row of its own under it. A key of both columns, `(tenant_id, article_id)`,
+    /// closes that.
+    public fun looseKeys(c: Client) fails PgError -> [String] {
+        var out: [String] = []
+        for r in (c.query("""
+            select k.conrelid::regclass::text, k.conname, k.confrelid::regclass::text from pg_constraint k
+            join pg_attribute a on a.attrelid = k.conrelid and a.attname = $1 and not a.attisdropped
+            join pg_attribute b on b.attrelid = k.confrelid and b.attname = $1 and not b.attisdropped
+            where k.contype = 'f' and k.connamespace = current_schema()::regnamespace and not (a.attnum = any (k.conkey) and b.attnum = any (k.confkey))
+            order by 1, 2
+            """, [.text(column)])?).rows() {
+            out.append("{r.textAt(0)?}: the key {r.textAt(1)?} may point to a row of another tenant in {r.textAt(2)?}")
+        }
+        out
+    }
+}
+
+/// The tenants in the database of `pool`, in its current schema.
+///
+/// - `column`: what the column is called in each table. Its type is yours: `bigint`, `uuid`, `text`.
+/// - `shared`: tables of everybody, such as a list of plans; a tenant can read them, not write.
+/// - `itself`: the table with a row for each tenant, if there is one: a tenant can read its own, by the column `id`.
+/// - `role`: a role of the database, made by [Tenants.guard]; the user of the pool must be allowed to make roles, or have it made.
+public fun open(pool: Pool, column: String = "tenant_id", itself: String? = nil, shared: [String] = [], role: String = "app_tenant") -> Tenants =
+    Tenants(pool: pool, column: column, role: role, shared: shared, itself: itself)
+
+/// Tables with the column, and what they have already.
+fun tables(column: String) -> String = """
+    (select c.oid::regclass::text as name, format_type(a.atttypid, a.atttypmod) as type, c.relrowsecurity as guarded, a.atthasdef or a.attidentity <> '' as filled,
+        exists (select from pg_policy p where p.polrelid = c.oid and p.polname = 'tenant_only') as ruled
+     from pg_class c join pg_attribute a on a.attrelid = c.oid
+     where c.relnamespace = current_schema()::regnamespace and c.relkind in ('r', 'p') and a.attname = {quoteLiteral(column)} and not a.attisdropped) as mine
+    """
