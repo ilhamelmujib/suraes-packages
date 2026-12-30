@@ -196,6 +196,7 @@ Keep it current: a change that moves a number, a new package and a release each 
 | cassandra | A client for Apache Cassandra and ScyllaDB. Each statement goes straight to a node that holds the row, and rows come back as your structs. |
 | chrome | Google Chrome, worked by your program: tests of a website, what stands on its pages as structs, pictures and PDFs. It does what Puppeteer and Playwright do, without Node. |
 | cloudflare | Say how it should be, as often as you like: Cloudflare's DNS, cache, KV, D1, queues, Workers AI and Turnstile. What is so already is left alone, and a lost answer changes nothing twice. |
+| config | The settings of a program from the environment into a struct: what is missing or wrong is named all at once, and no value of a secret is in a message. In `examples/helpdesk` a wrong number such as `DB_POOL=abc` stops the start; before, it quietly became the default. |
 | consul | Services that find each other, also while Consul is away: HashiCorp Consul with a list of healthy instances in memory, programs that register again when the agent forgot them, your own structs under keys, and locks where Consul itself refuses the write of one who lost them. |
 | discord | Apps for Discord: slash commands, buttons, menus and forms, messages with embeds and files, and what happens on a server. It uses the package [websocket](websocket/). |
 | docker | Containers that are ready when you get them, and gone when you are done: a real database for a test, a tool that runs in its own box, images, logs and events. |

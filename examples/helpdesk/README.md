@@ -89,7 +89,7 @@ suraes run -- worker &       # more than one is fine: the same job is never take
 | `HELPDESK_FILES` | `files` | Attachment folder when there is no bucket |
 | `HELPDESK_S3_BUCKET` | empty: folder | Attachment bucket; plus `S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 
-All settings come from the environment; there is no configuration file. The same build runs on a laptop and in production, and secrets are never stored in the repository.
+Settings come from the environment, and on a laptop also from a `.env` file here, which Git ignores. What is missing or wrong is named all at once when the program starts. The same build runs on a laptop and in production, and secrets are never stored in the repository.
 
 ### Commands
 
