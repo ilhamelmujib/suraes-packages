@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A program that starts an app in development can ask it things: `app dev --lines` and `app preview` tell a port when `SURAES_APP_SECRET` holds a
+  secret for that run, and answer there, one JSON object a line, only to who says it. The first questions: `views`, all that is on the screen with its
+  box and the line of code that makes it, and `view`, what one was given (`src/appline.sur`). On a Mac so far; a release has nothing of it.
+- An app on a Mac that waits uses less of the processor: its screen is no longer searched for countdowns at each frame, and while only a caret
+  blinks or work in the background is waited for, 20 frames a second are asked for in place of 60. Input brings the full pace back at once.
 - `suraes app doctor` says what apps need on this computer, what is missing, why, and how to get it: Xcode, a system for the simulator, Java, and the
   Android tools, platform, NDK, `adb` and emulator. `--get ID` gets it from Apple, Google or Adoptium (`--get android` all of it) and holds what it loads
   itself against the fingerprint in their list. A licence is shown with `--licence` and agreed to with `--accept`, by you: nothing says yes to one that was not

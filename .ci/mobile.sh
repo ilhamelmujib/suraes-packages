@@ -53,6 +53,11 @@ ios() {
     project
     echo "== ios simulator build"
     "$APP" ios --sim --release --project "$PROJ"
+    # the line to an app in development (ui/src/appline.sur) must not be in a release
+    if grep -aRq SURAES_APP_SECRET "$PROJ/build/app/ios-sim/MobileCheck.app"; then
+        echo "the release holds the line of a dev host" >&2
+        exit 1
+    fi
     rm -rf "$OUT/MobileCheck.app"
     cp -R "$PROJ/build/app/ios-sim/MobileCheck.app" "$OUT/MobileCheck.app"
     plutil -lint "$OUT/MobileCheck.app/Info.plist"
