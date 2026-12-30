@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `ui.colorProfile(.srgb)` or `.displayP3` says what the numbers of the app's colours mean on a Mac: without it a screen of many colours shows
+  them stronger than a browser does. `ui.pickScreenColor { … }` gives the colour of any place on the screen, with the system's loupe.
 - `app preview` draws the app in many looks at once, beside the one that is used: sizes, dark, text sizes, languages, contrast and less
   motion (the lines `looks` and `wear` on stdin). Nine of a small screen took 26 ms, in the same process.
 - **Fixed:** more contrast (`ui` and the system's setting) reaches the code of an app under hot reload.
