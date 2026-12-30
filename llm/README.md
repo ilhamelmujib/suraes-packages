@@ -46,6 +46,9 @@ let c = ai.run("Where is order 7?", tools)?
 let v = ai.embed(["returns", "shipping"], size: 256)?      // for a search by meaning
 ```
 
+`ai.step(q)` asks once and says in `calls` what the model wants called, without calling it: for a program that wants to look first.
+[`agent`](../agent) does that, with limits and with a person who is asked.
+
 - The `///` comments of a struct's fields tell the model what they mean.
 - `a.talk` is the conversation as plain values. Keep it as JSON in your database and go on tomorrow, also with another
   model.
@@ -71,7 +74,7 @@ meaning. `llm.over(model)` takes a model of your own (`Model`).
 ## What it does not do
 
 - With `run`, the answer comes in one piece at the end; ten rounds at most.
-- Of calls of functions and of pictures, only the texts stay in `talk`.
+- Of calls of functions with `run`, and of pictures, only the texts stay in `talk`.
 - What only one maker has (thinking, caching, sound, batches) is in that maker's package: [`openai`](../openai),
   [`anthropic`](../anthropic), [`gemini`](../gemini), [`ollama`](../ollama).
 - Prices are not here; they go out of date.

@@ -1,0 +1,243 @@
+//! An assistant that uses your functions: with limits, with a person who is asked before something that matters, and
+//! with a state that you can keep and go on from.
+//!
+//! ```
+//! import pkg.agent
+//! import pkg.llm
+//!
+//! let helper = agent.over(llm.open("anthropic:…")?, "You help the staff of a shop.")
+//! helper.tool("find_order", "Finds an order by its number") { q: OrderNumber -> shop.find(q.number) }
+//! helper.tool("refund", "Pays an order back", ask: .always) { r: Refund -> shop.refund(r.number) }
+//!
+//! var run = helper.start("Order 7 arrived broken, please pay it back.")
+//! helper.go(&run)?
+//! when run.state {
+//!     .waiting(wishes) -> …      // show them to a person; then run.allow(id) or run.refuse(id), and go again
+//!     .done(answer) -> …
+//!     .stopped(limit) -> …
+//!     .ready -> {}
+//! }
+//! ```
+import pkg.llm
+import pkg.llm.{Ai, Call, LlmError, Outcome, Question, Round, Said, Tool, Tools}
+import pkg.mcp
+import run.{Word}
+import std.json
+import std.time
+
+public import run.{Limit, Reason, Run, State, Wish}
+
+/// Whether a person is asked before a function is called.
+public enum Ask {
+    /// It only looks, and may also be called again when the program ended in the middle.
+    never
+    always
+    /// Gets the arguments as JSON: for "only above a hundred".
+    when((json.Value) -> Bool)
+    /// It changes something, and nobody has to be asked.
+    trusted
+}
+
+/// How far an agent goes for one question.
+public struct Limits {
+    /// So many questions to the model.
+    public steps: Int = 15
+    public seconds: Double = 300.0
+    /// In the money of `price`; 0 is no limit.
+    public cost: Double = 0.0
+    /// What a million tokens cost to read and to write. Prices change, so they are not in this package.
+    public price: (Double, Double) = (0.0, 0.0)
+    /// The most letters of what a function gives back that the model sees.
+    public longest: Int = 20_000
+    /// Of so many questions before this one the model still sees what was called; of older ones only what was said.
+    public memory: Int = 3
+}
+
+/// What happens while an agent works, to show it.
+public enum Event {
+    /// The next piece of what the model says.
+    text(String)
+    calling(name: String, arguments: String)
+    came(name: String, text: String, isError: Bool)
+}
+
+struct Skill {
+    tool: Tool
+    ask: Ask
+}
+
+/// An assistant with its functions; from [over]. One can work on many conversations at once.
+public class Agent {
+    let ai: Ai
+    let system: String
+    let limits: Limits
+    skills: [String: Skill] = [:]
+    let offered: Tools = Tools()
+
+    /// Adds a function. Its arguments are the fields of the struct it takes; their `///` comments tell the model what
+    /// they mean, and the message of an error goes to the model too.
+    ///
+    /// @param description when to call it and what it gives back: the model goes by this
+    /// @param ask `.never` for one that only looks. Say what is true: after a crash those are called again, and others only when
+    ///   a person says so
+    public fun tool[A: Json](name: String, description: String, ask: Ask = .never, f: (A) fails String -> String) {
+        self.offered.add(name, description, f)
+        self.skills[name] = Skill(tool: self.offered.all().last.unwrap(), ask: ask)
+    }
+
+    /// Adds the functions of an MCP server. A person is asked before those that do not say that they only look, or before the ones
+    /// for which `ask` says so.
+    ///
+    /// @param only the names to take; all when empty
+    public fun server(client: mcp.Client, only: [String] = [], ask: ((mcp.ToolInfo) -> Ask)? = nil) fails {
+        for t in client.listTools()? {
+            if !only.isEmpty && !only.contains(t.name) { continue }
+            let tool = Tool(name: t.name, description: t.description, schema: t.inputSchema.toString(), run: { a ->
+                let r = client.callTool(t.name, arguments: if a.trim().isEmpty { "\{\}" } else { a }).mapErr { it.message() }?
+                if r.isError { err(r.text()) } else { ok(r.text()) }
+            })
+            self.offered.put(tool)
+            self.skills[t.name] = Skill(tool: tool, ask: if let some(f) = ask { f(t) } else if t.isReadOnly { .never } else { .always })
+        }
+    }
+
+    /// Begins a conversation. Nothing is asked yet.
+    public fun start(text: String) -> Run {
+        var r = Run()
+        r.ask(text)
+        r
+    }
+
+    /// What a conversation cost so far, in the money of `limits.price`.
+    public fun cost(run: Run) -> Double = self.costOf(run.input, run.output)
+
+    fun costOf(input: Int, output: Int) -> Double = (Double(input) * self.limits.price.0 + Double(output) * self.limits.price.1) / 1_000_000.0
+
+    /// Works until there is an answer, a person is needed, or a limit is reached: see `run.state`. After an error `run` is as far as it
+    /// came, and `go` can be called again.
+    ///
+    /// @param tell what happens meanwhile
+    /// @param keep is called with every change, before a function is called and after: write it down there, and nothing is done twice
+    ///   when the program ends in the middle
+    public fun go(inout run: Run, tell: (Event) -> () = { _ -> () }, keep: (Run) -> () = { _ -> () }) fails LlmError {
+        if let .waiting(_) = run.state { return }
+        if run.asked.isEmpty { return }
+        var since = time.steady()
+        loop {
+            if !self.finish(&run, tell, keep) { return }
+            let now = time.steady()
+            run.seconds += now - since
+            since = now
+            if let some(l) = self.over(run) {
+                run.state = .stopped(l)
+                keep(run)
+                return
+            }
+            let a = self.ai.step(self.question(run)) { piece ->
+                tell(.text(piece))
+                true
+            }?
+            run.steps += 1
+            run.input += a.input
+            run.output += a.output
+            run.seconds += time.steady() - since
+            since = time.steady()
+            if a.calls.isEmpty {
+                run.end(a.text)
+                keep(run)
+                return
+            }
+            run.open = some(a.round([]))
+            keep(run)
+        }
+    }
+
+    /// Starts, works and gives the answer, for a question that needs no person.
+    public fun answer(text: String) fails -> String {
+        var run = self.start(text)
+        self.go(&run)?
+        when run.state {
+            .done(a) -> a
+            .waiting(w) -> err(Error.msg("{w[0].name} has to be allowed by a person: use start and go"))
+            .stopped(l) -> err(Error.msg("no answer: the limit of {l} was reached"))
+            .ready -> err(Error.msg("no answer"))
+        }
+    }
+
+    fun over(r: Run) -> Limit? {
+        if r.steps >= self.limits.steps { return .steps }
+        if r.seconds >= self.limits.seconds { return .seconds }
+        if self.limits.cost > 0.0 && self.costOf(r.input - r.inputBefore, r.output - r.outputBefore) >= self.limits.cost { return .cost }
+        // three times the same, with the same result
+        if r.rounds.count > 2 {
+            let last = r.rounds[r.rounds.count - 3:].map { x -> x.calls.map { c -> "{c.name} {c.arguments}" }.join("\n") + x.outcomes.map { it.text }.join("\n") }
+            if last[0] == last[1] && last[1] == last[2] { return .circles }
+        }
+        nil
+    }
+
+    fun question(r: Run) -> Question {
+        let old = (r.talk.count - self.limits.memory).max(0)
+        Question(text: r.asked, system: self.system, after: r.talk.enumerate().map { (i, t) -> if i < old { Said(asked: t.asked, said: t.said) } else { t } }, tools: if self.skills.isEmpty { nil } else { some(self.offered) }, rounds: r.rounds)
+    }
+
+    /// Answers the calls that are open. False when a person has to say something first.
+    fun finish(inout run: Run, tell: (Event) -> (), keep: (Run) -> ()) -> Bool {
+        var round = run.open else { return true }
+        // (all are looked at first, so that a person is asked once and not again and again)
+        var wishes: [Wish] = []
+        for c in round.calls {
+            if round.outcomes.any { it.id == c.id } || (run.words.containsKey(c.id) && run.begun != c.id) { continue }
+            if let some(why) = self.needs(c, run) { wishes.push(Wish(id: c.id, name: c.name, arguments: c.arguments, why: why)) }
+        }
+        if !wishes.isEmpty {
+            run.state = .waiting(wishes)
+            keep(run)
+            return false
+        }
+        for c in round.calls {
+            if round.outcomes.any { it.id == c.id } { continue }
+            let result: Result[String, String] = when run.words.get(c.id) {
+                .no(because) -> err(if because.isEmpty { "A person did not allow this." } else { "A person did not allow this: {because}" })
+                _ -> {
+                    run.begun = c.id
+                    keep(run)
+                    tell(.calling(name: c.name, arguments: c.arguments))
+                    if let some(s) = self.skills.get(c.name) { (s.tool.run)(c.arguments) } else { err("There is no function {c.name}.") }
+                }
+            }
+            let (text, isError) = when result {
+                .ok(t) -> (self.cut(t), false)
+                .err(t) -> (self.cut(t), true)
+            }
+            tell(.came(name: c.name, text: text, isError: isError))
+            round.outcomes.push(Outcome(id: c.id, name: c.name, text: text, isError: isError))
+            run.open = round
+            run.begun = ""
+            keep(run)
+        }
+        run.rounds.push(round)
+        run.open = nil
+        run.words = [:]
+        true
+    }
+
+    /// Why a person has to be asked about a call; `nil` when nobody has to.
+    fun needs(c: Call, run: Run) -> Reason? {
+        let s = self.skills.get(c.name) ?? return nil
+        let asks = when s.ask {
+            .never => return nil
+            .always => true
+            .trusted => false
+            .when(f) => f(json.decode[json.Value](c.arguments).ok() ?? json.Value.obj([:]))
+        }
+        if run.begun == c.id { some(.mayHaveHappened) } else if asks { some(.matters) } else { nil }
+    }
+
+    fun cut(text: String) -> String = if text.count <= self.limits.longest { text } else { "{text[:self.limits.longest]}\n… (cut here: {text.count} letters in all)" }
+}
+
+/// An agent over a model of `llm`.
+///
+/// @param system who it is, what it is to do, and what it must keep to
+public fun over(ai: Ai, system: String = "", limits: Limits = Limits()) -> Agent = Agent(ai: ai, system: system, limits: limits)
