@@ -1,0 +1,323 @@
+//! Telling people what happened: in the app, by mail, on their phone, each as they like it.
+//!
+//! ```
+//! import pkg.notify
+//! import pkg.notify.{Plan}
+//!
+//! let notices = notify.open(queue, About.allCases, ways: [
+//!     notify.way("mail", wait: 600) { p -> mailTo(p) },          // ten minutes' worth in one mail
+//!     notify.way("push", isLoud: true) { p -> pushTo(p) },       // not at night
+//! ]) { about -> when about {
+//!     .reply -> Plan(ways: ["app", "mail", "push"])
+//!     .newDevice -> Plan(ways: ["mail"], isAlways: true)
+//! } }
+//!
+//! notices.tell(c, person: "ana", about: .reply, title: "Budi answered", link: "/inbox/12")?
+//! ```
+
+import std.json
+import pkg.jobs.client.{Jobs}
+import pkg.jobs.types.{InsertOpts, Job, JobsError, NewJob, Outcome}
+import pkg.jobs.workers.{Workers}
+import pkg.postgres.{Client, PgError, Row, Value}
+
+/// The way that needs no sending: the list in the app itself.
+public const APP = "app"
+
+/// How a kind of notice goes out.
+public struct Plan {
+    /// The ways it takes, unless the person turned one off.
+    public ways: [String]
+    /// Ways that it can take too, once the person turns them on.
+    public also: [String] = []
+    /// For what must arrive, such as a sign-in from a new device: nobody can turn it off, it waits for nothing, not for the
+    /// morning either, and it goes out also when it was already seen in the app.
+    public isAlways: Bool = false
+}
+
+/// A way out of the app; made by [way].
+public struct Way {
+    name: String
+    wait: Double
+    isLoud: Bool
+    attempts: Int
+    send: (Parcel) -> Result[(), Error]
+}
+
+/// A way with a name, and what sends by it.
+///
+/// - `wait`: seconds that a notice waits for others, which then go out together. Those seen in the app meanwhile do not go.
+/// - `isLoud`: it wakes people, so it keeps their quiet hours.
+/// - `attempts`: how often it is tried, with pauses that grow; ten take about four hours.
+///
+/// `send` may run twice for the same parcel, when the program ends in the middle.
+public fun way(name: String, wait: Double = 0.0, isLoud: Bool = false, attempts: Int = 10, send: (Parcel) -> Result[(), Error]) -> Way {
+    assert(name != APP, "notify: the way `{APP}` is there already")
+    Way(name: name, wait: wait, isLoud: isLoud, attempts: attempts, send: send)
+}
+
+/// What goes out at one time to one person.
+public struct Parcel {
+    public person: String
+    /// The oldest first; at least one.
+    public notices: [Notice]
+}
+
+/// Something that somebody was told.
+@derive(Json)
+public struct Notice: Equatable {
+    public id: Int
+    /// The name of its kind.
+    public about: String
+    public title: String
+    public text: String
+    /// Where it leads in the app, or "".
+    public link: String
+    /// In UTC, `2026-12-30T08:15:00Z`.
+    public at: String
+    public isSeen: Bool
+}
+
+/// Whether somebody gets a kind of notice by a way: a row of their settings.
+@derive(Json)
+public struct Choice: Equatable {
+    public about: String
+    public way: String
+    public isOn: Bool
+}
+
+@derive(Json)
+struct Send {
+    person: String
+    way: String
+    /// The only notice to send, for one that waits for nothing; otherwise all that wait.
+    notice: Int? = nil
+}
+
+/// The notices of a program. `Kind` is an enum of its kinds.
+public class Notify[Kind: Equatable + Json] {
+    let queue: Jobs
+    let ways: [Way]
+    let kinds: [Kind]
+    let planOf: (Kind) -> Plan
+
+    /// Makes the tables if they are not there, here and those of `jobs`.
+    public fun install() fails JobsError {
+        queue.migrate()?
+        queue.db().transaction { c -> c.batch(sql()) }.mapErr { JobsError.db(it) }?
+    }
+
+    /// Tells a person something. In the transaction of `c`, so that nobody is told of what did not happen.
+    ///
+    /// `person` is any text that names one; the ways get it to look up an address.
+    public fun tell(c: Client, person: String, about: Kind, title: String, text: String = "", link: String = "") fails PgError {
+        let plan = self.planOf(about)
+        let kind = wordOf(about)
+        let chosen = if plan.isAlways { [:] } else { choicesOf(c, person)? }
+        let on = (plan.ways + plan.also).filter { chosen.get("{kind} {it}") ?? plan.ways.contains(it) }
+        if on.isEmpty { return ok(()) }
+        let made = c.queryRow("insert into notify_notice (person, about, title, body, link, is_listed) values ($1, $2, $3, $4, $5, $6) returning id",
+            [.text(person), .text(kind), .text(title), .text(text), .text(link), .bool(on.contains(APP))])?
+        let id = made.intAt(0)?
+        var jobs: [NewJob] = []
+        for w in ways.filter({ on.contains(it.name) }) {
+            c.execute("insert into notify_waiting (notice, way, person, is_always) values ($1, $2, $3, $4)",
+                [.int(id), .text(w.name), .text(person), .bool(plan.isAlways)])?
+            // (each notice has a job of its own; the first to run takes all that wait, and the others find nothing)
+            jobs.append(NewJob(kind: JOB, args: json.encode(Send(person: person, way: w.name, notice: if plan.isAlways { id } else { nil })),
+                opts: InsertOpts(delay: if plan.isAlways { 0.0 } else { w.wait }, maxAttempts: w.attempts)))
+        }
+        if !jobs.isEmpty {
+            queue.insertManyTx(c, jobs).mapErr { e -> when e {
+                .db(x) -> x
+                x -> panic("notify: {x.message()}")
+            } }?
+        }
+    }
+
+    /// Lets the workers of a runner send. Once, where the program starts its runner.
+    public fun work(inout workers: Workers) {
+        workers.addOutcome(JOB) { job -> self.send(job) }
+    }
+
+    /// The newest notices in the app. `before` is the id of the last one of the page before.
+    public fun list(c: Client, person: String, before: Int? = nil, limit: Int = 30) fails PgError -> [Notice] {
+        let rows = c.query("select {COLUMNS} from notify_notice n where person = $1 and is_listed and id < $2 order by id desc limit $3",
+            [.text(person), .int(before ?? 9223372036854775807), .int(limit)])?
+        noticesOf(rows.rows())
+    }
+
+    /// How many are not seen yet: the number at the bell.
+    public fun unseen(c: Client, person: String) fails PgError -> Int =
+        (c.queryRow("select count(*) from notify_notice where person = $1 and is_listed and seen_at is null", [.text(person)])?).intAt(0)?
+
+    /// The person has seen these, or all when `ids` is nil. What was seen is not mailed any more.
+    public fun see(c: Client, person: String, ids: [Int]? = nil) fails PgError {
+        if let some(l) = ids {
+            c.execute("update notify_notice set seen_at = now() where person = $1 and seen_at is null and id = any($2::bigint[])",
+                [.text(person), .text("\{" + l.map { "{it}" }.join(",") + "\}")])?
+        } else {
+            c.execute("update notify_notice set seen_at = now() where person = $1 and seen_at is null", [.text(person)])?
+        }
+    }
+
+    /// The person has seen all that leads to this place, such as by opening the conversation itself.
+    public fun visit(c: Client, person: String, link: String) fails PgError {
+        c.execute("update notify_notice set seen_at = now() where person = $1 and seen_at is null and link = $2", [.text(person), .text(link)])?
+    }
+
+    /// All that this person can turn on and off, for a page of settings.
+    public fun choices(c: Client, person: String) fails PgError -> [Choice] {
+        let chosen = choicesOf(c, person)?
+        var out: [Choice] = []
+        for k in kinds {
+            let plan = self.planOf(k)
+            if plan.isAlways { continue }
+            let kind = wordOf(k)
+            for w in plan.ways + plan.also { out.append(Choice(about: kind, way: w, isOn: chosen.get("{kind} {w}") ?? plan.ways.contains(w))) }
+        }
+        out
+    }
+
+    /// Turns a way on or off for one kind.
+    public fun choose(c: Client, person: String, about: Kind, way: String, isOn: Bool) fails PgError {
+        c.execute("insert into notify_choice (person, about, way, is_on) values ($1, $2, $3, $4) on conflict (person, about, way) do update set is_on = excluded.is_on",
+            [.text(person), .text(wordOf(about)), .text(way), .bool(isOn)])?
+    }
+
+    /// Between these times, such as `22:00` and `07:00`, loud ways wait. `zone` is a name such as `Asia/Jakarta`.
+    public fun keepQuiet(c: Client, person: String, from: String, until: String, zone: String) fails PgError {
+        // (a zone that does not exist fails here, and not at night)
+        c.execute("insert into notify_quiet (person, starts, ends, zone) select $1, $2::time, $3::time, $4 where now() at time zone $4 is not null on conflict (person) do update set starts = excluded.starts, ends = excluded.ends, zone = excluded.zone",
+            [.text(person), .text(from), .text(until), .text(zone)])?
+    }
+
+    /// No quiet hours any more.
+    public fun endQuiet(c: Client, person: String) fails PgError { c.execute("delete from notify_quiet where person = $1", [.text(person)])? }
+
+    /// Removes notices older than so many days, for a job of each night. The number removed.
+    public fun clean(c: Client, days: Int = 90) fails PgError -> Int =
+        c.execute("delete from notify_notice where at < now() - make_interval(days => $1)", [.int(days)])?
+
+    /// Removes all that is known of a person who leaves.
+    public fun forget(c: Client, person: String) fails PgError {
+        for t in ["notify_notice", "notify_choice", "notify_quiet"] { c.execute("delete from {t} where person = $1", [.text(person)])? }
+    }
+
+    fun send(job: Job) -> Result[Outcome, Error] {
+        let s = job.argsAs[Send]()?
+        let w = ways.filter({ it.name == s.way }).first() ?? return ok(.discard("there is no way `{s.way}` any more"))
+        if w.isLoud && s.notice == nil {
+            if let some(rest) = queue.db().with({ c -> quietFor(c, s.person) })? { return ok(.snooze(rest)) }
+        }
+        let notices = queue.db().transaction { c -> claim(c, s, job.id) }?
+        if notices.isEmpty { return ok(.done) }
+        let r = w.send(Parcel(person: s.person, notices: notices))
+        if r.err() == nil || job.lastAttempt() {
+            queue.db().with { c -> c.execute("delete from notify_waiting where job = $1", [.int(job.id)]) }?
+        }
+        r?
+        ok(.done)
+    }
+}
+
+/// Notices by these ways, with the plan of each kind.
+///
+/// `kinds` is all that people can be told about: `About.allCases` of an enum with `CaseIterable`. Every process of the program opens it the same way: those that tell, and those that send.
+public fun open[Kind: Equatable + Json](queue: Jobs, kinds: [Kind], ways: [Way], plan: (Kind) -> Plan) -> Notify[Kind] {
+    let names = ways.map { it.name } + [APP]
+    for k in kinds {
+        for w in plan(k).ways + plan(k).also { assert(names.contains(w), "notify: the plan of `{wordOf(k)}` has a way `{w}` that is not there") }
+    }
+    Notify(queue: queue, kinds: kinds, ways: ways, planOf: plan)
+}
+
+/// The SQL of the tables, for a project that keeps all its tables in migrations.
+public fun sql() -> String = """
+    create table if not exists notify_notice (
+        id bigint generated always as identity primary key,
+        person text not null,
+        about text not null,
+        title text not null,
+        body text not null,
+        link text not null,
+        is_listed boolean not null,
+        at timestamptz not null default now(),
+        seen_at timestamptz
+    );
+    create index if not exists notify_notice_by_person on notify_notice (person, id);
+    create index if not exists notify_notice_unseen on notify_notice (person) where seen_at is null;
+    create index if not exists notify_notice_by_time on notify_notice (at);
+    create table if not exists notify_waiting (
+        notice bigint not null references notify_notice on delete cascade,
+        way text not null,
+        person text not null,
+        is_always boolean not null,
+        job bigint,
+        primary key (notice, way)
+    );
+    create index if not exists notify_waiting_by_person on notify_waiting (person, way);
+    create index if not exists notify_waiting_by_job on notify_waiting (job);
+    create table if not exists notify_choice (
+        person text not null,
+        about text not null,
+        way text not null,
+        is_on boolean not null,
+        primary key (person, about, way)
+    );
+    create table if not exists notify_quiet (
+        person text primary key,
+        starts time not null,
+        ends time not null,
+        zone text not null
+    );
+    """
+
+const JOB = "notify.send"
+const COLUMNS = "n.id, n.about, n.title, n.body, n.link, to_char(n.at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), n.seen_at is not null"
+
+fun noticesOf(rows: [Row]) fails PgError -> [Notice] {
+    var out: [Notice] = []
+    for r in rows {
+        out.append(Notice(id: r.intAt(0)?, about: r.textAt(1)?, title: r.textAt(2)?, text: r.textAt(3)?, link: r.textAt(4)?, at: r.textAt(5)?, isSeen: r.boolAt(6)?))
+    }
+    out
+}
+
+/// What a person chose, by `kind way`.
+fun choicesOf(c: Client, person: String) fails PgError -> [String: Bool] {
+    var out: [String: Bool] = [:]
+    for r in (c.query("select about, way, is_on from notify_choice where person = $1", [.text(person)])?).rows() {
+        out["{r.textAt(0)?} {r.textAt(1)?}"] = r.boolAt(2)?
+    }
+    out
+}
+
+/// Marks what this job sends as its own, so that another at the same moment does not send it too, and gives it. A job that
+/// runs again gets the same, and what came meanwhile.
+fun claim(c: Client, s: Send, job: Int) fails PgError -> [Notice] {
+    let mine = if let some(id) = s.notice { "w.notice = {id}" } else { "not w.is_always" }
+    if s.notice == nil {
+        c.execute("delete from notify_waiting w using notify_notice n where n.id = w.notice and w.person = $1 and w.way = $2 and not w.is_always and n.seen_at is not null and (w.job is null or w.job = $3)",
+            [.text(s.person), .text(s.way), .int(job)])?
+    }
+    let rows = c.query("with mine as (update notify_waiting w set job = $3 where w.person = $1 and w.way = $2 and {mine} and (w.job is null or w.job = $3) returning w.notice) select {COLUMNS} from notify_notice n join mine on mine.notice = n.id order by n.id",
+        [.text(s.person), .text(s.way), .int(job)])?
+    noticesOf(rows.rows())
+}
+
+/// Seconds until the quiet hours of a person end, or nil when it is not quiet.
+fun quietFor(c: Client, person: String) fails PgError -> Double? {
+    let r = (c.query("""
+        with q as (select starts, ends, zone, now() at time zone zone as t from notify_quiet where person = $1)
+        select extract(epoch from ((date_trunc('day', t) + ends + case when t::time >= ends then interval '1 day' else interval '0' end) at time zone zone) - now())::float8
+        from q
+        where case when starts <= ends then t::time >= starts and t::time < ends else t::time >= starts or t::time < ends end
+        """, [.text(person)])?).first() ?? return nil
+    some((r.doubleAt(0)?).max(1.0))
+}
+
+fun wordOf[Kind: Json](k: Kind) -> String {
+    let text = json.encode(k)
+    json.decode[String](text).ok() ?? text
+}
