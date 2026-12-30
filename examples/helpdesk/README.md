@@ -10,7 +10,7 @@ A multi-tenant helpdesk with AI reply drafts: a shared inbox for the support tea
 - An agent's reply is emailed to a customer who has left the page, with a link back to the conversation. Customers and agents can send images, and a *worker* makes the thumbnails in the background.
 - One tenant's data is never visible to another. This is enforced in two layers: filters in the queries and PostgreSQL *row-level security*.
 
-Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`llm`](../../llm), [`mail`](../../mail), [`files`](../../files), [`config`](../../config), [`image`](../../image), and [`mcp`](../../mcp).
+Packages used: [`web`](../../web), [`websocket`](../../websocket), [`postgres`](../../postgres) with pgvector, [`redis`](../../redis), [`jwt`](../../jwt), [`llm`](../../llm), [`rag`](../../rag), [`mail`](../../mail), [`files`](../../files), [`config`](../../config), [`image`](../../image), and [`mcp`](../../mcp).
 
 - Needs **Suraes 0.4 or newer** and **PostgreSQL with pgvector**. Redis is optional.
 - **Runs without an API key.** The default mode uses a deterministic fake model.
@@ -200,7 +200,8 @@ helpdesk/
 │   ├── 002_conversations.up.sql customers, conversations, messages
 │   ├── 003_row_level_security.up.sql
 │   ├── 004_knowledge.up.sql     articles, chunks (vector + tsvector), RLS
-│   └── 005_jobs_and_attachments.up.sql
+│   ├── 005_jobs_and_attachments.up.sql
+│   └── 006_words.up.sql         the words of a chunk come from pkg.rag
 ├── tools/queries.sur            writes each repository.sur out of its repository.sql
 ├── seed/articles/               demo articles (Markdown)
 ├── eval/questions.tsv           eval set: customer message → the article that should be found
@@ -221,13 +222,12 @@ helpdesk/
 │   │   ├── routes.sur           what the modules make their routes with
 │   │   ├── events.sur           Event, Bus, Hub, MemoryBus
 │   │   ├── redis_bus.sur        Bus over Redis pub/sub
-│   │   ├── writer.sur           vectors and drafts from the model, through pkg.llm; the fake
-│   │   ├── text.sur             words and vectors
+│   │   ├── writer.sur           the reader of pkg.rag: which model, and what a draft is
 │   │   └── jobs.sql, jobs.sur   job queue in PostgreSQL (outbox)
 │   └── modules/                 one folder per business area
 │       ├── accounts/            model · repository · service · routes
 │       ├── conversations/       model · repository · service · routes · jobs (reply email)
-│       ├── knowledge/           model · chunk · repository · service · routes
+│       ├── knowledge/           model · repository · service · routes
 │       ├── attachments/         model · repository · service · routes · jobs (thumbnail)
 │       └── live/                routes (WebSocket)
 ├── tests/
@@ -237,7 +237,6 @@ helpdesk/
 │   ├── tenancy_test.sur         tenant isolation, including RLS
 │   ├── live_test.sur            WebSocket end to end, Redis between instances
 │   ├── knowledge_test.sur       eval set, drafts, widget, article isolation
-│   ├── openai_test.sur          the model through OpenAI's API, against the pkg.openai mock
 │   ├── jobs_test.sur            email, retry, lease, attachments + thumbnails
 │   └── assistant_test.sur       MCP client → MCP server → real API; load test
 └── smoke.sh
@@ -286,17 +285,17 @@ So a query that forgets its filter still sees only its own tenant's data. `tenan
 
 **AI drafts, humans send.** The model never writes to a customer directly.
 - `/api/drafts/:id` writes a draft from the tenant's articles into the agent's reply box. The agent reads it, edits it, and sends it through the normal route.
-- If no article section is close enough (`HELPDESK_MIN_SCORE`), the model is **not called**. The agent gets a fixed text: no article answers this yet.
+- If no article section is close enough (`HELPDESK_MIN_SCORE`), the model is **not called**. The agent gets a fixed text: no article answers this yet. The model says the same when it reads the sections and the answer is not in them.
 
 This is a safe starting point for AI in customer support: a wrong answer never reaches the customer, and gaps in the knowledge base become visible.
 
-**Hybrid search.** The search merges two lists with *reciprocal rank fusion* (score 1/(60 + rank)):
+**Hybrid search** (with [`rag`](../../rag)). The search merges two lists with *reciprocal rank fusion* (score 1/(60 + rank)):
 - vector closeness (pgvector, HNSW), for paraphrases;
 - word match (tsvector, GIN), for names, numbers, and codes that blur in a vector.
 
 The order is made deterministic so test results are stable.
 
-**HNSW and tenants.** One HNSW index is shared by all tenants. Without *iterative scan*, the index returns the 40 nearest neighbors from **all** tenants, and then the `tenant_id` filter drops the ones that are not this tenant's. The result can be empty for a small tenant. We measured it: 0 of 8 rows for a tenant with 1 section among 1,000. That is why `store.nearest` runs `set local hnsw.iterative_scan = strict_order` (pgvector 0.8+).
+**HNSW and tenants.** One HNSW index is shared by all tenants. Without *iterative scan*, the index returns the 40 nearest neighbors from **all** tenants, and then the `tenant_id` filter drops the ones that are not this tenant's. The result can be empty for a small tenant. We measured it: 0 of 8 rows for a tenant with 1 section among 1,000. That is why `Knowledge.find` first runs `set local hnsw.iterative_scan = strict_order` (pgvector 0.8+).
 
 **Eval set and the fake model.**
 - `eval/questions.tsv` holds 13 answerable messages and 3 that are not.
@@ -355,7 +354,6 @@ HELPDESK_DATABASE_URL=… sh smoke.sh                              # the real bi
 ```
 
 - Tests that need a database create their own schemas (`hd_flow`, `hd_rls`, `hd_live`, `hd_eval`, …) and touch no other data. The PostgreSQL must have pgvector.
-- `openai_test.sur` tests the model through OpenAI's API against the mock from `pkg.openai`, with no network and no key.
 - `live_test.sur` runs the server on a random port and opens real WebSockets as an agent and a customer.
 - Without `PG_URL`, those tests do nothing, so `suraes test` stays green on a laptop without Postgres.
 

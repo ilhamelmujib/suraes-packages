@@ -4,8 +4,8 @@
 -- addArticle(tenant, title, body, author?) -> one
 insert into articles (tenant_id, title, body, author_id) values (:tenant, :title, :body, :author) returning id
 
--- addChunk(tenant, article, position, text, embedding)
-insert into chunks (tenant_id, article_id, position, text, embedding) values (:tenant, :article, :position, :text, :embedding)
+-- addChunk(tenant, article, position, text, embedding, words)
+insert into chunks (tenant_id, article_id, position, text, embedding, words) values (:tenant, :article, :position, :text, :embedding, array_to_tsvector(:words))
 
 -- part article
 select a.id, a.title, a.body,

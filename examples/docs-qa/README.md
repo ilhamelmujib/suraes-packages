@@ -4,9 +4,9 @@ Question answering over your own documents (RAG, retrieval-augmented generation)
 
 The service finds the passages of the documents that are relevant to a question, then a language model writes the answer from those passages only. The answer is streamed to the browser word by word. A question the documents cannot answer is refused, not guessed. The sample documents are the help center of an online store: shipping, returns, payments, and accounts.
 
-Packages used: [`web`](../../web), [`llm`](../../llm), and [`postgres`](../../postgres) with pgvector.
+Packages used: [`web`](../../web), [`rag`](../../rag), [`llm`](../../llm), and [`postgres`](../../postgres) with pgvector.
 
-- Needs **Suraes 0.4 or newer**.
+- Needs **Suraes 0.7 or newer**.
 - **Runs offline without an API key.** The default mode uses a fake model and an in-memory store.
 - For learning and demos, **not** for production data: there is no authentication, and anyone can add documents.
 
@@ -15,9 +15,8 @@ Packages used: [`web`](../../web), [`llm`](../../llm), and [`postgres`](../../po
 - Hybrid search: pgvector nearest-neighbour (HNSW) plus keyword search (`tsvector`, GIN), merged with reciprocal rank fusion.
 - Refusing instead of guessing: a similarity threshold stops the model from being called at all.
 - Server-sent events with `web.events`: sources first, then the answer piece by piece.
-- Two parts that can be exchanged (the model: fake or real; `PassageRepository`: memory or Postgres).
+- Two parts that can be exchanged (the model: fake or real; the store: memory or Postgres).
 - An eval set that fails the build when retrieval gets worse.
-- Migrations with `pgvector` types, embedded in the store.
 
 ## Quick start
 
@@ -42,7 +41,7 @@ DOCSQA_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres \
 suraes run
 ```
 
-Any model of [`llm`](../../llm) works, such as `ollama:qwen3?embed=embeddinggemma`, or a server that speaks the OpenAI API: `openai:<model>?embed=<model>&at=http://127.0.0.1:8080/v1`. The embedding model must support `dimensions=256`. If it does not, change `DIM` and `vector(256)` in the migration.
+Any model of [`llm`](../../llm) works, such as `ollama:qwen3?embed=embeddinggemma`, or a server that speaks the OpenAI API: `openai:<model>?embed=<model>&at=http://127.0.0.1:8080/v1`. The embedding model must support `dimensions=256`. If it does not, change `SIZE` in `shelf.sur`.
 
 ## Project structure
 
@@ -50,15 +49,10 @@ Any model of [`llm`](../../llm) works, such as `ollama:qwen3?embed=embeddinggemm
 docs-qa/
 ├── docs/                    # sample documents (Markdown): account, payments, shipping, returns
 ├── eval/questions.tsv       # eval set
-├── migrations/              # pgvector: documents, chunks (vector(256), tsvector)
 ├── src/
 │   ├── main.sur             # picks model and store from env, loads docs/, serves
 │   ├── app.sur              # routes, SSE, page
-│   ├── rag.sur              # chunk → embed → hybrid search → refuse or write
-│   ├── writer.sur           # vectors and answers from the model, through pkg.llm; the fake
-│   ├── repository.sur       # protocol PassageRepository + MemoryPassages
-│   ├── postgres_repository.sur # the same on PostgreSQL + pgvector
-│   └── chunk.sur, words.sur, vectors.sur
+│   └── shelf.sur            # the shelf of pkg.rag: which model, which store, what is said when there is no answer
 ├── tests/
 └── smoke.sh                 # runs the built binary and checks it with curl
 ```
@@ -68,28 +62,28 @@ docs-qa/
 | Method | Path | Response |
 |---|---|---|
 | `GET` | `/` | The question page |
-| `GET` | `/api/documents` | `[{name, chunks}]` |
-| `POST` | `/api/documents` | `{name, text}` (Markdown) → `201 {name, chunks}`; a document with the same name is replaced |
-| `POST` | `/api/ask` | `{question}` → `{text, answered, sources}` |
+| `GET` | `/api/documents` | `[{name, pieces}]` |
+| `POST` | `/api/documents` | `{name, text}` (Markdown) → `201 {name, pieces}`; a document with the same name is replaced |
+| `POST` | `/api/ask` | `{question}` → `{text, isFound, sources}` |
 | `GET` | `/api/ask/stream?q=…` | Server-sent events: `sources`, then several `piece` (JSON string), then `done` (`true`/`false`) |
 
 ## How it works
 
-1. **Chunk.** Each document is cut at its `##` sections (`chunk.sur`). Every passage starts with the document title and the section heading, so it still makes sense when found alone.
+All five steps are in the [`rag`](../../rag) package.
+
+1. **Chunk.** Each document is cut at its headings. Every passage starts with the document title and the section heading, so it still makes sense when found alone.
 2. **Embed.** Each passage becomes a vector of 256 numbers. Two texts with similar meaning have vectors that point the same way.
 3. **Search (hybrid).** A question is searched in two ways:
    - nearest vectors (pgvector `<=>`, HNSW index), which finds paraphrases;
    - keywords (`tsvector`, GIN index), which finds names, numbers, and codes that a vector blurs.
 
-   The two rankings are merged with reciprocal rank fusion (`rag.sur`).
-4. **Refuse when far.** If the nearest passage is less similar than `DOCSQA_MIN_SCORE`, the answer is "could not find it" and the model is not called at all.
+   The two rankings are merged with reciprocal rank fusion.
+4. **Refuse when far.** If the nearest passage is less similar than `DOCSQA_MIN_SCORE`, the answer is "could not find it" and the model is not called at all. When the model reads the passages and does not find the answer, it says so too.
 5. **Write.** The model receives the passages with the instruction to answer only from the documents and name its sources. The answer is streamed over SSE.
-
-`protocol` appears only where there really are two implementations: the passages (`PassageRepository`: memory or Postgres). The model is an `Ai` of [`llm`](../../llm), whichever it is. Everything else is plain functions.
 
 ### The fake model
 
-The fake (`writer.sur`, with `llm.fake`) builds vectors from the words of a text. Each word lands on one of the 256 numbers, so texts that share words are near each other. Its answer is the sentence from the passages that shares the most words with the question. It finds documents **by words, not by meaning**, so a paraphrase with no shared word will not be found. A real model can. Even so, the fake model is enough for tests, CI, and demos without a network, and its results are always the same.
+The fake (`rag.fake`) builds vectors from the words of a text. Each word lands on one of the 256 numbers, so texts that share words are near each other. Its answer is the sentence from the passages that shares the most words with the question. It finds documents **by words, not by meaning**, so a paraphrase with no shared word will not be found. A real model can. Even so, the fake model is enough for tests, CI, and demos without a network, and its results are always the same.
 
 ### Eval set
 
@@ -99,17 +93,13 @@ The fake (`writer.sur`, with `llm.fake`) builds vectors from the words of a text
 
 ```sh
 suraes test                                                  # no network, no server
-PG_URL=postgres://user:pass@127.0.0.1:5432/db suraes test    # + the repository contract on pgvector
 sh smoke.sh                                                  # run it, then check with curl
 ```
 
 | File | What it tests |
 |---|---|
 | `tests/eval_test.sur` | The eval set: retrieval and refusal |
-| `tests/repository_test.sur` | **One contract** for every `PassageRepository`: memory, and Postgres when `PG_URL` is set |
-| `tests/openai_test.sur` | The model through OpenAI's API, against the mock server of `pkg.openai` (embeddings and stream) |
 | `tests/api_test.sur` | Routes through `app.handle`, without a socket |
-| `tests/parts_test.sur` | Words, vectors, document chunking |
 
 ## Configuration
 

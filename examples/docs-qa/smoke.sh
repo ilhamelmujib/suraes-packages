@@ -47,10 +47,10 @@ has '"name":"returns.md"' "$(curl -s "$URL/api/documents")"
 has '<title>Docs QA</title>' "$(curl -s "$URL/")"
 
 out=$(curl -s -X POST "$URL/api/ask" -d '{"question": "How many days do I have to return?"}')
-has '"answered":true' "$out"
+has '"isFound":true' "$out"
 has 'According to returns.md' "$out"
 out=$(curl -s -X POST "$URL/api/ask" -d '{"question": "What is the capital of France?"}')
-has '"answered":false' "$out"
+has '"isFound":false' "$out"
 
 out=$(curl -sN "$URL/api/ask/stream?q=When%20does%20the%20refund%20arrive%3F")
 has 'event: sources' "$out"

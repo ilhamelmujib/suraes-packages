@@ -5,32 +5,27 @@
 import platform.db.{Db}
 import platform.errors.{AppError}
 import platform.auth.{Caller, ADMIN}
-import platform.writer.{Writer, Passage}
-import platform.text.{words}
 import modules.accounts.service.{Accounts}
 import modules.conversations.service.{Conversations}
-import modules.knowledge.model.{Article, NewArticle, Source, Found, NO_ANSWER, MAX_QUESTION}
-import pkg.validate
-import modules.knowledge.repository.{Hit}
+import modules.knowledge.model
+import modules.knowledge.model.{Article, NewArticle, Source, MAX_QUESTION}
 import modules.knowledge.repository
-import modules.knowledge.chunk
+import pkg.llm.{LlmError}
+import pkg.rag
+import pkg.rag.{Answer, Reader}
+import pkg.validate
 
 /// What a draft starts from: the customer's last message, and what the search found.
 public struct DraftStart {
     public question: String
-    public found: Found
+    public found: rag.Found
 }
 
 public class Knowledge {
     public db: Db
-    public writer: Writer
+    public reader: Reader
     public accounts: Accounts
     public conversations: Conversations
-    /// Below this cosine similarity, the nearest chunk is taken as unrelated to the
-    /// question (chosen with eval/questions.tsv; see main.sur).
-    public minScore: Double = 0.15
-    /// How many chunks the model reads.
-    k: Int = 4
 
     public fun list(who: Caller) -> Result[[Article], AppError] {
         agentOnly(who)?
@@ -47,13 +42,12 @@ public class Knowledge {
         validate.passed(a.faults())?
         let title = a.title.trim()
         let body = a.body.trim()
-        let chunks = chunk.split(title, body)
         // the model is asked before the transaction, so that no connection waits for it
-        let vectors = writer.embed(chunks).mapErr { e -> AppError.internal("embedding: {e}") }?
+        let pieces = reader.pieces(body, title=title).mapErr(failed)?
         let made = db.tenant(tenant) { c ->
             let id = repository.addArticle(c, tenant, title, body, author)?
-            for i in 0..<chunks.count {
-                repository.addChunk(c, tenant, id, i, chunks[i], vectors[i])?
+            for i in 0..<pieces.count {
+                repository.addChunk(c, tenant, id, i, pieces[i].text, pieces[i].vector, pieces[i].words)?
             }
             repository.article(c, tenant, id)
         }?
@@ -73,9 +67,9 @@ public class Knowledge {
         ok(())
     }
 
-    public fun search(who: Caller, question: String) -> Result[Found, AppError] {
+    public fun search(who: Caller, question: String) -> Result[model.Found, AppError] {
         agentOnly(who)?
-        find(who.tenant, checked(question)?)
+        ok(model.foundOf(find(who.tenant, checked(question)?)?))
     }
 
     /// The articles a customer may read before writing, on the widget of `widgetKey`:
@@ -83,7 +77,7 @@ public class Knowledge {
     public fun help(widgetKey: String, question: String) -> Result[[Source], AppError] {
         let t = accounts.byWidgetKey(widgetKey)?
         let found = find(t.id, checked(question)?)?
-        ok(if found.answerable { found.sources } else { [] })
+        ok(if found.isNear { model.sourcesOf(found) } else { [] })
     }
 
     /// What a draft for conversation `id` starts from: the last message of the customer.
@@ -103,65 +97,26 @@ public class Knowledge {
         ok(DraftStart(question=q, found=find(who.tenant, q)?))
     }
 
-    /// Writes the draft piece by piece (see Writer.answer), or NO_ANSWER when nothing found
-    /// is near enough: the model is not asked to guess.
-    public fun writeDraft(d: DraftStart, onPiece: (String) -> Bool) -> Result[String, AppError] {
-        if !d.found.answerable {
-            onPiece(NO_ANSWER)
-            return ok(NO_ANSWER)
-        }
-        let passages = d.found.sources.map { s -> Passage(title=s.title, text=s.text) }
-        writer.answer(d.question, passages, onPiece).mapErr { e -> .internal("the model: {e}") }
-    }
+    /// Writes the draft piece by piece, or NO_ANSWER when the articles have no answer.
+    public fun writeDraft(d: DraftStart, onPiece: (String) -> Bool) -> Result[Answer, AppError] =
+        reader.write(d.question, d.found, onPiece).mapErr(failed)
 
-    /// Hybrid search: the nearest vectors and the best keyword matches, each a ranked
-    /// list, merged by reciprocal rank fusion (a chunk scores 1 / (60 + rank) in each
-    /// list it is in). Meaning finds paraphrases; words find names, numbers and codes
-    /// that a vector blurs.
-    public fun find(tenant: Int, question: String) -> Result[Found, AppError] {
-        let v = (writer.embed([question]).mapErr { e -> AppError.internal("embedding: {e}") }?)[0]
+    /// Searches by meaning and by words (see `pkg.rag`), among this tenant's articles.
+    public fun find(tenant: Int, question: String) -> Result[rag.Found, AppError] {
+        let w = reader.wanted(question).mapErr(failed)?
         let lists = db.tenant(tenant) { c ->
             repository.searchOn(c)?
-            let near = repository.nearest(c, tenant, v, k * 2)?
-            let terms = words(question).join(" | ")
-            let byWords = if terms == "" { [] } else { repository.keyword(c, tenant, terms, k * 2)? }
+            let near = repository.nearest(c, tenant, w.vector, w.most)?
+            let byWords = if w.words.isEmpty { [] } else { repository.keyword(c, tenant, w.words.join(" | "), w.most)? }
             ok((near, byWords))
         }?
-        let (near, byWords) = lists
-        // ids in the order first seen (nearest first), so that ties always rank the same
-        var order: [Int] = []
-        var score: [Int: Double] = [:]
-        var hit: [Int: Hit] = [:]
-        for list in [near, byWords] {
-            for i in 0..<list.count {
-                let id = list[i].id
-                if hit.get(id) == nil {
-                    order.append(id)
-                    hit[id] = list[i]
-                }
-                score[id] = (score.get(id) ?? 0.0) + 1.0 / Double(60 + i + 1)
-            }
-        }
-        // highest first; a later id moves up only past a strictly lower score
-        var ranked: [Int] = []
-        for id in order {
-            let s = score.get(id) ?? 0.0
-            var at = ranked.count
-            while at > 0 && (score.get(ranked[at - 1]) ?? 0.0) < s {
-                at -= 1
-            }
-            ranked.insert(at, id)
-        }
-        var sources: [Source] = []
-        for id in ranked.take(k) {
-            if let h = hit.get(id) {
-                sources.append(Source(articleId=h.articleId, title=h.title, text=h.text))
-            }
-        }
-        let nearest = if near.isEmpty { 0.0 } else { near[0].score }
-        ok(Found(sources=sources, nearest=nearest, answerable=nearest >= minScore))
+        ok(reader.found(lists.0.map(hitOf), lists.1.map(hitOf)))
     }
 }
+
+fun hitOf(h: repository.Hit) -> rag.Hit = rag.Hit(id=h.id, name=h.title, text=h.text, link="{h.articleId}", score=h.score)
+
+fun failed(e: LlmError) -> AppError = .internal("the model: {e.message()}")
 
 fun agentOnly(who: Caller) -> Result[(), AppError] {
     if !who.isAgent() {

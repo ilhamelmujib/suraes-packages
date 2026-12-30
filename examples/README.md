@@ -37,7 +37,7 @@ a few ideas to the one before.
 | 0 | [**hello**](hello) | Your first web app | One app, two routes, tests that need no port | web |
 | 1 | [**uptime**](uptime) | A CLI uptime monitor | Subcommands, YAML config, parallel checks, history in SQLite, email alerts when a status changes, exit codes for cron and CI | yaml, sqlite, smtp |
 | 2 | [**notes-service**](notes-service) | A complete REST API | Accounts, JWT, SQLite or PostgreSQL behind one interface, Redis cache, idempotency keys, migrations, a layout to copy | web, jwt, sqlite, postgres, redis, yaml |
-| 3 | [**docs-qa**](docs-qa) | Questions and answers over your documents (RAG) | pgvector, hybrid search, answers streamed over SSE, an eval set, a fake LLM so it runs without an API key | web, postgres, openai |
+| 3 | [**docs-qa**](docs-qa) | Questions and answers over your documents (RAG) | pgvector, hybrid search, answers streamed over SSE, an eval set, a fake LLM so it runs without an API key | web, rag, llm, postgres |
 | 3 | [**payments-webhook**](payments-webhook) | A payment webhook receiver | Standard Webhooks signatures, idempotent against retries and concurrent deliveries, an order state machine, a transactional outbox to NATS JetStream, retries and dead letters | web, postgres, nats |
 | 3 | [**shop-mcp**](shop-mcp) | An MCP server for an online shop | Tools, resources and prompts, over stdio (Claude Code) and HTTP | mcp, sqlite |
 | 4 | [**helpdesk**](helpdesk) | **The flagship:** a multi-tenant helpdesk with AI reply drafts | A modular monolith with everything below | web, websocket, postgres, redis, jwt, openai, smtp, s3, image, mcp |
