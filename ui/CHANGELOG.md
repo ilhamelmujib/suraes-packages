@@ -4,6 +4,10 @@
 
 - `ui.colorProfile(.srgb)` or `.displayP3` says what the numbers of the app's colours mean on a Mac: without it a screen of many colours shows
   them stronger than a browser does. `ui.pickScreenColor { … }` gives the colour of any place on the screen, with the system's loupe.
+- `suraes app pictures` draws every function under `@preview` and holds it against its picture in `tests/pictures`, pixel by pixel, without a window:
+  it fails when one is another, says how much of it and which line makes it, and `--accept` keeps those of now. By day and by night at first;
+  `--looks day,night,large,small,right,contrast,tablet,lang-de` for others. The letters are drawn with this package's own fonts and time stands still,
+  so that the pictures are the same on every computer.
 - `faultsOf(u)` finds what is wrong with a screen for the people who use it: words that do not fit or leave the screen, texts over each other,
   too little contrast (measured in the picture), something too small to press, a control or picture without words for a screen reader, layers read in
   another order than they are seen, words missing in the language. `assertEq(faultsOf(u), [])` in a test is enough. `Accept(view, .contrast, because: "…")` says in the
