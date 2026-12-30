@@ -34,6 +34,8 @@ Set `SURAES=/path/to/suraes` if the compiler is not `suraes` on `PATH`.
     app ios debug [--device] | app android debug | app web debug   for a debugger, which starts them (see "Debugger")
     app dev                                     hot reload in a desktop window
     app devices [--json]                        where the app can run from here
+    app doctor [--sizes] [--json]               what is missing on this computer, and what can be deleted
+    app doctor --get ID [--accept LICENCE]      gets it (`android`, `emulator`: all that those need)
     app symbolicate REPORT.json                 a crash report (`ui.onCrash`) with the names of its functions
     app mcp [--size 390x844]                    an MCP server (stdio) for a coding agent
     app preview [--size 390x844] [--only WHAT]  the app with no window, for another program to show (macOS), or components of it
