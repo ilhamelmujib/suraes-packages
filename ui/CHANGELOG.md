@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Fixed:** `app ios dev --device` in a project never built for an iPhone before failed at the signing. With the phone locked it said that
+  the app was ready; now it waits until the phone is unlocked, and says so.
 - `@preview("Empty list", width: 300)` over a function that gives a `Component`, a `Node` or a list of either: `app preview` shows it by
   itself, one of them, those of a file or all, with `--only` or the line `show` on stdin. One that panics is passed over.
   With `app ios dev --only src/list.sur:emptyList` (`run` or `dev`, on any device) it takes the place of the app there.
