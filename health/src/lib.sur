@@ -1,0 +1,176 @@
+//! What a host asks a server: are you alive, can you work, and please stop.
+//!
+//! ```
+//! import pkg.health
+//!
+//! let state = health.checks()
+//! state.add("database") \{ pool.execute("select 1") \}
+//! state.serve(&app, "0.0.0.0:8080")?          // until the host says stop; what is on its way is still answered
+//! ```
+
+import pkg.web
+import std.log as logs
+import std.signal
+import std.task
+import std.task.{Atomic, Channel, Mutex}
+import std.time
+
+/// How one thing was, the last time it was looked at.
+@derive(Json)
+public struct Part: Equatable {
+    public name: String
+    public isWell: Bool
+    /// Whether the server can work without it.
+    public isNeeded: Bool
+    /// How long the look took, in milliseconds.
+    public ms: Int
+}
+
+/// Whether the server can work.
+@derive(Json)
+public struct State: Equatable {
+    public isReady: Bool
+    /// The server was told to stop, and takes no new work.
+    public isStopping: Bool
+    public parts: [Part]
+}
+
+struct Check {
+    name: String
+    isNeeded: Bool
+    within: Double
+    look: () -> String?
+}
+
+struct Seen {
+    parts: [Part] = []
+    at: Double = -1.0
+}
+
+/// What a server needs to work. One for the whole program.
+public class Checks {
+    let all: Mutex[[Check]] = Mutex([])
+    let seen: Mutex[Seen] = Mutex(Seen())
+    let isBusy: Atomic[Bool] = Atomic(false)
+    let isStopping: Atomic[Bool] = Atomic(false)
+    let every: Double
+
+    /// Adds something that the server needs. `look` says with an error that it is away; it may take `within` seconds.
+    ///
+    /// With `isNeeded: false` it is shown, and the server is ready without it: for a cache, say.
+    public fun add[T, E](name: String, isNeeded: Bool = true, within: Double = 2.0, look: () -> Result[T, E]) {
+        let c = Check(name: name, isNeeded: isNeeded, within: within, look: { look().err().map { e -> "{e}" } })
+        all.with { inout l -> l.append(c) }
+    }
+
+    /// How it is now. Looks at most once in `every` seconds, however many ask.
+    public fun state() -> State {
+        let isOld = seen.with { s -> s.at < 0.0 || time.steady() - s.at >= every }
+        if isOld && isBusy.compareSwap(false, true) {
+            defer { isBusy.store(false) }
+            let parts = lookAll(all.get())
+            let before = seen.get()
+            for (p, why) in parts {
+                let was = before.parts.filter { it.name == p.name }.first()?.isWell ?? true
+                if was && !p.isWell { logs.warn().str("part", p.name).str("error", why).msg("health: is away") }
+                if !was && p.isWell { logs.info().str("part", p.name).msg("health: is back") }
+            }
+            seen.with { inout s -> s = Seen(parts: parts.map { it.0 }, at: time.steady()) }
+        }
+        let s = seen.get()
+        let isStopping = self.isStopping.load()
+        State(isReady: !isStopping && s.at >= 0.0 && s.parts.all { it.isWell || !it.isNeeded }, isStopping: isStopping, parts: s.parts)
+    }
+
+    /// Adds the two addresses to a server.
+    ///
+    /// - `/livez`: 200 while the program answers at all. It looks at nothing else: a host starts a program again that is not
+    ///   alive, and that does not bring a database back.
+    /// - `/readyz`: 200 while the server can work, and 503 while it cannot or is about to stop, so that no more requests are
+    ///   sent to it. The body is the [State] as JSON. Why something is away is only in the log.
+    public fun routes(inout app: web.App, alive: String = "/livez", ready: String = "/readyz") {
+        app.get(alive) { _ -> noted(web.text("ok\n")) }
+        app.get(ready) { _ ->
+            let s = self.state()
+            noted(web.json(s, status: if s.isReady { 200 } else { 503 }))
+        }
+    }
+
+    /// Serves `app` until Ctrl-C or until the host asks the program to end. Then:
+    ///
+    /// 1. `/readyz` says 503, and for `pause` seconds all goes on as before, since those who send requests need a moment to hear
+    ///    of it. A second Ctrl-C ends the program at once.
+    /// 2. No new connection is taken, and what is being answered gets `grace` seconds to end.
+    /// 3. This returns; close what else is open after it.
+    ///
+    /// Together they have to be shorter than the host waits before it ends a program by force: 30 seconds in Kubernetes, 10 with
+    /// `docker stop`.
+    public fun serve(inout app: web.App, address: String, pause: Double = 3.0, grace: Double = 6.0) fails {
+        self.routes(&app)
+        let server = app.bind(address)?
+        logs.info().str("address", server.address).msg("health: serving")
+        let asked = signal.listen()?
+        scope {
+            spawn self.stopLater(server, asked, pause, grace)
+            app.serve(server)
+        }
+    }
+
+    fun stopLater(server: web.Server, asked: signal.Listener, pause: Double, grace: Double) {
+        asked.next()
+        asked.close()
+        self.stop(server, pause: pause, grace: grace)
+    }
+
+    /// Stops a server that was not started with [serve], in the same order.
+    public fun stop(server: web.Server, pause: Double = 3.0, grace: Double = 6.0) {
+        isStopping.store(true)
+        logs.info().msg("health: stopping")
+        time.sleep(pause)
+        server.stop(grace: grace)
+    }
+}
+
+/// `every`: for how many seconds what was seen is true for all who ask.
+public fun checks(every: Double = 1.0) -> Checks = Checks(every: every)
+
+/// All at the same time, each with its own limit; with each, why it is away, or "".
+fun lookAll(all: [Check]) -> [(Part, String)] {
+    var parts: [(Part, String)] = []
+    scope {
+        let begun = all.map { c ->
+            let done = Channel[(String, Double)](capacity: 1)
+            (c, done, spawn look(c, done))
+        }
+        let start = time.steady()
+        for (c, done, work) in begun {
+            let left = (c.within - (time.steady() - start)).max(0.001)
+            let (why, took) = done.receive(timeout: left) ?? ("no answer within {c.within} s", c.within)
+            // (what is on its way then ends at the next place where it waits)
+            work.cancel()
+            parts.append((Part(name: c.name, isWell: why == "", isNeeded: c.isNeeded, ms: Int((took * 1000.0).round())), why))
+        }
+    }
+    parts
+}
+
+fun look(c: Check, done: Channel[(String, Double)]) {
+    let start = time.steady()
+    // (a check that panics is one that failed)
+    let r = scope {
+        let t = spawn c.look()
+        t.joinResult()
+    }
+    let why = when r {
+        .ok(said) -> if let some(text) = said { if text == "" { "it failed" } else { text } } else { "" }
+        .err(p) -> "panic: {p.message()}"
+    }
+    let _ = done.trySend((why, time.steady() - start))
+}
+
+/// Nobody on the way may keep it.
+fun noted(r: web.Response) -> web.Response {
+    var r = r
+    r.headers.append(("Cache-Control", "no-store"))
+    r
+}
