@@ -1,0 +1,263 @@
+//! Who changed what, written in the same transaction as the change, in a log that shows when somebody changed the log.
+//!
+//! ```
+//! import pkg.audit
+//!
+//! let log = audit.open(key: settings.auditKey, hide: ["passwordHash"])
+//! log.install(db)?
+//!
+//! db.transaction { c ->
+//!     let before = articles.find(c, id)?
+//!     articles.setTitle(c, id, "Holidays")?
+//!     log.changed(c, who: "ana", thing: "article/{id}", from: before, to: articles.find(c, id)?)
+//! }?
+//! ```
+
+import std.crypto
+import std.json
+import pkg.postgres.{Client, PgError, Pipeline, Row, Value, quoteIdent}
+
+/// A log. One for the whole program.
+public struct Audit {
+    keys: [[UInt8]]
+    hide: [String]
+    table: String
+
+    /// Makes the table if it is not there. Lines can be added to it; the database refuses to change or remove one.
+    public fun install(db: Client) fails PgError {
+        for part in schema(table) { db.batch(part)? }
+    }
+
+    /// `thing` was made. A thing is any text that names it, best with its kind: `article/12`.
+    ///
+    /// `book` splits the log: into one for each customer, say. Those who write in the same book wait for each other until
+    /// their transactions end, those in different ones do not.
+    public fun added[T: Json](db: Client, who: String, thing: String, value: T, book: String = "") fails PgError {
+        self.write(db, book, who, "added", thing, nil, some(self.shown(fieldsOf(value))))?
+    }
+
+    /// `thing` was changed. Only the fields that differ are kept; when none does, nothing is written.
+    public fun changed[T: Json](db: Client, who: String, thing: String, from: T, to: T, book: String = "") fails PgError {
+        let a = fieldsOf(from)
+        let b = fieldsOf(to)
+        let old = others(a, than: b)
+        let new = others(b, than: a)
+        if old.isEmpty && new.isEmpty { return ok(()) }
+        self.write(db, book, who, "changed", thing, some(self.shown(old)), some(self.shown(new)))?
+    }
+
+    /// `thing` was removed; `value` is what it was.
+    public fun removed[T: Json](db: Client, who: String, thing: String, value: T, book: String = "") fails PgError {
+        self.write(db, book, who, "removed", thing, some(self.shown(fieldsOf(value))), nil)?
+    }
+
+    /// Something else was done, that changed no fields: `log.did(c, "ana", "exported", "customers")`.
+    public fun did(db: Client, who: String, what: String, thing: String, book: String = "") fails PgError {
+        self.write(db, book, who, what, thing, nil, nil)?
+    }
+
+    /// The lines of a book, the newest first: all, or those about a thing or by somebody. `before` is the id of the last line
+    /// of the page before.
+    public fun lines(db: Client, thing: String? = nil, who: String? = nil, before: Int? = nil, limit: Int = 50, book: String = "") fails PgError -> [Line] {
+        var sql = "select {columns()} from {quoteIdent(table)} where book = $1"
+        var args: [Value] = [.text(book)]
+        let and = { text: String, v: Value ->  (" and {text}", v) }
+        for (part, v) in [thing.map { and("thing =", .text(it)) }, who.map { and("who =", .text(it)) }, before.map { and("id <", .int(it)) }].compactMap { it } {
+            args.append(v)
+            sql += part + " ${args.count}"
+        }
+        args.append(.int(limit))
+        let rows = db.query(sql + " order by id desc limit ${args.count}", args)?
+        var out: [Line] = []
+        for r in rows.rows() { out.append(lineOf(r)?) }
+        out
+    }
+
+    /// Looks whether somebody changed, removed or put in a line of a book, which this log would not have done.
+    ///
+    /// Removing the newest lines leaves no gap. To see that too, keep `Checked.last` somewhere else, such as in the mail to
+    /// yourself with the result, and give it as `after` the next time: the check then begins there, so it is short as well.
+    public fun check(db: Client, book: String = "", after: Mark? = nil) fails PgError -> Checked {
+        var last = after
+        var count = 0
+        var wrong: [Fault] = []
+        if let some(m) = after {
+            let there = (db.query("select seal from {quoteIdent(table)} where book = $1 and id = $2", [.text(book), .int(m.id)])?).first()
+            if there == nil {
+                wrong.append(Fault(id: m.id, text: "the line {m.id}, seen before, is gone"))
+            } else if let some(r) = there {
+                if crypto.hex(r.bytesAt(0)?) != m.seal { wrong.append(Fault(id: m.id, text: "the line {m.id} is not the one seen before")) }
+            }
+        }
+        db.queryEach("select {columns()}, previous, seal from {quoteIdent(table)} where book = $1 and id > $2 order by id", [.text(book), .int(after?.id ?? 0)]) { r ->
+            let line = lineOf(r)?
+            let previous = r.bytesAt(7)?
+            let seal = r.bytesAt(8)?
+            count += 1
+            if crypto.hex(previous) != (last?.seal ?? "") { wrong.append(Fault(id: line.id, text: "lines before {line.id} are gone, or were put in")) }
+            if !keys.any { crypto.equal(sealOf(it, book, line, previous), seal) } {
+                wrong.append(Fault(id: line.id, text: "the line {line.id} was changed, or not written by this log"))
+            }
+            last = some(Mark(id: line.id, seal: crypto.hex(seal)))
+            ok(())
+        }?
+        Checked(lines: count, faults: wrong, last: last)
+    }
+
+    fun write(db: Client, book: String, who: String, what: String, thing: String, before: String?, after: String?) fails PgError {
+        // (alone, the lock would end before the line is there)
+        if !db.inTransaction() { return db.transaction { c -> self.write(c, book, who, what, thing, before, after) } }
+        let name = quoteIdent(table)
+        var p = Pipeline()
+        p.add("select pg_advisory_xact_lock(hashtextextended($1, 0))", [.text("suraes audit {table} {book}")])
+        // (the clock of the database: the servers that write may have clocks that differ)
+        p.add("select {timeOf("clock_timestamp()")}, coalesce((select seal from {name} where book = $1 order by id desc limit 1), '')", [.text(book)])
+        let now = db.pipeline(p)?[1].row(0)
+        let previous = now.bytesAt(1)?
+        let line = Line(id: 0, at: now.textAt(0)?, who: who, what: what, thing: thing, before: before, after: after)
+        let seal = sealOf(keys[0], book, line, previous)
+        let text = { s: String? -> if let some(x) = s { Value.text(x) } else { Value.null } }
+        db.execute("insert into {name} (book, at, who, what, thing, before, after, previous, seal) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            [.text(book), .text(line.at), .text(who), .text(what), .text(thing), text(before), text(after), .bytes(previous), .bytes(seal)])?
+    }
+
+    /// The JSON of these fields, without what must not be read by those who read the log.
+    fun shown(fields: [String: json.Value]) -> String = hidden(.obj(fields), hide).toString()
+}
+
+/// A log that seals its lines with `key`, a secret text of at least 32 letters that is not in the database.
+///
+/// - `hide`: names of fields whose values are not kept, at any depth: that a password was changed is told, the password is not.
+/// - `older`: keys used before this one, by which older lines are still known.
+public fun open(key: String, hide: [String] = [], older: [String] = [], table: String = "audit") -> Audit {
+    for k in [key] + older { assert(k.byteCount() >= 32, "audit: a key has at least 32 letters") }
+    Audit(keys: ([key] + older).map { it.bytes() }, hide: hide, table: table)
+}
+
+/// A line of the log.
+@derive(Json)
+public struct Line: Equatable {
+    public id: Int
+    /// The time in UTC, `2026-12-30T08:15:00.123Z`.
+    public at: String
+    public who: String
+    /// `added`, `changed`, `removed`, or what [Audit.did] was given.
+    public what: String
+    public thing: String
+    /// The JSON of the fields as they were, and as they became.
+    public before: String?
+    public after: String?
+
+    /// The fields by their names, each as it was and as it became: for a table on a page.
+    public fun fields() -> [Field] {
+        let a = parsed(before)
+        let b = parsed(after)
+        (a.keys() + b.keys()).distinct().map { Field(name: it, before: a.get(it), after: b.get(it)) }
+    }
+}
+
+/// A field in a line of the log; nil where it was not there.
+@derive(Json)
+public struct Field: Equatable {
+    public name: String
+    public before: json.Value?
+    public after: json.Value?
+}
+
+/// What a check found.
+public struct Checked: Equatable {
+    /// How many lines were looked at.
+    public lines: Int
+    /// Empty when all is well.
+    public faults: [Fault]
+    /// The newest line: what to give the next check. Nil when the book is empty.
+    public last: Mark?
+}
+
+public struct Fault: Equatable {
+    public id: Int
+    public text: String
+}
+
+/// A line as it was seen once.
+@derive(Json)
+public struct Mark: Equatable {
+    public id: Int
+    public seal: String
+}
+
+/// The SQL of the table, for a project that keeps all its tables in migrations.
+public fun sql(table: String = "audit") -> String = schema(table).join("\n\n")
+
+fun columns() -> String = "id, {timeOf("at")}, who, what, thing, before::text, after::text"
+
+fun timeOf(sql: String) -> String = "to_char({sql} at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
+
+fun schema(table: String) -> [String] {
+    let name = quoteIdent(table)
+    let guard = quoteIdent(table + "_guard")
+    // (`previous` is unique in a book, so two lines cannot both follow the same one, whatever the isolation of a transaction)
+    [
+        """
+        create table if not exists {name} (
+            id bigint generated always as identity primary key,
+            book text not null,
+            at timestamptz not null,
+            who text not null,
+            what text not null,
+            thing text not null,
+            before json,
+            after json,
+            previous bytea not null,
+            seal bytea not null,
+            unique (book, previous)
+        );
+        create index if not exists {quoteIdent(table + "_by_book")} on {name} (book, id);
+        create index if not exists {quoteIdent(table + "_by_thing")} on {name} (book, thing, id);
+        create index if not exists {quoteIdent(table + "_by_who")} on {name} (book, who, id);
+        """,
+        """
+        create or replace function {guard}() returns trigger language plpgsql as $$
+        begin
+            raise exception 'the lines of the log % are not changed or removed', tg_table_name;
+        end
+        $$;
+        create or replace trigger {guard} before update or delete or truncate on {name}
+            for each statement execute function {guard}();
+        """,
+    ]
+}
+
+fun lineOf(r: Row) fails PgError -> Line =
+    Line(id: r.intAt(0)?, at: r.textAt(1)?, who: r.textAt(2)?, what: r.textAt(3)?, thing: r.textAt(4)?, before: r.valueAt(5)?, after: r.valueAt(6)?)
+
+fun sealOf(key: [UInt8], book: String, l: Line, previous: [UInt8]) -> [UInt8] {
+    // (as JSON, so that no two different lines give the same text)
+    let parts: [String?] = [some(crypto.hex(previous)), some(book), some(l.at), some(l.who), some(l.what), some(l.thing), l.before, l.after]
+    crypto.hmacSha256(key, json.encode(parts).bytes())
+}
+
+/// The fields of a value; one that has none is a single field, `value`.
+fun fieldsOf[T: Json](value: T) -> [String: json.Value] = when json.decode[json.Value](json.encode(value)).unwrap() {
+    .obj(m) -> m
+    v -> ["value": v]
+}
+
+/// The fields of `a` that are not the same in `than`.
+fun others(a: [String: json.Value], than: [String: json.Value]) -> [String: json.Value] {
+    var out: [String: json.Value] = [:]
+    for (k, v) in a { if than.get(k) != some(v) { out[k] = v } }
+    out
+}
+
+fun parsed(text: String?) -> [String: json.Value] = json.decode[[String: json.Value]](text ?? "\{\}").ok() ?? [:]
+
+fun hidden(v: json.Value, names: [String]) -> json.Value = when v {
+    .obj(m) -> {
+        var out: [String: json.Value] = [:]
+        for (k, x) in m { out[k] = if names.contains(k) { .str("(hidden)") } else { hidden(x, names) } }
+        .obj(out)
+    }
+    .arr(l) -> .arr(l.map { hidden(it, names) })
+    _ -> v
+}
