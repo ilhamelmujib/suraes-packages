@@ -85,7 +85,7 @@ at the top (`Info.plist`, the program, `Assets.car`, ...), stop the build with a
   It takes no parameters and gives a `Component`, a `Node`, or a list of either; `width` and `height` are the room it gets,
   in points. After each build a line of stdout, `previews JSON`, tells which there are (`title`, `key`, `place`). `show KEY` on
   stdin, or `--only KEY`, shows one; `show FILE` those of a file, `show *` all of them, and `show` the app. One that panics is passed
-  over and says so; the others stay. What is built from is a copy of the code in `build/app/preview/tree` (each line at its place).
+  over, and its place tells what it said and where; the others stay. What is built from is a copy of the code in `build/app/preview/tree` (each line at its place).
   These functions are in no other build of the app.
 * **Hot reload** (`dev`): builds a dev host once, the ui package with the whole runtime
   (bundle id `<id>.dev`, so it sits beside the app), and the app's own code on its own
