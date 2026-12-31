@@ -1,0 +1,443 @@
+//! A PDF file: finds its objects by their numbers, in files that are whole, broken or locked.
+import cipher
+import filter
+import filter.{Plain}
+import value.{big32, byte, Id, isDigit, isSpace, part, Reader, Value, whole}
+import std.crypto
+import std.task.{Mutex}
+
+/// One object leads to another no further than this.
+const FURTHEST = 32
+
+enum Where {
+    /// So many bytes into the file.
+    at(Int)
+    /// In a stream of objects, the one with that number.
+    pack(Int)
+}
+
+enum Lock {
+    rc4
+    aes128
+    aes256
+    none
+}
+
+struct Key {
+    bytes: [UInt8]
+    text: Lock
+    stream: Lock
+    /// The object that says how the file is locked, which is not.
+    itself: Int
+}
+
+struct Kept {
+    objects: [Int: Value] = [:]
+    /// The objects of each stream of objects.
+    packs: [Int: [Int: Value]] = [:]
+}
+
+/// Tasks may read it at the same time.
+public class File {
+    let data: [UInt8]
+    let places: [Int: Where]
+    let key: Key?
+    public let trailer: [String: Value]
+    let kept: Mutex[Kept] = Mutex(Kept())
+
+    /// `v`, or the object that it stands for.
+    public fun value(v: Value?) -> Value {
+        var now = v ?? Value.null
+        var steps = 0
+        while let .ref(n) = now {
+            steps += 1
+            if steps > FURTHEST { return .null }
+            now = self.object(n)
+        }
+        now
+    }
+
+    /// What the dictionary `d` has by the name `k`.
+    public fun get(d: [String: Value], k: String) -> Value = self.value(d.get(k))
+
+    public fun numbers(v: Value?) -> [Double] = self.value(v).list.compactMap { self.value(it).number }
+
+    public fun number(d: [String: Value], k: String) -> Double? = self.get(d, k).number
+
+    public fun int(d: [String: Value], k: String) -> Int? = self.get(d, k).int
+
+    public fun dict(d: [String: Value], k: String) -> [String: Value] = self.get(d, k).dict
+
+    fun object(n: Int) -> Value {
+        if let v = kept.with({ k -> k.objects.get(n) }) { return v }
+        let v = when places.get(n) {
+            nil -> Value.null
+            .at(at) -> self.read(at, n)
+            .pack(p) -> self.pack(p).get(n) ?? Value.null
+        }
+        kept.with { inout k -> k.objects[n] = v }
+        v
+    }
+
+    fun read(at: Int, n: Int) -> Value {
+        let (id, v) = objectAt(data, at) ?? return .null
+        if id.number != n { return .null }
+        if key == nil || key.unwrap().itself == n { v } else { self.opened(v, id) }
+    }
+
+    /// `v` with its strings in the clear.
+    fun opened(v: Value, id: Id) -> Value = when v {
+        .text(b) -> .text(unlocked(key.unwrap(), key.unwrap().text, b, id))
+        .list(l) -> .list(l.map { self.opened(it, id) })
+        .dict(d) -> .dict(each(d) { self.opened(it, id) })
+        .stream(d, at, i) -> .stream(each(d) { self.opened(it, id) }, at, i)
+        _ -> v
+    }
+
+    fun pack(n: Int) -> [Int: Value] {
+        if let p = kept.with({ k -> k.packs.get(n) }) { return p }
+        var out: [Int: Value] = [:]
+        // (a pack in a pack would be one without an end)
+        if let .at(at) = places.get(n) && let .stream(d, from, id) = self.read(at, n) {
+            let b = self.plain(.stream(d, from, id)).bytes
+            var head = Reader(b)
+            let first = self.int(d, "First") ?? 0
+            for _ in 0..<(self.int(d, "N") ?? 0).clamp(0, b.count) {
+                let number = head.next()?.int ?? break
+                let at = head.next()?.int ?? break
+                var r = Reader(b, at: (first + at).clamp(0, b.count))
+                out[number] = r.next() ?? Value.null
+            }
+        }
+        kept.with { inout k -> k.packs[n] = out }
+        out
+    }
+
+    /// The bytes of a stream, unpacked as far as they are not a picture.
+    public fun plain(v: Value) -> Plain {
+        let .stream(d, _, _) = v else { return Plain([]) }
+        self.unpacked(d, self.raw(v))
+    }
+
+    /// `data` out of the filters that `d` names.
+    public fun unpacked(d: [String: Value], data: [UInt8]) -> Plain {
+        let names = self.many(d.get("Filter") ?? d.get("F")).compactMap { it.name }
+        let settings = self.many(d.get("DecodeParms") ?? d.get("DP")).map { s -> each(s.dict) { self.value(it) } }
+        filter.unpack(data, names, settings)
+    }
+
+    public fun bytes(v: Value) -> [UInt8] = self.plain(v).bytes
+
+    /// One value, or the values of a list.
+    public fun many(v: Value?) -> [Value] = when self.value(v) {
+        .null -> []
+        .list(l) -> l.map { self.value(it) }
+        one -> [one]
+    }
+
+    fun raw(v: Value) -> [UInt8] {
+        let .stream(d, at, id) = v else { return [] }
+        var end = at + (self.int(d, "Length") ?? -1)
+        if end < at || end > data.count || !endsHere(data, end) {
+            end = find(data, "endstream".bytes(), at)
+            if end < 0 { end = data.count }
+            if end > at && data[end - 1] == 10 { end -= 1 }
+            if end > at && data[end - 1] == 13 { end -= 1 }
+        }
+        let b = part(data, at, end)
+        let k = key ?? return b
+        let names = self.many(d.get("Filter")).compactMap { it.name }
+        if names.first() == "Crypt" || d.get("Type")?.name == "XRef" { b } else { unlocked(k, k.stream, b, id) }
+    }
+}
+
+fun each(d: [String: Value], f: (Value) -> Value) -> [String: Value] {
+    var out: [String: Value] = [:]
+    for (k, v) in d { out[k] = f(v) }
+    out
+}
+
+/// Whether the word `endstream` comes at `at`, perhaps after an end of a line.
+fun endsHere(data: [UInt8], at: Int) -> Bool {
+    var i = at
+    while i < data.count && isSpace(Int(data[i])) { i += 1 }
+    byte(data, i) == 101 && byte(data, i + 1) == 110 && byte(data, i + 2) == 100
+}
+
+/// Where `what` begins from `from` on, -1 for nowhere.
+fun find(data: [UInt8], what: [UInt8], from: Int) -> Int {
+    let first = what[0]
+    for i in from.max(0)..<(data.count - what.count + 1).max(from.max(0)) {
+        if data[i] == first {
+            var n = 1
+            while n < what.count && data[i + n] == what[n] { n += 1 }
+            if n == what.count { return i }
+        }
+    }
+    -1
+}
+
+/// The object `3 0 obj …` at `at`.
+fun objectAt(data: [UInt8], at: Int) -> (Id, Value)? {
+    if at < 0 || at >= data.count { return nil }
+    var r = Reader(data, at: at)
+    let .number(n) = r.next() else { return nil }
+    let .number(g) = r.next() else { return nil }
+    let .word(w) = r.next() else { return nil }
+    if !w.startsWith("obj") { return nil }
+    let id = Id(whole(n), generation: whole(g))
+    let v = r.next() ?? return nil
+    if let .dict(d) = v {
+        r.skip()
+        if byte(data, r.at) == 115 && byte(data, r.at + 1) == 116 && byte(data, r.at + 5) == 109 {
+            var from = r.at + 6
+            if byte(data, from) == 13 { from += 1 }
+            if byte(data, from) == 10 { from += 1 }
+            return (id, .stream(d, from, id))
+        }
+    }
+    (id, v)
+}
+
+public fun open(data: [UInt8]) fails -> File {
+    if let (places, trailer) = table(data) {
+        let f = with(data, places, trailer)?
+        if isWhole(f) { return ok(f) }
+    }
+    let (places, trailer) = searched(data)
+    let f = with(data, places, trailer)?
+    if !isWhole(f) { return err(Error.msg("this is not a PDF that can be read")) }
+    ok(f)
+}
+
+fun isWhole(f: File) -> Bool {
+    let root = f.dict(f.trailer, "Root")
+    let pages = f.dict(root, "Pages")
+    if pages.isEmpty { return false }
+    let kids = f.get(pages, "Kids").list
+    kids.isEmpty || !f.value(kids[0]).dict.isEmpty
+}
+
+fun with(data: [UInt8], places: [Int: Where], trailer: [String: Value]) fails -> File {
+    let open = File(data, places, key: nil, trailer)
+    if open.dict(trailer, "Encrypt").isEmpty { return ok(open) }
+    let k = unlock(open, trailer) ?? return err(Error.msg("this book is locked with a password"))
+    ok(File(data, places, key: some(k), trailer))
+}
+
+/// The objects as the tables at the end of the file have them.
+fun table(data: [UInt8]) -> ([Int: Where], [String: Value])? {
+    var last = -1
+    var from = (data.count - 2048).max(0)
+    loop {
+        let i = find(data, "startxref".bytes(), from)
+        if i < 0 { break }
+        (last, from) = (i, i + 9)
+    }
+    if last < 0 { return nil }
+    var places: [Int: Where] = [:]
+    var trailer: [String: Value] = [:]
+    var seen = Set[Int]()
+    // (what stands before the head of the file is not counted by the tables)
+    let shift = find(data[:data.count.min(1024)], "%PDF-".bytes(), 0).max(0)
+    var next = [Reader(data, at: last + 9).first()?.int ?? return nil]
+    while let at = next.first() {
+        next = next[1:]
+        if seen.contains(at) { continue }
+        seen.insert(at)
+        let said = section(data, at + shift, &places) ?? return nil
+        for (k, v) in said {
+            if !trailer.contains(k) { trailer[k] = v }
+        }
+        // the table of a file for old and new readers names the one for the new
+        if let i = said.get("XRefStm")?.int { next.append(i) }
+        if let i = said.get("Prev")?.int { next.append(i) }
+    }
+    (places, trailer)
+}
+
+extension Reader {
+    fun first() -> Value? {
+        var r = self
+        r.next()
+    }
+}
+
+/// Adds the objects of one table to those of the later ones, and gives what its trailer says.
+fun section(data: [UInt8], at: Int, inout places: [Int: Where]) -> [String: Value]? {
+    if at < 0 || at >= data.count { return nil }
+    var r = Reader(data, at: at)
+    if let .word(w) = r.first() {
+        if w != "xref" { return nil }
+        let _ = r.next()
+        loop {
+            let v = r.next() ?? return nil
+            if let .word(w) = v { return if w == "trailer" { r.next()?.dict } else { nil } }
+            var (n, count) = (v.int ?? return nil, r.next()?.int ?? return nil)
+            for _ in 0..<count.clamp(0, data.count / 10) {
+                let from = r.next()?.int ?? return nil
+                let _ = r.next()?.int ?? return nil
+                let .word(kind) = r.next() else { return nil }
+                if kind == "n" && !places.contains(n) { places[n] = Where.at(from) }
+                n += 1
+            }
+        }
+    }
+    let (_, v) = objectAt(data, at) ?? return nil
+    let .stream(d, _, _) = v else { return nil }
+    // (its parts are said outright: nothing can be looked up yet)
+    let bare = File(data, places: [:], key: nil, trailer: [:])
+    let b = bare.bytes(v)
+    let wide = d.get("W")?.list.compactMap { it.int } ?? []
+    if wide.count < 3 || wide.any({ it < 0 || it > 8 }) { return nil }
+    let row = wide.sum()
+    let size = d.get("Size")?.int ?? 0
+    let ranges = d.get("Index")?.list.compactMap { it.int } ?? [0, size]
+    var i = 0
+    if row == 0 { return nil }
+    for k in 0..<ranges.count / 2 {
+        for n in ranges[2 * k]..<ranges[2 * k] + ranges[2 * k + 1].clamp(0, b.count / row) {
+            if i + row > b.count { break }
+            let kind = if wide[0] == 0 { 1 } else { number(b, i, wide[0]) }
+            let place = number(b, i + wide[0], wide[1])
+            if !places.contains(n) {
+                if kind == 1 { places[n] = Where.at(place) }
+                if kind == 2 { places[n] = Where.pack(place) }
+            }
+            i += row
+        }
+    }
+    d
+}
+
+fun number(b: [UInt8], at: Int, size: Int) -> Int {
+    var v = 0
+    for i in 0..<size { v = ((v << 8) | byte(b, at + i)) & 0xffffffffffff }
+    v
+}
+
+/// The objects as they stand in a file whose tables are gone: the last one of each number counts.
+fun searched(data: [UInt8]) -> ([Int: Where], [String: Value]) {
+    var places: [Int: Where] = [:]
+    var trailer: [String: Value] = [:]
+    var from = 0
+    var packs: [Int] = []
+    loop {
+        let i = find(data, "obj".bytes(), from)
+        if i < 0 { break }
+        from = i + 3
+        // back over ` 0 ` to the number
+        var k = i - 1
+        while k > 0 && isSpace(Int(data[k])) { k -= 1 }
+        let g = k
+        while k > 0 && isDigit(Int(data[k])) { k -= 1 }
+        if k == g || !isSpace(byte(data, k)) { continue }
+        while k > 0 && isSpace(Int(data[k])) { k -= 1 }
+        let e = k
+        while k >= 0 && isDigit(Int(data[k])) { k -= 1 }
+        if k == e { continue }
+        let (id, v) = objectAt(data, k + 1) ?? continue
+        places[id.number] = Where.at(k + 1)
+        let d = v.dict
+        when d.get("Type")?.name {
+            "Catalog" -> trailer["Root"] = Value.ref(id.number)
+            "XRef" -> {
+                for n in ["Encrypt", "ID", "Info"] {
+                    if let x = d.get(n) { trailer[n] = x }
+                }
+            }
+            "ObjStm" -> packs.append(id.number)
+            _ -> {}
+        }
+    }
+    from = 0
+    loop {
+        let i = find(data, "trailer".bytes(), from)
+        if i < 0 { break }
+        from = i + 7
+        var r = Reader(data, at: from)
+        for (k, v) in r.next()?.dict ?? [:] { trailer[k] = v }
+    }
+    if !packs.isEmpty {
+        var f = File(data, places, key: nil, trailer)
+        if let k = unlock(f, trailer) { f = File(data, places, key: some(k), trailer) }
+        for p in packs {
+            for (n, v) in f.pack(p) {
+                if !places.contains(n) { places[n] = Where.pack(p) }
+                if v.dict.get("Type")?.name == "Catalog" && !trailer.contains("Root") { trailer["Root"] = Value.ref(n) }
+            }
+        }
+    }
+    (places, trailer)
+}
+
+const PAD = [
+    0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08, 0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
+]
+
+/// The key of a file that opens without a password, nil where one is asked for.
+fun unlock(f: File, trailer: [String: Value]) -> Key? {
+    let d = f.dict(trailer, "Encrypt")
+    if d.isEmpty || f.get(d, "Filter").name != "Standard" { return nil }
+    let version = f.int(d, "V") ?? 0
+    let revision = f.int(d, "R") ?? 2
+    let itself = if let .ref(n) = trailer.get("Encrypt") { n } else { -1 }
+    let (owner, user) = (f.get(d, "O").bytes ?? [], f.get(d, "U").bytes ?? [])
+    let kind = { name: String ->
+        let filters = f.dict(d, "CF")
+        when f.get(f.dict(filters, f.get(d, name).name ?? "Identity"), "CFM").name {
+            "V2" -> Lock.rc4
+            "AESV2" -> Lock.aes128
+            "AESV3" -> Lock.aes256
+            _ -> Lock.none
+        }
+    }
+    let (text, stream) = if version >= 4 { (kind("StrF"), kind("StmF")) } else { (Lock.rc4, Lock.rc4) }
+    if revision >= 5 {
+        let sealed = f.get(d, "UE").bytes ?? []
+        if user.count < 48 || sealed.count < 32 { return nil }
+        let hash = { salt: [UInt8] -> if revision == 5 { crypto.sha256(salt) } else { cipher.hardened([], salt) } }
+        if hash(user[32:40]) != user[:32] { return nil }
+        return Key(cipher.aes(hash(user[40:48])).opened(sealed[:32], iv: List.filled(16, UInt8(0))), text, stream, itself)
+    }
+    let size = if version == 1 { 5 } else { ((f.int(d, "Length") ?? (if version >= 4 { 128 } else { 40 })) / 8).clamp(5, 16) }
+    let rights = f.int(d, "P") ?? 0
+    var all = PAD.map { UInt8(it) } + part(owner, 0, 32) + [UInt8((rights >> (8 * i)) & 255) for i in 0..<4]
+    let id = f.many(trailer.get("ID")).first()?.bytes ?? []
+    all.addAll(id)
+    if revision >= 4 && f.get(d, "EncryptMetadata").isFalse { all.addAll([255, 255, 255, 255]) }
+    var k = cipher.md5(all)
+    if revision >= 3 { for _ in 0..<50 { k = cipher.md5(k[:size]) } }
+    k = k[:size]
+    let pad = PAD.map { UInt8(it) }
+    if revision == 2 {
+        if cipher.rc4(k, pad) != part(user, 0, 32) { return nil }
+    } else {
+        var u = cipher.rc4(k, cipher.md5(pad + id))
+        for i in 1..<20 { u = cipher.rc4(k.map { UInt8(Int(it) ^ i) }, u) }
+        if u != part(user, 0, 16) { return nil }
+    }
+    Key(k, text, stream, itself)
+}
+
+fun unlocked(k: Key, lock: Lock, b: [UInt8], id: Id) -> [UInt8] {
+    let own = {
+        let n = [UInt8(id.number & 255), UInt8((id.number >> 8) & 255), UInt8((id.number >> 16) & 255), UInt8(id.generation & 255), UInt8((id.generation >> 8) & 255)]
+        let salt = if lock == .aes128 { [UInt8(0x73), 0x41, 0x6c, 0x54] } else { [] }
+        cipher.md5(k.bytes + n + salt)[:(k.bytes.count + 5).min(16)]
+    }
+    when lock {
+        .none -> b
+        .rc4 -> cipher.rc4(own(), b)
+        .aes128 -> clear(own(), b)
+        .aes256 -> clear(k.bytes, b)
+    }
+}
+
+/// AES with its first block before the text, and as many bytes after it as the last one says.
+fun clear(key: [UInt8], b: [UInt8]) -> [UInt8] {
+    if b.count < 32 || (key.count != 16 && key.count != 32) { return [] }
+    let out = cipher.aes(key).opened(b[16:], iv: b[:16])
+    let more = Int(out[-1])
+    if more >= 1 && more <= 16 { out[:out.count - more] } else { out }
+}
