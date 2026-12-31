@@ -8,6 +8,8 @@
 - A program that starts an app in development can ask it things: `app dev --lines` and `app preview` tell a port when `SURAES_APP_SECRET` holds a
   secret for that run, and answer there, one JSON object a line, only to who says it. The first questions: `views`, all that is on the screen with its
   box and the line of code that makes it, and `view`, what one was given (`src/appline.sur`). On a Mac so far; a release has nothing of it.
+  `gauges` tells what the app costs: its processor time, its memory, and each frame since the last question with how long building, placing and
+  painting took. Nothing is measured until somebody asks, and ten seconds after the last question it ends by itself.
 - An app on a Mac that waits uses less of the processor: its screen is no longer searched for countdowns at each frame, and while only a caret
   blinks or work in the background is waited for, 20 frames a second are asked for in place of 60. Input brings the full pace back at once.
 - `suraes app doctor` says what apps need on this computer, what is missing, why, and how to get it: Xcode, a system for the simulator, Java, and the
