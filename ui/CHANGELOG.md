@@ -4,6 +4,7 @@
 
 - `FieldRef.writing` lets an input method (Japanese, Chinese, Korean, accents) write on a canvas: it shows what it composes in the text there and its
   choices beside the caret, and has the keys meanwhile.
+- **Fixed:** `announce` ended a program on a Mac that had no window, as a test has none.
 - `DressedField` is a field whose text has looks: paragraphs with sizes, marks, boxes to tick, bars and pictures, and pieces of them in bold, leaning, coloured or as
   code. What they are is up to its owner, who hears of each change (from, to, the new text) and says how it looks from then on, in a `Dress`. The `editor` package
   makes a text editor of it. The caret, selection, keyboard, copying and right-to-left text are those of a `TextArea`; a screen reader gets it as a field with its text.
