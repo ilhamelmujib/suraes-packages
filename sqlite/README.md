@@ -127,7 +127,7 @@ Homebrew's `sqlite`); the method and the other tables are in [bench/RESULTS.md](
 ## Install
 
 ```sh
-suraes add sqlite            # or sqlite@0.5.0
+suraes add sqlite            # or sqlite@0.5.1
 ```
 
 With Suraes 0.3, which cannot add by name yet:
