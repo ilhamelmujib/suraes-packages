@@ -4,7 +4,7 @@ Header fields that make browsers protect the people who use your site: only scri
 your pages in a hidden frame, and all goes over TLS.
 
 ```sh
-suraes add secure               # writes secure = "0.1" in suraes.toml
+suraes add secure               # or secure@0.1.0
 ```
 
 ```suraes

@@ -1,7 +1,7 @@
 # pubsub
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/pubsub-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/pubsub-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
@@ -9,7 +9,7 @@
 **A message is yours for as long as you work on it:** Google Cloud Pub/Sub with your own structs, sending that groups by itself, order by key, and a stop that loses nothing.
 
 ```sh
-suraes add pubsub           # or pubsub@0.1.0
+suraes add pubsub           # or pubsub@0.1.1
 ```
 
 Needs Suraes 0.7.

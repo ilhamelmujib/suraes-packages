@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `links`: the links in a text.
 - `card`, `read`: title, words, picture and icon of a page.

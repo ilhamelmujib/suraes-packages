@@ -1,7 +1,7 @@
 # temporal
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/temporal-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/temporal-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
@@ -9,7 +9,7 @@
 **A function that comes to its end, whatever happens to the program that runs it:** Temporal workflows and activities as plain functions with your own structs. And you may change the program while workflows run: steps are found by their names, not by their order.
 
 ```sh
-suraes add temporal         # or temporal@0.1.0
+suraes add temporal         # or temporal@0.1.1
 ```
 
 Needs Suraes 0.7, and a Temporal server: `temporal server start-dev` on your own computer (checked with 1.33).

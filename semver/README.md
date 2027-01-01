@@ -3,7 +3,7 @@
 Versions such as `1.4.2`: which one is newer, which ones a range allows, and what the next one is called.
 
 ```sh
-suraes add semver               # writes semver = "0.1" in suraes.toml
+suraes add semver               # or semver@0.1.0
 ```
 
 ```suraes

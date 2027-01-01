@@ -3,7 +3,7 @@
 Reads what a sound file says about itself: title, artist, album, cover and how long it is. For MP3, M4A, FLAC, Ogg Vorbis and Opus.
 
 ```sh
-suraes add tags            # writes tags = "0.1" in suraes.toml
+suraes add tags            # or tags@0.1.0
 ```
 
 ```suraes

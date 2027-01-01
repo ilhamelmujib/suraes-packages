@@ -1,7 +1,7 @@
 # session
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/session-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/session-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="stores" src="https://img.shields.io/badge/stores-memory%20%C2%B7%20Redis%20%C2%B7%20PostgreSQL-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -11,7 +11,7 @@
 sends refused. In memory, Redis or PostgreSQL.
 
 ```sh
-suraes add session         # or session@0.1.0
+suraes add session         # or session@0.1.1
 ```
 
 Needs Suraes 0.7. Whether the password is right is the work of [auth](../auth), [passkeys](../passkeys) or [oauth](../oauth); this package begins after that.

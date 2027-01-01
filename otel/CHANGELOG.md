@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - Spans of many threads at once no longer hold each other up: an ended span waits in the queue of its
   thread group as it is, and the task of the processor makes the data to export. A sampled span

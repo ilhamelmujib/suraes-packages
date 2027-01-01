@@ -1,7 +1,7 @@
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=79">
-  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=79" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-dark.svg?v=80">
+  <img alt="Suraes packages" src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/banner-root-light.svg?v=80" width="100%">
 </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  The ninety-three official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
+  The 168 official packages of <a href="https://github.com/ilhamelmujib/suraes">Suraes</a>: databases, messaging, storage,<br>
   the web, AI and apps, written in Suraes with no C library and no OpenSSL,<br>
   most of them measured against the best libraries of C, Go and Rust.
 </p>
@@ -31,7 +31,7 @@
       <b>Up to 1.9× faster than libpq</b>, and faster than the clients of C, Rust, Go,
       JavaScript and Python in every workload on Linux.
       <br><br>
-      <code>v0.6.0</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
+      <code>v0.6.1</code> · <a href="postgres/#benchmarks">benchmarks</a> · <a href="postgres/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.mysql.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mysql.svg?v=4" width="48" align="left" alt=""></a>
@@ -55,7 +55,7 @@
       <b>At least 1.3× faster than the clients of C, Rust and Go</b>, in every
       workload on Linux.
       <br><br>
-      <code>v0.4.0</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
+      <code>v0.4.1</code> · <a href="redis/#benchmarks">benchmarks</a> · <a href="redis/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://sqlite.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sqlite.svg?v=3" width="48" align="left" alt=""></a>
@@ -80,7 +80,7 @@
       <b>More calls a second than the official SDKs of Rust, Go, TypeScript and Python</b>
       in every workload measured on macOS.
       <br><br>
-      <code>v0.3.2</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
+      <code>v0.3.3</code> · <a href="mcp/#benchmarks">benchmarks</a> · <a href="mcp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-web.svg?v=4" width="48" align="left" alt="">
@@ -91,7 +91,7 @@
       <b>Level with actix-web and axum in requests a second</b>, with half the idle memory of
       actix-web and a 0.47 MB binary.
       <br><br>
-      <code>v0.6.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
+      <code>v0.7.0</code> · <a href="web/#benchmarks">benchmarks</a> · <a href="web/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@
       <br><br>
       Benchmarks and the Autobahn test suite are still to come.
       <br><br>
-      <code>v0.5.0</code> · <a href="websocket/CHANGELOG.md">changes</a>
+      <code>v0.5.1</code> · <a href="websocket/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.mongodb.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mongodb.svg?v=5" width="48" align="left" alt=""></a>
@@ -129,7 +129,7 @@
       <b>Passes all 402 cases of the yaml-test-suite</b>, and stops alias bombs and deep nesting
       at set limits.
       <br><br>
-      <code>v0.1.0</code> · <a href="yaml/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="yaml/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://nats.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nats.svg?v=6" width="48" align="left" alt=""></a>
@@ -138,7 +138,7 @@
       <br><br>
       <b>Faster than nats.go, async-nats and nats-py</b> at publishing and at request/reply; slower to connect.
       <br><br>
-      <code>v0.3.1</code> · <a href="nats/#benchmarks">benchmarks</a> · <a href="nats/CHANGELOG.md">changes</a>
+      <code>v0.3.2</code> · <a href="nats/#benchmarks">benchmarks</a> · <a href="nats/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -149,7 +149,7 @@
       <br><br>
       <b>QoS 0, 1 and 2</b>, sessions that resume, and a client that reconnects by itself.
       <br><br>
-      <code>v0.2.3</code> · <a href="mqtt/CHANGELOG.md">changes</a>
+      <code>v0.2.4</code> · <a href="mqtt/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.rabbitmq.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-amqp.svg?v=6" width="48" align="left" alt=""></a>
@@ -158,7 +158,7 @@
       <br><br>
       <b>The highest rate in every throughput row</b> against amqp091-go, amqprs, lapin, pika and amqplib; amqprs and amqplib use less CPU when consuming.
       <br><br>
-      <code>v0.2.0</code> · <a href="amqp/#benchmarks">benchmarks</a> · <a href="amqp/CHANGELOG.md">changes</a>
+      <code>v0.2.1</code> · <a href="amqp/#benchmarks">benchmarks</a> · <a href="amqp/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -169,7 +169,7 @@
       <br><br>
       <b>Servers level with tonic and ahead of grpc-go</b>; the unary client faster than both, server streams slower than tonic.
       <br><br>
-      <code>v0.2.2</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="grpc/#benchmarks">benchmarks</a> · <a href="grpc/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://aws.amazon.com/s3/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-s3.svg?v=6" width="48" align="left" alt=""></a>
@@ -178,7 +178,7 @@
       <br><br>
       <b>1.7× the 4 KB GETs a second</b> of the fastest other SDK (Go, Rust); the Rust SDK downloads a large file to disk faster.
       <br><br>
-      <code>v0.2.3</code> · <a href="s3/#benchmarks">benchmarks</a> · <a href="s3/CHANGELOG.md">changes</a>
+      <code>v0.2.4</code> · <a href="s3/#benchmarks">benchmarks</a> · <a href="s3/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -189,7 +189,7 @@
       <br><br>
       <b>About twice the messages a second</b> of lettre, net/smtp, go-mail, nodemailer and smtplib; behind lettre at encoding an attachment.
       <br><br>
-      <code>v0.2.3</code> · <a href="smtp/#benchmarks">benchmarks</a> · <a href="smtp/CHANGELOG.md">changes</a>
+      <code>v0.2.4</code> · <a href="smtp/#benchmarks">benchmarks</a> · <a href="smtp/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-jwt.svg?v=5" width="48" align="left" alt="">
@@ -198,7 +198,7 @@
       <br><br>
       <b>HS256 signing and RS256 verification at Go’s level</b>, behind Rust; RSA and ECDSA signing slower than the other libraries.
       <br><br>
-      <code>v0.2.0</code> · <a href="jwt/#benchmarks">benchmarks</a> · <a href="jwt/CHANGELOG.md">changes</a>
+      <code>v0.2.1</code> · <a href="jwt/#benchmarks">benchmarks</a> · <a href="jwt/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -218,7 +218,7 @@
       <br><br>
       <b>Chat, streaming, tool calls, structured output and embeddings</b> for OpenAI’s API and the servers that speak it.
       <br><br>
-      <code>v0.2.4</code> · <a href="openai/CHANGELOG.md">changes</a>
+      <code>v0.2.5</code> · <a href="openai/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -229,7 +229,7 @@
       <br><br>
       <b>A 61-file snapshot in 14 ms</b> from a local Hub (Python 193 ms, Rust 31–39 ms); on huggingface.co level with Python or about 14% behind.
       <br><br>
-      <code>v0.2.3</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
+      <code>v0.2.4</code> · <a href="hf/#benchmarks">benchmarks</a> · <a href="hf/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://kafka.apache.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-kafka.svg?v=6" width="48" align="left" alt=""></a>
@@ -238,7 +238,7 @@
       <br><br>
       <b>Faster than franz-go and librdkafka at producing small records</b>, with lower latency and 6 MB of memory against 43–158 MB; franz-go consumes 1.2–1.7× faster.
       <br><br>
-      <code>v0.3.1</code> · <a href="kafka/#benchmarks">benchmarks</a> · <a href="kafka/CHANGELOG.md">changes</a>
+      <code>v0.3.2</code> · <a href="kafka/#benchmarks">benchmarks</a> · <a href="kafka/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -258,7 +258,7 @@
       <br><br>
       <b>Faster than the Go SDK</b> at an unsampled span (3×), counters, histograms and OTLP export, and level with the Rust SDK at an unsampled span; the Rust SDK is faster at everything else.
       <br><br>
-      <code>v0.1.1</code> · <a href="otel/#benchmarks">benchmarks</a> · <a href="otel/CHANGELOG.md">changes</a>
+      <code>v0.1.2</code> · <a href="otel/#benchmarks">benchmarks</a> · <a href="otel/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -269,7 +269,7 @@
       <br><br>
       <b>Faster than ch-go at round trips and at two of four scans</b>, with 30–40% of its memory on every scan; ch-go inserts 3–27% faster, and klickhouse answers <code>SELECT 1</code> 6% faster.
       <br><br>
-      <code>v0.2.1</code> · <a href="clickhouse/#benchmarks">benchmarks</a> · <a href="clickhouse/CHANGELOG.md">changes</a>
+      <code>v0.2.2</code> · <a href="clickhouse/#benchmarks">benchmarks</a> · <a href="clickhouse/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.anthropic.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-anthropic.svg?v=5" width="48" align="left" alt=""></a>
@@ -278,7 +278,7 @@
       <br><br>
       <b>Faster than every official SDK at single requests and the first token</b>, with 6 MB of memory; the Rust SDK parses streams and batch results 2.5–2.7× faster.
       <br><br>
-      <code>v0.1.1</code> · <a href="anthropic/#benchmarks">benchmarks</a> · <a href="anthropic/CHANGELOG.md">changes</a>
+      <code>v0.1.2</code> · <a href="anthropic/#benchmarks">benchmarks</a> · <a href="anthropic/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -309,7 +309,7 @@
       <br><br>
       <b>Hit ratio level with quick_cache's, above otter's and moka's</b>; ahead of quick_cache from 8 tasks and of otter in one task and on writes, behind quick_cache in one task and otter's lock-free reads from 8.
       <br><br>
-      <code>v0.1.1</code> · <a href="cache/#benchmarks">benchmarks</a> · <a href="cache/CHANGELOG.md">changes</a>
+      <code>v0.1.2</code> · <a href="cache/#benchmarks">benchmarks</a> · <a href="cache/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-templates.svg?v=4" width="48" align="left" alt="">
@@ -318,7 +318,7 @@
       <br><br>
       <b>5.5× as fast as templ and up to 27× as fast as html/template</b>, with a tenth of their memory; sailfish and askama are 2–7× faster.
       <br><br>
-      <code>v0.2.0</code> · <a href="templates/#benchmarks">benchmarks</a> · <a href="templates/CHANGELOG.md">changes</a>
+      <code>v0.2.1</code> · <a href="templates/#benchmarks">benchmarks</a> · <a href="templates/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -329,7 +329,7 @@
       <br><br>
       <b>Ahead of goldmark and comrak on docs, inline-heavy text and small documents, with less memory than either</b>; pulldown-cmark is about twice as fast.
       <br><br>
-      <code>v0.2.0</code> · <a href="markdown/#benchmarks">benchmarks</a> · <a href="markdown/CHANGELOG.md">changes</a>
+      <code>v0.3.0</code> · <a href="markdown/#benchmarks">benchmarks</a> · <a href="markdown/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ui.svg?v=4" width="48" align="left" alt="">
@@ -338,7 +338,7 @@
       <br><br>
       <b>Less memory than Compose, Flutter and React Native on Android, and a faster cold start than SwiftUI, CMP and React Native on iOS</b> (simulator and emulator runs); Android scrolling is still behind Compose and Flutter.
       <br><br>
-      <code>v0.1.0</code> · <a href="ui/#performance">benchmarks</a> · <a href="ui/CHANGELOG.md">changes</a>
+      <code>v0.2.0</code> · <a href="ui/#performance">benchmarks</a> · <a href="ui/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -349,7 +349,7 @@
       <br><br>
       <b>Within about 2% of the sizes of <code>zstd</code> at the same level, and 2–3× as fast as ruzstd in both directions</b> (an early run); libzstd and klauspost/compress are faster: it compresses at 53–75% and decompresses at 69–84% of libzstd's speed.
       <br><br>
-      <code>v0.2.0</code> · <a href="zstd/#benchmarks">benchmarks</a> · <a href="zstd/CHANGELOG.md">changes</a>
+      <code>v0.2.1</code> · <a href="zstd/#benchmarks">benchmarks</a> · <a href="zstd/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-push.svg?v=4" width="48" align="left" alt="">
@@ -358,7 +358,7 @@
       <br><br>
       <b>Errors that say what to do</b>: delete the token, send again after so many seconds, or look at the settings. Checked against servers of our own and, up to the key, the real ones; not yet with an account.
       <br><br>
-      <code>v0.1.0</code> · <a href="push/#readme">guide</a> · <a href="push/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="push/#readme">guide</a> · <a href="push/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -369,7 +369,7 @@
       <br><br>
       <b>No window whose edge lets twice as much through, bounded memory, and callers held back also while Redis is away</b>. Its speed has not been measured against others yet.
       <br><br>
-      <code>v0.1.0</code> · <a href="ratelimit/#readme">guide</a> · <a href="ratelimit/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="ratelimit/#readme">guide</a> · <a href="ratelimit/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-live.svg?v=4" width="48" align="left" alt="">
@@ -378,7 +378,7 @@
       <br><br>
       <b>No gap an app does not learn of</b>: a socket that does not keep up, and all of them after Redis was away, are closed so that the app reads again. Its speed has not been measured against others yet.
       <br><br>
-      <code>v0.1.1</code> · <a href="live/#readme">guide</a> · <a href="live/CHANGELOG.md">changes</a>
+      <code>v0.1.2</code> · <a href="live/#readme">guide</a> · <a href="live/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -398,7 +398,7 @@
       <br><br>
       <b>A holder that lost its lease knows it before the next can have it</b>, also when the store is away, and a token that rises with every holder guards what must not be written twice. Its speed has not been measured against others yet.
       <br><br>
-      <code>v0.1.0</code> · <a href="lease/#readme">guide</a> · <a href="lease/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="lease/#readme">guide</a> · <a href="lease/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -409,7 +409,7 @@
       <br><br>
       <b>Checked with the test vectors of the standard</b>, and in Chromium from signing up to a key that was copied. It has not been tried with a real phone or security key yet.
       <br><br>
-      <code>v0.1.0</code> · <a href="passkeys/#readme">guide</a> · <a href="passkeys/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="passkeys/#readme">guide</a> · <a href="passkeys/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-webhooks.svg?v=2" width="48" align="left" alt="">
@@ -458,7 +458,7 @@
       <br><br>
       <b>An ended session is over with the next request</b>, on every server. What another site makes a browser send is refused.
       <br><br>
-      <code>v0.1.0</code> · <a href="session/#readme">guide</a> · <a href="session/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="session/#readme">guide</a> · <a href="session/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -536,7 +536,7 @@
       <h3><a href="gemini/">gemini</a></h3>
       Google's Gemini models: questions with pictures and documents, conversations, answers as your structs, functions as tools, streams, pictures, speech and embeddings.
       <br><br>
-      <code>v0.1.0</code> · <a href="gemini/#readme">guide</a> · <a href="gemini/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="gemini/#readme">guide</a> · <a href="gemini/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -545,7 +545,7 @@
       <h3><a href="discord/">discord</a></h3>
       Apps for Discord: slash commands, buttons, menus and forms, messages with embeds and files, and events over a connection that goes on where it broke.
       <br><br>
-      <code>v0.1.0</code> · <a href="discord/#readme">guide</a> · <a href="discord/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="discord/#readme">guide</a> · <a href="discord/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://neo4j.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-neo4j.svg?v=2" width="48" align="left" alt=""></a>
@@ -593,7 +593,7 @@
       <h3><a href="ollama/">ollama</a></h3>
       Ollama: language models on your own computer, with answers as your own structs, your functions as tools, and an error instead of a conversation cut short.
       <br><br>
-      <code>v0.1.0</code> · <a href="ollama/#readme">guide</a> · <a href="ollama/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="ollama/#readme">guide</a> · <a href="ollama/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.influxdata.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-influxdb.svg?v=3" width="48" align="left" alt=""></a>
@@ -635,7 +635,7 @@
       Cloud Firestore of Firebase: documents as your own structs, transactions, and changes as they happen.<br>
       Tested against Google's emulator. A lost connection goes on where it was, and tells nothing twice.
       <br><br>
-      <code>v0.1.0</code> · <a href="firestore/#readme">guide</a> · <a href="firestore/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="firestore/#readme">guide</a> · <a href="firestore/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -681,7 +681,7 @@
       A message stays yours for as long as you work on it, and a stop finishes what was begun. Tested against Google's own
       emulator; not yet with a real Google project.
       <br><br>
-      <code>v0.1.0</code> · <a href="pubsub/#readme">guide</a> · <a href="pubsub/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="pubsub/#readme">guide</a> · <a href="pubsub/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -694,7 +694,7 @@
       <b>etcd itself refuses the write of one who lost the lock</b>, and a watch misses no change. Tried while servers were
       killed and frozen.
       <br><br>
-      <code>v0.1.0</code> · <a href="etcd/#readme">guide</a> · <a href="etcd/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="etcd/#readme">guide</a> · <a href="etcd/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://supabase.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-supabase.svg?v=3" width="48" align="left" alt=""></a>
@@ -727,7 +727,7 @@
       <b>The program may change while workflows run</b>: steps are found by their names, not by their order. Tested against
       the server that Temporal gives for development; not yet with Temporal Cloud.
       <br><br>
-      <code>v0.1.0</code> · <a href="temporal/#readme">guide</a> · <a href="temporal/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="temporal/#readme">guide</a> · <a href="temporal/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -739,7 +739,7 @@
       <b>An upload goes on where it was, also after the program was killed</b>, and checksums are compared on both ways. Tested
       against Google's own test server; of the real service only reading.
       <br><br>
-      <code>v0.1.0</code> · <a href="gcs/#readme">guide</a> · <a href="gcs/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="gcs/#readme">guide</a> · <a href="gcs/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://prometheus.io/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-prometheus.svg?v=2" width="48" align="left" alt=""></a>
@@ -749,7 +749,7 @@
       <b>A label with a million values does no harm</b>: what is too much is counted together. <code>/metrics</code> is written
       six times as fast as by the official library for Go.
       <br><br>
-      <code>v0.1.0</code> · <a href="prometheus/#readme">guide</a> · <a href="prometheus/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="prometheus/#readme">guide</a> · <a href="prometheus/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -761,7 +761,7 @@
       <b>An error says what stood in the way</b>: a click waits until a person could make it. No browser stays behind,
       even when your program is killed.
       <br><br>
-      <code>v0.1.0</code> · <a href="chrome/#readme">guide</a> · <a href="chrome/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="chrome/#readme">guide</a> · <a href="chrome/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.openssh.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ssh.svg?v=1" width="48" align="left" alt=""></a>
@@ -825,7 +825,7 @@
       <b>Texts go to Markdown and back without losing a word.</b> Tested with 481 real texts, and reading with a real public Jira;
       writing at a real one was not tried.
       <br><br>
-      <code>v0.1.0</code> · <a href="jira/#readme">guide</a> · <a href="jira/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="jira/#readme">guide</a> · <a href="jira/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.shopify.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-shopify.svg?v=1" width="48" align="left" alt=""></a>
@@ -847,7 +847,7 @@
       <b>What you do not touch stays as it was, also what Markdown cannot say.</b> Tested with a real WordPress 7.2, whose own editor
       found all 652 examples of the CommonMark specification in order.
       <br><br>
-      <code>v0.1.0</code> · <a href="wordpress/#readme">guide</a> · <a href="wordpress/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="wordpress/#readme">guide</a> · <a href="wordpress/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.cloudflare.com/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cloudflare.svg?v=2" width="48" align="left" alt=""></a>
@@ -869,7 +869,7 @@
       <b>A broken connection never does anything twice.</b> Tested with the real server, cut before and after each step;
       SurrealDB Cloud was not tried.
       <br><br>
-      <code>v0.1.0</code> · <a href="surrealdb/#readme">guide</a> · <a href="surrealdb/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="surrealdb/#readme">guide</a> · <a href="surrealdb/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <a href="https://www.keycloak.org/"><img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-keycloak.svg?v=2" width="48" align="left" alt=""></a>
@@ -901,7 +901,7 @@
       <b>What a broken connection interrupts is neither lost nor done twice.</b> Tested with the real Pulsar 5, killed in the
       middle of the work; a cluster of several brokers was not tried.
       <br><br>
-      <code>v0.1.0</code> · <a href="pulsar/#readme">guide</a> · <a href="pulsar/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="pulsar/#readme">guide</a> · <a href="pulsar/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -957,7 +957,7 @@
       <b>All 3,890 page tests that browsers are tested with pass.</b> Selectors as fast as those of lexbor, a C library;
       <code>clean</code> held against 375 known attacks, but nobody else has reviewed it yet.
       <br><br>
-      <code>v0.1.0</code> · <a href="html/#readme">guide</a> · <a href="html/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="html/#readme">guide</a> · <a href="html/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ldap.svg?v=1" width="48" align="left" alt="">
@@ -982,7 +982,605 @@
       <br><br>
       <code>v0.1.0</code> · <a href="saml/#readme">guide</a> · <a href="saml/CHANGELOG.md">changes</a>
     </td>
-    <td width="50%" valign="top"></td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-api.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="api/">api</a></h3>
+      A typed client for a JSON API, as Retrofit is for Kotlin: one line for each thing the server does, with tokens that renew and requests that are tried again.
+      <br><br>
+      <code>v0.1.0</code> · <a href="api/#readme">guide</a> · <a href="api/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-openapi.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="openapi/">openapi</a></h3>
+      The description of your API out of its routes, as FastAPI makes it, with a page to try them and bad requests refused.
+      <br><br>
+      <code>v0.1.0</code> · <a href="openapi/#readme">guide</a> · <a href="openapi/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-remote.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="remote/">remote</a></h3>
+      Lists that come from a server page after page: loading, there, failed, and old but still shown. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="remote/#readme">guide</a> · <a href="remote/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-validate.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="validate/">validate</a></h3>
+      Rules for what people type, written once: the form shows what is wrong under each field, and the server refuses the same.
+      <br><br>
+      <code>v0.1.0</code> · <a href="validate/#readme">guide</a> · <a href="validate/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-form.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="form/">form</a></h3>
+      What a person fills in and sends, as one value: what is typed, what is wrong with it, and whether it is on its way.
+      <br><br>
+      <code>v0.1.0</code> · <a href="form/#readme">guide</a> · <a href="form/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sql.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="sql/">sql</a></h3>
+      SQL files that become typed functions, checked against your database before the program runs, as with sqlc and Room.
+      <br><br>
+      <code>v0.1.0</code> · <a href="sql/#readme">guide</a> · <a href="sql/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-config.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="config/">config</a></h3>
+      The settings of a program, from the environment into a struct of yours. All that is missing or wrong is named at once.
+      <br><br>
+      <code>v0.1.0</code> · <a href="config/#readme">guide</a> · <a href="config/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-files.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="files/">files</a></h3>
+      Files under a key: in a folder, in a bucket of S3 or in memory. The address says which, and the program stays the same.
+      <br><br>
+      <code>v0.1.0</code> · <a href="files/#readme">guide</a> · <a href="files/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-upload.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="upload/">upload</a></h3>
+      Files that people send to your server: checked by what is in them, and large ones go on where the line broke.
+      <br><br>
+      <code>v0.1.0</code> · <a href="upload/#readme">guide</a> · <a href="upload/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-mail.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="mail/">mail</a></h3>
+      Mails that look right: say what is in one, and it becomes HTML that mail programs show, and plain text. See them in a browser while you work.
+      <br><br>
+      <code>v0.1.0</code> · <a href="mail/#readme">guide</a> · <a href="mail/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-local.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="local/">local</a></h3>
+      An app that works without a network: what the server sent is kept on the device, and what people do is sent when the line is back.
+      <br><br>
+      <code>v0.1.0</code> · <a href="local/#readme">guide</a> · <a href="local/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-llm.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="llm/">llm</a></h3>
+      One way to ask a language model, whoever made it: answers as your structs, your functions as tools, and another model when one is down.
+      <br><br>
+      <code>v0.1.0</code> · <a href="llm/#readme">guide</a> · <a href="llm/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-rag.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="rag/">rag</a></h3>
+      Answers questions from your own texts, with their sources, and says so when the answer is not in them.
+      <br><br>
+      <code>v0.1.0</code> · <a href="rag/#readme">guide</a> · <a href="rag/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-agent.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="agent/">agent</a></h3>
+      An assistant that uses your functions: with limits, and a person who is asked before something that matters.
+      <br><br>
+      <code>v0.1.0</code> · <a href="agent/#readme">guide</a> · <a href="agent/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-evals.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="evals/">evals</a></h3>
+      Tests for what a language model answers, and a build that fails when it gets worse.
+      <br><br>
+      <code>v0.1.0</code> · <a href="evals/#readme">guide</a> · <a href="evals/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-tokens.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="tokens/">tokens</a></h3>
+      How many tokens a text is, counted as the model counts them, and a text cut so that it fits.
+      <br><br>
+      <code>v0.1.0</code> · <a href="tokens/#readme">guide</a> · <a href="tokens/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-search.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="search/">search</a></h3>
+      Search in your own notes, products or articles without a server. It knows endings, beginnings of words and typing mistakes.
+      <br><br>
+      <code>v0.1.0</code> · <a href="search/#readme">guide</a> · <a href="search/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-merge.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="merge/">merge</a></h3>
+      Texts, lists and maps that several people change at the same time, also without a connection. Reads and writes what Yjs does.
+      <br><br>
+      <code>v0.1.0</code> · <a href="merge/#readme">guide</a> · <a href="merge/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-protobuf.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="protobuf/">protobuf</a></h3>
+      Protocol Buffers: <code>.proto</code> files become structs that go to bytes, to JSON and back.
+      <br><br>
+      <code>v0.1.0</code> · <a href="protobuf/#readme">guide</a> · <a href="protobuf/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-cbor.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="cbor/">cbor</a></h3>
+      CBOR (RFC 8949): what JSON holds and more, in bytes. Your structs both ways, and the fixed form that is signed.
+      <br><br>
+      <code>v0.1.0</code> · <a href="cbor/#readme">guide</a> · <a href="cbor/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-toml.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="toml/">toml</a></h3>
+      Reads TOML into your structs, writes them, and changes one value in a file while its notes and its order stay.
+      <br><br>
+      <code>v0.1.0</code> · <a href="toml/#readme">guide</a> · <a href="toml/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-schema.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="schema/">schema</a></h3>
+      Whether a JSON document is as its JSON Schema says, and what is wrong where.
+      <br><br>
+      <code>v0.1.0</code> · <a href="schema/#readme">guide</a> · <a href="schema/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-feed.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="feed/">feed</a></h3>
+      Reads and writes feeds: RSS, Atom, JSON Feed and podcasts, all as one struct.
+      <br><br>
+      <code>v0.1.0</code> · <a href="feed/#readme">guide</a> · <a href="feed/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-sitemap.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="sitemap/">sitemap</a></h3>
+      Helps a site to be found: the list of its pages, <code>robots.txt</code>, and what each page says to search engines and chats.
+      <br><br>
+      <code>v0.1.0</code> · <a href="sitemap/#readme">guide</a> · <a href="sitemap/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-unfurl.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="unfurl/">unfurl</a></h3>
+      The card of a link, as chats show it: title, words and picture. Made for a server that opens links which strangers send.
+      <br><br>
+      <code>v0.1.0</code> · <a href="unfurl/#readme">guide</a> · <a href="unfurl/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-slug.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="slug/">slug</a></h3>
+      Addresses out of titles, in whatever script they are written: <code>/ten-ideas-for-a-rainy-day</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="slug/#readme">guide</a> · <a href="slug/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-ids.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="ids/">ids</a></h3>
+      Names for things in addresses and databases: short random ones, ones in the order of time, and numbers that do not show.
+      <br><br>
+      <code>v0.1.0</code> · <a href="ids/#readme">guide</a> · <a href="ids/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-semver.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="semver/">semver</a></h3>
+      Versions such as <code>1.4.2</code>: which one is newer, which ones a range allows, and what the next one is called.
+      <br><br>
+      <code>v0.1.0</code> · <a href="semver/#readme">guide</a> · <a href="semver/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-texts.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="texts/">texts</a></h3>
+      What a server says, in the language of whoever reads it: pages, mails, errors, with plurals, dates and money as each writes them.
+      <br><br>
+      <code>v0.1.0</code> · <a href="texts/#readme">guide</a> · <a href="texts/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-money.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="money/">money</a></h3>
+      Amounts of money: exact, with their currency, split without losing a cent.
+      <br><br>
+      <code>v0.1.0</code> · <a href="money/#readme">guide</a> · <a href="money/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-countries.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="countries/">countries</a></h3>
+      The countries of the world for a form: codes, names in 26 languages, currencies and calling codes.
+      <br><br>
+      <code>v0.1.0</code> · <a href="countries/#readme">guide</a> · <a href="countries/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-phone.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="phone/">phone</a></h3>
+      Telephone numbers of all countries: read as people type them, checked, kept in one form, and shown as people know them.
+      <br><br>
+      <code>v0.1.0</code> · <a href="phone/#readme">guide</a> · <a href="phone/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-geo.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="geo/">geo</a></h3>
+      How far, how large, inside or not, and what is nearest: sums with places on the earth, and GeoJSON.
+      <br><br>
+      <code>v0.1.0</code> · <a href="geo/#readme">guide</a> · <a href="geo/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-intake.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="intake/">intake</a></h3>
+      Takes in the CSV or Excel list a person brings, with their own column names, and gives rows that are right and a list of what is wrong.
+      <br><br>
+      <code>v0.1.0</code> · <a href="intake/#readme">guide</a> · <a href="intake/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-access.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="access/">access</a></h3>
+      Who may do what, said in one place: the server asks it, the app shows its buttons by it, and a query gives only the rows for that person.
+      <br><br>
+      <code>v0.1.0</code> · <a href="access/#readme">guide</a> · <a href="access/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-audit.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="audit/">audit</a></h3>
+      Who changed what, and when: a log in PostgreSQL, written with the change itself, that shows when somebody altered it.
+      <br><br>
+      <code>v0.1.0</code> · <a href="audit/#readme">guide</a> · <a href="audit/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-tenant.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="tenant/">tenant</a></h3>
+      Many customers in one database, and none sees the rows of another, also when a query forgets to ask for its own.
+      <br><br>
+      <code>v0.1.0</code> · <a href="tenant/#readme">guide</a> · <a href="tenant/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-once.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="once/">once</a></h3>
+      A phone sends an order, the answer gets lost, and it sends it again. With this, the order is placed once.
+      <br><br>
+      <code>v0.1.0</code> · <a href="once/#readme">guide</a> · <a href="once/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-notify.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="notify/">notify</a></h3>
+      Something happened, and people should hear of it: in the app, by mail, on their phone, each as they like it.
+      <br><br>
+      <code>v0.1.0</code> · <a href="notify/#readme">guide</a> · <a href="notify/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-flags.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="flags/">flags</a></h3>
+      A new thing for a few people first, then for more, and off again at once when it goes wrong: without a release.
+      <br><br>
+      <code>v0.1.0</code> · <a href="flags/#readme">guide</a> · <a href="flags/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-health.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="health/">health</a></h3>
+      What the host of a server asks it: are you alive, can you work, and please stop. A new version then goes out without a lost request.
+      <br><br>
+      <code>v0.1.0</code> · <a href="health/#readme">guide</a> · <a href="health/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-secure.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="secure/">secure</a></h3>
+      Header fields that make browsers protect the people who use your site: only your scripts run, and nobody shows it inside theirs.
+      <br><br>
+      <code>v0.1.0</code> · <a href="secure/#readme">guide</a> · <a href="secure/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-human.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="human/">human</a></h3>
+      Keeps robots from sending your forms, without pictures to click and without asking another company.
+      <br><br>
+      <code>v0.1.0</code> · <a href="human/#readme">guide</a> · <a href="human/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-seal.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="seal/">seal</a></h3>
+      Texts, files and columns of a table that only the right people can read, with keys that can be changed.
+      <br><br>
+      <code>v0.1.0</code> · <a href="seal/#readme">guide</a> · <a href="seal/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-strength.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="strength/">strength</a></h3>
+      How long a password holds against somebody who guesses, why, and what would make it better.
+      <br><br>
+      <code>v0.1.0</code> · <a href="strength/#readme">guide</a> · <a href="strength/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-retry.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="retry/">retry</a></h3>
+      What failed is tried again: after pauses that grow, within a time, and not at all while a service is down.
+      <br><br>
+      <code>v0.1.0</code> · <a href="retry/#readme">guide</a> · <a href="retry/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-parallel.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="parallel/">parallel</a></h3>
+      Work that waits for others, such as downloads: several at a time and not more, the urgent one first, none twice.
+      <br><br>
+      <code>v0.1.0</code> · <a href="parallel/#readme">guide</a> · <a href="parallel/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pretend.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="pretend/">pretend</a></h3>
+      A pretend HTTP server for tests. It answers as your test says, also slowly, wrongly or not at all.
+      <br><br>
+      <code>v0.1.0</code> · <a href="pretend/#readme">guide</a> · <a href="pretend/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-fake.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="fake/">fake</a></h3>
+      Made-up people, places, texts, times and pictures for tests and demos. The same seed always gives the same things.
+      <br><br>
+      <code>v0.1.0</code> · <a href="fake/#readme">guide</a> · <a href="fake/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-property.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="property/">property</a></h3>
+      Tests with values nobody thought of: you say what has to hold for all of them, and get the simplest one for which it does not.
+      <br><br>
+      <code>v0.1.0</code> · <a href="property/#readme">guide</a> · <a href="property/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pressure.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="pressure/">pressure</a></h3>
+      Many people using your server at once: how long it takes them, and what goes wrong.
+      <br><br>
+      <code>v0.1.0</code> · <a href="pressure/#readme">guide</a> · <a href="pressure/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-terminal.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="terminal/">terminal</a></h3>
+      For programs that people use in a terminal: colours, questions, tables, and a sign that work goes on. Quiet when nobody looks.
+      <br><br>
+      <code>v0.1.0</code> · <a href="terminal/#readme">guide</a> · <a href="terminal/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-updates.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="updates/">updates</a></h3>
+      New versions for a program on a computer: found, checked, put in place, and the version before is back when the new one does not start.
+      <br><br>
+      <code>v0.1.0</code> · <a href="updates/#readme">guide</a> · <a href="updates/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-discover.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="discover/">discover</a></h3>
+      Programs in the same network find each other, with no address typed in. It speaks what others call Bonjour or mDNS.
+      <br><br>
+      <code>v0.1.0</code> · <a href="discover/#readme">guide</a> · <a href="discover/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-diff.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="diff/">diff</a></h3>
+      What changed between two texts, lists or values; patches; and two changed copies made into one.
+      <br><br>
+      <code>v0.1.0</code> · <a href="diff/#readme">guide</a> · <a href="diff/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-undo.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="undo/">undo</a></h3>
+      Steps back and forward for any value: a document, a drawing, a form. It knows which changes belong together.
+      <br><br>
+      <code>v0.1.0</code> · <a href="undo/#readme">guide</a> · <a href="undo/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-highlight.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="highlight/">highlight</a></h3>
+      Colours code for a web page, an e-mail or a PDF, on the server. No script goes to the reader.
+      <br><br>
+      <code>v0.1.0</code> · <a href="highlight/#readme">guide</a> · <a href="highlight/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-math.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="math/">math</a></h3>
+      Formulas written in LaTeX: a view for apps, SVG pictures and MathML for pages, and plain text.
+      <br><br>
+      <code>v0.1.0</code> · <a href="math/#readme">guide</a> · <a href="math/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-chart.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="chart/">chart</a></h3>
+      Charts as pictures without a screen or a browser: for a mail, a PDF, a report or a page made on a server.
+      <br><br>
+      <code>v0.1.0</code> · <a href="chart/#readme">guide</a> · <a href="chart/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-diagram.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="diagram/">diagram</a></h3>
+      Drawings out of a few lines of text: flow charts, sequence and class drawings, placed by themselves.
+      <br><br>
+      <code>v0.1.0</code> · <a href="diagram/#readme">guide</a> · <a href="diagram/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-nodes.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="nodes/">nodes</a></h3>
+      Boxes with lines between them, to move and to join: for workflows, mind maps or drawings of a database. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="nodes/#readme">guide</a> · <a href="nodes/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-grid.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="grid/">grid</a></h3>
+      A table that people work in: thousands of rows, columns they order, move and widen, cells they change. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="grid/#readme">guide</a> · <a href="grid/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-editor.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="editor/">editor</a></h3>
+      A field for notes, posts and comments, where the text looks as it will be read. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="editor/#readme">guide</a> · <a href="editor/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-emoji.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="emoji/">emoji</a></h3>
+      A picker of emoji with a search in the language of the app, those used last, and the tone of the skin. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="emoji/#readme">guide</a> · <a href="emoji/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-maps.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="maps/">maps</a></h3>
+      A map drawn by the app itself: pins, routes, areas and where I am, without a map library of the phone. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="maps/#readme">guide</a> · <a href="maps/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-crop.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="crop/">crop</a></h3>
+      Lets people choose which part of a picture is kept: a round face, a wide picture, a photo of a receipt. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="crop/#readme">guide</a> · <a href="crop/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-signature.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="signature/">signature</a></h3>
+      A place to sign with a finger, a pen or the mouse, and the signature as SVG or PNG. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="signature/#readme">guide</a> · <a href="signature/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-wave.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="wave/">wave</a></h3>
+      Shows a sound as bars: a voice message that is played from where it is touched, and a recording while it goes on. For apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="wave/#readme">guide</a> · <a href="wave/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-tags.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="tags/">tags</a></h3>
+      Reads what a sound file says about itself: title, artist, album, cover and length. MP3, M4A, FLAC, Ogg Vorbis and Opus.
+      <br><br>
+      <code>v0.1.0</code> · <a href="tags/#readme">guide</a> · <a href="tags/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-blur.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="blur/">blur</a></h3>
+      A picture in about 25 bytes: sent with a list, and shown blurred in its place until the real one is there.
+      <br><br>
+      <code>v0.1.0</code> · <a href="blur/#readme">guide</a> · <a href="blur/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pdfview.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="pdfview/">pdfview</a></h3>
+      Reads PDF files: what their pages say, pictures of them, and a view for apps made with <code>ui</code>.
+      <br><br>
+      <code>v0.1.0</code> · <a href="pdfview/#readme">guide</a> · <a href="pdfview/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-epub.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="epub/">epub</a></h3>
+      Books in EPUB: read them, show them in an app made with <code>ui</code>, and make your own.
+      <br><br>
+      <code>v0.1.0</code> · <a href="epub/#readme">guide</a> · <a href="epub/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-pptx.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="pptx/">pptx</a></h3>
+      PowerPoint decks made out of titles, lists, tables and pictures, and the text of any deck.
+      <br><br>
+      <code>v0.1.0</code> · <a href="pptx/#readme">guide</a> · <a href="pptx/CHANGELOG.md">changes</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-vector.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="vector/">vector</a></h3>
+      Paths of lines and curves: drawn, measured, stroked, and combined with each other while curves stay curves.
+      <br><br>
+      <code>v0.1.0</code> · <a href="vector/#readme">guide</a> · <a href="vector/CHANGELOG.md">changes</a>
+    </td>
+    <td width="50%" valign="top">
+      <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-scene.svg?v=1" width="48" align="left" alt="">
+      <h3><a href="scene/">scene</a></h3>
+      Draws shapes, gradients, pictures and layers of them on all cores and without a GPU, and only what changed.
+      <br><br>
+      <code>v0.1.0</code> · <a href="scene/#readme">guide</a> · <a href="scene/CHANGELOG.md">changes</a>
+    </td>
   </tr>
 </table>
 

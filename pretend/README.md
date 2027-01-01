@@ -4,7 +4,7 @@ A pretend HTTP server for tests. It answers as your test says, also slowly, wron
 was asked. Like WireMock and MSW.
 
 ```sh
-suraes add pretend              # writes pretend = "0.1" in suraes.toml
+suraes add pretend              # or pretend@0.1.0
 ```
 
 ```suraes

@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `Place`: distance, bearing, a place so far in a direction, and one on the way.
 - `Area`, `circle`, `box`: how large, and what is inside.

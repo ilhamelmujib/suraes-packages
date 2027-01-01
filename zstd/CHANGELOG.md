@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - Faster small frames: the Huffman tree of a block is built and described with far less
   work (the weights are no longer read back after writing, the sort, merge and code passes

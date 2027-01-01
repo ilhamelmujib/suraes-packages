@@ -3,7 +3,7 @@
 Texts, files and columns of a table that only the right people can read.
 
 ```sh
-suraes add seal                 # writes seal = "0.1" in suraes.toml
+suraes add seal                 # or seal@0.1.0
 ```
 
 ```suraes

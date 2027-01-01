@@ -4,7 +4,7 @@ Helps a site to be found: the list of its pages for search engines, `robots.txt`
 with a check of what is missing.
 
 ```sh
-suraes add sitemap         # writes sitemap = "0.1" in suraes.toml
+suraes add sitemap         # or sitemap@0.1.0
 ```
 
 ## The list of pages

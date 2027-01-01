@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 - Reading a key set (JWKS) takes about a third of the cycles it did: the document is scanned once

@@ -13,7 +13,7 @@ server side of a connection, on its own or behind the [web](../web) package.
 ## Install
 
 ```sh
-suraes add websocket            # or websocket@0.5.0
+suraes add websocket            # or websocket@0.5.1
 ```
 
 websocket 0.5 needs Suraes 0.7. With Suraes 0.6, use `websocket@0.4.0`; with Suraes 0.4 or 0.5, use `websocket@0.2.2`; with Suraes 0.3,

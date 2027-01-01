@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `rag.open`: a shelf of texts that answers questions, with its sources, and says when the answer is not in them.
 - Search by meaning and by words together, in memory or in PostgreSQL with pgvector.

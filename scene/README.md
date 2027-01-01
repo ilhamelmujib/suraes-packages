@@ -3,10 +3,10 @@
 **Draws shapes, gradients, pictures and layers of them, on all cores and without a GPU,** and only what changed: for a canvas that moves and zooms, for thumbnails on a server, for exports. The same code draws everywhere. Uses [vector](../vector/).
 
 ```sh
-suraes add scene --git https://github.com/ilhamelmujib/suraes-packages.git --dir scene
+suraes add scene # or scene@0.1.0
 ```
 
-Not released yet: this takes what is on main. Needs Suraes 0.7.
+Needs Suraes 0.7.
 
 ```suraes
 import pkg.scene.{Layer, Scene, Shadow, picture}

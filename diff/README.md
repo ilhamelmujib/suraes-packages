@@ -3,7 +3,7 @@
 What changed between two texts, lists or values; patches; and two changed copies made into one.
 
 ```sh
-suraes add diff                 # writes diff = "0.1" in suraes.toml
+suraes add diff                 # or diff@0.1.0
 ```
 
 ```suraes

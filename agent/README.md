@@ -4,7 +4,7 @@ An assistant that uses your functions: with limits, with a person who is asked b
 keep and go on from tomorrow.
 
 ```sh
-suraes add agent                # writes agent = "0.1" in suraes.toml
+suraes add agent                # or agent@0.1.0
 ```
 
 ```suraes

@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `open`, `read`: the shape of a WAV file.
 - `WaveView`, `VoiceMessage`: a sound as bars, played from where it is touched.

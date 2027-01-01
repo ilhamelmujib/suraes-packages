@@ -4,7 +4,7 @@ One way to ask a language model, whoever made it: OpenAI, Anthropic, Google, a m
 of yours in a test. Like the AI SDK of Vercel.
 
 ```sh
-suraes add llm                  # writes llm = "0.1" in suraes.toml
+suraes add llm                  # or llm@0.1.0
 ```
 
 ```suraes

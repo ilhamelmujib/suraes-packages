@@ -4,7 +4,7 @@ A picker of emoji for chats, notes and reactions: with a search in the language 
 [`ui`](../ui/README.md).
 
 ```sh
-suraes add emoji           # writes emoji = "0.1" in suraes.toml
+suraes add emoji           # or emoji@0.1.0
 ```
 
 ```suraes

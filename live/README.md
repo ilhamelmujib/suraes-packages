@@ -1,7 +1,7 @@
 # live
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/live-v0.1.1-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.2" src="https://img.shields.io/badge/live-v0.1.2-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -12,7 +12,7 @@ that hears it gets the message, also those at your other servers when they share
 [Redis](../redis/).
 
 ```sh
-suraes add live            # or live@0.1.1
+suraes add live            # or live@0.1.2
 ```
 
 Needs Suraes 0.7. The Redis part was checked with Redis 8.

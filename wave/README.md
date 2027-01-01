@@ -4,7 +4,7 @@ Shows a sound as bars: a voice message that is played from where it is touched, 
 [`ui`](../ui/README.md).
 
 ```sh
-suraes add wave            # writes wave = "0.1" in suraes.toml
+suraes add wave            # or wave@0.1.0
 ```
 
 ```suraes

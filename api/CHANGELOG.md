@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `connect` makes an `Api`: `get`, `post`, `put`, `patch`, `delete`, `act`, `ask`, `upload`, `download`.
 - A token renewed once for all requests that wait (`renew:`), and `onSignedOut:` when a session is over.

@@ -4,7 +4,7 @@ Who may do what, said in one place. The server asks it, the app shows its button
 which it holds.
 
 ```sh
-suraes add access               # writes access = "0.1" in suraes.toml
+suraes add access               # or access@0.1.0
 ```
 
 ```suraes

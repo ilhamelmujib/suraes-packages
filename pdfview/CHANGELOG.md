@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `open`: a PDF as pages with what they say, where each letter stands, their links, pictures of them, and the contents of the book.
 - `find`: words in all pages, over the end of a line too.

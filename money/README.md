@@ -3,7 +3,7 @@
 Amounts of money: exact, with their currency, split without losing a cent.
 
 ```sh
-suraes add money                # writes money = "0.1" in suraes.toml
+suraes add money                # or money@0.1.0
 ```
 
 ```suraes

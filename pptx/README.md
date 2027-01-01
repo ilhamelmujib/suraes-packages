@@ -3,7 +3,7 @@
 PowerPoint decks (`.pptx`), in Suraes alone: made out of titles, lists, tables and pictures, and the text of any deck.
 
 ```sh
-suraes add pptx               # writes pptx = "0.1" in suraes.toml
+suraes add pptx               # or pptx@0.1.0
 ```
 
 ## Make a deck

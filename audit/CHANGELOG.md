@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `added`, `changed`, `removed` and `did`, written in the transaction of the change itself.
 - `lines` by thing and by person, with the fields as they were and became.

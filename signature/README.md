@@ -3,7 +3,7 @@
 A place to sign with a finger, a pen or the mouse, and the signature as SVG or PNG. For apps made with [`ui`](../ui/README.md).
 
 ```sh
-suraes add signature       # writes signature = "0.1" in suraes.toml
+suraes add signature       # or signature@0.1.0
 ```
 
 ```suraes

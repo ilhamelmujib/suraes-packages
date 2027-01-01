@@ -3,7 +3,7 @@
 Formulas written in LaTeX, in Suraes alone: a view for apps made with [`ui`](../ui/README.md), SVG pictures and MathML for pages, and plain text.
 
 ```sh
-suraes add math            # writes math = "0.1" in suraes.toml
+suraes add math            # or math@0.1.0
 ```
 
 ## In an app

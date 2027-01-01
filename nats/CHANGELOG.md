@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 - `close()` is told by the reader that it ended, in place of looking every millisecond: 1.2 ms less.
 - A login in a URL may have letters outside ASCII as they are: `ü` in the name or the password made the password wrong.

@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-Not released yet. It needs Suraes 0.7 and `protobuf`, which it brings along.
+It needs Suraes 0.7 and `protobuf`, which it brings along.
 
 - The code from `.proto` files is made by [`protobuf`](../protobuf): fields that the code does not know are kept and go
   out again, a message that comes in two parts is put together, and proto2 groups and edition 2023 are read. Code made

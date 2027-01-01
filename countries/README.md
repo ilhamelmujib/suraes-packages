@@ -3,7 +3,7 @@
 The countries of the world for a form: codes, names in 26 languages, currencies, calling codes.
 
 ```sh
-suraes add countries            # writes countries = "0.1" in suraes.toml
+suraes add countries            # or countries@0.1.0
 ```
 
 ```suraes

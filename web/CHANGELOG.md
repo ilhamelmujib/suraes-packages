@@ -1,12 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - `Request.bytes` gives the whole body or an error, and `Request.failure` the status that an error will have: for middleware.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
-
-## 0.7.0
-
 - **HTTPS without a proxy** (needs suraes 0.7): `app.over = secure.tls(identity)` with `import pkg.web.secure`. TLS 1.3, with a
   certificate from a PEM file or one made on the spot for a local network. A server that does not import it stays as small
   as it was.

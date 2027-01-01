@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `Formula` and `MathText`: formulas in LaTeX in a view, alone and between words.
 - `tex.svg`, `tex.mathml`, `tex.text`: the same as a picture, as MathML and as a line of text, without a screen.

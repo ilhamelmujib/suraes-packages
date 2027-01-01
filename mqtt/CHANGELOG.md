@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 - The task that watched the time limits of waiting calls is gone: they wait with a limit of their own. A program that
   connects, publishes once and closes takes 1 ms less, and `close()` waits for nothing but the broker. Needs Suraes 0.6.

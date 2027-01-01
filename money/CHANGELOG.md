@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `Money`: an exact amount with its currency; `+`, `-`, `<`, `times`, `scaled`, `percent` and `taxWithin`.
 - `split` and `shared`: parts that add up to the whole.

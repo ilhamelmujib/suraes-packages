@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - The fields and methods of `Value` that programs use are marked
   `public`. Suraes now refuses the use of a private one from another package, so programs

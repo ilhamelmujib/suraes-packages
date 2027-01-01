@@ -3,7 +3,7 @@
 How far, how large, inside or not, and what is nearest: sums with places on the earth, in Suraes alone. And GeoJSON, to get them from and to a map.
 
 ```sh
-suraes add geo            # writes geo = "0.1" in suraes.toml
+suraes add geo            # or geo@0.1.0
 ```
 
 ```suraes

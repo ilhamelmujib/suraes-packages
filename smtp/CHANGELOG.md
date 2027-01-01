@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 - A login in a URL may have letters outside ASCII as they are: `ü` in the name or the password made the password wrong.
 

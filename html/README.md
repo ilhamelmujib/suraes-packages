@@ -1,7 +1,7 @@
 # html
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/html-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/html-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="reads" src="https://img.shields.io/badge/reads-as%20browsers%20do-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -10,7 +10,7 @@
 **Any page of the web, read as a browser reads it:** find things by CSS selectors, get the text or Markdown for a language model, change it, and make HTML from strangers safe to show. One package, where most languages need three or four. No C library, no other package.
 
 ```sh
-suraes add html          # or html@0.1.0
+suraes add html          # or html@0.1.1
 ```
 
 Needs Suraes 0.7.

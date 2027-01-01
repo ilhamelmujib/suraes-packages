@@ -4,7 +4,7 @@ Drawings out of a few lines of text, in Suraes alone: flow charts, sequence and 
 [`ui`](../ui/README.md) or as SVG. The text is written as for Mermaid, so the drawings in your documents and in the answers of a language model come out too.
 
 ```sh
-suraes add diagram            # writes diagram = "0.1" in suraes.toml
+suraes add diagram            # or diagram@0.1.0
 ```
 
 ## In an app

@@ -3,7 +3,7 @@
 Colours code for a web page, an e-mail or a PDF, on the server or wherever your program runs. No script goes to the reader.
 
 ```sh
-suraes add highlight            # writes highlight = "0.1" in suraes.toml
+suraes add highlight            # or highlight@0.1.0
 ```
 
 ```suraes

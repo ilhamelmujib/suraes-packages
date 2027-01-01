@@ -3,7 +3,7 @@
 Protocol Buffers: `.proto` files become structs that go to bytes, to JSON and back.
 
 ```sh
-suraes add protobuf             # writes protobuf = "0.1" in suraes.toml
+suraes add protobuf             # or protobuf@0.1.0
 ```
 
 ```proto

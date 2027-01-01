@@ -4,7 +4,7 @@ Whether a JSON document is as its [JSON Schema](https://json-schema.org) says, a
 from elsewhere: the forms of a partner, the settings of a tool, a description of an API.
 
 ```sh
-suraes add schema               # writes schema = "0.1" in suraes.toml
+suraes add schema               # or schema@0.1.0
 ```
 
 ```suraes

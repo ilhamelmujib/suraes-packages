@@ -3,7 +3,7 @@
 Many people using your server at once: how long it takes them, and what goes wrong.
 
 ```sh
-suraes add pressure             # writes pressure = "0.1" in suraes.toml
+suraes add pressure             # or pressure@0.1.0
 ```
 
 ```suraes

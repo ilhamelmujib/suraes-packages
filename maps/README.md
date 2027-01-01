@@ -4,7 +4,7 @@ A map in an app made with [`ui`](../ui/README.md), drawn by the app itself: pins
 a page in a page. Places are those of [`geo`](../geo/README.md).
 
 ```sh
-suraes add maps            # writes maps = "0.1" in suraes.toml
+suraes add maps            # or maps@0.1.0
 ```
 
 ```suraes

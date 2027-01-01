@@ -4,7 +4,7 @@ Tests for what a language model answers. A list of questions, checks in code or 
 when an answer became worse. Like promptfoo.
 
 ```sh
-suraes add evals                # writes evals = "0.1" in suraes.toml
+suraes add evals                # or evals@0.1.0
 ```
 
 The questions, `eval/questions.tsv`: what is wanted, a tab, the question. `-` says that there is no answer.

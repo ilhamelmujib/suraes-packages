@@ -4,7 +4,7 @@ Takes in the list a person brings. They have it as CSV or Excel, with their own 
 a list of your struct, and they get told which cells are wrong, before anything is saved.
 
 ```sh
-suraes add intake            # writes intake = "0.1" in suraes.toml
+suraes add intake            # or intake@0.1.0
 ```
 
 ```suraes

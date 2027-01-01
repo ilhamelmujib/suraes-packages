@@ -3,7 +3,7 @@
 Steps back and forward for any value: a document, a drawing, a form. It knows which changes belong together, and whether there is something to save.
 
 ```sh
-suraes add undo            # writes undo = "0.1" in suraes.toml
+suraes add undo            # or undo@0.1.0
 ```
 
 ```suraes

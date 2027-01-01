@@ -3,7 +3,7 @@
 The card of a link, as chats and notes show it: title, words and picture of the page. Made for a server that opens links which strangers send.
 
 ```sh
-suraes add unfurl          # writes unfurl = "0.1" in suraes.toml
+suraes add unfurl          # or unfurl@0.1.0
 ```
 
 ```suraes

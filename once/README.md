@@ -4,7 +4,7 @@ A phone sends an order, the answer gets lost, and the phone sends it again. With
 the same answer.
 
 ```sh
-suraes add once                 # writes once = "0.1" in suraes.toml
+suraes add once                 # or once@0.1.0
 ```
 
 ```suraes

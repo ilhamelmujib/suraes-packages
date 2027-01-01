@@ -4,7 +4,7 @@ Lets people choose which part of a picture is kept: for a round face in a profil
 [`ui`](../ui/README.md).
 
 ```sh
-suraes add crop            # writes crop = "0.1" in suraes.toml
+suraes add crop            # or crop@0.1.0
 ```
 
 ```suraes

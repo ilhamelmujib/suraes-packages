@@ -8,7 +8,7 @@
 ## Install
 
 ```sh
-suraes add clickhouse               # or clickhouse@0.2.1
+suraes add clickhouse               # or clickhouse@0.2.2
 ```
 
 Needs Suraes 0.7. Checked on ClickHouse 26.12.

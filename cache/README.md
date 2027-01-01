@@ -1,7 +1,7 @@
 # cache
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/cache-v0.1.1-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.2" src="https://img.shields.io/badge/cache-v0.1.2-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -15,7 +15,7 @@ entries read again over ones read once, so a scan of new keys does not push out 
 use. Entries can expire after a time.
 
 ```sh
-suraes add cache                # or cache@0.1.1
+suraes add cache                # or cache@0.1.2
 ```
 
 ## Quick start

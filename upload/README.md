@@ -4,7 +4,7 @@ Files that people send to a server made with [`web`](../web): checked by what is
 [`files`](../files), and for large ones in pieces that go on after a break. Like Multer and tus.
 
 ```sh
-suraes add upload               # writes upload = "0.1" in suraes.toml
+suraes add upload               # or upload@0.1.0
 ```
 
 ## In a form

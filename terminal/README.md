@@ -4,7 +4,7 @@ For programs that people use in a terminal: colours, questions, tables, and a si
 where nobody looks.
 
 ```sh
-suraes add terminal             # writes terminal = "0.1" in suraes.toml
+suraes add terminal             # or terminal@0.1.0
 ```
 
 ```suraes

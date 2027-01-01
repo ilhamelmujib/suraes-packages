@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 Needs Suraes 0.7. Regenerate your views (`suraes run tools/views.sur`) to get it; views made
 by older versions keep working.

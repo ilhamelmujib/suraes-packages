@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `Access`: `allow` and `forbid` with conditions on the fields of a thing; `can`, `check`, `always` and `ever` to ask.
 - `condition`: the same rules as SQL, for the rows of a query.

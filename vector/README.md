@@ -3,10 +3,10 @@
 **Paths of lines and curves:** drawn, measured, stroked, and combined with each other while curves stay curves. Pure Suraes, no other package.
 
 ```sh
-suraes add vector --git https://github.com/ilhamelmujib/suraes-packages.git --dir vector
+suraes add vector # or vector@0.1.0
 ```
 
-Not released yet: this takes what is on main. Needs Suraes 0.7.
+Needs Suraes 0.7.
 
 ```suraes
 import pkg.vector.{Corners, Stroke, combine, ellipse, outlined, roundRect, svgData}

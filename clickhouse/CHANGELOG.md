@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
 - LZ4 compression is about 35% faster on data with a stride (counters, times, fixed-size records): the offset of the last match is tried first, before the hash table is searched. The hash table keeps 32-bit positions (half the memory).
 

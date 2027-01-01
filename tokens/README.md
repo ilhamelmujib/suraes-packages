@@ -3,7 +3,7 @@
 How many tokens a text is, counted as the model counts them, and a text cut so that it fits.
 
 ```sh
-suraes add tokens               # writes tokens = "0.1" in suraes.toml
+suraes add tokens               # or tokens@0.1.0
 ```
 
 ```suraes

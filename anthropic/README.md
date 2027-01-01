@@ -1,7 +1,7 @@
 # anthropic
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/anthropic-v0.1.1-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.2" src="https://img.shields.io/badge/anthropic-v0.1.2-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="TLS" src="https://img.shields.io/badge/TLS-1.3%20%C2%B7%201.2-0e1512?style=flat-square">
@@ -45,7 +45,7 @@ memory, and ahead of the Go and Python SDKs everywhere.
 ## Install
 
 ```sh
-suraes add anthropic               # or anthropic@0.1.1
+suraes add anthropic               # or anthropic@0.1.2
 ```
 
 anthropic 0.1 needs Suraes 0.6.

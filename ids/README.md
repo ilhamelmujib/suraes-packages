@@ -3,7 +3,7 @@
 Names for things in addresses and databases: short random ones, ones in the order of time, and numbers that do not show.
 
 ```sh
-suraes add ids                  # writes ids = "0.1" in suraes.toml
+suraes add ids                  # or ids@0.1.0
 ```
 
 ```suraes

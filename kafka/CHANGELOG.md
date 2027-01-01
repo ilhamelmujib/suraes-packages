@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 - **Fixed:** after an idempotent producer dropped a batch (one the broker found too large, for
   example), the next records of that partition could fail with `OUT_OF_ORDER_SEQUENCE_NUMBER`

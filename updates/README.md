@@ -4,7 +4,7 @@ New versions for a program on a computer: it finds them, checks who made them, p
 programs that people fetch from your own site, with a window or in a terminal; what comes from an app store is brought up to date by that store.
 
 ```sh
-suraes add updates            # writes updates = "0.1" in suraes.toml
+suraes add updates            # or updates@0.1.0
 ```
 
 ```suraes

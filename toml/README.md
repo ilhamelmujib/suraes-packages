@@ -3,7 +3,7 @@
 Reads TOML into your structs, writes them, and changes one value in a file while its notes and its order stay.
 
 ```sh
-suraes add toml                 # writes toml = "0.1" in suraes.toml
+suraes add toml                 # or toml@0.1.0
 ```
 
 ```suraes

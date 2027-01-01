@@ -3,7 +3,7 @@
 Reads and writes feeds: RSS, Atom, JSON Feed and podcasts, all as one struct.
 
 ```sh
-suraes add feed                 # writes feed = "0.1" in suraes.toml
+suraes add feed                 # or feed@0.1.0
 ```
 
 ```suraes

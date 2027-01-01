@@ -1,7 +1,7 @@
 # zstd
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/zstd-v0.2.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.1" src="https://img.shields.io/badge/zstd-v0.2.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -16,7 +16,7 @@ dictionaries, and reading and writing in pieces. The design is libzstd's: its `f
 read side by side, and one word per state of a sequence table.
 
 ```sh
-suraes add zstd                 # or zstd@0.2.0
+suraes add zstd                 # or zstd@0.2.1
 ```
 
 ## Quick start

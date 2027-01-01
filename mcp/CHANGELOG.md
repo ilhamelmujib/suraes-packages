@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
 - `ToolInfo.isReadOnly`: what a server says about a tool that changes nothing.
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.

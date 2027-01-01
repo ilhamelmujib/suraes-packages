@@ -3,7 +3,7 @@
 How long a password holds against somebody who guesses, why, and what would make it better.
 
 ```sh
-suraes add strength             # writes strength = "0.1" in suraes.toml
+suraes add strength             # or strength@0.1.0
 ```
 
 ```suraes

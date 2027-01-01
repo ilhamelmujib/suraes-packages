@@ -3,7 +3,7 @@
 Something happened, and people should hear of it: in the app, by mail, on their phone, each as they like it.
 
 ```sh
-suraes add notify               # writes notify = "0.1" in suraes.toml
+suraes add notify               # or notify@0.1.0
 ```
 
 Needs PostgreSQL, and sends with [`jobs`](../jobs). You say what people can be told about, and how each of it goes out:

@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `files`: a sitemap, in parts when it is large, with languages and pictures.
 - `Robots`, `robots`: writing and reading robots.txt, and who may open what.

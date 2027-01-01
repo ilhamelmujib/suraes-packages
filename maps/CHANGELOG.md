@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `MapView`, `Ground`: a map that is moved, zoomed and flown over, from a server of map pictures or a function that draws them.
 - `Pin`, `Line`, `Field`, `Here`: what lies on it; pins too close to tell apart become one.

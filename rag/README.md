@@ -4,7 +4,7 @@ Answers questions from your own texts, with their sources, and says so when the 
 LlamaIndex and LangChain that most apps need.
 
 ```sh
-suraes add rag                  # writes rag = "0.1" in suraes.toml
+suraes add rag                  # or rag@0.1.0
 ```
 
 ```suraes

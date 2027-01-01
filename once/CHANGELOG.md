@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `requests`: a middleware for `web` that runs a request with an `Idempotency-Key` once and gives its answer again.
 - Keys in memory, Redis or PostgreSQL.

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.3.2" src="https://img.shields.io/badge/mcp-v0.3.2-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.3.3" src="https://img.shields.io/badge/mcp-v0.3.3-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="C libraries" src="https://img.shields.io/badge/C%20libraries-none-0e1512?style=flat-square">
   <img alt="spec" src="https://img.shields.io/badge/MCP-2026--07--28%20%C2%B7%202025--11--25%20%C2%B7%20older-0e1512?style=flat-square">

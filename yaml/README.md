@@ -14,7 +14,7 @@ YAML 1.2 for Suraes, written in Suraes: read and write documents as values or as
 ## Install
 
 ```sh
-suraes add yaml            # or yaml@0.1.0
+suraes add yaml            # or yaml@0.1.1
 ```
 
 ## Quick start

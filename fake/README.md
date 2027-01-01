@@ -3,7 +3,7 @@
 Made-up people, places, texts, times and pictures for tests and demos. The same seed always gives the same things.
 
 ```sh
-suraes add fake                 # writes fake = "0.1" in suraes.toml
+suraes add fake                 # or fake@0.1.0
 ```
 
 ```suraes

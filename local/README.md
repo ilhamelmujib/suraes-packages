@@ -7,7 +7,7 @@ An app that works without a network. Two things, in one SQLite file on the devic
   sent later.
 
 ```sh
-suraes add local                # writes local = "0.1" in suraes.toml
+suraes add local                # or local@0.1.0
 ```
 
 ```suraes

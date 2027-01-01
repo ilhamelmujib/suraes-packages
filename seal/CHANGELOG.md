@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `lock` and `open`, `lockText` and `openText`, `lockFile` and `openFile`: with a password or for the owners of keys, in the format of
   `age`.

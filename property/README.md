@@ -3,7 +3,7 @@
 Tests with values nobody thought of: you say what has to hold for all of them, and get the simplest one for which it does not.
 
 ```sh
-suraes add property             # writes property = "0.1" in suraes.toml
+suraes add property             # or property@0.1.0
 ```
 
 ```suraes

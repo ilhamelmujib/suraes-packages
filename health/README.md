@@ -4,7 +4,7 @@ What the host of a server asks it: are you alive, can you work, and please stop.
 request that fails.
 
 ```sh
-suraes add health               # writes health = "0.1" in suraes.toml
+suraes add health               # or health@0.1.0
 ```
 
 ```suraes

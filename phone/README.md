@@ -3,7 +3,7 @@
 Telephone numbers of all countries: read as people type them, checked, kept in one form, and shown as people know them.
 
 ```sh
-suraes add phone                # writes phone = "0.1" in suraes.toml
+suraes add phone                # or phone@0.1.0
 ```
 
 ```suraes

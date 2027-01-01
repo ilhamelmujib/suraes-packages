@@ -4,7 +4,7 @@ A picture in about 25 bytes: sent with a list, and shown blurred in its place un
 [image](../image/README.md) and an app can show it with [`ui`](../ui/README.md).
 
 ```sh
-suraes add blur            # writes blur = "0.1" in suraes.toml
+suraes add blur            # or blur@0.1.0
 ```
 
 On the server, once for each picture, kept beside it:

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 - The first version.
 - `faces`: the regions that lines close in, wherever they cross.

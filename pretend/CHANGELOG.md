@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `pretend.server`: an HTTP server on this computer that answers as your test says, slowly, in pieces, not at all or
   only half, and remembers what it was asked.

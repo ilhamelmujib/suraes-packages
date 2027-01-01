@@ -1,6 +1,6 @@
 # Changelog
 
-## Not released yet
+## 0.6.1
 
 - `describe(sql)` on a client: the types of a statement's parameters and its columns, without running it.
 

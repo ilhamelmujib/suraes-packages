@@ -3,7 +3,7 @@
 Boxes with lines between them, to move and to join: for workflows, mind maps, or drawings of a database, in an app made with [`ui`](../ui/README.md).
 
 ```sh
-suraes add nodes            # writes nodes = "0.1" in suraes.toml
+suraes add nodes            # or nodes@0.1.0
 ```
 
 ```suraes

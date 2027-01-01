@@ -1,7 +1,7 @@
 # pulsar
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/pulsar-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/pulsar-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
@@ -9,7 +9,7 @@
 **What a broken connection interrupts is neither lost nor done twice.** A client for Apache Pulsar in its own binary protocol, without Java and without a C library.
 
 ```sh
-suraes add pulsar           # or pulsar@0.1.0
+suraes add pulsar           # or pulsar@0.1.1
 ```
 
 Needs Suraes 0.7.

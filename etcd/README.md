@@ -1,7 +1,7 @@
 # etcd
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/etcd-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/etcd-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
 </p>
@@ -9,7 +9,7 @@
 **A lock that a write can prove:** etcd with your own structs under its keys, changes of which none is missed, and locks where etcd itself refuses the write of one who lost them.
 
 ```sh
-suraes add etcd             # or etcd@0.1.0
+suraes add etcd             # or etcd@0.1.1
 ```
 
 Needs Suraes 0.7, and etcd 3.4 or later (checked with 3.7).

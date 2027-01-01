@@ -1,7 +1,7 @@
 # ui
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/ui-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/ui-v0.2.0-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="runs on" src="https://img.shields.io/badge/runs%20on-iOS%20%C2%B7%20Android%20%C2%B7%20macOS-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -14,7 +14,7 @@ Objective-C runtime on Apple platforms, NativeActivity and JNI on Android). Font
 emoji), PNG, JPEG, GIF, WebP and SVG are decoded in Suraes too.
 
 ```sh
-suraes add ui                # or ui@0.1.0
+suraes add ui                # or ui@0.2.0
 ```
 
 **Status: 0.1, early.** The parts below work and are tested on the iOS simulator, the Android

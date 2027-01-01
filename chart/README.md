@@ -4,7 +4,7 @@ Charts as pictures, in Suraes alone, without a screen or a browser: for a mail, 
 [`ui`](../ui/README.md) has its own.
 
 ```sh
-suraes add chart            # writes chart = "0.1" in suraes.toml
+suraes add chart            # or chart@0.1.0
 ```
 
 ```suraes

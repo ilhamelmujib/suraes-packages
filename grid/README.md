@@ -4,7 +4,7 @@ A table that people work in, for apps made with [`ui`](../ui/README.md): thousan
 where they are, and copying to and from a spreadsheet.
 
 ```sh
-suraes add grid            # writes grid = "0.1" in suraes.toml
+suraes add grid            # or grid@0.1.0
 ```
 
 ```suraes

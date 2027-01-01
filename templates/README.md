@@ -1,7 +1,7 @@
 # templates
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.2.0" src="https://img.shields.io/badge/templates-v0.2.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.2.1" src="https://img.shields.io/badge/templates-v0.2.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -18,7 +18,7 @@ is that of [askama](https://github.com/askama-rs/askama) and
 [templ](https://github.com/a-h/templ) in Go.
 
 ```sh
-suraes add templates                # or templates@0.2.0
+suraes add templates                # or templates@0.2.1
 ```
 
 ## Quick start

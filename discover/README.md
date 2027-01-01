@@ -4,7 +4,7 @@ Programs in the same network find each other, with no address typed in: two copi
 Bonjour, Zeroconf or mDNS, so it also finds what is not written in Suraes, and is found by it.
 
 ```sh
-suraes add discover            # writes discover = "0.1" in suraes.toml
+suraes add discover            # or discover@0.1.0
 ```
 
 One says that it is here:

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.5
 
 - Embeddings as JSON numbers are read about 20% faster: the digits of a number are found and added up a word at a time, with no branch on the number of digits.
 

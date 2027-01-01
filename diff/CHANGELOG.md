@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `changes`, `lines`, `words`, `letters` and `fields`: what changed in a list, a text or a value.
 - `patch`, `readPatches`, `apply`: changes in the format of `git diff`.

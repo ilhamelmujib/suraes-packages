@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Works with `redis` 0.4, so a program can use it together with other packages that need that.
+
 ## 0.1.0
 
 The first version.

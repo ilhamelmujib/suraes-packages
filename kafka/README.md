@@ -8,7 +8,7 @@
 ## Install
 
 ```sh
-suraes add kafka               # or kafka@0.3.1
+suraes add kafka               # or kafka@0.3.2
 ```
 
 Needs Suraes 0.7 and a broker of Kafka 2.1 or later (checked on 3.9).

@@ -3,7 +3,7 @@
 A field for notes, posts, comments and messages, where the text looks as it will be read. For apps made with [`ui`](../ui/README.md).
 
 ```sh
-suraes add editor            # writes editor = "0.1" in suraes.toml
+suraes add editor            # or editor@0.1.0
 ```
 
 ```suraes

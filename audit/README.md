@@ -4,7 +4,7 @@ Who changed what, and when: a log in PostgreSQL, written in the same transaction
 changes the log.
 
 ```sh
-suraes add audit                # writes audit = "0.1" in suraes.toml
+suraes add audit                # or audit@0.1.0
 ```
 
 ```suraes

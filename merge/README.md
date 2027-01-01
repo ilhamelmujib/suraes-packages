@@ -4,7 +4,7 @@ Texts, lists and maps that several people or devices change at the same time, al
 have seen the same changes are the same, and no server has to decide.
 
 ```sh
-suraes add merge                # writes merge = "0.1" in suraes.toml
+suraes add merge                # or merge@0.1.0
 ```
 
 ```suraes

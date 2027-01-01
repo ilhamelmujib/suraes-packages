@@ -1,7 +1,7 @@
 # push
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/push-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/push-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-an%20Apple%20or%20Firebase%20key-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -13,7 +13,7 @@ too. One `Message` for both, many at once over one HTTP/2 connection, and errors
 what to do: delete the token, wait so many seconds, or look at the settings.
 
 ```sh
-suraes add push                 # or push@0.1.0
+suraes add push                 # or push@0.1.1
 ```
 
 Needs Suraes 0.7.
@@ -109,7 +109,7 @@ removes on 29 September 2027. The new ones take one device at a time.
   and sandbox servers answered `InvalidProviderToken`, and Google's `invalid_grant` and
   `UNAUTHENTICATED`, also for a topic. So the connection, HTTP/2, and the way in are right.
 - **Not yet: a message that arrived on a phone.** That needs an app, an Apple developer
-  account and a Firebase project. Until someone has done it, treat 0.1.0 with that in mind.
+  account and a Firebase project. Until someone has done it, treat 0.1 with that in mind.
 
 **Not done:** Web Push, Huawei's and other makers' services, Apple's certificates instead of
 keys, and Live Activities, VoIP and other push types than alert and background.

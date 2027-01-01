@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `open` and `read`: the `tokenizer.json` of a model, with byte pairs, WordPiece or Unigram.
 - `openAI`: the vocabularies of OpenAI, fetched once and checked.

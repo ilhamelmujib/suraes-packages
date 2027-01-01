@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 Reads of a cache from numbers to numbers (`Int` or `Double`, without `ttl` and `stats`) take no
 lock. Eight tasks reading the same hot keys take about a tenth of the time, and with a quarter of

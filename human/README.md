@@ -3,7 +3,7 @@
 Keeps robots from sending your forms, without pictures to click and without asking another company.
 
 ```sh
-suraes add human                # writes human = "0.1" in suraes.toml
+suraes add human                # or human@0.1.0
 ```
 
 ```suraes

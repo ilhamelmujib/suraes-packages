@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `EditorView`, `EditorTools`: a text written as it will be read: headings, lists, tasks, quotes, code, pictures, links and names after `@`.
 - Markdown signs become what they mean while they are typed.

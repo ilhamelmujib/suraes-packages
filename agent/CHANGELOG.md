@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `over`, `tool` and `server`: a model with your functions and those of an MCP server.
 - `go`: works until there is an answer, a person is needed, or a limit is reached.

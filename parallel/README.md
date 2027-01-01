@@ -3,7 +3,7 @@
 Work that waits for others, such as downloads: several pieces at a time and not more, the urgent one first, none twice.
 
 ```sh
-suraes add parallel             # writes parallel = "0.1" in suraes.toml
+suraes add parallel             # or parallel@0.1.0
 ```
 
 ## A list, until one fails

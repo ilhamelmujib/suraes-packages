@@ -3,7 +3,7 @@
 Many customers in one database, and none sees another's rows, also when a query forgets to ask for its own.
 
 ```sh
-suraes add tenant               # writes tenant = "0.1" in suraes.toml
+suraes add tenant               # or tenant@0.1.0
 ```
 
 Each table with rows of customers has a column that says whose they are. PostgreSQL does the rest, with its row rules:

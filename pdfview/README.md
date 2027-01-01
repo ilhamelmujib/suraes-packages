@@ -4,7 +4,7 @@ Reads PDF files, in Suraes alone: what their pages say, pictures of them, and a 
 [`pdf`](../pdf/README.md).
 
 ```sh
-suraes add pdfview            # writes pdfview = "0.1" in suraes.toml
+suraes add pdfview            # or pdfview@0.1.0
 ```
 
 ## What a PDF says

@@ -3,7 +3,7 @@
 What failed is tried again: after pauses that grow, within a time, and not at all while a service is down.
 
 ```sh
-suraes add retry                # writes retry = "0.1" in suraes.toml
+suraes add retry                # or retry@0.1.0
 ```
 
 ```suraes

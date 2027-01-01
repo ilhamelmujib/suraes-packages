@@ -3,7 +3,7 @@
 Addresses out of titles, in whatever script they are written: `/ten-ideas-for-a-rainy-day`.
 
 ```sh
-suraes add slug                 # writes slug = "0.1" in suraes.toml
+suraes add slug                 # or slug@0.1.0
 ```
 
 ```suraes

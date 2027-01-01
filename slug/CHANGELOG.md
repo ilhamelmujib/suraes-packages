@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `of`: an address out of a title in Latin, Cyrillic, Greek, Arabic, Hebrew, Georgian, Armenian, Korean, Chinese, Japanese kana and nine scripts
   of India.

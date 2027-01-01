@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 - The fields that hold locks and atomics are `let`, so reading them takes no bookkeeping.
 

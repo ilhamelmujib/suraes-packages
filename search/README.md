@@ -4,7 +4,7 @@ Search in your own notes, products or articles, without a server. It knows endin
 mistakes, and gives the best first.
 
 ```sh
-suraes add search               # writes search = "0.1" in suraes.toml
+suraes add search               # or search@0.1.0
 ```
 
 ```suraes

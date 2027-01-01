@@ -208,7 +208,14 @@ ROOT_PACKAGES = ["postgres", "mysql", "redis", "sqlite", "sqlserver", "mongodb",
                  "otel", "sentry", "grpc", "jwt", "yaml", "markdown",
                  "web", "websocket", "session", "auth", "passkeys", "oauth", "webhooks", "live", "ratelimit",
                  "templates", "ui", "smtp", "imap", "push", "jobs", "lease", "cache", "pgvector", "embed",
-                 "pdf", "docx", "xlsx", "calendar", "barcode", "html", "image", "zstd"]
+                 "pdf", "docx", "xlsx", "calendar", "barcode", "html", "image", "zstd",
+                 "api", "openapi", "remote", "validate", "form", "sql", "config", "files", "upload", "mail", "local", "llm",
+                 "rag", "agent", "evals", "tokens", "search", "merge", "protobuf", "cbor", "toml", "schema", "feed", "sitemap",
+                 "unfurl", "slug", "ids", "semver", "texts", "money", "countries", "phone", "geo", "intake", "access", "audit",
+                 "tenant", "once", "notify", "flags", "health", "secure", "human", "seal", "strength", "retry", "parallel", "pretend",
+                 "fake", "property", "pressure", "terminal", "updates", "discover", "diff", "undo", "highlight", "math", "chart", "diagram",
+                 "nodes", "grid", "editor", "emoji", "maps", "crop", "signature", "wave", "tags", "blur", "pdfview", "epub",
+                 "pptx", "vector", "scene"]
 
 
 def package_glyph(pkg, x, y, size):
@@ -229,19 +236,19 @@ def root_banner(dark):
     out.append(f'<text x="138" y="122" font-family="{FONT}" font-size="32" font-weight="500" fill="{t["ink"]}">Suraes</text>')
     out.append(f'<text x="242" y="122" font-family="{FONT}" font-size="19" fill="{t["accent"]}">packages</text>'
                .replace(FONT, MONO))
-    words, y = headline(76, 234, ["Ninety-three packages,", "written in Suraes."], t, size=60)
+    words, y = headline(76, 234, ["168 packages,", "written in Suraes."], t, size=60)
     out += words
     out.append(f'<text x="80" y="{y + 4}" font-family="{FONT}" font-size="21" fill="{t["muted"]}">'
                f'Databases, messaging, the web and AI. No C library, no OpenSSL.</text>')
-    # ten in a row, in the middle of the height
-    n, s, gap, x0 = 10, 41, 7, 750
+    # fourteen in a row, in the middle of the height
+    n, s, gap, x0 = 14, 29, 5, 750
     rows = (len(ROOT_PACKAGES) + n - 1) // n
     y0 = (H - rows * (s + gap) + gap) // 2
     for i, pkg in enumerate(ROOT_PACKAGES):
         x = x0 + (i % n) * (s + gap)
         yy = y0 + (i // n) * (s + gap)
         out.append(tile(x, yy, s, theme(False)))
-        out.append(package_glyph(pkg, x + 5, yy + 5, s - 10))
+        out.append(package_glyph(pkg, x + 3, yy + 3, s - 6))
     out.append('</svg>')
     write(f"banner-root-{'dark' if dark else 'light'}.svg", "\n".join(out))
 

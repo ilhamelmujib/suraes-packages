@@ -4,7 +4,7 @@ CBOR (RFC 8949): what JSON holds and more, in bytes. Your structs both ways, val
 signatures and hashes need.
 
 ```sh
-suraes add cbor                 # writes cbor = "0.1" in suraes.toml
+suraes add cbor                 # or cbor@0.1.0
 ```
 
 ```suraes

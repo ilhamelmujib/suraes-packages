@@ -9,7 +9,7 @@
 ## Install
 
 ```sh
-suraes add mqtt               # or mqtt@0.2.3
+suraes add mqtt               # or mqtt@0.2.4
 ```
 
 mqtt 0.2 needs Suraes 0.4. With Suraes 0.3, use mqtt 0.1.0:

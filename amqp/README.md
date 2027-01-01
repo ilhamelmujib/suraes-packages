@@ -9,7 +9,7 @@
 ## Install
 
 ```sh
-suraes add amqp               # or amqp@0.2.0
+suraes add amqp               # or amqp@0.2.1
 ```
 
 It needs Suraes 0.6 or later. RabbitMQ 4.4 takes only queues that are `durable` or `exclusive`.

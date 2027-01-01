@@ -3,7 +3,7 @@
 Books in EPUB, in Suraes alone: read them, show them in an app made with [`ui`](../ui/README.md), and make your own.
 
 ```sh
-suraes add epub               # writes epub = "0.1" in suraes.toml
+suraes add epub               # or epub@0.1.0
 ```
 
 ## Read a book

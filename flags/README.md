@@ -3,7 +3,7 @@
 A new thing for a few people first, then for more, and off again at once when it goes wrong: without a release.
 
 ```sh
-suraes add flags                # writes flags = "0.1" in suraes.toml
+suraes add flags                # or flags@0.1.0
 ```
 
 ```toml

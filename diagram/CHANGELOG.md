@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-The first version, not released yet.
+The first version.
 
 - `Diagram`, `Shown`: flow charts, sequence and class drawings in a view, out of text.
 - `figure.svg`, `figure.read`: the same without a screen.

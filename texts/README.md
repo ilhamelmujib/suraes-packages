@@ -4,7 +4,7 @@ What a server says, in the language of whoever reads it: pages, mails, errors. W
 language writes them.
 
 ```sh
-suraes add texts                # writes texts = "0.1" in suraes.toml
+suraes add texts                # or texts@0.1.0
 ```
 
 A file for each language, `texts/en.txt`, `texts/id.txt`, `texts/pl.txt`:

@@ -4,7 +4,7 @@ What a person fills in and sends, as one value: what is typed, what is wrong wit
 Like React Hook Form, but it draws nothing and calls nobody: it goes into the state of a screen and is tested without one.
 
 ```sh
-suraes add form                 # writes form = "0.1" in suraes.toml
+suraes add form                 # or form@0.1.0
 ```
 
 The rules stand beside the type, with [`validate`](../validate), so that the server can use the same:

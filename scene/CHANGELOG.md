@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 - The first version.
 - Gradients through linear light, Oklab and OKLCH, as in CSS Color 4.

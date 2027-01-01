@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - `FileTarget` takes files that are dragged onto the window from another program (on a Mac), and `clipboard.copyForms` puts several forms of one
   thing on the clipboard, an SVG and its text say; `clipboard.form` reads one.

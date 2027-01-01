@@ -1,7 +1,7 @@
 # passkeys
 
 <p>
-  <a href="CHANGELOG.md"><img alt="version 0.1.0" src="https://img.shields.io/badge/passkeys-v0.1.0-9fbab4?style=flat-square"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.1.1" src="https://img.shields.io/badge/passkeys-v0.1.1-9fbab4?style=flat-square"></a>
   <img alt="written in" src="https://img.shields.io/badge/written%20in-pure%20suraes-0e1512?style=flat-square">
   <img alt="needs" src="https://img.shields.io/badge/needs-nothing%20else-0e1512?style=flat-square">
   <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-0e1512?style=flat-square"></a>
@@ -11,7 +11,7 @@
 This is the server's part of passkeys (WebAuthn), with the few lines the page needs.
 
 ```sh
-suraes add passkeys         # or passkeys@0.1.0
+suraes add passkeys         # or passkeys@0.1.1
 ```
 
 Needs Suraes 0.7. No other package, no C library and no service.
