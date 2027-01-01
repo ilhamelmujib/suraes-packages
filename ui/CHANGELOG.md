@@ -2,6 +2,11 @@
 
 ## Next
 
+- `shapeText` and `shapedCarets` take `axes`: how wide, how leaning, or how heavy between the hundreds a variable font is to be;
+  `FontFace.axes` says what there is to set. The widths of letters are found in `gvar` too, for a font without `HVAR`, and a weight axis that
+  does not count in hundreds (Skia) is no longer taken for one that does.
+- `misspelt` gives where words stand that the system's dictionaries do not know, `spellings` what one may have been meant to be, and
+  `learnWord` teaches it a word (on a Mac).
 - On a Mac, keys with Shift are called by the key and not by what it gives: "shift+1" is heard and not "!". Digits and signs are found by
   their place on keyboards that have others there (German, French), letters by what is written on the key.
 - `DragSource(…, files: { … })` can be dragged out of the window as files, to the Finder or to another program (on a Mac).
