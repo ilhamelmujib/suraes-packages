@@ -2,6 +2,8 @@
 
 ## Next
 
+- On a Mac, keys with Shift are called by the key and not by what it gives: "shift+1" is heard and not "!". Digits and signs are found by
+  their place on keyboards that have others there (German, French), letters by what is written on the key.
 - `DragSource(…, files: { … })` can be dragged out of the window as files, to the Finder or to another program (on a Mac).
 
 ## 0.2.0
