@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `FieldRef.writing` lets an input method (Japanese, Chinese, Korean, accents) write on a canvas: it shows what it composes in the text there and its
+  choices beside the caret, and has the keys meanwhile.
 - `code.showsUnseen` shows spaces and tabs in a `CodeEditor`. Letters that only look like a space or like nothing (a no-break space, one without
   width, one that turns the direction of the text round) are always outlined: they change what a program means, and nobody sees them.
 - On Linux frames are timed by a clock that is right to the nanosecond; the one before went on only every few milliseconds.
