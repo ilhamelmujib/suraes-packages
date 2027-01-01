@@ -1,0 +1,413 @@
+//! Finding and announcing with what macOS and iOS bring for it (`dns_sd.h`). An app on an iPhone may not speak multicast DNS
+//! itself without a permission that Apple gives by hand; this way it needs only the yes of the person.
+import service.{Service}
+import std.net
+import std.task
+import std.task.{Atomic, Mutex}
+import std.time
+import std.unsafe as mem
+import wire
+
+/// What the system told, for the question with the number `to`.
+struct Told {
+    to: Int
+    isThere: Bool = true
+    error: Int = 0
+    network: Int = 0
+    text: String = ""
+    port: Int = 0
+    facts: [[UInt8]] = []
+}
+
+static let TOLD: Mutex[[Told]] = Mutex([])
+static let NUMBER: Atomic[Int] = Atomic(0)
+
+const ADD = 2
+const SHARED = 0x4000
+
+@cfg("macos", "ios")
+@extern("malloc")
+unsafe fun cMalloc(n: Int) -> Int
+
+@cfg("macos", "ios")
+@extern("free")
+unsafe fun cFree(p: Int)
+
+@cfg("macos", "ios")
+@extern("poll")
+unsafe fun cPoll(fds: Int, n: Int, ms: Int32) -> Int32
+
+@cfg("macos", "ios")
+@extern("DNSServiceCreateConnection")
+unsafe fun cConnect(ref: Int) -> Int32
+
+@cfg("macos", "ios")
+@extern("DNSServiceRefSockFD")
+unsafe fun cSocket(ref: Int) -> Int32
+
+@cfg("macos", "ios")
+@extern("DNSServiceProcessResult")
+unsafe fun cProcess(ref: Int) -> Int32
+
+@cfg("macos", "ios")
+@extern("DNSServiceRefDeallocate")
+unsafe fun cStop(ref: Int)
+
+@cfg("macos", "ios")
+@extern("DNSServiceBrowse")
+unsafe fun cBrowse(ref: Int, flags: Int32, network: Int32, kind: Int, domain: Int, back: Int, to: Int) -> Int32
+
+@cfg("macos", "ios")
+@extern("DNSServiceResolve")
+unsafe fun cResolve(ref: Int, flags: Int32, network: Int32, name: Int, kind: Int, domain: Int, back: Int, to: Int) -> Int32
+
+@cfg("macos", "ios")
+@extern("DNSServiceGetAddrInfo")
+unsafe fun cAddress(ref: Int, flags: Int32, network: Int32, families: Int32, host: Int, back: Int, to: Int) -> Int32
+
+@cfg("macos", "ios")
+@extern("DNSServiceRegister")
+unsafe fun cRegister(ref: Int, flags: Int32, network: Int32, name: Int, kind: Int, domain: Int, host: Int, port: Int32, size: Int32, facts: Int, back: Int, to: Int) -> Int32
+
+// ---- what the system calls
+
+fun byteAt(p: Int, i: Int) -> UInt8 = unsafe { mem.ptr[UInt8](p + i).read() }
+
+fun bytesAt(p: Int, n: Int) -> [UInt8] = [byteAt(p, i) for i in 0..<n]
+
+fun textAt(p: Int) -> String {
+    var n = 0
+    while byteAt(p, n) != 0 { n += 1 }
+    net.text(bytesAt(p, n)) ?? ""
+}
+
+/// The number in the low 32 bits, with its sign: the rest of a register is not defined.
+fun short(n: Int) -> Int = ((n & 0xffffffff) ^ 0x80000000) - 0x80000000
+
+fun tell(t: Told) {
+    TOLD.with { inout all -> all.append(t) }
+}
+
+fun onName(ref: Int, flags: Int, network: Int, error: Int, name: Int, kind: Int, domain: Int, to: Int) {
+    let isFine = short(error) == 0
+    tell(Told(to: to, isThere: flags & ADD != 0, error: short(error), network: short(network), text: if isFine { textAt(name) } else { "" }))
+}
+
+fun onPlace(ref: Int, flags: Int, network: Int, error: Int, full: Int, host: Int, port: Int, size: Int, facts: Int, to: Int) {
+    if short(error) != 0 {
+        return
+    }
+    // (the same bytes as in a message: so the same reading)
+    let b = bytesAt(facts, size & 0xffff)
+    var all: [[UInt8]] = []
+    var i = 0
+    while i < b.count {
+        let end = (i + 1 + Int(b[i])).min(b.count)
+        all.append(b[i + 1:end])
+        i = end
+    }
+    tell(Told(to: to, text: textAt(host), port: turned(port), facts: all))
+}
+
+fun onAddress(ref: Int, flags: Int, network: Int, error: Int, host: Int, address: Int, ttl: Int, to: Int) {
+    if short(error) != 0 || address == 0 {
+        return
+    }
+    let isSixth = byteAt(address, 1) == 30
+    let text = if isSixth { wire.sixth(bytesAt(address + 8, 16)) } else { bytesAt(address + 4, 4).map { "{it}" }.join(".") }
+    if !text.startsWith("fe80") {
+        tell(Told(to: to, isThere: flags & ADD != 0, text: text, network: short(network)))
+    }
+}
+
+fun onRegister(ref: Int, flags: Int, error: Int, name: Int, kind: Int, domain: Int, to: Int) {
+    tell(Told(to: to, isThere: flags & ADD != 0, error: short(error), text: if short(error) == 0 { textAt(name) } else { "" }))
+}
+
+/// A port with its two bytes the other way round.
+fun turned(port: Int) -> Int = ((port & 255) << 8) | ((port >> 8) & 255)
+
+// ---- the questions
+
+/// One connection to the system's own service, with all questions that go over it.
+@cfg("macos", "ios")
+struct Line {
+    ref: Int
+    socket: Int
+}
+
+@cfg("macos", "ios")
+fun connect() -> Result[Line, Int] {
+    unsafe {
+        let p = cMalloc(8)
+        let e = Int(cConnect(p))
+        let ref = mem.ptr[Int](p).read()
+        cFree(p)
+        if e != 0 { err(e) } else { ok(Line(ref: ref, socket: Int(cSocket(ref)))) }
+    }
+}
+
+/// A question that runs until it is stopped.
+struct Asked {
+    ref: Int
+    to: Int
+}
+
+@cfg("macos", "ios")
+fun ask(line: Line, texts: [String], start: (Int, [Int], Int) -> Int32) -> Result[Asked, Int] {
+    unsafe {
+        let at = cMalloc(8)
+        mem.ptr[Int](at).write(line.ref)
+        let all = texts.map { held(it) }
+        let to = NUMBER.add(1) + 1
+        let e = Int(start(at, all, to))
+        let ref = mem.ptr[Int](at).read()
+        for p in all { cFree(p) }
+        cFree(at)
+        if e != 0 { err(e) } else { ok(Asked(ref: ref, to: to)) }
+    }
+}
+
+@cfg("macos", "ios")
+unsafe fun held(text: String) -> Int = heldBytes(text.bytes())
+
+@cfg("macos", "ios")
+unsafe fun heldBytes(b: [UInt8]) -> Int {
+    let p = cMalloc(b.count + 1)
+    for i in 0..<b.count { mem.ptr[UInt8](p + i).write(b[i]) }
+    mem.ptr[UInt8](p + b.count).write(0)
+    p
+}
+
+/// Lets the system tell what it has; an error when its service is gone.
+@cfg("macos", "ios")
+fun listen(line: Line) -> Int {
+    unsafe {
+        let p = cMalloc(8)
+        defer { cFree(p) }
+        loop {
+            mem.ptr[Int](p).write(line.socket | (1 << 32))
+            if Int(cPoll(p, 1, 0)) < 1 {
+                return 0
+            }
+            let e = Int(cProcess(line.ref))
+            if e != 0 {
+                return e
+            }
+        }
+    }
+}
+
+/// Takes what was told to one of `numbers`.
+fun told(numbers: Set[Int]) -> [Told] = TOLD.with { inout all ->
+    let mine = all.filter { numbers.contains(it.to) }
+    if !mine.isEmpty {
+        all = all.filter { !numbers.contains(it.to) }
+    }
+    mine
+}
+
+fun reason(e: Int) -> String = when e {
+    -65570 -> "this program may not look at the local network: the person can allow it in the settings, under Privacy"
+    -65563 -> "the system's own service for it is not running"
+    _ -> "the system refuses it (error {e} of dns_sd)"
+}
+
+// ---- finding
+
+struct Found {
+    networks: Set[Int] = Set()
+    place: Asked
+    host: String = ""
+    port: Int = 0
+    facts: [String: String] = [:]
+    address: Asked? = nil
+    at: [(String, Int)] = []
+}
+
+@cfg("macos", "ios")
+public fun find(kind: [String], isOpen: Atomic[Bool], tell: ([Service]) -> (), fail: (String) -> ()) -> Result[(), Error] {
+    let line = connect().mapErr { Error.msg(reason(it)) }?
+    task.spawnDetached {
+        var line = line
+        loop {
+            let e = look(line, kind[:2].join("."), isOpen, tell)
+            unsafe { cStop(line.ref) }
+            if !isOpen.load() {
+                break
+            }
+            // (its service was started anew, or the person said no and may say yes yet)
+            fail(reason(e))
+            var next: Line? = nil
+            while next.isNone() && isOpen.load() {
+                time.sleep(1.0)
+                next = connect().ok()
+            }
+            line = next ?? return
+        }
+    }
+    ok(())
+}
+
+@cfg("macos", "ios")
+fun look(line: Line, kind: String, isOpen: Atomic[Bool], tell: ([Service]) -> ()) -> Int {
+    let names = ask(line, [kind, "local."], { at, t, to -> unsafe { cBrowse(at, Int32(SHARED), 0, t[0], t[1], mem.transmute[Int](mem.fn_addr(onName)), to) } })
+    let browse = when names {
+        ok(a) -> a
+        err(e) -> return e
+    }
+    var all: [String: Found] = [:]
+    var numbers: Set[Int] = Set()
+    numbers.insert(browse.to)
+    var last: [Service] = []
+    while isOpen.load() {
+        let e = listen(line)
+        if e != 0 {
+            return e
+        }
+        for t in told(numbers) {
+            if t.error != 0 {
+                return t.error
+            }
+            if t.to == browse.to {
+                var f = all.get(t.text)
+                if t.isThere && f.isNone() {
+                    let p = ask(line, [t.text, kind, "local."], { at, x, to -> unsafe { cResolve(at, Int32(SHARED), 0, x[0], x[1], x[2], mem.transmute[Int](mem.fn_addr(onPlace)), to) } })
+                    if let ok(a) = p {
+                        numbers.insert(a.to)
+                        f = some(Found(place: a))
+                    }
+                }
+                var g = f ?? continue
+                if t.isThere {
+                    g.networks.insert(t.network)
+                } else {
+                    g.networks.remove(t.network)
+                }
+                if g.networks.isEmpty {
+                    all.remove(t.text)
+                    for a in [some(g.place), g.address] {
+                        if let a = a {
+                            numbers.remove(a.to)
+                            unsafe { cStop(a.ref) }
+                        }
+                    }
+                } else {
+                    all[t.text] = g
+                }
+                continue
+            }
+            for (name, f) in all {
+                var g = f
+                if t.to == f.place.to {
+                    g.port = t.port
+                    g.facts = wire.unpacked(t.facts)
+                    if t.text != f.host {
+                        g.host = t.text
+                        g.at = []
+                        if let a = f.address {
+                            numbers.remove(a.to)
+                            unsafe { cStop(a.ref) }
+                        }
+                        g.address = ask(line, [t.text], { at, x, to -> unsafe { cAddress(at, Int32(SHARED), 0, 3, x[0], mem.transmute[Int](mem.fn_addr(onAddress)), to) } }).ok()
+                        if let a = g.address {
+                            numbers.insert(a.to)
+                        }
+                    }
+                    all[name] = g
+                } else if f.address.map { it.to } == some(t.to) {
+                    g.at = g.at.filter { !(it.0 == t.text && it.1 == t.network) }
+                    if t.isThere {
+                        g.at.append((t.text, t.network))
+                    }
+                    all[name] = g
+                }
+            }
+        }
+        let now = listed(all, kind)
+        if now != last {
+            last = now
+            tell(now)
+        }
+        time.sleep(0.05)
+    }
+    0
+}
+
+fun listed(all: [String: Found], kind: String) -> [Service] {
+    var list: [Service] = []
+    for (name, f) in all {
+        if f.at.isEmpty || f.port == 0 {
+            continue
+        }
+        var at: [String] = []
+        for a in f.at.map({ it.0 }).sortedBy({ "{rank(it)}{it}" }) {
+            if at.last() != some(a) {
+                at.append(a)
+            }
+        }
+        let host = if f.host.endsWith(".") { f.host[:f.host.count - 1] } else { f.host }
+        list.append(Service(name: name, kind: kind, host: host, port: f.port, addresses: at, facts: f.facts))
+    }
+    list.sortedBy { it.name }
+}
+
+/// The computer's own loopback last: it is right only on that computer.
+fun rank(a: String) -> Int = if a.startsWith("127.") || a == "::1" { 2 } else if a.contains(":") { 1 } else { 0 }
+
+// ---- announcing
+
+@cfg("macos", "ios")
+public fun announce(kind: [String], name: String, port: Int, facts: [String: String], isOpen: Atomic[Bool], tell: (String) -> (), fail: (String) -> ()) -> Result[(), Error] {
+    let line = connect().mapErr { Error.msg(reason(it)) }?
+    task.spawnDetached {
+        var line = line
+        loop {
+            let e = keep(line, kind[:2].join("."), name, port, facts, isOpen, tell)
+            unsafe { cStop(line.ref) }
+            if !isOpen.load() {
+                break
+            }
+            fail(reason(e))
+            var next: Line? = nil
+            while next.isNone() && isOpen.load() {
+                time.sleep(1.0)
+                next = connect().ok()
+            }
+            line = next ?? return
+        }
+    }
+    ok(())
+}
+
+@cfg("macos", "ios")
+fun keep(line: Line, kind: String, name: String, port: Int, facts: [String: String], isOpen: Atomic[Bool], tell: (String) -> ()) -> Int {
+    let txt = wire.bytesOf(.facts(wire.packed(facts)))
+    let asked = ask(line, [name, kind, "local."], { at, x, to -> unsafe {
+        let p = heldBytes(txt)
+        defer { cFree(p) }
+        cRegister(at, Int32(SHARED), 0, x[0], x[1], x[2], 0, Int32(turned(port)), Int32(txt.count), p, mem.transmute[Int](mem.fn_addr(onRegister)), to)
+    } })
+    let mine = when asked {
+        ok(a) -> a
+        err(e) -> return e
+    }
+    var numbers: Set[Int] = Set()
+    numbers.insert(mine.to)
+    while isOpen.load() {
+        let e = listen(line)
+        if e != 0 {
+            return e
+        }
+        for t in told(numbers) {
+            if t.error != 0 {
+                return t.error
+            }
+            if t.isThere {
+                tell(t.text)
+            }
+        }
+        time.sleep(0.05)
+    }
+    0
+}

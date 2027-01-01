@@ -4,6 +4,7 @@
 
 - `FieldRef.writing` lets an input method (Japanese, Chinese, Korean, accents) write on a canvas: it shows what it composes in the text there and its
   choices beside the caret, and has the keys meanwhile.
+- `[app.network]` in `suraes.toml` (`why` and `services`) lets an app find others in the local network on iOS and macOS, as the `discover` package does.
 - **Fixed:** `CanvasPointer.time` is when a touch happened, not when it was heard: several that came together after a slow frame had one time.
 - **Fixed:** an `AudioPlayer` told to `seek` before its sound was ready began at the start all the same. `player.source()` says what is loaded.
 - **Fixed:** `announce` ended a program on a Mac that had no window, as a test has none.
