@@ -1,5 +1,9 @@
 # Changelog
 
+## Next
+
+- `DragSource(…, files: { … })` can be dragged out of the window as files, to the Finder or to another program (on a Mac).
+
 ## 0.2.0
 
 - `FileTarget` takes files that are dragged onto the window from another program (on a Mac), and `clipboard.copyForms` puts several forms of one

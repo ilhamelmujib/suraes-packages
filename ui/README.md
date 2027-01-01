@@ -153,7 +153,7 @@ How an app keeps its state, how a screen is written, and where each piece goes, 
 | Text and fields | `Text(align:, maxLines:, lineHeight:, italic:, underline:, strike:)`; `Field(autofocus:, onFocus:, maxLength:, filter:, enabled:)`; `fieldRef()` moves the focus, Tab and a "next" return key go to the next field |
 | Drag and drop | `DragSource(child, data: id)` is held to lift it (a mouse drags at once), `DropTarget(child, accepts:, onOver:) { d -> }` takes it: outlined while it is over it, edges of scroll views scroll, what nothing takes slides back; screen readers pick up and drop |
 | Styled text to write in | `DressedField(text, dress)`: paragraphs with looks of their own, for a package that makes an editor of it, as `editor` does |
-| Files from other programs | `FileTarget(child, types: ["png"]) { d -> d.files }` takes what is dragged onto the window from the Finder (on a Mac) |
+| Files from other programs | `FileTarget(child, types: ["png"]) { d -> d.files }` takes what is dragged onto the window from the Finder, `DragSource(child, data: id, files: { [path] })` is dragged out to it (on a Mac) |
 | Code | `CodeEditor(codeBuffer(text, language: CodeLanguage.suraes()))`: colours, line numbers, several carets (Alt-click), undo, marks under the text, only the lines in view laid out; `CodeBuffer` has the editing by itself (`replace`, `find`, `undo`, `onEdit`). No word wrap yet |
 | Desktop | `appMenus` (the menu bar of a Mac), `windowTitle`, `onWindowClose`, `quit`, `pickFolder`; Surinity, the IDE for Suraes, is made with them |
 | Selection | a long press or a double tap selects a word in a `Field` or a `SelectableText`, grips take more, a menu cuts, copies, pastes; the mouse and a right click on a Mac |
