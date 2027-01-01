@@ -4,6 +4,7 @@
 
 - `FieldRef.writing` lets an input method (Japanese, Chinese, Korean, accents) write on a canvas: it shows what it composes in the text there and its
   choices beside the caret, and has the keys meanwhile.
+- **Fixed:** `CanvasPointer.time` is when a touch happened, not when it was heard: several that came together after a slow frame had one time.
 - **Fixed:** an `AudioPlayer` told to `seek` before its sound was ready began at the start all the same. `player.source()` says what is loaded.
 - **Fixed:** `announce` ended a program on a Mac that had no window, as a test has none.
 - `DressedField` is a field whose text has looks: paragraphs with sizes, marks, boxes to tick, bars and pictures, and pieces of them in bold, leaning, coloured or as
