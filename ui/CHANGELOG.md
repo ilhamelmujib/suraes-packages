@@ -2,6 +2,8 @@
 
 ## Next
 
+- `Image(…, otherwise: [ … ])` says what stands there when the picture cannot be read or fetched; `[]` leaves it out, in place of a grey box
+  that stays. An `Avatar` shows the initials then, and a `MarkdownView` the description of the picture.
 - `shapeText` and `shapedCarets` take `axes`: how wide, how leaning, or how heavy between the hundreds a variable font is to be;
   `FontFace.axes` says what there is to set. The widths of letters are found in `gvar` too, for a font without `HVAR`, and a weight axis that
   does not count in hundreds (Skia) is no longer taken for one that does.
