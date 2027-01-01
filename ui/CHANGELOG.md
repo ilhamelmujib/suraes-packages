@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `FileTarget` takes files that are dragged onto the window from another program (on a Mac), and `clipboard.copyForms` puts several forms of one
+  thing on the clipboard, an SVG and its text say; `clipboard.form` reads one.
+- `fullScreen` gives the window all of the screen, on a Mac and on Linux, and `isFullScreen` says whether it has it.
+- `systemPicture` reads the pictures that `image` does not, an iPhone's HEIC say, through the system (on a Mac), upright and with their colours.
 - `FieldRef.writing` lets an input method (Japanese, Chinese, Korean, accents) write on a canvas: it shows what it composes in the text there and its
   choices beside the caret, and has the keys meanwhile.
 - `[app.network]` in `suraes.toml` (`why` and `services`) lets an app find others in the local network on iOS and macOS, as the `discover` package does.
