@@ -4,6 +4,9 @@
 
 - `code.showsUnseen` shows spaces and tabs in a `CodeEditor`. Letters that only look like a space or like nothing (a no-break space, one without
   width, one that turns the direction of the text round) are always outlined: they change what a program means, and nobody sees them.
+- On Linux frames are timed by a clock that is right to the nanosecond; the one before went on only every few milliseconds.
+- `try`, asked over the line to an app in development, gives a view on its screen another value (its padding, colour, words, …) until it is taken
+  back or new code comes.
 - `KeyShortcut("shift shift")` hears a modifier pressed twice by itself, on a Mac, Linux, Windows and in a browser.
 - A program that starts an app in development can ask it things: `app dev --lines` and `app preview` tell a port when `SURAES_APP_SECRET` holds a
   secret for that run, and answer there, one JSON object a line, only to who says it. The first questions: `views`, all that is on the screen with its
