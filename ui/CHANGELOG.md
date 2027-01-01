@@ -19,6 +19,10 @@
   Android tools, platform, NDK, `adb` and emulator. `--get ID` gets it from Apple, Google or Adoptium (`--get android` all of it) and holds what it loads
   itself against the fingerprint in their list. A licence is shown with `--licence` and agreed to with `--accept`, by you: nothing says yes to one that was not
   named. It also lists what can be deleted, with sizes (`--sizes`), and `--remove ID` deletes it. Tried with stand-ins for the downloads, not on an empty Mac.
+- `installedFonts()` lists the fonts of the computer by family, with the weights, slopes and files of each, for a font menu; `useFont` takes one font of
+  a collection (`"/System/Library/Fonts/Avenir.ttc#2"`), and there can be 1,000 families instead of 252. `resetFonts()` lets go of
+  those that were added.
+- `shapeText` gives the picture of an emoji (`GlyphOutline.picture`, with its `box`).
 - `ui.colorProfile(.srgb)` or `.displayP3` says what the numbers of the app's colours mean on a Mac: without it a screen of many colours shows
   them stronger than a browser does. `ui.pickScreenColor { … }` gives the colour of any place on the screen, with the system's loupe.
 - `suraes app pictures` draws every function under `@preview` and holds it against its picture in `tests/pictures`, pixel by pixel, without a window:
