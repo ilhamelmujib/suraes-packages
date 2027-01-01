@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- A method written twice is there once, so the package builds without an error in Suraes 0.7. It does the same as
+  before.
+
 ## 0.5.0
 
 Needs Suraes 0.7 (`suraes = ">=0.7, <0.8"`).

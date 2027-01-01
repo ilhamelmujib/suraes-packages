@@ -67,7 +67,7 @@
       <b>Level with rusqlite</b>, and 2–4.5× ahead of the Go, JavaScript and Python clients
       on scans.
       <br><br>
-      <code>v0.5.0</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
+      <code>v0.5.1</code> · <a href="sqlite/#benchmarks">benchmarks</a> · <a href="sqlite/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
@@ -1108,7 +1108,7 @@
       <h3><a href="tokens/">tokens</a></h3>
       How many tokens a text is, counted as the model counts them, and a text cut so that it fits.
       <br><br>
-      <code>v0.1.0</code> · <a href="tokens/#readme">guide</a> · <a href="tokens/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="tokens/#readme">guide</a> · <a href="tokens/CHANGELOG.md">changes</a>
     </td>
     <td width="50%" valign="top">
       <img src="https://raw.githubusercontent.com/ilhamelmujib/suraes-packages/main/assets/icon-search.svg?v=1" width="48" align="left" alt="">

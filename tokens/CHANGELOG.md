@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- `size()`, how many tokens there are, could not be called: a private method had its name.
+
 ## 0.1.0
 
 The first version.
