@@ -1163,7 +1163,7 @@
       <h3><a href="feed/">feed</a></h3>
       Reads and writes feeds: RSS, Atom, JSON Feed and podcasts, all as one struct.
       <br><br>
-      <code>v0.1.0</code> · <a href="feed/#readme">guide</a> · <a href="feed/CHANGELOG.md">changes</a>
+      <code>v0.1.1</code> · <a href="feed/#readme">guide</a> · <a href="feed/CHANGELOG.md">changes</a>
     </td>
   </tr>
   <tr>
