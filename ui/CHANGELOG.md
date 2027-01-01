@@ -34,6 +34,9 @@
   painting took. A late one names the places in the code that took longest, and one that was built though nothing changed is marked. Nothing is measured until somebody asks, and ten seconds after the last question it ends by itself.
   `changes` tells how often the screen was built and by what (a press, a key, a timer, …), how many of these builds changed nothing, and which views came
   out other than before, in what.
+  `gauges` also tells the start of the app in parts that follow on each other, from its process to the first screen of its own: opening the program, loading its
+  code, its own code before the first screen, the window, and the first frame. Of each frame it says how long the thread only waited.
+- `ui.mark("harbours read")` names a moment in the code; it is shown on the same time as the frames. Only in development, anywhere else it does nothing.
 - An app on a Mac that waits uses less of the processor: its screen is no longer searched for countdowns at each frame, and while only a caret
   blinks or work in the background is waited for, 20 frames a second are asked for in place of 60. Input brings the full pace back at once.
 - `suraes app doctor` says what apps need on this computer, what is missing, why, and how to get it: Xcode, a system for the simulator, Java, and the
