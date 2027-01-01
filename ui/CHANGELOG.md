@@ -26,6 +26,8 @@
   box and the line of code that makes it, and `view`, what one was given (`src/appline.sur`). On a Mac so far; a release has nothing of it.
   `gauges` tells what the app costs: its processor time, its memory, and each frame since the last question with how long building, placing and
   painting took. A late one names the places in the code that took longest, and one that was built though nothing changed is marked. Nothing is measured until somebody asks, and ten seconds after the last question it ends by itself.
+  `changes` tells how often the screen was built and by what (a press, a key, a timer, …), how many of these builds changed nothing, and which views came
+  out other than before, in what.
 - An app on a Mac that waits uses less of the processor: its screen is no longer searched for countdowns at each frame, and while only a caret
   blinks or work in the background is waited for, 20 frames a second are asked for in place of 60. Input brings the full pace back at once.
 - `suraes app doctor` says what apps need on this computer, what is missing, why, and how to get it: Xcode, a system for the simulator, Java, and the
