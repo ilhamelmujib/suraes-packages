@@ -3,7 +3,7 @@
 Reads and writes feeds: RSS, Atom, JSON Feed and podcasts, all as one struct.
 
 ```sh
-suraes add feed                 # or feed@0.1.0
+suraes add feed                 # or feed@0.1.1
 ```
 
 ```suraes
@@ -49,6 +49,17 @@ feed.write(f, format: .atom)           // or .json
 ```
 
 With a sound in `media`, RSS gets the names that Apple Podcasts reads.
+
+## Lists of feeds
+
+Readers give each other the feeds that somebody follows as an OPML file.
+
+```suraes
+for s in feed.readOpml(bytes)? {
+    print("{s.title} {s.address} {s.folder}")       // folder: ["News", "Local"], or [] for none
+}
+feed.writeOpml([feed.Subscription(address: "https://example.com/feed", title: "Example", folder: ["News"])])
+```
 
 ## What it does not do
 

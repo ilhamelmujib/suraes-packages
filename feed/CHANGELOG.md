@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- `readOpml` and `writeOpml`: the list of feeds that readers give to each other, with folders.
+
 ## 0.1.0
 
 The first version.
