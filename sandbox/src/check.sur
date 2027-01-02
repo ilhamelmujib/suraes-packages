@@ -1,0 +1,951 @@
+//! Checks a function as the standard says (the algorithm of its appendix) and writes it anew for `machine` on the way: each value has a
+//! place in the frame that is known here, so nothing is pushed or popped when it runs, and what only copies a value is left out.
+
+import ops
+import shape.{Catch, Code, EXTERN, F32, F64, FUNC, Fault, I32, I64, Module, Reader, Signature}
+
+/// A type that can be any: behind what never goes on.
+const ANY: UInt8 = 0
+/// Places that are only known at the end: constants, and what is kept for a `catch`.
+const CONSTS = 1 << 20
+const KEPT = 1 << 21
+/// The values on the way come last: what is called has its frame from its parameters on, over all that is behind them.
+const VALUES = 1 << 22
+const MOST_CONSTS = 48
+const MOST_LOCALS = 50000
+const MOST_DEEP = 10000
+
+struct Entry {
+    type: UInt8
+    place: Int
+}
+
+enum Kind: Equatable {
+    whole
+    block
+    loops
+    choice
+    other
+    tries
+    catches
+}
+
+struct Scope {
+    kind: Kind
+    from: [UInt8]
+    to: [UInt8]
+    height: Int
+    /// What comes is never done: its types are any.
+    isOpen: Bool = false
+    /// It was never done when this began.
+    wasDead: Bool = false
+    /// What the values that it begins with were, for `else`.
+    begins: [Entry] = []
+    /// The words that wait for where it ends, and the instruction of each.
+    waits: [(Int, Int)] = []
+    /// The same for where its `else` is.
+    other: (Int, Int)? = nil
+    /// Where a loop or a `try` begins, in words.
+    at: Int = 0
+    tick: Int = 0
+    done: Int = 0
+    keeps: Int = 0
+}
+
+class Checker {
+    m: Module
+    r: Reader
+    f: Signature
+    locals: [UInt8]
+    words: [Int32] = []
+    stack: [Entry] = []
+    scopes: [Scope] = []
+    isDead: Bool = false
+    /// How many instructions were written.
+    count: Int = 0
+    highest: Int = 0
+    consts: [Int] = []
+    known: [Int: Int] = [:]
+    kept: Int = 0
+    /// Words that hold a place of `CONSTS` or `KEPT`.
+    later: [Int] = []
+    /// The word with the place that the last instruction writes to, while that can still be changed; -1 for none.
+    target: Int = -1
+    /// The last instruction, when it compares: its first word, which one, and of what.
+    compares: (Int, Int, Int, Int)? = nil
+    catches: [(Catch, Int)] = []
+
+    fun wrong[T](why: String) -> Result[T, Fault] = err(.bad(why))
+
+    // ------------------------------------------------------------------ writing
+
+    fun place(p: Int) {
+        if p >= CONSTS {
+            later.append(words.count)
+            words.append(Int32(p))
+        } else { words.append(Int32(p * 8)) }
+    }
+
+    /// An instruction whose first word behind it is where its outcome goes.
+    fun put(op: Int, d: Int, from: [Int] = []) {
+        if isDead { return }
+        count += 1
+        words.append(Int32(op))
+        target = words.count
+        compares = nil
+        self.place(d)
+        for p in from { self.place(p) }
+    }
+
+    /// One without an outcome.
+    fun tell(op: Int, from: [Int] = []) {
+        if isDead { return }
+        count += 1
+        words.append(Int32(op))
+        (target, compares) = (-1, nil)
+        for p in from { self.place(p) }
+    }
+
+    fun number(v: Int) { if !isDead { words.append(Int32.wrap(v)) } }
+
+    /// Something can come here from elsewhere.
+    fun label() { (target, compares) = (-1, nil) }
+
+    fun own(height: Int) -> Int = VALUES + height
+
+    fun copy(to: Int, from: Int) { if to != from { self.put(ops.COPY, to, [from]) } }
+
+    // ------------------------------------------------------------------ the values
+
+    fun push(t: UInt8) -> Int {
+        let p = self.own(stack.count)
+        stack.append(Entry(t, p))
+        if stack.count > highest { highest = stack.count }
+        p
+    }
+
+    fun pushAt(t: UInt8, place: Int) {
+        stack.append(Entry(t, place))
+        if stack.count > highest { highest = stack.count }
+    }
+
+    fun pop(t: UInt8 = ANY) fails Fault -> Entry {
+        let s = scopes[-1]
+        if stack.count == s.height {
+            if s.isOpen { return ok(Entry(t, self.own(stack.count))) }
+            return self.wrong("A value is missing.")
+        }
+        let e = stack.pop().unwrap()
+        if e.type != t && e.type != ANY && t != ANY { return self.wrong("A value is of another type.") }
+        ok(if e.type == ANY { Entry(t, e.place) } else { e })
+    }
+
+    fun popAll(types: [UInt8]) fails Fault -> [Entry] {
+        var out: [Entry] = []
+        for t in types.reversed() { out.append(self.pop(t)?) }
+        ok(out.reversed())
+    }
+
+    fun pushAll(types: [UInt8]) { for t in types { let _ = self.push(t) } }
+
+    /// The values from `first` on go to places of their own, so that a change of a local does not change them.
+    fun settle(first: Int = 0, withConsts: Bool = false) {
+        for i in first..<stack.count {
+            let p = stack[i].place
+            if p < locals.count || withConsts && p < KEPT {
+                self.copy(self.own(i), p)
+                stack[i] = Entry(stack[i].type, self.own(i))
+            }
+        }
+    }
+
+    fun constant(v: Int, t: UInt8) {
+        if isDead {
+            let _ = self.push(t)
+            return
+        }
+        if let k = known.get(v) { return self.pushAt(t, CONSTS + k) }
+        if consts.count >= MOST_CONSTS {
+            self.put(ops.CONST, self.push(t))
+            self.number(v)
+            self.number(v >> 32)
+            return
+        }
+        known[v] = consts.count
+        self.pushAt(t, CONSTS + consts.count)
+        consts.append(v)
+    }
+
+    fun setLocal(i: Int, e: Entry) {
+        // (who still has the old value takes it along)
+        for k in 0..<stack.count { if stack[k].place == i {
+            self.copy(self.own(k), i)
+            stack[k] = Entry(stack[k].type, self.own(k))
+        } }
+        if isDead || e.place == i { return }
+        // (what was just worked out is worked out into the local)
+        if target >= 0 && e.place == self.own(stack.count) && words[target] == Int32(e.place) {
+            words[target] = Int32(i * 8)
+            var k = later.count - 1
+            while later[k] != target { k -= 1 }
+            later.removeAt(k)
+            (target, compares) = (-1, nil)
+        } else { self.copy(i, e.place) }
+    }
+
+    // ------------------------------------------------------------------ ways
+
+    fun begin(kind: Kind, from: [UInt8], to: [UInt8]) fails Fault {
+        if scopes.count > MOST_DEEP { return self.wrong("A function has too many blocks in each other.") }
+        let all = self.popAll(from)?
+        let h = stack.count
+        for (i, t) in from.enumerate() { self.pushAt(t, all[i].place) }
+        self.settle()
+        if kind == .loops { self.settle(h, withConsts: true) }
+        self.label()
+        var s = Scope(kind, from, to, h, wasDead: isDead, begins: stack[h:].toList(), at: words.count)
+        if kind == .loops || kind == .whole {
+            self.tell(ops.TICK)
+            s.tick = words.count
+            self.number(1)
+            s.done = count
+        }
+        scopes.append(s)
+        ok(())
+    }
+
+    /// What a jump there takes along.
+    fun taken(s: Scope) -> [UInt8] = if s.kind == .loops { s.from } else { s.to }
+
+    fun scopeAt(depth: Int) fails Fault -> Int = if depth >= scopes.count { self.wrong("There is no block {depth} around it.") } else { ok(scopes.count - 1 - depth) }
+
+    /// Whether the values for a jump to `scopes[i]` are where they have to be.
+    fun isThere(i: Int) -> Bool {
+        let s = scopes[i]
+        if s.kind == .whole { return false }
+        let n = self.taken(s).count
+        (0..<n).all({ k -> stack.count - n + k >= 0 && stack[stack.count - n + k].place == self.own(s.height + k) })
+    }
+
+    /// Where a jump leads is written here; `from` is where its instruction begins.
+    fun way(i: Int, from: Int) {
+        if isDead { return }
+        if scopes[i].kind == .loops { words.append(Int32((scopes[i].at - from) * 4)) } else {
+            scopes[i].waits.append((words.count, from))
+            words.append(0)
+        }
+    }
+
+    /// Goes to `scopes[i]` with its values.
+    fun go(i: Int) {
+        if isDead { return }
+        let s = scopes[i]
+        if s.kind == .whole { return self.back() }
+        let n = self.taken(s).count
+        for k in 0..<n { self.copy(self.own(s.height + k), stack[stack.count - n + k].place) }
+        let from = words.count
+        self.tell(ops.GO)
+        self.way(i, from)
+    }
+
+    fun back() {
+        if isDead { return }
+        let n = f.results.count
+        let first = stack.count - n
+        // (one of them could lie where another has to go)
+        if n > 1 { for k in 0..<n {
+            self.copy(self.own(first + k), stack[first + k].place)
+            stack[first + k] = Entry(stack[first + k].type, self.own(first + k))
+        } }
+        for k in 0..<n { self.copy(k, stack[first + k].place) }
+        self.tell(ops.BACK)
+    }
+
+    /// Jumps if `c` is not 0, or if it is with `isNot`; gives the instruction, and the word for where is still to be written.
+    fun jump(c: Entry, isNot: Bool) -> Int {
+        if let (at, op, a, b) = compares { if !isDead && c.place == self.own(stack.count) {
+            while !later.isEmpty && later[-1] >= at { let _ = later.pop() }
+            words = words[:at].toList()
+            count -= 1
+            var (op, a, b) = (op, a, b)
+            if isNot { when (op - ops.EQ) % 6 {
+                0 -> op += 1
+                1 -> op -= 1
+                // (not less is at most, the other way round)
+                2 | 3 -> (op, a, b) = (op + 2, b, a)
+                _ -> (op, a, b) = (op - 2, b, a)
+            } }
+            self.tell(ops.GO_EQ + op - ops.EQ, [a, b])
+            return at
+        } }
+        let at = words.count
+        self.tell(if isNot { ops.GO_UNLESS } else { ops.GO_IF }, [c.place])
+        at
+    }
+
+    fun never() {
+        let h = scopes[-1].height
+        stack = stack[:h].toList()
+        scopes[-1].isOpen = true
+        isDead = true
+    }
+
+    /// The end of a part of a block: its values are where who comes from elsewhere has them, too.
+    fun finish() fails Fault {
+        let s = scopes[-1]
+        let all = self.popAll(s.to)?
+        if stack.count != s.height { return self.wrong("Values are left over at the end of a block.") }
+        if s.kind != .whole { for (k, e) in all.enumerate() { self.copy(self.own(s.height + k), e.place) } } else {
+            for (k, e) in all.enumerate() { self.pushAt(s.to[k], e.place) }
+            self.back()
+            stack = stack[:s.height].toList()
+        }
+        ok(())
+    }
+
+    fun setWay(w: (Int, Int), to: Int) { words[w.0] = Int32((to - w.1) * 4) }
+
+    fun end() fails Fault {
+        self.finish()?
+        let s = scopes[-1]
+        if s.kind == .choice {
+            if s.from != s.to { return self.wrong("An `if` without `else` gives something else than it takes.") }
+            // (without the other way the values stay, where the block would have put them)
+            if let w = s.other {
+                if (0..<s.to.count).any({ k -> s.begins[k].place != self.own(s.height + k) }) {
+                    let from = words.count
+                    self.tell(ops.GO)
+                    if !isDead {
+                        scopes[-1].waits.append((words.count, from))
+                        words.append(0)
+                    }
+                    self.setWay(w, words.count)
+                    isDead = false
+                    for (k, e) in s.begins.enumerate() { self.copy(self.own(s.height + k), e.place) }
+                } else { self.setWay(w, words.count) }
+            }
+        }
+        if s.kind == .tries { self.caught(s) }
+        if s.kind == .loops && !s.wasDead { words[s.tick] = Int32((count - s.done).max(1)) }
+        let last = scopes.pop().unwrap()
+        for w in last.waits { self.setWay(w, words.count) }
+        isDead = s.wasDead
+        self.label()
+        self.pushAll(s.to)
+        ok(())
+    }
+
+    // ------------------------------------------------------------------ exceptions
+
+    /// A `try` ends here, for its catches: nothing that comes later belongs to it.
+    fun caught(s: Scope) {
+        for i in 0..<catches.count { if catches[i].1 == scopes.count - 1 && catches[i].0.to == -1 { catches[i] = (catches[i].0.with(to: s.done), -1) } }
+    }
+
+    fun catching(tag: Int) fails Fault {
+        let s = scopes[-1]
+        if s.kind != .tries && s.kind != .catches { return self.wrong("A `catch` is in no `try`.") }
+        if s.kind == .catches && s.tick == 1 { return self.wrong("Nothing can come after `catch_all`.") }
+        self.finish()?
+        if s.kind == .tries {
+            scopes[-1].done = words.count
+            scopes[-1].keeps = KEPT + kept
+            kept += 1
+        }
+        if !isDead {
+            let from = words.count
+            self.tell(ops.GO)
+            self.way(scopes.count - 1, from)
+        }
+        scopes[-1].kind = .catches
+        scopes[-1].isOpen = false
+        scopes[-1].tick = if tag < 0 { 1 } else { 0 }
+        isDead = s.wasDead
+        self.label()
+        if !isDead { catches.append((Catch(s.at, scopes[-1].done, tag, words.count, scopes[-1].keeps, self.own(s.height), scopes.count - 1), -1)) }
+        if tag >= 0 { self.pushAll(m.types[m.tags[tag]].params) }
+        ok(())
+    }
+
+    fun delegate(depth: Int) fails Fault {
+        let s = scopes[-1]
+        if s.kind != .tries { return self.wrong("A `delegate` is in no `try`.") }
+        self.finish()?
+        // (counted from outside of the `try`)
+        let to = scopes.count - 2 - depth
+        if to < 0 { return self.wrong("There is no block {depth} around it.") }
+        if !s.wasDead { catches.append((Catch(s.at, words.count, -2, level: scopes.count - 1, limit: to), -1)) }
+        let last = scopes.pop().unwrap()
+        for w in last.waits { self.setWay(w, words.count) }
+        isDead = s.wasDead
+        self.label()
+        self.pushAll(s.to)
+        ok(())
+    }
+
+    // ------------------------------------------------------------------ instructions
+
+    fun blockType() fails Fault -> Signature {
+        let b = r.bytes.get(r.at) ?? 0
+        if b == 0x40 {
+            r.at += 1
+            return ok(Signature([], []))
+        }
+        if b >= 0x40 && b < 0x80 { return ok(Signature([], [r.type()?])) }
+        let t = r.signed(33)?
+        if t < 0 || t >= m.types.count { return self.wrong("There is no type {t}.") }
+        ok(m.types[t])
+    }
+
+    fun binary(op: Int, t: UInt8, to: UInt8, isTurned: Bool = false) fails Fault {
+        let b = self.pop(t)?
+        let a = self.pop(t)?
+        self.put(op, self.push(to), if isTurned { [b.place, a.place] } else { [a.place, b.place] })
+        ok(())
+    }
+
+    fun unary(op: Int, t: UInt8, to: UInt8) fails Fault {
+        let a = self.pop(t)?
+        self.put(op, self.push(to), [a.place])
+        ok(())
+    }
+
+    fun comparing(op: Int, t: UInt8, isTurned: Bool) fails Fault {
+        let at = words.count
+        let b = self.pop(t)?
+        let a = self.pop(t)?
+        let (x, y) = if isTurned { (b.place, a.place) } else { (a.place, b.place) }
+        self.put(op, self.push(I32), [x, y])
+        if !isDead { compares = some((at, op, x, y)) }
+        ok(())
+    }
+
+    /// The order of the standard is eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u.
+    fun compared(k: Int, t: UInt8) fails Fault {
+        let base = if t == I32 { ops.EQ } else { ops.EQ + 6 }
+        when k {
+            0..=3 -> self.comparing(base + k, t, false)
+            4 | 5 -> self.comparing(base + k - 2, t, true)
+            6 | 7 -> self.comparing(base + k - 2, t, false)
+            _ -> self.comparing(base + k - 4, t, true)
+        }
+    }
+
+    fun isZero(t: UInt8) fails Fault {
+        self.constant(0, t)
+        self.comparing(if t == I64 { ops.EQ + 6 } else { ops.EQ }, t, false)
+    }
+
+    /// The offset of a load or store of so many bytes.
+    fun memory(log: Int) fails Fault -> Int {
+        let align = r.u32()?
+        let offset = r.u32()?
+        if m.memories.isEmpty { return self.wrong("There is no memory.") }
+        if align > log { return self.wrong("An address is said to be more even than what is there is large.") }
+        ok(offset)
+    }
+
+    fun load(op: Int, log: Int, t: UInt8) fails Fault {
+        let offset = self.memory(log)?
+        self.unary(op, I32, t)?
+        self.number(offset)
+        ok(())
+    }
+
+    fun store(op: Int, log: Int, t: UInt8) fails Fault {
+        let offset = self.memory(log)?
+        let v = self.pop(t)?
+        let a = self.pop(I32)?
+        self.tell(op, [a.place, v.place])
+        self.number(offset)
+        ok(())
+    }
+
+    fun three(op: Int, first: UInt8 = I32, second: UInt8 = I32) fails Fault {
+        let n = self.pop(I32)?
+        let b = self.pop(second)?
+        let a = self.pop(first)?
+        self.tell(op, [a.place, b.place, n.place])
+        ok(())
+    }
+
+    fun table() fails Fault -> Int {
+        let t = r.u32()?
+        if t >= m.tables.count { return self.wrong("There is no table {t}.") }
+        ok(t)
+    }
+
+    fun needsMemory() fails Fault { if m.memories.isEmpty || r.byte()? != 0 { self.wrong("There is no such memory.") } else { ok(()) } }
+
+    fun data() fails Fault -> Int {
+        let d = r.u32()?
+        let n = m.dataCount ?? return self.wrong("The count of the data is not said.")
+        if d >= n { return self.wrong("There is no piece of data {d}.") }
+        ok(d)
+    }
+
+    fun element() fails Fault -> Int {
+        let e = r.u32()?
+        if e >= m.elements.count { return self.wrong("There is no element {e}.") }
+        ok(e)
+    }
+
+    /// The values of a call stand in a row, and there its outcome is, too.
+    fun call(f: Signature, op: Int, more: [Int], at: Int? = nil) fails Fault {
+        let n = f.params.count
+        let all = self.popAll(f.params)?
+        let h = stack.count
+        for (i, e) in all.enumerate() { self.pushAt(f.params[i], e.place) }
+        if !isDead { self.settle(h, withConsts: true) }
+        stack = stack[:h].toList()
+        if f.results.count > n { highest = highest.max(h + f.results.count) }
+        self.tell(op)
+        for v in more { self.number(v) }
+        if let p = at { if !isDead { self.place(p) } }
+        if !isDead { self.place(self.own(h)) }
+        self.pushAll(f.results)
+        ok(())
+    }
+
+    fun one() fails Fault {
+        let op = Int(r.byte()?)
+        when op {
+            0x20 -> {
+                let i = self.local()?
+                self.pushAt(locals[i], i)
+                return ok(())
+            }
+            0x21 -> {
+                let i = self.local()?
+                let e = self.pop(locals[i])?
+                self.setLocal(i, e)
+                return ok(())
+            }
+            0x22 -> {
+                let i = self.local()?
+                let e = self.pop(locals[i])?
+                self.setLocal(i, e)
+                self.pushAt(locals[i], i)
+                return ok(())
+            }
+            0x41 -> {
+                self.constant(r.signed(32)? & 0xffffffff, I32)
+                return ok(())
+            }
+            _ -> {}
+        }
+        if op >= 0x45 && op <= 0xc4 { return self.numeric(op) }
+        if op >= 0x28 && op <= 0x3e {
+            return when op {
+                0x28 -> self.load(ops.LOAD32, 2, I32), 0x29 -> self.load(ops.LOAD64, 3, I64), 0x2a -> self.load(ops.LOAD32, 2, F32), 0x2b -> self.load(ops.LOAD64, 3, F64)
+                0x2c -> self.load(ops.LOAD8_S32, 0, I32), 0x2d -> self.load(ops.LOAD8, 0, I32), 0x2e -> self.load(ops.LOAD16_S32, 1, I32), 0x2f -> self.load(ops.LOAD16, 1, I32)
+                0x30 -> self.load(ops.LOAD8_S64, 0, I64), 0x31 -> self.load(ops.LOAD8, 0, I64), 0x32 -> self.load(ops.LOAD16_S64, 1, I64), 0x33 -> self.load(ops.LOAD16, 1, I64)
+                0x34 -> self.load(ops.LOAD32_S64, 2, I64), 0x35 -> self.load(ops.LOAD32, 2, I64)
+                0x36 -> self.store(ops.STORE32, 2, I32), 0x37 -> self.store(ops.STORE64, 3, I64), 0x38 -> self.store(ops.STORE32, 2, F32), 0x39 -> self.store(ops.STORE64, 3, F64)
+                0x3a -> self.store(ops.STORE8, 0, I32), 0x3b -> self.store(ops.STORE16, 1, I32), 0x3c -> self.store(ops.STORE8, 0, I64), 0x3d -> self.store(ops.STORE16, 1, I64), _ -> self.store(ops.STORE32, 2, I64)
+            }
+        }
+        when op {
+            0x00 -> {
+                self.tell(ops.STOP)
+                self.never()
+            }
+            0x01 -> {}
+            0x02 | 0x03 | 0x06 -> {
+                let t = self.blockType()?
+                self.begin(if op == 2 { .block } else if op == 3 { .loops } else { .tries }, t.params, t.results)?
+            }
+            0x04 -> {
+                let t = self.blockType()?
+                let c = self.pop(I32)?
+                // (what is compared last is asked for in the jump itself, so what has to be put in its place goes before)
+                let isMoved = stack.any({ it.place < locals.count })
+                var at = -1
+                if isMoved && !isDead {
+                    let was = compares
+                    if c.place < locals.count || was == nil {
+                        // (the values move to places of their own: the condition stays where it is)
+                        self.settle()
+                        at = self.jump(c, true)
+                    } else {
+                        // (the comparison is taken back, and done again behind them)
+                        let (w, op, a, b) = was.unwrap()
+                        while !later.isEmpty && later[-1] >= w { let _ = later.pop() }
+                        words = words[:w].toList()
+                        count -= 1
+                        self.label()
+                        self.settle()
+                        let again = words.count
+                        self.put(op, self.own(stack.count), [a, b])
+                        compares = some((again, op, a, b))
+                        at = self.jump(c, true)
+                    }
+                } else { at = self.jump(c, true) }
+                let from = (words.count, at)
+                self.number(0)
+                self.begin(.choice, t.params, t.results)?
+                if !isDead { scopes[-1].other = some(from) }
+            }
+            0x05 -> {
+                let s = scopes[-1]
+                if s.kind != .choice { return self.wrong("An `else` is in no `if`.") }
+                self.finish()?
+                if !isDead {
+                    let from = words.count
+                    self.tell(ops.GO)
+                    self.way(scopes.count - 1, from)
+                }
+                if let w = s.other { self.setWay(w, words.count) }
+                scopes[-1].kind = .other
+                scopes[-1].isOpen = false
+                scopes[-1].other = nil
+                isDead = s.wasDead
+                self.label()
+                stack.addAll(s.begins)
+            }
+            0x07 -> {
+                let t = r.u32()?
+                if t >= m.tags.count { return self.wrong("There is no tag {t}.") }
+                self.catching(t)?
+            }
+            0x19 -> self.catching(-1)?
+            0x18 -> self.delegate(r.u32()?)?
+            0x08 -> {
+                let t = r.u32()?
+                if t >= m.tags.count { return self.wrong("There is no tag {t}.") }
+                let f = m.types[m.tags[t]]
+                self.call(Signature(f.params, []), ops.THROW, [t, f.params.count])?
+                self.never()
+            }
+            0x09 -> {
+                let i = self.scopeAt(r.u32()?)?
+                if scopes[i].kind != .catches { return self.wrong("A `rethrow` is in no `catch`.") }
+                self.tell(ops.RETHROW, [scopes[i].keeps])
+                self.never()
+            }
+            0x0b -> self.end()?
+            0x0c -> {
+                let i = self.scopeAt(r.u32()?)?
+                let all = self.popAll(self.taken(scopes[i]))?
+                for e in all { self.pushAt(e.type, e.place) }
+                self.go(i)
+                self.never()
+            }
+            0x0d -> {
+                let i = self.scopeAt(r.u32()?)?
+                let c = self.pop(I32)?
+                let types = self.taken(scopes[i])
+                // (before the values are looked at: the comparison stands right before its jump)
+                let isReal = stack.count - scopes[-1].height >= types.count
+                if isDead || !isReal {
+                    let _ = self.popAll(types)?
+                    self.pushAll(types)
+                } else {
+                    for (k, t) in types.enumerate() { let e = stack[stack.count - types.count + k].type
+                        if e != t && e != ANY { return self.wrong("A value is of another type.") } }
+                    if self.isThere(i) {
+                        let at = self.jump(c, false)
+                        self.way(i, at)
+                    } else {
+                        let at = self.jump(c, true)
+                        let w = (words.count, at)
+                        self.number(0)
+                        let were = stack
+                        self.go(i)
+                        stack = were
+                        self.setWay(w, words.count)
+                        self.label()
+                    }
+                }
+            }
+            0x0e -> self.ways()?
+            0x0f -> {
+                let all = self.popAll(f.results)?
+                for e in all { self.pushAt(e.type, e.place) }
+                self.back()
+                self.never()
+            }
+            0x10 -> {
+                let i = r.u32()?
+                if i >= m.functions.count { return self.wrong("There is no function {i}.") }
+                self.call(m.types[m.functions[i]], ops.CALL, [i])?
+            }
+            0x11 -> {
+                let t = r.u32()?
+                if t >= m.types.count { return self.wrong("There is no type {t}.") }
+                let k = self.table()?
+                if m.tables[k].0 != FUNC { return self.wrong("A table holds no functions.") }
+                let c = self.pop(I32)?
+                // (its place can be where a value of the call is put)
+                var at = c.place
+                if !isDead && at >= VALUES {
+                    at = KEPT + kept
+                    kept += 1
+                    self.copy(at, c.place)
+                }
+                self.call(m.types[t], ops.CALL_AT, [k, t], some(at))?
+            }
+            0x1a -> { let _ = self.pop()? }
+            0x1b | 0x1c -> {
+                var t = ANY
+                if op == 0x1c {
+                    if r.u32()? != 1 { return self.wrong("A `select` has to say one type.") }
+                    t = r.type()?
+                }
+                let c = self.pop(I32)?
+                let b = self.pop(t)?
+                let a = self.pop(if t == ANY { b.type } else { t })?
+                let is = if a.type == ANY { b.type } else { a.type }
+                if op == 0x1b && (is == FUNC || is == EXTERN) { return self.wrong("A `select` of references has to say their type.") }
+                self.put(ops.SELECT, self.push(is), [c.place, a.place, b.place])
+            }
+            0x23 | 0x24 -> {
+                let g = r.u32()?
+                if g >= m.globals.count { return self.wrong("There is no global {g}.") }
+                let (t, isVar) = m.globals[g]
+                if op == 0x23 {
+                    self.put(ops.GET, self.push(t))
+                    self.number(g * 8)
+                } else {
+                    if !isVar { return self.wrong("The global {g} does not change.") }
+                    let e = self.pop(t)?
+                    self.tell(ops.SET, [e.place])
+                    self.number(g * 8)
+                }
+            }
+            0x25 -> {
+                let k = self.table()?
+                self.unary(ops.TABLE_GET, I32, m.tables[k].0)?
+                self.number(k)
+            }
+            0x26 -> {
+                let k = self.table()?
+                let v = self.pop(m.tables[k].0)?
+                let a = self.pop(I32)?
+                self.tell(ops.TABLE_SET, [a.place, v.place])
+                self.number(k)
+            }
+            0x3f -> {
+                self.needsMemory()?
+                self.put(ops.MEMORY_SIZE, self.push(I32))
+            }
+            0x40 -> {
+                self.needsMemory()?
+                self.unary(ops.MEMORY_GROW, I32, I32)?
+            }
+            0x42 -> self.constant(r.signed(64)?, I64)
+            0x43 -> self.constant(r.fixed(4)?, F32)
+            0x44 -> self.constant(r.fixed(8)?, F64)
+            0xd0 -> self.constant(0, r.refType()?)
+            0xd1 -> {
+                let e = self.pop()?
+                if e.type != FUNC && e.type != EXTERN && e.type != ANY { return self.wrong("This is no reference.") }
+                self.pushAt(I64, e.place)
+                self.isZero(I64)?
+            }
+            0xd2 -> {
+                let f = r.u32()?
+                if f >= m.functions.count || !m.named.contains(f) { return self.wrong("The function {f} is not there, or not said to be named.") }
+                self.put(ops.REF_FUNC, self.push(FUNC))
+                self.number(f)
+            }
+            0xfc -> self.more(r.u32()?)?
+            _ -> return self.wrong("There is an instruction that is not known here: {op}.")
+        }
+        ok(())
+    }
+
+    fun local() fails Fault -> Int {
+        let i = r.u32()?
+        if i >= locals.count { return self.wrong("There is no local {i}.") }
+        ok(i)
+    }
+
+    fun ways() fails Fault {
+        var all: [Int] = []
+        for _ in 0..<r.count()? { all.append(self.scopeAt(r.u32()?)?) }
+        let last = self.scopeAt(r.u32()?)?
+        let c = self.pop(I32)?
+        let n = self.taken(scopes[last]).count
+        for i in all + [last] {
+            let t = self.taken(scopes[i])
+            if t.count != n { return self.wrong("The ways of a `br_table` take different values.") }
+            // (looked at only: where nothing goes on one value can be of every type that is asked for)
+            let were = stack
+            let _ = self.popAll(t)?
+            stack = were
+        }
+        if !isDead {
+            let from = words.count
+            self.tell(ops.GO_TABLE, [c.place])
+            self.number(all.count)
+            var apart: [(Int, Int)] = []
+            for i in all + [last] { if self.isThere(i) { self.way(i, from) } else {
+                apart.append((i, words.count))
+                words.append(0)
+            } }
+            // (one that has to put values in their place first does that on its way)
+            let were = stack
+            var known: [Int: Int] = [:]
+            for (i, w) in apart {
+                if let at = known.get(i) {
+                    self.setWay((w, from), at)
+                    continue
+                }
+                known[i] = words.count
+                self.setWay((w, from), words.count)
+                stack = were
+                self.go(i)
+            }
+        }
+        self.never()
+        ok(())
+    }
+
+    fun numeric(op: Int) fails Fault {
+        if op == 0x45 { return self.isZero(I32) }
+        if op <= 0x4f { return self.compared(op - 0x46, I32) }
+        if op == 0x50 { return self.isZero(I64) }
+        if op <= 0x5a { return self.compared(op - 0x51, I64) }
+        if op <= 0x66 {
+            // eq, ne, lt, gt, le, ge
+            let (k, t, base) = if op <= 0x60 { (op - 0x5b, F32, ops.F32_EQ) } else { (op - 0x61, F64, ops.F64_EQ) }
+            return self.binary(base + [0, 1, 2, 2, 3, 3][k], t, I32, k == 3 || k == 5)
+        }
+        if op <= 0x8a {
+            let (k, t, more) = if op <= 0x78 { (op - 0x67, I32, 0) } else { (op - 0x79, I64, ops.WIDE) }
+            let isWide = t == I64
+            return when k {
+                0 -> self.unary(ops.CLZ + more, t, t), 1 -> self.unary(ops.CTZ + more, t, t), 2 -> self.unary(ops.ONES + more, t, t)
+                3 -> self.binary(if isWide { ops.ADD64 } else { ops.ADD32 }, t, t)
+                4 -> self.binary(if isWide { ops.SUB64 } else { ops.SUB32 }, t, t)
+                5 -> self.binary(if isWide { ops.MUL64 } else { ops.MUL32 }, t, t)
+                6..=9 -> self.binary(ops.DIV_S + more + k - 6, t, t)
+                10..=12 -> self.binary(ops.AND + k - 10, t, t)
+                13 -> self.binary(if isWide { ops.SHL64 } else { ops.SHL32 }, t, t)
+                14 -> self.binary(if isWide { ops.SHR64_S } else { ops.SHR32_S }, t, t)
+                15 -> self.binary(if isWide { ops.SHR64_U } else { ops.SHR32_U }, t, t)
+                16 -> self.binary(ops.ROTL + more, t, t)
+                _ -> self.binary(ops.ROTR + more, t, t)
+            }
+        }
+        if op <= 0xa6 {
+            // abs, neg, ceil, floor, trunc, nearest, sqrt, add, sub, mul, div, min, max, copysign
+            let (k, t, base, sums) = if op <= 0x98 { (op - 0x8b, F32, ops.F32_ABS, ops.F32_ADD) } else { (op - 0x99, F64, ops.F64_ABS, ops.F64_ADD) }
+            return if k < 7 { self.unary(base + k, t, t) } else if k < 11 { self.binary(sums + k - 7, t, t) } else { self.binary(base + k - 4, t, t) }
+        }
+        if op == 0xa7 { return self.unary(ops.WRAP, I64, I32) }
+        if op == 0xac { return self.unary(ops.SIGNED, I32, I64) }
+        // (the same bits: only the type is another)
+        if op == 0xad || op >= 0xbc && op <= 0xbf {
+            let (a, b) = when op { 0xad -> (I32, I64), 0xbc -> (F32, I32), 0xbd -> (F64, I64), 0xbe -> (I32, F32), _ -> (I64, F64) }
+            let e = self.pop(a)?
+            self.pushAt(b, e.place)
+            return ok(())
+        }
+        if op <= 0xbb {
+            let from = [F32, F32, F64, F64, I32, I32, F32, F32, F64, F64, I32, I32, I64, I64, F64, I32, I32, I64, I64, F32][op - 0xa8]
+            let to = if op <= 0xab { I32 } else if op <= 0xb1 { I64 } else if op <= 0xb6 { F32 } else { F64 }
+            return self.unary(ops.CONVERT + op - 0xa8, from, to)
+        }
+        when op {
+            0xc0 -> self.unary(ops.EXT8_32, I32, I32), 0xc1 -> self.unary(ops.EXT16_32, I32, I32), 0xc2 -> self.unary(ops.EXT8_64, I64, I64), 0xc3 -> self.unary(ops.EXT16_64, I64, I64), _ -> self.unary(ops.SIGNED, I64, I64)
+        }
+    }
+
+    fun more(op: Int) fails Fault {
+        when op {
+            0..=7 -> return self.unary(ops.SAT + op, if op % 4 < 2 { F32 } else { F64 }, if op < 4 { I32 } else { I64 })
+            8 -> {
+                let d = self.data()?
+                self.needsMemory()?
+                self.three(ops.MEMORY_INIT)?
+                self.number(d)
+            }
+            9 -> {
+                let d = self.data()?
+                self.tell(ops.DATA_DROP)
+                self.number(d)
+            }
+            10 -> {
+                self.needsMemory()?
+                self.needsMemory()?
+                self.three(ops.MEMORY_COPY)?
+            }
+            11 -> {
+                self.needsMemory()?
+                self.three(ops.MEMORY_FILL)?
+            }
+            12 -> {
+                let e = self.element()?
+                let k = self.table()?
+                if m.elements[e].type != m.tables[k].0 { return self.wrong("An element is of another type than its table.") }
+                self.three(ops.TABLE_INIT)?
+                self.number(k)
+                self.number(e)
+            }
+            13 -> {
+                let e = self.element()?
+                self.tell(ops.ELEM_DROP)
+                self.number(e)
+            }
+            14 -> {
+                let to = self.table()?
+                let from = self.table()?
+                if m.tables[to].0 != m.tables[from].0 { return self.wrong("Two tables are of different types.") }
+                self.three(ops.TABLE_COPY)?
+                self.number(to)
+                self.number(from)
+            }
+            15 -> {
+                let k = self.table()?
+                let n = self.pop(I32)?
+                let v = self.pop(m.tables[k].0)?
+                self.put(ops.TABLE_GROW, self.push(I32), [v.place, n.place])
+                self.number(k)
+            }
+            16 -> {
+                let k = self.table()?
+                self.put(ops.TABLE_SIZE, self.push(I32))
+                self.number(k)
+            }
+            17 -> {
+                let k = self.table()?
+                self.three(ops.TABLE_FILL, I32, m.tables[k].0)?
+                self.number(k)
+            }
+            _ -> return self.wrong("There is an instruction that is not known here: 252 {op}.")
+        }
+        ok(())
+    }
+
+    fun whole() fails Fault -> Code {
+        self.begin(.whole, [], f.results)?
+        while !scopes.isEmpty { self.one()? }
+        if r.at != r.end { return self.wrong("A function goes on behind its end.") }
+        // (locals cost something too: they are made anew at each call)
+        words[1] = Int32(count.max(1) + locals.count / 8)
+        let constsAt = locals.count
+        let keptAt = constsAt + consts.count
+        let valuesAt = keptAt + kept
+        fun real(p: Int) -> Int = (if p >= VALUES { valuesAt + p - VALUES } else if p >= KEPT { keptAt + p - KEPT } else { constsAt + p - CONSTS }) * 8
+        for i in later { words[i] = Int32(real(Int(words[i]))) }
+        ok(Code(words, (valuesAt + highest).max(f.results.count), f.params.count, locals.count - f.params.count, f.results.count, constsAt, consts, catches.map({ p ->
+            let c = p.0
+            c.with(from: c.from * 4, to: c.to * 4, go: c.go * 4, keeps: if c.keeps >= KEPT { real(c.keeps) } else { 0 }, values: real(c.values))
+        })))
+    }
+}
+
+/// The function `index` of the module, whose body `r` is at.
+public fun function(m: Module, index: Int, r: Reader) fails Fault -> Code {
+    let f = m.types[m.functions[index]]
+    var locals = f.params
+    for _ in 0..<r.count()? {
+        let n = r.u32()?
+        if n > MOST_LOCALS - locals.count { return err(.bad("A function has too many locals.")) }
+        let t = r.type()?
+        for _ in 0..<n { locals.append(t) }
+    }
+    Checker(m: m, r: r, f: f, locals: locals).whole()
+}

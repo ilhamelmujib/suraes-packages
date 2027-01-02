@@ -1,0 +1,373 @@
+//! What modules are made of while they run: functions, memories, tables and globals. They are blocks of memory with addresses, for
+//! `machine` to go through quickly; the store owns all of them, and gives them back when it ends.
+
+import raw
+import shape.{Code, Export, FUNC, Fault, I32, Item, Module, Piece, Range, Signature, Start}
+
+// A function: 0 its code (0 when it is the app's), 8 the bytes of its frame, 16 the parameters, 24 the locals behind them, 32 its
+// constants, 40 how many, 48 the instance, 56 its type, 64 the results, 72 the number of the app's function, 80 its catches, 88 how
+// many, 96 its index, 104 where the constants go in the frame.
+public const FUNCTION = 112
+// An instance: 0 its memory, 8 globals, 16 tables, 24 functions, 32 types, 40 datas, 48 elements (each the address and how many),
+// 56 tags, 64 its number.
+public const INSTANCE = 72
+// A memory: 0 the address, 8 its bytes, 16 the most pages, 24 for how many bytes there is room.
+// A table: the same of references.
+public const PAGE = 65536
+
+/// A number that goes into a function or comes out of it.
+public enum Value: Equatable {
+    i32(Int)
+    i64(Int)
+    f32(Float)
+    f64(Double)
+    /// A function or something of the app's, as the module names it; 0 for none.
+    ref(Int)
+
+    public fun bits() -> Int = when self { .i32(v) -> v & 0xffffffff, .i64(v) -> v, .f32(v) -> Int(v.toBits()) & 0xffffffff, .f64(v) -> v.toBits(), .ref(v) -> v }
+}
+
+/// What a module may use up.
+public struct Limits {
+    /// Of all its memories together, in bytes.
+    public memory: Int = 256 << 20
+    /// Of the values of calls in each other, in bytes.
+    public stack: Int = 4 << 20
+    /// How many calls may be in each other.
+    public calls: Int = 20000
+    /// The entries of all tables together.
+    public entries: Int = 10_000_000
+    /// After so many steps `mayGoOn` of the store is asked.
+    public steps: Int = 2_000_000
+}
+
+/// What another module can import.
+public enum Linked {
+    function(Int)
+    table(Int, UInt8)
+    memory(Int)
+    global(Int, UInt8, Bool)
+    tag(Int)
+}
+
+/// A call of one of the app's functions. What it says is checked by `Memory`; numbers of 32 bits come without a sign unless asked for.
+public class Call {
+    /// Where the values are.
+    at: Int = 0
+    instance: Int = 0
+    internal why: String? = nil
+    store: Store
+
+    public fun int(i: Int) -> Int = unsafe { raw.ld(at + i * 8) }
+    /// The same number with its sign.
+    public fun signed(i: Int) -> Int = unsafe { raw.ld32s(at + i * 8) }
+    public fun double(i: Int) -> Double = unsafe { raw.real64(at + i * 8) }
+    public fun float(i: Int) -> Float = unsafe { raw.real32(at + i * 8) }
+    public fun give(v: Value, i: Int = 0) { unsafe { raw.st(at + i * 8, v.bits()) } }
+    /// The module ends here, for this reason.
+    public fun stop(reason: String) { why = some(reason) }
+    public fun memory() -> Memory = Memory(unsafe { raw.ld(instance) }, store)
+}
+
+/// The memory of a module. What is not in it is not read, and not written.
+public struct Memory {
+    block: Int
+    store: Store
+
+    public fun count() -> Int = if block == 0 { 0 } else { unsafe { raw.ld(block + 8) } }
+
+    fun has(at: Int, n: Int) -> Bool = at >= 0 && n >= 0 && at <= self.count() && n <= self.count() - at
+
+    public fun read(at: Int, n: Int) -> [UInt8]? {
+        if !self.has(at, n) { return nil }
+        let a = unsafe { raw.ld(block) } + at
+        var out: [UInt8] = []
+        for i in 0..<n { out.append(UInt8(unsafe { raw.ld8(a + i) })) }
+        out
+    }
+
+    /// `false` when it does not fit.
+    public fun write(at: Int, bytes: [UInt8]) -> Bool {
+        if !self.has(at, bytes.count) { return false }
+        let a = unsafe { raw.ld(block) } + at
+        for (i, b) in bytes.enumerate() { unsafe { raw.st8(a + i, Int(b)) } }
+        true
+    }
+
+    public fun number(at: Int) -> Int? = if self.has(at, 4) { unsafe { raw.ld32(raw.ld(block) + at) } } else { nil }
+    public fun setNumber(at: Int, v: Int) -> Bool {
+        if !self.has(at, 4) { return false }
+        unsafe { raw.st32(raw.ld(block) + at, v) }
+        true
+    }
+    public fun setLong(at: Int, v: Int) -> Bool {
+        if !self.has(at, 8) { return false }
+        unsafe { raw.st(raw.ld(block) + at, v) }
+        true
+    }
+}
+
+/// An exception that is on its way or kept.
+public struct Thrown {
+    public tag: Int
+    public values: [Int]
+}
+
+public class Store: Drop {
+    public limits: Limits = Limits()
+    owned: [Int] = []
+    resized: [Int] = []
+    internal links: [String: Linked] = [:]
+    types: [Signature] = []
+    internal tags: [Int] = []
+    internal hosts: [(Call) -> ()] = []
+    instances: [Int] = []
+    internal modules: [Module] = []
+    usedMemory: Int = 0
+    usedEntries: Int = 0
+    /// Asked now and then while something runs; `false` ends it.
+    public mayGoOn: (() -> Bool)? = nil
+    // what the machine goes with
+    internal stack: Int = 0
+    internal calls: Int = 0
+    internal top: Int = 0
+    internal depth: Int = 0
+    internal left: Int = 0
+    internal why: String = ""
+    internal thrown: [Int: Thrown] = [:]
+    internal nextThrown: Int = 0
+    internal sweepAt: Int = 1000
+    /// The exception that is on its way.
+    internal flying: Int = 0
+    internal caughtFp: Int = 0
+    internal caughtIn: Int = 0
+    internal caughtDepth: Int = 0
+
+    fun drop() {
+        for p in resized { raw.give(unsafe { raw.ld(p) }) }
+        for p in owned { raw.give(p) }
+        raw.give(stack)
+        raw.give(calls)
+    }
+
+    internal fun block(n: Int) -> Int {
+        let p = raw.zeros(n)
+        owned.append(p)
+        p
+    }
+
+    internal fun typeOf(s: Signature) -> Int {
+        if let i = types.firstIndex({ it == s }) { return i }
+        types.append(s)
+        types.count - 1
+    }
+
+    internal fun signature(i: Int) -> Signature = types[i]
+
+    // ------------------------------------------------------------------ what the app gives
+
+    /// A function of the app's that modules can import.
+    public fun function(module: String, name: String, params: [UInt8] = [], results: [UInt8] = [], body: (Call) -> ()) {
+        let f = self.block(FUNCTION)
+        unsafe {
+            raw.st(f + 8, params.count.max(results.count) * 8)
+            raw.st(f + 16, params.count)
+            raw.st(f + 56, self.typeOf(Signature(params, results)))
+            raw.st(f + 64, results.count)
+            raw.st(f + 72, hosts.count)
+        }
+        hosts.append(body)
+        links[key(module, name)] = .function(f)
+    }
+
+    public fun global(module: String, name: String, type: UInt8, v: Value) {
+        let g = self.block(8)
+        unsafe { raw.st(g, v.bits()) }
+        links[key(module, name)] = .global(g, type, false)
+    }
+
+    public fun memory(module: String, name: String, pages: Int, most: Int? = nil) fails Fault {
+        links[key(module, name)] = .memory(self.newMemory(Range(pages, most))?)
+        ok(())
+    }
+
+    public fun table(module: String, name: String, count: Int, most: Int? = nil) fails Fault {
+        links[key(module, name)] = .table(self.newTable(Range(count, most))?, FUNC)
+        ok(())
+    }
+
+    // ------------------------------------------------------------------ memories and tables
+
+    internal fun newMemory(r: Range) fails Fault -> Int {
+        let n = r.least * PAGE
+        if n > limits.memory - usedMemory { return err(.missing("It wants more memory than it may have.")) }
+        let m = self.block(32)
+        let p = raw.zeros(n)
+        if p == 0 { return err(.missing("There is not enough memory.")) }
+        resized.append(m)
+        usedMemory += n
+        unsafe {
+            raw.st(m, p)
+            raw.st(m + 8, n)
+            raw.st(m + 16, r.most ?? 65536)
+            raw.st(m + 24, n)
+        }
+        ok(m)
+    }
+
+    internal fun newTable(r: Range) fails Fault -> Int {
+        if r.least > limits.entries - usedEntries { return err(.missing("It wants larger tables than it may have.")) }
+        let t = self.block(32)
+        let p = raw.zeros(r.least * 8)
+        if p == 0 { return err(.missing("There is not enough memory.")) }
+        resized.append(t)
+        usedEntries += r.least
+        unsafe {
+            raw.st(t, p)
+            raw.st(t + 8, r.least)
+            raw.st(t + 16, r.most ?? 0xffffffff)
+            raw.st(t + 24, r.least)
+        }
+        ok(t)
+    }
+
+    /// How many there were, or -1. `size` is the bytes of each.
+    fun grow(block: Int, more: Int, count: Int, most: Int, unit: Int) -> Bool {
+        if more > most - count { return false }
+        let p = unsafe { raw.ld(block) }
+        let room = unsafe { raw.ld(block + 24) }
+        let want = (count + more) * unit
+        let isMemory = unit == PAGE
+        let (has, now) = if isMemory { (room, want) } else { (room * 8, want) }
+        if now > has {
+            let size = now.max((has + has / 2).min(most * unit) / unit * unit)
+            let q = raw.zeros(size)
+            if q == 0 { return false }
+            raw.move(q, p, count * unit)
+            raw.give(p)
+            unsafe {
+                raw.st(block, q)
+                raw.st(block + 24, if isMemory { size } else { size / 8 })
+            }
+        }
+        unsafe { raw.st(block + 8, if isMemory { now } else { count + more }) }
+        true
+    }
+
+    internal fun growMemory(m: Int, more: Int) -> Int {
+        let pages = unsafe { raw.ld(m + 8) } / PAGE
+        if more * PAGE > limits.memory - usedMemory || !self.grow(m, more, pages, unsafe { raw.ld(m + 16) }, PAGE) { return -1 }
+        usedMemory += more * PAGE
+        pages
+    }
+
+    internal fun growTable(t: Int, more: Int, v: Int) -> Int {
+        let n = unsafe { raw.ld(t + 8) }
+        if more > limits.entries - usedEntries || !self.grow(t, more, n, unsafe { raw.ld(t + 16) }, 8) { return -1 }
+        usedEntries += more
+        let p = unsafe { raw.ld(t) }
+        for i in n..<n + more { unsafe { raw.st(p + i * 8, v) } }
+        n
+    }
+
+    // ------------------------------------------------------------------ for the machine
+
+    internal fun trap(s: String) -> Bool {
+        why = s
+        false
+    }
+
+    /// Where the memory of an instance is, and how large.
+    internal fun memoryOf(instance: Int) -> (Int, Int) = unsafe {
+        let m = raw.ld(instance)
+        if m == 0 { (0, 0) } else { (raw.ld(m), raw.ld(m + 8)) }
+    }
+
+    /// The steps are used up: whether it may have more.
+    internal fun goesOn(over: Int) -> Bool {
+        left = limits.steps + over
+        if let ask = mayGoOn { ask() } else { true }
+    }
+
+    /// Calls a function of the app's.
+    internal fun host(f: Int, base: Int, instance: Int, now: Int) -> Bool {
+        let (wasTop, wasDepth) = (top, depth)
+        let c = Call(at: base, instance: instance, store: self)
+        unsafe {
+            if base + raw.ld(f + 8) > stack + limits.stack { return self.trap("call stack exhausted") }
+            (top, depth) = (base + raw.ld(f + 8), now)
+            hosts[raw.ld(f + 72)](c)
+        }
+        (top, depth) = (wasTop, wasDepth)
+        if let s = c.why { self.trap(s) } else { true }
+    }
+
+    // ------------------------------------------------------------------ exceptions
+
+    /// Who catches what is `flying`, asked from where it came from outwards: the place in the code, or 0. Its frame is in `caught…` then.
+    internal fun catcher(pc: Int, fp: Int, f: Int, depth: Int, ground: Int) -> Int {
+        let t = thrown.get(flying) ?? return 0
+        var (pc, fp, f, depth) = (pc, fp, f, depth)
+        unsafe {
+            loop {
+                let at = pc - raw.ld(f)
+                var limit = 1 << 40
+                let tags = raw.ld(raw.ld(f + 48) + 56)
+                for i in 0..<raw.ld(f + 88) {
+                    let c = raw.ld(f + 80) + i * 64
+                    if raw.ld(c) >= at || at > raw.ld(c + 8) || raw.ld(c + 48) > limit { continue }
+                    let tag = raw.ld(c + 16)
+                    if tag == -2 {
+                        limit = raw.ld(c + 56)
+                        continue
+                    }
+                    if tag >= 0 && raw.ld(tags + tag * 8) != t.tag { continue }
+                    raw.st(fp + raw.ld(c + 32), flying)
+                    if tag >= 0 { for (k, v) in t.values.enumerate() { raw.st(fp + raw.ld(c + 40) + k * 8, v) } }
+                    (caughtFp, caughtIn, caughtDepth) = (fp, f, depth)
+                    return raw.ld(f) + raw.ld(c + 24)
+                }
+                depth -= 1
+                if depth < ground { return 0 }
+                pc = raw.ld(calls + depth * 24)
+                fp = raw.ld(calls + depth * 24 + 8)
+                f = raw.ld(calls + depth * 24 + 16)
+            }
+        }
+    }
+
+    /// Keeps an exception and gives its name; one without values is the same each time.
+    internal fun keep(tag: Int, values: [Int], until: Int) -> Int {
+        if values.isEmpty {
+            let id = MARK | tag
+            if thrown.get(id) == nil { thrown[id] = Thrown(tag, values) }
+            return id
+        }
+        if thrown.count >= sweepAt { self.sweep(until) }
+        nextThrown += 1
+        let id = MARK | 1 << 32 | nextThrown
+        thrown[id] = Thrown(tag, values)
+        id
+    }
+
+    /// Those that nothing on the stack names are over.
+    fun sweep(until: Int) {
+        var live: Map[Int, Thrown] = [:]
+        for i in 0..<(until - stack) / 8 {
+            let v = unsafe { raw.ld(stack + i * 8) }
+            if v & MARK == MARK { if let t = thrown.get(v) { live[v] = t } }
+        }
+        thrown = live
+        sweepAt = (live.count * 2).max(1000)
+    }
+}
+
+/// What the name of an exception has on top, so that hardly a number is taken for one.
+const MARK = 0x5ca7 << 44
+
+public fun key(module: String, name: String) -> String = "{module}\n\n{name}"
+
+public fun typeFits(has: Range, wants: Range) -> Bool {
+    if has.least < wants.least { return false }
+    if let w = wants.most { if let h = has.most { h <= w } else { false } } else { true }
+}

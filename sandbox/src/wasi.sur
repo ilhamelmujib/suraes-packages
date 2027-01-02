@@ -1,0 +1,218 @@
+//! A whole program in the sandbox: what it reads and writes, its words and its clock. It has no files and no network. Programs of
+//! Suraes ask for a few things more of their host (`docs/web-host.md` of Suraes): they are here too.
+
+import raw
+import shape.{F64, Fault, I32, I64, Item, Module}
+import store.{Call, Store, Value, key}
+import instance.{Instance}
+import std.bytes
+import std.crypto
+import std.time
+
+/// What a program is given, and who hears from it.
+public struct World {
+    /// Its name first, as programs expect.
+    public args: [String] = ["program"]
+    public variables: [String: String] = [:]
+    /// What it reads: the next bytes, or nil when there is no more. It may wait here.
+    public input: () -> [UInt8]? = { nil }
+    public output: ([UInt8]) -> () = { _ -> }
+    public errors: ([UInt8]) -> () = { _ -> }
+    /// More than this it may not write, in bytes.
+    public most: Int = 64 << 20
+}
+
+const WASI = "wasi_snapshot_preview1"
+const BADF = 8
+const INVAL = 28
+const NOSYS = 52
+const SPIPE = 70
+const ENDED = "the program ended"
+
+@extern("strtod")
+unsafe fun strtod(text: Int, end: Int) -> Double
+@extern("atan2")
+unsafe fun cAtan2(a: Double, b: Double) -> Double
+@extern("snprintf")
+@variadic
+unsafe fun snprintf(to: Int, n: Int, form: Int) -> Int32
+
+/// Of a program that runs.
+class Running {
+    world: World
+    code: Int = 0
+    left: [UInt8] = []
+    at: Int = 0
+    written: Int = 0
+}
+
+/// Runs `m` from `_start` to its end, and gives the code that it ends with. `store` has the limits, and may have more for it to import.
+public fun run(m: Module, world: World = World(), store: Store = Store()) fails Fault -> Int {
+    let r = Running(world: world)
+    connect(store, m, r)
+    let i = store.begin(m)?
+    when i.call("_start") {
+        ok(_) -> ok(r.code)
+        err(e) -> {
+            if e.message() == ENDED { return ok(r.code) }
+            // (what it wrote before, and kept)
+            store.left = 1_000_000
+            let _ = i.call("sr_wasm_flush")
+            err(e)
+        }
+    }
+}
+
+fun connect(store: Store, m: Module, r: Running) {
+    for i in m.imports {
+        if store.links.get(key(i.module, i.name)) != nil { continue }
+        let .function(t) = i.item else { continue }
+        let f = m.types[t]
+        let body: ((Call) -> ())? = if i.module == WASI { some({ c -> wasi(i.name, r, c) }) } else if i.module == "env" { env(i.name) } else { nil }
+        if let b = body { store.function(i.module, i.name, f.params, f.results, b) } else {
+            let name = "{i.module}.{i.name}"
+            store.function(i.module, i.name, f.params, f.results) { c -> c.stop("\"{name}\" is not there for it") }
+        }
+    }
+}
+
+fun strings(r: Running, isArgs: Bool) -> [String] = if isArgs { r.world.args } else { ["{k}={v}" for (k, v) in r.world.variables] }
+
+/// Says `code`; what was to be written did not fit when `isDone` is false.
+fun say(c: Call, isDone: Bool, code: Int = 0) { c.give(.i32(if isDone { code } else { INVAL })) }
+
+fun wasi(name: String, r: Running, c: Call) {
+    when name {
+        "args_sizes_get" | "environ_sizes_get" -> {
+            let all = strings(r, name == "args_sizes_get")
+            let m = c.memory()
+            say(c, m.setNumber(c.int(0), all.count) && m.setNumber(c.int(1), all.map({ it.bytes().count + 1 }).sum()))
+        }
+        "args_get" | "environ_get" -> {
+            let m = c.memory()
+            var (at, to, isDone) = (c.int(0), c.int(1), true)
+            for s in strings(r, name == "args_get") {
+                let b = s.bytes() + [0]
+                isDone = isDone && m.setNumber(at, to) && m.write(to, b)
+                at += 4
+                to += b.count
+            }
+            say(c, isDone)
+        }
+        "proc_exit" -> {
+            r.code = c.int(0)
+            c.stop(ENDED)
+        }
+        "random_get" -> {
+            let n = c.int(1)
+            say(c, n <= 1 << 20 && c.memory().write(c.int(0), crypto.randomBytes(n)))
+        }
+        "clock_time_get" -> say(c, c.memory().setLong(c.int(2), Int((if c.int(0) == 0 { time.now() } else { time.steady() }) * 1e6) * 1000))
+        "clock_res_get" -> say(c, c.memory().setLong(c.int(1), 1000))
+        "sched_yield" -> say(c, true)
+        "fd_write" -> {
+            let fd = c.int(0)
+            if fd != 1 && fd != 2 { return say(c, true, BADF) }
+            let m = c.memory()
+            var n = 0
+            for i in 0..<c.int(2).min(1024) {
+                let at = c.int(1) + i * 8
+                let b = m.read(m.number(at) ?? -1, m.number(at + 4) ?? -1) ?? return say(c, false)
+                n += b.count
+                if b.isEmpty { continue }
+                r.written += b.count
+                if r.written > r.world.most { return c.stop("It wrote more than it may.") }
+                let to = if fd == 1 { r.world.output } else { r.world.errors }
+                to(b)
+            }
+            say(c, m.setNumber(c.int(3), n))
+        }
+        "fd_read" -> {
+            if c.int(0) != 0 { return say(c, true, BADF) }
+            let m = c.memory()
+            var n = 0
+            for i in 0..<c.int(2).min(1024) {
+                let at = c.int(1) + i * 8
+                let (to, room) = (m.number(at) ?? -1, m.number(at + 4) ?? -1)
+                if r.at >= r.left.count {
+                    // (what is there is given before more is waited for)
+                    if n > 0 { break }
+                    let next = r.world.input
+                    (r.left, r.at) = (next() ?? [], 0)
+                }
+                let k = room.min(r.left.count - r.at)
+                if k <= 0 { break }
+                if !m.write(to, r.left[r.at:r.at + k].toList()) { return say(c, false) }
+                r.at += k
+                n += k
+            }
+            say(c, m.setNumber(c.int(3), n))
+        }
+        "fd_fdstat_get" -> {
+            if c.int(0) > 2 { return say(c, true, BADF) }
+            // (a terminal or a pipe: nothing to go back in)
+            say(c, c.memory().write(c.int(1), [2] + [UInt8(0) for _ in 0..<23]))
+        }
+        "fd_seek" -> say(c, true, if c.int(0) < 3 { SPIPE } else { BADF })
+        "fd_close" | "fd_sync" | "fd_datasync" -> say(c, true, if c.int(0) < 3 { 0 } else { BADF })
+        // (with these a program looks for the folders it was given: there are none)
+        "fd_prestat_get" | "fd_prestat_dir_name" | "fd_readdir" | "fd_filestat_get" | "path_open" | "path_filestat_get" -> say(c, true, BADF)
+        _ -> say(c, true, NOSYS)
+    }
+}
+
+/// What programs of Suraes ask their host for.
+fun env(name: String) -> ((Call) -> ())? {
+    if let f = plain(name) { return some({ c -> c.give(.f64(f(c.double(0)))) }) }
+    if let f = double(name) { return some({ c -> c.give(.f64(f(c.double(0), c.double(1)))) }) }
+    when name {
+        // (one thing after the other: tasks do not take turns here)
+        "task_start" -> some({ c -> c.give(.i32(0)) })
+        "task_wait" -> some({ c -> c.give(.i32(-1)) })
+        "task_wake" -> some({ _ -> })
+        "fmt_f64" -> some({ c ->
+            let (b, n) = formatted(c.int(0), c.signed(1).max(0).min(400), c.double(2))
+            let room = c.int(4)
+            if room > 0 {
+                let text = b[:n.min(room - 1)].toList() + [0]
+                if !c.memory().write(c.int(3), text) { return c.stop("out of bounds memory access") }
+            }
+            c.give(.i32(n))
+        })
+        "parse_f64" -> some({ c ->
+            let b = c.memory().read(c.int(0), c.int(1)) ?? return c.stop("out of bounds memory access")
+            let p = raw.zeros(b.count + 1)
+            for (i, x) in b.enumerate() { unsafe { raw.st8(p + i, Int(x)) } }
+            c.give(.f64(unsafe { strtod(p, 0) }))
+            raw.give(p)
+        })
+        _ -> nil
+    }
+}
+
+/// `v` as C writes it: with an exponent, or without.
+fun formatted(mode: Int, places: Int, v: Double) -> ([UInt8], Int) {
+    let form = raw.zeros(8)
+    for (i, b) in [37, 46, 42, if mode == 0 { 101 } else { 102 }].enumerate() { unsafe { raw.st8(form + i, b) } }
+    let p = raw.zeros(1024)
+    let n = Int(unsafe { snprintf(p, 1024, form, Int32(places), v) }).min(1023)
+    let out = (0..<n).map({ UInt8(unsafe { raw.ld8(p + it) }) }).toList()
+    raw.give(p)
+    raw.give(form)
+    (out, n)
+}
+
+fun plain(name: String) -> ((Double) -> Double)? = when name {
+    "sin" -> some({ x -> x.sin() }), "cos" -> some({ x -> x.cos() }), "tan" -> some({ x -> x.tan() })
+    "asin" -> some({ x -> x.asin() }), "acos" -> some({ x -> x.acos() }), "atan" -> some({ x -> x.atan() })
+    "exp" -> some({ x -> x.exp() }), "ln" | "log" -> some({ x -> x.ln() }), "log2" -> some({ x -> x.log2() }), "log10" -> some({ x -> x.log10() })
+    "round" -> some({ x -> x.round() })
+    _ -> nil
+}
+
+fun double(name: String) -> ((Double, Double) -> Double)? = when name {
+    "fmod" -> some({ a, b -> a % b }), "pow" -> some({ a, b -> a.pow(b) }), "atan2" -> some({ a, b -> unsafe { cAtan2(a, b) } }), "hypot" -> some({ a, b -> (a * a + b * b).sqrt() })
+    "fmin" -> some({ a, b -> if a != a { b } else if b != b || a < b { a } else { b } })
+    "fmax" -> some({ a, b -> if a != a { b } else if b != b || a > b { a } else { b } })
+    _ -> nil
+}
