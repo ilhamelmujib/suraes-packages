@@ -13,6 +13,10 @@
   their place on keyboards that have others there (German, French), letters by what is written on the key.
 - `DragSource(…, files: { … })` can be dragged out of the window as files, to the Finder or to another program (on a Mac).
 
+- On Android what an app prints, and what it says when it ends in a panic, is in the system's log (`adb logcat -s suraes`); it went nowhere before.
+- An app's icon named `light.png` may have `dark.png` and `tinted.png` (iPhones), `front.png`, `back.png` and `one.png` (Android's layers) and
+  `mac.png` beside it.
+
 ## 0.2.0
 
 - `FileTarget` takes files that are dragged onto the window from another program (on a Mac), and `clipboard.copyForms` puts several forms of one
