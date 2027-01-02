@@ -191,7 +191,8 @@ Everything is optional; defaults come from `[package]`.
     version = "0.1.0"             # default: [package] version
     build = 1                     # CFBundleVersion and Android versionCode
     orientation = "portrait"      # portrait, landscape or any
-    icon = "icon.png"             # optional PNG, 1024x1024 recommended (uses `sips` on macOS)
+    icon = "icon.png"             # optional PNG, 1024x1024 recommended (uses `sips` on macOS); an icon named light.png may have
+                                  # dark.png, tinted.png (iPhones), front.png, back.png, one.png (Android's layers) and mac.png beside it
     uses-encryption = false       # for `app ios archive`: does the app use encryption that is
                                   # not exempt? Becomes ITSAppUsesNonExemptEncryption
 
